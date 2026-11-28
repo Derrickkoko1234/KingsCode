@@ -4,7 +4,7 @@ KingsCode is an independent, unofficial open-source project. It is not affiliate
 
 ## Attribution
 
-KingsCode's web UI (`apps/web`) and its TypeScript workspace packages (`packages/*`) are a fork of [`pingdotgg/t3code`](https://github.com/pingdotgg/t3code) `v0.1.13` (commit `bc0f04da94f64b5e487c598761a43b4cf06b2ac9`), MIT-licensed source code Copyright (c) 2026 T3 Tools Inc. That copyright and permission notice is preserved in [LICENSE](./LICENSE). The fork's scope is recorded in [docs/phase0-audit.md](./docs/phase0-audit.md).
+KingsCode's web UI (`apps/web`), its TypeScript workspace packages (`packages/*`), and the license-manifest generator (`scripts/lib/third-party-licenses.ts`, `third-party-licenses/`) are a fork of [`pingdotgg/t3code`](https://github.com/pingdotgg/t3code) `v0.1.13` (commit `bc0f04da94f64b5e487c598761a43b4cf06b2ac9`), MIT-licensed source code Copyright (c) 2026 T3 Tools Inc. That copyright and permission notice is preserved in [LICENSE](./LICENSE). The fork's scope is recorded in [docs/phase0-audit.md](./docs/phase0-audit.md).
 
 The Rust daemon (`crates/*`), the Tauri desktop shell (`apps/desktop`), and the KingsCode adapter between them and the forked UI (`apps/web/src/client`) are original KingsCode code.
 

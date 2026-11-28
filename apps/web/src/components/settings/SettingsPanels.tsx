@@ -2612,6 +2612,27 @@ export function AboutSettingsPanel() {
           }
         />
         <SettingsRow
+          {...setting("built-on-t3-code")}
+          description={gt(
+            "KingsCode's interface is built on T3 Code by T3 Tools Inc. and its contributors, used under the MIT License. KingsCode is not affiliated with or endorsed by T3 Tools.",
+          )}
+          control={
+            <Button
+              render={
+                <a
+                  href="https://github.com/pingdotgg/t3code"
+                  target="_blank"
+                  rel="noreferrer noopener"
+                />
+              }
+              size="sm"
+              variant="outline"
+            >
+              <T>View T3 Code</T>
+            </Button>
+          }
+        />
+        <SettingsRow
           {...setting("open-source-licenses")}
           description={gt("Notices for dependencies, assets, and optional tools used by KingsCode.")}
           control={

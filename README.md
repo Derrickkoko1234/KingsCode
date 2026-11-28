@@ -92,6 +92,10 @@ packages/       TypeScript workspace packages forked from T3 Code
 docs/           Design notes
 ```
 
+## Acknowledgements
+
+KingsCode's interface would not exist without [T3 Code](https://github.com/pingdotgg/t3code). Thank you to the T3 Tools team and [everyone who has contributed to T3 Code](https://github.com/pingdotgg/t3code/graphs/contributors). The web UI and TypeScript packages started from T3 Code `v0.1.13`; see [NOTICE.md](./NOTICE.md) for exactly what was forked.
+
 ## License
 
 KingsCode is released under the [MIT License](./LICENSE). It includes code from T3 Code, Copyright (c) 2026 T3 Tools Inc., under the same license. KingsCode is not affiliated with or endorsed by T3 Tools, Inc.; see [NOTICE.md](./NOTICE.md).

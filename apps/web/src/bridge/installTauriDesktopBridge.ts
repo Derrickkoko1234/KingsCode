@@ -208,6 +208,39 @@ export function installWindowCloseShortcutGuard(
   };
 }
 
+/**
+ * Mirrors the window's fullscreen state for the bridge's synchronous getter. macOS hides the
+ * traffic lights in fullscreen, so the sidebar drops their reserved inset only when this flips.
+ */
+function createWindowFullscreenTracker() {
+  let isFullscreen = false;
+  const listeners = new Set<(fullscreen: boolean) => void>();
+  const refresh = async () => {
+    try {
+      const next = await getCurrentWindow().isFullscreen();
+      if (next === isFullscreen) return;
+      isFullscreen = next;
+      for (const listener of listeners) listener(next);
+    } catch {
+      // Keep the last known state; the inset is cosmetic.
+    }
+  };
+  void refresh();
+  // Entering or leaving fullscreen always resizes the window; Tauri has no dedicated event.
+  void getCurrentWindow()
+    .onResized(() => void refresh())
+    .catch(() => undefined);
+  return {
+    get: () => isFullscreen,
+    subscribe: (listener: (fullscreen: boolean) => void) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+  };
+}
+
 function installTitlebarDragSupport(platform: "darwin" | "win32" | "linux"): void {
   if (platform === "darwin") {
     // Match upstream Electron preload reservation for macOS traffic lights.
@@ -265,7 +298,9 @@ export async function installTauriDesktopBridge(): Promise<void> {
     const testBootstrap = await loadTestBootstrapIfConfigured();
     if (testBootstrap) {
       // Pre-warm the daemon WebSocket while main.tsx evaluates.
-      void getKingsCodeDaemonClient().ensureConnected().catch(() => undefined);
+      void getKingsCodeDaemonClient()
+        .ensureConnected()
+        .catch(() => undefined);
     }
     return;
   }
@@ -278,7 +313,9 @@ export async function installTauriDesktopBridge(): Promise<void> {
     bootstrap = await invoke<DaemonBootstrap>("get_daemon_bootstrap");
     setKingsCodeDaemonBootstrap(bootstrap);
     // Pre-warm the daemon WebSocket in parallel while main.tsx imports and renders.
-    void getKingsCodeDaemonClient().ensureConnected().catch(() => undefined);
+    void getKingsCodeDaemonClient()
+      .ensureConnected()
+      .catch(() => undefined);
   } catch (error) {
     console.warn("[KingsCode] Failed to fetch embedded daemon bootstrap:", error);
     setKingsCodeDaemonBootstrap(null);
@@ -287,6 +324,7 @@ export async function installTauriDesktopBridge(): Promise<void> {
   const platform = detectElectronStylePlatform();
   installTitlebarDragSupport(platform);
   installWindowCloseShortcutGuard();
+  const fullscreenTracker = createWindowFullscreenTracker();
 
   const disabledUpdateState = createDisabledUpdateState();
   const stageLabel = import.meta.env.DEV ? "Dev" : "Beta";
@@ -460,8 +498,7 @@ export async function installTauriDesktopBridge(): Promise<void> {
     setTheme: async (theme) => {
       await getCurrentWindow().setTheme(theme === "system" ? null : theme);
     },
-    showContextMenu: (items, position, source) =>
-      showContextMenuFallback(items, position, source),
+    showContextMenu: (items, position, source) => showContextMenuFallback(items, position, source),
     receiveProviderAuthCallback: async () => {
       throw new Error("Provider OAuth loopback callback is not configured.");
     },
@@ -483,8 +520,8 @@ export async function installTauriDesktopBridge(): Promise<void> {
     onMenuAction: noopUnsubscribe,
     onSnapShotEvent: noopUnsubscribe,
     onQuitShortcut: noopUnsubscribe,
-    getWindowFullscreenState: () => false,
-    onWindowFullscreenStateChange: noopUnsubscribe,
+    getWindowFullscreenState: fullscreenTracker.get,
+    onWindowFullscreenStateChange: fullscreenTracker.subscribe,
     getWindowZoomFactor: () => 1,
     getUpdateState: async () => disabledUpdateState,
     setUpdateChannel: async () => disabledUpdateState,

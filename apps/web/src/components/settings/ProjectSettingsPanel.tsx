@@ -66,6 +66,7 @@ import { useSettingsProjectGroups } from "./useSettingsProjectGroups";
 import { readUnloadedThreadCount } from "../../state/olderSettledShelf";
 import { settingsScopeEnvironmentLabels } from "./settingsScopeAxis";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
+import { KINGSCODE_SUPPORTS } from "../../kingsCodeFeatures";
 
 const ProjectIconPickerDialog = lazy(() =>
   import("./ProjectIconPickerDialog").then((module) => ({
@@ -693,8 +694,12 @@ function ProjectDetail({
         </SettingsSection>
         <ProjectDefaultsSettings category="project" />
         <ProjectActionsSettings />
-        <ProjectRepositoriesSettings members={group.memberProjects} />
-        <ProjectWorktreeLayoutSettings members={group.memberProjects} />
+        {KINGSCODE_SUPPORTS.worktrees ? (
+          <>
+            <ProjectRepositoriesSettings members={group.memberProjects} />
+            <ProjectWorktreeLayoutSettings members={group.memberProjects} />
+          </>
+        ) : null}
         {checkoutChoices}
         <SettingsSection title={gt("Danger")}>
           <SettingsRow

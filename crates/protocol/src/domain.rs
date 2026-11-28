@@ -102,6 +102,14 @@ pub struct Thread {
     pub created_at_ms: i64,
     #[ts(type = "number")]
     pub updated_at_ms: i64,
+    /// The newest turn (highest `turn_index`); every `latest_turn_*` field is `None` until
+    /// the thread's first turn.
+    pub latest_turn_id: Option<String>,
+    pub latest_turn_status: Option<TurnStatus>,
+    #[ts(type = "number | null")]
+    pub latest_turn_started_at_ms: Option<i64>,
+    #[ts(type = "number | null")]
+    pub latest_turn_finished_at_ms: Option<i64>,
 }
 
 /// Individual prompt turn executed within a thread.

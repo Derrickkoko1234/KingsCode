@@ -133,6 +133,7 @@ import { downloadLocalUpdate } from "../sidebar/SidebarUpdatePill";
 import { useUpdateEverythingRun } from "../sidebar/updateEverythingRun";
 import { awaitsTrackSwitch, channelSwitchLabel } from "../sidebar/updateEverything.logic";
 import { isHostedByThisApp } from "../sidebar/useUpdateEverything";
+import { KINGSCODE_SUPPORTS } from "../../kingsCodeFeatures";
 
 const RESPONSE_STREAMING_MODE_LABELS: Record<ResponseStreamingMode, string> = {
   turn: msg("Wait for the full response"),
@@ -1817,36 +1818,39 @@ export function DiffsSettingsPanel() {
         <DiffColorsSettingsRow />
       </SettingsSection>
 
-      <SettingsSection id="pull-requests" title={gt("Pull requests")}>
-        <SettingsRow
-          {...setting("proactive-panels")}
-          description={gt(
-            "Open linked pull requests first. Otherwise, open Changes for edits to at least 3 files or 50 lines.",
-          )}
-          resetAction={
-            settings.proactivePanelsEnabled !== DEFAULT_UNIFIED_SETTINGS.proactivePanelsEnabled ? (
-              <SettingResetButton
-                ariaLabel={gt("Reset proactive panels to default")}
-                onClick={() =>
-                  updateSettings({
-                    proactivePanelsEnabled: DEFAULT_UNIFIED_SETTINGS.proactivePanelsEnabled,
-                  })
+      {KINGSCODE_SUPPORTS.pullRequests ? (
+        <SettingsSection id="pull-requests" title={gt("Pull requests")}>
+          <SettingsRow
+            {...setting("proactive-panels")}
+            description={gt(
+              "Open linked pull requests first. Otherwise, open Changes for edits to at least 3 files or 50 lines.",
+            )}
+            resetAction={
+              settings.proactivePanelsEnabled !==
+              DEFAULT_UNIFIED_SETTINGS.proactivePanelsEnabled ? (
+                <SettingResetButton
+                  ariaLabel={gt("Reset proactive panels to default")}
+                  onClick={() =>
+                    updateSettings({
+                      proactivePanelsEnabled: DEFAULT_UNIFIED_SETTINGS.proactivePanelsEnabled,
+                    })
+                  }
+                />
+              ) : null
+            }
+            control={
+              <Switch
+                checked={settings.proactivePanelsEnabled}
+                onCheckedChange={(checked) =>
+                  updateSettings({ proactivePanelsEnabled: Boolean(checked) })
                 }
+                aria-label={gt("Open pull requests and changes panels proactively")}
               />
-            ) : null
-          }
-          control={
-            <Switch
-              checked={settings.proactivePanelsEnabled}
-              onCheckedChange={(checked) =>
-                updateSettings({ proactivePanelsEnabled: Boolean(checked) })
-              }
-              aria-label={gt("Open pull requests and changes panels proactively")}
-            />
-          }
-        />
-        <PullRequestLinksOpenInAppSetting />
-      </SettingsSection>
+            }
+          />
+          <PullRequestLinksOpenInAppSetting />
+        </SettingsSection>
+      ) : null}
     </SettingsPageContainer>
   );
 }
@@ -2029,30 +2033,32 @@ export function ThreadsSettingsPanel() {
             />
           }
         />
-        <SettingsRow
-          serverScoped
-          settingKeys={["ghqCloneLayout"]}
-          {...setting("ghq-clone-layout")}
-          description={gt("Clones go to github.com/owner/repo under the folder above, like ghq.")}
-          resetAction={
-            settings.ghqCloneLayout !== DEFAULT_UNIFIED_SETTINGS.ghqCloneLayout ? (
-              <SettingResetButton
-                ariaLabel={gt("Reset clone into host folders to default")}
-                onClick={() =>
-                  updateSettings({ ghqCloneLayout: DEFAULT_UNIFIED_SETTINGS.ghqCloneLayout })
-                }
+        {KINGSCODE_SUPPORTS.pullRequests ? (
+          <SettingsRow
+            serverScoped
+            settingKeys={["ghqCloneLayout"]}
+            {...setting("ghq-clone-layout")}
+            description={gt("Clones go to github.com/owner/repo under the folder above, like ghq.")}
+            resetAction={
+              settings.ghqCloneLayout !== DEFAULT_UNIFIED_SETTINGS.ghqCloneLayout ? (
+                <SettingResetButton
+                  ariaLabel={gt("Reset clone into host folders to default")}
+                  onClick={() =>
+                    updateSettings({ ghqCloneLayout: DEFAULT_UNIFIED_SETTINGS.ghqCloneLayout })
+                  }
+                />
+              ) : null
+            }
+            control={
+              <ScopedSwitch
+                settingKeys={["ghqCloneLayout"]}
+                checked={settings.ghqCloneLayout}
+                onCheckedChange={(checked) => updateSettings({ ghqCloneLayout: Boolean(checked) })}
+                aria-label={gt("Clone into host folders")}
               />
-            ) : null
-          }
-          control={
-            <ScopedSwitch
-              settingKeys={["ghqCloneLayout"]}
-              checked={settings.ghqCloneLayout}
-              onCheckedChange={(checked) => updateSettings({ ghqCloneLayout: Boolean(checked) })}
-              aria-label={gt("Clone into host folders")}
-            />
-          }
-        />
+            }
+          />
+        ) : null}
       </SettingsSection>
 
       <ProjectDefaultsSettings category="general" />
@@ -2063,78 +2069,82 @@ export function ThreadsSettingsPanel() {
         </SettingsSection>
       ) : null}
 
-      <SettingsSection id="usage-limits" title={gt("Usage limits")}>
-        <SettingsRow
-          serverScoped
-          {...setting("auto-resume-limited-threads")}
-          description={gt(
-            "Automatically resume threads when their usage limits reset. You can cancel auto-resume in each thread.",
-          )}
-          settingKeys={["autoResumeLimitedThreads"]}
-          control={
-            <ScopedSwitch
-              settingKeys={["autoResumeLimitedThreads"]}
-              checked={settings.autoResumeLimitedThreads}
-              onCheckedChange={(checked) =>
-                updateSettings({ autoResumeLimitedThreads: Boolean(checked) })
-              }
-              aria-label={gt("Resume after usage limits")}
-            />
-          }
-        />
-        <SettingsRow
-          serverScoped
-          {...setting("snooze-limited-threads")}
-          description={gt(
-            "Snooze threads until their usage limits reset. Enable auto-resume to continue the agent after the reset.",
-          )}
-          settingKeys={["snoozeLimitedThreads"]}
-          control={
-            <ScopedSwitch
-              settingKeys={["snoozeLimitedThreads"]}
-              checked={settings.snoozeLimitedThreads}
-              onCheckedChange={(checked) =>
-                updateSettings({ snoozeLimitedThreads: Boolean(checked) })
-              }
-              aria-label={gt("Snooze until limits reset")}
-            />
-          }
-        />
-      </SettingsSection>
-
-      {hasServerTargets ? (
-        <SettingsSection id="auto-settle" title={gt("Auto-settle")}>
+      {KINGSCODE_SUPPORTS.usage ? (
+        <SettingsSection id="usage-limits" title={gt("Usage limits")}>
           <SettingsRow
             serverScoped
-            settingKeys={["sidebarAutoSettleOnMerge"]}
-            {...setting("auto-settle-merged-threads")}
+            {...setting("auto-resume-limited-threads")}
             description={gt(
-              "Settle a thread when its pull request merges. Closed pull requests still settle automatically.",
+              "Automatically resume threads when their usage limits reset. You can cancel auto-resume in each thread.",
             )}
-            resetAction={
-              settings.sidebarAutoSettleOnMerge !==
-              DEFAULT_UNIFIED_SETTINGS.sidebarAutoSettleOnMerge ? (
-                <SettingResetButton
-                  ariaLabel={gt("Reset auto-settle on merge to default")}
-                  onClick={() =>
-                    updateSettings({
-                      sidebarAutoSettleOnMerge: DEFAULT_UNIFIED_SETTINGS.sidebarAutoSettleOnMerge,
-                    })
-                  }
-                />
-              ) : null
-            }
+            settingKeys={["autoResumeLimitedThreads"]}
             control={
               <ScopedSwitch
-                settingKeys={["sidebarAutoSettleOnMerge"]}
-                checked={settings.sidebarAutoSettleOnMerge}
+                settingKeys={["autoResumeLimitedThreads"]}
+                checked={settings.autoResumeLimitedThreads}
                 onCheckedChange={(checked) =>
-                  updateSettings({ sidebarAutoSettleOnMerge: Boolean(checked) })
+                  updateSettings({ autoResumeLimitedThreads: Boolean(checked) })
                 }
-                aria-label={gt("Auto-settle merged threads")}
+                aria-label={gt("Resume after usage limits")}
               />
             }
           />
+          <SettingsRow
+            serverScoped
+            {...setting("snooze-limited-threads")}
+            description={gt(
+              "Snooze threads until their usage limits reset. Enable auto-resume to continue the agent after the reset.",
+            )}
+            settingKeys={["snoozeLimitedThreads"]}
+            control={
+              <ScopedSwitch
+                settingKeys={["snoozeLimitedThreads"]}
+                checked={settings.snoozeLimitedThreads}
+                onCheckedChange={(checked) =>
+                  updateSettings({ snoozeLimitedThreads: Boolean(checked) })
+                }
+                aria-label={gt("Snooze until limits reset")}
+              />
+            }
+          />
+        </SettingsSection>
+      ) : null}
+
+      {hasServerTargets ? (
+        <SettingsSection id="auto-settle" title={gt("Auto-settle")}>
+          {KINGSCODE_SUPPORTS.pullRequests ? (
+            <SettingsRow
+              serverScoped
+              settingKeys={["sidebarAutoSettleOnMerge"]}
+              {...setting("auto-settle-merged-threads")}
+              description={gt(
+                "Settle a thread when its pull request merges. Closed pull requests still settle automatically.",
+              )}
+              resetAction={
+                settings.sidebarAutoSettleOnMerge !==
+                DEFAULT_UNIFIED_SETTINGS.sidebarAutoSettleOnMerge ? (
+                  <SettingResetButton
+                    ariaLabel={gt("Reset auto-settle on merge to default")}
+                    onClick={() =>
+                      updateSettings({
+                        sidebarAutoSettleOnMerge: DEFAULT_UNIFIED_SETTINGS.sidebarAutoSettleOnMerge,
+                      })
+                    }
+                  />
+                ) : null
+              }
+              control={
+                <ScopedSwitch
+                  settingKeys={["sidebarAutoSettleOnMerge"]}
+                  checked={settings.sidebarAutoSettleOnMerge}
+                  onCheckedChange={(checked) =>
+                    updateSettings({ sidebarAutoSettleOnMerge: Boolean(checked) })
+                  }
+                  aria-label={gt("Auto-settle merged threads")}
+                />
+              }
+            />
+          ) : null}
 
           <SettingsRow
             serverScoped
@@ -2184,7 +2194,9 @@ export function ThreadsSettingsPanel() {
               }
             />
           ) : null}
-          {settings.sidebarAutoSettleAfterDays !== null && supportsAutoSettlementScope ? (
+          {KINGSCODE_SUPPORTS.pullRequests &&
+          settings.sidebarAutoSettleAfterDays !== null &&
+          supportsAutoSettlementScope ? (
             <SettingsRow
               serverScoped
               settingKeys={["sidebarAutoSettleKeepPullRequests"]}
@@ -2496,7 +2508,7 @@ export function MaintenanceSettingsPanel() {
         />
       </SettingsSection>
 
-      <StorageCleanupSections />
+      {KINGSCODE_SUPPORTS.worktrees ? <StorageCleanupSections /> : null}
 
       <SettingsSection id="diagnostics-section" title={gt("Diagnostics")}>
         <SettingsRow
@@ -2567,8 +2579,8 @@ export function AboutSettingsPanel() {
             />
           </>
         )}
-        <MobileAppSettingsRow />
-        {primaryEnvironmentId === null ? null : (
+        {KINGSCODE_SUPPORTS.remoteAccess ? <MobileAppSettingsRow /> : null}
+        {!KINGSCODE_SUPPORTS.welcomeSetup || primaryEnvironmentId === null ? null : (
           <SettingsRow
             {...setting("welcome-page")}
             description={gt("See your agents, import projects, and set up your phone.")}

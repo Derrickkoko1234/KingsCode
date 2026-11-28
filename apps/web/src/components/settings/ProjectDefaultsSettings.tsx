@@ -43,6 +43,7 @@ import {
   useScopedSettingSource,
   useUpdateScopedSettings,
 } from "./useScopedSettings";
+import { KINGSCODE_SUPPORTS } from "../../kingsCodeFeatures";
 
 const WORKTREE_SUBMODULES_OPTIONS = ["recursive", "top-level", "none"] as const;
 function isWorktreeSubmodules(value: string | null): value is WorktreeSubmodules {
@@ -221,7 +222,7 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
       }
     />
   );
-  const workspaceRow = (
+  const workspaceRow = !KINGSCODE_SUPPORTS.worktrees ? null : (
     <SettingsRow
       serverScoped
       settingKeys={["defaultThreadEnvMode"]}

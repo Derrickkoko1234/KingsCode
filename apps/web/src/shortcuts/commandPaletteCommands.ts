@@ -16,6 +16,7 @@ import { selectActiveRightPanel, useRightPanelStore } from "../rightPanelStore";
 import { type CommandHandler, type CommandScopeOptions, registerCommands } from "./dispatcher";
 import { selectThreadTerminalUiState, useTerminalUiStateStore } from "../terminalUiStateStore";
 import { resolveThreadRouteTarget } from "../threadRoutes";
+import { KINGSCODE_SUPPORTS } from "../kingsCodeFeatures";
 
 function consume(event: KeyboardEvent): void {
   event.preventDefault();
@@ -98,6 +99,8 @@ export function installCommandPaletteCommands(
         toggleThemeEditorForTheme({ theme, themeHalves, initialAppearance: resolvedTheme });
       },
       "usage.open": (event) => {
+        // Unclaimed, the key keeps its browser meaning.
+        if (!KINGSCODE_SUPPORTS.usage) return false;
         consume(event);
         if (event.repeat) return;
         dispatchCommandPalette({ _tag: "SetOpen", open: false });

@@ -3,6 +3,11 @@ import { describe, expect, it, vi } from "vite-plus/test";
 
 import type { toastManager } from "./ui/toast";
 
+// Covers inherited behaviour that KingsCode switches off, so every feature is on here.
+vi.mock("../kingsCodeFeatures", () => ({
+  KINGSCODE_SUPPORTS: new Proxy({}, { get: () => true }),
+}));
+
 const { add, update, openExternal, commands, starred, page } = vi.hoisted(() => ({
   add: vi.fn<typeof toastManager.add>(),
   update: vi.fn<typeof toastManager.update>(),

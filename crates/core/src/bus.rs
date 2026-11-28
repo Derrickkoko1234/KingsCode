@@ -16,7 +16,8 @@ const MAX_IN_FLIGHT_BYTES: usize = 256 * 1024;
 /// Items transmitted over a live thread subscription channel.
 #[derive(Debug, Clone)]
 pub enum ThreadBroadcastItem {
-    Durable(ThreadEventRecord),
+    /// Boxed because a durable event can carry a whole `Thread`, far larger than a delta.
+    Durable(Box<ThreadEventRecord>),
     Delta(EphemeralDelta),
 }
 
@@ -197,7 +198,9 @@ impl EventBus {
                 _ => {}
             }
 
-            let _ = entry.sender.send(ThreadBroadcastItem::Durable(record));
+            let _ = entry
+                .sender
+                .send(ThreadBroadcastItem::Durable(Box::new(record)));
         }
     }
 

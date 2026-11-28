@@ -23,6 +23,8 @@ import type {
   SystemInfo,
   SystemSettingsGetResult,
   SystemSettingsSetResult,
+  SystemUiSettingsGetResult,
+  SystemUiSettingsSetResult,
   Thread as DaemonThread,
   ThreadCreateResult,
   ThreadEventRecord,
@@ -48,9 +50,12 @@ import {
   ProviderSessionId,
   ProviderSetupError,
   ProviderThreadId,
+  ProviderTurnId,
   RuntimeRequestId,
   resolveProviderInstanceEnabled,
+  RunAttemptId,
   RunId,
+  ServerSettings,
   ThreadId,
   TurnItemId,
   WS_METHODS,
@@ -100,10 +105,6 @@ import {
   type ServerProvider,
   type ServerProviderAuth,
   type ServerProviderModel,
-  type ServerSettings,
-  type SourceControlDiscoveryResult,
-  type ProjectListIgnoredFilesResult,
-  type PullRequestListResult,
   type VcsListRefsResult,
 } from "@t3tools/contracts";
 import {
@@ -117,12 +118,14 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
+import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import { invoke } from "@tauri-apps/api/core";
 
 import { notifyIfUnfocused } from "../bridge/installTauriDesktopBridge";
 import { getKingsCodeDaemonClient, type KingsCodeDaemonClient } from "./daemonClient";
+import { answerUnsupportedRpc } from "./kingsCodeUnsupported";
 import { truncateToolOutput } from "./toolOutputTruncate";
 
 /** Stable local environment identifier reported by the embedded KingsCode daemon. */
@@ -141,41 +144,6 @@ const VALID_AVAILABLE_EDITORS: ReadonlyArray<EditorId> = [
   "zed",
   "file-manager",
 ];
-
-const STREAM_RPC_TAGS = new Set<string>([
-  WS_METHODS.providerInstallSubscribe,
-  ORCHESTRATION_V2_WS_METHODS.subscribeShell,
-  ORCHESTRATION_V2_WS_METHODS.subscribeThread,
-  WS_METHODS.peerLinksSubscribeThread,
-  ORCHESTRATION_V2_WS_METHODS.subscribeCommandOutput,
-  ORCHESTRATION_V2_WS_METHODS.subscribePromptSuggestion,
-  ORCHESTRATION_V2_WS_METHODS.searchThreadStream,
-  WS_METHODS.subscribeAuthAccess,
-  WS_METHODS.subscribeServerConfig,
-  WS_METHODS.subscribeServerLifecycle,
-  WS_METHODS.scheduledTasksSubscribe,
-  WS_METHODS.workflowsSubscribe,
-  WS_METHODS.workflowsCounts,
-  WS_METHODS.serverGetStorageCleanupReport,
-  WS_METHODS.serverGetDatabaseStorage,
-  WS_METHODS.subscribeTerminalMetadata,
-  WS_METHODS.subscribePreviewEvents,
-  WS_METHODS.subscribeDiscoveredLocalServers,
-  WS_METHODS.subscribeDeviceState,
-  WS_METHODS.subscribeResourceTelemetry,
-  WS_METHODS.pullRequestsSubscribeRefreshes,
-  WS_METHODS.pullRequestsSubscribeLinkedThreadRefreshes,
-  WS_METHODS.subscribeVcsStatus,
-  WS_METHODS.subscribeVcsBranch,
-  WS_METHODS.subscribeWorktreeSetup,
-  WS_METHODS.subscribeProjectClones,
-  WS_METHODS.terminalAttach,
-  WS_METHODS.terminalObserve,
-  WS_METHODS.chatGptHandoffSubscribe,
-  WS_METHODS.cloudInstallRelayClient,
-  WS_METHODS.serverUpdateServerWithProgress,
-  WS_METHODS.gitRunStackedAction,
-]);
 
 function utcFromMs(ms: number): DateTime.Utc {
   return DateTime.makeUnsafe(Number.isFinite(ms) ? ms : Date.now());
@@ -421,6 +389,36 @@ function driverForAgent(agent: AcpAgentConfig): ProviderDriverKind {
   return bundled ? bundled.driver : ACP_REGISTRY_DRIVER;
 }
 
+/**
+ * Encodes the UI-owned server settings into the JSON blob the daemon stores. Durations become
+ * milliseconds, which is why the schema encoder is needed. Provider instances are left out
+ * because the daemon's ACP agent list owns them. Throws if a value fails the schema.
+ */
+function encodeUiServerSettings(settings: ServerSettings) {
+  const { providerInstances: _providerInstances, ...uiSettings } =
+    Schema.encodeSync(ServerSettings)(settings);
+  return uiSettings;
+}
+
+/**
+ * Decodes the stored UI settings blob, filling missing fields with defaults. A blob that no
+ * longer decodes is logged and replaced by defaults so the server still connects.
+ */
+function decodeStoredUiServerSettings(stored: unknown): Effect.Effect<ServerSettings> {
+  // Null until the first save, so there is nothing to decode and nothing to log.
+  if (stored === null || stored === undefined) return Effect.succeed(DEFAULT_SERVER_SETTINGS);
+  // A stale providerInstances entry in the blob is dropped so it cannot fail the whole decode.
+  const storedRecord = stored as Record<string, unknown>;
+  const { providerInstances: _providerInstances, ...uiSettings } = storedRecord;
+  return Schema.decodeUnknownEffect(ServerSettings)(uiSettings).pipe(
+    Effect.catch((cause) =>
+      Effect.logWarning(
+        `Ignoring stored UI server settings that no longer decode: ${String(cause)}`,
+      ).pipe(Effect.as(DEFAULT_SERVER_SETTINGS)),
+    ),
+  );
+}
+
 /** Projects the daemon's ACP agents into the `providerInstances` settings map the UI edits. */
 export function providerInstancesFromAgents(
   agents: ReadonlyArray<AcpAgentConfig>,
@@ -607,6 +605,17 @@ function providerAuthFromProbe(probe: AgentProbe | undefined): ServerProviderAut
 }
 
 /**
+ * Shown in place of the generic "not found on PATH" reason when a bundled agent's CLI is
+ * missing, keyed by launch command. Other agents keep the generic reason, since their install
+ * path is unknown.
+ */
+const MISSING_AGENT_INSTALL_GUIDANCE: Record<string, string> = {
+  "claude-agent-acp":
+    "Claude Code's ACP adapter isn't installed. Install it with `npm install -g @agentclientprotocol/claude-agent-acp`, then refresh.",
+  opencode: "OpenCode isn't installed. Install it from https://opencode.ai, then refresh.",
+};
+
+/**
  * Converts daemon `SystemInfo`, `EnvHealth`, and `AppSettings` into a T3 `ServerConfig`
  * populated with configured ACP/Claude providers and valid `@t3tools/contracts` editor IDs.
  * Every always-listed driver the daemon cannot run gets a disabled status entry, so the
@@ -636,7 +645,11 @@ export function mapSystemToServerConfig(
     const probe = probesByAgentId.get(agent.id);
     const found = toolStatus?.found ?? false;
     const version = probe?.agentVersion?.trim() || toolStatus?.version?.trim() || null;
-    const unavailableReason = toolStatus?.error ?? `${agent.command} not found on PATH`;
+    // Surfaced only when `found` is false (see the `installed` branch below).
+    const unavailableReason =
+      MISSING_AGENT_INSTALL_GUIDANCE[agent.command] ??
+      toolStatus?.error ??
+      `${agent.command} not found on PATH`;
     const probeError = probe?.error?.trim();
 
     return {
@@ -760,6 +773,21 @@ function mapProjectToContract(project: DaemonProject): ContractProject {
   };
 }
 
+/**
+ * The shell status of a thread: its latest turn's, as the daemon records it. The thread's own
+ * status only adds what a turn can't say: a pending approval, a failure, or no turn yet.
+ */
+function resolveThreadShellStatus(thread: DaemonThread): OrchestrationV2ShellThreadStatus {
+  const threadStatus = mapShellThreadStatus(thread.status);
+  if (thread.latestTurnStatus === null) return threadStatus;
+  if (thread.latestTurnStatus === "running") {
+    return thread.status === "waiting_approval" ? "waiting" : "running";
+  }
+  // A finished turn reads as its own run status, never "idle": the sidebar shows an idle
+  // runtime as waiting on background work.
+  return threadStatus === "failed" ? "failed" : mapTurnStatusToRunStatus(thread.latestTurnStatus);
+}
+
 /** Converts a KingsCode `Thread` record into an `OrchestrationV2ThreadShell`. */
 export function mapThreadToShell(
   thread: DaemonThread,
@@ -773,7 +801,12 @@ export function mapThreadToShell(
   };
   const createdAt = utcFromMs(thread.createdAtMs);
   const updatedAt = utcFromMs(thread.updatedAtMs);
-  const shellStatus = mapShellThreadStatus(thread.status);
+  const shellStatus = resolveThreadShellStatus(thread);
+  // Run ids are daemon turn ids, matching the runs in `buildThreadProjection`.
+  const latestRunId = thread.latestTurnId === null ? null : RunId.make(thread.latestTurnId);
+  const isTurnRunning = thread.latestTurnStatus === "running";
+  const latestTurnStartedAt =
+    thread.latestTurnStartedAtMs === null ? null : utcFromMs(thread.latestTurnStartedAtMs);
 
   const pendingRequest: OrchestrationV2ThreadShell["pendingRuntimeRequest"] =
     pendingApprovalsCount > 0 || thread.status === "waiting_approval"
@@ -806,12 +839,22 @@ export function mapThreadToShell(
     activeProviderThreadId: thread.providerSessionId
       ? ProviderThreadId.make(thread.providerSessionId)
       : null,
-    latestRunId: null,
-    activeRunId: null,
+    latestRunId,
+    latestRunRequestedAt: latestTurnStartedAt,
+    latestRunStartedAt: latestTurnStartedAt,
+    latestRunCompletedAt:
+      thread.latestTurnFinishedAtMs === null ? null : utcFromMs(thread.latestTurnFinishedAtMs),
+    activeRunId: isTurnRunning ? latestRunId : null,
+    activityRunStatus: !isTurnRunning
+      ? null
+      : thread.status === "waiting_approval"
+        ? "waiting"
+        : "running",
     status: shellStatus,
     pendingRuntimeRequest: pendingRequest,
     latestVisibleMessage: null,
-    latestUserMessageAt: null,
+    // Every turn starts with the user's message.
+    latestUserMessageAt: latestTurnStartedAt,
     hasActionableProposedPlan: false,
     itemCount: 0,
     visibleItemCount: 0,
@@ -1565,15 +1608,42 @@ export function buildThreadProjection(
     }),
   );
 
+  // The client labels a running run "Starting <provider>" until it has a running provider turn.
+  // The daemon records none, so a run gets one once the agent has produced output.
+  const answeringRunIds = new Set<RunId>(
+    normalizedItems.flatMap((item) =>
+      item.runId !== null && item.type !== "user_message" ? [item.runId] : [],
+    ),
+  );
+  const providerTurns: Array<OrchestrationV2ThreadProjection["providerTurns"][number]> = [];
+  const presentedRuns = runs.map((run) => {
+    if (run.status !== "running" || !answeringRunIds.has(run.id)) return run;
+    const activeAttemptId = RunAttemptId.make(`attempt-${run.id}`);
+    providerTurns.push({
+      id: ProviderTurnId.make(`provider-turn-${run.id}`),
+      // This stream's thread record can predate the session id.
+      providerThreadId:
+        appThread.activeProviderThreadId ?? ProviderThreadId.make(`session-${thread.id}`),
+      nodeId: NodeId.make(`root-${run.id}`),
+      runAttemptId: activeAttemptId,
+      nativeTurnRef: null,
+      ordinal: run.ordinal,
+      status: "running",
+      startedAt: run.startedAt,
+      completedAt: null,
+    });
+    return { ...run, activeAttemptId };
+  });
+
   return {
     thread: appThread,
-    runs,
+    runs: presentedRuns,
     attempts: [],
     nodes: [],
     subagents: [],
     providerSessions: [],
     providerThreads: [],
-    providerTurns: [],
+    providerTurns,
     runtimeRequests: Array.from(runtimeRequestsById.values()),
     messages,
     plans: Array.from(plansById.values()),
@@ -1957,14 +2027,15 @@ export function createKingsCodeRpcSessionLayer(
         let cachedInfo: SystemInfo;
         let cachedEnvHealth: EnvHealth;
         let cachedAppSettings: AppSettings;
-        let cachedServerSettings: ServerSettings = { ...DEFAULT_SERVER_SETTINGS };
+        let cachedServerSettings: ServerSettings;
         const probesByAgentId = new Map<string, AgentProbe>();
         const cachedProjectsById = new Map<string, DaemonProject>();
 
-        const [info, envHealth, settingsRes] = yield* Effect.all([
+        const [info, envHealth, settingsRes, uiSettingsRes] = yield* Effect.all([
           runDaemonRpc<SystemInfo>("system.info"),
           runDaemonRpc<EnvHealth>("system.env_health", { refresh: false }),
           runDaemonRpc<SystemSettingsGetResult>("system.settings_get"),
+          runDaemonRpc<SystemUiSettingsGetResult>("system.ui_settings_get"),
         ]).pipe(
           Effect.mapError(
             (cause) =>
@@ -1980,6 +2051,7 @@ export function createKingsCodeRpcSessionLayer(
         cachedInfo = info;
         cachedEnvHealth = envHealth;
         cachedAppSettings = settingsRes.settings;
+        cachedServerSettings = yield* decodeStoredUiServerSettings(uiSettingsRes.settings);
         const buildServerConfig = () =>
           mapSystemToServerConfig(
             cachedInfo,
@@ -2522,9 +2594,6 @@ export function createKingsCodeRpcSessionLayer(
           if (method === WS_METHODS.providerAuthSubscribe) {
             return signIn.subscribe(payload as ProviderSetupInput);
           }
-          if (STREAM_RPC_TAGS.has(method)) {
-            return Stream.never;
-          }
 
           switch (method) {
             case WS_METHODS.serverGetConfig:
@@ -2605,9 +2674,27 @@ export function createKingsCodeRpcSessionLayer(
                     }),
                   )
                 : Effect.void;
+              // Saved before the cache changes, so a failed save leaves the UI on the old values.
               return saveAgents.pipe(
-                Effect.map(() => {
-                  cachedServerSettings = { ...cachedServerSettings, ...otherSettings };
+                Effect.andThen(() => {
+                  const nextServerSettings: ServerSettings = {
+                    ...cachedServerSettings,
+                    ...otherSettings,
+                  };
+                  return Effect.try({
+                    try: () => encodeUiServerSettings(nextServerSettings),
+                    catch: (cause) => (cause instanceof Error ? cause : new Error(String(cause))),
+                  }).pipe(
+                    Effect.flatMap((settings) =>
+                      runDaemonRpc<SystemUiSettingsSetResult>("system.ui_settings_set", {
+                        settings,
+                      }),
+                    ),
+                    Effect.as(nextServerSettings),
+                  );
+                }),
+                Effect.map((nextServerSettings) => {
+                  cachedServerSettings = nextServerSettings;
                   publishServerConfig();
                   return latestServerConfig.settings;
                 }),
@@ -2682,15 +2769,6 @@ export function createKingsCodeRpcSessionLayer(
                 },
                 catch: (cause) => (cause instanceof Error ? cause : new Error(String(cause))),
               });
-            case WS_METHODS.projectsSearchEntries:
-              return Effect.succeed({ entries: [], truncated: false });
-            case WS_METHODS.projectsListIgnoredFiles:
-              return Effect.succeed({
-                files: [],
-                truncated: false,
-              } satisfies ProjectListIgnoredFilesResult);
-            case WS_METHODS.projectsSearchContents:
-              return Effect.succeed({ matches: [], truncated: false });
             case WS_METHODS.vcsListRefs:
               return Effect.tryPromise({
                 try: () => {
@@ -2717,23 +2795,8 @@ export function createKingsCodeRpcSessionLayer(
                 },
                 catch: (cause) => (cause instanceof Error ? cause : new Error(String(cause))),
               });
-            case WS_METHODS.pullRequestsList:
-              return Effect.succeed({
-                viewers: {},
-                providers: [],
-                entries: [],
-                errors: [],
-                truncated: false,
-                nextCursors: {},
-              } satisfies PullRequestListResult);
-            case WS_METHODS.serverDiscoverSourceControl:
-              // The daemon cannot discover hosts yet; an empty result keeps publish/clone disabled.
-              return Effect.succeed({
-                versionControlSystems: [],
-                sourceControlProviders: [],
-              } satisfies SourceControlDiscoveryResult);
             default:
-              return Effect.succeed({});
+              return answerUnsupportedRpc(method);
           }
         };
 

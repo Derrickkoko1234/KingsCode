@@ -7,6 +7,7 @@ import { m } from "../i18n/messages";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { sourceControlEnvironment } from "../state/sourceControl";
 import { toastManager } from "./ui/toast";
+import { KINGSCODE_SUPPORTS } from "../kingsCodeFeatures";
 
 /**
  * After a clone, suggests installing the forge app on the repository's owner when the server is
@@ -16,6 +17,7 @@ export async function suggestAppAccessForRemote(
   environmentId: EnvironmentId,
   remoteUrl: string,
 ): Promise<void> {
+  if (!KINGSCODE_SUPPORTS.t3Services) return;
   const target = appSignInTargetForRemote(remoteUrl);
   if (target === null) return;
   const result = await runAtomCommand(

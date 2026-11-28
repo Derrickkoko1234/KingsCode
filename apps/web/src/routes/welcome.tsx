@@ -8,6 +8,7 @@ import { NoProjectsHero } from "../components/NoProjectsHero";
 import { WelcomePage } from "../components/onboarding/WelcomePage";
 import { useNewThreadHandler } from "../hooks/useHandleNewThread";
 import { useEnvironments, usePrimaryEnvironmentId } from "../state/environments";
+import { KINGSCODE_SUPPORTS } from "../kingsCodeFeatures";
 
 const decodeEnvironmentId = Schema.decodeOption(EnvironmentId);
 
@@ -17,6 +18,7 @@ export const Route = createFileRoute("/welcome")({
     if (authGateState.status !== "authenticated" && authGateState.status !== "hosted-static") {
       throw redirect({ to: "/pair", replace: true });
     }
+    if (!KINGSCODE_SUPPORTS.welcomeSetup) throw redirect({ to: "/", replace: true });
   },
   component: WelcomeRouteView,
 });

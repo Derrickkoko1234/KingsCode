@@ -251,3 +251,114 @@ async fn idempotent_approval_and_startup_reconciliation() {
 
     db.close().await;
 }
+
+#[tokio::test]
+async fn thread_records_follow_the_latest_turn() {
+    let data_dir = ok_or_panic(tempfile::tempdir(), "tempdir");
+    let proj_dir = ok_or_panic(tempfile::tempdir(), "proj tempdir");
+    let db = ok_or_panic(CoreDb::open(data_dir.path()).await, "CoreDb::open");
+    let store = CoreStore::new(db.clone());
+
+    let project = ok_or_panic(
+        store
+            .add_project(ProjectAddParams {
+                id: None,
+                root_path: proj_dir.path().to_string_lossy().into_owned(),
+                name: None,
+                setup_script: None,
+            })
+            .await,
+        "add_project",
+    );
+    let thread = ok_or_panic(
+        store
+            .create_thread(
+                ThreadCreateParams {
+                    id: None,
+                    project_id: project.id.clone(),
+                    title: None,
+                    provider: None,
+                    provider_agent_id: None,
+                    model: None,
+                    workspace_mode: None,
+                },
+                "opencode",
+            )
+            .await,
+        "create_thread",
+    );
+    assert_eq!(thread.latest_turn_id, None);
+    assert_eq!(thread.latest_turn_status, None);
+
+    let mut global_rx = store.subscribe_global_threads();
+    let mut next_published_thread = || loop {
+        let item = ok_or_panic(global_rx.try_recv(), "published thread_updated");
+        if let DurableEvent::ThreadUpdated { thread } = item.event {
+            break thread;
+        }
+    };
+
+    for expected_turn_count in 1..=2 {
+        let turn = ok_or_panic(store.create_turn(&thread.id).await, "create_turn");
+        assert_eq!(turn.turn_index, expected_turn_count);
+        ok_or_panic(
+            store
+                .update_thread_status(&thread.id, ThreadStatus::Running, None)
+                .await,
+            "set running",
+        );
+        let running = next_published_thread();
+        assert_eq!(running.latest_turn_id.as_deref(), Some(turn.id.as_str()));
+        assert_eq!(running.latest_turn_status, Some(TurnStatus::Running));
+        assert_eq!(running.latest_turn_started_at_ms, Some(turn.started_at_ms));
+        assert_eq!(running.latest_turn_finished_at_ms, None);
+
+        ok_or_panic(
+            store
+                .finish_turn(&turn.id, TurnStatus::Completed, None, None, None)
+                .await,
+            "finish_turn",
+        );
+        ok_or_panic(
+            store
+                .update_thread_status(&thread.id, ThreadStatus::Idle, None)
+                .await,
+            "set idle",
+        );
+        let finished = next_published_thread();
+        assert_eq!(finished.latest_turn_id.as_deref(), Some(turn.id.as_str()));
+        assert_eq!(finished.latest_turn_status, Some(TurnStatus::Completed));
+        assert!(finished.latest_turn_finished_at_ms.is_some());
+
+        // One row per thread, however many turns it has.
+        let listed = ok_or_panic(store.list_threads(None, false).await, "list_threads");
+        assert_eq!(listed, vec![finished]);
+    }
+
+    db.close().await;
+}
+
+#[tokio::test]
+async fn ui_settings_blob_round_trips_and_overwrites() {
+    let data_dir = ok_or_panic(tempfile::tempdir(), "tempdir");
+    let db = ok_or_panic(CoreDb::open(data_dir.path()).await, "CoreDb::open");
+    let store = CoreStore::new(db.clone());
+
+    let initial = ok_or_panic(store.get_ui_settings().await, "get_ui_settings initial");
+    assert_eq!(initial, None);
+
+    let first = serde_json::json!({ "providerHealthRefreshInterval": 60000 });
+    ok_or_panic(store.set_ui_settings(&first).await, "set_ui_settings first");
+    let loaded = ok_or_panic(store.get_ui_settings().await, "get_ui_settings first");
+    assert_eq!(loaded, Some(first));
+
+    let second = serde_json::json!({ "providerHealthRefreshInterval": 120000 });
+    ok_or_panic(
+        store.set_ui_settings(&second).await,
+        "set_ui_settings second",
+    );
+    let reloaded = ok_or_panic(store.get_ui_settings().await, "get_ui_settings second");
+    assert_eq!(reloaded, Some(second));
+
+    db.close().await;
+}

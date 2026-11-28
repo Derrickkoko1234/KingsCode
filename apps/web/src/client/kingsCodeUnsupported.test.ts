@@ -1,0 +1,106 @@
+import { readFileSync } from "node:fs";
+import { describe, expect, it } from "vite-plus/test";
+import { ORCHESTRATION_V2_WS_METHODS, WS_METHODS, WsRpcGroup } from "@t3tools/contracts";
+import * as Effect from "effect/Effect";
+import * as RpcSchema from "effect/rpc/RpcSchema";
+import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
+
+import {
+  answerUnsupportedRpc,
+  EMPTY_RPC_VALUES,
+  IDLE_STREAM_RPC_METHODS,
+  UNAVAILABLE_RPC_FEATURES,
+  WIRED_RPC_METHODS,
+} from "./kingsCodeUnsupported";
+
+const METHOD_NAMESPACES = { WS_METHODS, ORCHESTRATION_V2_WS_METHODS };
+const ALL_METHODS: ReadonlyArray<string> = Object.values(METHOD_NAMESPACES).flatMap((methods) =>
+  Object.values(methods),
+);
+
+/** The schema one value of the method must match: the stream item for a subscription. */
+function valueSchema(method: string) {
+  const rpc = WsRpcGroup.requests.get(method);
+  if (rpc === undefined) throw new Error(`${method} has no RPC definition.`);
+  const schema = RpcSchema.isStreamSchema(rpc.successSchema)
+    ? rpc.successSchema.success
+    : rpc.successSchema;
+  return schema as Schema.Decoder<unknown>;
+}
+
+describe("KingsCode RPC classification", () => {
+  it("puts every contract method in exactly one table", () => {
+    const tables = [
+      WIRED_RPC_METHODS,
+      EMPTY_RPC_VALUES,
+      UNAVAILABLE_RPC_FEATURES,
+      IDLE_STREAM_RPC_METHODS,
+    ];
+    const misclassified = ALL_METHODS.filter(
+      (method) => tables.filter((table) => table.has(method)).length !== 1,
+    );
+    expect(misclassified).toEqual([]);
+    // No table keeps a method the contracts dropped.
+    expect(tables.reduce((total, table) => total + table.size, 0)).toBe(ALL_METHODS.length);
+  });
+
+  it("lists as wired exactly the methods the adapter handles", () => {
+    const source = readFileSync(new URL("./kingsCodeAdapter.ts", import.meta.url), "utf8");
+    const start = source.indexOf("const invokeRpcMethod");
+    const body = source.slice(start, source.indexOf("const protocolClient", start));
+    const handled = Array.from(
+      body.matchAll(/(?:case |method === )(WS_METHODS|ORCHESTRATION_V2_WS_METHODS)\.(\w+)/g),
+      ([, namespace, key]) =>
+        (METHOD_NAMESPACES as Record<string, Record<string, string>>)[namespace!]![key!]!,
+    );
+    expect(handled.toSorted()).toEqual([...WIRED_RPC_METHODS].toSorted());
+  });
+
+  it("only leaves streaming methods idle", () => {
+    for (const method of IDLE_STREAM_RPC_METHODS) {
+      const rpc = WsRpcGroup.requests.get(method)!;
+      expect(RpcSchema.isStreamSchema(rpc.successSchema), method).toBe(true);
+    }
+  });
+
+  it.each([...EMPTY_RPC_VALUES])("answers %s with a value its schema accepts", (method, value) => {
+    expect(() => Schema.decodeUnknownSync(valueSchema(method))(value)).not.toThrow();
+  });
+});
+
+describe("answerUnsupportedRpc", () => {
+  const failureMessage = (method: string) => {
+    const answer = answerUnsupportedRpc(method);
+    return Effect.runPromise(
+      Effect.flip(Effect.isEffect(answer) ? answer : Stream.runDrain(answer)),
+    ).then((error) => error.message);
+  };
+
+  it("fails actions with the feature's name, as an Effect or a Stream", async () => {
+    await expect(failureMessage(WS_METHODS.projectsWriteFile)).resolves.toBe(
+      "Saving project files isn't available in KingsCode yet.",
+    );
+    expect(Effect.isEffect(answerUnsupportedRpc(WS_METHODS.gitRunStackedAction))).toBe(false);
+    await expect(failureMessage(WS_METHODS.gitRunStackedAction)).resolves.toContain(
+      "isn't available in KingsCode yet.",
+    );
+  });
+
+  it("never reports success for a method it does not know", async () => {
+    await expect(failureMessage("future.method")).resolves.toBe(
+      "future.method isn't available in KingsCode yet.",
+    );
+  });
+
+  it("sends a subscription's empty item and stays open", async () => {
+    const answer = answerUnsupportedRpc(WS_METHODS.workflowsCounts) as Stream.Stream<unknown, Error>;
+    const outcome = await Effect.runPromise(
+      Stream.runCollect(Stream.take(answer, 2)).pipe(Effect.timeoutOption("20 millis")),
+    );
+    expect(outcome._tag).toBe("None");
+    await expect(Effect.runPromise(Stream.runCollect(Stream.take(answer, 1)))).resolves.toEqual([
+      { needsYou: 0, active: 0, total: 0 },
+    ]);
+  });
+});

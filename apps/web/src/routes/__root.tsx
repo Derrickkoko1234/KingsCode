@@ -64,6 +64,7 @@ import { readProject } from "../state/entities";
 import { getDesktopSnapShotBridge } from "../lib/desktopSnapShot";
 import { isChunkLoadError } from "../lib/chunkReloadGuard";
 import { shouldResumeSnapShotSetupOnStartup } from "../lib/snapShotSetupResume";
+import { KINGSCODE_SUPPORTS } from "../kingsCodeFeatures";
 
 export const Route = createRootRoute({
   beforeLoad: async ({ location }) => {
@@ -235,7 +236,11 @@ function RootRouteBranch() {
         </>
       ) : (
         <FirstRunGate
-          enabled={primaryEnvironmentAuthenticated && !isKingsCodeDaemonActive()}
+          enabled={
+            KINGSCODE_SUPPORTS.welcomeSetup &&
+            primaryEnvironmentAuthenticated &&
+            !isKingsCodeDaemonActive()
+          }
           hostedStatic={authGateState.status === "hosted-static"}
         >
           {appHosts}

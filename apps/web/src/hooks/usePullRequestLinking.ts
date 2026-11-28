@@ -21,6 +21,7 @@ import { appAtomRegistry } from "~/rpc/atomRegistry";
 import { environmentServerConfigsAtom } from "~/state/server";
 import { threadEnvironment } from "~/state/threads";
 import { useAtomCommand } from "~/state/use-atom-command";
+import { KINGSCODE_SUPPORTS } from "~/kingsCodeFeatures";
 
 // A primitive mode prevents unchanged status pushes from re-rendering every link.
 const linkModeAtom = Atom.family((environmentId: EnvironmentId | null) =>
@@ -34,7 +35,8 @@ const linkModeAtom = Atom.family((environmentId: EnvironmentId | null) =>
 );
 
 export function usePullRequestLinking(environmentId: EnvironmentId | null | undefined) {
-  const mode = useAtomValue(linkModeAtom(environmentId ?? null));
+  const environmentLinkMode = useAtomValue(linkModeAtom(environmentId ?? null));
+  const mode = KINGSCODE_SUPPORTS.pullRequests ? environmentLinkMode : "unsupported";
   const link = useAtomCommand(threadEnvironment.linkPullRequest, { reportFailure: false });
   const unlink = useAtomCommand(threadEnvironment.unlinkPullRequest, { reportFailure: false });
   const canLink = (url: string) =>

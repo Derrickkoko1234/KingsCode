@@ -300,6 +300,7 @@ import { IssueGlyph } from "~/components/issue/issuePresentation";
 import { useThreadRouteTarget } from "../hooks/useThreadRouteTarget";
 import { threadRecentUse } from "@t3tools/shared/paletteSearch";
 import { SharedTooltipTrigger } from "./ui/shared-tooltip";
+import { KINGSCODE_SUPPORTS } from "../kingsCodeFeatures";
 
 const EMPTY_BROWSE_ENTRIES: FilesystemBrowseResult["entries"] = [];
 const ADD_PROJECT_ENTRY_GROUP = "add-project";
@@ -1158,10 +1159,13 @@ function OpenCommandPaletteDialog(props: {
       });
     }
 
-    const orderedSources: ReadonlyArray<AddProjectRemoteSource> = [
-      "url",
-      ...sortAddProjectProviderSources(readinessBySource, offeredProvidersFor(environmentId)),
-    ];
+    // Every remote source clones through source control support.
+    const orderedSources: ReadonlyArray<AddProjectRemoteSource> = KINGSCODE_SUPPORTS.pullRequests
+      ? [
+          "url",
+          ...sortAddProjectProviderSources(readinessBySource, offeredProvidersFor(environmentId)),
+        ]
+      : [];
 
     for (const source of orderedSources) {
       const label = addProjectRemoteSourceLabel(source, messages);
@@ -1542,6 +1546,7 @@ function OpenCommandPaletteDialog(props: {
   }
 
   if (
+    KINGSCODE_SUPPORTS.pullRequests &&
     activeThread !== null &&
     threadPullRequestLinkMode(activeThreadServerConfig?.environment.capabilities) !== "unsupported"
   ) {
@@ -1715,7 +1720,10 @@ function OpenCommandPaletteDialog(props: {
 
   actionItems.push(themeEditorItem);
 
-  if (environments.some((environment) => environment.serverConfig !== null)) {
+  if (
+    KINGSCODE_SUPPORTS.pullRequests &&
+    environments.some((environment) => environment.serverConfig !== null)
+  ) {
     actionItems.push({
       kind: "action",
       value: "action:pull-requests",
@@ -1760,33 +1768,35 @@ function OpenCommandPaletteDialog(props: {
     });
   }
 
-  actionItems.push({
-    kind: "action",
-    value: "action:use-in-another-app",
-    searchTerms: [
-      "mcp",
-      "connector",
-      "another app",
-      "poke",
-      "claude",
-      "chatgpt",
-      "grok",
-      "muse",
-      "instinct",
-      "openclaw",
-      "hermes",
-    ],
-    title: gt("Use KingsCode in another app (MCP)"),
-    icon: <PlugIcon className={ITEM_ICON_CLASS} />,
-    run: async () => {
-      openUseInAnotherApp(
-        currentProjectEnvironmentId ??
-          (paletteRouteTarget?.kind === "server"
-            ? paletteRouteTarget.threadRef.environmentId
-            : null),
-      );
-    },
-  });
+  if (KINGSCODE_SUPPORTS.remoteAccess) {
+    actionItems.push({
+      kind: "action",
+      value: "action:use-in-another-app",
+      searchTerms: [
+        "mcp",
+        "connector",
+        "another app",
+        "poke",
+        "claude",
+        "chatgpt",
+        "grok",
+        "muse",
+        "instinct",
+        "openclaw",
+        "hermes",
+      ],
+      title: gt("Use KingsCode in another app (MCP)"),
+      icon: <PlugIcon className={ITEM_ICON_CLASS} />,
+      run: async () => {
+        openUseInAnotherApp(
+          currentProjectEnvironmentId ??
+            (paletteRouteTarget?.kind === "server"
+              ? paletteRouteTarget.threadRef.environmentId
+              : null),
+        );
+      },
+    });
+  }
 
   if (workflowsReachable) {
     actionItems.push({
@@ -1801,17 +1811,19 @@ function OpenCommandPaletteDialog(props: {
     });
   }
 
-  actionItems.push({
-    kind: "action",
-    value: "action:usage",
-    searchTerms: ["usage", "use", "tokens", "cost", "spend", "limits", "stats", "analytics"],
-    title: gt("Open usage"),
-    icon: <ChartNoAxesColumnIcon className={ITEM_ICON_CLASS} />,
-    shortcutCommand: "usage.open",
-    run: async () => {
-      await navigate({ to: "/usage" });
-    },
-  });
+  if (KINGSCODE_SUPPORTS.usage) {
+    actionItems.push({
+      kind: "action",
+      value: "action:usage",
+      searchTerms: ["usage", "use", "tokens", "cost", "spend", "limits", "stats", "analytics"],
+      title: gt("Open usage"),
+      icon: <ChartNoAxesColumnIcon className={ITEM_ICON_CLASS} />,
+      shortcutCommand: "usage.open",
+      run: async () => {
+        await navigate({ to: "/usage" });
+      },
+    });
+  }
 
   for (const direction of [1, -1] as const) {
     const title =

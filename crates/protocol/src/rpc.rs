@@ -27,6 +27,29 @@ pub struct SystemSettingsSetResult {
     pub settings: AppSettings,
 }
 
+/// UI-owned server settings (everything except the daemon-owned provider list), stored as an
+/// opaque JSON object. `settings` is `null` until the UI saves for the first time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemUiSettingsGetResult {
+    #[ts(type = "unknown")]
+    pub settings: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemUiSettingsSetParams {
+    #[ts(type = "unknown")]
+    pub settings: serde_json::Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemUiSettingsSetResult {
+    #[ts(type = "unknown")]
+    pub settings: serde_json::Value,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectListResult {

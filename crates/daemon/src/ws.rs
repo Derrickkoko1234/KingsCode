@@ -19,7 +19,8 @@ use kingscode_protocol::{
     ApprovalRespondResult, ClientFrame, PROTOCOL_VERSION, ProjectAddParams, ProjectAddResult,
     ProjectListResult, ProjectRemoveParams, ProjectRemoveResult, ProjectUpdateParams,
     ProjectUpdateResult, RpcError, ServerFrame, SystemSettingsGetResult, SystemSettingsSetParams,
-    SystemSettingsSetResult, ThreadArchiveParams, ThreadArchiveResult, ThreadCreateParams,
+    SystemSettingsSetResult, SystemUiSettingsGetResult, SystemUiSettingsSetParams,
+    SystemUiSettingsSetResult, ThreadArchiveParams, ThreadArchiveResult, ThreadCreateParams,
     ThreadCreateResult, ThreadDeleteParams, ThreadDeleteResult, ThreadGetParams, ThreadGetResult,
     ThreadListParams, ThreadListResult, ThreadRenameParams, ThreadRenameResult,
     ThreadSubscribeParams, ThreadUnsubscribeParams, ThreadUnsubscribeResult,
@@ -406,6 +407,24 @@ async fn dispatch_rpc(
             state.env_resolver.set_acp_agents(saved.acp_agents.clone());
             state.env_resolver.spawn_background_refresh();
             serialize_result(SystemSettingsSetResult { settings: saved })
+        }
+        "system.ui_settings_get" => {
+            let settings = match state.store.get_ui_settings().await {
+                Ok(s) => s,
+                Err(err) => return Err(map_core_error(err)),
+            };
+            serialize_result(SystemUiSettingsGetResult { settings })
+        }
+        "system.ui_settings_set" => {
+            let parsed: SystemUiSettingsSetParams = match parse_params(params) {
+                Ok(p) => p,
+                Err(e) => return Err(e),
+            };
+            let saved = match state.store.set_ui_settings(&parsed.settings).await {
+                Ok(s) => s,
+                Err(err) => return Err(map_core_error(err)),
+            };
+            serialize_result(SystemUiSettingsSetResult { settings: saved })
         }
         "project.list" => {
             let projects = match state.store.list_projects().await {

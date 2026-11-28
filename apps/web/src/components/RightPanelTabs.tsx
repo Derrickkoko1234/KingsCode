@@ -116,6 +116,7 @@ import { PullRequestGlyph } from "~/components/pullRequest/pullRequestIcons";
 import { observeResize } from "~/lib/observeResize";
 import { surfaceShortcutKey } from "~/lib/surfaceShortcutKey";
 import { SharedTooltipTrigger } from "~/components/ui/shared-tooltip";
+import { KINGSCODE_SUPPORTS } from "~/kingsCodeFeatures";
 
 export interface RightPanelTabsProps {
   mode: PreviewPanelMode;
@@ -329,6 +330,22 @@ function SurfaceMenuItem(props: {
   return <DisabledReasonTooltip reason={props.disabledReason} trigger={item} />;
 }
 
+/** Launcher entries KingsCode cannot back are left out rather than shown disabled. */
+function isSurfaceSupported(action: { readonly label: string }): boolean {
+  switch (action.label) {
+    case "Browser":
+    case "Device":
+      return KINGSCODE_SUPPORTS.preview;
+    case "Diff":
+      return KINGSCODE_SUPPORTS.git;
+    case "Pull request":
+    case "Linked items":
+      return KINGSCODE_SUPPORTS.pullRequests;
+    default:
+      return true;
+  }
+}
+
 function RightPanelEmptyState(props: {
   onAddBrowser: () => void;
   onAddBrowserInProfile: (profileId: string) => void;
@@ -427,7 +444,7 @@ function RightPanelEmptyState(props: {
           },
         ]
       : []),
-  ] as const;
+  ].filter(isSurfaceSupported);
 
   type SurfaceAction = (typeof actions)[number];
 
@@ -1226,7 +1243,7 @@ export function RightPanelTabs(props: RightPanelTabsProps) {
           },
         ]
       : []),
-  ] as const;
+  ].filter(isSurfaceSupported);
   const canAddSurface = addSurfaceActions.some((action) => action.available);
 
   if ((props.open === false || !canAddSurface) && addSurfaceMenuOpen) setAddSurfaceMenuOpen(false);

@@ -13,6 +13,7 @@ import * as Schema from "effect/Schema";
 import { decodeMsg, msg, useMessages } from "gt-react";
 import { TYPOGRAPHY_ADVANCED_STORAGE_KEY } from "../../appearanceFonts";
 import { writeLocalStorageValue } from "../../hooks/useLocalStorage";
+import { KINGSCODE_SUPPORTS } from "../../kingsCodeFeatures";
 import type { MessageResolver } from "../../i18n/messages";
 import { commandLabel } from "./KeybindingsSettings.logic";
 import type { ResolvedSettingsScope } from "./settingsScope";
@@ -102,7 +103,7 @@ export const SETTINGS_SECTION_LABELS: Readonly<Record<SettingsPath, string>> = {
   "/settings/general": msg("General"),
   "/settings/appearance": msg("Appearance"),
   "/settings/chat": msg("Chat"),
-  "/settings/diffs": msg("Diffs & pull requests"),
+  "/settings/diffs": KINGSCODE_SUPPORTS.pullRequests ? msg("Diffs & pull requests") : msg("Diffs"),
   "/settings/keybindings": msg("Keybindings"),
   "/settings/snap-shot": msg("SnapShots"),
   "/settings/providers": msg("Providers"),
@@ -182,11 +183,70 @@ const SETTINGS_NAV_GROUPS_WITHOUT_SECRETS = ALL_SETTINGS_NAV_GROUPS.map((group) 
   paths: group.paths.filter((path) => path !== "/settings/secrets"),
 }));
 
+/** Whether KingsCode can back this settings page; unsupported pages leave nav, search and routes. */
+export function isSettingsPathSupported(pathname: string): boolean {
+  switch (pathname) {
+    case "/settings/browser":
+    case "/settings/devices":
+      return KINGSCODE_SUPPORTS.preview;
+    case "/settings/scheduled-tasks":
+      return KINGSCODE_SUPPORTS.scheduledTasks;
+    case "/settings/source-control":
+      return KINGSCODE_SUPPORTS.pullRequests;
+    case "/settings/worktrees":
+      return KINGSCODE_SUPPORTS.worktrees;
+    case "/settings/connections":
+    case "/settings/access":
+      return KINGSCODE_SUPPORTS.remoteAccess;
+    default:
+      return true;
+  }
+}
+
+/** Rows on supported pages that only configure something KingsCode lacks, by the flag they need. */
+const FEATURE_SETTING_IDS: Readonly<
+  Partial<Record<keyof typeof KINGSCODE_SUPPORTS, ReadonlyArray<string>>>
+> = {
+  git: ["git-fetch-interval"],
+  worktrees: [
+    "new-threads",
+    "worktree-fast-checkout",
+    "project-repositories",
+    "storage-delete-now",
+    "storage-artifacts",
+  ],
+  pullRequests: [
+    "proactive-panels",
+    "ghq-clone-layout",
+    "auto-settle-merged-threads",
+    "keep-threads-with-pull-requests",
+    "pull-request-links-open-in-app",
+  ],
+  remoteAccess: ["guest-links", "linked-environments-beta", "mobile-app"],
+  workflows: ["workflows-beta", "workflow-skipped-runs"],
+  usage: ["snooze-limited-threads", "auto-resume-limited-threads", "usage-providers"],
+  preview: ["simlock-hosts"],
+  welcomeSetup: ["welcome-page"],
+};
+
+function isSettingSupported(item: SettingsSearchItem): boolean {
+  return (
+    isSettingsPathSupported(item.to) &&
+    Object.entries(FEATURE_SETTING_IDS).every(
+      ([feature, ids]) =>
+        KINGSCODE_SUPPORTS[feature as keyof typeof KINGSCODE_SUPPORTS] || !ids.includes(item.id),
+    )
+  );
+}
+
 /** Sidebar groups; Secrets shows only when some environment's server enables secret providers. */
 export function settingsNavGroups(hasSecretProvidersEnvironment: boolean) {
-  return hasSecretProvidersEnvironment
+  const groups = hasSecretProvidersEnvironment
     ? ALL_SETTINGS_NAV_GROUPS
     : SETTINGS_NAV_GROUPS_WITHOUT_SECRETS;
+  return groups
+    .map((group) => ({ ...group, paths: group.paths.filter(isSettingsPathSupported) }))
+    .filter((group) => group.paths.length > 0);
 }
 
 export function keybindingSearchAnchorId<Command extends KeybindingCommand>(command: Command) {
@@ -1704,6 +1764,7 @@ export function settingsForThisPlatform(
   const platform = typeof navigator === "undefined" ? "" : navigator.platform;
   return items.filter(
     (item) =>
+      isSettingSupported(item) &&
       (isElectron || item.desktopOnly !== true) &&
       (!item.releaseChannelOnly || isElectron || HOSTED_APP_CHANNEL !== null) &&
       (!item.macOnly || isMacPlatform(platform)) &&

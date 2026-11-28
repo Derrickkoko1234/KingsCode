@@ -15,6 +15,9 @@ import {
   type PreparedConnection,
 } from "@t3tools/client-runtime/connection";
 import { RpcSessionFactory } from "@t3tools/client-runtime/rpc";
+import { presentThreadShell } from "@t3tools/client-runtime/state/models";
+import { asLaunchingThread, isThreadWorking } from "@t3tools/client-runtime/state/thread-inbox";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -27,12 +30,14 @@ import type {
   Project,
   SystemInfo,
   SystemSettingsGetResult,
+  SystemUiSettingsGetResult,
   Thread,
   ThreadEventRecord,
   ThreadsSubscribeResult,
   Turn,
 } from "@kingscode/protocol";
 
+import { resolveSidebarRowStatus } from "../components/Sidebar.logic";
 import { parsePrimaryBearerTokenOption } from "../connection/platform";
 import type { GlobalThreadsCallbacks, KingsCodeDaemonClient } from "./daemonClient";
 import {
@@ -308,6 +313,9 @@ describe("kingsCodeAdapter", () => {
         if (method === "system.settings_get") {
           return { settings: sampleAppSettings() } satisfies SystemSettingsGetResult as T;
         }
+        if (method === "system.ui_settings_get") {
+          return { settings: null } satisfies SystemUiSettingsGetResult as T;
+        }
         if (method === "agent.probe") {
           const { agentId, refresh } = params as {
             readonly agentId: string;
@@ -453,6 +461,10 @@ describe("kingsCodeAdapter", () => {
       lastSeq: 0,
       createdAtMs: 1_700_000_000_000,
       updatedAtMs: 1_700_000_000_000,
+      latestTurnId: null,
+      latestTurnStatus: null,
+      latestTurnStartedAtMs: null,
+      latestTurnFinishedAtMs: null,
     };
     const mockClient = {
       ensureConnected: async () => undefined,
@@ -461,6 +473,9 @@ describe("kingsCodeAdapter", () => {
         if (method === "system.env_health") return sampleEnvHealth() as T;
         if (method === "system.settings_get") {
           return { settings: sampleAppSettings() } satisfies SystemSettingsGetResult as T;
+        }
+        if (method === "system.ui_settings_get") {
+          return { settings: null } satisfies SystemUiSettingsGetResult as T;
         }
         calls.push([method, params]);
         if (method === "thread.create") return { thread: createdThread } as T;
@@ -536,6 +551,9 @@ describe("kingsCodeAdapter", () => {
         if (method === "system.env_health") return sampleEnvHealth() as T;
         if (method === "system.settings_get") {
           return { settings: sampleAppSettings() } satisfies SystemSettingsGetResult as T;
+        }
+        if (method === "system.ui_settings_get") {
+          return { settings: null } satisfies SystemUiSettingsGetResult as T;
         }
         if (method === "turn.send") {
           sentTurns.push(params);
@@ -720,6 +738,10 @@ describe("kingsCodeAdapter", () => {
       lastSeq: 4,
       createdAtMs: 1_700_000_000_000,
       updatedAtMs: 1_700_000_010_000,
+      latestTurnId: null,
+      latestTurnStatus: null,
+      latestTurnStartedAtMs: null,
+      latestTurnFinishedAtMs: null,
     };
 
     const waitingShell = mapThreadToShell(baseThread, 1);
@@ -730,6 +752,80 @@ describe("kingsCodeAdapter", () => {
     const errorShell = mapThreadToShell({ ...baseThread, status: "error", archived: true });
     expect(errorShell.status).toBe("failed");
     expect(errorShell.archivedAt).not.toBeNull();
+  });
+
+  it("derives the sidebar state from the thread's latest turn", () => {
+    const newThread: Thread = {
+      id: "thread-1",
+      projectId: "proj-1",
+      title: "Turn state",
+      provider: "acp",
+      providerAgentId: "opencode",
+      model: null,
+      providerSessionId: null,
+      workspaceMode: "local",
+      branch: "main",
+      baseRef: null,
+      worktreePath: null,
+      status: "idle",
+      archived: false,
+      lastSeq: 0,
+      createdAtMs: 1_700_000_000_000,
+      updatedAtMs: 1_700_000_010_000,
+      latestTurnId: null,
+      latestTurnStatus: null,
+      latestTurnStartedAtMs: null,
+      latestTurnFinishedAtMs: null,
+    };
+    const present = (changes: Partial<Thread>) =>
+      asLaunchingThread(
+        presentThreadShell(
+          KINGSCODE_ENVIRONMENT_ID,
+          mapThreadToShell({ ...newThread, ...changes }),
+        ),
+      );
+    const turn = { latestTurnId: "turn-1", latestTurnStartedAtMs: 1_700_000_001_000 };
+    const finishedTurn = { ...turn, latestTurnFinishedAtMs: 1_700_000_009_000 };
+
+    const completed = present({ ...finishedTurn, latestTurnStatus: "completed" });
+    expect(completed.latestRun).toMatchObject({
+      runId: "turn-1",
+      status: "completed",
+      completedAt: "2023-11-14T22:13:29.000Z",
+    });
+    expect(completed.runtime?.activeRunId).toBeNull();
+    expect(completed.latestUserMessageAt).toBe("2023-11-14T22:13:21.000Z");
+    expect(resolveSidebarRowStatus(completed)).toBe("ready");
+    expect(isThreadWorking(completed)).toBe(false);
+
+    const running = present({ ...turn, status: "running", latestTurnStatus: "running" });
+    expect(running.runtime).toMatchObject({ status: "running", activeRunId: "turn-1" });
+    expect(running.latestRun?.completedAt).toBeNull();
+    expect(resolveSidebarRowStatus(running)).toBe("working");
+    expect(isThreadWorking(running)).toBe(true);
+
+    const awaitingApproval = present({
+      ...turn,
+      status: "waiting_approval",
+      latestTurnStatus: "running",
+    });
+    expect(awaitingApproval.runtime?.status).toBe("waiting");
+    expect(resolveSidebarRowStatus(awaitingApproval)).toBe("approval");
+
+    const interrupted = present({ ...finishedTurn, latestTurnStatus: "interrupted" });
+    expect(interrupted.latestRun?.status).toBe("interrupted");
+    expect(resolveSidebarRowStatus(interrupted)).toBe("ready");
+    expect(isThreadWorking(interrupted)).toBe(false);
+
+    const failed = present({ ...finishedTurn, status: "error", latestTurnStatus: "failed" });
+    expect(failed.latestRun?.status).toBe("failed");
+    expect(resolveSidebarRowStatus(failed)).toBe("failed");
+    expect(isThreadWorking(failed)).toBe(false);
+
+    // With no turn yet there is no run, so only a client's own launch reads as preparing.
+    const unsent = presentThreadShell(KINGSCODE_ENVIRONMENT_ID, mapThreadToShell(newThread));
+    expect(unsent.latestRun).toBeNull();
+    expect(unsent.runtime).toBeNull();
   });
 
   it("folds durable events, in-flight messages, live deltas, and bounded tool output into ThreadProjection", () => {
@@ -750,6 +846,10 @@ describe("kingsCodeAdapter", () => {
       lastSeq: 6,
       createdAtMs: 1_700_000_000_000,
       updatedAtMs: 1_700_000_020_000,
+      latestTurnId: null,
+      latestTurnStatus: null,
+      latestTurnStartedAtMs: null,
+      latestTurnFinishedAtMs: null,
     };
 
     const turns: Turn[] = [
@@ -773,6 +873,10 @@ describe("kingsCodeAdapter", () => {
         finishedAtMs: null,
       },
     ];
+
+    const unanswered = buildThreadProjection({ thread, turns, events: [] });
+    expect(unanswered.providerTurns).toHaveLength(0);
+    expect(unanswered.runs[0]?.activeAttemptId).toBeNull();
 
     const hugeOutput = Array.from({ length: 500 }, (_, i) => `line-${i}`).join("\n");
 
@@ -904,6 +1008,9 @@ describe("kingsCodeAdapter", () => {
     });
 
     expect(projection.runs).toHaveLength(1);
+    expect(projection.providerTurns).toMatchObject([
+      { runAttemptId: projection.runs[0]?.activeAttemptId, status: "running" },
+    ]);
     expect(projection.messages).toHaveLength(2);
     expect(projection.messages[1]?.text).toBe("Working on the fix...");
     expect(projection.messages[1]?.streaming).toBe(true);
@@ -941,6 +1048,9 @@ describe("kingsCodeAdapter", () => {
         }
         if (method === "system.settings_get") {
           return { settings: sampleAppSettings() } satisfies SystemSettingsGetResult as T;
+        }
+        if (method === "system.ui_settings_get") {
+          return { settings: null } satisfies SystemUiSettingsGetResult as T;
         }
         throw new Error(`Unexpected mock RPC method: ${method}`);
       },
@@ -999,6 +1109,10 @@ describe("kingsCodeAdapter", () => {
         if (method === "system.settings_get") {
           return { settings: sampleAppSettings() } satisfies SystemSettingsGetResult as T;
         }
+        if (method === "system.ui_settings_get") {
+          return { settings: null } satisfies SystemUiSettingsGetResult as T;
+        }
+        if (method === "system.ui_settings_set") return params as T;
         if (method === "system.settings_set") {
           const { settings } = params as { readonly settings: AppSettings };
           savedSettings.push(settings);
@@ -1056,6 +1170,159 @@ describe("kingsCodeAdapter", () => {
         "claudeAgent_2",
       );
     }
+  });
+
+  it("tells the user how to install a missing bundled agent, and keeps the generic reason for others", () => {
+    const missingAgentHealth = (command: string) => ({
+      name: command,
+      command,
+      found: false,
+      path: null,
+      version: null,
+      meetsMinimum: false,
+      error: `'${command}' was not found on PATH`,
+    });
+    const envHealth: EnvHealth = {
+      ...sampleEnvHealth(),
+      acpAgents: ["claude-agent-acp", "opencode", "my-agent"].map(missingAgentHealth),
+    };
+    const customAgent = {
+      id: "my-agent",
+      displayName: "My Agent",
+      command: "my-agent",
+      args: [],
+      defaultModel: null,
+      enabled: true,
+    };
+    const config = mapSystemToServerConfig(sampleSystemInfo(), envHealth, {
+      ...sampleAppSettings(),
+      acpAgents: [...sampleAppSettings().acpAgents, customAgent],
+    });
+    const messageFor = (displayName: string) =>
+      config.providers.find((provider) => provider.displayName === displayName)?.message;
+
+    expect(messageFor("Claude Code (ACP)")).toBe(
+      "Claude Code's ACP adapter isn't installed. Install it with `npm install -g @agentclientprotocol/claude-agent-acp`, then refresh.",
+    );
+    expect(messageFor("OpenCode (ACP)")).toBe(
+      "OpenCode isn't installed. Install it from https://opencode.ai, then refresh.",
+    );
+    expect(messageFor("My Agent")).toBe("'my-agent' was not found on PATH");
+  });
+
+  it("applies the UI settings saved on the daemon when the session connects", async () => {
+    const mockClient = {
+      ensureConnected: async () => undefined,
+      request: async <T>(method: string): Promise<T> => {
+        if (method === "system.info") return sampleSystemInfo() as T;
+        if (method === "system.env_health") return sampleEnvHealth() as T;
+        if (method === "system.settings_get") {
+          return { settings: sampleAppSettings() } satisfies SystemSettingsGetResult as T;
+        }
+        if (method === "system.ui_settings_get") {
+          // A stale providerInstances entry must not break the decode or override the agents.
+          return {
+            settings: {
+              fastWorktreeCheckout: true,
+              providerHealthRefreshInterval: 120_000,
+              providerInstances: "stale",
+            },
+          } satisfies SystemUiSettingsGetResult as T;
+        }
+        throw new Error(`Unexpected mock RPC method: ${method}`);
+      },
+    } as unknown as KingsCodeDaemonClient;
+
+    const settings = await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const factory = yield* RpcSessionFactory;
+          const session = yield* factory.connect(preparedKingsCodeConnection());
+          return yield* session.client[WS_METHODS.serverGetSettings]({});
+        }),
+      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+    );
+
+    expect(settings.fastWorktreeCheckout).toBe(true);
+    expect(Duration.toMillis(settings.providerHealthRefreshInterval)).toBe(120_000);
+    expect(Object.keys(settings.providerInstances).sort()).toEqual(["claudeAgent", "opencode"]);
+  });
+
+  it("saves UI server settings to the daemon without provider instances", async () => {
+    const savedBlobs: Array<unknown> = [];
+    const mockClient = {
+      ensureConnected: async () => undefined,
+      request: async <T>(method: string, params?: unknown): Promise<T> => {
+        if (method === "system.info") return sampleSystemInfo() as T;
+        if (method === "system.env_health") return sampleEnvHealth() as T;
+        if (method === "system.settings_get") {
+          return { settings: sampleAppSettings() } satisfies SystemSettingsGetResult as T;
+        }
+        if (method === "system.ui_settings_get") {
+          return { settings: null } satisfies SystemUiSettingsGetResult as T;
+        }
+        if (method === "system.ui_settings_set") {
+          const { settings } = params as { readonly settings: unknown };
+          savedBlobs.push(settings);
+          return { settings } as T;
+        }
+        throw new Error(`Unexpected mock RPC method: ${method}`);
+      },
+    } as unknown as KingsCodeDaemonClient;
+
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const factory = yield* RpcSessionFactory;
+          const session = yield* factory.connect(preparedKingsCodeConnection());
+          yield* session.client[WS_METHODS.serverUpdateSettings]({
+            patch: {
+              fastWorktreeCheckout: true,
+              providerHealthRefreshInterval: Duration.minutes(2),
+            },
+          });
+        }),
+      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+    );
+
+    expect(savedBlobs).toHaveLength(1);
+    expect(savedBlobs[0]).toMatchObject({
+      fastWorktreeCheckout: true,
+      providerHealthRefreshInterval: 120_000,
+    });
+    expect(savedBlobs[0]).not.toHaveProperty("providerInstances");
+  });
+
+  it("fails the settings update when the daemon cannot save the UI settings", async () => {
+    const mockClient = {
+      ensureConnected: async () => undefined,
+      request: async <T>(method: string): Promise<T> => {
+        if (method === "system.info") return sampleSystemInfo() as T;
+        if (method === "system.env_health") return sampleEnvHealth() as T;
+        if (method === "system.settings_get") {
+          return { settings: sampleAppSettings() } satisfies SystemSettingsGetResult as T;
+        }
+        if (method === "system.ui_settings_get") {
+          return { settings: null } satisfies SystemUiSettingsGetResult as T;
+        }
+        if (method === "system.ui_settings_set") throw new Error("database is locked");
+        throw new Error(`Unexpected mock RPC method: ${method}`);
+      },
+    } as unknown as KingsCodeDaemonClient;
+
+    const error = await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const factory = yield* RpcSessionFactory;
+          const session = yield* factory.connect(preparedKingsCodeConnection());
+          return yield* session.client[WS_METHODS.serverUpdateSettings]({
+            patch: { fastWorktreeCheckout: true },
+          }).pipe(Effect.flip);
+        }),
+      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+    );
+
+    expect(error).toMatchObject({ message: "database is locked" });
   });
 
   it("treats blank or nullish primary bearer tokens as absent Option.none()", () => {

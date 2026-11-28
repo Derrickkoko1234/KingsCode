@@ -1,4 +1,5 @@
 import { T, useMessages } from "gt-react";
+import { KINGSCODE_SUPPORTS } from "../../kingsCodeFeatures";
 import {
   getClientSettings,
   updateClientSettings,
@@ -11,7 +12,24 @@ import {
   RESET_THREAD_DETAILS_ITEMS,
   setThreadDetailsItem,
   THREAD_DETAILS_ITEMS,
+  type ThreadDetailsItemId,
 } from "./threadDetailsItems";
+
+/** Items whose card section KingsCode never shows, so they are not offered as choices. */
+function isItemSupported(id: ThreadDetailsItemId): boolean {
+  switch (id) {
+    case "branch":
+    case "gitActions":
+    case "changes":
+      return KINGSCODE_SUPPORTS.git;
+    case "automations":
+      return KINGSCODE_SUPPORTS.scheduledTasks;
+    case "usage":
+      return KINGSCODE_SUPPORTS.usage;
+    default:
+      return true;
+  }
+}
 
 /** Menu body that shows and hides thread details items. The card's context menu and Settings share it. */
 export function ThreadDetailsItemsMenuItems() {
@@ -23,7 +41,7 @@ export function ThreadDetailsItemsMenuItems() {
         <MenuGroupLabel>
           <T>Show in thread details</T>
         </MenuGroupLabel>
-        {THREAD_DETAILS_ITEMS.map((item) => (
+        {THREAD_DETAILS_ITEMS.filter((item) => isItemSupported(item.id)).map((item) => (
           <MenuCheckboxItem
             key={item.id}
             checked={visibility[item.id]}

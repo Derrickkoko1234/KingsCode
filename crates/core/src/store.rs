@@ -242,6 +242,24 @@ fn row_to_project(row: &SqliteRow) -> Result<Project, CoreError> {
     })
 }
 
+/// A `SELECT` of every column `row_to_thread` reads, joined to each thread's newest turn.
+/// `tail` continues the statement and refers to the thread as `t`.
+macro_rules! select_threads {
+    ($tail:literal) => {
+        concat!(
+            "SELECT t.id, t.project_id, t.title, t.provider, t.provider_agent_id, t.model, \
+             t.provider_session_id, t.workspace_mode, t.branch, t.base_ref, t.worktree_path, \
+             t.status, t.archived, t.last_seq, t.created_at_ms, t.updated_at_ms, \
+             turn.id AS latest_turn_id, turn.status AS latest_turn_status, \
+             turn.started_at_ms AS latest_turn_started_at_ms, \
+             turn.finished_at_ms AS latest_turn_finished_at_ms \
+             FROM threads AS t LEFT JOIN turns AS turn ON turn.thread_id = t.id \
+             AND turn.turn_index = (SELECT MAX(turn_index) FROM turns WHERE thread_id = t.id) ",
+            $tail
+        )
+    };
+}
+
 fn row_to_thread(row: &SqliteRow) -> Result<Thread, CoreError> {
     let provider_raw = match row_str(row, "provider") {
         Ok(v) => v,
@@ -257,6 +275,14 @@ fn row_to_thread(row: &SqliteRow) -> Result<Thread, CoreError> {
     };
     let archived_int = match row_i64(row, "archived") {
         Ok(v) => v,
+        Err(e) => return Err(e),
+    };
+    let latest_turn_status = match row_opt_str(row, "latest_turn_status") {
+        Ok(Some(raw)) => match parse_turn_status(&raw) {
+            Ok(v) => Some(v),
+            Err(e) => return Err(e),
+        },
+        Ok(None) => None,
         Err(e) => return Err(e),
     };
 
@@ -319,6 +345,19 @@ fn row_to_thread(row: &SqliteRow) -> Result<Thread, CoreError> {
             Err(e) => return Err(e),
         },
         updated_at_ms: match row_i64(row, "updated_at_ms") {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        },
+        latest_turn_id: match row_opt_str(row, "latest_turn_id") {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        },
+        latest_turn_status,
+        latest_turn_started_at_ms: match row_opt_i64(row, "latest_turn_started_at_ms") {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        },
+        latest_turn_finished_at_ms: match row_opt_i64(row, "latest_turn_finished_at_ms") {
             Ok(v) => v,
             Err(e) => return Err(e),
         },
@@ -798,40 +837,30 @@ impl CoreStore {
     ) -> Result<Vec<Thread>, CoreError> {
         let rows = match (project_id, include_archived) {
             (Some(pid), true) => {
-                sqlx::query(
-                    "SELECT id, project_id, title, provider, provider_agent_id, model, provider_session_id, \
-                     workspace_mode, branch, base_ref, worktree_path, status, archived, last_seq, created_at_ms, updated_at_ms \
-                     FROM threads WHERE project_id = ? ORDER BY updated_at_ms DESC",
-                )
+                sqlx::query(select_threads!(
+                    "WHERE t.project_id = ? ORDER BY t.updated_at_ms DESC"
+                ))
                 .bind(pid)
                 .fetch_all(self.db.reader())
                 .await
             }
             (Some(pid), false) => {
-                sqlx::query(
-                    "SELECT id, project_id, title, provider, provider_agent_id, model, provider_session_id, \
-                     workspace_mode, branch, base_ref, worktree_path, status, archived, last_seq, created_at_ms, updated_at_ms \
-                     FROM threads WHERE project_id = ? AND archived = 0 ORDER BY updated_at_ms DESC",
-                )
+                sqlx::query(select_threads!(
+                    "WHERE t.project_id = ? AND t.archived = 0 ORDER BY t.updated_at_ms DESC"
+                ))
                 .bind(pid)
                 .fetch_all(self.db.reader())
                 .await
             }
             (None, true) => {
-                sqlx::query(
-                    "SELECT id, project_id, title, provider, provider_agent_id, model, provider_session_id, \
-                     workspace_mode, branch, base_ref, worktree_path, status, archived, last_seq, created_at_ms, updated_at_ms \
-                     FROM threads ORDER BY updated_at_ms DESC",
-                )
-                .fetch_all(self.db.reader())
-                .await
+                sqlx::query(select_threads!("ORDER BY t.updated_at_ms DESC"))
+                    .fetch_all(self.db.reader())
+                    .await
             }
             (None, false) => {
-                sqlx::query(
-                    "SELECT id, project_id, title, provider, provider_agent_id, model, provider_session_id, \
-                     workspace_mode, branch, base_ref, worktree_path, status, archived, last_seq, created_at_ms, updated_at_ms \
-                     FROM threads WHERE archived = 0 ORDER BY updated_at_ms DESC",
-                )
+                sqlx::query(select_threads!(
+                    "WHERE t.archived = 0 ORDER BY t.updated_at_ms DESC"
+                ))
                 .fetch_all(self.db.reader())
                 .await
             }
@@ -853,14 +882,10 @@ impl CoreStore {
     }
 
     pub async fn get_thread(&self, thread_id: &str) -> Result<Thread, CoreError> {
-        let row_opt = match sqlx::query(
-            "SELECT id, project_id, title, provider, provider_agent_id, model, provider_session_id, \
-             workspace_mode, branch, base_ref, worktree_path, status, archived, last_seq, created_at_ms, updated_at_ms \
-             FROM threads WHERE id = ?",
-        )
-        .bind(thread_id)
-        .fetch_optional(self.db.reader())
-        .await
+        let row_opt = match sqlx::query(select_threads!("WHERE t.id = ?"))
+            .bind(thread_id)
+            .fetch_optional(self.db.reader())
+            .await
         {
             Ok(row) => row,
             Err(err) => return Err(db_err("get_thread", err)),
@@ -948,6 +973,10 @@ impl CoreStore {
             last_seq: 0,
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
+            latest_turn_id: None,
+            latest_turn_status: None,
+            latest_turn_started_at_ms: None,
+            latest_turn_finished_at_ms: None,
         };
 
         self.bus.publish_global(DurableEvent::ThreadUpdated {
@@ -1618,6 +1647,53 @@ impl CoreStore {
         .await
         {
             return Err(db_err("set_settings", err));
+        }
+        Ok(settings.clone())
+    }
+
+    /// Loads the UI's non-provider server settings blob, or `None` before the first save.
+    pub async fn get_ui_settings(&self) -> Result<Option<serde_json::Value>, CoreError> {
+        let row_opt =
+            match sqlx::query("SELECT value_json FROM settings WHERE key = 'ui_server_settings'")
+                .fetch_optional(self.db.reader())
+                .await
+            {
+                Ok(row) => row,
+                Err(err) => return Err(db_err("get_ui_settings", err)),
+            };
+
+        let Some(row) = row_opt else {
+            return Ok(None);
+        };
+        let raw = match row_str(&row, "value_json") {
+            Ok(val) => val,
+            Err(err) => return Err(err),
+        };
+        match serde_json::from_str::<serde_json::Value>(&raw) {
+            Ok(settings) => Ok(Some(settings)),
+            Err(err) => Err(CoreError::Serialization(format!(
+                "decode ui_server_settings: {err}"
+            ))),
+        }
+    }
+
+    /// Replaces the UI's non-provider server settings blob. `Value`'s `Display` output is
+    /// always valid JSON, so encoding cannot fail.
+    pub async fn set_ui_settings(
+        &self,
+        settings: &serde_json::Value,
+    ) -> Result<serde_json::Value, CoreError> {
+        let now_ms = now_epoch_ms();
+        if let Err(err) = sqlx::query(
+            "INSERT INTO settings (key, value_json, updated_at_ms) VALUES ('ui_server_settings', ?, ?) \
+             ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at_ms = excluded.updated_at_ms",
+        )
+        .bind(settings.to_string())
+        .bind(now_ms)
+        .execute(self.db.writer())
+        .await
+        {
+            return Err(db_err("set_ui_settings", err));
         }
         Ok(settings.clone())
     }

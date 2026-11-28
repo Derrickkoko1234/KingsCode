@@ -22,6 +22,11 @@ import {
   type SettingsSearchItem,
 } from "./settingsSearch";
 
+// Covers inherited behaviour that KingsCode switches off, so every feature is on here.
+vi.mock("../../kingsCodeFeatures", () => ({
+  KINGSCODE_SUPPORTS: new Proxy({}, { get: () => true }),
+}));
+
 const ITEMS: ReadonlyArray<SettingsSearchItem> = [
   {
     id: "word-wrap",

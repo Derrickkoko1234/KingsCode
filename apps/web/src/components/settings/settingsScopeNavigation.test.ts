@@ -6,12 +6,17 @@ import {
   createRouter,
   redirect,
 } from "@tanstack/react-router";
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 
 import { resolveSettingsScope } from "./settingsScope";
 import { retainSettingsScope, validateSettingsRouteSearch } from "./settingsScopeNavigation";
 
 import { validateScheduledTasksSearch } from "./scheduledTasksSettings.logic";
+
+// Covers inherited behaviour that KingsCode switches off, so every feature is on here.
+vi.mock("../../kingsCodeFeatures", () => ({
+  KINGSCODE_SUPPORTS: new Proxy({}, { get: () => true }),
+}));
 
 const checkoutSearch = {
   project: "repository:t3code",

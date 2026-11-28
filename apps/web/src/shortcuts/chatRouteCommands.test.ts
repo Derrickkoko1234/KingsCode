@@ -16,6 +16,11 @@ import type { Project } from "../types";
 import { installChatRouteCommands } from "./chatRouteCommands";
 import * as dispatcher from "./dispatcher";
 
+// Covers inherited behaviour that KingsCode switches off, so every feature is on here.
+vi.mock("../kingsCodeFeatures", () => ({
+  KINGSCODE_SUPPORTS: new Proxy({}, { get: () => true }),
+}));
+
 function project(id: string): Project {
   return {
     id: ProjectId.make(id),

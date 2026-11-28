@@ -31,6 +31,7 @@ import {
 } from "./useScopedSettings";
 import { useOptionalSettingsScope, useSettingsScope } from "./SettingsScopeContext";
 import { firstManagedDenial, usePrimaryManagedPolicy } from "~/state/managedPolicy";
+import { KINGSCODE_SUPPORTS } from "../../kingsCodeFeatures";
 
 /** Features still settling in. */
 export function LabsSettingsPanel() {
@@ -39,14 +40,22 @@ export function LabsSettingsPanel() {
     <SettingsPageContainer>
       <SettingsSection id="beta" title={gt("Beta")}>
         <BoringSidebarRow />
-        {/* Clerk is only mounted when this build has T3 Connect. */}
-        {hasCloudPublicConfig() ? <GuestLinksRowWithSignIn /> : <GuestLinksRow />}
-        <LinkedEnvironmentsRow />
-        <WorkflowsRow />
-        <WorkflowSkippedRunsRow />
+        {KINGSCODE_SUPPORTS.remoteAccess ? (
+          <>
+            {/* Clerk is only mounted when this build has T3 Connect. */}
+            {hasCloudPublicConfig() ? <GuestLinksRowWithSignIn /> : <GuestLinksRow />}
+            <LinkedEnvironmentsRow />
+          </>
+        ) : null}
+        {KINGSCODE_SUPPORTS.workflows ? (
+          <>
+            <WorkflowsRow />
+            <WorkflowSkippedRunsRow />
+          </>
+        ) : null}
         <PromptSuggestionsRow />
-        <SimlockHostsRow />
-        <FastWorktreeCheckoutRow />
+        {KINGSCODE_SUPPORTS.preview ? <SimlockHostsRow /> : null}
+        {KINGSCODE_SUPPORTS.worktrees ? <FastWorktreeCheckoutRow /> : null}
         <AgentFeedbackRow />
       </SettingsSection>
     </SettingsPageContainer>

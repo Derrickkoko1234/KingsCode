@@ -33,6 +33,7 @@ import { useThreadSelectionStore } from "../threadSelectionStore";
 import { resolveThreadRouteTarget } from "../threadRoutes";
 import { useUiStateStore } from "../uiStateStore";
 import { type CommandHandler, registerCommands } from "./dispatcher";
+import { KINGSCODE_SUPPORTS } from "../kingsCodeFeatures";
 
 const CHAT_ROUTE_ID = "/_chat";
 
@@ -136,8 +137,45 @@ export function installChatRouteCommands(router: AnyRouter): () => void {
       previewCommand(action)(event);
     };
 
+  // Left unregistered, the keys keep their browser meaning.
+  const previewCommands: Parameters<typeof registerCommands>[0] = KINGSCODE_SUPPORTS.preview
+    ? {
+        "preview.toggle": (event) => {
+          claim(event);
+          const threadRef = readRouteThreadRef();
+          if (!threadRef || (!canOperatePreview(threadRef.environmentId) && !readPreviewOpen())) {
+            return;
+          }
+          if (!isPreviewAvailableFor(threadRef.environmentId)) {
+            toastManager.add(
+              stackedThreadToast({
+                type: "info",
+                title: m(msg("Preview is desktop-only")),
+                description: m(msg("Open KingsCode in the desktop app to use the in-app preview.")),
+              }),
+            );
+            return;
+          }
+          dispatchPreviewAction("toggle-panel");
+        },
+        "preview.refresh": previewCommand("refresh"),
+        "preview.focusUrl": previewCommand("focus-url"),
+        "preview.zoomIn": zoomCommand("zoom-in"),
+        "preview.zoomOut": zoomCommand("zoom-out"),
+        "preview.resetZoom": zoomCommand("reset-zoom"),
+        // Unclaimed, the browser's own find runs when no thread handles panel find.
+        "preview.find": (event) => {
+          const environmentId = readRouteEnvironmentId();
+          if (!environmentId || !canOperatePreview(environmentId)) return false;
+          claim(event);
+          dispatchPreviewAction("find");
+        },
+      }
+    : {};
+
   return registerCommands(
     {
+      ...previewCommands,
       "chat.newLocal": startNewLocal,
       "chat.newWithoutProject": (event) => {
         const { activeThread, activeDraftThread } = readThreadContext();
@@ -162,36 +200,6 @@ export function installChatRouteCommands(router: AnyRouter): () => void {
           return;
         }
         startNewLocal(event);
-      },
-      "preview.toggle": (event) => {
-        claim(event);
-        const threadRef = readRouteThreadRef();
-        if (!threadRef || (!canOperatePreview(threadRef.environmentId) && !readPreviewOpen())) {
-          return;
-        }
-        if (!isPreviewAvailableFor(threadRef.environmentId)) {
-          toastManager.add(
-            stackedThreadToast({
-              type: "info",
-              title: m(msg("Preview is desktop-only")),
-              description: m(msg("Open KingsCode in the desktop app to use the in-app preview.")),
-            }),
-          );
-          return;
-        }
-        dispatchPreviewAction("toggle-panel");
-      },
-      "preview.refresh": previewCommand("refresh"),
-      "preview.focusUrl": previewCommand("focus-url"),
-      "preview.zoomIn": zoomCommand("zoom-in"),
-      "preview.zoomOut": zoomCommand("zoom-out"),
-      "preview.resetZoom": zoomCommand("reset-zoom"),
-      // Unclaimed, the browser's own find runs when no thread handles panel find.
-      "preview.find": (event) => {
-        const environmentId = readRouteEnvironmentId();
-        if (!environmentId || !canOperatePreview(environmentId)) return false;
-        claim(event);
-        dispatchPreviewAction("find");
       },
     },
     {

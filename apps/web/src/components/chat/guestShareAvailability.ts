@@ -4,6 +4,7 @@ import { Atom } from "effect/reactivity";
 
 import { environmentPresentations } from "~/state/presentation";
 import { serverEnvironment } from "~/state/server";
+import { KINGSCODE_SUPPORTS } from "~/kingsCodeFeatures";
 
 /**
  * Whether this environment offers "Share with guest": the user may create links there, and its
@@ -14,6 +15,7 @@ export const canShareWithGuestAtom = Atom.family((environmentId: EnvironmentId) 
   Atom.make((get) => {
     const serverConfig = get(environmentPresentations.serverConfigsAtom).get(environmentId);
     return (
+      KINGSCODE_SUPPORTS.remoteAccess &&
       get(serverEnvironment.createGuestShare.permissionAtom(environmentId)) &&
       serverConfig?.settings.guestSharingEnabled === true &&
       managedCapabilityDenial(serverConfig.managedPolicy, "connect") === undefined

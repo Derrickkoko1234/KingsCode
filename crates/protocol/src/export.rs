@@ -17,7 +17,8 @@ use crate::{
     PendingApproval, PlanEntry, Project, ProjectAddParams, ProjectAddResult, ProjectListResult,
     ProjectRemoveParams, ProjectRemoveResult, ProjectUpdateParams, ProjectUpdateResult,
     ProviderKind, RpcError, ServerFrame, SystemInfo, SystemSettingsGetResult,
-    SystemSettingsSetParams, SystemSettingsSetResult, Thread, ThreadArchiveParams,
+    SystemSettingsSetParams, SystemSettingsSetResult, SystemUiSettingsGetResult,
+    SystemUiSettingsSetParams, SystemUiSettingsSetResult, Thread, ThreadArchiveParams,
     ThreadArchiveResult, ThreadCreateParams, ThreadCreateResult, ThreadDeleteParams,
     ThreadDeleteResult, ThreadEventRecord, ThreadGetParams, ThreadGetResult, ThreadListParams,
     ThreadListResult, ThreadRenameParams, ThreadRenameResult, ThreadStatus, ThreadSubscribeParams,
@@ -90,7 +91,7 @@ pub fn export_typescript_bindings(package_src_dir: &Path) -> Result<(), String> 
     }
 
     type ExporterFn = fn(&Path) -> Result<(), String>;
-    let exporters: [ExporterFn; 75] = [
+    let exporters: [ExporterFn; 78] = [
         export_one::<DaemonBootstrap>,
         export_one::<RpcError>,
         export_one::<ClientFrame>,
@@ -120,6 +121,9 @@ pub fn export_typescript_bindings(package_src_dir: &Path) -> Result<(), String> 
         export_one::<SystemSettingsGetResult>,
         export_one::<SystemSettingsSetParams>,
         export_one::<SystemSettingsSetResult>,
+        export_one::<SystemUiSettingsGetResult>,
+        export_one::<SystemUiSettingsSetParams>,
+        export_one::<SystemUiSettingsSetResult>,
         export_one::<ProjectListResult>,
         export_one::<ProjectAddParams>,
         export_one::<ProjectAddResult>,

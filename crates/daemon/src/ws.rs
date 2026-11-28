@@ -10,23 +10,29 @@ use std::time::Duration;
 use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::response::Response;
+use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
 use kingscode_agents::AgentError;
 use kingscode_core::{CoreError, ThreadBroadcastItem};
 use kingscode_protocol::{
     AgentInstallParams, AgentInstallResult, AgentLoginIdParams, AgentLoginInputParams,
     AgentLoginResult, AgentLoginStartParams, AgentLogoutParams, AgentProbeParams, AgentProbeResult,
-    ApprovalRespondParams, ApprovalRespondResult, ClientFrame, PROTOCOL_VERSION, ProjectAddParams,
-    ProjectAddResult, ProjectListResult, ProjectRemoveParams, ProjectRemoveResult,
-    ProjectUpdateParams, ProjectUpdateResult, RpcError, ServerFrame, SystemSettingsGetResult,
-    SystemSettingsSetParams, SystemSettingsSetResult, SystemUiSettingsGetResult,
-    SystemUiSettingsSetParams, SystemUiSettingsSetResult, ThreadArchiveParams, ThreadArchiveResult,
-    ThreadCreateParams, ThreadCreateResult, ThreadDeleteParams, ThreadDeleteResult,
-    ThreadGetParams, ThreadGetResult, ThreadListParams, ThreadListResult, ThreadRenameParams,
-    ThreadRenameResult, ThreadSubscribeParams, ThreadUnsubscribeParams, ThreadUnsubscribeResult,
-    ThreadsSubscribeResult, TurnInterruptParams, TurnInterruptResult, TurnSendParams,
-    TurnSendResult,
+    ApprovalRespondParams, ApprovalRespondResult, AttachmentCreateAssetUrlParams,
+    AttachmentCreateAssetUrlResult, AttachmentCreateUploadParams, AttachmentCreateUploadResult,
+    AttachmentDeleteParams, AttachmentDeleteResult, AttachmentPersistInlineParams,
+    AttachmentPersistInlineResult, AttachmentRef, BlobReadParams, BlobReadResult, ClientFrame,
+    PROTOCOL_VERSION, ProjectAddParams, ProjectAddResult, ProjectListResult, ProjectRemoveParams,
+    ProjectRemoveResult, ProjectUpdateParams, ProjectUpdateResult, RpcError, ServerFrame,
+    SystemSettingsGetResult, SystemSettingsSetParams, SystemSettingsSetResult,
+    SystemUiSettingsGetResult, SystemUiSettingsSetParams, SystemUiSettingsSetResult,
+    ThreadArchiveParams, ThreadArchiveResult, ThreadCreateParams, ThreadCreateResult,
+    ThreadDeleteParams, ThreadDeleteResult, ThreadGetParams, ThreadGetResult, ThreadListParams,
+    ThreadListResult, ThreadRenameParams, ThreadRenameResult, ThreadSubscribeParams,
+    ThreadUnsubscribeParams, ThreadUnsubscribeResult, ThreadUpdateModelParams,
+    ThreadUpdateModelResult, ThreadsSubscribeResult, TurnInterruptParams, TurnInterruptResult,
+    TurnSendParams, TurnSendResult, WorkspaceMode,
 };
+use uuid::Uuid;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -37,6 +43,8 @@ use tracing::{debug, warn};
 use crate::DaemonState;
 
 const MAX_WS_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_BLOB_READ_RPC_BYTES: usize = 2 * 1024 * 1024;
+const MAX_TOTAL_IMAGE_BYTES_PER_TURN: usize = 80 * 1024 * 1024;
 
 pub async fn ws_upgrade_handler(
     ws: WebSocketUpgrade,
@@ -66,7 +74,7 @@ fn serialize_result<T: Serialize>(value: T) -> Result<Value, RpcError> {
     }
 }
 
-fn map_core_error(err: CoreError) -> RpcError {
+pub(crate) fn map_core_error(err: CoreError) -> RpcError {
     let code = match err {
         CoreError::NotFound(_) => "not_found",
         CoreError::InvalidInput(_) => "invalid_params",
@@ -83,6 +91,7 @@ fn map_agent_error(err: AgentError) -> RpcError {
     let code = match err {
         AgentError::Core(core_err) => return map_core_error(core_err),
         AgentError::ThreadBusy => "thread_busy",
+        AgentError::LocalWorkspaceBusy(_) => "local_workspace_busy",
         AgentError::ShuttingDown => "shutting_down",
         AgentError::ActorUnavailable
         | AgentError::InvalidState(_)
@@ -95,8 +104,53 @@ fn map_agent_error(err: AgentError) -> RpcError {
     }
 }
 
-async fn send_frame(out_tx: &mpsc::Sender<ServerFrame>, frame: ServerFrame) {
-    let _ = out_tx.send(frame).await;
+pub(crate) enum WsOutbound {
+    Text(Box<ServerFrame>),
+    Binary(Vec<u8>),
+}
+
+impl WsOutbound {
+    pub(crate) fn text(frame: ServerFrame) -> Self {
+        Self::Text(Box::new(frame))
+    }
+}
+
+/// Encodes `[1][pty_id_len][pty_id_utf8][payload]` for binary WS PTY frames.
+pub(crate) fn encode_pty_binary_frame(pty_id: &str, payload: &[u8]) -> Option<Vec<u8>> {
+    let id_bytes = pty_id.as_bytes();
+    let Ok(id_len) = u8::try_from(id_bytes.len()) else {
+        return None;
+    };
+    let mut frame = Vec::with_capacity(2 + id_bytes.len() + payload.len());
+    frame.push(1u8);
+    frame.push(id_len);
+    frame.extend_from_slice(id_bytes);
+    frame.extend_from_slice(payload);
+    Some(frame)
+}
+
+fn decode_pty_binary_frame(bytes: &[u8]) -> Option<(&str, &[u8])> {
+    if bytes.first().copied() != Some(1u8) {
+        return None;
+    }
+    let Some(&len_byte) = bytes.get(1) else {
+        return None;
+    };
+    let id_end = 2usize.saturating_add(usize::from(len_byte));
+    let Some(id_bytes) = bytes.get(2..id_end) else {
+        return None;
+    };
+    let Ok(pty_id) = std::str::from_utf8(id_bytes) else {
+        return None;
+    };
+    let Some(payload) = bytes.get(id_end..) else {
+        return None;
+    };
+    Some((pty_id, payload))
+}
+
+async fn send_frame(out_tx: &mpsc::Sender<WsOutbound>, frame: ServerFrame) {
+    let _ = out_tx.send(WsOutbound::text(frame)).await;
 }
 
 fn response_frame(id: String, response: Result<Value, RpcError>) -> ServerFrame {
@@ -133,7 +187,7 @@ fn spawn_thread_forwarder(
     thread_id: String,
     mut live_rx: broadcast::Receiver<ThreadBroadcastItem>,
     mut last_replayed_seq: i64,
-    out_tx: mpsc::Sender<ServerFrame>,
+    out_tx: mpsc::Sender<WsOutbound>,
 ) -> JoinHandle<()> {
     let topic = format!("thread:{thread_id}");
     tokio::spawn(async move {
@@ -145,11 +199,11 @@ fn spawn_thread_forwarder(
                     }
                     last_replayed_seq = record.seq;
                     if out_tx
-                        .send(ServerFrame::Event {
+                        .send(WsOutbound::text(ServerFrame::Event {
                             topic: topic.clone(),
                             seq: record.seq,
                             event: record.event,
-                        })
+                        }))
                         .await
                         .is_err()
                     {
@@ -158,10 +212,10 @@ fn spawn_thread_forwarder(
                 }
                 Ok(ThreadBroadcastItem::Delta(delta)) => {
                     if out_tx
-                        .send(ServerFrame::Delta {
+                        .send(WsOutbound::text(ServerFrame::Delta {
                             topic: topic.clone(),
                             delta,
-                        })
+                        }))
                         .await
                         .is_err()
                     {
@@ -175,12 +229,12 @@ fn spawn_thread_forwarder(
                         "thread subscriber lagged; requesting resync"
                     );
                     let _ = out_tx
-                        .send(ServerFrame::ResyncRequired {
+                        .send(WsOutbound::text(ServerFrame::ResyncRequired {
                             thread_id: thread_id.clone(),
                             reason: format!(
                                 "Broadcast channel lagged by {skipped} messages; re-subscribe required"
                             ),
-                        })
+                        }))
                         .await;
                     break;
                 }
@@ -192,18 +246,18 @@ fn spawn_thread_forwarder(
 
 fn spawn_global_forwarder(
     mut rx: broadcast::Receiver<kingscode_core::GlobalBroadcastItem>,
-    out_tx: mpsc::Sender<ServerFrame>,
+    out_tx: mpsc::Sender<WsOutbound>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         loop {
             match rx.recv().await {
                 Ok(item) => {
                     if out_tx
-                        .send(ServerFrame::Event {
+                        .send(WsOutbound::text(ServerFrame::Event {
                             topic: "threads".to_string(),
                             seq: item.seq,
                             event: item.event,
-                        })
+                        }))
                         .await
                         .is_err()
                     {
@@ -217,9 +271,19 @@ fn spawn_global_forwarder(
     })
 }
 
-struct ConnectionSubscriptions {
-    thread_tasks: HashMap<String, JoinHandle<()>>,
-    global_task: Option<JoinHandle<()>>,
+pub(crate) struct PtySubHandles {
+    pub(crate) is_attached: bool,
+    pub(crate) output_task: JoinHandle<()>,
+    pub(crate) event_task: JoinHandle<()>,
+}
+
+pub(crate) struct ConnectionSubscriptions {
+    pub(crate) thread_tasks: HashMap<String, JoinHandle<()>>,
+    pub(crate) global_task: Option<JoinHandle<()>>,
+    pub(crate) git_tasks: HashMap<String, (String, JoinHandle<()>)>,
+    pub(crate) setup_tasks: HashMap<String, JoinHandle<()>>,
+    pub(crate) pty_subs: HashMap<(String, u64), PtySubHandles>,
+    pub(crate) pty_metadata_task: Option<JoinHandle<()>>,
 }
 
 impl ConnectionSubscriptions {
@@ -227,14 +291,35 @@ impl ConnectionSubscriptions {
         Self {
             thread_tasks: HashMap::new(),
             global_task: None,
+            git_tasks: HashMap::new(),
+            setup_tasks: HashMap::new(),
+            pty_subs: HashMap::new(),
+            pty_metadata_task: None,
         }
     }
 
-    fn clear_all(&mut self) {
+    fn clear_all(&mut self, state: &DaemonState) {
         for (_, handle) in self.thread_tasks.drain() {
             handle.abort();
         }
         if let Some(handle) = self.global_task.take() {
+            handle.abort();
+        }
+        for (_, (watch_key, handle)) in self.git_tasks.drain() {
+            handle.abort();
+            state.workspace_watcher.unwatch(&watch_key);
+        }
+        for (_, handle) in self.setup_tasks.drain() {
+            handle.abort();
+        }
+        for ((pty_id, subscriber_id), sub) in self.pty_subs.drain() {
+            sub.output_task.abort();
+            sub.event_task.abort();
+            state
+                .pty_manager
+                .detach(&pty_id, subscriber_id, sub.is_attached);
+        }
+        if let Some(handle) = self.pty_metadata_task.take() {
             handle.abort();
         }
     }
@@ -289,13 +374,19 @@ async fn handle_ws_connection(socket: WebSocket, state: Arc<DaemonState>) {
         return;
     }
 
-    let (out_tx, mut out_rx) = mpsc::channel::<ServerFrame>(1024);
+    let (out_tx, mut out_rx) = mpsc::channel::<WsOutbound>(1024);
     let writer_task = tokio::spawn(async move {
-        while let Some(frame) = out_rx.recv().await {
-            let Ok(text) = serde_json::to_string(&frame) else {
-                continue;
+        while let Some(item) = out_rx.recv().await {
+            let msg = match item {
+                WsOutbound::Text(frame) => {
+                    let Ok(text) = serde_json::to_string(&frame) else {
+                        continue;
+                    };
+                    Message::Text(text.into())
+                }
+                WsOutbound::Binary(bytes) => Message::Binary(bytes.into()),
             };
-            if ws_sink.send(Message::Text(text.into())).await.is_err() {
+            if ws_sink.send(msg).await.is_err() {
                 break;
             }
         }
@@ -352,11 +443,17 @@ async fn handle_ws_connection(socket: WebSocket, state: Arc<DaemonState>) {
                 }
             }
             Message::Close(_) => break,
-            Message::Ping(_) | Message::Pong(_) | Message::Binary(_) => continue,
+            Message::Binary(bytes) => {
+                if let Some((pty_id, payload)) = decode_pty_binary_frame(&bytes) {
+                    let _ = state.pty_manager.write_bytes(pty_id, payload.to_vec());
+                }
+                continue;
+            }
+            Message::Ping(_) | Message::Pong(_) => continue,
         }
     }
 
-    subs.clear_all();
+    subs.clear_all(&state);
     drop(out_tx);
     let _ = writer_task.await;
 }
@@ -365,7 +462,7 @@ async fn dispatch_rpc(
     state: &Arc<DaemonState>,
     method: &str,
     params: Value,
-    out_tx: &mpsc::Sender<ServerFrame>,
+    out_tx: &mpsc::Sender<WsOutbound>,
     subs: &mut ConnectionSubscriptions,
 ) -> Result<Value, RpcError> {
     if state.shutting_down.load(Ordering::SeqCst) {
@@ -494,7 +591,7 @@ async fn dispatch_rpc(
             serialize_result(ThreadListResult { threads })
         }
         "thread.create" => {
-            let parsed: ThreadCreateParams = match parse_params(params) {
+            let mut parsed: ThreadCreateParams = match parse_params(params) {
                 Ok(p) => p,
                 Err(e) => return Err(e),
             };
@@ -502,6 +599,11 @@ async fn dispatch_rpc(
                 Ok(s) => s,
                 Err(err) => return Err(map_core_error(err)),
             };
+            let (proj_opt, wt_tid_opt) =
+                match crate::git_rpc::prepare_worktree_for_thread(state, &mut parsed).await {
+                    Ok(pair) => pair,
+                    Err(e) => return Err(e),
+                };
             let thread = match state
                 .store
                 .create_thread(parsed, &settings.default_agent_id)
@@ -510,6 +612,16 @@ async fn dispatch_rpc(
                 Ok(t) => t,
                 Err(err) => return Err(map_core_error(err)),
             };
+            if let (Some(project), Some(tid)) = (proj_opt, wt_tid_opt) {
+                crate::git_rpc::maybe_start_worktree_setup(
+                    state,
+                    project,
+                    tid,
+                    thread.worktree_path.clone(),
+                    thread.branch.clone(),
+                    thread.base_ref.clone(),
+                );
+            }
             serialize_result(ThreadCreateResult { thread })
         }
         "thread.get" => {
@@ -554,6 +666,25 @@ async fn dispatch_rpc(
             };
             serialize_result(ThreadRenameResult { thread })
         }
+        "thread.update_model" => {
+            let parsed: ThreadUpdateModelParams = match parse_params(params) {
+                Ok(p) => p,
+                Err(e) => return Err(e),
+            };
+            let thread = match state
+                .store
+                .update_thread_model_selection(
+                    &parsed.thread_id,
+                    parsed.model.as_deref(),
+                    parsed.provider_agent_id.as_deref(),
+                )
+                .await
+            {
+                Ok(t) => t,
+                Err(err) => return Err(map_core_error(err)),
+            };
+            serialize_result(ThreadUpdateModelResult { thread })
+        }
         "thread.archive" => {
             let parsed: ThreadArchiveParams = match parse_params(params) {
                 Ok(p) => p,
@@ -575,12 +706,57 @@ async fn dispatch_rpc(
                 Err(e) => return Err(e),
             };
             let _ = state.agent_manager.interrupt_turn(&parsed.thread_id).await;
+            let pre_delete = if parsed.delete_worktree == Some(true) {
+                match state.store.get_thread(&parsed.thread_id).await {
+                    Ok(t) => state
+                        .store
+                        .get_project(&t.project_id)
+                        .await
+                        .ok()
+                        .map(|p| (t, p)),
+                    Err(_) => None,
+                }
+            } else {
+                None
+            };
             let deleted = match state.store.delete_thread(&parsed.thread_id).await {
                 Ok(d) => d,
                 Err(err) => return Err(map_core_error(err)),
             };
             if let Some(handle) = subs.thread_tasks.remove(&parsed.thread_id) {
                 handle.abort();
+            }
+            let _ = state
+                .pty_manager
+                .close_for_thread(&parsed.thread_id, None)
+                .await;
+            if deleted
+                && let Some((thread, project)) = pre_delete
+                && thread.workspace_mode == WorkspaceMode::Worktree
+                && let Some(ref wt_path) = thread.worktree_path
+                && let Ok(occupants) = state.store.list_worktree_thread_ids(wt_path).await
+                && occupants.is_empty()
+            {
+                let env_map = state.env_resolver.current_env();
+                let branch_to_del = if parsed.delete_branch == Some(true) {
+                    thread.branch.as_deref()
+                } else {
+                    None
+                };
+                if let Err(err) = kingscode_git::worktree::remove_worktree(
+                    &state.git_runner,
+                    std::path::Path::new(&project.root_path),
+                    &env_map,
+                    wt_path,
+                    Some(&thread.id),
+                    true,
+                    branch_to_del,
+                    parsed.force_delete_branch == Some(true),
+                )
+                .await
+                {
+                    return Err(crate::git_rpc::map_git_error(err));
+                }
             }
             serialize_result(ThreadDeleteResult { deleted })
         }
@@ -714,6 +890,323 @@ async fn dispatch_rpc(
             })
         }
         other if other.starts_with("agent.") => dispatch_agent_rpc(state, other, params).await,
+        "blob.read" => {
+            let parsed: BlobReadParams = match parse_params(params) {
+                Ok(p) => p,
+                Err(e) => return Err(e),
+            };
+            let offset = match parsed.offset {
+                Some(n) => n,
+                None => 0,
+            };
+            let requested_limit = match parsed.limit {
+                Some(val) => match usize::try_from(val) {
+                    Ok(n) => n,
+                    Err(_) => MAX_BLOB_READ_RPC_BYTES,
+                },
+                None => MAX_BLOB_READ_RPC_BYTES,
+            };
+            let limit = requested_limit.clamp(1, MAX_BLOB_READ_RPC_BYTES);
+            let (record, bytes) = match state.store.read_blob_range(&parsed.blob_id, offset, limit).await {
+                Ok(res) => res,
+                Err(err) => return Err(map_core_error(err)),
+            };
+            let total = match u64::try_from(record.size_bytes.max(0)) {
+                Ok(n) => n,
+                Err(_) => 0,
+            };
+            let read_len = match u64::try_from(bytes.len()) {
+                Ok(n) => n,
+                Err(_) => 0,
+            };
+            let truncated = offset.saturating_add(read_len) < total;
+            let data_base64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+            serialize_result(BlobReadResult {
+                blob_id: record.id,
+                mime_type: record.mime_type,
+                total_bytes: record.size_bytes,
+                offset,
+                data_base64,
+                truncated,
+            })
+        }
+        "attachment.create_upload" => {
+            let parsed: AttachmentCreateUploadParams = match parse_params(params) {
+                Ok(p) => p,
+                Err(e) => return Err(e),
+            };
+            let trimmed_name = parsed.name.trim();
+            let trimmed_mime = parsed.mime_type.trim();
+            if trimmed_name.is_empty()
+                || trimmed_name.len() > 255
+                || trimmed_mime.is_empty()
+                || trimmed_mime.len() > 100
+                || parsed.size_bytes == 0
+            {
+                return Err(RpcError {
+                    code: "invalid_params".to_string(),
+                    message: "Invalid attachment metadata".to_string(),
+                });
+            }
+            let max_bytes = if parsed.attachment_type == "file" {
+                crate::http::MAX_FILE_ATTACHMENT_BYTES
+            } else {
+                if !crate::http::is_supported_image_mime(trimmed_mime) {
+                    return Err(RpcError {
+                        code: "invalid_params".to_string(),
+                        message: format!("Unsupported image MIME type '{trimmed_mime}'"),
+                    });
+                }
+                crate::http::MAX_IMAGE_ATTACHMENT_BYTES
+            };
+            let size_usize = match usize::try_from(parsed.size_bytes) {
+                Ok(n) => n,
+                Err(_) => usize::MAX,
+            };
+            if size_usize > max_bytes {
+                return Err(RpcError {
+                    code: "invalid_params".to_string(),
+                    message: format!("Attachment exceeds {max_bytes} byte limit"),
+                });
+            }
+
+            let token = match crate::http::mint_random_token() {
+                Ok(t) => t,
+                Err(msg) => {
+                    return Err(RpcError {
+                        code: "internal_error".to_string(),
+                        message: msg,
+                    });
+                }
+            };
+            let attachment_id = Uuid::new_v4().to_string();
+            let now_ms = crate::http::now_epoch_ms();
+            let expires_at_ms = now_ms.saturating_add(crate::http::CAPABILITY_TOKEN_TTL_MS);
+            {
+                let mut guard = state.upload_tokens.lock();
+                guard.retain(|_, item| item.expires_at_ms >= now_ms);
+                guard.insert(
+                    token.clone(),
+                    crate::http::PendingUploadToken {
+                        attachment_id: attachment_id.clone(),
+                        name: trimmed_name.to_string(),
+                        mime_type: trimmed_mime.to_string(),
+                        max_bytes,
+                        expires_at_ms,
+                    },
+                );
+            }
+            serialize_result(AttachmentCreateUploadResult {
+                attachment_id,
+                relative_url: format!("/api/attachments/upload/{token}"),
+                expires_at_ms,
+            })
+        }
+        "attachment.delete" => {
+            let parsed: AttachmentDeleteParams = match parse_params(params) {
+                Ok(p) => p,
+                Err(e) => return Err(e),
+            };
+            let deleted = match state.store.delete_blob(&parsed.attachment_id).await {
+                Ok(d) => d,
+                Err(err) => return Err(map_core_error(err)),
+            };
+            serialize_result(AttachmentDeleteResult { deleted })
+        }
+        "attachment.persist_inline" => {
+            let parsed: AttachmentPersistInlineParams = match parse_params(params) {
+                Ok(p) => p,
+                Err(e) => return Err(e),
+            };
+            if let Err(err) = state.store.get_thread(&parsed.thread_id).await {
+                return Err(map_core_error(err));
+            }
+            let mut total_image_bytes: usize = 0;
+            let mut persisted = Vec::with_capacity(parsed.attachments.len());
+            for item in parsed.attachments {
+                let b64_payload = match item.data_base64.split_once(";base64,") {
+                    Some((_, rest)) => rest.trim(),
+                    None => item.data_base64.trim(),
+                };
+                let decoded = match base64::engine::general_purpose::STANDARD.decode(b64_payload) {
+                    Ok(bytes) => bytes,
+                    Err(err) => {
+                        return Err(RpcError {
+                            code: "invalid_params".to_string(),
+                            message: format!("Invalid inline attachment base64 payload: {err}"),
+                        });
+                    }
+                };
+                let max_bytes = if item.attachment_type == "file" {
+                    crate::http::MAX_FILE_ATTACHMENT_BYTES
+                } else {
+                    crate::http::MAX_IMAGE_ATTACHMENT_BYTES
+                };
+                if decoded.is_empty() || decoded.len() > max_bytes {
+                    return Err(RpcError {
+                        code: "invalid_params".to_string(),
+                        message: format!(
+                            "Inline attachment '{}' size {} out of range",
+                            item.name,
+                            decoded.len()
+                        ),
+                    });
+                }
+                if item.attachment_type != "file" {
+                    total_image_bytes = total_image_bytes.saturating_add(decoded.len());
+                    if total_image_bytes > MAX_TOTAL_IMAGE_BYTES_PER_TURN {
+                        return Err(RpcError {
+                            code: "invalid_params".to_string(),
+                            message: "Total inline images exceed 80 MiB limit".to_string(),
+                        });
+                    }
+                }
+                let att_id = match item.id {
+                    Some(ref raw) if !raw.trim().is_empty() => raw.trim().to_string(),
+                    _ => Uuid::new_v4().to_string(),
+                };
+                let record = match state
+                    .store
+                    .store_blob_with_id(
+                        &att_id,
+                        Some(&parsed.thread_id),
+                        "attachment",
+                        item.mime_type.trim(),
+                        &decoded,
+                    )
+                    .await
+                {
+                    Ok(rec) => rec,
+                    Err(err) => return Err(map_core_error(err)),
+                };
+                let abs_path = state
+                    .store
+                    .blob_abs_path(&record)
+                    .ok()
+                    .map(|p| p.to_string_lossy().into_owned());
+                let size_bytes = match u64::try_from(record.size_bytes.max(0)) {
+                    Ok(n) => n,
+                    Err(_) => 0,
+                };
+                persisted.push(AttachmentRef {
+                    id: record.id,
+                    name: item.name.trim().to_string(),
+                    mime_type: record.mime_type,
+                    size_bytes,
+                    path: abs_path,
+                });
+            }
+            serialize_result(AttachmentPersistInlineResult {
+                attachments: persisted,
+            })
+        }
+        "attachment.create_asset_url" => {
+            let parsed: AttachmentCreateAssetUrlParams = match parse_params(params) {
+                Ok(p) => p,
+                Err(e) => return Err(e),
+            };
+            let (target, default_name, source_path) = if let Some(blob_id) = parsed
+                .attachment_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let record = match state.store.get_blob(blob_id).await {
+                    Ok(rec) => rec,
+                    Err(err) => return Err(map_core_error(err)),
+                };
+                (
+                    crate::http::AssetTarget::Blob { blob_id: record.id },
+                    "attachment.bin".to_string(),
+                    None,
+                )
+            } else if let (Some(cwd), Some(path)) = (
+                parsed.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                parsed.path.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+            ) {
+                let cwd_owned = cwd.to_string();
+                let path_owned = path.to_string();
+                let validate_res = tokio::task::spawn_blocking(move || {
+                    kingscode_git::workspace_fs::read_asset_file_bytes(&cwd_owned, &path_owned)
+                })
+                .await;
+                let (abs_path, _, _) = match validate_res {
+                    Ok(Ok(res)) => res,
+                    Ok(Err(err)) => return Err(crate::git_rpc::map_git_error(err)),
+                    Err(err) => {
+                        return Err(RpcError {
+                            code: "internal_error".to_string(),
+                            message: format!("asset check failed: {err}"),
+                        });
+                    }
+                };
+                let fallback_name = match abs_path.file_name().and_then(|n| n.to_str()) {
+                    Some(n) if !n.is_empty() => n.to_string(),
+                    _ => "asset.bin".to_string(),
+                };
+                (
+                    crate::http::AssetTarget::WorkspaceFile {
+                        cwd: cwd.to_string(),
+                        path: path.to_string(),
+                    },
+                    fallback_name,
+                    Some(abs_path.to_string_lossy().into_owned()),
+                )
+            } else {
+                return Err(RpcError {
+                    code: "invalid_params".to_string(),
+                    message: "attachmentId or (cwd and path) is required for asset URL creation"
+                        .to_string(),
+                });
+            };
+
+            let raw_name = match parsed.file_name.as_deref() {
+                Some(name) if !name.trim().is_empty() => name,
+                _ => default_name.as_str(),
+            };
+            let safe_name = crate::http::sanitize_url_filename(raw_name);
+            let token = match crate::http::mint_random_token() {
+                Ok(t) => t,
+                Err(msg) => {
+                    return Err(RpcError {
+                        code: "internal_error".to_string(),
+                        message: msg,
+                    });
+                }
+            };
+            let now_ms = crate::http::now_epoch_ms();
+            let expires_at_ms = now_ms.saturating_add(crate::http::CAPABILITY_TOKEN_TTL_MS);
+            {
+                let mut guard = state.asset_tokens.lock();
+                guard.retain(|_, item| item.expires_at_ms >= now_ms);
+                guard.insert(
+                    token.clone(),
+                    crate::http::AssetAccessToken {
+                        target,
+                        file_name: raw_name.trim().to_string(),
+                        mime_type: parsed.mime_type,
+                        disposition: parsed.disposition,
+                        expires_at_ms,
+                    },
+                );
+            }
+            serialize_result(AttachmentCreateAssetUrlResult {
+                relative_url: format!("/api/assets/{token}/{safe_name}"),
+                expires_at_ms,
+                source_path,
+            })
+        }
+        other if other.starts_with("pty.") => {
+            crate::pty_rpc::dispatch_pty_rpc(state, other, params, out_tx, subs).await
+        }
+        other
+            if other == "thread.worktree_occupants"
+                || other.starts_with("workspace.")
+                || other.starts_with("git.")
+                || other.starts_with("worktree.") =>
+        {
+            crate::git_rpc::dispatch_workspace_or_git_rpc(state, other, params, out_tx, subs).await
+        }
         other => Err(unknown_method(other)),
     }
 }

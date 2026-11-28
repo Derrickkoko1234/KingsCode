@@ -180,6 +180,34 @@ function isInteractiveOrNoDragElement(target: EventTarget | null, dragRegion: El
   return false;
 }
 
+export function isWindowCloseShortcut(
+  event: Pick<KeyboardEvent, "metaKey" | "ctrlKey" | "altKey" | "shiftKey" | "key">,
+): boolean {
+  return (
+    (event.metaKey || event.ctrlKey) &&
+    !event.altKey &&
+    !event.shiftKey &&
+    event.key.toLowerCase() === "w"
+  );
+}
+
+/**
+ * Keeps Cmd/Ctrl+W from closing the Tauri desktop window when no inner panel shortcut consumes it.
+ */
+export function installWindowCloseShortcutGuard(
+  target: Pick<Window, "addEventListener" | "removeEventListener"> = window,
+): () => void {
+  const onKeyDown = (event: KeyboardEvent) => {
+    if (isWindowCloseShortcut(event)) {
+      event.preventDefault();
+    }
+  };
+  target.addEventListener("keydown", onKeyDown);
+  return () => {
+    target.removeEventListener("keydown", onKeyDown);
+  };
+}
+
 function installTitlebarDragSupport(platform: "darwin" | "win32" | "linux"): void {
   if (platform === "darwin") {
     // Match upstream Electron preload reservation for macOS traffic lights.
@@ -258,6 +286,7 @@ export async function installTauriDesktopBridge(): Promise<void> {
 
   const platform = detectElectronStylePlatform();
   installTitlebarDragSupport(platform);
+  installWindowCloseShortcutGuard();
 
   const disabledUpdateState = createDisabledUpdateState();
   const stageLabel = import.meta.env.DEV ? "Dev" : "Beta";

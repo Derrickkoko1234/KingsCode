@@ -81,6 +81,9 @@ export class KingsCodeDaemonClient {
   private readonly pendingRpcs = new Map<string, PendingRpc>();
   private readonly threadSubs = new Map<string, ActiveThreadSubscription>();
   private readonly globalSubs = new Set<GlobalSubscriptionEntry>();
+  private readonly topicListeners = new Map<string, Set<(payload: unknown) => void>>();
+  private readonly ptyBinaryListeners = new Map<string, Set<(bytes: Uint8Array) => void>>();
+  private readonly earlyPtyBuffers = new Map<string, Array<Uint8Array>>();
   private reconnectAttempt = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private disposed = false;
@@ -200,6 +203,70 @@ export class KingsCodeDaemonClient {
     };
   }
 
+  subscribeTopic(topic: string, listener: (payload: unknown) => void): () => void {
+    let listeners = this.topicListeners.get(topic);
+    if (!listeners) {
+      listeners = new Set();
+      this.topicListeners.set(topic, listeners);
+    }
+    listeners.add(listener);
+    return () => {
+      const current = this.topicListeners.get(topic);
+      if (!current) {
+        return;
+      }
+      current.delete(listener);
+      if (current.size === 0) {
+        this.topicListeners.delete(topic);
+      }
+    };
+  }
+
+  subscribePtyBinary(ptyId: string, listener: (bytes: Uint8Array) => void): () => void {
+    let listeners = this.ptyBinaryListeners.get(ptyId);
+    if (!listeners) {
+      listeners = new Set();
+      this.ptyBinaryListeners.set(ptyId, listeners);
+    }
+    listeners.add(listener);
+
+    const early = this.earlyPtyBuffers.get(ptyId);
+    if (early && early.length > 0) {
+      this.earlyPtyBuffers.delete(ptyId);
+      for (const chunk of early) {
+        listener(chunk);
+      }
+    }
+
+    return () => {
+      const current = this.ptyBinaryListeners.get(ptyId);
+      if (!current) {
+        return;
+      }
+      current.delete(listener);
+      if (current.size === 0) {
+        this.ptyBinaryListeners.delete(ptyId);
+      }
+    };
+  }
+
+  sendPtyBinary(ptyId: string, payload: Uint8Array): boolean {
+    if (this.connectionState !== "connected" || this.socket?.readyState !== WebSocket.OPEN) {
+      return false;
+    }
+    const idBytes = new TextEncoder().encode(ptyId);
+    if (idBytes.byteLength > 255) {
+      return false;
+    }
+    const frame = new Uint8Array(2 + idBytes.byteLength + payload.byteLength);
+    frame[0] = 1;
+    frame[1] = idBytes.byteLength;
+    frame.set(idBytes, 2);
+    frame.set(payload, 2 + idBytes.byteLength);
+    this.socket.send(frame.buffer);
+    return true;
+  }
+
   dispose(): void {
     this.disposed = true;
     if (this.reconnectTimer !== null) {
@@ -211,6 +278,9 @@ export class KingsCodeDaemonClient {
     }
     this.threadSubs.clear();
     this.globalSubs.clear();
+    this.topicListeners.clear();
+    this.ptyBinaryListeners.clear();
+    this.earlyPtyBuffers.clear();
     this.rejectAllPending(new Error("Daemon client disposed"));
     this.socket?.close();
     this.socket = null;
@@ -232,6 +302,7 @@ export class KingsCodeDaemonClient {
     return new Promise<void>((resolve, reject) => {
       let settled = false;
       const ws = new WebSocket(bootstrap.wsUrl);
+      ws.binaryType = "arraybuffer";
       const authTimeout = globalThis.setTimeout(() => {
         if (!settled) {
           settled = true;
@@ -256,6 +327,29 @@ export class KingsCodeDaemonClient {
       });
 
       ws.addEventListener("message", (event) => {
+        if (event.data instanceof ArrayBuffer) {
+          const buf = new Uint8Array(event.data);
+          if (buf.byteLength >= 2 && buf[0] === 1) {
+            const idLen = buf[1] ?? 0;
+            if (buf.byteLength >= 2 + idLen) {
+              const ptyId = new TextDecoder().decode(buf.subarray(2, 2 + idLen));
+              const payload = buf.subarray(2 + idLen);
+              const listeners = this.ptyBinaryListeners.get(ptyId);
+              if (listeners && listeners.size > 0) {
+                for (const listener of listeners) {
+                  listener(payload);
+                }
+              } else {
+                const queued = this.earlyPtyBuffers.get(ptyId) ?? [];
+                if (queued.length < 32) {
+                  queued.push(payload);
+                  this.earlyPtyBuffers.set(ptyId, queued);
+                }
+              }
+            }
+          }
+          return;
+        }
         if (typeof event.data !== "string") {
           return;
         }
@@ -390,6 +484,16 @@ export class KingsCodeDaemonClient {
           const threadId = frame.topic.slice("thread:".length);
           const sub = this.threadSubs.get(threadId);
           sub?.batcher.push(frame.delta);
+        }
+        return;
+      }
+
+      case "topic_event": {
+        const listeners = this.topicListeners.get(frame.topic);
+        if (listeners) {
+          for (const cb of listeners) {
+            cb(frame.payload);
+          }
         }
         return;
       }

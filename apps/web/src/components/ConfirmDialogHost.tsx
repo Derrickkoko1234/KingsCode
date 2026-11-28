@@ -5,6 +5,7 @@ import {
   completeConfirmDialogClose,
   readConfirmDialogState,
   respondToConfirmDialog,
+  setConfirmDialogCheckbox,
   subscribeConfirmDialogHost,
 } from "../confirmDialog";
 import {
@@ -18,6 +19,7 @@ import {
   AlertDialogTitle,
 } from "./ui/alert-dialog";
 import { Button } from "./ui/button";
+import { Checkbox } from "./ui/checkbox";
 import type { MessageResolver } from "../i18n/messages";
 
 type ConfirmationCopy = {
@@ -67,6 +69,7 @@ export function ConfirmDialogHost() {
   const copy = resolveConfirmDialogCopy(state.status === "idle" ? "" : state.message, m);
   const confirmVariant = state.status === "idle" ? "default" : state.variant;
   const focusConfirm = state.status !== "idle" && state.initialFocus === "confirm";
+  const checkbox = state.status === "idle" ? undefined : state.checkbox;
   const onCancel = () => respondToConfirmDialog(false);
   const onConfirm = () => respondToConfirmDialog(true);
 
@@ -89,6 +92,21 @@ export function ConfirmDialogHost() {
             </AlertDialogDescription>
           ) : null}
         </AlertDialogHeader>
+        {checkbox ? (
+          <label className="mt-3 flex cursor-pointer items-start gap-2.5 rounded-md border border-border/70 bg-muted/30 px-3 py-2.5 text-sm select-none">
+            <Checkbox
+              checked={checkbox.checked}
+              className="mt-0.5"
+              onCheckedChange={(checked) => setConfirmDialogCheckbox(Boolean(checked))}
+            />
+            <span className="flex flex-col gap-0.5">
+              <span className="font-medium text-foreground">{checkbox.label}</span>
+              {checkbox.description ? (
+                <span className="text-xs text-muted-foreground">{checkbox.description}</span>
+              ) : null}
+            </span>
+          </label>
+        ) : null}
         <AlertDialogFooter>
           <AlertDialogClose render={<Button variant="outline" />}>
             <T>Cancel</T>

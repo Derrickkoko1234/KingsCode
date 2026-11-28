@@ -403,6 +403,17 @@ impl AgentManager {
         {
             return Err(AgentError::ThreadBusy);
         }
+        if thread.workspace_mode == kingscode_protocol::WorkspaceMode::Local {
+            match self
+                .store
+                .has_other_active_local_thread(&thread.project_id, thread_id)
+                .await
+            {
+                Ok(Some(other_id)) => return Err(AgentError::LocalWorkspaceBusy(other_id)),
+                Ok(None) => {}
+                Err(err) => return Err(AgentError::Core(err)),
+            }
+        }
 
         let project = match self.store.get_project(&thread.project_id).await {
             Ok(p) => p,
@@ -418,6 +429,33 @@ impl AgentManager {
             Some(ref path) => PathBuf::from(path),
             None => PathBuf::from(&project.root_path),
         };
+        if thread.workspace_mode == kingscode_protocol::WorkspaceMode::Worktree && !cwd.exists() {
+            return Err(AgentError::InvalidState(format!(
+                "Worktree directory is missing: {}",
+                cwd.display()
+            )));
+        }
+
+        let mut resolved_attachments = Vec::with_capacity(attachments.len());
+        for mut att in attachments {
+            if !att.id.trim().is_empty() {
+                match self.store.bind_blob_to_thread(&att.id, thread_id).await {
+                    Ok(rec) => {
+                        att.mime_type = rec.mime_type.clone();
+                        att.size_bytes = match u64::try_from(rec.size_bytes.max(0)) {
+                            Ok(n) => n,
+                            Err(_) => 0,
+                        };
+                        if let Ok(abs_path) = self.store.blob_abs_path(&rec) {
+                            att.path = Some(abs_path.to_string_lossy().into_owned());
+                        }
+                    }
+                    Err(CoreError::NotFound(_)) => {}
+                    Err(err) => return Err(AgentError::Core(err)),
+                }
+            }
+            resolved_attachments.push(att);
+        }
 
         if let Some(ref model_id) = model {
             let _ = self
@@ -466,7 +504,7 @@ impl AgentManager {
                     turn_id: turn.id.clone(),
                     message_id: user_message_id(message_id),
                     text: text.clone(),
-                    attachments: attachments.clone(),
+                    attachments: resolved_attachments.clone(),
                 },
             )
             .await
@@ -475,18 +513,23 @@ impl AgentManager {
         }
 
         let existing_tx = self.sessions.lock().get(thread_id).cloned();
-        let cmd_msg = SessionCommand::SendPrompt {
+        let mut cmd_opt = Some(SessionCommand::SendPrompt {
             turn_id: turn.id.clone(),
-            text: text.clone(),
-            attachments: attachments.clone(),
-            model: model.clone(),
-            config_values: config_values.clone(),
-        };
+            text,
+            attachments: resolved_attachments,
+            model,
+            config_values,
+        });
 
         if let Some(tx) = existing_tx
-            && tx.send(cmd_msg).await.is_ok()
+            && let Some(cmd) = cmd_opt.take()
         {
-            return Ok(turn);
+            match tx.send(cmd).await {
+                Ok(()) => return Ok(turn),
+                Err(send_err) => {
+                    cmd_opt = Some(send_err.0);
+                }
+            }
         }
 
         let launch_cfg = AcpLaunchConfig {
@@ -510,17 +553,10 @@ impl AgentManager {
             guard.insert(thread_id.to_string(), tx.clone());
         }
 
-        if tx
-            .send(SessionCommand::SendPrompt {
-                turn_id: turn.id.clone(),
-                text,
-                attachments,
-                model,
-                config_values,
-            })
-            .await
-            .is_err()
-        {
+        let Some(cmd_to_send) = cmd_opt else {
+            return Err(AgentError::ActorUnavailable);
+        };
+        if tx.send(cmd_to_send).await.is_err() {
             return Err(AgentError::ActorUnavailable);
         }
 

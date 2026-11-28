@@ -9,6 +9,7 @@ description = "Non-blocking agent session actors and ACP runtime for KingsCode"
 workspace = true
 
 [dependencies]
+base64.workspace = true
 futures-util.workspace = true
 kingscode-core = { path = "../core" }
 kingscode-env = { path = "../env" }

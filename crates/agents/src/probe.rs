@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use kingscode_core::CoreStore;
 use kingscode_protocol::{
     AcpAgentConfig, AgentAccount, AgentAuthMethod, AgentAuthMethodKind, AgentAuthState,
-    AgentConfigChoice, AgentConfigOption, AgentProbe,
+    AgentConfigChoice, AgentConfigOption, AgentProbe, AgentSlashCommand,
 };
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -52,6 +52,8 @@ struct ShortSession {
     next_rpc_id: u64,
     /// Params of the newest `auth/status_update` notification, if the agent sent one.
     latest_auth_status: Option<Value>,
+    /// Slash commands reported via `session/update` (`available_commands_update`).
+    available_commands: Vec<AgentSlashCommand>,
 }
 
 impl ShortSession {
@@ -66,8 +68,28 @@ impl ShortSession {
                 process,
                 next_rpc_id: 0,
                 latest_auth_status: None,
+                available_commands: Vec::new(),
             }),
             Err(err) => Err(err),
+        }
+    }
+
+    fn handle_notification(&mut self, message: &Value) {
+        let Some(method) = message.get("method").and_then(Value::as_str) else {
+            return;
+        };
+        if method == "auth/status_update"
+            && let Some(params) = message.get("params")
+        {
+            self.latest_auth_status = Some(params.clone());
+            return;
+        }
+        if method == "session/update"
+            && let Some(update) = message.pointer("/params/update")
+            && update.get("sessionUpdate").and_then(Value::as_str)
+                == Some("available_commands_update")
+        {
+            self.available_commands = parse_available_commands(update);
         }
     }
 
@@ -85,9 +107,9 @@ impl ShortSession {
         }
     }
 
-    /// Sends a request and waits for its response. Notifications other than
-    /// `auth/status_update` are ignored, and agent-to-client requests are refused so
-    /// the agent never deadlocks.
+    /// Sends a request and waits for its response. Notifications are inspected for
+    /// `auth/status_update` and `available_commands_update`, and agent-to-client
+    /// requests are refused so the agent never deadlocks.
     async fn request(&mut self, method: &str, params: Value) -> Result<Value, RpcFailure> {
         self.next_rpc_id += 1;
         let request_id = format!("kc-{}", self.next_rpc_id);
@@ -113,11 +135,7 @@ impl ShortSession {
                 continue;
             };
             let Some(id) = message.get("id").filter(|id| !id.is_null()) else {
-                if message.get("method").and_then(Value::as_str) == Some("auth/status_update")
-                    && let Some(params) = message.get("params")
-                {
-                    self.latest_auth_status = Some(params.clone());
-                }
+                self.handle_notification(&message);
                 continue;
             };
             if let Some(agent_method) = message.get("method").and_then(Value::as_str) {
@@ -151,6 +169,42 @@ impl ShortSession {
                 Some(result) => Ok(result.clone()),
                 None => Ok(Value::Null),
             };
+        }
+    }
+
+    /// Drains any immediate `session/update` notifications after `session/new` for at most `window`
+    /// so agents that emit `available_commands_update` right after `session/new` are captured.
+    async fn drain_available_commands(&mut self, window: Duration) {
+        let deadline = tokio::time::Instant::now() + window;
+        while self.available_commands.is_empty() {
+            let Ok(recv_res) =
+                tokio::time::timeout_at(deadline, self.process.stdout_rx.recv()).await
+            else {
+                break;
+            };
+            let Some(Ok(line)) = recv_res else {
+                break;
+            };
+            let Ok(message) = serde_json::from_str::<Value>(line.trim()) else {
+                continue;
+            };
+            let Some(id) = message.get("id").filter(|id| !id.is_null()) else {
+                self.handle_notification(&message);
+                continue;
+            };
+            if let Some(agent_method) = message.get("method").and_then(Value::as_str) {
+                let refusal = json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {
+                        "code": -32601,
+                        "message": format!("Method '{agent_method}' is not implemented by KingsCode")
+                    }
+                });
+                if self.send(&refusal).await.is_err() {
+                    break;
+                }
+            }
         }
     }
 
@@ -231,6 +285,37 @@ pub(crate) fn parse_config_options(items: &[Value]) -> Vec<AgentConfigOption> {
         });
     }
     options
+}
+
+/// Maps ACP `available_commands_update` entries into `AgentSlashCommand`.
+pub(crate) fn parse_available_commands(update: &Value) -> Vec<AgentSlashCommand> {
+    let Some(items) = update.get("availableCommands").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut commands = Vec::new();
+    for item in items {
+        let Some(raw_name) = string_field(item, "name") else {
+            continue;
+        };
+        let name = raw_name.trim().trim_start_matches('/').to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let description = string_field(item, "description")
+            .map(|text| text.trim().to_string())
+            .filter(|text| !text.is_empty());
+        let input_hint = item
+            .pointer("/input/hint")
+            .and_then(Value::as_str)
+            .map(|text| text.trim().to_string())
+            .filter(|text| !text.is_empty());
+        commands.push(AgentSlashCommand {
+            name,
+            description,
+            input_hint,
+        });
+    }
+    commands
 }
 
 /// Reads the config of a `session/new`, `session/load` or `session/resume`
@@ -440,6 +525,12 @@ async fn run_probe_steps(
         Ok(result) => {
             probe.config_options = parse_session_config(&result).options;
             closable.session_id = string_field(&result, "sessionId");
+            if session.available_commands.is_empty() {
+                session
+                    .drain_available_commands(Duration::from_millis(150))
+                    .await;
+            }
+            probe.slash_commands = std::mem::take(&mut session.available_commands);
             // Agents like agy omit `auth/status` and demand auth on `session/new` when signed out.
             if probe.auth_state == AgentAuthState::Unknown && probe.can_logout {
                 probe.auth_state = AgentAuthState::Authenticated;
@@ -491,6 +582,7 @@ pub(crate) async fn probe_until_cancelled(
         agent_name: None,
         agent_version: None,
         config_options: Vec::new(),
+        slash_commands: Vec::new(),
         auth_state: AgentAuthState::Unknown,
         account: None,
         auth_methods: Vec::new(),

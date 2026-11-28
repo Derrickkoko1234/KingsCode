@@ -96,6 +96,10 @@ async fn acp_happy_path_permission_interrupt_unknown_malformed_and_hang() {
                     provider_agent_id: None,
                     model: None,
                     workspace_mode: None,
+                    branch: None,
+                    base_ref: None,
+                    worktree_path: None,
+                    start_from_origin: None,
                 },
                 "opencode",
             )
@@ -124,6 +128,15 @@ async fn acp_happy_path_permission_interrupt_unknown_malformed_and_hang() {
         matches!(ev, DurableEvent::UserMessage { message_id, .. } if message_id == "client-message-1")
     })
     .await;
+    let commands_ev = wait_for_event(&mut sub.live_rx, |ev| {
+        matches!(ev, DurableEvent::AvailableCommandsUpdated { .. })
+    })
+    .await;
+    if let DurableEvent::AvailableCommandsUpdated { commands, .. } = commands_ev {
+        assert_eq!(commands.len(), 2);
+        assert_eq!(commands.first().map(|c| c.name.as_str()), Some("help"));
+        assert_eq!(commands.get(1).map(|c| c.name.as_str()), Some("plan"));
+    }
     wait_for_event(&mut sub.live_rx, |ev| {
         matches!(ev, DurableEvent::TurnCompleted { .. })
     })
@@ -293,6 +306,10 @@ async fn acp_session_load_suppresses_duplicate_history_replay() {
                     provider_agent_id: None,
                     model: None,
                     workspace_mode: None,
+                    branch: None,
+                    base_ref: None,
+                    worktree_path: None,
+                    start_from_origin: None,
                 },
                 "opencode",
             )
@@ -378,6 +395,10 @@ async fn create_thread_in(store: &CoreStore, proj_dir: &tempfile::TempDir) -> St
                     provider_agent_id: None,
                     model: None,
                     workspace_mode: None,
+                    branch: None,
+                    base_ref: None,
+                    worktree_path: None,
+                    start_from_origin: None,
                 },
                 "opencode",
             )
@@ -615,6 +636,24 @@ async fn probe_returns_models_account_and_sign_in_methods() {
             ("fake-console-login", fake_bin.as_str(), 1),
         ]
     );
+    let slash_commands: Vec<(&str, Option<&str>, Option<&str>)> = probe
+        .slash_commands
+        .iter()
+        .map(|c| {
+            (
+                c.name.as_str(),
+                c.description.as_deref(),
+                c.input_hint.as_deref(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        slash_commands,
+        [
+            ("help", Some("Show available agent commands"), None),
+            ("plan", Some("Create an implementation plan"), Some("<topic>")),
+        ]
+    );
 
     let cached = ok_or_panic(manager.probe("opencode", false).await, "cached probe");
     assert_eq!(cached, probe);
@@ -783,5 +822,252 @@ async fn agent_auth_discovers_non_terminal_methods_and_handles_device_code_elici
         "a successful agent sign-in must invalidate the cached probe"
     );
 
+    manager.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn acp_binds_uploaded_attachment_and_sends_image_content_block() {
+    let (_data_dir, proj_dir, store, manager) = setup_manager().await;
+    let fake_bin = ok_or_panic(fake_acp_agent_bin_path(), "fake-acp-agent");
+    manager.set_agent_override(
+        "opencode",
+        fake_bin.to_string_lossy().into_owned(),
+        Vec::new(),
+    );
+
+    let project = ok_or_panic(
+        store
+            .add_project(ProjectAddParams {
+                id: None,
+                root_path: proj_dir.path().to_string_lossy().into_owned(),
+                name: Some("AttRepo".to_string()),
+                setup_script: None,
+            })
+            .await,
+        "add_project",
+    );
+    let thread = ok_or_panic(
+        store
+            .create_thread(
+                ThreadCreateParams {
+                    id: None,
+                    project_id: project.id.clone(),
+                    title: Some("Attachment test".to_string()),
+                    provider: None,
+                    provider_agent_id: None,
+                    model: None,
+                    workspace_mode: None,
+                    branch: None,
+                    base_ref: None,
+                    worktree_path: None,
+                    start_from_origin: None,
+                },
+                "opencode",
+            )
+            .await,
+        "create_thread",
+    );
+
+    let png_bytes = b"\x89PNG\r\n\x1a\nfake-png-payload";
+    let blob = ok_or_panic(
+        store
+            .store_blob_with_id("att-img-1", None, "attachment", "image/png", png_bytes)
+            .await,
+        "store unbound blob",
+    );
+    assert!(blob.thread_id.is_none());
+
+    let mut sub = ok_or_panic(store.subscribe_thread(&thread.id, 0).await, "subscribe");
+    ok_or_panic(
+        manager
+            .send_turn(
+                &thread.id,
+                "Describe image".to_string(),
+                vec![kingscode_protocol::AttachmentRef {
+                    id: "att-img-1".to_string(),
+                    name: "shot.png".to_string(),
+                    mime_type: "image/png".to_string(),
+                    size_bytes: 0,
+                    path: None,
+                }],
+                None,
+                Vec::new(),
+                None,
+            )
+            .await,
+        "send_turn with image attachment",
+    );
+
+    let bound = ok_or_panic(store.get_blob("att-img-1").await, "get bound blob");
+    assert_eq!(bound.thread_id.as_deref(), Some(thread.id.as_str()));
+    assert_eq!(bound.storage_relpath, format!("{}/att-img-1.blob", thread.id));
+
+    let msg_ev = wait_for_event(&mut sub.live_rx, |ev| {
+        matches!(ev, DurableEvent::MessageCompleted { .. })
+    })
+    .await;
+    match msg_ev {
+        DurableEvent::MessageCompleted { text, .. } => {
+            assert!(
+                text.contains("Received 1 image(s)."),
+                "expected agent to acknowledge inline image block, got: {text}"
+            );
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
+
+    let _ = wait_for_event(&mut sub.live_rx, |ev| {
+        matches!(ev, DurableEvent::TurnCompleted { .. })
+    })
+    .await;
+    manager.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn local_mode_rejects_concurrent_turns_on_same_project_while_worktree_succeeds() {
+    let (_data_dir, proj_dir, store, manager) = setup_manager().await;
+    let wt_dir = ok_or_panic(tempfile::tempdir(), "wt tempdir");
+    let fake_bin = ok_or_panic(fake_acp_agent_bin_path(), "fake-acp-agent");
+    manager.set_agent_override(
+        "opencode",
+        fake_bin.to_string_lossy().into_owned(),
+        Vec::new(),
+    );
+
+    let project = ok_or_panic(
+        store
+            .add_project(ProjectAddParams {
+                id: None,
+                root_path: proj_dir.path().to_string_lossy().into_owned(),
+                name: Some("ConcurrencyRepo".to_string()),
+                setup_script: None,
+            })
+            .await,
+        "add_project",
+    );
+
+    let local_a = ok_or_panic(
+        store
+            .create_thread(
+                ThreadCreateParams {
+                    id: None,
+                    project_id: project.id.clone(),
+                    title: Some("Local A".to_string()),
+                    provider: None,
+                    provider_agent_id: None,
+                    model: None,
+                    workspace_mode: None,
+                    branch: None,
+                    base_ref: None,
+                    worktree_path: None,
+                    start_from_origin: None,
+                },
+                "opencode",
+            )
+            .await,
+        "create local_a",
+    );
+    let local_b = ok_or_panic(
+        store
+            .create_thread(
+                ThreadCreateParams {
+                    id: None,
+                    project_id: project.id.clone(),
+                    title: Some("Local B".to_string()),
+                    provider: None,
+                    provider_agent_id: None,
+                    model: None,
+                    workspace_mode: None,
+                    branch: None,
+                    base_ref: None,
+                    worktree_path: None,
+                    start_from_origin: None,
+                },
+                "opencode",
+            )
+            .await,
+        "create local_b",
+    );
+    let worktree_c = ok_or_panic(
+        store
+            .create_thread(
+                ThreadCreateParams {
+                    id: None,
+                    project_id: project.id.clone(),
+                    title: Some("Worktree C".to_string()),
+                    provider: None,
+                    provider_agent_id: None,
+                    model: None,
+                    workspace_mode: Some(kingscode_protocol::WorkspaceMode::Worktree),
+                    branch: Some("feat/wt-c".to_string()),
+                    base_ref: Some("main".to_string()),
+                    worktree_path: Some(wt_dir.path().to_string_lossy().into_owned()),
+                    start_from_origin: None,
+                },
+                "opencode",
+            )
+            .await,
+        "create worktree_c",
+    );
+
+    let mut sub_a = ok_or_panic(store.subscribe_thread(&local_a.id, 0).await, "sub local_a");
+    ok_or_panic(
+        manager
+            .send_turn(
+                &local_a.id,
+                "trigger_slow".to_string(),
+                Vec::new(),
+                None,
+                Vec::new(),
+                None,
+            )
+            .await,
+        "start local_a slow turn",
+    );
+
+    // Wait briefly until local_a is actively running.
+    let second_local = manager
+        .send_turn(
+            &local_b.id,
+            "hello".to_string(),
+            Vec::new(),
+            None,
+            Vec::new(),
+            None,
+        )
+        .await;
+    assert!(
+        matches!(second_local, Err(kingscode_agents::AgentError::LocalWorkspaceBusy(ref id)) if id == &local_a.id),
+        "expected LocalWorkspaceBusy referencing local_a, got: {second_local:?}"
+    );
+
+    // Worktree-mode thread in the same project can run concurrently!
+    let mut sub_c = ok_or_panic(store.subscribe_thread(&worktree_c.id, 0).await, "sub worktree_c");
+    ok_or_panic(
+        manager
+            .send_turn(
+                &worktree_c.id,
+                "concurrent ok".to_string(),
+                Vec::new(),
+                None,
+                Vec::new(),
+                None,
+            )
+            .await,
+        "worktree concurrent turn",
+    );
+    let _ = wait_for_event(&mut sub_c.live_rx, |ev| {
+        matches!(ev, DurableEvent::TurnCompleted { .. })
+    })
+    .await;
+
+    let _ = manager.interrupt_turn(&local_a.id).await;
+    let _ = wait_for_event(&mut sub_a.live_rx, |ev| {
+        matches!(
+            ev,
+            DurableEvent::TurnInterrupted { .. } | DurableEvent::TurnCompleted { .. }
+        )
+    })
+    .await;
     manager.shutdown_all().await;
 }

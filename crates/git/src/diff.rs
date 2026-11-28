@@ -1,0 +1,2075 @@
+//! Git status, ref listing, branch/commit/working-tree diffs, hunk staging,
+//! file discarding, and commit/push actions.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt::Write as _;
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::Path;
+
+use sha2::{Digest, Sha256};
+
+use crate::GitError;
+use crate::runner::{DEFAULT_GIT_READ_TIMEOUT, DEFAULT_GIT_WRITE_TIMEOUT, GitRunner};
+use crate::workspace_fs::write_file;
+
+const MAX_DIFF_PATCH_BYTES: usize = 4 * 1024 * 1024;
+const MAX_UNTRACKED_DIFF_FILE_BYTES: usize = 512 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkingTreeFileStat {
+    pub path: String,
+    pub insertions: u32,
+    pub deletions: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitStatusSummary {
+    pub is_repo: bool,
+    pub has_primary_remote: bool,
+    pub is_default_ref: bool,
+    pub ref_name: Option<String>,
+    pub has_working_tree_changes: bool,
+    pub root_path: Option<String>,
+    pub files: Vec<WorkingTreeFileStat>,
+    pub insertions: u32,
+    pub deletions: u32,
+    pub default_base_ref: Option<String>,
+    pub branch_insertions: u32,
+    pub branch_deletions: u32,
+    pub has_upstream: bool,
+    pub ahead_count: u32,
+    pub behind_count: u32,
+    pub ahead_of_default_count: u32,
+    pub refs_digest: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitRefItem {
+    pub name: String,
+    pub is_remote: bool,
+    pub remote_name: Option<String>,
+    pub upstream_ref: Option<String>,
+    pub current: bool,
+    pub is_default: bool,
+    pub worktree_path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitRefsList {
+    pub is_at_repository_root: bool,
+    pub refs: Vec<GitRefItem>,
+    pub is_repo: bool,
+    pub has_primary_remote: bool,
+    pub next_cursor: Option<u32>,
+    pub total_count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffFileStatItem {
+    pub path: String,
+    pub previous_path: Option<String>,
+    pub change_type: String,
+    pub additions: u32,
+    pub deletions: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffSourceItem {
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    pub commit_subject: Option<String>,
+    pub base_ref: Option<String>,
+    pub head_ref: Option<String>,
+    pub merge_base: Option<String>,
+    pub diff: String,
+    pub diff_hash: String,
+    pub truncated: bool,
+    pub patches_deferred: bool,
+    pub files: Vec<DiffFileStatItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchCommitItem {
+    pub sha: String,
+    pub subject: String,
+    pub committed_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffFileContents {
+    pub old_contents: String,
+    pub new_contents: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StackedActionOutcome {
+    pub branch_created: Option<String>,
+    pub commit_sha: Option<String>,
+    pub commit_subject: Option<String>,
+    pub commit_status: &'static str,
+    pub push_status: &'static str,
+    pub pushed_branch: Option<String>,
+    pub upstream_branch: Option<String>,
+    pub set_upstream: bool,
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        let _ = write!(hex, "{b:02x}");
+    }
+    hex
+}
+
+fn clamp_u32(val: usize) -> u32 {
+    match u32::try_from(val) {
+        Ok(n) => n,
+        Err(_) => u32::MAX,
+    }
+}
+
+fn parse_u32(raw: &str) -> u32 {
+    match raw.trim().parse::<u32>() {
+        Ok(n) => n,
+        Err(_) => 0,
+    }
+}
+
+async fn has_head_commit(
+    runner: &GitRunner,
+    root: &Path,
+    base_env: &BTreeMap<String, String>,
+) -> bool {
+    runner
+        .run(
+            root,
+            base_env,
+            &["rev-parse", "--verify", "--quiet", "HEAD"],
+            true,
+            DEFAULT_GIT_READ_TIMEOUT,
+            None,
+        )
+        .await
+        .is_ok_and(|o| o.success)
+}
+
+async fn detect_default_branch(
+    runner: &GitRunner,
+    root: &Path,
+    base_env: &BTreeMap<String, String>,
+) -> Option<String> {
+    if let Ok(out) = runner
+        .run(
+            root,
+            base_env,
+            &[
+                "symbolic-ref",
+                "--quiet",
+                "--short",
+                "refs/remotes/origin/HEAD",
+            ],
+            true,
+            DEFAULT_GIT_READ_TIMEOUT,
+            None,
+        )
+        .await
+        && out.success
+    {
+        let raw = out.stdout_lossy().trim().to_string();
+        if let Some(stripped) = raw.strip_prefix("origin/")
+            && !stripped.is_empty()
+        {
+            return Some(stripped.to_string());
+        }
+    }
+    for candidate in ["main", "master"] {
+        if runner
+            .run(
+                root,
+                base_env,
+                &[
+                    "show-ref",
+                    "--verify",
+                    "--quiet",
+                    &format!("refs/heads/{candidate}"),
+                ],
+                true,
+                DEFAULT_GIT_READ_TIMEOUT,
+                None,
+            )
+            .await
+            .is_ok_and(|o| o.success)
+        {
+            return Some(candidate.to_string());
+        }
+    }
+    None
+}
+
+async fn has_origin_remote(
+    runner: &GitRunner,
+    root: &Path,
+    base_env: &BTreeMap<String, String>,
+) -> bool {
+    runner
+        .run(
+            root,
+            base_env,
+            &["config", "--get", "remote.origin.url"],
+            true,
+            DEFAULT_GIT_READ_TIMEOUT,
+            None,
+        )
+        .await
+        .is_ok_and(|o| o.success)
+}
+
+fn parse_numstat_z(bytes: &[u8], out: &mut HashMap<String, (u32, u32)>) {
+    let parts: Vec<&[u8]> = bytes.split(|b| *b == 0).collect();
+    let mut idx = 0usize;
+    while let Some(rec) = parts.get(idx) {
+        idx += 1;
+        if rec.is_empty() {
+            continue;
+        }
+        let line = String::from_utf8_lossy(rec);
+        let mut tabs = line.splitn(3, '\t');
+        let add_s = match tabs.next() {
+            Some(s) => s,
+            None => continue,
+        };
+        let del_s = match tabs.next() {
+            Some(s) => s,
+            None => continue,
+        };
+        let path_part = match tabs.next() {
+            Some(s) => s,
+            None => continue,
+        };
+        let add = parse_u32(add_s);
+        let del = parse_u32(del_s);
+        // Under -z -M/-C renames/copies have empty path_part followed by two NUL-separated paths.
+        let path = if path_part.is_empty() {
+            let _old_path = parts.get(idx);
+            idx += 1;
+            let Some(new_bytes) = parts.get(idx) else {
+                continue;
+            };
+            idx += 1;
+            String::from_utf8_lossy(new_bytes).into_owned()
+        } else {
+            path_part.to_string()
+        };
+        if !path.is_empty() {
+            let entry = out.entry(path).or_insert((0, 0));
+            entry.0 = entry.0.saturating_add(add);
+            entry.1 = entry.1.saturating_add(del);
+        }
+    }
+}
+
+fn count_file_lines_capped(path: &Path) -> Option<u32> {
+    let Ok(file) = File::open(path) else {
+        return None;
+    };
+    let Ok(limit) = u64::try_from(MAX_UNTRACKED_DIFF_FILE_BYTES) else {
+        return None;
+    };
+    let mut buf = Vec::new();
+    if file.take(limit).read_to_end(&mut buf).is_err() {
+        return None;
+    }
+    if buf.contains(&0) {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&buf);
+    Some(clamp_u32(text.lines().count()))
+}
+
+fn worktree_map(porcelain: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let mut current_wt: Option<String> = None;
+    for line in porcelain.lines() {
+        if line.is_empty() {
+            current_wt = None;
+            continue;
+        }
+        if let Some(wt) = line.strip_prefix("worktree ") {
+            current_wt = Some(wt.trim().to_string());
+        } else if let Some(branch_ref) = line.strip_prefix("branch ")
+            && let Some(ref wt) = current_wt
+            && let Some(short) = branch_ref.trim().strip_prefix("refs/heads/")
+        {
+            map.insert(short.to_string(), wt.clone());
+        }
+    }
+    map
+}
+
+/// Computes local repository status summary (working tree changes, branch stats, ahead/behind).
+pub async fn status(
+    runner: &GitRunner,
+    cwd: &Path,
+    base_env: &BTreeMap<String, String>,
+) -> Result<GitStatusSummary, GitError> {
+    let root = match runner.repo_root(cwd, base_env).await {
+        Ok(r) => r,
+        Err(GitError::NotARepository(_)) => {
+            return Ok(GitStatusSummary {
+                is_repo: false,
+                has_primary_remote: false,
+                is_default_ref: false,
+                ref_name: None,
+                has_working_tree_changes: false,
+                root_path: None,
+                files: Vec::new(),
+                insertions: 0,
+                deletions: 0,
+                default_base_ref: None,
+                branch_insertions: 0,
+                branch_deletions: 0,
+                has_upstream: false,
+                ahead_count: 0,
+                behind_count: 0,
+                ahead_of_default_count: 0,
+                refs_digest: None,
+            });
+        }
+        Err(err) => return Err(err),
+    };
+
+    let status_out = match runner
+        .run_ok(
+            &root,
+            base_env,
+            &["status", "--porcelain=v2", "--branch", "-z"],
+            true,
+            DEFAULT_GIT_READ_TIMEOUT,
+        )
+        .await
+    {
+        Ok(o) => o,
+        Err(err) => return Err(err),
+    };
+
+    let mut ref_name: Option<String> = None;
+    let mut has_upstream = false;
+    let mut ahead_count = 0u32;
+    let mut behind_count = 0u32;
+    let mut changed_paths: Vec<String> = Vec::new();
+    let mut untracked_paths: Vec<String> = Vec::new();
+
+    let records: Vec<&[u8]> = status_out.stdout.split(|b| *b == 0).collect();
+    let mut idx = 0usize;
+    while let Some(rec) = records.get(idx) {
+        idx += 1;
+        if rec.is_empty() {
+            continue;
+        }
+        let line = String::from_utf8_lossy(rec);
+        if let Some(head) = line.strip_prefix("# branch.head ") {
+            let trimmed = head.trim();
+            if trimmed != "(detached)" && !trimmed.is_empty() {
+                ref_name = Some(trimmed.to_string());
+            }
+        } else if line.starts_with("# branch.upstream ") {
+            has_upstream = true;
+        } else if let Some(ab) = line.strip_prefix("# branch.ab ") {
+            for tok in ab.split_whitespace() {
+                if let Some(a) = tok.strip_prefix('+') {
+                    ahead_count = parse_u32(a);
+                } else if let Some(b) = tok.strip_prefix('-') {
+                    behind_count = parse_u32(b);
+                }
+            }
+        } else if let Some(untracked) = line.strip_prefix("? ") {
+            let path = untracked.trim().to_string();
+            if !path.is_empty() {
+                untracked_paths.push(path);
+            }
+        } else if line.starts_with("2 ") {
+            // Porcelain v2 rename/copy format puts path at end of record, plus extra orig_path record after NUL.
+            if let Some(path) = line.split('\t').next_back().or_else(|| line.split_whitespace().last()) {
+                let trimmed = path.trim();
+                if !trimmed.is_empty() {
+                    changed_paths.push(trimmed.to_string());
+                }
+            }
+            idx += 1;
+        } else if (line.starts_with("1 ") || line.starts_with("u "))
+            && let Some(path) = line.split_whitespace().last()
+        {
+            let trimmed = path.trim();
+            if !trimmed.is_empty() {
+                changed_paths.push(trimmed.to_string());
+            }
+        }
+    }
+
+    let mut stats_map: HashMap<String, (u32, u32)> = HashMap::new();
+    let head_exists = has_head_commit(runner, &root, base_env).await;
+    if head_exists {
+        if let Ok(numstat) = runner
+            .run(
+                &root,
+                base_env,
+                &["diff", "--numstat", "-z", "HEAD"],
+                true,
+                DEFAULT_GIT_READ_TIMEOUT,
+                None,
+            )
+            .await
+            && numstat.success
+        {
+            parse_numstat_z(&numstat.stdout, &mut stats_map);
+        }
+    } else {
+        if let Ok(numstat) = runner
+            .run(
+                &root,
+                base_env,
+                &["diff", "--numstat", "-z", "--cached"],
+                true,
+                DEFAULT_GIT_READ_TIMEOUT,
+                None,
+            )
+            .await
+            && numstat.success
+        {
+            parse_numstat_z(&numstat.stdout, &mut stats_map);
+        }
+        if let Ok(numstat) = runner
+            .run(
+                &root,
+                base_env,
+                &["diff", "--numstat", "-z"],
+                true,
+                DEFAULT_GIT_READ_TIMEOUT,
+                None,
+            )
+            .await
+            && numstat.success
+        {
+            parse_numstat_z(&numstat.stdout, &mut stats_map);
+        }
+    }
+
+    let mut files = Vec::new();
+    let mut total_ins = 0u32;
+    let mut total_del = 0u32;
+
+    for path in changed_paths {
+        let (ins, del) = match stats_map.get(&path) {
+            Some(pair) => *pair,
+            None => (0, 0),
+        };
+        total_ins = total_ins.saturating_add(ins);
+        total_del = total_del.saturating_add(del);
+        files.push(WorkingTreeFileStat {
+            path,
+            insertions: ins,
+            deletions: del,
+        });
+    }
+    for path in untracked_paths {
+        let ins = match count_file_lines_capped(&root.join(&path)) {
+            Some(lines) => lines,
+            None => 0,
+        };
+        total_ins = total_ins.saturating_add(ins);
+        files.push(WorkingTreeFileStat {
+            path,
+            insertions: ins,
+            deletions: 0,
+        });
+    }
+
+    let has_working_tree_changes = !files.is_empty();
+    let default_branch = detect_default_branch(runner, &root, base_env).await;
+    let has_primary_remote = has_origin_remote(runner, &root, base_env).await;
+    let is_default_ref = matches!(
+        (ref_name.as_deref(), default_branch.as_deref()),
+        (Some(cur), Some(def)) if cur == def
+    );
+
+    let mut branch_insertions = 0u32;
+    let mut branch_deletions = 0u32;
+    let mut ahead_of_default_count = 0u32;
+    if head_exists
+        && let Some(ref def) = default_branch
+        && ref_name.as_deref() != Some(def.as_str())
+        && let Ok(mb_out) = runner
+            .run(
+                &root,
+                base_env,
+                &["merge-base", "HEAD", def],
+                true,
+                DEFAULT_GIT_READ_TIMEOUT,
+                None,
+            )
+            .await
+        && mb_out.success
+    {
+        let mb = mb_out.stdout_lossy().trim().to_string();
+        if !mb.is_empty() {
+            if let Ok(cnt_out) = runner
+                .run(
+                    &root,
+                    base_env,
+                    &["rev-list", "--count", &format!("{mb}..HEAD")],
+                    true,
+                    DEFAULT_GIT_READ_TIMEOUT,
+                    None,
+                )
+                .await
+                && cnt_out.success
+            {
+                ahead_of_default_count = parse_u32(&cnt_out.stdout_lossy());
+            }
+            if let Ok(br_num) = runner
+                .run(
+                    &root,
+                    base_env,
+                    &["diff", "--numstat", "-z", &format!("{mb}..HEAD")],
+                    true,
+                    DEFAULT_GIT_READ_TIMEOUT,
+                    None,
+                )
+                .await
+                && br_num.success
+            {
+                let mut br_map = HashMap::new();
+                parse_numstat_z(&br_num.stdout, &mut br_map);
+                for (ins, del) in br_map.values() {
+                    branch_insertions = branch_insertions.saturating_add(*ins);
+                    branch_deletions = branch_deletions.saturating_add(*del);
+                }
+            }
+        }
+    }
+
+    let refs_digest = runner
+        .run(
+            &root,
+            base_env,
+            &["show-ref", "--head"],
+            true,
+            DEFAULT_GIT_READ_TIMEOUT,
+            None,
+        )
+        .await
+        .ok()
+        .filter(|o| o.success)
+        .map(|o| sha256_hex(&o.stdout));
+
+    Ok(GitStatusSummary {
+        is_repo: true,
+        has_primary_remote,
+        is_default_ref,
+        ref_name,
+        has_working_tree_changes,
+        root_path: Some(root.to_string_lossy().into_owned()),
+        files,
+        insertions: total_ins,
+        deletions: total_del,
+        default_base_ref: default_branch,
+        branch_insertions,
+        branch_deletions,
+        has_upstream,
+        ahead_count,
+        behind_count,
+        ahead_of_default_count,
+        refs_digest,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn list_refs(
+    runner: &GitRunner,
+    cwd: &Path,
+    base_env: &BTreeMap<String, String>,
+    query: Option<&str>,
+    cursor: Option<u32>,
+    include_matching_remote_refs: bool,
+    ref_kind: Option<&str>,
+    limit: Option<u32>,
+) -> Result<GitRefsList, GitError> {
+    let root = match runner.repo_root(cwd, base_env).await {
+        Ok(r) => r,
+        Err(GitError::NotARepository(_)) => {
+            return Ok(GitRefsList {
+                is_at_repository_root: false,
+                refs: Vec::new(),
+                is_repo: false,
+                has_primary_remote: false,
+                next_cursor: None,
+                total_count: 0,
+            });
+        }
+        Err(err) => return Err(err),
+    };
+    let cwd_canon = match dunce::canonicalize(cwd) {
+        Ok(p) => p,
+        Err(_) => cwd.to_path_buf(),
+    };
+
+    let current = runner
+        .run(
+            &root,
+            base_env,
+            &["branch", "--show-current"],
+            true,
+            DEFAULT_GIT_READ_TIMEOUT,
+            None,
+        )
+        .await
+        .ok()
+        .map(|o| o.stdout_lossy().trim().to_string())
+        .unwrap_or_exact_empty();
+    let default_branch = detect_default_branch(runner, &root, base_env).await;
+    let primary_remote = has_origin_remote(runner, &root, base_env).await;
+    let wt_porcelain = runner
+        .run(
+            &root,
+            base_env,
+            &["worktree", "list", "--porcelain"],
+            true,
+            DEFAULT_GIT_READ_TIMEOUT,
+            None,
+        )
+        .await
+        .ok()
+        .map(|o| worktree_map(&o.stdout_lossy()));
+    let wt_by_branch = wt_porcelain.unwrap_or_empty_map();
+
+    let refs_out = match runner
+        .run_ok(
+            &root,
+            base_env,
+            &[
+                "for-each-ref",
+                "--format=%(refname)%00%(upstream)%00%(symref)",
+                "refs/heads",
+                "refs/remotes",
+            ],
+            true,
+            DEFAULT_GIT_READ_TIMEOUT,
+        )
+        .await
+    {
+        Ok(o) => o,
+        Err(err) => return Err(err),
+    };
+
+    let kind_str = match ref_kind {
+        Some(k) => k,
+        None => "all",
+    };
+    let allow_remote = kind_str != "local" || include_matching_remote_refs;
+    let allow_local = kind_str != "remote";
+    let query_lower = match query {
+        Some(q) => q.trim().to_ascii_lowercase(),
+        None => String::new(),
+    };
+
+    let mut refs = Vec::new();
+    for line in refs_out.stdout_lossy().lines() {
+        let mut fields = line.split('\0');
+        let Some(full_name) = fields.next() else {
+            continue;
+        };
+        let upstream = match fields.next() {
+            Some(u) => u,
+            None => "",
+        };
+        let symref = match fields.next() {
+            Some(s) => s,
+            None => "",
+        };
+        if !symref.is_empty() || full_name.ends_with("/HEAD") {
+            continue;
+        }
+        let (name, is_remote, remote_name) = if let Some(n) = full_name.strip_prefix("refs/heads/")
+        {
+            if !allow_local {
+                continue;
+            }
+            (n.to_string(), false, None)
+        } else if let Some(n) = full_name.strip_prefix("refs/remotes/") {
+            if !allow_remote {
+                continue;
+            }
+            let Some((remote, branch)) = n.split_once('/') else {
+                continue;
+            };
+            (format!("{remote}/{branch}"), true, Some(remote.to_string()))
+        } else {
+            continue;
+        };
+
+        if !query_lower.is_empty() && !name.to_ascii_lowercase().contains(&query_lower) {
+            continue;
+        }
+        let current_ref = !is_remote && name == current;
+        let is_default = !is_remote && default_branch.as_deref() == Some(name.as_str());
+        let upstream_remote = upstream
+            .strip_prefix("refs/remotes/")
+            .and_then(|s| s.split('/').next())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let worktree_path = if !is_remote {
+            wt_by_branch.get(&name).cloned()
+        } else {
+            None
+        };
+        refs.push(GitRefItem {
+            name,
+            is_remote,
+            remote_name: if is_remote {
+                remote_name
+            } else {
+                upstream_remote
+            },
+            upstream_ref: if upstream.is_empty() {
+                None
+            } else {
+                Some(upstream.to_string())
+            },
+            current: current_ref,
+            is_default,
+            worktree_path,
+        });
+    }
+
+    refs.sort_by_key(|a| a.name.to_lowercase());
+    let total_count = clamp_u32(refs.len());
+    let start = match cursor {
+        Some(c) => usize::try_from(c).unwrap_or_max(refs.len()).min(refs.len()),
+        None => 0,
+    };
+    let page_limit = match limit {
+        Some(l) => usize::try_from(l.clamp(1, 200)).unwrap_or_max(100),
+        None => 100,
+    };
+    let end = start.saturating_add(page_limit).min(refs.len());
+    let next_cursor = if end < refs.len() {
+        Some(clamp_u32(end))
+    } else {
+        None
+    };
+    let page: Vec<GitRefItem> = refs
+        .into_iter()
+        .skip(start)
+        .take(end.saturating_sub(start))
+        .collect();
+
+    Ok(GitRefsList {
+        is_at_repository_root: cwd_canon == root,
+        refs: page,
+        is_repo: true,
+        has_primary_remote: primary_remote,
+        next_cursor,
+        total_count,
+    })
+}
+
+trait OptStringExt {
+    fn unwrap_or_exact_empty(self) -> String;
+}
+impl OptStringExt for Option<String> {
+    fn unwrap_or_exact_empty(self) -> String {
+        match self {
+            Some(s) => s,
+            None => String::new(),
+        }
+    }
+}
+
+trait OptMapExt {
+    fn unwrap_or_empty_map(self) -> HashMap<String, String>;
+}
+impl OptMapExt for Option<HashMap<String, String>> {
+    fn unwrap_or_empty_map(self) -> HashMap<String, String> {
+        match self {
+            Some(m) => m,
+            None => HashMap::new(),
+        }
+    }
+}
+
+trait UsizeResExt {
+    fn unwrap_or_max(self, fallback: usize) -> usize;
+}
+impl<E> UsizeResExt for Result<usize, E> {
+    fn unwrap_or_max(self, fallback: usize) -> usize {
+        match self {
+            Ok(v) => v,
+            Err(_) => fallback,
+        }
+    }
+}
+
+pub async fn create_ref(
+    runner: &GitRunner,
+    cwd: &Path,
+    base_env: &BTreeMap<String, String>,
+    ref_name: &str,
+    switch_ref: bool,
+) -> Result<String, GitError> {
+    let valid = match runner.validate_branch_name(cwd, base_env, ref_name).await {
+        Ok(name) => name,
+        Err(err) => return Err(err),
+    };
+    if switch_ref {
+        if let Err(err) = runner
+            .run_ok(
+                cwd,
+                base_env,
+                &["checkout", "-b", &valid],
+                false,
+                DEFAULT_GIT_WRITE_TIMEOUT,
+            )
+            .await
+        {
+            return Err(err);
+        }
+    } else if let Err(err) = runner
+        .run_ok(
+            cwd,
+            base_env,
+            &["branch", &valid],
+            false,
+            DEFAULT_GIT_WRITE_TIMEOUT,
+        )
+        .await
+    {
+        return Err(err);
+    }
+    Ok(valid)
+}
+
+pub async fn switch_ref(
+    runner: &GitRunner,
+    cwd: &Path,
+    base_env: &BTreeMap<String, String>,
+    ref_name: &str,
+) -> Result<Option<String>, GitError> {
+    let valid = match runner.validate_branch_name(cwd, base_env, ref_name).await {
+        Ok(name) => name,
+        Err(err) => return Err(err),
+    };
+    if let Err(err) = runner
+        .run_ok(
+            cwd,
+            base_env,
+            &["checkout", &valid],
+            false,
+            DEFAULT_GIT_WRITE_TIMEOUT,
+        )
+        .await
+    {
+        return Err(err);
+    }
+    let cur = runner
+        .run(
+            cwd,
+            base_env,
+            &["branch", "--show-current"],
+            true,
+            DEFAULT_GIT_READ_TIMEOUT,
+            None,
+        )
+        .await
+        .ok()
+        .map(|o| o.stdout_lossy().trim().to_string())
+        .filter(|s| !s.is_empty());
+    Ok(cur)
+}
+
+pub async fn init_repo(
+    runner: &GitRunner,
+    cwd: &Path,
+    base_env: &BTreeMap<String, String>,
+) -> Result<(), GitError> {
+    match runner
+        .run_ok(cwd, base_env, &["init"], false, DEFAULT_GIT_WRITE_TIMEOUT)
+        .await
+    {
+        Ok(_) => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+pub async fn pull(
+    runner: &GitRunner,
+    cwd: &Path,
+    base_env: &BTreeMap<String, String>,
+) -> Result<(String, String, Option<String>), GitError> {
+    let branch = runner
+        .run(
+            cwd,
+            base_env,
+            &["branch", "--show-current"],
+            true,
+            DEFAULT_GIT_READ_TIMEOUT,
+            None,
+        )
+        .await
+        .ok()
+        .map(|o| o.stdout_lossy().trim().to_string())
+        .unwrap_or_exact_empty();
+    let upstream = runner
+        .run(
+            cwd,
+            base_env,
+            &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
+            true,
+            DEFAULT_GIT_READ_TIMEOUT,
+            None,
+        )
+        .await
+        .ok()
+        .filter(|o| o.success)
+        .map(|o| o.stdout_lossy().trim().to_string())
+        .filter(|s| !s.is_empty());
+    let out = match runner
+        .run_ok(
+            cwd,
+            base_env,
+            &["pull", "--ff-only"],
+            false,
+            DEFAULT_GIT_WRITE_TIMEOUT,
+        )
+        .await
+    {
+        Ok(o) => o,
+        Err(err) => return Err(err),
+    };
+    let text = out.stdout_lossy();
+    let status = if text.contains("Already up to date.") {
+        "skipped_up_to_date".to_string()
+    } else {
+        "pulled".to_string()
+    };
+    let effective_branch = if branch.is_empty() {
+        "HEAD".to_string()
+    } else {
+        branch
+    };
+    Ok((status, effective_branch, upstream))
+}
+
+fn parse_name_status_z(bytes: &[u8]) -> Vec<(String, String, Option<String>)> {
+    let parts: Vec<&[u8]> = bytes.split(|b| *b == 0).collect();
+    let mut out = Vec::new();
+    let mut idx = 0usize;
+    while let Some(code_bytes) = parts.get(idx) {
+        idx += 1;
+        if code_bytes.is_empty() {
+            continue;
+        }
+        let code = String::from_utf8_lossy(code_bytes).into_owned();
+        if code.starts_with('R') || code.starts_with('C') {
+            let Some(old_b) = parts.get(idx) else {
+                break;
+            };
+            idx += 1;
+            let Some(new_b) = parts.get(idx) else {
+                break;
+            };
+            idx += 1;
+            let change_type = if code == "R100" || code == "C100" {
+                "rename-pure"
+            } else {
+                "rename-changed"
+            };
+            out.push((
+                change_type.to_string(),
+                String::from_utf8_lossy(new_b).into_owned(),
+                Some(String::from_utf8_lossy(old_b).into_owned()),
+            ));
+        } else {
+            let Some(path_b) = parts.get(idx) else {
+                break;
+            };
+            idx += 1;
+            let change_type = if code.starts_with('A') {
+                "new"
+            } else if code.starts_with('D') {
+                "deleted"
+            } else {
+                "change"
+            };
+            out.push((
+                change_type.to_string(),
+                String::from_utf8_lossy(path_b).into_owned(),
+                None,
+            ));
+        }
+    }
+    out
+}
+
+fn synthesize_untracked_patch(root: &Path, rel_path: &str) -> Option<(String, u32)> {
+    let full = root.join(rel_path);
+    let Ok(file) = File::open(full) else {
+        return None;
+    };
+    let Ok(limit) = u64::try_from(MAX_UNTRACKED_DIFF_FILE_BYTES) else {
+        return None;
+    };
+    let mut buf = Vec::new();
+    if file.take(limit).read_to_end(&mut buf).is_err() {
+        return None;
+    }
+    if buf.contains(&0) {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let lines: Vec<&str> = text.lines().collect();
+    let count = lines.len();
+    let mut patch = format!(
+        "diff --git a/{rel_path} b/{rel_path}\nnew file mode 100644\n--- /dev/null\n+++ b/{rel_path}\n"
+    );
+    if count > 0 {
+        let _ = writeln!(patch, "@@ -0,0 +1,{count} @@");
+        for line in lines {
+            patch.push('+');
+            patch.push_str(line);
+            patch.push('\n');
+        }
+    }
+    Some((patch, clamp_u32(count)))
+}
+
+fn clamp_diff_patch(mut diff: String) -> (String, bool) {
+    if diff.len() <= MAX_DIFF_PATCH_BYTES {
+        return (diff, false);
+    }
+    let mut end = MAX_DIFF_PATCH_BYTES;
+    while end > 0 && !diff.is_char_boundary(end) {
+        end -= 1;
+    }
+    diff.truncate(end);
+    (diff, true)
+}
+
+fn compute_diff_hash(clamped_diff: &str, files: &[DiffFileStatItem]) -> String {
+    if !clamped_diff.is_empty() {
+        return sha256_hex(clamped_diff.as_bytes());
+    }
+    if files.is_empty() {
+        return sha256_hex(b"empty");
+    }
+    let mut summary = String::new();
+    for file in files {
+        let prev = match file.previous_path.as_deref() {
+            Some(p) => p,
+            None => "",
+        };
+        let _ = writeln!(
+            summary,
+            "{}|{}|{}|+{}|-{}",
+            file.path, prev, file.change_type, file.additions, file.deletions
+        );
+    }
+    sha256_hex(summary.as_bytes())
+}
+
+fn is_valid_object_or_head(raw: &str) -> bool {
+    if raw == "HEAD" {
+        return true;
+    }
+    let len = raw.len();
+    (len == 40 || len == 64 || (7..=40).contains(&len))
+        && raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn diff_preview(
+    runner: &GitRunner,
+    cwd: &Path,
+    base_env: &BTreeMap<String, String>,
+    base_ref: Option<&str>,
+    merge_base: Option<&str>,
+    commit_sha: Option<&str>,
+    ignore_whitespace: bool,
+    source_kind: Option<&str>,
+    metadata_only: bool,
+    file_path_filter: Option<(&str, Option<&str>, &str)>,
+) -> Result<Vec<DiffSourceItem>, GitError> {
+    let root = match runner.repo_root(cwd, base_env).await {
+        Ok(r) => r,
+        Err(err) => return Err(err),
+    };
+
+    if let Some(sha_raw) = commit_sha.map(str::trim).filter(|s| !s.is_empty()) {
+        if !is_valid_object_or_head(sha_raw) {
+            return Err(GitError::InvalidRef(format!("invalid commitSha '{sha_raw}'")));
+        }
+        let file_filter = file_path_filter.map(|(p, _, _)| p);
+        let src = match build_commit_diff_source(
+            runner,
+            &root,
+            base_env,
+            sha_raw,
+            ignore_whitespace,
+            metadata_only,
+            file_filter,
+        )
+        .await
+        {
+            Ok(s) => s,
+            Err(err) => return Err(err),
+        };
+        return Ok(vec![src]);
+    }
+
+    let head_exists = has_head_commit(runner, &root, base_env).await;
+    let current_branch = runner
+        .run(
+            &root,
+            base_env,
+            &["branch", "--show-current"],
+            true,
+            DEFAULT_GIT_READ_TIMEOUT,
+            None,
+        )
+        .await
+        .ok()
+        .map(|o| o.stdout_lossy().trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let mut sources = Vec::new();
+    let explicit_branch_range = source_kind == Some("branch-range")
+        || file_path_filter.is_some_and(|(_, _, sk)| sk == "branch-range");
+    let want_working = source_kind.is_none()
+        || source_kind == Some("working-tree")
+        || file_path_filter.is_some_and(|(_, _, sk)| sk == "working-tree");
+    let want_branch = (source_kind.is_none() || source_kind == Some("branch-range"))
+        && file_path_filter.is_none_or(|(_, _, sk)| sk == "branch-range");
+
+    if want_working {
+        let filter_path = file_path_filter.map(|(p, _, _)| p);
+        let wt_source = match build_working_tree_diff_source(
+            runner,
+            &root,
+            base_env,
+            head_exists,
+            current_branch.as_deref(),
+            ignore_whitespace,
+            metadata_only,
+            filter_path,
+        )
+        .await
+        {
+            Ok(s) => s,
+            Err(err) => return Err(err),
+        };
+        if !wt_source.files.is_empty() || source_kind == Some("working-tree") {
+            sources.push(wt_source);
+        }
+    }
+
+    if want_branch {
+        let detected_def = if head_exists {
+            detect_default_branch(runner, &root, base_env).await
+        } else {
+            None
+        };
+        let resolved_base = match base_ref.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(b) => Some(
+                match runner.validate_branch_name(&root, base_env, b).await {
+                    Ok(valid) => valid,
+                    Err(err) => return Err(err),
+                },
+            ),
+            None => detected_def,
+        };
+        let effective_base = resolved_base
+            .as_deref()
+            .filter(|b| current_branch.as_deref() != Some(*b));
+        if effective_base.is_some() || explicit_branch_range {
+            let filter_path = file_path_filter.map(|(p, _, _)| p);
+            let br_source = match build_branch_range_diff_source(
+                runner,
+                &root,
+                base_env,
+                head_exists,
+                effective_base,
+                current_branch.as_deref(),
+                merge_base,
+                ignore_whitespace,
+                metadata_only,
+                filter_path,
+            )
+            .await
+            {
+                Ok(s) => s,
+                Err(err) => return Err(err),
+            };
+            if !br_source.files.is_empty() || explicit_branch_range {
+                sources.push(br_source);
+            }
+        }
+    }
+
+    Ok(sources)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn build_working_tree_diff_source(
+    runner: &GitRunner,
+    root: &Path,
+    base_env: &BTreeMap<String, String>,
+    head_exists: bool,
+    current_branch: Option<&str>,
+    ignore_whitespace: bool,
+    metadata_only: bool,
+    file_filter: Option<&str>,
+) -> Result<DiffSourceItem, GitError> {
+    let mut numstat_map = HashMap::new();
+    let mut files = Vec::new();
+    let mut full_diff = String::new();
+
+    if head_exists {
+        let mut ns_args = vec!["diff", "--numstat", "-z"];
+        let mut st_args = vec!["diff", "--name-status", "-z", "-M"];
+        if ignore_whitespace {
+            ns_args.push("-w");
+            st_args.push("-w");
+        }
+        ns_args.push("HEAD");
+        st_args.push("HEAD");
+        if let Some(path) = file_filter {
+            ns_args.push("--");
+            ns_args.push(path);
+            st_args.push("--");
+            st_args.push(path);
+        }
+        if let Ok(ns_out) = runner
+            .run(root, base_env, &ns_args, true, DEFAULT_GIT_READ_TIMEOUT, None)
+            .await
+            && ns_out.success
+        {
+            parse_numstat_z(&ns_out.stdout, &mut numstat_map);
+        }
+        if let Ok(st_out) = runner
+            .run(root, base_env, &st_args, true, DEFAULT_GIT_READ_TIMEOUT, None)
+            .await
+            && st_out.success
+        {
+            for (change_type, path, previous_path) in parse_name_status_z(&st_out.stdout) {
+                let (additions, deletions) = match numstat_map.get(&path) {
+                    Some(pair) => *pair,
+                    None => (0, 0),
+                };
+                files.push(DiffFileStatItem {
+                    path,
+                    previous_path,
+                    change_type,
+                    additions,
+                    deletions,
+                });
+            }
+        }
+        if !metadata_only {
+            let mut p_args = vec!["diff", "--no-color"];
+            if ignore_whitespace {
+                p_args.push("-w");
+            }
+            p_args.push("HEAD");
+            if let Some(path) = file_filter {
+                p_args.push("--");
+                p_args.push(path);
+            }
+            if let Ok(p_out) = runner
+                .run(root, base_env, &p_args, true, DEFAULT_GIT_READ_TIMEOUT, None)
+                .await
+                && p_out.success
+            {
+                full_diff.push_str(&p_out.stdout_lossy());
+            }
+        }
+    }
+
+    let untracked_out = runner
+        .run(
+            root,
+            base_env,
+            &["ls-files", "--others", "--exclude-standard", "-z"],
+            true,
+            DEFAULT_GIT_READ_TIMEOUT,
+            None,
+        )
+        .await;
+    if let Ok(u_out) = untracked_out
+        && u_out.success
+    {
+        for slice in u_out.stdout.split(|b| *b == 0) {
+            if slice.is_empty() {
+                continue;
+            }
+            let rel = String::from_utf8_lossy(slice).into_owned();
+            if let Some(expected) = file_filter
+                && rel != expected
+            {
+                continue;
+            }
+            if let Some((patch, lines)) = synthesize_untracked_patch(root, &rel) {
+                files.push(DiffFileStatItem {
+                    path: rel,
+                    previous_path: None,
+                    change_type: "new".to_string(),
+                    additions: lines,
+                    deletions: 0,
+                });
+                if !metadata_only {
+                    full_diff.push_str(&patch);
+                }
+            }
+        }
+    }
+
+    let (clamped_diff, truncated) = clamp_diff_patch(full_diff);
+    let diff_hash = compute_diff_hash(&clamped_diff, &files);
+    Ok(DiffSourceItem {
+        id: "working-tree".to_string(),
+        kind: "working-tree".to_string(),
+        title: "Working Tree".to_string(),
+        commit_subject: None,
+        base_ref: current_branch.map(str::to_string),
+        head_ref: None,
+        merge_base: None,
+        diff: clamped_diff,
+        diff_hash,
+        truncated,
+        patches_deferred: metadata_only,
+        files,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn build_branch_range_diff_source(
+    runner: &GitRunner,
+    root: &Path,
+    base_env: &BTreeMap<String, String>,
+    head_exists: bool,
+    base_ref: Option<&str>,
+    head_ref: Option<&str>,
+    merge_base_override: Option<&str>,
+    ignore_whitespace: bool,
+    metadata_only: bool,
+    file_filter: Option<&str>,
+) -> Result<DiffSourceItem, GitError> {
+    let mb = if !head_exists {
+        String::new()
+    } else {
+        match merge_base_override.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(m) if is_valid_object_or_head(m) => m.to_string(),
+            _ => match base_ref {
+                Some(b) if head_ref != Some(b) => {
+                    let out = match runner
+                        .run_ok(
+                            root,
+                            base_env,
+                            &["merge-base", "HEAD", b],
+                            false,
+                            DEFAULT_GIT_READ_TIMEOUT,
+                        )
+                        .await
+                    {
+                        Ok(o) => o,
+                        Err(err) => return Err(err),
+                    };
+                    out.stdout_lossy().trim().to_string()
+                }
+                _ => "HEAD".to_string(),
+            },
+        }
+    };
+
+    let mut files = Vec::new();
+    let mut seen_paths = HashSet::new();
+    let mut full_diff = String::new();
+
+    if head_exists && !mb.is_empty() {
+        let mut numstat_map = HashMap::new();
+        let mut ns_args = vec!["diff", "--numstat", "-z"];
+        let mut st_args = vec!["diff", "--name-status", "-z", "-M"];
+        if ignore_whitespace {
+            ns_args.push("-w");
+            st_args.push("-w");
+        }
+        ns_args.push(&mb);
+        st_args.push(&mb);
+        if let Some(path) = file_filter {
+            ns_args.push("--");
+            ns_args.push(path);
+            st_args.push("--");
+            st_args.push(path);
+        }
+
+        if let Ok(ns_out) = runner
+            .run(root, base_env, &ns_args, true, DEFAULT_GIT_READ_TIMEOUT, None)
+            .await
+            && ns_out.success
+        {
+            parse_numstat_z(&ns_out.stdout, &mut numstat_map);
+        }
+        if let Ok(st_out) = runner
+            .run(root, base_env, &st_args, true, DEFAULT_GIT_READ_TIMEOUT, None)
+            .await
+            && st_out.success
+        {
+            for (change_type, path, previous_path) in parse_name_status_z(&st_out.stdout) {
+                let (additions, deletions) = match numstat_map.get(&path) {
+                    Some(pair) => *pair,
+                    None => (0, 0),
+                };
+                seen_paths.insert(path.clone());
+                files.push(DiffFileStatItem {
+                    path,
+                    previous_path,
+                    change_type,
+                    additions,
+                    deletions,
+                });
+            }
+        }
+
+        if !metadata_only {
+            let mut p_args = vec!["diff", "--no-color"];
+            if ignore_whitespace {
+                p_args.push("-w");
+            }
+            p_args.push(&mb);
+            if let Some(path) = file_filter {
+                p_args.push("--");
+                p_args.push(path);
+            }
+            if let Ok(p_out) = runner
+                .run(root, base_env, &p_args, true, DEFAULT_GIT_READ_TIMEOUT, None)
+                .await
+                && p_out.success
+            {
+                full_diff.push_str(&p_out.stdout_lossy());
+            }
+        }
+    }
+
+    let untracked_out = runner
+        .run(
+            root,
+            base_env,
+            &["ls-files", "--others", "--exclude-standard", "-z"],
+            true,
+            DEFAULT_GIT_READ_TIMEOUT,
+            None,
+        )
+        .await;
+    if let Ok(u_out) = untracked_out
+        && u_out.success
+    {
+        for slice in u_out.stdout.split(|b| *b == 0) {
+            if slice.is_empty() {
+                continue;
+            }
+            let rel = String::from_utf8_lossy(slice).into_owned();
+            if let Some(expected) = file_filter
+                && rel != expected
+            {
+                continue;
+            }
+            if seen_paths.contains(&rel) {
+                continue;
+            }
+            if let Some((patch, lines)) = synthesize_untracked_patch(root, &rel) {
+                seen_paths.insert(rel.clone());
+                files.push(DiffFileStatItem {
+                    path: rel,
+                    previous_path: None,
+                    change_type: "new".to_string(),
+                    additions: lines,
+                    deletions: 0,
+                });
+                if !metadata_only {
+                    full_diff.push_str(&patch);
+                }
+            }
+        }
+    }
+
+    let (clamped_diff, truncated) = clamp_diff_patch(full_diff);
+    let diff_hash = compute_diff_hash(&clamped_diff, &files);
+    let mb_valid = if head_exists && is_valid_object_or_head(&mb) {
+        Some(mb)
+    } else {
+        None
+    };
+    let id = match base_ref {
+        Some(b) => format!("branch-range:{b}"),
+        None => "branch-range".to_string(),
+    };
+    let title = match base_ref {
+        Some(b) => format!("Branch Changes vs {b}"),
+        None => "Changes".to_string(),
+    };
+
+    Ok(DiffSourceItem {
+        id,
+        kind: "branch-range".to_string(),
+        title,
+        commit_subject: None,
+        base_ref: base_ref.map(str::to_string),
+        head_ref: head_ref.map(str::to_string),
+        merge_base: mb_valid,
+        diff: clamped_diff,
+        diff_hash,
+        truncated,
+        patches_deferred: metadata_only,
+        files,
+    })
+}
+
+async fn build_commit_diff_source(
+    runner: &GitRunner,
+    root: &Path,
+    base_env: &BTreeMap<String, String>,
+    sha: &str,
+    ignore_whitespace: bool,
+    metadata_only: bool,
+    file_filter: Option<&str>,
+) -> Result<DiffSourceItem, GitError> {
+    let subj_out = runner
+        .run(
+            root,
+            base_env,
+            &["log", "-1", "--format=%s", sha],
+            true,
+            DEFAULT_GIT_READ_TIMEOUT,
+            None,
+        )
+        .await;
+    let subject = subj_out
+        .ok()
+        .filter(|o| o.success)
+        .map(|o| o.stdout_lossy().trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let mut numstat_map = HashMap::new();
+    let mut ns_args = vec!["show", "--format=", "--numstat", "-z"];
+    let mut st_args = vec!["show", "--format=", "--name-status", "-z", "-M"];
+    if ignore_whitespace {
+        ns_args.push("-w");
+        st_args.push("-w");
+    }
+    ns_args.push(sha);
+    st_args.push(sha);
+    if let Some(path) = file_filter {
+        ns_args.push("--");
+        ns_args.push(path);
+        st_args.push("--");
+        st_args.push(path);
+    }
+
+    if let Ok(ns_out) = runner
+        .run(root, base_env, &ns_args, true, DEFAULT_GIT_READ_TIMEOUT, None)
+        .await
+        && ns_out.success
+    {
+        parse_numstat_z(&ns_out.stdout, &mut numstat_map);
+    }
+    let mut files = Vec::new();
+    if let Ok(st_out) = runner
+        .run(root, base_env, &st_args, true, DEFAULT_GIT_READ_TIMEOUT, None)
+        .await
+        && st_out.success
+    {
+        for (change_type, path, previous_path) in parse_name_status_z(&st_out.stdout) {
+            let (additions, deletions) = match numstat_map.get(&path) {
+                Some(pair) => *pair,
+                None => (0, 0),
+            };
+            files.push(DiffFileStatItem {
+                path,
+                previous_path,
+                change_type,
+                additions,
+                deletions,
+            });
+        }
+    }
+
+    let mut full_diff = String::new();
+    if !metadata_only {
+        let mut p_args = vec!["show", "--format=", "--no-color"];
+        if ignore_whitespace {
+            p_args.push("-w");
+        }
+        p_args.push(sha);
+        if let Some(path) = file_filter {
+            p_args.push("--");
+            p_args.push(path);
+        }
+        if let Ok(p_out) = runner
+            .run(root, base_env, &p_args, true, DEFAULT_GIT_READ_TIMEOUT, None)
+            .await
+            && p_out.success
+        {
+            full_diff = p_out.stdout_lossy();
+        }
+    }
+    let (clamped_diff, truncated) = clamp_diff_patch(full_diff);
+    let diff_hash = compute_diff_hash(&clamped_diff, &files);
+    let short_sha = match sha.get(..8) {
+        Some(s) => s,
+        None => sha,
+    };
+    Ok(DiffSourceItem {
+        id: format!("commit:{sha}"),
+        kind: "commit".to_string(),
+        title: format!("Commit {short_sha}"),
+        commit_subject: subject,
+        base_ref: None,
+        head_ref: None,
+        merge_base: None,
+        diff: clamped_diff,
+        diff_hash,
+        truncated,
+        patches_deferred: metadata_only,
+        files,
+    })
+}
+
+async fn git_show_file(
+    runner: &GitRunner,
+    root: &Path,
+    base_env: &BTreeMap<String, String>,
+    rev: &str,
+    rel_path: &str,
+) -> String {
+    let spec = format!("{rev}:{rel_path}");
+    match runner
+        .run(
+            root,
+            base_env,
+            &["show", &spec],
+            true,
+            DEFAULT_GIT_READ_TIMEOUT,
+            None,
+        )
+        .await
+    {
+        Ok(out) if out.success && !out.stdout.contains(&0) => out.stdout_lossy(),
+        _ => String::new(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn diff_file_contents(
+    runner: &GitRunner,
+    cwd: &Path,
+    base_env: &BTreeMap<String, String>,
+    source_kind: &str,
+    change_type: &str,
+    base_ref: Option<&str>,
+    head_ref: Option<&str>,
+    old_path: &str,
+    new_path: &str,
+) -> Result<DiffFileContents, GitError> {
+    let root = match runner.repo_root(cwd, base_env).await {
+        Ok(r) => r,
+        Err(err) => return Err(err),
+    };
+    let old_contents = if change_type == "new" {
+        String::new()
+    } else {
+        let rev = match source_kind {
+            "branch-range" => match base_ref {
+                Some(b) if !b.trim().is_empty() => {
+                    match runner
+                        .run(
+                            &root,
+                            base_env,
+                            &["merge-base", "HEAD", b.trim()],
+                            true,
+                            DEFAULT_GIT_READ_TIMEOUT,
+                            None,
+                        )
+                        .await
+                    {
+                        Ok(o) if o.success => o.stdout_lossy().trim().to_string(),
+                        _ => b.trim().to_string(),
+                    }
+                }
+                _ => "HEAD".to_string(),
+            },
+            "commit" => format!("{}^", non_empty_or(head_ref, "HEAD")),
+            _ => "HEAD".to_string(),
+        };
+        git_show_file(runner, &root, base_env, &rev, old_path).await
+    };
+
+    let new_contents = if change_type == "deleted" {
+        String::new()
+    } else if source_kind == "working-tree" || source_kind == "branch-range" {
+        match crate::workspace_fs::read_file(&root.to_string_lossy(), new_path, true) {
+            Ok(res) => res.contents,
+            Err(_) => String::new(),
+        }
+    } else {
+        let rev = match head_ref {
+            Some(h) if !h.trim().is_empty() => h.trim(),
+            _ => "HEAD",
+        };
+        git_show_file(runner, &root, base_env, rev, new_path).await
+    };
+
+    Ok(DiffFileContents {
+        old_contents,
+        new_contents,
+    })
+}
+
+fn non_empty_or<'a>(opt: Option<&'a str>, fallback: &'a str) -> &'a str {
+    match opt {
+        Some(s) if !s.trim().is_empty() => s.trim(),
+        _ => fallback,
+    }
+}
+
+pub async fn branch_commits(
+    runner: &GitRunner,
+    cwd: &Path,
+    base_env: &BTreeMap<String, String>,
+    base_ref: Option<&str>,
+) -> Result<(Vec<BranchCommitItem>, bool), GitError> {
+    let root = match runner.repo_root(cwd, base_env).await {
+        Ok(r) => r,
+        Err(err) => return Err(err),
+    };
+    if !has_head_commit(runner, &root, base_env).await {
+        return Ok((Vec::new(), false));
+    }
+    let resolved_base = match base_ref.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(b) => Some(
+            match runner.validate_branch_name(&root, base_env, b).await {
+                Ok(v) => v,
+                Err(err) => return Err(err),
+            },
+        ),
+        None => detect_default_branch(runner, &root, base_env).await,
+    };
+    let range = match resolved_base {
+        Some(b) => format!("{b}..HEAD"),
+        None => "HEAD".to_string(),
+    };
+    let out = match runner
+        .run(
+            &root,
+            base_env,
+            &["log", "-n", "101", "--format=%H%x00%s%x00%cI", &range],
+            true,
+            DEFAULT_GIT_READ_TIMEOUT,
+            None,
+        )
+        .await
+    {
+        Ok(o) => o,
+        Err(err) => return Err(err),
+    };
+    if !out.success {
+        return Ok((Vec::new(), false));
+    }
+    let mut commits = Vec::new();
+    let mut truncated = false;
+    for line in out.stdout_lossy().lines() {
+        let mut fields = line.split('\0');
+        let Some(sha) = fields.next() else {
+            continue;
+        };
+        let Some(subject) = fields.next() else {
+            continue;
+        };
+        let Some(committed_at) = fields.next() else {
+            continue;
+        };
+        if commits.len() >= 100 {
+            truncated = true;
+            break;
+        }
+        commits.push(BranchCommitItem {
+            sha: sha.to_string(),
+            subject: subject.to_string(),
+            committed_at: committed_at.to_string(),
+        });
+    }
+    Ok((commits, truncated))
+}
+
+pub async fn stage_hunk(
+    runner: &GitRunner,
+    cwd: &Path,
+    base_env: &BTreeMap<String, String>,
+    patch: &str,
+) -> Result<(), GitError> {
+    let root = match runner.repo_root(cwd, base_env).await {
+        Ok(r) => r,
+        Err(err) => return Err(err),
+    };
+    let out = match runner
+        .run(
+            &root,
+            base_env,
+            &["apply", "--cached", "--unidiff-zero", "-"],
+            false,
+            DEFAULT_GIT_WRITE_TIMEOUT,
+            Some(patch.as_bytes()),
+        )
+        .await
+    {
+        Ok(o) => o,
+        Err(err) => return Err(err),
+    };
+    if !out.success {
+        return Err(GitError::CommandFailed(out.stderr_lossy().trim().to_string()));
+    }
+    Ok(())
+}
+
+pub async fn discard_file(
+    runner: &GitRunner,
+    cwd: &Path,
+    base_env: &BTreeMap<String, String>,
+    rel_path: &str,
+) -> Result<(), GitError> {
+    let root = match runner.repo_root(cwd, base_env).await {
+        Ok(r) => r,
+        Err(err) => return Err(err),
+    };
+    let trimmed = rel_path.trim();
+    if trimmed.is_empty() {
+        return Err(GitError::InvalidInput("path must not be empty".to_string()));
+    }
+    let tracked = runner
+        .run(
+            &root,
+            base_env,
+            &["ls-files", "--error-unmatch", "--", trimmed],
+            true,
+            DEFAULT_GIT_READ_TIMEOUT,
+            None,
+        )
+        .await
+        .is_ok_and(|o| o.success);
+
+    if tracked {
+        if let Err(err) = runner
+            .run_ok(
+                &root,
+                base_env,
+                &["checkout", "--", trimmed],
+                false,
+                DEFAULT_GIT_WRITE_TIMEOUT,
+            )
+            .await
+        {
+            return Err(err);
+        }
+    } else {
+        // Confine untracked deletion inside `root` by verifying canonical path / write_file check.
+        let target = root.join(trimmed);
+        if let Ok(canon) = dunce::canonicalize(&target)
+            && canon.starts_with(&root)
+            && canon.is_file()
+        {
+            let _ = write_file(&root.to_string_lossy(), trimmed, "");
+            let _ = fs::remove_file(canon);
+        }
+    }
+    Ok(())
+}
+
+pub async fn run_stacked_action(
+    runner: &GitRunner,
+    cwd: &Path,
+    base_env: &BTreeMap<String, String>,
+    action: &str,
+    commit_message: Option<&str>,
+    feature_branch: bool,
+    file_paths: Option<&[String]>,
+) -> Result<StackedActionOutcome, GitError> {
+    if matches!(action, "create_pr" | "commit_push_pr") {
+        return Err(GitError::InvalidInput(
+            "Creating pull requests isn't available in KingsCode yet.".to_string(),
+        ));
+    }
+    let root = match runner.repo_root(cwd, base_env).await {
+        Ok(r) => r,
+        Err(err) => return Err(err),
+    };
+
+    let mut branch_created = None;
+    if feature_branch {
+        let uid = uuid::Uuid::new_v4().to_string();
+        let short_uid = non_empty_or(uid.split('-').next(), "work");
+        let branch_name = format!("feat/{short_uid}");
+        if let Err(err) = runner
+            .run_ok(
+                &root,
+                base_env,
+                &["checkout", "-b", &branch_name],
+                false,
+                DEFAULT_GIT_WRITE_TIMEOUT,
+            )
+            .await
+        {
+            return Err(err);
+        }
+        branch_created = Some(branch_name);
+    }
+
+    let wants_commit = matches!(action, "commit" | "commit_push");
+    let wants_push = matches!(action, "push" | "commit_push");
+
+    let mut commit_sha = None;
+    let mut commit_subject = None;
+    let mut commit_status = "skipped_not_requested";
+
+    if wants_commit {
+        if let Some(paths) = file_paths.filter(|p| !p.is_empty()) {
+            let mut args: Vec<&str> = vec!["add", "--"];
+            for p in paths {
+                args.push(p.as_str());
+            }
+            if let Err(err) = runner
+                .run_ok(&root, base_env, &args, false, DEFAULT_GIT_WRITE_TIMEOUT)
+                .await
+            {
+                return Err(err);
+            }
+        } else if let Err(err) = runner
+            .run_ok(&root, base_env, &["add", "-A"], false, DEFAULT_GIT_WRITE_TIMEOUT)
+            .await
+        {
+            return Err(err);
+        }
+
+        let has_staged = !runner
+            .run(
+                &root,
+                base_env,
+                &["diff", "--cached", "--quiet"],
+                true,
+                DEFAULT_GIT_READ_TIMEOUT,
+                None,
+            )
+            .await
+            .is_ok_and(|o| o.success);
+
+        if has_staged {
+            let msg = match commit_message.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(m) => m.to_string(),
+                None => "chore: commit workspace changes".to_string(),
+            };
+            if let Err(err) = runner
+                .run_ok(
+                    &root,
+                    base_env,
+                    &["commit", "-m", &msg],
+                    false,
+                    DEFAULT_GIT_WRITE_TIMEOUT,
+                )
+                .await
+            {
+                return Err(err);
+            }
+            commit_sha = runner
+                .run(
+                    &root,
+                    base_env,
+                    &["rev-parse", "HEAD"],
+                    true,
+                    DEFAULT_GIT_READ_TIMEOUT,
+                    None,
+                )
+                .await
+                .ok()
+                .filter(|o| o.success)
+                .map(|o| o.stdout_lossy().trim().to_string());
+            commit_subject = Some(non_empty_or(msg.lines().next(), "commit").to_string());
+            commit_status = "created";
+        } else {
+            commit_status = "skipped_no_changes";
+        }
+    }
+
+    let mut push_status = "skipped_not_requested";
+    let mut pushed_branch = None;
+    let mut upstream_branch = None;
+    let mut set_upstream = false;
+
+    if wants_push {
+        let cur_branch = runner
+            .run(
+                &root,
+                base_env,
+                &["branch", "--show-current"],
+                true,
+                DEFAULT_GIT_READ_TIMEOUT,
+                None,
+            )
+            .await
+            .ok()
+            .filter(|o| o.success)
+            .map(|o| o.stdout_lossy().trim().to_string())
+            .filter(|s| !s.is_empty());
+        let Some(br) = cur_branch else {
+            return Err(GitError::CommandFailed(
+                "Cannot push detached HEAD".to_string(),
+            ));
+        };
+        let has_up = runner
+            .run(
+                &root,
+                base_env,
+                &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
+                true,
+                DEFAULT_GIT_READ_TIMEOUT,
+                None,
+            )
+            .await
+            .is_ok_and(|o| o.success);
+
+        let push_args: Vec<&str> = if has_up {
+            vec!["push"]
+        } else {
+            set_upstream = true;
+            vec!["push", "-u", "origin", &br]
+        };
+        if let Err(err) = runner
+            .run_ok(&root, base_env, &push_args, false, DEFAULT_GIT_WRITE_TIMEOUT)
+            .await
+        {
+            return Err(err);
+        }
+        push_status = "pushed";
+        upstream_branch = Some(format!("origin/{br}"));
+        pushed_branch = Some(br);
+    }
+
+    Ok(StackedActionOutcome {
+        branch_created,
+        commit_sha,
+        commit_subject,
+        commit_status,
+        push_status,
+        pushed_branch,
+        upstream_branch,
+        set_upstream,
+    })
+}

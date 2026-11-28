@@ -21,7 +21,7 @@ pub struct CoreDb {
     blobs_dir: PathBuf,
 }
 
-fn ensure_dir_0700(path: &Path) -> Result<(), CoreError> {
+pub(crate) fn ensure_dir_0700(path: &Path) -> Result<(), CoreError> {
     if !path.exists()
         && let Err(err) = fs::create_dir_all(path)
     {
@@ -43,7 +43,7 @@ fn ensure_dir_0700(path: &Path) -> Result<(), CoreError> {
     Ok(())
 }
 
-fn ensure_file_0600(path: &Path) -> Result<(), CoreError> {
+pub(crate) fn ensure_file_0600(path: &Path) -> Result<(), CoreError> {
     #[cfg(unix)]
     if path.exists() {
         use std::os::unix::fs::PermissionsExt;

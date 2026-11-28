@@ -3,11 +3,12 @@ import type { AgentAccount } from "./AgentAccount";
 import type { AgentAuthMethod } from "./AgentAuthMethod";
 import type { AgentAuthState } from "./AgentAuthState";
 import type { AgentConfigOption } from "./AgentConfigOption";
+import type { AgentSlashCommand } from "./AgentSlashCommand";
 
 /**
  * What a short-lived ACP handshake learned about an agent: models, options, and sign-in.
  */
-export type AgentProbe = { agentId: string, probedAtMs: number, agentName: string | null, agentVersion: string | null, configOptions: Array<AgentConfigOption>, authState: AgentAuthState, account: AgentAccount | null, authMethods: Array<AgentAuthMethod>, 
+export type AgentProbe = { agentId: string, probedAtMs: number, agentName: string | null, agentVersion: string | null, configOptions: Array<AgentConfigOption>, slashCommands: Array<AgentSlashCommand>, authState: AgentAuthState, account: AgentAccount | null, authMethods: Array<AgentAuthMethod>, 
 /**
  * True when the agent advertises `agentCapabilities.auth.logout`.
  */

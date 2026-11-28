@@ -18,6 +18,7 @@ pub struct ReconcileReport {
     pub expired_approvals: u64,
     pub reset_threads: u64,
     pub missing_worktrees: u64,
+    pub removed_orphaned_blobs: usize,
 }
 
 fn now_epoch_ms() -> i64 {
@@ -119,6 +120,17 @@ pub async fn reconcile_on_startup(store: &CoreStore) -> Result<ReconcileReport, 
             }
         }
     }
+
+    report.removed_orphaned_blobs = match store
+        .gc_orphaned_blobs(now_ms, crate::blobs::DEFAULT_UNBOUND_BLOB_MAX_AGE_MS, true)
+        .await
+    {
+        Ok(count) => count,
+        Err(err) => {
+            warn!(error = %err, "failed to sweep orphaned blobs during startup reconciliation");
+            0
+        }
+    };
 
     Ok(report)
 }

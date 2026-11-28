@@ -78,11 +78,11 @@ describe("answerUnsupportedRpc", () => {
   };
 
   it("fails actions with the feature's name, as an Effect or a Stream", async () => {
-    await expect(failureMessage(WS_METHODS.projectsWriteFile)).resolves.toBe(
-      "Saving project files isn't available in KingsCode yet.",
+    await expect(failureMessage(WS_METHODS.projectsCreateNew)).resolves.toBe(
+      "Creating a new project isn't available in KingsCode yet.",
     );
-    expect(Effect.isEffect(answerUnsupportedRpc(WS_METHODS.gitRunStackedAction))).toBe(false);
-    await expect(failureMessage(WS_METHODS.gitRunStackedAction)).resolves.toContain(
+    expect(Effect.isEffect(answerUnsupportedRpc(WS_METHODS.subscribeResourceTelemetry))).toBe(false);
+    await expect(failureMessage(WS_METHODS.subscribeResourceTelemetry)).resolves.toContain(
       "isn't available in KingsCode yet.",
     );
   });

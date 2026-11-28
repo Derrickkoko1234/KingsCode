@@ -17,12 +17,12 @@ Sources of truth:
 3. Set the feature's flag in `kingsCodeFeatures.ts` to `true`.
 4. Update `kingsCodeFeatures.test.ts` and tick the feature below.
 
-## Hidden features (flag is `false`)
+## Feature flags (`KINGSCODE_SUPPORTS`)
 
 | Status | Flag | What is hidden | Where it is gated | Needed before re-enabling |
 | --- | --- | --- | --- | --- |
-| [ ] | `git` | Git status, diffs and the Diff tab, branch picker and branch switching, git actions (commit, push, init) in thread details, Git fetch interval setting. Every folder is treated as non-git. | `ChatView.tsx`, `RightPanelTabs.tsx`, `chat/ThreadDetailsPanel.tsx`, `chat/ThreadDetailsItemsMenu.tsx`, `settings/BackgroundActivitySettings.tsx` | Daemon git runner: status, diff summary and file diffs, branches, stage/discard, commit/push (Phase 2 "Git Worktrees, Watchers & Live Diffs"). `ui-parity.md` → Source control. |
-| [ ] | `worktrees` | Worktree threads (new-thread workspace picker forced to the project folder), Settings → Worktrees, project worktree/repository settings, worktree layout, storage cleanup, Labs fast worktree checkout. | `ChatView.tsx`, `settings/SettingsPanels.tsx`, `settings/ProjectSettingsPanel.tsx`, `settings/ProjectDefaultsSettings.tsx`, `settings/LabsSettingsPanel.tsx`, `settings/settingsSearch.ts` | Managed worktrees under `~/.kingscode/worktrees`, `launchThread` with `worktree`/`existing_worktree` strategies (currently refuses with an error), `getWorktreeThreadIds`. Needs `git` first. |
+| [x] | `git` | Git status, diffs and the Diff tab, branch picker and branch switching, git actions (commit, push, init) in thread details, Git fetch interval setting. | `ChatView.tsx`, `RightPanelTabs.tsx`, `chat/ThreadDetailsPanel.tsx`, `chat/ThreadDetailsItemsMenu.tsx`, `settings/BackgroundActivitySettings.tsx` | Restored (`KINGSCODE_SUPPORTS.git = true`) via `crates/git` and `crates/daemon/src/git_rpc.rs`. `ui-parity.md` → Source control. |
+| [x] | `worktrees` | Worktree threads (new-thread workspace picker, managed `~/.kingscode/worktrees`), Settings → Worktrees, project worktree settings. | `ChatView.tsx`, `settings/SettingsPanels.tsx`, `settings/ProjectSettingsPanel.tsx`, `settings/ProjectDefaultsSettings.tsx`, `settings/LabsSettingsPanel.tsx`, `settings/settingsSearch.ts` | Restored (`KINGSCODE_SUPPORTS.worktrees = true`) via locked managed worktrees, `launchThread` worktree strategies, and `getWorktreeThreadIds`. |
 | [ ] | `pullRequests` | Pull requests page and sidebar button, PR panel/tab, PR rows in thread details, PR auto-settle, PR linking and in-app PR links, issues page and issue trackers (Linear), Settings → Source control & issues, publish/clone wizards and clone sources in the command palette. The Diffs settings page is labelled "Diffs" instead of "Diffs & pull requests". | `routes/_chat.pull-requests.tsx`, `routes/_chat.issues.tsx`, `sidebar/SidebarChrome.tsx`, `CommandPalette.tsx`, `RightPanelTabs.tsx`, `chat/ThreadDetailsPanel.tsx`, `settings/SettingsPanels.tsx`, `settings/settingsSearch.ts`, `hooks/usePullRequestLinking.ts`, `lib/openPullRequestLink.ts`, `ChatView.tsx` | `gh`/host integration for PR list and status, source control discovery, publish and clone. Needs `git`. `ui-parity.md` → Pull requests, Issues, Source control. |
 | [ ] | `remoteAccess` | KingsCode Connect / relay, pairing and the mobile app row, Settings → Environments and Sharing & access, other machines, guest links and sharing, "use in another app" (outside MCP clients), Labs linked environments. | `settings/SettingsPanels.tsx`, `settings/LabsSettingsPanel.tsx`, `settings/settingsSearch.ts`, `CommandPalette.tsx`, `chat/guestShareAvailability.ts` | A KingsCode-owned relay/pairing service and mobile app. Today these screens point at T3's hosted services. Clerk and relay are also disabled in `apps/web/vite.config.ts`. |
 | [ ] | `workflows` | Workflows page, workflows palette entry, Labs workflows. | `routes/_chat.workflows.tsx`, `settings/LabsSettingsPanel.tsx` | Daemon workflow runner. `ui-parity.md` → Workflows. |
@@ -40,16 +40,16 @@ These have no flag yet. They are still visible and show an error when used. Each
 
 | Status | Feature | Notes |
 | --- | --- | --- |
-| [ ] | Embedded terminal, and project actions that run in it | Phase 2 "Embedded Terminal Subsystem". Probably the first thing to hide or build. |
-| [ ] | Viewing and saving project files | Needs workspace file read/write in the daemon (Phase 2 TOCTOU-safe file access). |
-| [ ] | Project file and content search | `projectsSearchEntries` / `projectsSearchContents` return empty results today. |
-| [ ] | Message attachments | Sends fail with an error instead of dropping the files. Needs `POST /attachments` and blobs (Phase 2). |
+| [x] | Embedded terminal, and project actions that run in it | Wired via `crates/pty` (`portable-pty`), binary WebSocket transport, and `terminal.*` / `subscribeTerminalMetadata`. |
+| [x] | Viewing and saving project files | Wired via `cap-std`/`dunce` confined `workspace.read_file` / `workspace.write_file`. |
+| [x] | Project file and content search | Wired via `workspace.search_entries` and `workspace.search_contents` (`ignore`/`regex`). |
+| [x] | Message attachments | Wired via SQLite `blobs` + atomic `BlobStore`, `/api/attachments/*` & `/api/assets/*`, and base64 `image` ContentBlocks. |
 | [ ] | Thread search and find in thread | |
-| [ ] | Archived threads list | The daemon already supports archiving, so this is a quick one to wire. |
+| [x] | Archived threads list | Wired via `orchestration.getArchivedShellSnapshot`. |
 | [ ] | Saving and removing keyboard shortcuts | |
 | [ ] | Diagnostics page | |
 | [ ] | Starting a thread without a project | |
-| [ ] | Thread actions other than create/rename/archive/delete/send/interrupt/approve | `dispatchCommand` still returns success for command types it doesn't handle (see `ui-parity.md` → Known gaps). These need to be wired, or made to fail. |
+| [x] | Thread actions other than create/rename/archive/delete/send/interrupt/approve | `thread.model-selection.set` persists via `thread.update_model`, and unsupported `dispatchCommand` command types now fail explicitly with `"isn't available in KingsCode yet."` (UI-local watermark/mode toggles remain quiet). |
 
 Maybe unsupported, not reviewed yet: Voice settings, SnapShots settings, Labs "Suggest next prompt", text generation settings, and the `/guest` and `/connect-agent` routes.
 

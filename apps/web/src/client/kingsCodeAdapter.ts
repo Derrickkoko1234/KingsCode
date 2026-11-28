@@ -15,13 +15,34 @@ import type {
   AgentProbeResult,
   AppSettings,
   ApprovalDecision as DaemonApprovalDecision,
+  AttachmentCreateAssetUrlResult as DaemonAttachmentCreateAssetUrlResult,
+  AttachmentCreateUploadResult as DaemonAttachmentCreateUploadResult,
+  AttachmentPersistInlineResult as DaemonAttachmentPersistInlineResult,
+  AttachmentRef as DaemonAttachmentRef,
   DurableEvent,
   EnvHealth,
   EphemeralDelta,
+  GitBranchCommitsResult as DaemonGitBranchCommitsResult,
+  GitCreateRefResult as DaemonGitCreateRefResult,
+  GitCreateWorktreeResult as DaemonGitCreateWorktreeResult,
+  GitDiffFileContentsResult as DaemonGitDiffFileContentsResult,
+  GitDiffPreviewResult as DaemonGitDiffPreviewResult,
+  GitListRefsResult as DaemonGitListRefsResult,
+  GitPullResult as DaemonGitPullResult,
+  GitRunStackedActionResult as DaemonGitRunStackedActionResult,
+  GitStatusResult as DaemonGitStatusResult,
+  GitSwitchRefResult as DaemonGitSwitchRefResult,
   InFlightSnapshot,
   Project as DaemonProject,
   ProjectAddResult,
+  ProjectListResult,
   ProjectUpdateResult,
+  PtyAttachResult,
+  PtyLifecycleEvent,
+  PtyListResult,
+  PtyMetadataEvent,
+  PtySessionSnapshot,
+  PtySummary,
   SystemInfo,
   SystemSettingsGetResult,
   SystemSettingsSetResult,
@@ -31,9 +52,20 @@ import type {
   ThreadCreateResult,
   ThreadEventRecord,
   ThreadGetResult,
+  ThreadListResult,
   ThreadSubscribeResult,
+  ThreadWorktreeOccupantsResult,
   ThreadsSubscribeResult,
   Turn as DaemonTurn,
+  WorkspaceGetMetadataResult as DaemonWorkspaceGetMetadataResult,
+  WorkspaceListEntriesResult as DaemonWorkspaceListEntriesResult,
+  WorkspaceListIgnoredResult as DaemonWorkspaceListIgnoredResult,
+  WorkspaceReadFileResult as DaemonWorkspaceReadFileResult,
+  WorkspaceSearchContentsResult as DaemonWorkspaceSearchContentsResult,
+  WorkspaceSearchEntriesResult as DaemonWorkspaceSearchEntriesResult,
+  WorkspaceWriteFileResult as DaemonWorkspaceWriteFileResult,
+  WorktreeSetupCancelResult as DaemonWorktreeSetupCancelResult,
+  WorktreeSetupSnapshot as DaemonWorktreeSetupSnapshot,
 } from "@kingscode/protocol";
 import {
   AuthStandardClientScopes,
@@ -61,16 +93,32 @@ import {
   ThreadId,
   TurnItemId,
   WS_METHODS,
+  type AssetCreateUrlInput,
+  type AssetCreateUrlResult,
+  type AttachmentCreateUploadUrlInput,
+  type AttachmentCreateUploadUrlResult,
+  type AttachmentDeleteInput,
   type AuthSessionState,
+  type ChatAttachment,
+  type ChatFileAttachment,
+  type ChatImageAttachment,
   type EditorId,
   type ExecutionEnvironmentDescriptor,
   type FilesystemBrowseResult,
+  type FilesystemGetMetadataInput,
+  type FilesystemGetMetadataResult,
+  type GitActionProgressEvent,
+  type GitActionProgressPhase,
+  type GitRunStackedActionInput,
+  type GitRunStackedActionResult,
   type IsoDateTime,
   type ModelSelection,
   type OrchestrationProjectShell,
   type OrchestrationV2AppThread,
+  type OrchestrationV2ArchivedShellSnapshot,
   type OrchestrationV2Command,
   type OrchestrationV2ConversationMessage,
+  type OrchestrationV2GetWorktreeThreadIdsInput,
   type OrchestrationV2PlanArtifact,
   type OrchestrationV2PlanStep,
   type OrchestrationV2ProjectedTurnItem,
@@ -86,9 +134,23 @@ import {
   type OrchestrationV2ThreadStreamItem,
   type OrchestrationV2TurnItem,
   type OrchestrationV2TurnItemStatus,
+  type OrchestrationV2WorktreeThreadIds,
+  type PersistChatAttachmentsInput,
+  type PersistChatAttachmentsResult,
   type Project as ContractProject,
+  type ProjectListEntriesInput,
   type ProjectListEntriesResult,
+  type ProjectListIgnoredFilesInput,
+  type ProjectListIgnoredFilesResult,
   type ProjectMutation,
+  type ProjectReadFileInput,
+  type ProjectReadFileResult,
+  type ProjectSearchContentsInput,
+  type ProjectSearchContentsResult,
+  type ProjectSearchEntriesInput,
+  type ProjectSearchEntriesResult,
+  type ProjectWriteFileInput,
+  type ProjectWriteFileResult,
   type ProviderApprovalDecision,
   type ProviderAuthCancelInput,
   type ProviderAuthMethod,
@@ -102,6 +164,15 @@ import {
   type ProviderOptionDescriptor,
   type ProviderOptionSelection,
   type ProviderSetupInput,
+  type ReviewBranchCommitsInput,
+  type ReviewBranchCommitsResult,
+  type ReviewDiffChangeType,
+  type ReviewDiffFileContentsInput,
+  type ReviewDiffFileContentsResult,
+  type ReviewDiffPreviewInput,
+  type ReviewDiffPreviewResult,
+  type ReviewDiffPreviewSource,
+  type ReviewDiffPreviewSourceKind,
   type ServerAuthDescriptor,
   type ServerConfig,
   type ServerConfigStreamEvent,
@@ -109,7 +180,45 @@ import {
   type ServerProvider,
   type ServerProviderAuth,
   type ServerProviderModel,
+  type ServerProviderSlashCommand,
+  type TerminalAttachInput,
+  type TerminalAttachStreamEvent,
+  type TerminalClearInput,
+  type TerminalCloseInput,
+  type TerminalMetadataStreamEvent,
+  type TerminalObserveInput,
+  type TerminalOpenInput,
+  type TerminalResizeInput,
+  type TerminalSessionSnapshot,
+  type TerminalSummary,
+  type TerminalWriteInput,
+  type VcsBranchStatus,
+  type VcsCreateRefInput,
+  type VcsCreateRefResult,
+  type VcsCreateWorktreeInput,
+  type VcsCreateWorktreeResult,
+  type VcsInitInput,
+  type VcsListRefsInput,
   type VcsListRefsResult,
+  type VcsPullInput,
+  type VcsPullResult,
+  type VcsRefreshStatusResult,
+  type VcsRemoveWorktreeInput,
+  type VcsStatusInput,
+  type VcsStatusLocalResult,
+  type VcsStatusRemoteResult,
+  type VcsStatusStreamEvent,
+  type VcsStatusSubscriptionInput,
+  type VcsSwitchRefInput,
+  type VcsSwitchRefResult,
+  type WorktreeSetupCancelInput,
+  type WorktreeSetupCancelResult,
+  type WorktreeSetupPhase,
+  type WorktreeSetupSnapshot,
+  type WorktreeSetupStageId,
+  type WorktreeSetupStageStatus,
+  type WorktreeSetupStreamEvent,
+  type WorktreeSetupSubscribeInput,
 } from "@t3tools/contracts";
 import {
   ConnectionTransientError,
@@ -613,6 +722,25 @@ function modelsForAgent(
   ];
 }
 
+function slashCommandsFromProbe(probe: AgentProbe | undefined): Array<ServerProviderSlashCommand> {
+  if (!probe) return [];
+  const seenNames = new Set<string>();
+  return probe.slashCommands.flatMap((cmd): Array<ServerProviderSlashCommand> => {
+    const name = cmd.name.trim().replace(/^\/+/, "");
+    if (!name || seenNames.has(name)) return [];
+    seenNames.add(name);
+    const description = cmd.description?.trim();
+    const inputHint = cmd.inputHint?.trim();
+    return [
+      {
+        name,
+        ...(description ? { description } : {}),
+        ...(inputHint ? { input: { hint: inputHint } } : {}),
+      },
+    ];
+  });
+}
+
 function providerAuthFromProbe(probe: AgentProbe | undefined): ServerProviderAuth {
   if (!probe) return { status: "unknown" };
   const label = probe.account?.label.trim();
@@ -709,7 +837,7 @@ export function mapSystemToServerConfig(
           : {}),
       checkedAt,
       models: modelsForAgent(agent, probe),
-      slashCommands: [],
+      slashCommands: slashCommandsFromProbe(probe),
       skills: [],
     };
   });
@@ -879,6 +1007,241 @@ export function mapThreadToShell(
   };
 }
 
+export function mapChatAttachmentsToDaemon(
+  attachments: ReadonlyArray<ChatAttachment> | undefined,
+): Array<DaemonAttachmentRef> {
+  if (!attachments || attachments.length === 0) return [];
+  return attachments.map((att) => ({
+    id: att.id,
+    name: att.name,
+    mimeType: att.mimeType,
+    sizeBytes: att.sizeBytes,
+    path: null,
+  }));
+}
+
+export function mapDaemonAttachmentsToChat(
+  attachments: ReadonlyArray<DaemonAttachmentRef> | undefined,
+): Array<ChatAttachment> {
+  if (!attachments || attachments.length === 0) return [];
+  return attachments.map((att): ChatAttachment => {
+    const id = att.id as ChatImageAttachment["id"];
+    if (/^image\//i.test(att.mimeType)) {
+      return {
+        type: "image",
+        id,
+        name: att.name,
+        mimeType: att.mimeType,
+        sizeBytes: att.sizeBytes,
+      } satisfies ChatImageAttachment;
+    }
+    return {
+      type: "file",
+      id,
+      name: att.name,
+      mimeType: att.mimeType,
+      sizeBytes: Math.max(1, att.sizeBytes),
+    } satisfies ChatFileAttachment;
+  });
+}
+
+function mapDaemonGitStatusToLocal(st: DaemonGitStatusResult): VcsStatusLocalResult {
+  const hasBranchChanges =
+    st.defaultBaseRef !== null || st.branchInsertions > 0 || st.branchDeletions > 0;
+  return {
+    isRepo: st.isRepo,
+    hasPrimaryRemote: st.hasPrimaryRemote,
+    isDefaultRef: st.isDefaultRef,
+    refName: st.refName,
+    hasWorkingTreeChanges: st.hasWorkingTreeChanges,
+    workingTree: {
+      ...(st.rootPath ? { rootPath: st.rootPath } : {}),
+      files: st.files,
+      insertions: st.insertions,
+      deletions: st.deletions,
+    },
+    ...(hasBranchChanges
+      ? {
+          branchChanges: {
+            baseRef: st.defaultBaseRef,
+            insertions: st.branchInsertions,
+            deletions: st.branchDeletions,
+          },
+        }
+      : {}),
+  };
+}
+
+function mapDaemonGitStatusToRemote(st: DaemonGitStatusResult): VcsStatusRemoteResult {
+  return {
+    hasUpstream: st.hasUpstream,
+    aheadCount: st.aheadCount,
+    behindCount: st.behindCount,
+    ...(st.hasUpstream || st.aheadOfDefaultCount > 0
+      ? { aheadOfDefaultCount: st.aheadOfDefaultCount }
+      : {}),
+    pr: null,
+  };
+}
+
+function mapDaemonGitStatusToRefreshResult(st: DaemonGitStatusResult): VcsRefreshStatusResult {
+  return {
+    ...mapDaemonGitStatusToLocal(st),
+    ...mapDaemonGitStatusToRemote(st),
+    ...(st.refsDigest ? { refsDigest: st.refsDigest } : {}),
+  };
+}
+
+function mapDaemonGitListRefs(res: DaemonGitListRefsResult): VcsListRefsResult {
+  return {
+    isAtRepositoryRoot: res.isAtRepositoryRoot,
+    refs: res.refs.map((r) => ({
+      name: r.name,
+      isRemote: r.isRemote,
+      ...(r.remoteName ? { remoteName: r.remoteName } : {}),
+      ...(r.upstreamRef ? { upstreamRef: r.upstreamRef } : {}),
+      current: r.current,
+      isDefault: r.isDefault,
+      worktreePath: r.worktreePath,
+    })),
+    isRepo: res.isRepo,
+    hasPrimaryRemote: res.hasPrimaryRemote,
+    nextCursor: res.nextCursor,
+    totalCount: res.totalCount,
+  };
+}
+
+function mapDaemonWorktreeSetupSnapshot(snap: DaemonWorktreeSetupSnapshot): WorktreeSetupSnapshot {
+  return {
+    threadId: ThreadId.make(snap.threadId),
+    phase: snap.phase as WorktreeSetupPhase,
+    startedAt: isoFromMs(snap.startedAtMs),
+    endedAt: snap.endedAtMs === null ? null : isoFromMs(snap.endedAtMs),
+    branch: snap.branch,
+    baseRef: snap.baseRef,
+    worktreePath: snap.worktreePath,
+    setupScript: snap.setupScriptCommand
+      ? {
+          name: "Setup script",
+          command: snap.setupScriptCommand,
+          terminalId: `setup-${snap.threadId}`,
+        }
+      : null,
+    stages: snap.stages.map((s) => ({
+      id: s.id as WorktreeSetupStageId,
+      status: s.status as WorktreeSetupStageStatus,
+      startedAt: s.startedAtMs === null ? null : isoFromMs(s.startedAtMs),
+      endedAt: s.endedAtMs === null ? null : isoFromMs(s.endedAtMs),
+      percent: s.percent,
+      detail: s.detail,
+      tail: [...s.tail],
+    })),
+    error: snap.error,
+    sequence: snap.sequence,
+  };
+}
+
+function mapDaemonGitRunStackedResult(res: DaemonGitRunStackedActionResult): GitRunStackedActionResult {
+  const action = res.action as GitRunStackedActionInput["action"];
+  const title =
+    res.commitStatus === "created" && res.pushStatus === "pushed"
+      ? "Committed and pushed changes"
+      : res.commitStatus === "created"
+        ? "Committed changes"
+        : res.pushStatus === "pushed"
+          ? "Pushed changes"
+          : res.pushStatus === "skipped_up_to_date"
+            ? "Already up to date"
+            : "No changes to commit";
+
+  return {
+    action,
+    branch: {
+      status: res.branchCreated ? "created" : "skipped_not_requested",
+      ...(res.branchCreated ? { name: res.branchCreated } : {}),
+    },
+    commit: {
+      status: res.commitStatus as GitRunStackedActionResult["commit"]["status"],
+      ...(res.commitSha ? { commitSha: res.commitSha } : {}),
+      ...(res.commitSubject ? { subject: res.commitSubject } : {}),
+    },
+    push: {
+      status: res.pushStatus as GitRunStackedActionResult["push"]["status"],
+      ...(res.pushedBranch ? { branch: res.pushedBranch } : {}),
+      ...(res.upstreamBranch ? { upstreamBranch: res.upstreamBranch } : {}),
+      ...(res.setUpstream ? { setUpstream: true } : {}),
+    },
+    pr: {
+      status: "skipped_not_requested",
+    },
+    toast: {
+      title,
+      cta: { kind: "none" },
+    },
+  };
+}
+
+const PTY_CREDIT_HIGH_WATER_BYTES = 64 * 1024;
+
+function decodeBase64Bytes(b64: string): Uint8Array {
+  if (!b64) return new Uint8Array(0);
+  const raw = globalThis.atob(b64);
+  const out = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i += 1) {
+    out[i] = raw.charCodeAt(i);
+  }
+  return out;
+}
+
+function encodeBytesToBase64(bytes: Uint8Array): string {
+  let binary = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.byteLength; i += chunk) {
+    const slice = bytes.subarray(i, i + chunk);
+    binary += String.fromCharCode(...slice);
+  }
+  return globalThis.btoa(binary);
+}
+
+function mapDaemonPtySummary(s: PtySummary): TerminalSummary {
+  return {
+    threadId: ThreadId.make(s.threadId),
+    terminalId: s.terminalId,
+    cwd: s.cwd,
+    worktreePath: s.worktreePath,
+    status: s.status as TerminalSummary["status"],
+    pid: s.pid,
+    exitCode: s.exitCode,
+    exitSignal: s.exitSignal,
+    hasRunningSubprocess: s.hasRunningSubprocess,
+    label: s.label,
+    updatedAt: isoFromMs(s.updatedAtMs),
+  };
+}
+
+function mapDaemonPtySnapshot(s: PtySessionSnapshot): TerminalSessionSnapshot {
+  const historyBytes = decodeBase64Bytes(s.historyBase64);
+  const history = new TextDecoder("utf-8", { ignoreBOM: true }).decode(historyBytes);
+  return {
+    threadId: ThreadId.make(s.threadId),
+    terminalId: s.terminalId,
+    cwd: s.cwd,
+    worktreePath: s.worktreePath,
+    status: s.status as TerminalSessionSnapshot["status"],
+    pid: s.pid,
+    supportsConditionalWrites: false,
+    history,
+    exitCode: s.exitCode,
+    exitSignal: s.exitSignal,
+    label: s.label,
+    updatedAt: isoFromMs(s.updatedAtMs),
+    sequence: s.sequence,
+    cols: s.cols,
+    rows: s.rows,
+    ...(s.error ? { error: s.error } : {}),
+  };
+}
+
 export interface BuildThreadProjectionInput {
   readonly thread: DaemonThread;
   readonly turns: ReadonlyArray<DaemonTurn>;
@@ -1005,6 +1368,7 @@ export function buildThreadProjection(
         const messageId = MessageId.make(evt.message_id);
         const runId = toRunId(evt.turn_id);
         const nodeId = NodeId.make(`node-user-${evt.message_id}`);
+        const mappedAttachments = mapDaemonAttachmentsToChat(evt.attachments);
         messages.push({
           createdBy: "user",
           creationSource: "user_ui",
@@ -1014,7 +1378,7 @@ export function buildThreadProjection(
           nodeId,
           role: "user",
           text: evt.text,
-          attachments: [],
+          attachments: mappedAttachments,
           streaming: false,
           createdAt: evtTimestamp,
           updatedAt: evtTimestamp,
@@ -1040,7 +1404,7 @@ export function buildThreadProjection(
           messageId,
           inputIntent: "turn_start",
           text: evt.text,
-          attachments: [],
+          attachments: mappedAttachments,
         });
         break;
       }
@@ -2516,6 +2880,250 @@ export function createKingsCodeRpcSessionLayer(
           probeAgentInBackground(agentId, false),
         );
 
+        // Ref-counts active git watcher subscriptions per workspace directory so
+        // `subscribeVcsStatus` and `subscribeVcsBranch` can share one daemon watcher.
+        const gitWatcherRefCounts = new Map<string, number>();
+        const subscribeGitStatusTopic = (
+          cwd: string,
+          onStatus: (st: DaemonGitStatusResult) => void,
+          onError: (err: Error) => void,
+        ): (() => void) => {
+          const prevCount = gitWatcherRefCounts.get(cwd) ?? 0;
+          gitWatcherRefCounts.set(cwd, prevCount + 1);
+          const unlistenTopic = daemonClient.subscribeTopic(`git:${cwd}`, (payload) => {
+            onStatus(payload as DaemonGitStatusResult);
+          });
+          let active = true;
+          void daemonClient
+            .request<DaemonGitStatusResult>("git.subscribe_status", { cwd })
+            .then((initial) => {
+              if (active) {
+                onStatus(initial);
+              }
+            })
+            .catch((err) => {
+              if (active) {
+                onError(err instanceof Error ? err : new Error(String(err)));
+              }
+            });
+
+          return () => {
+            active = false;
+            unlistenTopic();
+            const count = gitWatcherRefCounts.get(cwd) ?? 1;
+            if (count <= 1) {
+              gitWatcherRefCounts.delete(cwd);
+              void daemonClient
+                .request("git.unsubscribe_status", { cwd })
+                .catch(() => undefined);
+            } else {
+              gitWatcherRefCounts.set(cwd, count - 1);
+            }
+          };
+        };
+
+        const ptyIdByTerminalKey = new Map<string, string>();
+        const terminalKey = (threadId: string, terminalId: string) =>
+          `${threadId}\0${terminalId}`;
+        const createTerminalAttachOrObserveStream = (
+          mode: "attach" | "observe",
+          input: TerminalAttachInput | TerminalObserveInput,
+        ): Stream.Stream<TerminalAttachStreamEvent, Error> =>
+          Stream.callback<TerminalAttachStreamEvent, Error>((queue) =>
+            Effect.acquireRelease(
+              Effect.sync(() => {
+                let active = true;
+                let activePtyId: string | null = null;
+                let activeSubId: number | null = null;
+                let unlistenBinary: (() => void) | null = null;
+                let unlistenTopic: (() => void) | null = null;
+                let creditAccum = 0;
+                const utf8Decoder = new TextDecoder("utf-8", { ignoreBOM: true });
+
+                const flushDecoderTail = () => {
+                  const tail = utf8Decoder.decode();
+                  if (tail.length > 0) {
+                    Queue.offerUnsafe(queue, {
+                      type: "output",
+                      threadId: input.threadId,
+                      terminalId: input.terminalId,
+                      data: tail,
+                    });
+                  }
+                };
+
+                const rpcMethod = mode === "attach" ? "pty.attach" : "pty.observe";
+                const attachInput = input as TerminalAttachInput;
+                const rpcParams =
+                  mode === "attach"
+                    ? {
+                        threadId: attachInput.threadId,
+                        terminalId: attachInput.terminalId,
+                        ...(attachInput.cwd !== undefined ? { cwd: attachInput.cwd } : {}),
+                        ...(attachInput.worktreePath !== undefined
+                          ? { worktreePath: attachInput.worktreePath }
+                          : {}),
+                        ...(attachInput.cols !== undefined ? { cols: attachInput.cols } : {}),
+                        ...(attachInput.rows !== undefined ? { rows: attachInput.rows } : {}),
+                        ...(attachInput.env !== undefined ? { env: attachInput.env } : {}),
+                        ...(attachInput.restartIfNotRunning !== undefined
+                          ? { restartIfNotRunning: attachInput.restartIfNotRunning }
+                          : {}),
+                        ...(attachInput.maxHistoryBytes !== undefined
+                          ? { maxHistoryBytes: attachInput.maxHistoryBytes }
+                          : {}),
+                      }
+                    : {
+                        threadId: input.threadId,
+                        terminalId: input.terminalId,
+                      };
+
+                void daemonClient
+                  .request<PtyAttachResult>(rpcMethod, rpcParams)
+                  .then((res) => {
+                    if (!active) {
+                      void daemonClient
+                        .request("pty.detach", {
+                          ptyId: res.snapshot.ptyId,
+                          subscriberId: res.subscriberId,
+                          isAttached: mode === "attach",
+                        })
+                        .catch(() => undefined);
+                      return;
+                    }
+                    activePtyId = res.snapshot.ptyId;
+                    activeSubId = res.subscriberId;
+                    ptyIdByTerminalKey.set(
+                      terminalKey(input.threadId, input.terminalId),
+                      activePtyId,
+                    );
+
+                    unlistenTopic = daemonClient.subscribeTopic(
+                      `pty_event:${activePtyId}`,
+                      (rawEv) => {
+                        if (!active) return;
+                        const ev = rawEv as PtyLifecycleEvent;
+                        switch (ev.kind) {
+                          case "restarted":
+                            if (ev.snapshot) {
+                              Queue.offerUnsafe(queue, {
+                                type: "restarted",
+                                snapshot: mapDaemonPtySnapshot(ev.snapshot),
+                              });
+                            }
+                            return;
+                          case "cleared":
+                            Queue.offerUnsafe(queue, {
+                              type: "cleared",
+                              threadId: ev.threadId,
+                              terminalId: ev.terminalId,
+                              sequence: ev.sequence,
+                            });
+                            return;
+                          case "exited":
+                            flushDecoderTail();
+                            Queue.offerUnsafe(queue, {
+                              type: "exited",
+                              threadId: ev.threadId,
+                              terminalId: ev.terminalId,
+                              sequence: ev.sequence,
+                              exitCode: ev.exitCode ?? null,
+                              exitSignal: ev.exitSignal ?? null,
+                            });
+                            return;
+                          case "closed":
+                            flushDecoderTail();
+                            Queue.offerUnsafe(queue, {
+                              type: "closed",
+                              threadId: ev.threadId,
+                              terminalId: ev.terminalId,
+                              sequence: ev.sequence,
+                            });
+                            return;
+                          case "error":
+                            Queue.offerUnsafe(queue, {
+                              type: "error",
+                              threadId: ev.threadId,
+                              terminalId: ev.terminalId,
+                              sequence: ev.sequence,
+                              message: ev.message ?? "Terminal error",
+                            });
+                            return;
+                          case "activity":
+                            Queue.offerUnsafe(queue, {
+                              type: "activity",
+                              threadId: ev.threadId,
+                              terminalId: ev.terminalId,
+                              sequence: ev.sequence,
+                              hasRunningSubprocess: ev.hasRunningSubprocess ?? false,
+                              label: ev.label ?? "shell",
+                              ...(ev.cols !== undefined ? { cols: ev.cols } : {}),
+                              ...(ev.rows !== undefined ? { rows: ev.rows } : {}),
+                            });
+                            return;
+                        }
+                      },
+                    );
+
+                    unlistenBinary = daemonClient.subscribePtyBinary(activePtyId, (chunk) => {
+                      if (!active) return;
+                      const decoded = utf8Decoder.decode(chunk, { stream: true });
+                      if (decoded.length > 0) {
+                        Queue.offerUnsafe(queue, {
+                          type: "output",
+                          threadId: input.threadId,
+                          terminalId: input.terminalId,
+                          data: decoded,
+                        });
+                      }
+                      if (mode === "attach") {
+                        creditAccum += chunk.byteLength;
+                        if (creditAccum >= PTY_CREDIT_HIGH_WATER_BYTES) {
+                          const grant = creditAccum;
+                          creditAccum = 0;
+                          void daemonClient
+                            .request("pty.credit", {
+                              ptyId: activePtyId,
+                              bytes: grant,
+                            })
+                            .catch(() => undefined);
+                        }
+                      }
+                    });
+
+                    Queue.offerUnsafe(queue, {
+                      type: "snapshot",
+                      snapshot: mapDaemonPtySnapshot(res.snapshot),
+                    });
+                  })
+                  .catch((err) => {
+                    if (active) {
+                      Queue.failCauseUnsafe(
+                        queue,
+                        Cause.fail(err instanceof Error ? err : new Error(String(err))),
+                      );
+                    }
+                  });
+
+                return () => {
+                  active = false;
+                  unlistenBinary?.();
+                  unlistenTopic?.();
+                  if (activePtyId !== null && activeSubId !== null) {
+                    void daemonClient
+                      .request("pty.detach", {
+                        ptyId: activePtyId,
+                        subscriberId: activeSubId,
+                        isAttached: mode === "attach",
+                      })
+                      .catch(() => undefined);
+                  }
+                };
+              }),
+              (cleanup) => Effect.sync(cleanup),
+            ),
+          );
+
         const handleProjectMutation = async (input: ProjectMutation): Promise<ContractProject> => {
           switch (input.type) {
             case "project.create": {
@@ -2576,18 +3184,11 @@ export function createKingsCodeRpcSessionLayer(
 
         /**
          * Starts a new thread (or reuses one) and sends its first message: the composer's path for
-         * the first message of a new thread.
-         *
-         * @throws Error for worktree launches, which the daemon cannot prepare yet.
+         * the first message of a new thread. Supports local root, managed worktree, and existing worktree.
          */
         const launchThread = async (
           input: OrchestrationV2ThreadLaunchInput,
         ): Promise<OrchestrationV2ThreadLaunchResult> => {
-          if (input.workspaceStrategy.type !== "root") {
-            throw new Error(
-              "Worktree threads aren't available in KingsCode yet. Start the thread in the project folder instead.",
-            );
-          }
           let threadId = input.threadId;
           let resumed = false;
           if (threadId !== undefined && input.reuseExistingThread === true) {
@@ -2597,14 +3198,28 @@ export function createKingsCodeRpcSessionLayer(
             );
           }
           if (!resumed) {
-            const created = await daemonClient.request<ThreadCreateResult>("thread.create", {
+            const strategy = input.workspaceStrategy;
+            const createParams: Record<string, unknown> = {
               ...(threadId === undefined ? {} : { id: threadId }),
               projectId: input.projectId,
               title: input.title,
               providerAgentId: agentIdForInstanceId(input.modelSelection.instanceId),
               model: input.modelSelection.model,
-              workspaceMode: "local",
-            });
+              workspaceMode: strategy.type === "root" ? "local" : "worktree",
+              ...(strategy.branch ? { branch: strategy.branch } : {}),
+            };
+            if (strategy.type === "worktree") {
+              createParams.baseRef = strategy.baseRef;
+              if (strategy.startFromOrigin !== undefined) {
+                createParams.startFromOrigin = strategy.startFromOrigin;
+              }
+            } else if (strategy.type === "existing_worktree") {
+              createParams.worktreePath = strategy.worktreePath;
+            }
+            const created = await daemonClient.request<ThreadCreateResult>(
+              "thread.create",
+              createParams,
+            );
             threadId = ThreadId.make(created.thread.id);
           }
           if (threadId === undefined) {
@@ -2612,9 +3227,11 @@ export function createKingsCodeRpcSessionLayer(
           }
           if (input.initialMessage !== undefined) {
             const configValues = configValuesFromSelections(input.modelSelection.options);
+            const daemonAttachments = mapChatAttachmentsToDaemon(input.initialMessage.attachments);
             await daemonClient.request("turn.send", {
               threadId,
               text: input.initialMessage.text,
+              ...(daemonAttachments.length > 0 ? { attachments: daemonAttachments } : {}),
               ...(input.initialMessage.messageId === undefined
                 ? {}
                 : { messageId: input.initialMessage.messageId }),
@@ -2635,6 +3252,8 @@ export function createKingsCodeRpcSessionLayer(
                 providerAgentId: agentIdForInstanceId(cmd.modelSelection.instanceId),
                 model: cmd.modelSelection.model,
                 workspaceMode: cmd.worktreePath ? "worktree" : "local",
+                ...(cmd.branch ? { branch: cmd.branch } : {}),
+                ...(cmd.worktreePath ? { worktreePath: cmd.worktreePath } : {}),
               });
               return { sequence: created.thread.lastSeq };
             }
@@ -2644,7 +3263,25 @@ export function createKingsCodeRpcSessionLayer(
                   threadId: cmd.threadId,
                   title: cmd.title,
                 });
+                return { sequence: 0 };
               }
+              if (
+                cmd.branch !== undefined ||
+                cmd.worktreePath !== undefined ||
+                cmd.linkedPullRequest !== undefined ||
+                cmd.regenerateTitle !== undefined ||
+                cmd.limitRecovery !== undefined
+              ) {
+                throw new Error("Updating that thread metadata isn't available in KingsCode yet.");
+              }
+              return { sequence: 0 };
+            }
+            case "thread.model-selection.set": {
+              await daemonClient.request("thread.update_model", {
+                threadId: cmd.threadId,
+                model: cmd.modelSelection.model,
+                providerAgentId: agentIdForInstanceId(cmd.modelSelection.instanceId),
+              });
               return { sequence: 0 };
             }
             case "thread.archive":
@@ -2663,9 +3300,11 @@ export function createKingsCodeRpcSessionLayer(
             }
             case "message.dispatch": {
               const configValues = configValuesFromSelections(cmd.modelSelection?.options);
+              const daemonAttachments = mapChatAttachmentsToDaemon(cmd.attachments);
               await daemonClient.request("turn.send", {
                 threadId: cmd.threadId,
                 text: cmd.text,
+                ...(daemonAttachments.length > 0 ? { attachments: daemonAttachments } : {}),
                 // The UI shows its own copy under this id until the stored message replaces it.
                 messageId: cmd.messageId,
                 ...(cmd.modelSelection?.model ? { model: cmd.modelSelection.model } : {}),
@@ -2687,8 +3326,67 @@ export function createKingsCodeRpcSessionLayer(
               });
               return { sequence: 0 };
             }
-            default:
+            // UI-local read watermarks and mode toggles have no server store yet; keep quiet.
+            case "thread.visit":
+            case "thread.mark-unread":
+            case "thread.runtime-mode.set":
+            case "thread.interaction-mode.set":
               return { sequence: 0 };
+            case "thread.settle":
+            case "thread.auto-settle":
+            case "thread.unsettle":
+            case "thread.auto-settle.set":
+              throw new Error("Settling threads isn't available in KingsCode yet.");
+            case "thread.snooze":
+            case "thread.unsnooze":
+              throw new Error("Snoozing threads isn't available in KingsCode yet.");
+            case "thread.pin":
+            case "thread.unpin":
+            case "thread.pin.reorder":
+            case "thread.active.reorder":
+              throw new Error("Pinning and reordering threads isn't available in KingsCode yet.");
+            case "thread.tag.set":
+              throw new Error("Thread tags aren't available in KingsCode yet.");
+            case "thread.fork":
+            case "thread.merge_back":
+              throw new Error("Forking threads isn't available in KingsCode yet.");
+            case "checkpoint.rollback":
+              throw new Error("Rolling back checkpoints isn't available in KingsCode yet.");
+            case "queued-message.promote-to-steer":
+            case "queue.resume":
+            case "queued-run.start":
+            case "queued-run.reorder":
+            case "queued-run.cancel":
+            case "queued-run.edit":
+              throw new Error("Message queuing and steering isn't available in KingsCode yet.");
+            case "thread.pull-request.link":
+            case "thread.pull-request.unlink":
+            case "thread.pull-request-link.sync":
+            case "thread.pull-request.watch":
+            case "thread.pull-request.sync":
+              throw new Error("Pull request linking isn't available in KingsCode yet.");
+            case "thread.issue.link":
+            case "thread.issue.unlink":
+              throw new Error("Issue linking isn't available in KingsCode yet.");
+            case "provider.switch":
+            case "provider-session.detach":
+              throw new Error("Switching provider sessions isn't available in KingsCode yet.");
+            case "thread.user-input.dismiss":
+              throw new Error("Dismissing user input prompts isn't available in KingsCode yet.");
+            case "subagent.stop":
+            case "delegated_task.request":
+            case "delegated_task.wake-policy":
+            case "delegated_task.completion-delivery.acknowledge":
+            case "delegated_task.completion-delivery.dispose":
+            case "thread.created.record":
+              throw new Error("Subagent task management isn't available in KingsCode yet.");
+            case "thread.guest-share.close":
+            case "thread.guest-message.dismiss":
+              throw new Error("Guest sharing isn't available in KingsCode yet.");
+            default:
+              throw new Error(
+                `${(cmd as { readonly type?: string }).type ?? "Command"} isn't available in KingsCode yet.`,
+              );
           }
         };
 
@@ -3127,22 +3825,163 @@ export function createKingsCodeRpcSessionLayer(
                 catch: (cause) => (cause instanceof Error ? cause : new Error(String(cause))),
               });
             }
+            case ORCHESTRATION_V2_WS_METHODS.getArchivedShellSnapshot:
+              return Effect.all([
+                runDaemonRpc<ProjectListResult>("project.list"),
+                runDaemonRpc<ThreadListResult>("thread.list", { includeArchived: true }),
+              ]).pipe(
+                Effect.map(([projectList, threadList]): OrchestrationV2ArchivedShellSnapshot => {
+                  for (const project of projectList.projects) {
+                    cachedProjectsById.set(project.id, project);
+                  }
+                  return {
+                    schemaVersion: 1,
+                    snapshotSequence: Date.now(),
+                    projects: projectList.projects.map(mapProjectToShell),
+                    threads: threadList.threads
+                      .filter((thread) => thread.archived)
+                      .map((thread) =>
+                        mapThreadToShell(thread, thread.status === "waiting_approval" ? 1 : 0),
+                      ),
+                  };
+                }),
+              );
+            case ORCHESTRATION_V2_WS_METHODS.getWorktreeThreadIds: {
+              const input = payload as OrchestrationV2GetWorktreeThreadIdsInput;
+              return runDaemonRpc<ThreadWorktreeOccupantsResult>("thread.worktree_occupants", {
+                worktreePath: input.worktreePath,
+              }).pipe(
+                Effect.map(
+                  (res): OrchestrationV2WorktreeThreadIds => ({
+                    threadIds: res.threadIds.map(ThreadId.make),
+                  }),
+                ),
+              );
+            }
             case ORCHESTRATION_V2_WS_METHODS.launchThread:
               return Effect.tryPromise({
                 try: () => launchThread(payload as OrchestrationV2ThreadLaunchInput),
                 catch: (cause) => (cause instanceof Error ? cause : new Error(String(cause))),
               });
-            case WS_METHODS.projectsListEntries:
-              return Effect.tryPromise({
-                try: () => {
-                  const input = payload as { readonly cwd: string; readonly directoryPath?: string };
-                  return invoke<ProjectListEntriesResult>("projects_list_entries", {
-                    cwd: input.cwd,
-                    directoryPath: input.directoryPath ?? "",
-                  });
+            case WS_METHODS.projectsListEntries: {
+              const input = payload as ProjectListEntriesInput;
+              return runDaemonRpc<DaemonWorkspaceListEntriesResult>("workspace.list_entries", {
+                cwd: input.cwd,
+                ...(input.directoryPath !== undefined
+                  ? { directoryPath: input.directoryPath }
+                  : {}),
+              }).pipe(
+                Effect.map(
+                  (res): ProjectListEntriesResult => ({
+                    entries: res.entries.map((e) => ({
+                      path: e.path,
+                      kind: e.kind as "file" | "directory",
+                      ignored: e.ignored,
+                    })),
+                    truncated: res.truncated,
+                  }),
+                ),
+              );
+            }
+            case WS_METHODS.projectsReadFile: {
+              const input = payload as ProjectReadFileInput;
+              return runDaemonRpc<DaemonWorkspaceReadFileResult>("workspace.read_file", {
+                cwd: input.cwd,
+                relativePath: input.relativePath,
+                ...(input.allowMissing !== undefined ? { allowMissing: input.allowMissing } : {}),
+              }).pipe(
+                Effect.map(
+                  (res): ProjectReadFileResult => ({
+                    relativePath: res.relativePath,
+                    contents: res.contents,
+                    byteLength: res.byteLength,
+                    truncated: res.truncated,
+                    exists: res.exists,
+                  }),
+                ),
+              );
+            }
+            case WS_METHODS.projectsWriteFile: {
+              const input = payload as ProjectWriteFileInput;
+              return runDaemonRpc<DaemonWorkspaceWriteFileResult>("workspace.write_file", {
+                cwd: input.cwd,
+                relativePath: input.relativePath,
+                contents: input.contents,
+              }).pipe(
+                Effect.map(
+                  (res): ProjectWriteFileResult => ({
+                    relativePath: res.relativePath,
+                  }),
+                ),
+              );
+            }
+            case WS_METHODS.projectsSearchEntries: {
+              const input = payload as ProjectSearchEntriesInput;
+              return runDaemonRpc<DaemonWorkspaceSearchEntriesResult>("workspace.search_entries", {
+                cwd: input.cwd,
+                query: input.query,
+                limit: input.limit,
+                ...(input.kind !== undefined ? { kind: input.kind } : {}),
+                ...(input.imageOnly !== undefined ? { imageOnly: input.imageOnly } : {}),
+              }).pipe(
+                Effect.map(
+                  (res): ProjectSearchEntriesResult => ({
+                    entries: res.entries.map((e) => ({
+                      path: e.path,
+                      kind: e.kind as "file" | "directory",
+                      ignored: e.ignored,
+                    })),
+                    truncated: res.truncated,
+                  }),
+                ),
+              );
+            }
+            case WS_METHODS.projectsSearchContents: {
+              const input = payload as ProjectSearchContentsInput;
+              return runDaemonRpc<DaemonWorkspaceSearchContentsResult>(
+                "workspace.search_contents",
+                {
+                  cwd: input.cwd,
+                  query: input.query,
+                  limit: input.limit,
+                  caseSensitive: input.caseSensitive,
+                  wholeWord: input.wholeWord,
+                  useRegex: input.useRegex,
                 },
-                catch: (cause) => (cause instanceof Error ? cause : new Error(String(cause))),
-              });
+              ).pipe(
+                Effect.map(
+                  (res): ProjectSearchContentsResult => ({
+                    matches: res.matches.map((m) => ({
+                      path: m.path,
+                      lineNumber: m.lineNumber,
+                      lineContent: m.lineContent,
+                      matchRanges: m.matchRanges.map((r) => ({ start: r.start, end: r.end })),
+                    })),
+                    truncated: res.truncated,
+                    ...(res.regexFallbackError !== undefined && res.regexFallbackError !== null
+                      ? { regexFallbackError: res.regexFallbackError }
+                      : {}),
+                  }),
+                ),
+              );
+            }
+            case WS_METHODS.projectsListIgnoredFiles: {
+              const input = payload as ProjectListIgnoredFilesInput;
+              return runDaemonRpc<DaemonWorkspaceListIgnoredResult>(
+                "workspace.list_ignored_files",
+                {
+                  cwd: input.cwd,
+                  ...(input.query !== undefined ? { query: input.query } : {}),
+                },
+              ).pipe(
+                Effect.map(
+                  (res): ProjectListIgnoredFilesResult => ({
+                    files: res.files.map((f) => ({ path: f.path, byteLength: f.byteLength })),
+                    truncated: res.truncated,
+                  }),
+                ),
+              );
+            }
             case WS_METHODS.filesystemBrowse:
               return Effect.tryPromise({
                 try: () => {
@@ -3157,32 +3996,758 @@ export function createKingsCodeRpcSessionLayer(
                 },
                 catch: (cause) => (cause instanceof Error ? cause : new Error(String(cause))),
               });
-            case WS_METHODS.vcsListRefs:
-              return Effect.tryPromise({
-                try: () => {
-                  const input = payload as {
-                    readonly cwd: string;
-                    readonly query?: string;
-                    readonly cursor?: number;
-                    readonly includeMatchingRemoteRefs?: boolean;
-                    readonly refKind?: "all" | "local" | "remote";
-                    readonly limit?: number;
-                    readonly refresh?: boolean;
-                  };
-                  return invoke<VcsListRefsResult>("vcs_list_refs", {
-                    input: {
-                      cwd: input.cwd,
-                      query: input.query ?? "",
-                      cursor: input.cursor ?? 0,
-                      includeMatchingRemoteRefs: input.includeMatchingRemoteRefs ?? false,
-                      refKind: input.refKind ?? "all",
-                      limit: input.limit ?? 100,
-                      refresh: input.refresh ?? false,
+            case WS_METHODS.filesystemGetMetadata: {
+              const input = payload as FilesystemGetMetadataInput;
+              return runDaemonRpc<DaemonWorkspaceGetMetadataResult>("workspace.get_metadata", {
+                paths: [...input.paths],
+              }).pipe(
+                Effect.map(
+                  (res): FilesystemGetMetadataResult => ({
+                    entries: res.entries.map((entry) =>
+                      entry === null
+                        ? null
+                        : {
+                            kind: entry.kind as "file" | "directory" | "other",
+                            ...(entry.byteLength !== undefined && entry.byteLength !== null
+                              ? { byteLength: entry.byteLength }
+                              : {}),
+                            ...(entry.mimeType !== undefined && entry.mimeType !== null
+                              ? { mimeType: entry.mimeType }
+                              : {}),
+                          },
+                    ),
+                  }),
+                ),
+              );
+            }
+            case WS_METHODS.vcsListRefs: {
+              const input = payload as VcsListRefsInput;
+              return runDaemonRpc<DaemonGitListRefsResult>("git.list_refs", {
+                cwd: input.cwd,
+                ...(input.query !== undefined ? { query: input.query } : {}),
+                ...(input.cursor !== undefined ? { cursor: input.cursor } : {}),
+                ...(input.includeMatchingRemoteRefs !== undefined
+                  ? { includeMatchingRemoteRefs: input.includeMatchingRemoteRefs }
+                  : {}),
+                ...(input.refKind !== undefined ? { refKind: input.refKind } : {}),
+                ...(input.limit !== undefined ? { limit: input.limit } : {}),
+              }).pipe(Effect.map(mapDaemonGitListRefs));
+            }
+            case WS_METHODS.vcsRefreshStatus: {
+              const input = payload as VcsStatusInput & { readonly localOnly?: boolean };
+              return runDaemonRpc<DaemonGitStatusResult>("git.status", { cwd: input.cwd }).pipe(
+                Effect.map(mapDaemonGitStatusToRefreshResult),
+              );
+            }
+            case WS_METHODS.subscribeVcsStatus: {
+              const input = payload as VcsStatusSubscriptionInput;
+              return Stream.callback<VcsStatusStreamEvent, Error>((queue) =>
+                Effect.acquireRelease(
+                  Effect.sync(() =>
+                    subscribeGitStatusTopic(
+                      input.cwd,
+                      (st) => {
+                        Queue.offerUnsafe(queue, {
+                          _tag: "snapshot",
+                          local: mapDaemonGitStatusToLocal(st),
+                          remote: mapDaemonGitStatusToRemote(st),
+                        });
+                      },
+                      (err) => {
+                        Queue.failCauseUnsafe(queue, Cause.fail(err));
+                      },
+                    ),
+                  ),
+                  (unsubscribe) => Effect.sync(unsubscribe),
+                ),
+              );
+            }
+            case WS_METHODS.subscribeVcsBranch: {
+              const input = payload as VcsStatusInput;
+              return Stream.callback<VcsBranchStatus, Error>((queue) =>
+                Effect.acquireRelease(
+                  Effect.sync(() => {
+                    let prevKey: string | null = null;
+                    return subscribeGitStatusTopic(
+                      input.cwd,
+                      (st) => {
+                        const nextKey = `${st.isRepo}:${st.refName ?? ""}`;
+                        if (prevKey === nextKey) return;
+                        prevKey = nextKey;
+                        Queue.offerUnsafe(queue, {
+                          refName: st.refName,
+                          isRepo: st.isRepo,
+                        });
+                      },
+                      (err) => {
+                        Queue.failCauseUnsafe(queue, Cause.fail(err));
+                      },
+                    );
+                  }),
+                  (unsubscribe) => Effect.sync(unsubscribe),
+                ),
+              );
+            }
+            case WS_METHODS.vcsRefreshBranch: {
+              const input = payload as VcsStatusInput;
+              return runDaemonRpc<DaemonGitStatusResult>("git.status", { cwd: input.cwd }).pipe(
+                Effect.asVoid,
+              );
+            }
+            case WS_METHODS.vcsPull: {
+              const input = payload as VcsPullInput;
+              return runDaemonRpc<DaemonGitPullResult>("git.pull", { cwd: input.cwd }).pipe(
+                Effect.map(
+                  (res): VcsPullResult => ({
+                    status: res.status as VcsPullResult["status"],
+                    refName: res.refName,
+                    upstreamRef: res.upstreamRef,
+                  }),
+                ),
+              );
+            }
+            case WS_METHODS.vcsCreateRef: {
+              const input = payload as VcsCreateRefInput;
+              return runDaemonRpc<DaemonGitCreateRefResult>("git.create_ref", {
+                cwd: input.cwd,
+                refName: input.refName,
+                ...(input.switchRef !== undefined ? { switchRef: input.switchRef } : {}),
+              }).pipe(
+                Effect.map(
+                  (res): VcsCreateRefResult => ({
+                    refName: res.refName,
+                  }),
+                ),
+              );
+            }
+            case WS_METHODS.vcsSwitchRef: {
+              const input = payload as VcsSwitchRefInput;
+              return runDaemonRpc<DaemonGitSwitchRefResult>("git.switch_ref", {
+                cwd: input.cwd,
+                refName: input.refName,
+              }).pipe(
+                Effect.map(
+                  (res): VcsSwitchRefResult => ({
+                    refName: res.refName,
+                  }),
+                ),
+              );
+            }
+            case WS_METHODS.vcsInit: {
+              const input = payload as VcsInitInput;
+              if (input.kind && input.kind !== "git") {
+                return Effect.fail(new Error(`Unsupported VCS kind: ${input.kind}`));
+              }
+              return runDaemonRpc("git.init", { cwd: input.cwd }).pipe(Effect.asVoid);
+            }
+            case WS_METHODS.vcsCreateWorktree: {
+              const input = payload as VcsCreateWorktreeInput;
+              return runDaemonRpc<DaemonGitCreateWorktreeResult>("git.worktree_create", {
+                cwd: input.cwd,
+                refName: input.refName,
+                ...(input.newRefName !== undefined ? { newRefName: input.newRefName } : {}),
+                ...(input.baseRefName !== undefined ? { baseRefName: input.baseRefName } : {}),
+                ...(input.path !== null && input.path !== undefined ? { path: input.path } : {}),
+              }).pipe(
+                Effect.map(
+                  (res): VcsCreateWorktreeResult => ({
+                    worktree: {
+                      path: res.path,
+                      refName: res.refName,
                     },
-                  });
-                },
-                catch: (cause) => (cause instanceof Error ? cause : new Error(String(cause))),
+                  }),
+                ),
+              );
+            }
+            case WS_METHODS.vcsRemoveWorktree: {
+              const input = payload as VcsRemoveWorktreeInput;
+              return runDaemonRpc("git.worktree_remove", {
+                cwd: input.cwd,
+                path: input.path,
+                ...(input.force !== undefined ? { force: input.force } : {}),
+              }).pipe(Effect.asVoid);
+            }
+            case WS_METHODS.worktreeSetupCancel: {
+              const input = payload as WorktreeSetupCancelInput;
+              return runDaemonRpc<DaemonWorktreeSetupCancelResult>("worktree.setup_cancel", {
+                threadId: input.threadId,
+              }).pipe(
+                Effect.map(
+                  (res): WorktreeSetupCancelResult => ({
+                    cancelled: res.cancelled,
+                  }),
+                ),
+              );
+            }
+            case WS_METHODS.subscribeWorktreeSetup: {
+              const input = payload as WorktreeSetupSubscribeInput;
+              return Stream.callback<WorktreeSetupStreamEvent, Error>((queue) =>
+                Effect.acquireRelease(
+                  Effect.sync(() => {
+                    let active = true;
+                    const unlisten = daemonClient.subscribeTopic(
+                      `worktree_setup:${input.threadId}`,
+                      (ev) => {
+                        if (active) {
+                          Queue.offerUnsafe(
+                            queue,
+                            ev === null ? null : mapDaemonWorktreeSetupSnapshot(ev as DaemonWorktreeSetupSnapshot),
+                          );
+                        }
+                      },
+                    );
+                    void daemonClient
+                      .request<DaemonWorktreeSetupSnapshot | null>("worktree.setup_subscribe", {
+                        threadId: input.threadId,
+                      })
+                      .then((snap) => {
+                        if (active) {
+                          Queue.offerUnsafe(
+                            queue,
+                            snap === null ? null : mapDaemonWorktreeSetupSnapshot(snap),
+                          );
+                        }
+                      })
+                      .catch((err) => {
+                        if (active) {
+                          Queue.failCauseUnsafe(
+                            queue,
+                            Cause.fail(err instanceof Error ? err : new Error(String(err))),
+                          );
+                        }
+                      });
+                    return () => {
+                      active = false;
+                      unlisten();
+                    };
+                  }),
+                  (cleanup) => Effect.sync(cleanup),
+                ),
+              );
+            }
+            case WS_METHODS.gitRunStackedAction: {
+              const input = payload as GitRunStackedActionInput;
+              return Stream.callback<GitActionProgressEvent, Error>((queue) =>
+                Effect.acquireRelease(
+                  Effect.sync(() => {
+                    let cancelled = false;
+                    const phases: Array<GitActionProgressPhase> = [];
+                    if (input.featureBranch) phases.push("branch");
+                    if (
+                      input.action === "commit" ||
+                      input.action === "commit_push" ||
+                      input.action === "commit_push_pr"
+                    ) {
+                      phases.push("commit");
+                    }
+                    if (
+                      input.action === "push" ||
+                      input.action === "commit_push" ||
+                      input.action === "commit_push_pr"
+                    ) {
+                      phases.push("push");
+                    }
+                    if (input.action === "create_pr" || input.action === "commit_push_pr") {
+                      phases.push("pr");
+                    }
+
+                    Queue.offerUnsafe(queue, {
+                      kind: "action_started",
+                      actionId: input.actionId,
+                      cwd: input.cwd,
+                      action: input.action,
+                      phases,
+                    });
+
+                    if (input.action === "create_pr" || input.action === "commit_push_pr") {
+                      Queue.offerUnsafe(queue, {
+                        kind: "action_failed",
+                        actionId: input.actionId,
+                        cwd: input.cwd,
+                        action: input.action,
+                        phase: "pr",
+                        message: "Opening pull requests isn't available in KingsCode yet.",
+                      });
+                      Queue.endUnsafe(queue);
+                      return () => {
+                        cancelled = true;
+                      };
+                    }
+
+                    const firstPhase = phases[0];
+                    if (firstPhase) {
+                      Queue.offerUnsafe(queue, {
+                        kind: "phase_started",
+                        actionId: input.actionId,
+                        cwd: input.cwd,
+                        action: input.action,
+                        phase: firstPhase,
+                        label:
+                          firstPhase === "branch"
+                            ? "Creating feature branch"
+                            : firstPhase === "commit"
+                              ? "Committing changes"
+                              : "Pushing changes",
+                      });
+                    }
+
+                    void daemonClient
+                      .request<DaemonGitRunStackedActionResult>("git.run_stacked_action", {
+                        actionId: input.actionId,
+                        cwd: input.cwd,
+                        action: input.action,
+                        ...(input.commitMessage !== undefined
+                          ? { commitMessage: input.commitMessage }
+                          : {}),
+                        ...(input.featureBranch !== undefined
+                          ? { featureBranch: input.featureBranch }
+                          : {}),
+                        ...(input.filePaths !== undefined
+                          ? { filePaths: [...input.filePaths] }
+                          : {}),
+                      })
+                      .then((res) => {
+                        if (cancelled) return;
+                        Queue.offerUnsafe(queue, {
+                          kind: "action_finished",
+                          actionId: input.actionId,
+                          cwd: input.cwd,
+                          action: input.action,
+                          result: mapDaemonGitRunStackedResult(res),
+                        });
+                        Queue.endUnsafe(queue);
+                      })
+                      .catch((err) => {
+                        if (cancelled) return;
+                        Queue.offerUnsafe(queue, {
+                          kind: "action_failed",
+                          actionId: input.actionId,
+                          cwd: input.cwd,
+                          action: input.action,
+                          phase: firstPhase ?? null,
+                          message: err instanceof Error ? err.message : String(err),
+                        });
+                        Queue.endUnsafe(queue);
+                      });
+
+                    return () => {
+                      cancelled = true;
+                    };
+                  }),
+                  (cleanup) => Effect.sync(cleanup),
+                ),
+              );
+            }
+            case WS_METHODS.reviewGetDiffPreview: {
+              const input = payload as ReviewDiffPreviewInput;
+              return runDaemonRpc<DaemonGitDiffPreviewResult>("git.diff_preview", {
+                cwd: input.cwd,
+                ...(input.baseRef !== undefined ? { baseRef: input.baseRef } : {}),
+                ...(input.mergeBase !== undefined ? { mergeBase: input.mergeBase } : {}),
+                ...(input.commitSha !== undefined ? { commitSha: input.commitSha } : {}),
+                ...(input.ignoreWhitespace !== undefined
+                  ? { ignoreWhitespace: input.ignoreWhitespace }
+                  : {}),
+                ...(input.sourceKind !== undefined ? { sourceKind: input.sourceKind } : {}),
+                ...(input.metadataOnly !== undefined ? { metadataOnly: input.metadataOnly } : {}),
+                ...(input.file !== undefined
+                  ? {
+                      file: {
+                        path: input.file.path,
+                        previousPath: input.file.previousPath,
+                        sourceKind: input.file.sourceKind,
+                        ...(input.file.changeType !== undefined
+                          ? { changeType: input.file.changeType }
+                          : {}),
+                      },
+                    }
+                  : {}),
+              }).pipe(
+                Effect.map(
+                  (res): ReviewDiffPreviewResult => ({
+                    cwd: res.cwd,
+                    generatedAt: utcFromMs(res.generatedAtMs),
+                    sources: res.sources.map(
+                      (s): ReviewDiffPreviewSource => ({
+                        id: s.id,
+                        kind: s.kind as ReviewDiffPreviewSourceKind,
+                        title: s.title,
+                        ...(s.commitSubject ? { commitSubject: s.commitSubject } : {}),
+                        baseRef: s.baseRef,
+                        headRef: s.headRef,
+                        ...(s.mergeBase
+                          ? { mergeBase: s.mergeBase as ReviewDiffPreviewSource["mergeBase"] }
+                          : {}),
+                        diff: s.diff,
+                        diffHash: s.diffHash,
+                        truncated: s.truncated,
+                        ...(s.patchesDeferred ? { patchesDeferred: true } : {}),
+                        files: s.files.map((f) => ({
+                          path: f.path,
+                          previousPath: f.previousPath,
+                          changeType: f.changeType as ReviewDiffChangeType,
+                          additions: f.additions,
+                          deletions: f.deletions,
+                        })),
+                      }),
+                    ),
+                  }),
+                ),
+              );
+            }
+            case WS_METHODS.reviewGetDiffFileContents: {
+              const input = payload as ReviewDiffFileContentsInput;
+              return runDaemonRpc<DaemonGitDiffFileContentsResult>("git.diff_file_contents", {
+                cwd: input.cwd,
+                sourceKind: input.sourceKind,
+                changeType: input.changeType,
+                baseRef: input.baseRef,
+                headRef: input.headRef,
+                oldPath: input.oldPath,
+                newPath: input.newPath,
+              }).pipe(
+                Effect.map(
+                  (res): ReviewDiffFileContentsResult => ({
+                    oldContents: res.oldContents,
+                    newContents: res.newContents,
+                  }),
+                ),
+              );
+            }
+            case WS_METHODS.reviewGetBranchCommits: {
+              const input = payload as ReviewBranchCommitsInput;
+              return runDaemonRpc<DaemonGitBranchCommitsResult>("git.branch_commits", {
+                cwd: input.cwd,
+                ...(input.baseRef !== undefined ? { baseRef: input.baseRef } : {}),
+              }).pipe(
+                Effect.map(
+                  (res): ReviewBranchCommitsResult => ({
+                    commits: res.commits,
+                    truncated: res.truncated,
+                  }),
+                ),
+              );
+            }
+            case WS_METHODS.subscribeTerminalMetadata: {
+              return Stream.callback<TerminalMetadataStreamEvent, Error>((queue) =>
+                Effect.acquireRelease(
+                  Effect.sync(() => {
+                    let active = true;
+                    const unlisten = daemonClient.subscribeTopic("pty_metadata", (raw) => {
+                      if (!active) return;
+                      const ev = raw as PtyMetadataEvent;
+                      if (ev.kind === "upsert" && ev.terminal) {
+                        ptyIdByTerminalKey.set(
+                          terminalKey(ev.terminal.threadId, ev.terminal.terminalId),
+                          ev.terminal.ptyId,
+                        );
+                        Queue.offerUnsafe(queue, {
+                          type: "upsert",
+                          terminal: mapDaemonPtySummary(ev.terminal),
+                        });
+                      } else if (ev.kind === "remove" && ev.threadId && ev.terminalId) {
+                        ptyIdByTerminalKey.delete(terminalKey(ev.threadId, ev.terminalId));
+                        Queue.offerUnsafe(queue, {
+                          type: "remove",
+                          threadId: ev.threadId,
+                          terminalId: ev.terminalId,
+                        });
+                      }
+                    });
+                    void daemonClient
+                      .request<PtyListResult>("pty.subscribe_metadata", {})
+                      .then((res) => {
+                        if (!active) return;
+                        for (const t of res.terminals) {
+                          ptyIdByTerminalKey.set(terminalKey(t.threadId, t.terminalId), t.ptyId);
+                        }
+                        Queue.offerUnsafe(queue, {
+                          type: "snapshot",
+                          terminals: res.terminals.map(mapDaemonPtySummary),
+                          managerId: "kingscode",
+                        });
+                      })
+                      .catch((err) => {
+                        if (active) {
+                          Queue.failCauseUnsafe(
+                            queue,
+                            Cause.fail(err instanceof Error ? err : new Error(String(err))),
+                          );
+                        }
+                      });
+                    return () => {
+                      active = false;
+                      unlisten();
+                      void daemonClient
+                        .request("pty.unsubscribe_metadata", {})
+                        .catch(() => undefined);
+                    };
+                  }),
+                  (cleanup) => Effect.sync(cleanup),
+                ),
+              );
+            }
+            case WS_METHODS.terminalOpen: {
+              const input = payload as TerminalOpenInput;
+              return runDaemonRpc<PtySessionSnapshot>("pty.open", {
+                threadId: input.threadId,
+                terminalId: input.terminalId,
+                cwd: input.cwd,
+                ...(input.worktreePath !== undefined ? { worktreePath: input.worktreePath } : {}),
+                ...(input.cols !== undefined ? { cols: input.cols } : {}),
+                ...(input.rows !== undefined ? { rows: input.rows } : {}),
+                ...(input.env !== undefined ? { env: input.env } : {}),
+              }).pipe(
+                Effect.tap((snap) =>
+                  Effect.sync(() => {
+                    ptyIdByTerminalKey.set(
+                      terminalKey(snap.threadId, snap.terminalId),
+                      snap.ptyId,
+                    );
+                  }),
+                ),
+                Effect.map(mapDaemonPtySnapshot),
+              );
+            }
+            case WS_METHODS.terminalAttach: {
+              return createTerminalAttachOrObserveStream("attach", payload as TerminalAttachInput);
+            }
+            case WS_METHODS.terminalObserve: {
+              return createTerminalAttachOrObserveStream(
+                "observe",
+                payload as TerminalObserveInput,
+              );
+            }
+            case WS_METHODS.terminalWrite: {
+              const input = payload as TerminalWriteInput;
+              return Effect.gen(function* () {
+                let ptyId = ptyIdByTerminalKey.get(terminalKey(input.threadId, input.terminalId));
+                if (!ptyId) {
+                  const list = yield* runDaemonRpc<PtyListResult>("pty.list", {});
+                  const found = list.terminals.find(
+                    (t) => t.threadId === input.threadId && t.terminalId === input.terminalId,
+                  );
+                  if (!found) {
+                    return yield* Effect.fail(
+                      new Error(
+                        `Terminal is not running for thread: ${input.threadId}, terminal: ${input.terminalId}`,
+                      ),
+                    );
+                  }
+                  ptyId = found.ptyId;
+                  ptyIdByTerminalKey.set(terminalKey(input.threadId, input.terminalId), ptyId);
+                }
+
+                let bytes: Uint8Array;
+                if (input.binary) {
+                  bytes = new Uint8Array(input.data.length);
+                  for (let i = 0; i < input.data.length; i += 1) {
+                    bytes[i] = input.data.charCodeAt(i) & 0xff;
+                  }
+                } else {
+                  bytes = new TextEncoder().encode(input.data);
+                }
+
+                if (daemonClient.sendPtyBinary(ptyId, bytes)) {
+                  return;
+                }
+                yield* runDaemonRpc("pty.write", {
+                  ptyId,
+                  dataBase64: encodeBytesToBase64(bytes),
+                });
               });
+            }
+            case WS_METHODS.terminalResize: {
+              const input = payload as TerminalResizeInput;
+              return Effect.gen(function* () {
+                let ptyId = ptyIdByTerminalKey.get(terminalKey(input.threadId, input.terminalId));
+                if (!ptyId) {
+                  const list = yield* runDaemonRpc<PtyListResult>("pty.list", {});
+                  const found = list.terminals.find(
+                    (t) => t.threadId === input.threadId && t.terminalId === input.terminalId,
+                  );
+                  if (!found) {
+                    return yield* Effect.fail(
+                      new Error(
+                        `Terminal is not running for thread: ${input.threadId}, terminal: ${input.terminalId}`,
+                      ),
+                    );
+                  }
+                  ptyId = found.ptyId;
+                  ptyIdByTerminalKey.set(terminalKey(input.threadId, input.terminalId), ptyId);
+                }
+                yield* runDaemonRpc("pty.resize", {
+                  ptyId,
+                  cols: input.cols,
+                  rows: input.rows,
+                });
+              });
+            }
+            case WS_METHODS.terminalClear: {
+              const input = payload as TerminalClearInput;
+              return Effect.gen(function* () {
+                let ptyId = ptyIdByTerminalKey.get(terminalKey(input.threadId, input.terminalId));
+                if (!ptyId) {
+                  const list = yield* runDaemonRpc<PtyListResult>("pty.list", {});
+                  const found = list.terminals.find(
+                    (t) => t.threadId === input.threadId && t.terminalId === input.terminalId,
+                  );
+                  if (!found) {
+                    return yield* Effect.fail(
+                      new Error(
+                        `Terminal is not running for thread: ${input.threadId}, terminal: ${input.terminalId}`,
+                      ),
+                    );
+                  }
+                  ptyId = found.ptyId;
+                  ptyIdByTerminalKey.set(terminalKey(input.threadId, input.terminalId), ptyId);
+                }
+                yield* runDaemonRpc("pty.clear", { ptyId });
+              });
+            }
+            case WS_METHODS.terminalClose: {
+              const input = payload as TerminalCloseInput;
+              return runDaemonRpc("pty.close", {
+                threadId: input.threadId,
+                ...(input.terminalId !== undefined ? { terminalId: input.terminalId } : {}),
+              }).pipe(
+                Effect.tap(() =>
+                  Effect.sync(() => {
+                    if (input.terminalId !== undefined) {
+                      ptyIdByTerminalKey.delete(terminalKey(input.threadId, input.terminalId));
+                    } else {
+                      const prefix = `${input.threadId}\0`;
+                      for (const key of [...ptyIdByTerminalKey.keys()]) {
+                        if (key.startsWith(prefix)) ptyIdByTerminalKey.delete(key);
+                      }
+                    }
+                  }),
+                ),
+                Effect.asVoid,
+              );
+            }
+            case WS_METHODS.attachmentsCreateUploadUrl: {
+              const input = payload as AttachmentCreateUploadUrlInput;
+              return runDaemonRpc<DaemonAttachmentCreateUploadResult>("attachment.create_upload", {
+                attachmentType: input.type ?? "image",
+                name: input.name,
+                mimeType: input.mimeType,
+                sizeBytes: input.sizeBytes,
+              }).pipe(
+                Effect.map(
+                  (res): AttachmentCreateUploadUrlResult => ({
+                    attachmentId: res.attachmentId,
+                    relativeUrl: res.relativeUrl as AttachmentCreateUploadUrlResult["relativeUrl"],
+                    expiresAt: res.expiresAtMs,
+                  }),
+                ),
+              );
+            }
+            case WS_METHODS.attachmentsDelete: {
+              const input = payload as AttachmentDeleteInput;
+              return runDaemonRpc("attachment.delete", {
+                attachmentId: input.attachmentId,
+              }).pipe(Effect.asVoid);
+            }
+            case WS_METHODS.assetsPersistChatAttachments: {
+              const input = payload as PersistChatAttachmentsInput;
+              return runDaemonRpc<DaemonAttachmentPersistInlineResult>(
+                "attachment.persist_inline",
+                {
+                  threadId: input.threadId,
+                  attachments: input.attachments.map((att) => ({
+                    ...(att.id === undefined ? {} : { id: att.id }),
+                    attachmentType: att.type,
+                    name: att.name,
+                    mimeType: att.mimeType,
+                    dataBase64: att.dataUrl,
+                  })),
+                },
+              ).pipe(
+                Effect.map((res): PersistChatAttachmentsResult => {
+                  const mapped = mapDaemonAttachmentsToChat(res.attachments).map((att, idx) => {
+                    const source = input.attachments[idx]?.source;
+                    return source && att.type === "image" ? { ...att, source } : att;
+                  });
+                  return { attachments: mapped };
+                }),
+              );
+            }
+            case WS_METHODS.assetsCreateUrl: {
+              const input = payload as AssetCreateUrlInput;
+              const resource = input.resource;
+              const mapAssetUrlResult = (
+                res: DaemonAttachmentCreateAssetUrlResult,
+              ): AssetCreateUrlResult => ({
+                relativeUrl: res.relativeUrl as AssetCreateUrlResult["relativeUrl"],
+                expiresAt: res.expiresAtMs,
+                ...(res.sourcePath ? { sourcePath: res.sourcePath } : {}),
+              });
+
+              if (resource._tag === "attachment") {
+                return runDaemonRpc<DaemonAttachmentCreateAssetUrlResult>(
+                  "attachment.create_asset_url",
+                  {
+                    attachmentId: resource.attachmentId,
+                    ...(resource.fileName ? { fileName: resource.fileName } : {}),
+                    ...(resource.mimeType ? { mimeType: resource.mimeType } : {}),
+                    ...(resource.disposition ? { disposition: resource.disposition } : {}),
+                  },
+                ).pipe(Effect.map(mapAssetUrlResult));
+              }
+
+              if (resource._tag === "draft-workspace-file") {
+                return runDaemonRpc<DaemonAttachmentCreateAssetUrlResult>(
+                  "attachment.create_asset_url",
+                  {
+                    cwd: resource.cwd,
+                    path: resource.path,
+                    ...(resource.disposition ? { disposition: resource.disposition } : {}),
+                  },
+                ).pipe(Effect.map(mapAssetUrlResult));
+              }
+
+              if (resource._tag === "workspace-file" || resource._tag === "media-file") {
+                return Effect.gen(function* () {
+                  const threadRes = yield* runDaemonRpc<ThreadGetResult>("thread.get", {
+                    threadId: resource.threadId,
+                  });
+                  let cwd = threadRes.thread.worktreePath?.trim() || "";
+                  if (!cwd) {
+                    const cachedProject = cachedProjectsById.get(threadRes.thread.projectId);
+                    if (cachedProject) {
+                      cwd = cachedProject.rootPath;
+                    } else {
+                      const list = yield* runDaemonRpc<ProjectListResult>("project.list");
+                      for (const proj of list.projects) {
+                        cachedProjectsById.set(proj.id, proj);
+                      }
+                      cwd =
+                        list.projects.find((p) => p.id === threadRes.thread.projectId)?.rootPath ??
+                        "";
+                    }
+                  }
+                  if (!cwd) {
+                    return yield* Effect.fail(new Error("Workspace context was not found."));
+                  }
+                  const res = yield* runDaemonRpc<DaemonAttachmentCreateAssetUrlResult>(
+                    "attachment.create_asset_url",
+                    {
+                      cwd,
+                      path: resource.path,
+                      ...(resource._tag === "media-file" && resource.disposition
+                        ? { disposition: resource.disposition }
+                        : {}),
+                    },
+                  );
+                  return mapAssetUrlResult(res);
+                });
+              }
+
+              return Effect.fail(
+                new Error("Loading external or tool-output assets isn't available in KingsCode yet."),
+              );
+            }
             default:
               return answerUnsupportedRpc(method);
           }

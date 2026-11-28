@@ -63,6 +63,10 @@ pub enum ServerFrame {
         topic: String,
         delta: EphemeralDelta,
     },
+    TopicEvent {
+        topic: String,
+        payload: serde_json::Value,
+    },
     ResyncRequired {
         thread_id: String,
         reason: String,

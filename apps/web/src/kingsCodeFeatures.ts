@@ -20,9 +20,9 @@ export const KINGSCODE_SUPPORTS: Readonly<
   >
 > = {
   /** Git status, diffs, branch switching, and git actions. */
-  git: false,
+  git: true,
   /** Worktree threads, worktree settings, and the storage cleanup that removes them. */
-  worktrees: false,
+  worktrees: true,
   /** Pull requests, issues and their trackers, and source control hosts (publish, clone). */
   pullRequests: false,
   /** KingsCode Connect, pairing, the mobile app, other machines, guest links, and outside MCP apps. */

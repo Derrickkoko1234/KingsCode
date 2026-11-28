@@ -18,6 +18,7 @@ describe("KingsCode feature gating", () => {
       "/settings/providers",
       "/settings/threads",
       "/settings/projects",
+      "/settings/worktrees",
       "/settings/maintenance",
       "/settings/labs",
       "/settings/about",
@@ -25,19 +26,15 @@ describe("KingsCode feature gating", () => {
     ]);
   });
 
-  it("keeps unsupported pages and rows out of settings search", () => {
+  it("keeps unsupported pages and rows out of settings search while showing worktrees", () => {
     const hiddenIds = [
       "scheduled-tasks",
-      "new-threads",
-      "storage-worktrees",
       "mobile-app",
       "guest-links",
       "workflows-beta",
     ];
     const foundIds = [
       "scheduled tasks",
-      "workspace",
-      "worktree",
       "mobile app",
       "guest",
       "workflows",
@@ -47,5 +44,7 @@ describe("KingsCode feature gating", () => {
 
     expect(foundIds.filter((id) => hiddenIds.includes(id))).toEqual([]);
     expect(searchSettings("providers").some((item) => item.id === "providers")).toBe(true);
+    expect(searchSettings("workspace").some((item) => item.id === "new-threads")).toBe(true);
+    expect(searchSettings("worktree").some((item) => item.id === "storage-worktrees")).toBe(true);
   });
 });

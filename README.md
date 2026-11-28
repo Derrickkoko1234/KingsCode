@@ -8,14 +8,17 @@ It pairs a Rust daemon with a Tauri v2 desktop shell, and its interface is forke
 
 ## What works today
 
-- Projects and threads stored locally in SQLite, with live streaming replies and reconnect replay
+- Projects and threads stored locally in SQLite (with >64 KiB payload spilling & message attachments in an atomic blob store), live streaming replies, archived threads list, and reconnect replay
 - ACP agents: **Claude Code** (through `claude-agent-acp`), **Codex** (through `codex-acp`), **Antigravity** (through `agy acp`) and **OpenCode**, plus any local ACP command you add
-- Real model lists, effort and mode options read from each agent, and applied to your turns
+- Real model lists, slash commands (`available_commands_update`), effort and mode options read from each agent, and persisted/applied to your turns
 - Sign-in status and in-app sign-in through each agent's own login command
 - Tool-call timeline and approve/deny cards for agent permission requests
 - Interrupting a running turn
+- Git status, branch switching, commit/push, live diffs, debounced workspace watchers, and locked managed worktrees under `~/.kingscode/worktrees`
+- Confined workspace file viewing/editing and file/content search (`ignore` + `regex`)
+- Embedded PTY terminal drawer (`crates/pty` over binary WebSocket frames with credit flow control and scrollback replay)
 
-Not yet available: git worktree threads, the embedded terminal, live diffs, pull requests, and the cloud, mobile, and sharing features inherited from the T3 Code interface.
+Not yet available: native Claude Code `stream-json` backend, pull requests/issues integration, safe checkpoint rollbacks, and the cloud, mobile, and sharing features inherited from the T3 Code interface.
 
 ## Requirements
 
@@ -66,6 +69,7 @@ pnpm tauri:build
 | `pnpm check` | Protocol drift check, web build, Clippy, and Rust tests |
 | `pnpm test:rust` | Rust tests |
 | `pnpm --filter @kingscode/web test` | Web unit and browser tests |
+| `pnpm test:e2e` | Playwright Chromium E2E smoke test against `kingscode-daemon-test` + `fake-acp-agent` |
 | `pnpm protocol:generate` | Regenerate the TypeScript protocol types from `crates/protocol` |
 
 Rust code avoids `unwrap`, `expect`, and `?`; Clippy enforces this (see `Cargo.toml` and `clippy.toml`).
@@ -77,9 +81,11 @@ apps/
   desktop/      Tauri v2 shell (window, native menus, daemon bootstrap)
   web/          React UI forked from T3 Code, plus the KingsCode adapter in src/client
 crates/
-  daemon/       Local WebSocket/HTTP server with token auth
+  daemon/       Local WebSocket/HTTP server with token auth & binary PTY transport
   agents/       ACP agent sessions, probing, and sign-in
-  core/         SQLite store, events, and the thread event bus
+  core/         SQLite store, blobs, crash reconciliation, and the thread event bus
+  git/          Hardened Git runner, managed worktrees, confined workspace FS, and watcher
+  pty/          OS-thread portable-pty sessions, 512 KiB scrollback buffer, and PGID teardown
   env/          Login-shell environment and CLI detection
   protocol/     Wire types shared with the UI (exported to packages/protocol)
 packages/       TypeScript workspace packages forked from T3 Code

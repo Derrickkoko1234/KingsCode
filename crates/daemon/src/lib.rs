@@ -2,23 +2,28 @@
 //! `crates/env`, and `crates/agents` with strict loopback/token/origin security.
 
 pub mod auth;
+pub mod git_rpc;
 pub mod http;
 pub mod lock;
 pub mod middleware;
+pub mod pty_rpc;
 pub mod ws;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use axum::Router;
+use axum::extract::DefaultBodyLimit;
 use axum::middleware as axum_middleware;
-use axum::routing::get;
+use axum::routing::{get, post};
 use kingscode_agents::AgentManager;
 use kingscode_core::{CoreDb, CoreError, CoreStore, reconcile_on_startup};
 use kingscode_env::EnvResolver;
+use kingscode_git::{GitRunner, SetupScriptRunner, WorkspaceWatcher};
 use kingscode_protocol::{DaemonBootstrap, PROTOCOL_VERSION, SystemInfo};
+use kingscode_pty::PtyManager;
 use parking_lot::Mutex;
 use thiserror::Error;
 use tokio::net::TcpListener;
@@ -77,6 +82,12 @@ pub struct DaemonState {
     pub store: CoreStore,
     pub env_resolver: Arc<EnvResolver>,
     pub agent_manager: Arc<AgentManager>,
+    pub git_runner: Arc<GitRunner>,
+    pub setup_runner: Arc<SetupScriptRunner>,
+    pub workspace_watcher: Arc<WorkspaceWatcher>,
+    pub pty_manager: Arc<PtyManager>,
+    pub upload_tokens: Mutex<HashMap<String, http::PendingUploadToken>>,
+    pub asset_tokens: Mutex<HashMap<String, http::AssetAccessToken>>,
     pub shutting_down: AtomicBool,
 }
 
@@ -108,6 +119,24 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         .route("/health", get(http::health_handler))
         .route("/system/info", get(http::system_info_handler))
         .route("/system/env-health", get(http::env_health_handler))
+        .route("/blobs/{blob_id}", get(http::blob_get_handler))
+        .route(
+            "/attachments",
+            post(http::attachments_upload_bearer_handler)
+                .layer(DefaultBodyLimit::max(http::MAX_FILE_ATTACHMENT_BYTES)),
+        )
+        .route_layer(axum_middleware::from_fn_with_state(
+            Arc::clone(&state),
+            bearer_auth_guard,
+        ));
+
+    let root_bearer_router = Router::new()
+        .route("/blobs/{blob_id}", get(http::blob_get_handler))
+        .route(
+            "/attachments",
+            post(http::attachments_upload_bearer_handler)
+                .layer(DefaultBodyLimit::max(http::MAX_FILE_ATTACHMENT_BYTES)),
+        )
         .route_layer(axum_middleware::from_fn_with_state(
             Arc::clone(&state),
             bearer_auth_guard,
@@ -120,6 +149,16 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
             "/.well-known/t3/environment",
             get(http::environment_descriptor_handler),
         )
+        .route(
+            "/api/attachments/upload/{token}",
+            post(http::attachment_upload_with_token_handler)
+                .layer(DefaultBodyLimit::max(http::MAX_FILE_ATTACHMENT_BYTES)),
+        )
+        .route(
+            "/api/assets/{token}/{filename}",
+            get(http::asset_get_handler),
+        )
+        .merge(root_bearer_router)
         .nest("/api", api_router);
 
     #[cfg(feature = "test-bootstrap")]
@@ -199,6 +238,8 @@ impl DaemonHandle {
             }
         };
 
+        let pty_manager = PtyManager::new(store.clone(), Arc::clone(&env_resolver));
+
         let state = Arc::new(DaemonState {
             port,
             expected_host: format!("127.0.0.1:{port}"),
@@ -210,6 +251,12 @@ impl DaemonHandle {
             store,
             env_resolver,
             agent_manager,
+            git_runner: Arc::new(GitRunner::new()),
+            setup_runner: Arc::new(SetupScriptRunner::new()),
+            workspace_watcher: Arc::new(WorkspaceWatcher::new()),
+            pty_manager,
+            upload_tokens: Mutex::new(HashMap::new()),
+            asset_tokens: Mutex::new(HashMap::new()),
             shutting_down: AtomicBool::new(false),
         });
 
@@ -254,7 +301,10 @@ impl DaemonHandle {
             return;
         }
 
+        self.state.pty_manager.shutdown_all().await;
         self.state.agent_manager.shutdown_all().await;
+        self.state.setup_runner.shutdown_all().await;
+        self.state.workspace_watcher.shutdown_all();
 
         let tx_opt = self.shutdown_tx.lock().take();
         if let Some(tx) = tx_opt {

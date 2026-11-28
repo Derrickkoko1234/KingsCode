@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use base64::Engine;
 use futures_util::StreamExt;
 use kingscode_core::CoreStore;
 use kingscode_protocol::{
@@ -23,11 +24,15 @@ use tokio_util::codec::{FramedRead, LinesCodec};
 use tracing::{debug, warn};
 use uuid::Uuid;
 
-use crate::probe::{SessionConfig, parse_config_options, parse_session_config};
+use crate::probe::{
+    SessionConfig, parse_available_commands, parse_config_options, parse_session_config,
+};
 use crate::process::{capture_leader_start_time, escalate_and_reap, truncate_to_tail};
 
 const MAX_NDJSON_LINE_BYTES: usize = 16 * 1024 * 1024;
 const STDERR_TAIL_MAX_BYTES: usize = 8 * 1024;
+const MAX_INLINE_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+const MAX_INLINE_IMAGE_BYTES_U64: u64 = 10 * 1024 * 1024;
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 const INTERRUPT_GRACE: Duration = Duration::from_secs(2);
 
@@ -419,6 +424,7 @@ pub fn spawn_acp_session_actor(
             acp_session_id: None,
             supports_load: false,
             supports_resume: false,
+            supports_image_prompts: false,
             is_replaying_load: false,
             next_rpc_id: 0,
             outgoing_requests: HashMap::new(),
@@ -456,6 +462,7 @@ struct AcpActor {
     acp_session_id: Option<String>,
     supports_load: bool,
     supports_resume: bool,
+    supports_image_prompts: bool,
     is_replaying_load: bool,
     next_rpc_id: u64,
     outgoing_requests: HashMap<String, OutgoingRpcKind>,
@@ -755,13 +762,43 @@ impl AcpActor {
             return;
         }
 
-        let prompt_text = format_prompt_with_attachments(&prompt.text, &prompt.attachments);
+        let mut path_only_attachments = Vec::with_capacity(prompt.attachments.len());
+        let mut image_blocks = Vec::new();
+        for att in &prompt.attachments {
+            let mime_lower = att.mime_type.trim().to_ascii_lowercase();
+            let is_supported_image = matches!(
+                mime_lower.as_str(),
+                "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+            );
+            if self.supports_image_prompts
+                && is_supported_image
+                && att.size_bytes <= MAX_INLINE_IMAGE_BYTES_U64
+                && let Some(ref path) = att.path
+                && let Ok(bytes) = tokio::fs::read(path).await
+                && bytes.len() <= MAX_INLINE_IMAGE_BYTES
+            {
+                let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                image_blocks.push(json!({
+                    "type": "image",
+                    "mimeType": att.mime_type,
+                    "data": encoded,
+                }));
+            } else {
+                path_only_attachments.push(att.clone());
+            }
+        }
+
+        let prompt_text = format_prompt_with_attachments(&prompt.text, &path_only_attachments);
+        let mut prompt_blocks = Vec::with_capacity(1 + image_blocks.len());
+        prompt_blocks.push(json!({ "type": "text", "text": prompt_text }));
+        prompt_blocks.extend(image_blocks);
+
         if let Err(err) = self
             .send_request(
                 "session/prompt",
                 json!({
                     "sessionId": session_id,
-                    "prompt": [{ "type": "text", "text": prompt_text }]
+                    "prompt": prompt_blocks,
                 }),
                 OutgoingRpcKind::SessionPrompt {
                     turn_id: prompt.turn_id,
@@ -1019,6 +1056,23 @@ impl AcpActor {
             return;
         };
 
+        if kind == "available_commands_update" {
+            let commands = parse_available_commands(update);
+            let turn_id = self.active_turn.as_ref().map(|t| t.turn_id.as_str());
+            let _ = self
+                .store
+                .append_durable_event(
+                    &self.config.thread_id,
+                    turn_id,
+                    DurableEvent::AvailableCommandsUpdated {
+                        thread_id: self.config.thread_id.clone(),
+                        commands,
+                    },
+                )
+                .await;
+            return;
+        }
+
         let Some(mut turn) = self.active_turn.take() else {
             debug!(kind = %kind, "ignoring session/update outside active turn");
             return;
@@ -1246,7 +1300,7 @@ impl AcpActor {
                     )
                     .await;
             }
-            "user_message_chunk" | "available_commands_update" | "session_info_update" => {
+            "user_message_chunk" | "session_info_update" => {
                 debug!(kind = %kind, "received ACP informational update");
             }
             other => {
@@ -1318,6 +1372,10 @@ impl AcpActor {
                 self.supports_resume = result
                     .pointer("/agentCapabilities/sessionCapabilities/resume")
                     .is_some();
+                self.supports_image_prompts = result
+                    .pointer("/agentCapabilities/promptCapabilities/image")
+                    .and_then(Value::as_bool)
+                    == Some(true);
 
                 let existing_sid = self.config.existing_session_id.clone();
                 let cwd_str = self.config.cwd.to_string_lossy().into_owned();

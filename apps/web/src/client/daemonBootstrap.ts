@@ -22,11 +22,24 @@ export function isKingsCodeDaemonActive(): boolean {
 }
 
 /**
- * Loads daemon bootstrap from `VITE_KINGSCODE_TEST_BOOTSTRAP_URL` when configured
- * for Playwright end-to-end tests against a daemon compiled with `test-bootstrap`.
+ * Loads daemon bootstrap from `VITE_KINGSCODE_TEST_BOOTSTRAP_URL` or a loopback-only
+ * `window.__KINGSCODE_TEST_BOOTSTRAP_URL__` override configured for Playwright E2E tests
+ * against a daemon compiled with `test-bootstrap`.
  */
 export async function loadTestBootstrapIfConfigured(): Promise<DaemonBootstrap | null> {
-  const testBootstrapUrl = import.meta.env.VITE_KINGSCODE_TEST_BOOTSTRAP_URL?.trim();
+  let testBootstrapUrl = import.meta.env.VITE_KINGSCODE_TEST_BOOTSTRAP_URL?.trim();
+  if (
+    !testBootstrapUrl &&
+    typeof window !== "undefined" &&
+    (window.location.hostname === "127.0.0.1" || window.location.hostname === "localhost")
+  ) {
+    const winOverride = (
+      window as { readonly __KINGSCODE_TEST_BOOTSTRAP_URL__?: unknown }
+    ).__KINGSCODE_TEST_BOOTSTRAP_URL__;
+    if (typeof winOverride === "string" && winOverride.trim().length > 0) {
+      testBootstrapUrl = winOverride.trim();
+    }
+  }
   if (!testBootstrapUrl) {
     return null;
   }

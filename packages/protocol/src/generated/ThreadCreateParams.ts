@@ -2,4 +2,4 @@
 import type { ProviderKind } from "./ProviderKind";
 import type { WorkspaceMode } from "./WorkspaceMode";
 
-export type ThreadCreateParams = { id?: string, projectId: string, title?: string, provider?: ProviderKind, providerAgentId?: string, model?: string, workspaceMode?: WorkspaceMode, };
+export type ThreadCreateParams = { id?: string, projectId: string, title?: string, provider?: ProviderKind, providerAgentId?: string, model?: string, workspaceMode?: WorkspaceMode, branch?: string, baseRef?: string, worktreePath?: string, startFromOrigin?: boolean, };

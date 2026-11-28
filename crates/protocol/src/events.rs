@@ -7,6 +7,7 @@ use ts_rs::TS;
 use crate::domain::{
     ApprovalDecision, ApprovalStatus, AttachmentRef, PlanEntry, Project, Thread, ThreadStatus,
 };
+use crate::rpc::AgentSlashCommand;
 
 /// Durable event wrapper stored in `thread_events` and replayed on `after_seq`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -104,6 +105,10 @@ pub enum DurableEvent {
     ModeChanged {
         thread_id: String,
         mode_id: String,
+    },
+    AvailableCommandsUpdated {
+        thread_id: String,
+        commands: Vec<AgentSlashCommand>,
     },
     ContextUsage {
         thread_id: String,

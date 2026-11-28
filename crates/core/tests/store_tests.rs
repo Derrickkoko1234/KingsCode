@@ -61,6 +61,10 @@ async fn durable_events_keep_monotonic_seq_and_after_seq_replay() {
                     provider_agent_id: None,
                     model: None,
                     workspace_mode: None,
+                    branch: None,
+                    base_ref: None,
+                    worktree_path: None,
+                    start_from_origin: None,
                 },
                 "opencode",
             )
@@ -170,6 +174,10 @@ async fn idempotent_approval_and_startup_reconciliation() {
                     provider_agent_id: None,
                     model: None,
                     workspace_mode: None,
+                    branch: None,
+                    base_ref: None,
+                    worktree_path: None,
+                    start_from_origin: None,
                 },
                 "opencode",
             )
@@ -281,6 +289,10 @@ async fn thread_records_follow_the_latest_turn() {
                     provider_agent_id: None,
                     model: None,
                     workspace_mode: None,
+                    branch: None,
+                    base_ref: None,
+                    worktree_path: None,
+                    start_from_origin: None,
                 },
                 "opencode",
             )
@@ -402,3 +414,419 @@ async fn saved_settings_gain_missing_default_agents() {
 
     db.close().await;
 }
+
+#[tokio::test]
+async fn update_thread_model_selection_updates_model_and_clears_session_on_agent_switch() {
+    let data_dir = ok_or_panic(tempfile::tempdir(), "tempdir");
+    let proj_dir = ok_or_panic(tempfile::tempdir(), "proj tempdir");
+    let db = ok_or_panic(CoreDb::open(data_dir.path()).await, "CoreDb::open");
+    let store = CoreStore::new(db.clone());
+
+    let project = ok_or_panic(
+        store
+            .add_project(ProjectAddParams {
+                id: None,
+                root_path: proj_dir.path().to_string_lossy().into_owned(),
+                name: Some("ModelRepo".to_string()),
+                setup_script: None,
+            })
+            .await,
+        "add_project",
+    );
+    let thread = ok_or_panic(
+        store
+            .create_thread(
+                ThreadCreateParams {
+                    id: None,
+                    project_id: project.id.clone(),
+                    title: Some("Model Switch".to_string()),
+                    provider: None,
+                    provider_agent_id: None,
+                    model: Some("default".to_string()),
+                    workspace_mode: None,
+                    branch: None,
+                    base_ref: None,
+                    worktree_path: None,
+                    start_from_origin: None,
+                },
+                "opencode",
+            )
+            .await,
+        "create_thread",
+    );
+    ok_or_panic(
+        store
+            .update_thread_provider_session_id(&thread.id, "sess-old")
+            .await,
+        "seed provider_session_id",
+    );
+
+    let same_agent = ok_or_panic(
+        store
+            .update_thread_model_selection(&thread.id, Some("opus"), Some("opencode"))
+            .await,
+        "same agent model change",
+    );
+    assert_eq!(same_agent.model.as_deref(), Some("opus"));
+    assert_eq!(same_agent.provider_agent_id, "opencode");
+    assert_eq!(same_agent.provider_session_id.as_deref(), Some("sess-old"));
+
+    let switched_agent = ok_or_panic(
+        store
+            .update_thread_model_selection(&thread.id, Some("sonnet"), Some("claude-agent-acp"))
+            .await,
+        "switched agent model change",
+    );
+    assert_eq!(switched_agent.model.as_deref(), Some("sonnet"));
+    assert_eq!(switched_agent.provider_agent_id, "claude-agent-acp");
+    assert_eq!(switched_agent.provider_session_id, None);
+
+    db.close().await;
+}
+
+#[tokio::test]
+async fn blob_atomic_store_range_read_bind_and_delete() {
+    let data_dir = ok_or_panic(tempfile::tempdir(), "tempdir");
+    let proj_dir = ok_or_panic(tempfile::tempdir(), "proj tempdir");
+    let db = ok_or_panic(CoreDb::open(data_dir.path()).await, "CoreDb::open");
+    let store = CoreStore::new(db.clone());
+
+    let project = ok_or_panic(
+        store
+            .add_project(ProjectAddParams {
+                id: None,
+                root_path: proj_dir.path().to_string_lossy().into_owned(),
+                name: Some("BlobRepo".to_string()),
+                setup_script: None,
+            })
+            .await,
+        "add_project",
+    );
+    let thread = ok_or_panic(
+        store
+            .create_thread(
+                ThreadCreateParams {
+                    id: None,
+                    project_id: project.id.clone(),
+                    title: None,
+                    provider: None,
+                    provider_agent_id: None,
+                    model: None,
+                    workspace_mode: None,
+                    branch: None,
+                    base_ref: None,
+                    worktree_path: None,
+                    start_from_origin: None,
+                },
+                "opencode",
+            )
+            .await,
+        "create_thread",
+    );
+
+    let payload = b"0123456789abcdef";
+    let rec = ok_or_panic(
+        store
+            .store_blob_with_id("upload_1", None, "attachment", "text/plain", payload)
+            .await,
+        "store_blob_with_id",
+    );
+    assert_eq!(rec.storage_relpath, "uploads/upload_1.blob");
+    let unbound_path = ok_or_panic(store.blob_abs_path(&rec), "blob_abs_path");
+    assert!(unbound_path.exists());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = ok_or_panic(std::fs::metadata(&unbound_path), "blob meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    let (_, slice) = ok_or_panic(store.read_blob_range("upload_1", 4, 6).await, "range read");
+    assert_eq!(slice, b"456789");
+
+    let bound = ok_or_panic(
+        store.bind_blob_to_thread("upload_1", &thread.id).await,
+        "bind_blob_to_thread",
+    );
+    assert_eq!(bound.thread_id.as_deref(), Some(thread.id.as_str()));
+    assert_eq!(bound.storage_relpath, format!("{}/upload_1.blob", thread.id));
+    assert!(!unbound_path.exists());
+    let bound_path = ok_or_panic(store.blob_abs_path(&bound), "bound_path");
+    assert!(bound_path.exists());
+
+    let deleted = ok_or_panic(store.delete_blob("upload_1").await, "delete_blob");
+    assert!(deleted);
+    assert!(!bound_path.exists());
+    assert!(store.get_blob("upload_1").await.is_err());
+
+    db.close().await;
+}
+
+#[tokio::test]
+async fn append_durable_event_spills_large_tool_payloads_to_blobs() {
+    let data_dir = ok_or_panic(tempfile::tempdir(), "tempdir");
+    let proj_dir = ok_or_panic(tempfile::tempdir(), "proj tempdir");
+    let db = ok_or_panic(CoreDb::open(data_dir.path()).await, "CoreDb::open");
+    let store = CoreStore::new(db.clone());
+
+    let project = ok_or_panic(
+        store
+            .add_project(ProjectAddParams {
+                id: None,
+                root_path: proj_dir.path().to_string_lossy().into_owned(),
+                name: Some("SpillRepo".to_string()),
+                setup_script: None,
+            })
+            .await,
+        "add_project",
+    );
+    let thread = ok_or_panic(
+        store
+            .create_thread(
+                ThreadCreateParams {
+                    id: None,
+                    project_id: project.id.clone(),
+                    title: None,
+                    provider: None,
+                    provider_agent_id: None,
+                    model: None,
+                    workspace_mode: None,
+                    branch: None,
+                    base_ref: None,
+                    worktree_path: None,
+                    start_from_origin: None,
+                },
+                "opencode",
+            )
+            .await,
+        "create_thread",
+    );
+    let turn = ok_or_panic(store.create_turn(&thread.id).await, "create_turn");
+
+    let big_input = "a".repeat(70 * 1024);
+    let started = ok_or_panic(
+        store
+            .append_durable_event(
+                &thread.id,
+                Some(&turn.id),
+                DurableEvent::ToolCallStarted {
+                    thread_id: thread.id.clone(),
+                    turn_id: turn.id.clone(),
+                    call_id: "call-1".to_string(),
+                    title: "Read".to_string(),
+                    tool_kind: "read".to_string(),
+                    raw_input: serde_json::json!({ "data": big_input }),
+                },
+            )
+            .await,
+        "append ToolCallStarted",
+    );
+    match &started.event {
+        DurableEvent::ToolCallStarted { raw_input, .. } => {
+            assert_eq!(raw_input.get("truncated").and_then(|v| v.as_bool()), Some(true));
+            let blob_id = match raw_input.get("blobId").and_then(|v| v.as_str()) {
+                Some(id) => id,
+                None => panic!("expected spilled input blobId"),
+            };
+            let (_, bytes) = ok_or_panic(store.read_blob_bytes(blob_id).await, "read input blob");
+            assert!(bytes.len() > kingscode_core::BLOB_SPILL_THRESHOLD_BYTES);
+        }
+        other => panic!("unexpected event variant: {other:?}"),
+    }
+
+    let big_output = "Z".repeat(72 * 1024);
+    let finished = ok_or_panic(
+        store
+            .append_durable_event(
+                &thread.id,
+                Some(&turn.id),
+                DurableEvent::ToolCallFinished {
+                    thread_id: thread.id.clone(),
+                    turn_id: turn.id.clone(),
+                    call_id: "call-1".to_string(),
+                    status: "completed".to_string(),
+                    output: Some(big_output.clone()),
+                    raw_output: Some(serde_json::json!({ "payload": big_output })),
+                },
+            )
+            .await,
+        "append ToolCallFinished",
+    );
+    match &finished.event {
+        DurableEvent::ToolCallFinished {
+            output, raw_output, ..
+        } => {
+            let summary = match output {
+                Some(s) => s,
+                None => panic!("expected truncated output string"),
+            };
+            assert!(summary.len() < 8 * 1024);
+            assert!(summary.contains("full output in blob "));
+            let raw = match raw_output {
+                Some(v) => v,
+                None => panic!("expected spilled raw_output"),
+            };
+            assert_eq!(raw.get("truncated").and_then(|v| v.as_bool()), Some(true));
+        }
+        other => panic!("unexpected event variant: {other:?}"),
+    }
+
+    db.close().await;
+}
+
+#[tokio::test]
+async fn delete_thread_and_remove_project_clean_up_blob_rows_and_files() {
+    let data_dir = ok_or_panic(tempfile::tempdir(), "tempdir");
+    let proj_dir_a = ok_or_panic(tempfile::tempdir(), "proj a");
+    let proj_dir_b = ok_or_panic(tempfile::tempdir(), "proj b");
+    let db = ok_or_panic(CoreDb::open(data_dir.path()).await, "CoreDb::open");
+    let store = CoreStore::new(db.clone());
+
+    let proj_a = ok_or_panic(
+        store
+            .add_project(ProjectAddParams {
+                id: None,
+                root_path: proj_dir_a.path().to_string_lossy().into_owned(),
+                name: Some("A".to_string()),
+                setup_script: None,
+            })
+            .await,
+        "add proj a",
+    );
+    let proj_b = ok_or_panic(
+        store
+            .add_project(ProjectAddParams {
+                id: None,
+                root_path: proj_dir_b.path().to_string_lossy().into_owned(),
+                name: Some("B".to_string()),
+                setup_script: None,
+            })
+            .await,
+        "add proj b",
+    );
+    let thread_a = ok_or_panic(
+        store
+            .create_thread(
+                ThreadCreateParams {
+                    id: None,
+                    project_id: proj_a.id.clone(),
+                    title: None,
+                    provider: None,
+                    provider_agent_id: None,
+                    model: None,
+                    workspace_mode: None,
+                    branch: None,
+                    base_ref: None,
+                    worktree_path: None,
+                    start_from_origin: None,
+                },
+                "opencode",
+            )
+            .await,
+        "create thread a",
+    );
+    let thread_b = ok_or_panic(
+        store
+            .create_thread(
+                ThreadCreateParams {
+                    id: None,
+                    project_id: proj_b.id.clone(),
+                    title: None,
+                    provider: None,
+                    provider_agent_id: None,
+                    model: None,
+                    workspace_mode: None,
+                    branch: None,
+                    base_ref: None,
+                    worktree_path: None,
+                    start_from_origin: None,
+                },
+                "opencode",
+            )
+            .await,
+        "create thread b",
+    );
+
+    let rec_a = ok_or_panic(
+        store
+            .store_blob_with_id("blob_a", Some(&thread_a.id), "tool_output", "text/plain", b"aaa")
+            .await,
+        "store blob a",
+    );
+    let rec_b = ok_or_panic(
+        store
+            .store_blob_with_id("blob_b", Some(&thread_b.id), "tool_output", "text/plain", b"bbb")
+            .await,
+        "store blob b",
+    );
+    let path_a = ok_or_panic(store.blob_abs_path(&rec_a), "path a");
+    let path_b = ok_or_panic(store.blob_abs_path(&rec_b), "path b");
+    assert!(path_a.exists() && path_b.exists());
+
+    assert!(ok_or_panic(store.delete_thread(&thread_a.id).await, "delete thread a"));
+    assert!(!path_a.exists());
+    assert!(store.get_blob("blob_a").await.is_err());
+
+    assert!(ok_or_panic(store.remove_project(&proj_b.id).await, "remove proj b"));
+    assert!(!path_b.exists());
+    assert!(store.get_blob("blob_b").await.is_err());
+
+    db.close().await;
+}
+
+#[tokio::test]
+async fn reconcile_sweeps_expired_unbound_and_orphaned_blob_files() {
+    let data_dir = ok_or_panic(tempfile::tempdir(), "tempdir");
+    let db = ok_or_panic(CoreDb::open(data_dir.path()).await, "CoreDb::open");
+    let store = CoreStore::new(db.clone());
+
+    let recent_rec = ok_or_panic(
+        store
+            .store_blob_with_id("recent_up", None, "attachment", "image/png", b"png")
+            .await,
+        "store recent",
+    );
+    let recent_path = ok_or_panic(store.blob_abs_path(&recent_rec), "recent_path");
+
+    // Simulate a stray file & tmp file left behind by an unclean exit.
+    let uploads_dir = db.blobs_dir().join("uploads");
+    let stray_file = uploads_dir.join("stray.blob");
+    let tmp_file = uploads_dir.join(".tmp-stale");
+    ok_or_panic(std::fs::write(&stray_file, b"stray"), "write stray");
+    ok_or_panic(std::fs::write(&tmp_file, b"tmp"), "write tmp");
+
+    let expired_rec = ok_or_panic(
+        store
+            .store_blob_with_id("old_up", None, "attachment", "image/png", b"old")
+            .await,
+        "store expired",
+    );
+    let expired_path = ok_or_panic(store.blob_abs_path(&expired_rec), "expired_path");
+    let far_future_ms = expired_rec.created_at_ms + kingscode_core::DEFAULT_UNBOUND_BLOB_MAX_AGE_MS + 10_000;
+
+    let report = ok_or_panic(reconcile_on_startup(&store).await, "reconcile_on_startup");
+    // Startup removes stray.blob and .tmp-stale while preserving unexpired recent/old uploads.
+    assert_eq!(report.removed_orphaned_blobs, 2);
+    assert!(!stray_file.exists());
+    assert!(!tmp_file.exists());
+    assert!(recent_path.exists());
+    assert!(expired_path.exists());
+
+    // Simulate age-out GC > 24h later.
+    let expired_swept = ok_or_panic(
+        store
+            .gc_orphaned_blobs(far_future_ms, kingscode_core::DEFAULT_UNBOUND_BLOB_MAX_AGE_MS, true)
+            .await,
+        "age gc",
+    );
+    assert_eq!(expired_swept, 2);
+    assert!(!expired_path.exists());
+    assert!(!recent_path.exists());
+
+    db.close().await;
+}
+

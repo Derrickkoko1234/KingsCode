@@ -64,6 +64,9 @@ import { showThreadUndoNotice } from "./showThreadUndoNotice";
 import { useAtomCommand } from "../state/use-atom-command";
 import { threadTriagePermitted, useOrchestrationCommand } from "../state/use-orchestration-command";
 import { useAtomQueryRunner } from "../state/use-atom-query-runner";
+import { requestConfirmDialogWithCheckbox } from "../confirmDialog";
+import { isKingsCodeDaemonActive } from "../client/daemonBootstrap";
+import { getKingsCodeDaemonClient } from "../client/daemonClient";
 
 export class ThreadArchiveBlockedError extends Schema.TaggedError<ThreadArchiveBlockedError>()(
   "ThreadArchiveBlockedError",
@@ -587,26 +590,60 @@ export function useThreadActions() {
         sessionGrantsScope(sessionResult.value, AuthSourceControlWriteScope);
     }
     let shouldDeleteWorktree = false;
+    let shouldDeleteBranch = false;
+    let branchIsMerged = false;
     const environmentSettings = environmentConfig?.settings;
     const automaticWorktreeCleanup = environmentSettings
       ? resolveWorktreeCleanup(environmentSettings, thread.projectId).worktreeOnDelete
       : false;
     if (canDeleteWorktree && localApi && !automaticWorktreeCleanup) {
-      const confirmationResult = await settlePromise(() =>
-        localApi.dialogs.confirm(
-          [
-            m(msg("This thread is the only one linked to this worktree:")),
-            displayWorktreePath ?? orphanedWorktreePath,
-            "",
-            m(msg("Delete the worktree too?")),
-          ].join("\n"),
-          { variant: "destructive" },
-        ),
-      );
-      if (confirmationResult._tag === "Failure") {
-        return confirmationResult;
+      const branchName = thread.branch?.trim() ? thread.branch.trim() : null;
+      if (branchName && threadProject && isKingsCodeDaemonActive()) {
+        const mergedRes = await getKingsCodeDaemonClient()
+          .request<{ merged: boolean }>("git.branch_merged", {
+            cwd: threadProject.workspaceRoot,
+            branch: branchName,
+          })
+          .catch(() => ({ merged: false }));
+        branchIsMerged = mergedRes.merged;
       }
-      shouldDeleteWorktree = confirmationResult.value;
+
+      const confirmMessage = [
+        m(msg("This thread is the only one linked to this worktree:")),
+        displayWorktreePath ?? orphanedWorktreePath,
+        "",
+        m(msg("Delete the worktree too?")),
+      ].join("\n");
+
+      const checkboxPromise = branchName
+        ? requestConfirmDialogWithCheckbox(confirmMessage, {
+            variant: "destructive",
+            checkbox: {
+              label: `Also delete branch "${branchName}"`,
+              description: branchIsMerged
+                ? "Branch is merged into the default branch."
+                : "Branch has unmerged commits and will be force-deleted.",
+              defaultChecked: branchIsMerged,
+            },
+          })
+        : undefined;
+
+      if (checkboxPromise) {
+        const confirmationResult = await settlePromise(() => checkboxPromise);
+        if (confirmationResult._tag === "Failure") {
+          return confirmationResult;
+        }
+        shouldDeleteWorktree = confirmationResult.value.confirmed;
+        shouldDeleteBranch = confirmationResult.value.confirmed && confirmationResult.value.checked;
+      } else {
+        const confirmationResult = await settlePromise(() =>
+          localApi.dialogs.confirm(confirmMessage, { variant: "destructive" }),
+        );
+        if (confirmationResult._tag === "Failure") {
+          return confirmationResult;
+        }
+        shouldDeleteWorktree = confirmationResult.value;
+      }
     }
 
     if (thread.runtime !== null) {
@@ -684,14 +721,26 @@ export function useThreadActions() {
     }
 
     const removeResult = readEnvironmentScope(threadRef.environmentId, AuthSourceControlWriteScope)
-      ? await removeWorktree({
-          environmentId: threadRef.environmentId,
-          input: {
-            cwd: threadProject.workspaceRoot,
-            path: orphanedWorktreePath,
-            force: true,
-          },
-        })
+      ? shouldDeleteBranch && thread.branch?.trim() && isKingsCodeDaemonActive()
+        ? await settlePromise(() =>
+            getKingsCodeDaemonClient().request("git.worktree_remove", {
+              cwd: threadProject.workspaceRoot,
+              path: orphanedWorktreePath,
+              threadId: threadRef.threadId,
+              force: true,
+              deleteBranch: true,
+              branch: thread.branch!.trim(),
+              forceDeleteBranch: !branchIsMerged,
+            }),
+          )
+        : await removeWorktree({
+            environmentId: threadRef.environmentId,
+            input: {
+              cwd: threadProject.workspaceRoot,
+              path: orphanedWorktreePath,
+              force: true,
+            },
+          })
       : AsyncResult.failure(
           Cause.fail(
             new EnvironmentAuthorizationError({

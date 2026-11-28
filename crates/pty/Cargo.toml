@@ -1,0 +1,25 @@
+[package]
+name = "kingscode-pty"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Cross-platform PTY session manager with bounded scrollback ring buffer, credit flow control, and process-group lifecycle cleanup"
+
+[lints]
+workspace = true
+
+[dependencies]
+kingscode-core = { path = "../core" }
+kingscode-env = { path = "../env" }
+libc.workspace = true
+nix.workspace = true
+parking_lot.workspace = true
+portable-pty.workspace = true
+sysinfo.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -4,8 +4,10 @@ import {
   completeConfirmDialogClose,
   readConfirmDialogState,
   requestConfirmDialog,
+  requestConfirmDialogWithCheckbox,
   resetConfirmDialogForTests,
   respondToConfirmDialog,
+  setConfirmDialogCheckbox,
   subscribeConfirmDialogHost,
 } from "./confirmDialog";
 
@@ -83,5 +85,44 @@ describe("confirm dialog coordinator", () => {
     expect(readConfirmDialogState()).toEqual({ status: "idle" });
     unregister();
     return expect(confirmation).resolves.toBe(true);
+  });
+
+  it("supports an optional checkbox and tracks toggles until confirmed", async () => {
+    const unregister = mountHost();
+    const confirmation = requestConfirmDialogWithCheckbox("Delete the worktree too?", {
+      variant: "destructive",
+      checkbox: {
+        label: 'Also delete branch "feat/demo"',
+        description: "Branch has unmerged commits and will be force-deleted.",
+        defaultChecked: false,
+      },
+    });
+    if (!confirmation) {
+      throw new Error("Expected a registered confirmation host.");
+    }
+
+    expect(readConfirmDialogState()).toEqual({
+      status: "confirming",
+      message: "Delete the worktree too?",
+      variant: "destructive",
+      initialFocus: undefined,
+      checkbox: {
+        label: 'Also delete branch "feat/demo"',
+        description: "Branch has unmerged commits and will be force-deleted.",
+        checked: false,
+      },
+    });
+
+    setConfirmDialogCheckbox(true);
+    expect(readConfirmDialogState()).toMatchObject({
+      status: "confirming",
+      checkbox: { checked: true },
+    });
+
+    respondToConfirmDialog(true);
+    await expect(confirmation).resolves.toEqual({ confirmed: true, checked: true });
+    completeConfirmDialogClose();
+    expect(readConfirmDialogState()).toEqual({ status: "idle" });
+    unregister();
   });
 });

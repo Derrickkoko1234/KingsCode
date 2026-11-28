@@ -61,21 +61,31 @@ fn send_session_update(session_id: &str, update: Value) {
     }));
 }
 
-fn extract_prompt_text(params: &Value) -> String {
+fn extract_prompt_text_and_images(params: &Value) -> (String, usize) {
     let mut out = String::new();
+    let mut image_count = 0usize;
     if let Some(prompt) = params.get("prompt").and_then(Value::as_array) {
         for block in prompt {
-            if block.get("type").and_then(Value::as_str) == Some("text")
-                && let Some(text) = block.get("text").and_then(Value::as_str)
-            {
-                if !out.is_empty() {
-                    out.push('\n');
+            match block.get("type").and_then(Value::as_str) {
+                Some("text") => {
+                    if let Some(text) = block.get("text").and_then(Value::as_str) {
+                        if !out.is_empty() {
+                            out.push('\n');
+                        }
+                        out.push_str(text);
+                    }
                 }
-                out.push_str(text);
+                Some("image")
+                    if block.get("data").and_then(Value::as_str).is_some()
+                        && block.get("mimeType").and_then(Value::as_str).is_some() =>
+                {
+                    image_count += 1;
+                }
+                _ => {}
             }
         }
     }
-    out
+    (out, image_count)
 }
 
 fn wait_for_response_or_cancel(rx: &Receiver<Value>, target_id: &str) -> (Option<Value>, bool) {
@@ -175,7 +185,7 @@ fn handle_prompt(
         Some(sid) => sid,
         None => "fake-session-1",
     };
-    let prompt_text = extract_prompt_text(params);
+    let (prompt_text, image_count) = extract_prompt_text_and_images(params);
 
     if prompt_text.contains("trigger_hang") {
         send_session_update(
@@ -398,6 +408,15 @@ fn handle_prompt(
             "rawOutput": { "bytes": 11 }
         }),
     );
+    if image_count > 0 {
+        send_session_update(
+            session_id,
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": format!("Received {image_count} image(s). ") }
+            }),
+        );
+    }
     send_session_update(
         session_id,
         json!({
@@ -530,7 +549,7 @@ fn main() {
                         "agentInfo": { "name": "fake-acp-agent", "version": "9.9.9" },
                         "agentCapabilities": {
                             "loadSession": true,
-                            "promptCapabilities": { "embeddedContext": true },
+                            "promptCapabilities": { "embeddedContext": true, "image": true },
                             "auth": auth_capabilities,
                             "sessionCapabilities": { "close": {} }
                         },
@@ -604,6 +623,23 @@ fn main() {
                         json!({
                             "sessionId": "fake-session-1",
                             "configOptions": settings.config_options()
+                        }),
+                    );
+                    send_session_update(
+                        "fake-session-1",
+                        json!({
+                            "sessionUpdate": "available_commands_update",
+                            "availableCommands": [
+                                {
+                                    "name": "help",
+                                    "description": "Show available agent commands"
+                                },
+                                {
+                                    "name": "plan",
+                                    "description": "Create an implementation plan",
+                                    "input": { "hint": "<topic>" }
+                                }
+                            ]
                         }),
                     );
                 }

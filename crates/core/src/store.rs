@@ -53,6 +53,20 @@ pub struct CoreStore {
     bus: Arc<EventBus>,
 }
 
+fn utf8_preview(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    match text.get(..end) {
+        Some(slice) => slice,
+        None => "",
+    }
+}
+
 fn now_epoch_ms() -> i64 {
     match SystemTime::now().duration_since(UNIX_EPOCH) {
         Ok(dur) => match i64::try_from(dur.as_millis()) {
@@ -542,6 +556,7 @@ fn durable_event_kind(event: &DurableEvent) -> &'static str {
         DurableEvent::PermissionResolved { .. } => "permission_resolved",
         DurableEvent::PlanUpdated { .. } => "plan_updated",
         DurableEvent::ModeChanged { .. } => "mode_changed",
+        DurableEvent::AvailableCommandsUpdated { .. } => "available_commands_updated",
         DurableEvent::ContextUsage { .. } => "context_usage",
         DurableEvent::TurnCompleted { .. } => "turn_completed",
         DurableEvent::TurnInterrupted { .. } => "turn_interrupted",
@@ -805,20 +820,44 @@ impl CoreStore {
             Err(err) => return Err(err),
         };
 
+        let mut tx = match self.db.writer().begin().await {
+            Ok(tx) => tx,
+            Err(err) => return Err(db_err("begin remove_project tx", err)),
+        };
+
+        let mut blob_cleanup: Vec<(String, Vec<std::path::PathBuf>)> =
+            Vec::with_capacity(threads.len());
+        for thread in &threads {
+            let paths = match self
+                .collect_and_delete_thread_blob_rows(&mut tx, &thread.id)
+                .await
+            {
+                Ok(paths) => paths,
+                Err(err) => return Err(err),
+            };
+            blob_cleanup.push((thread.id.clone(), paths));
+        }
+
         let result = match sqlx::query("DELETE FROM projects WHERE id = ?")
             .bind(project_id)
-            .execute(self.db.writer())
+            .execute(&mut *tx)
             .await
         {
             Ok(res) => res,
             Err(err) => return Err(db_err("remove_project", err)),
         };
 
+        if let Err(err) = tx.commit().await {
+            return Err(db_err("commit remove_project tx", err));
+        }
+
         let removed = result.rows_affected() > 0;
         if removed {
+            for (thread_id, paths) in blob_cleanup {
+                self.unlink_thread_blob_files(&thread_id, paths);
+            }
             for thread in threads {
                 self.bus.remove_thread(&thread.id);
-                self.remove_thread_blobs(&thread.id);
                 self.bus.publish_global(DurableEvent::ThreadDeleted {
                     thread_id: thread.id,
                 });
@@ -924,12 +963,22 @@ impl CoreStore {
             Some(a) if !a.trim().is_empty() => a.trim().to_string(),
             _ => default_agent_id.to_string(),
         };
-        // Phase 1 runs threads in project root (`local` mode); Phase 2 adds isolated worktree checkouts.
         let workspace_mode = match params.workspace_mode {
             Some(mode) => mode,
             None => WorkspaceMode::Local,
         };
-        let worktree_path = Some(project.root_path.clone());
+        let worktree_path = match params.worktree_path {
+            Some(path) if !path.trim().is_empty() => Some(path.trim().to_string()),
+            _ => Some(project.root_path.clone()),
+        };
+        let branch = match params.branch {
+            Some(b) if !b.trim().is_empty() => Some(b.trim().to_string()),
+            _ => Some(project.default_branch.clone()),
+        };
+        let base_ref = match params.base_ref {
+            Some(b) if !b.trim().is_empty() => Some(b.trim().to_string()),
+            _ => Some(project.default_branch.clone()),
+        };
         let status = ThreadStatus::Idle;
 
         if let Err(err) = sqlx::query(
@@ -944,8 +993,8 @@ impl CoreStore {
         .bind(&provider_agent_id)
         .bind(&params.model)
         .bind(workspace_mode_str(workspace_mode))
-        .bind(&project.default_branch)
-        .bind(&project.default_branch)
+        .bind(&branch)
+        .bind(&base_ref)
         .bind(&worktree_path)
         .bind(thread_status_str(status))
         .bind(now_ms)
@@ -965,8 +1014,8 @@ impl CoreStore {
             model: params.model,
             provider_session_id: None,
             workspace_mode,
-            branch: Some(project.default_branch.clone()),
-            base_ref: Some(project.default_branch),
+            branch,
+            base_ref,
             worktree_path,
             status,
             archived: false,
@@ -983,6 +1032,53 @@ impl CoreStore {
             thread: thread.clone(),
         });
         Ok(thread)
+    }
+
+    /// Returns thread IDs in the database currently pointing at `worktree_path`.
+    pub async fn list_worktree_thread_ids(&self, worktree_path: &str) -> Result<Vec<String>, CoreError> {
+        let rows = match sqlx::query("SELECT id FROM threads WHERE worktree_path = ? ORDER BY created_at_ms ASC")
+            .bind(worktree_path.trim())
+            .fetch_all(self.db.reader())
+            .await
+        {
+            Ok(rows) => rows,
+            Err(err) => return Err(db_err("list_worktree_thread_ids", err)),
+        };
+        let mut ids = Vec::with_capacity(rows.len());
+        for row in rows {
+            if let Ok(id) = row.try_get::<String, _>("id") {
+                ids.push(id);
+            }
+        }
+        Ok(ids)
+    }
+
+    /// Returns the ID of another active (`running` / `waiting_approval`) local-mode
+    /// thread in `project_id`, enforcing the single-active-local-thread rule.
+    pub async fn has_other_active_local_thread(
+        &self,
+        project_id: &str,
+        exclude_thread_id: &str,
+    ) -> Result<Option<String>, CoreError> {
+        let row = match sqlx::query(
+            "SELECT id FROM threads WHERE project_id = ? AND id != ? AND workspace_mode = 'local' \
+             AND status IN ('running', 'waiting_approval') LIMIT 1",
+        )
+        .bind(project_id)
+        .bind(exclude_thread_id)
+        .fetch_optional(self.db.reader())
+        .await
+        {
+            Ok(row) => row,
+            Err(err) => return Err(db_err("has_other_active_local_thread", err)),
+        };
+        match row {
+            Some(r) => match r.try_get::<String, _>("id") {
+                Ok(id) => Ok(Some(id)),
+                Err(err) => Err(db_err("read active local thread id", err)),
+            },
+            None => Ok(None),
+        }
     }
 
     pub async fn rename_thread(&self, thread_id: &str, title: &str) -> Result<Thread, CoreError> {
@@ -1050,18 +1146,36 @@ impl CoreStore {
     }
 
     pub async fn delete_thread(&self, thread_id: &str) -> Result<bool, CoreError> {
+        let mut tx = match self.db.writer().begin().await {
+            Ok(tx) => tx,
+            Err(err) => return Err(db_err("begin delete_thread tx", err)),
+        };
+
+        let blob_paths = match self
+            .collect_and_delete_thread_blob_rows(&mut tx, thread_id)
+            .await
+        {
+            Ok(paths) => paths,
+            Err(err) => return Err(err),
+        };
+
         let res = match sqlx::query("DELETE FROM threads WHERE id = ?")
             .bind(thread_id)
-            .execute(self.db.writer())
+            .execute(&mut *tx)
             .await
         {
             Ok(res) => res,
             Err(err) => return Err(db_err("delete_thread", err)),
         };
+
+        if let Err(err) = tx.commit().await {
+            return Err(db_err("commit delete_thread tx", err));
+        }
+
         let deleted = res.rows_affected() > 0;
         if deleted {
             self.bus.remove_thread(thread_id);
-            self.remove_thread_blobs(thread_id);
+            self.unlink_thread_blob_files(thread_id, blob_paths);
             self.bus.publish_global(DurableEvent::ThreadDeleted {
                 thread_id: thread_id.to_string(),
             });
@@ -1069,7 +1183,7 @@ impl CoreStore {
         Ok(deleted)
     }
 
-    fn remove_thread_blobs(&self, thread_id: &str) {
+    pub(crate) fn remove_thread_blobs(&self, thread_id: &str) {
         let dir = self.db.blobs_dir().join(thread_id);
         if dir.exists() {
             let _ = fs::remove_dir_all(dir);
@@ -1173,6 +1287,71 @@ impl CoreStore {
             return Err(db_err("update_thread_model", err));
         }
         Ok(())
+    }
+
+    pub async fn update_thread_model_selection(
+        &self,
+        thread_id: &str,
+        model: Option<&str>,
+        provider_agent_id: Option<&str>,
+    ) -> Result<Thread, CoreError> {
+        let existing = match self.get_thread(thread_id).await {
+            Ok(thread) => thread,
+            Err(err) => return Err(err),
+        };
+        let next_agent_id = match provider_agent_id {
+            Some(agent) if !agent.trim().is_empty() => agent.trim().to_string(),
+            Some(_) => {
+                return Err(CoreError::InvalidInput(
+                    "provider_agent_id cannot be empty".to_string(),
+                ));
+            }
+            None => existing.provider_agent_id.clone(),
+        };
+        let next_model = match model {
+            Some(raw) if !raw.trim().is_empty() => Some(raw.trim().to_string()),
+            _ => None,
+        };
+        let clear_session = next_agent_id != existing.provider_agent_id;
+        let now_ms = now_epoch_ms();
+
+        let res = match if clear_session {
+            sqlx::query(
+                "UPDATE threads SET model = ?, provider_agent_id = ?, provider_session_id = NULL, updated_at_ms = ? WHERE id = ?",
+            )
+            .bind(&next_model)
+            .bind(&next_agent_id)
+            .bind(now_ms)
+            .bind(thread_id)
+            .execute(self.db.writer())
+            .await
+        } else {
+            sqlx::query(
+                "UPDATE threads SET model = ?, provider_agent_id = ?, updated_at_ms = ? WHERE id = ?",
+            )
+            .bind(&next_model)
+            .bind(&next_agent_id)
+            .bind(now_ms)
+            .bind(thread_id)
+            .execute(self.db.writer())
+            .await
+        } {
+            Ok(res) => res,
+            Err(err) => return Err(db_err("update_thread_model_selection", err)),
+        };
+
+        if res.rows_affected() == 0 {
+            return Err(CoreError::NotFound(format!("thread '{thread_id}'")));
+        }
+
+        let updated = match self.get_thread(thread_id).await {
+            Ok(t) => t,
+            Err(err) => return Err(err),
+        };
+        self.bus.publish_global(DurableEvent::ThreadUpdated {
+            thread: updated.clone(),
+        });
+        Ok(updated)
     }
 
     pub async fn list_turns(&self, thread_id: &str) -> Result<Vec<Turn>, CoreError> {
@@ -1294,6 +1473,178 @@ impl CoreStore {
         Ok(())
     }
 
+    async fn spill_json_value(
+        &self,
+        thread_id: &str,
+        kind: &str,
+        value: serde_json::Value,
+    ) -> Result<serde_json::Value, CoreError> {
+        let serialized = match serde_json::to_vec(&value) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                return Err(CoreError::Serialization(format!(
+                    "serialize tool json for spill check: {err}"
+                )));
+            }
+        };
+        if serialized.len() <= crate::blobs::BLOB_SPILL_THRESHOLD_BYTES {
+            return Ok(value);
+        }
+        let record = match self
+            .store_blob(Some(thread_id), kind, "application/json", &serialized)
+            .await
+        {
+            Ok(rec) => rec,
+            Err(err) => return Err(err),
+        };
+        let lossy = String::from_utf8_lossy(&serialized);
+        let preview = utf8_preview(&lossy, 4096);
+        Ok(serde_json::json!({
+            "truncated": true,
+            "blobId": record.id,
+            "byteLength": serialized.len(),
+            "preview": preview,
+        }))
+    }
+
+    async fn spill_text_string(
+        &self,
+        thread_id: &str,
+        kind: &str,
+        text: String,
+    ) -> Result<String, CoreError> {
+        if text.len() <= crate::blobs::BLOB_SPILL_THRESHOLD_BYTES {
+            return Ok(text);
+        }
+        let record = match self
+            .store_blob(
+                Some(thread_id),
+                kind,
+                "text/plain; charset=utf-8",
+                text.as_bytes(),
+            )
+            .await
+        {
+            Ok(rec) => rec,
+            Err(err) => return Err(err),
+        };
+        let preview = utf8_preview(&text, 4096);
+        Ok(format!(
+            "{preview}\n...[truncated; full output in blob {}]",
+            record.id
+        ))
+    }
+
+    async fn spill_large_event_fields(
+        &self,
+        thread_id: &str,
+        event: DurableEvent,
+    ) -> Result<DurableEvent, CoreError> {
+        match event {
+            DurableEvent::ToolCallStarted {
+                thread_id: event_thread_id,
+                turn_id,
+                call_id,
+                title,
+                tool_kind,
+                raw_input,
+            } => {
+                let raw_input = match self
+                    .spill_json_value(thread_id, "tool_input", raw_input)
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(err) => return Err(err),
+                };
+                Ok(DurableEvent::ToolCallStarted {
+                    thread_id: event_thread_id,
+                    turn_id,
+                    call_id,
+                    title,
+                    tool_kind,
+                    raw_input,
+                })
+            }
+            DurableEvent::ToolCallUpdated {
+                thread_id: event_thread_id,
+                turn_id,
+                call_id,
+                status,
+                title,
+                output,
+                raw_output,
+            } => {
+                let output = match output {
+                    Some(text) => match self.spill_text_string(thread_id, "tool_output", text).await
+                    {
+                        Ok(t) => Some(t),
+                        Err(err) => return Err(err),
+                    },
+                    None => None,
+                };
+                let raw_output = match raw_output {
+                    Some(val) => {
+                        match self
+                            .spill_json_value(thread_id, "tool_raw_output", val)
+                            .await
+                        {
+                            Ok(v) => Some(v),
+                            Err(err) => return Err(err),
+                        }
+                    }
+                    None => None,
+                };
+                Ok(DurableEvent::ToolCallUpdated {
+                    thread_id: event_thread_id,
+                    turn_id,
+                    call_id,
+                    status,
+                    title,
+                    output,
+                    raw_output,
+                })
+            }
+            DurableEvent::ToolCallFinished {
+                thread_id: event_thread_id,
+                turn_id,
+                call_id,
+                status,
+                output,
+                raw_output,
+            } => {
+                let output = match output {
+                    Some(text) => match self.spill_text_string(thread_id, "tool_output", text).await
+                    {
+                        Ok(t) => Some(t),
+                        Err(err) => return Err(err),
+                    },
+                    None => None,
+                };
+                let raw_output = match raw_output {
+                    Some(val) => {
+                        match self
+                            .spill_json_value(thread_id, "tool_raw_output", val)
+                            .await
+                        {
+                            Ok(v) => Some(v),
+                            Err(err) => return Err(err),
+                        }
+                    }
+                    None => None,
+                };
+                Ok(DurableEvent::ToolCallFinished {
+                    thread_id: event_thread_id,
+                    turn_id,
+                    call_id,
+                    status,
+                    output,
+                    raw_output,
+                })
+            }
+            other => Ok(other),
+        }
+    }
+
     /// Transactionally increments `threads.last_seq` and inserts into `thread_events`,
     /// broadcasting to live subscribers ONLY AFTER the SQLite commit succeeds.
     pub async fn append_durable_event(
@@ -1302,6 +1653,10 @@ impl CoreStore {
         turn_id: Option<&str>,
         event: DurableEvent,
     ) -> Result<ThreadEventRecord, CoreError> {
+        let event = match self.spill_large_event_fields(thread_id, event).await {
+            Ok(ev) => ev,
+            Err(err) => return Err(err),
+        };
         let now_ms = now_epoch_ms();
         let kind = durable_event_kind(&event);
         let payload_json = match serde_json::to_string(&event) {

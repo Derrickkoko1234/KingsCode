@@ -6,10 +6,10 @@ KingsCode runs the T3 Code web UI against its own Rust daemon. `apps/web/src/cli
 
 | Status | Meaning | Count |
 | --- | --- | --- |
-| **wired** | The adapter does the work, through the daemon or Tauri. It may cover only part of what T3's server does. | 26 |
-| **empty** | Returns a schema-correct empty value because "there is nothing" is true. A subscription sends it once and stays open. Three background reports with no result (`server.reportClientActivity`, `preview.reportProfiles`, `pullRequests.invalidate`) are accepted, since KingsCode has nothing to do for them. | 39 |
-| **unavailable** | Fails with "&lt;Feature&gt; isn't available in KingsCode yet." Used for actions, and for reads where an empty answer would be false (a diff, a search, a usage total). | 191 |
-| **stream-idle** | An event feed with nothing to report: it stays open and never emits. | 5 |
+| **wired** | The adapter does the work, through the daemon or Tauri. It may cover only part of what T3's server does. | 62 |
+| **empty** | Returns a schema-correct empty value because "there is nothing" is true. A subscription sends it once and stays open. Three background reports with no result (`server.reportClientActivity`, `preview.reportProfiles`, `pullRequests.invalidate`) are accepted, since KingsCode has nothing to do for them. | 35 |
+| **unavailable** | Fails with "&lt;Feature&gt; isn't available in KingsCode yet." Used for actions, and for reads where an empty answer would be false (a diff, a search, a usage total). | 160 |
+| **stream-idle** | An event feed with nothing to report: it stays open and never emits. | 4 |
 
 Total: 261 methods (`WS_METHODS` and `ORCHESTRATION_V2_WS_METHODS`).
 
@@ -21,16 +21,16 @@ To wire a method: add its case to `invokeRpcMethod`, move it to `WIRED_RPC_METHO
 
 This table is per method, so it doesn't show these:
 
-- `orchestration.dispatchCommand`: command types the adapter doesn't handle still return success without doing anything, and `thread.metadata.update` applies only the title.
-- `orchestration.launchThread` and `message.dispatch` send the message text, not its attachments.
+- `orchestration.dispatchCommand`: unsupported command types fail loudly (`isn't available in KingsCode yet.`), while UI-local read/mode updates (`thread.visit`, `thread.mark-unread`, `thread.runtime-mode.set`, `thread.interaction-mode.set`) stay quiet until a server store exists, and `thread.metadata.update` applies only `title` (rejecting other fields).
+- `git.runStackedAction`: `commit`, `push`, and `commit_push` are wired (with optional `featureBranch`); `create_pr` and `commit_push_pr` fail because pull requests aren't available in KingsCode yet.
 - `shell.openInEditor`: outside the Tauri app it succeeds without opening anything.
 
 ## Threads and orchestration
 
 | Method | Kind | Status | UI use |
 | --- | --- | --- | --- |
-| `orchestration.dispatchCommand` | mutation | **wired** | Thread and message commands (create, rename, archive, delete, send, stop, approvals) |
-| `orchestration.launchThread` | mutation | **wired** | First message of a new thread |
+| `orchestration.dispatchCommand` | mutation | **wired** | Thread and message commands (create, rename, model-selection, archive, delete, send, stop, approvals) |
+| `orchestration.launchThread` | mutation | **wired** | First message and optional attachments of a new thread (including managed worktrees) |
 | `orchestration.getThreadProjection` | query | **wired** | Loading a thread before sending |
 | `orchestration.subscribeShell` | stream | **wired** | Sidebar projects and threads |
 | `orchestration.subscribeThread` | stream | **wired** | Thread timeline |
@@ -39,11 +39,11 @@ This table is per method, so it doesn't show these:
 | `orchestration.searchThreads` | query | **unavailable** | Message search in the sidebar, command palette and thread pickers. Fails as "Searching thread messages" |
 | `orchestration.searchThread` | query | **unavailable** | Find in thread. Fails as "Searching within a thread" |
 | `orchestration.searchThreadStream` | stream | **unavailable** | Find in thread, progressive results. Fails as "Searching within a thread" |
-| `orchestration.getArchivedShellSnapshot` | query | **unavailable** | Archived threads settings page and related-thread menu. Fails as "Listing archived threads" |
+| `orchestration.getArchivedShellSnapshot` | query | **wired** | Archived threads settings page and related-thread menu |
 | `orchestration.getThreadFamily` | query | **unavailable** | Related threads when deleting (only if the server advertises thread families). Fails as "Loading related threads" |
 | `orchestration.getThreadTitles` | query | **empty** | Titles for thread links |
 | `orchestration.getThreadLinkMetadata` | query | **unavailable** | Thread link details (only if the server advertises it). Fails as "Loading thread link details" |
-| `orchestration.getWorktreeThreadIds` | query | **unavailable** | Checking a worktree is unused before deleting it. Fails as "Checking which threads use a worktree" |
+| `orchestration.getWorktreeThreadIds` | query | **wired** | Checking a worktree is unused before deleting it |
 | `orchestration.getOlderSettledThreads` | query | **empty** | Older settled threads in the sidebar |
 | `orchestration.getTurnItem` | query | **unavailable** | Full content of a shortened timeline entry. Fails as "Loading the full timeline entry" |
 | `orchestration.getWorkflowScript` | query | **unavailable** | Workflow script viewer. Fails as "Viewing workflow scripts" |
@@ -137,17 +137,17 @@ This table is per method, so it doesn't show these:
 | --- | --- | --- | --- |
 | `projects.mutate` | mutation | **wired** | Add, rename and remove projects |
 | `projects.listEntries` | query | **wired** | File tree |
-| `projects.listIgnoredFiles` | query | **empty** | Ignored files when adding a project to another machine |
-| `projects.readFile` | query | **unavailable** | File viewer. Fails as "Reading project files" |
-| `projects.searchContents` | query | **empty** | Content search |
-| `projects.searchEntries` | query | **empty** | File search and composer mentions |
-| `projects.writeFile` | mutation | **unavailable** | Saving a file or plan. Fails as "Saving project files" |
+| `projects.listIgnoredFiles` | query | **wired** | Ignored files listing inside workspace |
+| `projects.readFile` | query | **wired** | File viewer |
+| `projects.searchContents` | query | **wired** | Content search |
+| `projects.searchEntries` | query | **wired** | File search and composer mentions |
+| `projects.writeFile` | mutation | **wired** | Saving a file or plan |
 | `projects.ensureScratch` | mutation | **unavailable** | Starting without a project. Fails as "Starting without a project" |
 | `projects.createNew` | mutation | **unavailable** | New empty project. Fails as "Creating a new project" |
 | `projects.createFromThread` | mutation | **unavailable** | Project from a thread. Fails as "Creating a project from a thread" |
 | `shell.openInEditor` | mutation | **wired** | Open in editor |
 | `filesystem.browse` | query | **wired** | Folder picker |
-| `filesystem.getMetadata` | query | **unavailable** | Details for file links in messages. Fails as "Reading file details" |
+| `filesystem.getMetadata` | query | **wired** | Details for file links in messages |
 | `workspace.listFolders` | query | **empty** | Project repositories (settings, thread details, diff panel) |
 | `workspace.scanFolders` | query | **unavailable** | Suggested repositories in project settings. Fails as "Scanning a workspace for repositories" |
 | `workspace.taskFolder` | query | **empty** | A thread's task folder |
@@ -156,10 +156,10 @@ This table is per method, so it doesn't show these:
 | `workspace.approveLayoutCommands` | mutation | **unavailable** | Approving those commands. Fails as "Approving worktree layout commands" |
 | `agentSessions.scan` | query | **empty** | Onboarding: projects found in past agent sessions |
 | `agentSessions.import` | mutation | **unavailable** | Onboarding: importing those sessions. Fails as "Importing agent sessions" |
-| `assets.createUrl` | query | **unavailable** | URLs for images, favicons and files. Fails as "Loading images and files from the project" |
-| `assets.persistChatAttachments` | mutation | **unavailable** | Saving message attachments. Fails as "Sending attachments" |
-| `attachments.createUploadUrl` | mutation | **unavailable** | Uploading attachments. Fails as "Uploading attachments" |
-| `attachments.delete` | mutation | **unavailable** | Deleting uploads. Fails as "Deleting attachments" |
+| `assets.createUrl` | query | **wired** | URLs for attachments, workspace images and files |
+| `assets.persistChatAttachments` | mutation | **wired** | Saving message attachments |
+| `attachments.createUploadUrl` | mutation | **wired** | Uploading attachments |
+| `attachments.delete` | mutation | **wired** | Deleting uploads |
 | `mcpApps.callTool` | mutation | **unavailable** | MCP app tool calls. Fails as "Running MCP app tools" |
 | `mcpApps.toolInfo` | query | **unavailable** | MCP app tool details. Fails as "Loading MCP app tool details" |
 | `mcpApps.readResource` | query | **unavailable** | MCP app content. Fails as "Loading MCP app content" |
@@ -170,25 +170,25 @@ This table is per method, so it doesn't show these:
 | Method | Kind | Status | UI use |
 | --- | --- | --- | --- |
 | `server.discoverSourceControl` | query | **empty** | Source control settings, publish and clone options |
-| `subscribeVcsStatus` | stream | **unavailable** | Branch and changes in the thread view and diff panel. Fails as "Git status" |
-| `subscribeVcsBranch` | stream | **unavailable** | Branch on sidebar rows. Fails as "Git status" |
-| `vcs.refreshStatus` | mutation | **unavailable** | Re-reading Git status. Fails as "Git status" |
-| `vcs.refreshBranch` | mutation | **unavailable** | Re-reading the branch. Fails as "Git status" |
+| `subscribeVcsStatus` | stream | **wired** | Branch and changes in the thread view and diff panel |
+| `subscribeVcsBranch` | stream | **wired** | Branch on sidebar rows |
+| `vcs.refreshStatus` | mutation | **wired** | Re-reading Git status |
+| `vcs.refreshBranch` | mutation | **wired** | Re-reading the branch |
 | `vcs.listRefs` | query | **wired** | Branch pickers |
-| `vcs.pull` | mutation | **unavailable** | Pull. Fails as "Pulling changes" |
-| `vcs.createWorktree` | mutation | **unavailable** | Create a worktree. Fails as "Creating worktrees" |
-| `vcs.removeWorktree` | mutation | **unavailable** | Remove a worktree. Fails as "Removing worktrees" |
-| `vcs.createRef` | mutation | **unavailable** | Create a branch. Fails as "Creating branches" |
-| `vcs.switchRef` | mutation | **unavailable** | Switch branch. Fails as "Switching branches" |
-| `vcs.init` | mutation | **unavailable** | Initialize Git. Fails as "Initializing Git" |
-| `subscribeWorktreeSetup` | stream | **stream-idle** | Worktree setup progress |
-| `worktreeSetup.cancel` | mutation | **unavailable** | Cancel worktree setup. Fails as "Cancelling worktree setup" |
-| `git.runStackedAction` | stream | **unavailable** | Commit, push and open a pull request. Fails as "Committing, pushing and opening pull requests" |
+| `vcs.pull` | mutation | **wired** | Pull |
+| `vcs.createWorktree` | mutation | **wired** | Create a worktree |
+| `vcs.removeWorktree` | mutation | **wired** | Remove a worktree |
+| `vcs.createRef` | mutation | **wired** | Create a branch |
+| `vcs.switchRef` | mutation | **wired** | Switch branch |
+| `vcs.init` | mutation | **wired** | Initialize Git |
+| `subscribeWorktreeSetup` | stream | **wired** | Worktree setup progress |
+| `worktreeSetup.cancel` | mutation | **wired** | Cancel worktree setup |
+| `git.runStackedAction` | stream | **wired** | Commit and push (PR creation remains unavailable) |
 | `git.resolvePullRequest` | query | **unavailable** | Thread from a pull request: lookup. Fails as "Looking up pull requests" |
 | `git.preparePullRequestThread` | mutation | **unavailable** | Thread from a pull request: setup. Fails as "Starting a thread from a pull request" |
-| `review.getBranchCommits` | query | **unavailable** | Diff panel commit list. Fails as "Listing branch commits" |
-| `review.getDiffPreview` | query | **unavailable** | Diff panel and change totals. Fails as "Viewing diffs" |
-| `review.getDiffFileContents` | query | **unavailable** | Diff panel file contents. Fails as "Viewing diffs" |
+| `review.getBranchCommits` | query | **wired** | Diff panel commit list |
+| `review.getDiffPreview` | query | **wired** | Diff panel and change totals |
+| `review.getDiffFileContents` | query | **wired** | Diff panel file contents |
 | `sourceControl.lookupRepository` | query | **unavailable** | Clone dialog lookup. Fails as "Looking up repositories" |
 | `sourceControl.cloneRepository` | mutation | **unavailable** | Clone. Fails as "Cloning repositories" |
 | `sourceControl.publishRepository` | mutation | **unavailable** | Publish a repository. Fails as "Publishing repositories" |
@@ -266,14 +266,14 @@ This table is per method, so it doesn't show these:
 
 | Method | Kind | Status | UI use |
 | --- | --- | --- | --- |
-| `terminal.open` | mutation | **unavailable** | Open a terminal. Fails as "The terminal" |
-| `terminal.attach` | stream | **unavailable** | Terminal output. Fails as "The terminal" |
-| `terminal.observe` | stream | **unavailable** | Read-only terminal output. Fails as "The terminal" |
-| `terminal.write` | mutation | **unavailable** | Terminal input. Fails as "The terminal" |
-| `terminal.resize` | mutation | **unavailable** | Terminal size. Fails as "The terminal" |
-| `terminal.clear` | mutation | **unavailable** | Clear. Fails as "The terminal" |
-| `terminal.close` | mutation | **unavailable** | Close. Fails as "The terminal" |
-| `subscribeTerminalMetadata` | stream | **empty** | List of running terminals |
+| `terminal.open` | mutation | **wired** | Open a terminal |
+| `terminal.attach` | stream | **wired** | Terminal output |
+| `terminal.observe` | stream | **wired** | Read-only terminal output |
+| `terminal.write` | mutation | **wired** | Terminal input |
+| `terminal.resize` | mutation | **wired** | Terminal size |
+| `terminal.clear` | mutation | **wired** | Clear |
+| `terminal.close` | mutation | **wired** | Close |
+| `subscribeTerminalMetadata` | stream | **wired** | List of running terminals |
 
 ## Previews and devices
 

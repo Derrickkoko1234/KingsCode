@@ -81,7 +81,7 @@ fn build_preflight_response(request_headers: &HeaderMap, allowed_origin: HeaderV
     res_headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, allowed_origin);
     res_headers.insert(
         header::ACCESS_CONTROL_ALLOW_METHODS,
-        HeaderValue::from_static("GET, OPTIONS"),
+        HeaderValue::from_static("GET, POST, OPTIONS"),
     );
     let allow_headers = match request_headers.get(header::ACCESS_CONTROL_REQUEST_HEADERS) {
         Some(requested) => requested.clone(),
@@ -135,6 +135,13 @@ pub async fn host_and_origin_guard(
             attach_cors_headers(response.headers_mut(), allowed_origin);
         }
         return response;
+    }
+
+    if request.method() == Method::GET
+        && request.uri().path().starts_with("/api/assets/")
+        && headers.get(header::ORIGIN).is_none()
+    {
+        return next.run(request).await;
     }
 
     let Some(allowed_origin) = validated_origin_header(headers, &state.allowed_origins) else {

@@ -7,4 +7,4 @@ import type { RpcError } from "./RpcError";
 /**
  * Frames sent from the Rust daemon to the TypeScript client over `/ws`.
  */
-export type ServerFrame = { "type": "auth_ok", protocol_version: number, } | { "type": "auth_err", message: string, } | { "type": "res", id: string, ok: boolean, result: JsonValue | null, error: RpcError | null, } | { "type": "event", topic: string, seq: number, event: DurableEvent, } | { "type": "delta", topic: string, delta: EphemeralDelta, } | { "type": "resync_required", thread_id: string, reason: string, };
+export type ServerFrame = { "type": "auth_ok", protocol_version: number, } | { "type": "auth_err", message: string, } | { "type": "res", id: string, ok: boolean, result: JsonValue | null, error: RpcError | null, } | { "type": "event", topic: string, seq: number, event: DurableEvent, } | { "type": "delta", topic: string, delta: EphemeralDelta, } | { "type": "topic_event", topic: string, payload: JsonValue, } | { "type": "resync_required", thread_id: string, reason: string, };

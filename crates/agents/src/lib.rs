@@ -20,6 +20,8 @@ pub enum AgentError {
     Core(CoreError),
     #[error("thread already has an active turn running")]
     ThreadBusy,
+    #[error("another local thread ({0}) is already running in this project; stop it or use a worktree thread")]
+    LocalWorkspaceBusy(String),
     #[error("daemon is shutting down")]
     ShuttingDown,
     #[error("agent session actor is unavailable")]

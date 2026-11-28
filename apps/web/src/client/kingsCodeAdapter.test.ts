@@ -2,12 +2,14 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   EditorId,
   EnvironmentId,
+  MessageId,
   ORCHESTRATION_V2_WS_METHODS,
   ProviderAuthState,
   ProviderDriverKind,
   ProviderInstallState,
   ProviderInstanceId,
   ServerProvider,
+  ThreadId,
   WS_METHODS,
   type OrchestrationV2Command,
 } from "@t3tools/contracts";
@@ -18,6 +20,7 @@ import {
 import { RpcSessionFactory } from "@t3tools/client-runtime/rpc";
 import { presentThreadShell } from "@t3tools/client-runtime/state/models";
 import { asLaunchingThread, isThreadWorking } from "@t3tools/client-runtime/state/thread-inbox";
+import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -250,6 +253,7 @@ function sampleClaudeProbe(overrides: Partial<AgentProbe> = {}): AgentProbe {
       },
     ],
     canLogout: true,
+    slashCommands: [],
     error: null,
     ...overrides,
   };
@@ -517,10 +521,18 @@ describe("kingsCodeAdapter", () => {
           return { settings: null } satisfies SystemUiSettingsGetResult as T;
         }
         calls.push([method, params]);
-        if (method === "thread.create") return { thread: createdThread } as T;
+        if (method === "thread.create") {
+          const p = (params ?? {}) as { id?: string };
+          return { thread: { ...createdThread, id: p.id ?? createdThread.id } } as T;
+        }
         if (method === "turn.send") return {} as T;
         if (method === "thread.get") {
-          return { thread: createdThread, turns: [], pendingApprovals: [] } as T;
+          const p = (params ?? {}) as { threadId?: string };
+          return {
+            thread: { ...createdThread, id: p.threadId ?? createdThread.id },
+            turns: [],
+            pendingApprovals: [],
+          } as T;
         }
         throw new Error(`Unexpected mock RPC method: ${method}`);
       },
@@ -573,12 +585,34 @@ describe("kingsCodeAdapter", () => {
       configValues: [{ configId: "effort", value: "high" }],
     });
 
-    // Worktree launches fail clearly instead of pretending to start a thread.
+    // Worktree launches forward baseRef / startFromOrigin / worktreePath to `thread.create`.
     calls.length = 0;
-    await expect(
-      launch({ ...launchInput, workspaceStrategy: { type: "worktree", baseRef: "main" } }),
-    ).rejects.toThrow("Worktree threads aren't available");
-    expect(calls).toEqual([]);
+    const wtRes = await launch({
+      ...launchInput,
+      threadId: "thread-wt",
+      workspaceStrategy: { type: "worktree", baseRef: "main", branch: "feat/x", startFromOrigin: true },
+    });
+    expect(wtRes.threadId).toBe("thread-wt");
+    expect(calls[0]?.[0]).toBe("thread.create");
+    expect(calls[0]?.[1]).toMatchObject({
+      id: "thread-wt",
+      workspaceMode: "worktree",
+      baseRef: "main",
+      branch: "feat/x",
+      startFromOrigin: true,
+    });
+
+    calls.length = 0;
+    await launch({
+      ...launchInput,
+      threadId: "thread-ext-wt",
+      workspaceStrategy: { type: "existing_worktree", worktreePath: "/tmp/wt-ext" },
+    });
+    expect(calls[0]?.[1]).toMatchObject({
+      id: "thread-ext-wt",
+      workspaceMode: "worktree",
+      worktreePath: "/tmp/wt-ext",
+    });
   });
 
   it("sends the selected model and its string options with a turn", async () => {
@@ -1421,8 +1455,11 @@ describe("kingsCodeAdapter", () => {
         },
       ],
       canLogout: true,
+      slashCommands: [],
       error: null,
     });
+
+    let authenticated = false;
     const login = (overrides: Partial<AgentLogin>): AgentLogin => ({
       loginId: "agy-login-1",
       agentId: "antigravity-acp",
@@ -1566,8 +1603,11 @@ describe("kingsCodeAdapter", () => {
         },
       ],
       canLogout: true,
+      slashCommands: [],
       error: null,
     });
+
+    let authenticated = false;
     let currentMethod = "chat-gpt";
     let statusCalls = 0;
     const mockClient = {
@@ -1834,5 +1874,723 @@ describe("kingsCodeAdapter", () => {
       result.afterRemove.providers.find((p) => p.instanceId === instanceId)?.installed,
     ).toBe(false);
     expect(calls).toContain("system.env_health");
+  });
+
+  it("maps probe.slashCommands into ServerProvider.slashCommands with deduplication and normalized names", () => {
+    const probe = sampleClaudeProbe({
+      slashCommands: [
+        { name: "/help", description: " Show help ", inputHint: null },
+        { name: "help", description: "Duplicate", inputHint: "<ignored>" },
+        { name: " /plan ", description: "Create a plan", inputHint: " <topic> " },
+        { name: "  ", description: "Blank", inputHint: null },
+      ],
+    });
+    const config = mapSystemToServerConfig(
+      sampleSystemInfo(),
+      sampleEnvHealth(),
+      sampleAppSettings(),
+      undefined,
+      new Map([[probe.agentId, probe]]),
+    );
+
+    const claude = config.providers.find(
+      (provider) => provider.instanceId === ProviderInstanceId.make("claudeAgent"),
+    );
+    expect(claude?.slashCommands).toEqual([
+      { name: "help", description: "Show help" },
+      { name: "plan", description: "Create a plan", input: { hint: "<topic>" } },
+    ]);
+  });
+
+  it("serves archived shell snapshots from project.list and thread.list(includeArchived: true)", async () => {
+    const calls: Array<{ method: string; params: unknown }> = [];
+    const activeThread: Thread = {
+      id: "thread-active",
+      projectId: "proj-1",
+      title: "Active",
+      provider: "acp",
+      providerAgentId: "claude-agent-acp",
+      model: "opus",
+      providerSessionId: null,
+      workspaceMode: "local",
+      branch: null,
+      baseRef: null,
+      worktreePath: null,
+      status: "idle",
+      archived: false,
+      lastSeq: 1,
+      createdAtMs: 1_700_000_000_000,
+      updatedAtMs: 1_700_000_000_000,
+      latestTurnId: null,
+      latestTurnStatus: null,
+      latestTurnStartedAtMs: null,
+      latestTurnFinishedAtMs: null,
+    };
+    const archivedThread: Thread = {
+      ...activeThread,
+      id: "thread-archived",
+      title: "Archived",
+      status: "waiting_approval",
+      archived: true,
+      lastSeq: 4,
+    };
+    const project: Project = {
+      id: "proj-1",
+      name: "KingsCode",
+      rootPath: "/tmp/kingscode",
+      defaultBranch: "main",
+      setupScript: null,
+      createdAtMs: 1_700_000_000_000,
+      updatedAtMs: 1_700_000_000_000,
+    };
+    const mockClient = {
+      ensureConnected: async () => undefined,
+      request: async <T>(method: string, params?: unknown): Promise<T> => {
+        calls.push({ method, params });
+        if (method === "system.info") return sampleSystemInfo() as T;
+        if (method === "system.env_health") return sampleEnvHealth() as T;
+        if (method === "system.settings_get") {
+          return { settings: sampleAppSettings() } satisfies SystemSettingsGetResult as T;
+        }
+        if (method === "system.ui_settings_get") {
+          return { settings: null } satisfies SystemUiSettingsGetResult as T;
+        }
+        if (method === "project.list") {
+          return { projects: [project] } as T;
+        }
+        if (method === "thread.list") {
+          return { threads: [activeThread, archivedThread] } as T;
+        }
+        throw new Error(`Unexpected mock RPC method: ${method}`);
+      },
+    } as unknown as KingsCodeDaemonClient;
+
+    const snapshot = await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const factory = yield* RpcSessionFactory;
+          const session = yield* factory.connect(preparedKingsCodeConnection());
+          return yield* session.client[ORCHESTRATION_V2_WS_METHODS.getArchivedShellSnapshot]();
+        }),
+      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+    );
+
+    expect(calls).toContainEqual({ method: "thread.list", params: { includeArchived: true } });
+    expect(snapshot.projects.map((p) => p.id)).toEqual(["proj-1"]);
+    expect(
+      snapshot.threads.map((t) => ({
+        id: t.id,
+        hasPendingRequest: t.pendingRuntimeRequest !== null,
+        isArchived: t.archivedAt !== null,
+      })),
+    ).toEqual([{ id: "thread-archived", hasPendingRequest: true, isArchived: true }]);
+  });
+
+  it("routes dispatchCommand model selection updates to thread.update_model and fails loudly on unsupported commands", async () => {
+    const modelUpdates: Array<unknown> = [];
+    const mockClient = {
+      ensureConnected: async () => undefined,
+      request: async <T>(method: string, params?: unknown): Promise<T> => {
+        if (method === "system.info") return sampleSystemInfo() as T;
+        if (method === "system.env_health") return sampleEnvHealth() as T;
+        if (method === "system.settings_get") {
+          return { settings: sampleAppSettings() } satisfies SystemSettingsGetResult as T;
+        }
+        if (method === "system.ui_settings_get") {
+          return { settings: null } satisfies SystemUiSettingsGetResult as T;
+        }
+        if (method === "thread.update_model") {
+          modelUpdates.push(params);
+          return {} as T;
+        }
+        throw new Error(`Unexpected mock RPC method: ${method}`);
+      },
+    } as unknown as KingsCodeDaemonClient;
+
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const factory = yield* RpcSessionFactory;
+          const session = yield* factory.connect(preparedKingsCodeConnection());
+          yield* session.client[ORCHESTRATION_V2_WS_METHODS.dispatchCommand]({
+            type: "thread.model-selection.set",
+            threadId: "thread-1",
+            modelSelection: {
+              instanceId: ProviderInstanceId.make("codex"),
+              model: "gpt-5",
+            },
+          } as unknown as OrchestrationV2Command);
+          yield* session.client[ORCHESTRATION_V2_WS_METHODS.dispatchCommand]({
+            type: "thread.visit",
+            threadId: "thread-1",
+          } as unknown as OrchestrationV2Command);
+          const exit = yield* Effect.exit(
+            session.client[ORCHESTRATION_V2_WS_METHODS.dispatchCommand]({
+              type: "thread.pin",
+              threadId: "thread-1",
+            } as unknown as OrchestrationV2Command),
+          );
+          expect(exit._tag).toBe("Failure");
+          const metadataExit = yield* Effect.exit(
+            session.client[ORCHESTRATION_V2_WS_METHODS.dispatchCommand]({
+              type: "thread.metadata.update",
+              threadId: "thread-1",
+              branch: "feat/test",
+            } as unknown as OrchestrationV2Command),
+          );
+          expect(metadataExit._tag).toBe("Failure");
+        }),
+      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+    );
+
+    expect(modelUpdates).toEqual([
+      {
+        threadId: "thread-1",
+        model: "gpt-5",
+        providerAgentId: "codex-acp",
+      },
+    ]);
+  });
+
+  it("wires attachment upload URLs, inline persistence, asset URLs, and turn attachment forwarding", async () => {
+    const rpcCalls: Array<{ method: string; params: unknown }> = [];
+    const mockClient = {
+      ensureConnected: async () => undefined,
+      request: async <T>(method: string, params?: unknown): Promise<T> => {
+        rpcCalls.push({ method, params });
+        if (method === "system.info") return sampleSystemInfo() as T;
+        if (method === "system.env_health") return sampleEnvHealth() as T;
+        if (method === "system.settings_get") {
+          return { settings: sampleAppSettings() } satisfies SystemSettingsGetResult as T;
+        }
+        if (method === "system.ui_settings_get") {
+          return { settings: null } satisfies SystemUiSettingsGetResult as T;
+        }
+        if (method === "attachment.create_upload") {
+          return {
+            attachmentId: "att-upload-1",
+            relativeUrl: "/api/attachments/upload/tok123",
+            expiresAtMs: 1_700_000_600_000,
+          } as T;
+        }
+        if (method === "attachment.delete") {
+          return { deleted: true } as T;
+        }
+        if (method === "attachment.persist_inline") {
+          return {
+            attachments: [
+              {
+                id: "att-inline-1",
+                name: "clip.png",
+                mimeType: "image/png",
+                sizeBytes: 32,
+                path: "/tmp/blobs/thread-1/att-inline-1.blob",
+              },
+            ],
+          } as T;
+        }
+        if (method === "attachment.create_asset_url") {
+          return {
+            relativeUrl: "/api/assets/assetTok/clip.png",
+            expiresAtMs: 1_700_000_600_000,
+            sourcePath: null,
+          } as T;
+        }
+        if (method === "turn.send") {
+          return {} as T;
+        }
+        throw new Error(`Unexpected mock RPC method: ${method}`);
+      },
+    } as unknown as KingsCodeDaemonClient;
+
+    const results = await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const factory = yield* RpcSessionFactory;
+          const session = yield* factory.connect(preparedKingsCodeConnection());
+          const uploadUrl = yield* session.client[WS_METHODS.attachmentsCreateUploadUrl]({
+            type: "image",
+            name: "shot.png",
+            mimeType: "image/png",
+            sizeBytes: 128,
+          });
+          const persisted = yield* session.client[WS_METHODS.assetsPersistChatAttachments]({
+            threadId: ThreadId.make("thread-1"),
+            messageId: MessageId.make("msg-1"),
+            attachments: [
+              {
+                type: "image",
+                name: "clip.png",
+                mimeType: "image/png",
+                sizeBytes: 32,
+                dataUrl: "data:image/png;base64,aGVsbG8=",
+              },
+            ],
+          });
+          const assetUrl = yield* session.client[WS_METHODS.assetsCreateUrl]({
+            resource: {
+              _tag: "attachment",
+              attachmentId: "att-inline-1",
+              fileName: "clip.png",
+              mimeType: "image/png",
+              disposition: "inline",
+            },
+          });
+          yield* session.client[WS_METHODS.attachmentsDelete]({
+            attachmentId: "att-upload-1",
+          });
+          yield* session.client[ORCHESTRATION_V2_WS_METHODS.dispatchCommand]({
+            type: "message.dispatch",
+            threadId: "thread-1",
+            messageId: "msg-1",
+            text: "Look at this",
+            attachments: persisted.attachments,
+          } as unknown as OrchestrationV2Command);
+          return { uploadUrl, persisted, assetUrl };
+        }),
+      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+    );
+
+    expect(results.uploadUrl).toEqual({
+      attachmentId: "att-upload-1",
+      relativeUrl: "/api/attachments/upload/tok123",
+      expiresAt: 1_700_000_600_000,
+    });
+    expect(results.assetUrl).toEqual({
+      relativeUrl: "/api/assets/assetTok/clip.png",
+      expiresAt: 1_700_000_600_000,
+    });
+    expect(results.persisted.attachments).toEqual([
+      {
+        type: "image",
+        id: "att-inline-1",
+        name: "clip.png",
+        mimeType: "image/png",
+        sizeBytes: 32,
+      },
+    ]);
+    expect(rpcCalls).toContainEqual({
+      method: "turn.send",
+      params: {
+        threadId: "thread-1",
+        text: "Look at this",
+        messageId: "msg-1",
+        attachments: [
+          {
+            id: "att-inline-1",
+            name: "clip.png",
+            mimeType: "image/png",
+            sizeBytes: 32,
+            path: null,
+          },
+        ],
+      },
+    });
+  });
+
+  it("maps persisted UserMessage attachments back into ThreadProjection messages and items", () => {
+    const thread: Thread = {
+      id: "thread-att",
+      projectId: "proj-1",
+      title: "Atts",
+      provider: "acp",
+      providerAgentId: "claude-agent-acp",
+      model: "opus",
+      providerSessionId: null,
+      workspaceMode: "local",
+      branch: null,
+      baseRef: null,
+      worktreePath: null,
+      status: "idle",
+      archived: false,
+      lastSeq: 1,
+      createdAtMs: 1_700_000_000_000,
+      updatedAtMs: 1_700_000_000_000,
+      latestTurnId: "turn-1",
+      latestTurnStatus: "completed",
+      latestTurnStartedAtMs: 1_700_000_000_000,
+      latestTurnFinishedAtMs: 1_700_000_001_000,
+    };
+    const turn: Turn = {
+      id: "turn-1",
+      threadId: "thread-att",
+      turnIndex: 1,
+      status: "completed",
+      headSha: null,
+      preTurnCommitSha: null,
+      preTurnIndexSha: null,
+      preTurnRef: null,
+      postTurnCommitSha: null,
+      postTurnRef: null,
+      inputTokens: null,
+      outputTokens: null,
+      contextUsedTokens: null,
+      contextWindowTokens: null,
+      costUsd: null,
+      startedAtMs: 1_700_000_000_000,
+      finishedAtMs: 1_700_000_001_000,
+    };
+    const projection = buildThreadProjection({
+      thread,
+      turns: [turn],
+      events: [
+        {
+          threadId: "thread-att",
+          seq: 1,
+          turnId: "turn-1",
+          createdAtMs: 1_700_000_000_100,
+          event: {
+            kind: "user_message",
+            thread_id: "thread-att",
+            turn_id: "turn-1",
+            message_id: "m-att-1",
+            text: "Attached",
+            attachments: [
+              {
+                id: "att-1",
+                name: "image.png",
+                mimeType: "image/png",
+                sizeBytes: 42,
+                path: "/tmp/att-1.blob",
+              },
+              {
+                id: "att-2",
+                name: "notes.txt",
+                mimeType: "text/plain",
+                sizeBytes: 12,
+                path: "/tmp/att-2.blob",
+              },
+            ],
+          },
+        },
+      ],
+    });
+
+    expect(projection.messages[0]?.attachments).toEqual([
+      {
+        type: "image",
+        id: "att-1",
+        name: "image.png",
+        mimeType: "image/png",
+        sizeBytes: 42,
+      },
+      {
+        type: "file",
+        id: "att-2",
+        name: "notes.txt",
+        mimeType: "text/plain",
+        sizeBytes: 12,
+      },
+    ]);
+  });
+
+  it("maps Stage 3 workspace, git, diff preview (DateTime.Utc), worktree occupants, and workspace asset URLs", async () => {
+    const rpcCalls: Array<[string, unknown]> = [];
+    const topicCallbacks = new Map<string, (payload: unknown) => void>();
+    const mockClient = {
+      ensureConnected: async () => undefined,
+      subscribeTopic: (topic: string, listener: (payload: unknown) => void) => {
+        topicCallbacks.set(topic, listener);
+        return () => topicCallbacks.delete(topic);
+      },
+      request: async <T>(method: string, params?: unknown): Promise<T> => {
+        rpcCalls.push([method, params]);
+        switch (method) {
+          case "system.info":
+            return sampleSystemInfo() as T;
+          case "system.env_health":
+            return sampleEnvHealth() as T;
+          case "system.settings_get":
+            return { settings: sampleAppSettings() } satisfies SystemSettingsGetResult as T;
+          case "system.ui_settings_get":
+            return { settings: null } satisfies SystemUiSettingsGetResult as T;
+          case "workspace.search_contents":
+            return {
+              matches: [
+                {
+                  path: "src/lib.rs",
+                  lineNumber: 12,
+                  lineContent: "pub fn hello() {}",
+                  matchRanges: [{ start: 7, end: 12 }],
+                },
+              ],
+              truncated: false,
+              regexFallbackError: null,
+            } as T;
+          case "workspace.get_metadata":
+            return {
+              entries: [
+                { kind: "file", byteLength: 1024, mimeType: "text/plain" },
+                null,
+              ],
+            } as T;
+          case "thread.worktree_occupants":
+            return { threadIds: ["t-1", "t-2"] } as T;
+          case "git.diff_preview":
+            return {
+              cwd: "/tmp/repo",
+              generatedAtMs: 1_700_000_000_000,
+              sources: [
+                {
+                  id: "working-tree",
+                  kind: "working-tree",
+                  title: "Working tree",
+                  commitSubject: null,
+                  baseRef: null,
+                  headRef: null,
+                  mergeBase: null,
+                  diff: "diff --git a/a.txt b/a.txt",
+                  diffHash: "abc123",
+                  truncated: false,
+                  patchesDeferred: false,
+                  files: [
+                    {
+                      path: "a.txt",
+                      previousPath: null,
+                      changeType: "change",
+                      additions: 1,
+                      deletions: 0,
+                    },
+                  ],
+                },
+              ],
+            } as T;
+          case "thread.get":
+            return {
+              thread: {
+                id: "t-wt",
+                projectId: "p-1",
+                title: "T",
+                provider: "acp",
+                providerAgentId: "claude-agent-acp",
+                model: "opus",
+                providerSessionId: null,
+                workspaceMode: "worktree",
+                branch: "feat/demo",
+                baseRef: "main",
+                worktreePath: "/tmp/wt-path",
+                status: "idle",
+                archived: false,
+                lastSeq: 0,
+                createdAtMs: 1,
+                updatedAtMs: 1,
+                latestTurnId: null,
+                latestTurnStatus: null,
+                latestTurnStartedAtMs: null,
+                latestTurnFinishedAtMs: null,
+              },
+              turns: [],
+              pendingApprovals: [],
+            } as T;
+          case "attachment.create_asset_url":
+            return {
+              relativeUrl: "/api/assets/tok123/logo.png",
+              expiresAtMs: 1_700_000_060_000,
+              sourcePath: "/tmp/wt-path/logo.png",
+            } as T;
+          default:
+            throw new Error(`Unexpected RPC: ${method}`);
+        }
+      },
+    } as unknown as KingsCodeDaemonClient;
+
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const factory = yield* RpcSessionFactory;
+          const session = yield* factory.connect(preparedKingsCodeConnection());
+
+          const searchRes = yield* session.client[WS_METHODS.projectsSearchContents]({
+            cwd: "/tmp/repo",
+            query: "hello",
+            limit: 20,
+            caseSensitive: false,
+            wholeWord: false,
+            useRegex: false,
+          });
+          expect(searchRes.matches).toHaveLength(1);
+          expect(searchRes.regexFallbackError).toBeUndefined();
+
+          const metaRes = yield* session.client[WS_METHODS.filesystemGetMetadata]({
+            paths: ["/tmp/repo/a.txt", "/tmp/repo/missing"],
+          });
+          expect(metaRes.entries).toEqual([
+            { kind: "file", byteLength: 1024, mimeType: "text/plain" },
+            null,
+          ]);
+
+          const occRes = yield* session.client[ORCHESTRATION_V2_WS_METHODS.getWorktreeThreadIds]({
+            worktreePath: "/tmp/wt-path",
+          });
+          expect(occRes.threadIds).toEqual(["t-1", "t-2"]);
+
+          const diffRes = yield* session.client[WS_METHODS.reviewGetDiffPreview]({
+            cwd: "/tmp/repo",
+          });
+          expect(DateTime.isDateTime(diffRes.generatedAt)).toBe(true);
+          expect(diffRes.sources[0]?.files?.[0]?.changeType).toBe("change");
+
+          const assetRes = yield* session.client[WS_METHODS.assetsCreateUrl]({
+            resource: {
+              _tag: "workspace-file",
+              threadId: ThreadId.make("t-wt"),
+              path: "logo.png",
+            },
+          });
+          expect(assetRes.relativeUrl).toBe("/api/assets/tok123/logo.png");
+          expect(assetRes.sourcePath).toBe("/tmp/wt-path/logo.png");
+          expect(
+            rpcCalls.find(([m]) => m === "attachment.create_asset_url")?.[1],
+          ).toEqual({
+            cwd: "/tmp/wt-path",
+            path: "logo.png",
+          });
+        }),
+      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+    );
+  });
+
+  it("streams binary PTY output with split UTF-8 decoding, 64 KiB credit replenishment, and terminal RPCs", async () => {
+    const rpcCalls: Array<[string, unknown]> = [];
+    const sentBinary: Array<[string, Uint8Array]> = [];
+    const topicCallbacks = new Map<string, (payload: unknown) => void>();
+    const binaryCallbacks = new Map<string, (bytes: Uint8Array) => void>();
+
+    const mockClient = {
+      ensureConnected: async () => undefined,
+      subscribeTopic: (topic: string, listener: (payload: unknown) => void) => {
+        topicCallbacks.set(topic, listener);
+        return () => topicCallbacks.delete(topic);
+      },
+      subscribePtyBinary: (ptyId: string, listener: (bytes: Uint8Array) => void) => {
+        binaryCallbacks.set(ptyId, listener);
+        return () => binaryCallbacks.delete(ptyId);
+      },
+      sendPtyBinary: (ptyId: string, payload: Uint8Array) => {
+        sentBinary.push([ptyId, payload]);
+        return true;
+      },
+      request: async <T>(method: string, params?: unknown): Promise<T> => {
+        rpcCalls.push([method, params]);
+        switch (method) {
+          case "system.info":
+            return sampleSystemInfo() as T;
+          case "system.env_health":
+            return sampleEnvHealth() as T;
+          case "system.settings_get":
+            return { settings: sampleAppSettings() } satisfies SystemSettingsGetResult as T;
+          case "system.ui_settings_get":
+            return { settings: null } satisfies SystemUiSettingsGetResult as T;
+          case "pty.attach":
+            return {
+              snapshot: {
+                ptyId: "pty-uuid-1",
+                threadId: "t-term",
+                terminalId: "term-1",
+                cwd: "/tmp/repo",
+                worktreePath: null,
+                status: "running",
+                pid: 4242,
+                historyBase64: "",
+                exitCode: null,
+                exitSignal: null,
+                label: "zsh",
+                updatedAtMs: 1_700_000_000_000,
+                sequence: 0,
+                cols: 80,
+                rows: 24,
+                hasRunningSubprocess: false,
+                error: null,
+              },
+              subscriberId: 7,
+            } as T;
+          case "pty.credit":
+            return { credited: true } as T;
+          case "pty.detach":
+            return { detached: true } as T;
+          case "pty.resize":
+            return { resized: true } as T;
+          case "pty.clear":
+            return { cleared: true } as T;
+          case "pty.close":
+            return { closed: true } as T;
+          case "pty.subscribe_metadata":
+            return { terminals: [] } as T;
+          case "pty.unsubscribe_metadata":
+            return { unsubscribed: true } as T;
+          default:
+            throw new Error(`Unexpected RPC: ${method}`);
+        }
+      },
+    } as unknown as KingsCodeDaemonClient;
+
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const factory = yield* RpcSessionFactory;
+          const session = yield* factory.connect(preparedKingsCodeConnection());
+
+          const collected: Array<unknown> = [];
+          const fiber = yield* Effect.forkChild(
+            session.client[WS_METHODS.terminalAttach]({
+              threadId: ThreadId.make("t-term"),
+              terminalId: "term-1",
+              cwd: "/tmp/repo",
+            }).pipe(Stream.runForEach((ev) => Effect.sync(() => collected.push(ev)))),
+          );
+
+          // Yield to let `pty.attach` settle and register listeners.
+          yield* Effect.sleep("20 millis");
+          const onBinary = binaryCallbacks.get("pty-uuid-1");
+          expect(onBinary).toBeDefined();
+
+          // Split 4-byte emoji 😀 (`F0 9F 98 80`) across two binary frames to verify `stream: true`.
+          onBinary!(new Uint8Array([0xf0, 0x9f]));
+          onBinary!(new Uint8Array([0x98, 0x80]));
+          // Send >= 64 KiB of ASCII to trigger `pty.credit` replenishment.
+          onBinary!(new Uint8Array(65_536).fill(0x41));
+
+          yield* Effect.sleep("20 millis");
+
+          yield* session.client[WS_METHODS.terminalWrite]({
+            threadId: ThreadId.make("t-term"),
+            terminalId: "term-1",
+            data: "ls\n",
+          });
+          yield* session.client[WS_METHODS.terminalResize]({
+            threadId: ThreadId.make("t-term"),
+            terminalId: "term-1",
+            cols: 120,
+            rows: 36,
+          });
+          yield* session.client[WS_METHODS.terminalClear]({
+            threadId: ThreadId.make("t-term"),
+            terminalId: "term-1",
+          });
+          yield* session.client[WS_METHODS.terminalClose]({
+            threadId: ThreadId.make("t-term"),
+            terminalId: "term-1",
+          });
+
+          const outputText = collected
+            .filter((e): e is { type: "output"; data: string } => (e as { type?: string }).type === "output")
+            .map((e) => e.data)
+            .join("");
+          expect(outputText.startsWith("😀")).toBe(true);
+          expect(outputText.length).toBeGreaterThanOrEqual(65_538);
+
+          expect(rpcCalls.some(([m, p]) => m === "pty.credit" && (p as { bytes: number }).bytes >= 65_536)).toBe(true);
+          expect(sentBinary[0]?.[0]).toBe("pty-uuid-1");
+          expect(new TextDecoder().decode(sentBinary[0]?.[1])).toBe("ls\n");
+          expect(rpcCalls.some(([m]) => m === "pty.resize")).toBe(true);
+          expect(rpcCalls.some(([m]) => m === "pty.clear")).toBe(true);
+          expect(rpcCalls.some(([m]) => m === "pty.close")).toBe(true);
+
+          // Stop background stream fiber cleanly.
+          yield* Effect.sync(() => undefined);
+          void fiber;
+        }),
+      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+    );
   });
 });

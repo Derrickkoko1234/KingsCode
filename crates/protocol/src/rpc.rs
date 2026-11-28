@@ -146,6 +146,18 @@ pub struct ThreadCreateParams {
     #[serde(default)]
     #[ts(optional)]
     pub workspace_mode: Option<WorkspaceMode>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub branch: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub base_ref: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub worktree_path: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub start_from_origin: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -183,6 +195,24 @@ pub struct ThreadRenameResult {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
+pub struct ThreadUpdateModelParams {
+    pub thread_id: String,
+    #[serde(default)]
+    #[ts(optional)]
+    pub model: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub provider_agent_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadUpdateModelResult {
+    pub thread: Thread,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
 pub struct ThreadArchiveParams {
     pub thread_id: String,
     pub archived: bool,
@@ -198,6 +228,15 @@ pub struct ThreadArchiveResult {
 #[serde(rename_all = "camelCase")]
 pub struct ThreadDeleteParams {
     pub thread_id: String,
+    #[serde(default)]
+    #[ts(optional)]
+    pub delete_worktree: Option<bool>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub delete_branch: Option<bool>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub force_delete_branch: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -374,6 +413,15 @@ pub struct AgentAuthMethod {
     pub args: Vec<String>,
 }
 
+/// A slash command advertised by an ACP agent via `available_commands_update`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentSlashCommand {
+    pub name: String,
+    pub description: Option<String>,
+    pub input_hint: Option<String>,
+}
+
 /// What a short-lived ACP handshake learned about an agent: models, options, and sign-in.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -384,6 +432,8 @@ pub struct AgentProbe {
     pub agent_name: Option<String>,
     pub agent_version: Option<String>,
     pub config_options: Vec<AgentConfigOption>,
+    #[serde(default)]
+    pub slash_commands: Vec<AgentSlashCommand>,
     pub auth_state: AgentAuthState,
     pub account: Option<AgentAccount>,
     pub auth_methods: Vec<AgentAuthMethod>,
@@ -520,4 +570,934 @@ pub struct AgentInstallParams {
 #[serde(rename_all = "camelCase")]
 pub struct AgentInstallResult {
     pub install: AgentInstall,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct BlobReadParams {
+    pub blob_id: String,
+    #[serde(default)]
+    #[ts(optional, type = "number | null")]
+    pub offset: Option<u64>,
+    #[serde(default)]
+    #[ts(optional, type = "number | null")]
+    pub limit: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct BlobReadResult {
+    pub blob_id: String,
+    pub mime_type: String,
+    #[ts(type = "number")]
+    pub total_bytes: i64,
+    #[ts(type = "number")]
+    pub offset: u64,
+    pub data_base64: String,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentCreateUploadParams {
+    pub attachment_type: String,
+    pub name: String,
+    pub mime_type: String,
+    #[ts(type = "number")]
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentCreateUploadResult {
+    pub attachment_id: String,
+    pub relative_url: String,
+    #[ts(type = "number")]
+    pub expires_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentDeleteParams {
+    pub attachment_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentDeleteResult {
+    pub deleted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentInlineInput {
+    #[serde(default)]
+    #[ts(optional)]
+    pub id: Option<String>,
+    pub attachment_type: String,
+    pub name: String,
+    pub mime_type: String,
+    pub data_base64: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentPersistInlineParams {
+    pub thread_id: String,
+    pub attachments: Vec<AttachmentInlineInput>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentPersistInlineResult {
+    pub attachments: Vec<AttachmentRef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentCreateAssetUrlParams {
+    #[serde(default)]
+    #[ts(optional)]
+    pub attachment_id: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub path: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub file_name: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub mime_type: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub disposition: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentCreateAssetUrlResult {
+    pub relative_url: String,
+    #[ts(type = "number")]
+    pub expires_at_ms: i64,
+    #[serde(default)]
+    #[ts(optional)]
+    pub source_path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadWorktreeOccupantsParams {
+    pub worktree_path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadWorktreeOccupantsResult {
+    pub thread_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceListEntriesParams {
+    pub cwd: String,
+    #[serde(default)]
+    #[ts(optional)]
+    pub directory_path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceEntryItem {
+    pub path: String,
+    pub kind: String,
+    pub ignored: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceListEntriesResult {
+    pub entries: Vec<WorkspaceEntryItem>,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceReadFileParams {
+    pub cwd: String,
+    pub relative_path: String,
+    #[serde(default)]
+    #[ts(optional)]
+    pub allow_missing: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceReadFileResult {
+    pub relative_path: String,
+    pub contents: String,
+    #[ts(type = "number")]
+    pub byte_length: u64,
+    pub truncated: bool,
+    pub exists: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceWriteFileParams {
+    pub cwd: String,
+    pub relative_path: String,
+    pub contents: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceWriteFileResult {
+    pub relative_path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceSearchEntriesParams {
+    pub cwd: String,
+    pub query: String,
+    #[ts(type = "number")]
+    pub limit: u32,
+    #[serde(default)]
+    #[ts(optional)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub image_only: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceSearchEntriesResult {
+    pub entries: Vec<WorkspaceEntryItem>,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceSearchContentsParams {
+    pub cwd: String,
+    pub query: String,
+    #[ts(type = "number")]
+    pub limit: u32,
+    pub case_sensitive: bool,
+    pub whole_word: bool,
+    pub use_regex: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceContentMatchRange {
+    #[ts(type = "number")]
+    pub start: u32,
+    #[ts(type = "number")]
+    pub end: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceContentMatch {
+    pub path: String,
+    #[ts(type = "number")]
+    pub line_number: u32,
+    pub line_content: String,
+    pub match_ranges: Vec<WorkspaceContentMatchRange>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceSearchContentsResult {
+    pub matches: Vec<WorkspaceContentMatch>,
+    pub truncated: bool,
+    #[serde(default)]
+    #[ts(optional)]
+    pub regex_fallback_error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceListIgnoredParams {
+    pub cwd: String,
+    #[serde(default)]
+    #[ts(optional)]
+    pub query: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceIgnoredFile {
+    pub path: String,
+    #[ts(type = "number")]
+    pub byte_length: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceListIgnoredResult {
+    pub files: Vec<WorkspaceIgnoredFile>,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceGetMetadataParams {
+    pub paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspacePathMetadata {
+    pub kind: String,
+    #[serde(default)]
+    #[ts(optional, type = "number | null")]
+    pub byte_length: Option<u64>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub mime_type: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceGetMetadataResult {
+    pub entries: Vec<Option<WorkspacePathMetadata>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct GitCwdParams {
+    pub cwd: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct GitStatusFileStat {
+    pub path: String,
+    #[ts(type = "number")]
+    pub insertions: u32,
+    #[ts(type = "number")]
+    pub deletions: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct GitStatusResult {
+    pub is_repo: bool,
+    pub has_primary_remote: bool,
+    pub is_default_ref: bool,
+    pub ref_name: Option<String>,
+    pub has_working_tree_changes: bool,
+    pub root_path: Option<String>,
+    pub files: Vec<GitStatusFileStat>,
+    #[ts(type = "number")]
+    pub insertions: u32,
+    #[ts(type = "number")]
+    pub deletions: u32,
+    pub default_base_ref: Option<String>,
+    #[ts(type = "number")]
+    pub branch_insertions: u32,
+    #[ts(type = "number")]
+    pub branch_deletions: u32,
+    pub has_upstream: bool,
+    #[ts(type = "number")]
+    pub ahead_count: u32,
+    #[ts(type = "number")]
+    pub behind_count: u32,
+    #[ts(type = "number")]
+    pub ahead_of_default_count: u32,
+    pub refs_digest: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct GitListRefsParams {
+    pub cwd: String,
+    #[serde(default)]
+    #[ts(optional)]
+    pub query: Option<String>,
+    #[serde(default)]
+    #[ts(optional, type = "number | null")]
+    pub cursor: Option<u32>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub include_matching_remote_refs: Option<bool>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub ref_kind: Option<String>,
+    #[serde(default)]
+    #[ts(optional, type = "number | null")]
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct GitRefItem {
+    pub name: String,
+    pub is_remote: bool,
+    #[serde(default)]
+    #[ts(optional)]
+    pub remote_name: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub upstream_ref: Option<String>,
+    pub current: bool,
+    pub is_default: bool,
+    pub worktree_path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct GitListRefsResult {
+    pub is_at_repository_root: bool,
+    pub refs: Vec<GitRefItem>,
+    pub is_repo: bool,
+    pub has_primary_remote: bool,
+    #[ts(type = "number | null")]
+    pub next_cursor: Option<u32>,
+    #[ts(type = "number")]
+    pub total_count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct GitCreateRefParams {
+    pub cwd: String,
+    pub ref_name: String,
+    #[serde(default)]
+    #[ts(optional)]
+    pub switch_ref: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct GitCreateRefResult {
+    pub ref_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct GitSwitchRefParams {
+    pub cwd: String,
+    pub ref_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct GitSwitchRefResult {
+    pub ref_name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct GitPullResult {
+    pub status: String,
+    pub ref_name: String,
+    pub upstream_ref: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct GitCreateWorktreeParams {
+    pub cwd: String,
+    pub ref_name: String,
+    #[serde(default)]
+    #[ts(optional)]
+    pub new_ref_name: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub base_ref_name: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub path: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub thread_id: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub start_from_origin: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct GitCreateWorktreeResult {
+    pub path: String,
+    pub ref_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct GitRemoveWorktreeParams {
+    pub cwd: String,
+    pub path: String,
+    #[serde(default)]
+    #[ts(optional)]
+    pub force: Option<bool>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub thread_id: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub branch: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub delete_branch: Option<bool>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub force_delete_branch: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct GitRemoveWorktreeResult {
+    pub removed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct GitBranchMergedParams {
+    pub cwd: String,
+    pub branch: String,
+    #[serde(default)]
+    #[ts(optional)]
+    pub base_ref: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct GitBranchMergedResult {
+    pub merged: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct GitDiffFileFilter {
+    pub path: String,
+    pub previous_path: Option<String>,
+    pub source_kind: String,
+    #[serde(default)]
+    #[ts(optional)]
+    pub change_type: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct GitDiffPreviewParams {
+    pub cwd: String,
+    #[serde(default)]
+    #[ts(optional)]
+    pub base_ref: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub merge_base: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub commit_sha: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub ignore_whitespace: Option<bool>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub source_kind: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub metadata_only: Option<bool>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub file: Option<GitDiffFileFilter>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct GitDiffFileStat {
+    pub path: String,
+    pub previous_path: Option<String>,
+    pub change_type: String,
+    #[ts(type = "number")]
+    pub additions: u32,
+    #[ts(type = "number")]
+    pub deletions: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct GitDiffSource {
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    #[serde(default)]
+    #[ts(optional)]
+    pub commit_subject: Option<String>,
+    pub base_ref: Option<String>,
+    pub head_ref: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub merge_base: Option<String>,
+    pub diff: String,
+    pub diff_hash: String,
+    pub truncated: bool,
+    pub patches_deferred: bool,
+    pub files: Vec<GitDiffFileStat>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct GitDiffPreviewResult {
+    pub cwd: String,
+    #[ts(type = "number")]
+    pub generated_at_ms: i64,
+    pub sources: Vec<GitDiffSource>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct GitDiffFileContentsParams {
+    pub cwd: String,
+    pub source_kind: String,
+    pub change_type: String,
+    pub base_ref: Option<String>,
+    pub head_ref: Option<String>,
+    pub old_path: String,
+    pub new_path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct GitDiffFileContentsResult {
+    pub old_contents: String,
+    pub new_contents: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct GitBranchCommitsParams {
+    pub cwd: String,
+    #[serde(default)]
+    #[ts(optional)]
+    pub base_ref: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct GitBranchCommit {
+    pub sha: String,
+    pub subject: String,
+    pub committed_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct GitBranchCommitsResult {
+    pub commits: Vec<GitBranchCommit>,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct GitStageHunkParams {
+    pub cwd: String,
+    pub patch: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct GitDiscardFileParams {
+    pub cwd: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct GitRunStackedActionParams {
+    pub action_id: String,
+    pub cwd: String,
+    pub action: String,
+    #[serde(default)]
+    #[ts(optional)]
+    pub commit_message: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub feature_branch: Option<bool>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub file_paths: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct GitRunStackedActionResult {
+    pub action: String,
+    pub branch_created: Option<String>,
+    pub commit_status: String,
+    pub commit_sha: Option<String>,
+    pub commit_subject: Option<String>,
+    pub push_status: String,
+    pub pushed_branch: Option<String>,
+    pub upstream_branch: Option<String>,
+    pub set_upstream: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeSetupStage {
+    pub id: String,
+    pub status: String,
+    #[ts(type = "number | null")]
+    pub started_at_ms: Option<i64>,
+    #[ts(type = "number | null")]
+    pub ended_at_ms: Option<i64>,
+    #[ts(type = "number | null")]
+    pub percent: Option<u8>,
+    pub detail: Option<String>,
+    pub tail: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeSetupSnapshot {
+    pub thread_id: String,
+    pub phase: String,
+    #[ts(type = "number")]
+    pub started_at_ms: i64,
+    #[ts(type = "number | null")]
+    pub ended_at_ms: Option<i64>,
+    pub branch: Option<String>,
+    pub base_ref: Option<String>,
+    pub worktree_path: Option<String>,
+    pub setup_script_command: Option<String>,
+    pub stages: Vec<WorktreeSetupStage>,
+    pub error: Option<String>,
+    #[ts(type = "number")]
+    pub sequence: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeSetupThreadParams {
+    pub thread_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeSetupCancelResult {
+    pub cancelled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct PtyOpenParams {
+    pub thread_id: String,
+    pub terminal_id: String,
+    pub cwd: String,
+    #[serde(default)]
+    #[ts(optional)]
+    pub worktree_path: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub cols: Option<u16>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub rows: Option<u16>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub env: Option<std::collections::BTreeMap<String, String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct PtyAttachParams {
+    pub thread_id: String,
+    pub terminal_id: String,
+    #[serde(default)]
+    #[ts(optional)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub worktree_path: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub cols: Option<u16>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub rows: Option<u16>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub env: Option<std::collections::BTreeMap<String, String>>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub restart_if_not_running: Option<bool>,
+    #[serde(default)]
+    #[ts(optional, type = "number | null")]
+    pub max_history_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct PtyObserveParams {
+    pub thread_id: String,
+    pub terminal_id: String,
+    #[serde(default)]
+    #[ts(optional, type = "number | null")]
+    pub max_history_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct PtyDetachParams {
+    pub pty_id: String,
+    #[ts(type = "number")]
+    pub subscriber_id: u64,
+    pub is_attached: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct PtyWriteParams {
+    pub pty_id: String,
+    pub data_base64: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct PtyResizeParams {
+    pub pty_id: String,
+    pub cols: u16,
+    pub rows: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct PtyClearParams {
+    pub pty_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct PtyCloseParams {
+    pub thread_id: String,
+    #[serde(default)]
+    #[ts(optional)]
+    pub terminal_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct PtyCreditParams {
+    pub pty_id: String,
+    #[ts(type = "number")]
+    pub bytes: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct PtySessionSnapshot {
+    pub pty_id: String,
+    pub thread_id: String,
+    pub terminal_id: String,
+    pub cwd: String,
+    pub worktree_path: Option<String>,
+    pub status: String,
+    pub pid: Option<u32>,
+    pub history_base64: String,
+    pub exit_code: Option<i32>,
+    pub exit_signal: Option<i32>,
+    pub label: String,
+    #[ts(type = "number")]
+    pub updated_at_ms: i64,
+    #[ts(type = "number")]
+    pub sequence: u64,
+    pub cols: u16,
+    pub rows: u16,
+    pub has_running_subprocess: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct PtyAttachResult {
+    pub snapshot: PtySessionSnapshot,
+    #[ts(type = "number")]
+    pub subscriber_id: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct PtySummary {
+    pub pty_id: String,
+    pub thread_id: String,
+    pub terminal_id: String,
+    pub cwd: String,
+    pub worktree_path: Option<String>,
+    pub status: String,
+    pub pid: Option<u32>,
+    pub exit_code: Option<i32>,
+    pub exit_signal: Option<i32>,
+    pub has_running_subprocess: bool,
+    pub label: String,
+    #[ts(type = "number")]
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct PtyListResult {
+    pub terminals: Vec<PtySummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct PtyLifecycleEvent {
+    pub kind: String,
+    pub pty_id: String,
+    pub thread_id: String,
+    pub terminal_id: String,
+    #[ts(type = "number")]
+    pub sequence: u64,
+    #[serde(default)]
+    #[ts(optional)]
+    pub snapshot: Option<PtySessionSnapshot>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub exit_code: Option<i32>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub exit_signal: Option<i32>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub message: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub has_running_subprocess: Option<bool>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub label: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub cols: Option<u16>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub rows: Option<u16>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct PtyMetadataEvent {
+    pub kind: String,
+    #[serde(default)]
+    #[ts(optional)]
+    pub terminals: Option<Vec<PtySummary>>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub terminal: Option<PtySummary>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub thread_id: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub terminal_id: Option<String>,
 }

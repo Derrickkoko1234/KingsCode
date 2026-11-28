@@ -21,9 +21,6 @@ import {
   type PeerLinkSummary,
   type PreviewListResult,
   type ProjectCloneListEvent,
-  type ProjectListIgnoredFilesResult,
-  type ProjectSearchContentsResult,
-  type ProjectSearchEntriesResult,
   type ProviderRuntimeModeLimitsResult,
   type PullRequestFilterOptions,
   type PullRequestLinkedThreadsResult,
@@ -32,7 +29,6 @@ import {
   type ScheduledTaskListResult,
   type ScheduledTaskListWebhookDeliveriesResult,
   type SourceControlDiscoveryResult,
-  type TerminalMetadataStreamEvent,
   type WorkflowCounts,
   type WorkflowRunsAbout,
   type WorkflowRunsSnapshot,
@@ -74,10 +70,46 @@ export const WIRED_RPC_METHODS: ReadonlySet<string> = new Set<string>([
   WS_METHODS.shellOpenInEditor,
   ORCHESTRATION_V2_WS_METHODS.dispatchCommand,
   ORCHESTRATION_V2_WS_METHODS.getThreadProjection,
+  ORCHESTRATION_V2_WS_METHODS.getArchivedShellSnapshot,
+  ORCHESTRATION_V2_WS_METHODS.getWorktreeThreadIds,
   ORCHESTRATION_V2_WS_METHODS.launchThread,
   WS_METHODS.projectsListEntries,
+  WS_METHODS.projectsReadFile,
+  WS_METHODS.projectsWriteFile,
+  WS_METHODS.projectsSearchEntries,
+  WS_METHODS.projectsSearchContents,
+  WS_METHODS.projectsListIgnoredFiles,
   WS_METHODS.filesystemBrowse,
+  WS_METHODS.filesystemGetMetadata,
   WS_METHODS.vcsListRefs,
+  WS_METHODS.vcsRefreshStatus,
+  WS_METHODS.subscribeVcsStatus,
+  WS_METHODS.subscribeVcsBranch,
+  WS_METHODS.vcsRefreshBranch,
+  WS_METHODS.vcsPull,
+  WS_METHODS.vcsCreateRef,
+  WS_METHODS.vcsSwitchRef,
+  WS_METHODS.vcsInit,
+  WS_METHODS.vcsCreateWorktree,
+  WS_METHODS.vcsRemoveWorktree,
+  WS_METHODS.worktreeSetupCancel,
+  WS_METHODS.subscribeWorktreeSetup,
+  WS_METHODS.gitRunStackedAction,
+  WS_METHODS.reviewGetDiffPreview,
+  WS_METHODS.reviewGetDiffFileContents,
+  WS_METHODS.reviewGetBranchCommits,
+  WS_METHODS.subscribeTerminalMetadata,
+  WS_METHODS.terminalOpen,
+  WS_METHODS.terminalAttach,
+  WS_METHODS.terminalObserve,
+  WS_METHODS.terminalWrite,
+  WS_METHODS.terminalResize,
+  WS_METHODS.terminalClear,
+  WS_METHODS.terminalClose,
+  WS_METHODS.assetsCreateUrl,
+  WS_METHODS.assetsPersistChatAttachments,
+  WS_METHODS.attachmentsCreateUploadUrl,
+  WS_METHODS.attachmentsDelete,
 ]);
 
 /**
@@ -86,18 +118,6 @@ export const WIRED_RPC_METHODS: ReadonlySet<string> = new Set<string>([
  */
 export const EMPTY_RPC_VALUES: ReadonlyMap<string, unknown> = new Map<string, unknown>([
   // Projects and files
-  [
-    WS_METHODS.projectsSearchEntries,
-    { entries: [], truncated: false } satisfies ProjectSearchEntriesResult,
-  ],
-  [
-    WS_METHODS.projectsSearchContents,
-    { matches: [], truncated: false } satisfies ProjectSearchContentsResult,
-  ],
-  [
-    WS_METHODS.projectsListIgnoredFiles,
-    { files: [], truncated: false } satisfies ProjectListIgnoredFilesResult,
-  ],
   [WS_METHODS.workspaceListFolders, { folders: [] } satisfies WorkspaceListFoldersResult],
   [WS_METHODS.workspaceTaskFolder, { taskFolder: null } satisfies WorkspaceTaskFolderResult],
   [WS_METHODS.workspaceLayoutCommands, { commands: [] } satisfies WorkspaceLayoutCommandsResult],
@@ -194,11 +214,7 @@ export const EMPTY_RPC_VALUES: ReadonlyMap<string, unknown> = new Map<string, un
     { trackers: [], bindings: {} } satisfies IssueTrackerConnectionList,
   ],
 
-  // Terminals, previews and devices
-  [
-    WS_METHODS.subscribeTerminalMetadata,
-    { type: "snapshot", terminals: [] } satisfies TerminalMetadataStreamEvent,
-  ],
+  // Previews and devices
   [
     WS_METHODS.previewList,
     { sessions: [], serverEpoch: "kingscode", revision: 0 } satisfies PreviewListResult,
@@ -244,20 +260,13 @@ export const EMPTY_RPC_VALUES: ReadonlyMap<string, unknown> = new Map<string, un
  */
 export const UNAVAILABLE_RPC_FEATURES: ReadonlyMap<string, string> = new Map<string, string>([
   // Projects and files
-  [WS_METHODS.projectsReadFile, "Reading project files"],
-  [WS_METHODS.projectsWriteFile, "Saving project files"],
   [WS_METHODS.projectsEnsureScratch, "Starting without a project"],
   [WS_METHODS.projectsCreateNew, "Creating a new project"],
   [WS_METHODS.projectsCreateFromThread, "Creating a project from a thread"],
   [WS_METHODS.workspaceScanFolders, "Scanning a workspace for repositories"],
   [WS_METHODS.workspaceAddTaskFolderRepository, "Adding a repository to a task folder"],
   [WS_METHODS.workspaceApproveLayoutCommands, "Approving worktree layout commands"],
-  [WS_METHODS.filesystemGetMetadata, "Reading file details"],
   [WS_METHODS.agentSessionsImport, "Importing agent sessions"],
-  [WS_METHODS.assetsCreateUrl, "Loading images and files from the project"],
-  [WS_METHODS.assetsPersistChatAttachments, "Sending attachments"],
-  [WS_METHODS.attachmentsCreateUploadUrl, "Uploading attachments"],
-  [WS_METHODS.attachmentsDelete, "Deleting attachments"],
 
   // MCP apps
   [WS_METHODS.mcpAppsCallTool, "Running MCP app tools"],
@@ -271,11 +280,8 @@ export const UNAVAILABLE_RPC_FEATURES: ReadonlyMap<string, string> = new Map<str
   [ORCHESTRATION_V2_WS_METHODS.searchThreads, "Searching thread messages"],
   [ORCHESTRATION_V2_WS_METHODS.searchThread, "Searching within a thread"],
   [ORCHESTRATION_V2_WS_METHODS.searchThreadStream, "Searching within a thread"],
-  [ORCHESTRATION_V2_WS_METHODS.getArchivedShellSnapshot, "Listing archived threads"],
   [ORCHESTRATION_V2_WS_METHODS.getThreadFamily, "Loading related threads"],
   [ORCHESTRATION_V2_WS_METHODS.getThreadLinkMetadata, "Loading thread link details"],
-  // An empty list would say no thread uses the worktree, which allows deleting it.
-  [ORCHESTRATION_V2_WS_METHODS.getWorktreeThreadIds, "Checking which threads use a worktree"],
   [ORCHESTRATION_V2_WS_METHODS.getWorkflowScript, "Viewing workflow scripts"],
   [ORCHESTRATION_V2_WS_METHODS.getNativeChildWork, "Viewing subagent activity"],
   [ORCHESTRATION_V2_WS_METHODS.stopWorkflow, "Stopping workflows"],
@@ -345,23 +351,8 @@ export const UNAVAILABLE_RPC_FEATURES: ReadonlyMap<string, string> = new Map<str
   [WS_METHODS.cloudInstallRelayClient, "Installing the cloud relay client"],
 
   // Source control
-  [WS_METHODS.vcsPull, "Pulling changes"],
-  [WS_METHODS.vcsRefreshStatus, "Git status"],
-  [WS_METHODS.subscribeVcsStatus, "Git status"],
-  [WS_METHODS.subscribeVcsBranch, "Git status"],
-  [WS_METHODS.vcsRefreshBranch, "Git status"],
-  [WS_METHODS.vcsCreateWorktree, "Creating worktrees"],
-  [WS_METHODS.vcsRemoveWorktree, "Removing worktrees"],
-  [WS_METHODS.vcsCreateRef, "Creating branches"],
-  [WS_METHODS.vcsSwitchRef, "Switching branches"],
-  [WS_METHODS.vcsInit, "Initializing Git"],
-  [WS_METHODS.worktreeSetupCancel, "Cancelling worktree setup"],
-  [WS_METHODS.gitRunStackedAction, "Committing, pushing and opening pull requests"],
   [WS_METHODS.gitResolvePullRequest, "Looking up pull requests"],
   [WS_METHODS.gitPreparePullRequestThread, "Starting a thread from a pull request"],
-  [WS_METHODS.reviewGetBranchCommits, "Listing branch commits"],
-  [WS_METHODS.reviewGetDiffPreview, "Viewing diffs"],
-  [WS_METHODS.reviewGetDiffFileContents, "Viewing diffs"],
   [WS_METHODS.sourceControlLookupRepository, "Looking up repositories"],
   [WS_METHODS.sourceControlCloneRepository, "Cloning repositories"],
   [WS_METHODS.sourceControlPublishRepository, "Publishing repositories"],
@@ -416,14 +407,7 @@ export const UNAVAILABLE_RPC_FEATURES: ReadonlyMap<string, string> = new Map<str
   [WS_METHODS.issueTrackersConnect, "Connecting issue trackers"],
   [WS_METHODS.issueTrackersBindProject, "Connecting issue trackers"],
 
-  // Terminals, previews and devices
-  [WS_METHODS.terminalOpen, "The terminal"],
-  [WS_METHODS.terminalAttach, "The terminal"],
-  [WS_METHODS.terminalObserve, "The terminal"],
-  [WS_METHODS.terminalWrite, "The terminal"],
-  [WS_METHODS.terminalResize, "The terminal"],
-  [WS_METHODS.terminalClear, "The terminal"],
-  [WS_METHODS.terminalClose, "The terminal"],
+  // Previews and devices
   [WS_METHODS.previewOpen, "The browser preview"],
   [WS_METHODS.previewResize, "The browser preview"],
   [WS_METHODS.previewAdjust, "The browser preview"],
@@ -463,7 +447,6 @@ export const UNAVAILABLE_RPC_FEATURES: ReadonlyMap<string, string> = new Map<str
 /** Event feeds with nothing to report: they stay open and never emit. */
 export const IDLE_STREAM_RPC_METHODS: ReadonlySet<string> = new Set<string>([
   ORCHESTRATION_V2_WS_METHODS.subscribePromptSuggestion,
-  WS_METHODS.subscribeWorktreeSetup,
   WS_METHODS.subscribePreviewEvents,
   WS_METHODS.pullRequestsSubscribeRefreshes,
   WS_METHODS.pullRequestsSubscribeLinkedThreadRefreshes,

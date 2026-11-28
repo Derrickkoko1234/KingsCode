@@ -612,3 +612,564 @@ async fn ws_auth_timeout_and_full_e2e_turn_approval_reconnect() {
 
     handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn attachment_upload_asset_urls_and_blob_range_endpoints_enforce_security_and_work() {
+    let (_data_dir, proj_dir, handle) = start_test_daemon(5_000).await;
+    let state = handle.state().clone();
+    let app = build_router(state.clone());
+    let expected_host = state.expected_host.clone();
+    let bootstrap = state.bootstrap();
+    let bearer = format!("Bearer {}", state.token.as_str());
+
+    let mut ws = connect_ws_authenticated(&bootstrap.ws_url, &bootstrap.token).await;
+    let mut events = Vec::new();
+
+    // 1. Create capability upload URL over WS.
+    let upload_meta = ws_rpc(
+        &mut ws,
+        "att-1",
+        "attachment.create_upload",
+        json!({
+            "attachmentType": "image",
+            "name": "shot.png",
+            "mimeType": "image/png",
+            "sizeBytes": 16,
+        }),
+        &mut events,
+    )
+    .await;
+    let attachment_id = some_or_panic(
+        upload_meta.get("attachmentId").and_then(Value::as_str),
+        "attachmentId",
+    )
+    .to_string();
+    let upload_url = some_or_panic(
+        upload_meta.get("relativeUrl").and_then(Value::as_str),
+        "upload relativeUrl",
+    )
+    .to_string();
+    assert!(upload_url.starts_with("/api/attachments/upload/"));
+
+    // 2. Disallowed origin cannot POST to upload URL.
+    let bad_upload_req = ok_or_panic(
+        Request::builder()
+            .method(Method::POST)
+            .uri(&upload_url)
+            .header(header::HOST, &expected_host)
+            .header(header::ORIGIN, "https://evil.example")
+            .body(Body::from(b"0123456789abcdef".to_vec())),
+        "bad upload req",
+    );
+    let bad_upload_res = ok_or_panic(app.clone().oneshot(bad_upload_req).await, "bad upload");
+    assert_eq!(bad_upload_res.status(), StatusCode::FORBIDDEN);
+
+    // 3. Allowed origin can upload without Bearer token, single-use.
+    let upload_req = ok_or_panic(
+        Request::builder()
+            .method(Method::POST)
+            .uri(&upload_url)
+            .header(header::HOST, &expected_host)
+            .header(header::ORIGIN, "tauri://localhost")
+            .header(header::CONTENT_TYPE, "image/png")
+            .body(Body::from(b"0123456789abcdef".to_vec())),
+        "upload req",
+    );
+    let upload_res = ok_or_panic(app.clone().oneshot(upload_req).await, "upload");
+    assert_eq!(upload_res.status(), StatusCode::OK);
+
+    // Replay of same upload token must fail (single-use).
+    let replay_req = ok_or_panic(
+        Request::builder()
+            .method(Method::POST)
+            .uri(&upload_url)
+            .header(header::HOST, &expected_host)
+            .header(header::ORIGIN, "tauri://localhost")
+            .body(Body::from(b"0123456789abcdef".to_vec())),
+        "replay req",
+    );
+    let replay_res = ok_or_panic(app.clone().oneshot(replay_req).await, "replay");
+    assert_eq!(replay_res.status(), StatusCode::NOT_FOUND);
+
+    // 4. Mint asset URL and fetch without Origin (<img> behavior) while enforcing Host + nosniff.
+    let asset_meta = ws_rpc(
+        &mut ws,
+        "att-2",
+        "attachment.create_asset_url",
+        json!({
+            "attachmentId": attachment_id,
+            "fileName": "my shot?.png",
+            "mimeType": "image/png",
+            "disposition": "inline",
+        }),
+        &mut events,
+    )
+    .await;
+    let asset_url = some_or_panic(
+        asset_meta.get("relativeUrl").and_then(Value::as_str),
+        "asset relativeUrl",
+    )
+    .to_string();
+    assert!(asset_url.starts_with("/api/assets/"));
+
+    let asset_req = ok_or_panic(
+        Request::builder()
+            .method(Method::GET)
+            .uri(&asset_url)
+            .header(header::HOST, &expected_host)
+            .body(Body::empty()),
+        "asset req",
+    );
+    let asset_res = ok_or_panic(app.clone().oneshot(asset_req).await, "asset get");
+    assert_eq!(asset_res.status(), StatusCode::OK);
+    assert_eq!(
+        asset_res
+            .headers()
+            .get(header::X_CONTENT_TYPE_OPTIONS)
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    let cd = some_or_panic(
+        asset_res
+            .headers()
+            .get(header::CONTENT_DISPOSITION)
+            .and_then(|v| v.to_str().ok()),
+        "content-disposition",
+    )
+    .to_string();
+    assert!(cd.starts_with("inline;"));
+    let body_bytes = ok_or_panic(to_bytes(asset_res.into_body(), 1024).await, "asset body");
+    assert_eq!(body_bytes.as_ref(), b"0123456789abcdef");
+
+    // 5. Bearer GET /api/blobs/{id} supports byte Range requests, and /blobs/{id} rejects missing Bearer.
+    let unauth_blob = ok_or_panic(
+        Request::builder()
+            .uri(format!("/blobs/{attachment_id}"))
+            .header(header::HOST, &expected_host)
+            .header(header::ORIGIN, "tauri://localhost")
+            .body(Body::empty()),
+        "unauth blob",
+    );
+    assert_eq!(
+        ok_or_panic(app.clone().oneshot(unauth_blob).await, "unauth").status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    let range_blob_req = ok_or_panic(
+        Request::builder()
+            .uri(format!("/api/blobs/{attachment_id}"))
+            .header(header::HOST, &expected_host)
+            .header(header::ORIGIN, "tauri://localhost")
+            .header(header::AUTHORIZATION, &bearer)
+            .header(header::RANGE, "bytes=4-9")
+            .body(Body::empty()),
+        "range blob",
+    );
+    let range_res = ok_or_panic(app.clone().oneshot(range_blob_req).await, "range blob res");
+    assert_eq!(range_res.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        range_res
+            .headers()
+            .get(header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok()),
+        Some("bytes 4-9/16")
+    );
+    let slice_bytes = ok_or_panic(to_bytes(range_res.into_body(), 1024).await, "range body");
+    assert_eq!(slice_bytes.as_ref(), b"456789");
+
+    // 6. Unsafe MIME (SVG) served via asset endpoint MUST force attachment disposition.
+    let proj_val = ws_rpc(
+        &mut ws,
+        "att-3",
+        "project.add",
+        json!({ "rootPath": proj_dir.path().to_string_lossy().into_owned(), "name": "SvgRepo" }),
+        &mut events,
+    )
+    .await;
+    let project_id = some_or_panic(proj_val.pointer("/project/id").and_then(Value::as_str), "pid");
+    let thread_val = ws_rpc(
+        &mut ws,
+        "att-4",
+        "thread.create",
+        json!({ "projectId": project_id, "providerAgentId": "opencode" }),
+        &mut events,
+    )
+    .await;
+    let thread_id = some_or_panic(thread_val.pointer("/thread/id").and_then(Value::as_str), "tid");
+
+    // Inline base64 persist for SVG
+    let svg_b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b"<svg/>");
+    let persisted = ws_rpc(
+        &mut ws,
+        "att-5",
+        "attachment.persist_inline",
+        json!({
+            "threadId": thread_id,
+            "attachments": [{
+                "id": "svg-blob-1",
+                "attachmentType": "image",
+                "name": "evil.svg",
+                "mimeType": "image/svg+xml",
+                "dataBase64": svg_b64,
+            }]
+        }),
+        &mut events,
+    )
+    .await;
+    assert_eq!(
+        persisted.pointer("/attachments/0/id").and_then(Value::as_str),
+        Some("svg-blob-1")
+    );
+
+    let svg_asset_meta = ws_rpc(
+        &mut ws,
+        "att-6",
+        "attachment.create_asset_url",
+        json!({
+            "attachmentId": "svg-blob-1",
+            "fileName": "evil.svg",
+            "mimeType": "image/svg+xml",
+            "disposition": "inline",
+        }),
+        &mut events,
+    )
+    .await;
+    let svg_url = some_or_panic(
+        svg_asset_meta.get("relativeUrl").and_then(Value::as_str),
+        "svg asset url",
+    );
+    let svg_req = ok_or_panic(
+        Request::builder()
+            .uri(svg_url)
+            .header(header::HOST, &expected_host)
+            .body(Body::empty()),
+        "svg req",
+    );
+    let svg_res = ok_or_panic(app.clone().oneshot(svg_req).await, "svg get");
+    let svg_cd = some_or_panic(
+        svg_res
+            .headers()
+            .get(header::CONTENT_DISPOSITION)
+            .and_then(|v| v.to_str().ok()),
+        "svg cd",
+    );
+    assert!(
+        svg_cd.starts_with("attachment;"),
+        "unsafe SVG must not be inline: {svg_cd}"
+    );
+
+    // 7. Delete attachment removes blob.
+    let del = ws_rpc(
+        &mut ws,
+        "att-7",
+        "attachment.delete",
+        json!({ "attachmentId": attachment_id }),
+        &mut events,
+    )
+    .await;
+    assert_eq!(del.get("deleted").and_then(Value::as_bool), Some(true));
+    assert!(state.store.get_blob(&attachment_id).await.is_err());
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn workspace_git_worktree_and_asset_file_rpcs_work_end_to_end() {
+    let (_data_dir, proj_dir, handle) = start_test_daemon(5_000).await;
+    let wt_base = ok_or_panic(tempfile::tempdir(), "wt base");
+    let state = handle.state().clone();
+    let app = build_router(state.clone());
+    let expected_host = state.expected_host.clone();
+    let bootstrap = state.bootstrap();
+
+    // Initialize a Git repo in proj_dir.
+    for args in [
+        vec!["init", "-b", "main"],
+        vec!["config", "user.email", "dev@kingscode.local"],
+        vec!["config", "user.name", "KingsCode Dev"],
+    ] {
+        let out = ok_or_panic(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(proj_dir.path())
+                .args(&args)
+                .output(),
+            "git setup",
+        );
+        assert!(out.status.success());
+    }
+    ok_or_panic(
+        std::fs::write(proj_dir.path().join("README.md"), "# KingsCode\n"),
+        "write README",
+    );
+    let _ = std::process::Command::new("git")
+        .arg("-C")
+        .arg(proj_dir.path())
+        .args(["add", "."])
+        .output();
+    let _ = std::process::Command::new("git")
+        .arg("-C")
+        .arg(proj_dir.path())
+        .args(["commit", "-m", "init"])
+        .output();
+
+    let mut ws = connect_ws_authenticated(&bootstrap.ws_url, &bootstrap.token).await;
+    let mut events = Vec::new();
+    let cwd = proj_dir.path().to_string_lossy().into_owned();
+
+    // Write & read & search workspace file.
+    let _ = ws_rpc(
+        &mut ws,
+        "git-1",
+        "workspace.write_file",
+        json!({ "cwd": cwd, "relativePath": "notes/hello.txt", "contents": "needle in haystack\n" }),
+        &mut events,
+    )
+    .await;
+    let read_res = ws_rpc(
+        &mut ws,
+        "git-2",
+        "workspace.read_file",
+        json!({ "cwd": cwd, "relativePath": "notes/hello.txt" }),
+        &mut events,
+    )
+    .await;
+    assert_eq!(
+        read_res.get("contents").and_then(Value::as_str),
+        Some("needle in haystack\n")
+    );
+    let search_res = ws_rpc(
+        &mut ws,
+        "git-3",
+        "workspace.search_contents",
+        json!({
+            "cwd": cwd,
+            "query": "needle",
+            "limit": 20,
+            "caseSensitive": false,
+            "wholeWord": true,
+            "useRegex": false
+        }),
+        &mut events,
+    )
+    .await;
+    assert_eq!(
+        search_res.pointer("/matches/0/path").and_then(Value::as_str),
+        Some("notes/hello.txt")
+    );
+
+    // Asset URL for confined workspace file.
+    let ws_asset = ws_rpc(
+        &mut ws,
+        "git-4",
+        "attachment.create_asset_url",
+        json!({ "cwd": cwd, "path": "README.md", "fileName": "README.md" }),
+        &mut events,
+    )
+    .await;
+    let ws_asset_url = some_or_panic(
+        ws_asset.get("relativeUrl").and_then(Value::as_str),
+        "ws asset url",
+    );
+    let asset_res = ok_or_panic(
+        app.clone()
+            .oneshot(ok_or_panic(
+                Request::builder()
+                    .uri(ws_asset_url)
+                    .header(header::HOST, &expected_host)
+                    .body(Body::empty()),
+                "ws asset req",
+            ))
+            .await,
+        "ws asset get",
+    );
+    assert_eq!(asset_res.status(), StatusCode::OK);
+    let readme_bytes = ok_or_panic(to_bytes(asset_res.into_body(), 1024).await, "readme body");
+    assert_eq!(readme_bytes.as_ref(), b"# KingsCode\n");
+
+    // Git status & diff preview show untracked notes/hello.txt.
+    let st = ws_rpc(&mut ws, "git-5", "git.status", json!({ "cwd": cwd }), &mut events).await;
+    assert_eq!(st.get("isRepo").and_then(Value::as_bool), Some(true));
+    assert_eq!(
+        st.get("hasWorkingTreeChanges").and_then(Value::as_bool),
+        Some(true)
+    );
+    let diff = ws_rpc(
+        &mut ws,
+        "git-6",
+        "git.diff_preview",
+        json!({ "cwd": cwd, "sourceKind": "working-tree" }),
+        &mut events,
+    )
+    .await;
+    assert!(
+        diff.pointer("/sources/0/diff")
+            .and_then(Value::as_str)
+            .is_some_and(|d| d.contains("needle in haystack"))
+    );
+
+    // Worktree create, occupants query, and remove via explicit path in temp dir.
+    let wt_path = wt_base.path().join("wt-ws-1");
+    let wt_created = ws_rpc(
+        &mut ws,
+        "git-7",
+        "git.worktree_create",
+        json!({
+            "cwd": cwd,
+            "refName": "main",
+            "newRefName": "feat/ws-wt",
+            "path": wt_path.to_string_lossy().into_owned(),
+            "threadId": "ws-wt-thread",
+        }),
+        &mut events,
+    )
+    .await;
+    let actual_wt = some_or_panic(wt_created.get("path").and_then(Value::as_str), "wt path");
+    assert!(std::path::Path::new(actual_wt).exists());
+
+    let proj = ws_rpc(
+        &mut ws,
+        "git-8",
+        "project.add",
+        json!({ "rootPath": cwd, "name": "GitProj" }),
+        &mut events,
+    )
+    .await;
+    let pid = some_or_panic(proj.pointer("/project/id").and_then(Value::as_str), "pid");
+    let wt_thread = ws_rpc(
+        &mut ws,
+        "git-9",
+        "thread.create",
+        json!({
+            "id": "ws-wt-thread",
+            "projectId": pid,
+            "workspaceMode": "worktree",
+            "worktreePath": actual_wt,
+            "branch": "feat/ws-wt",
+            "baseRef": "main",
+        }),
+        &mut events,
+    )
+    .await;
+    let wt_tid = some_or_panic(wt_thread.pointer("/thread/id").and_then(Value::as_str), "tid");
+
+    let occ = ws_rpc(
+        &mut ws,
+        "git-10",
+        "thread.worktree_occupants",
+        json!({ "worktreePath": actual_wt }),
+        &mut events,
+    )
+    .await;
+    assert_eq!(occ.pointer("/threadIds/0").and_then(Value::as_str), Some(wt_tid));
+
+    let _ = ws_rpc(
+        &mut ws,
+        "git-11",
+        "thread.delete",
+        json!({
+            "threadId": wt_tid,
+            "deleteWorktree": true,
+            "deleteBranch": true,
+            "forceDeleteBranch": false,
+        }),
+        &mut events,
+    )
+    .await;
+    assert!(!std::path::Path::new(actual_wt).exists());
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn pty_binary_websocket_frames_and_lifecycle_rpcs_work_end_to_end() {
+    let (_data_dir, proj_dir, handle) = start_test_daemon(5_000).await;
+    let bootstrap = handle.state().bootstrap();
+    let cwd = proj_dir.path().to_string_lossy().into_owned();
+
+    let mut ws = connect_ws_authenticated(&bootstrap.ws_url, &bootstrap.token).await;
+    let mut events = Vec::new();
+
+    let attach_val = ws_rpc(
+        &mut ws,
+        "pty-1",
+        "pty.attach",
+        json!({
+            "threadId": "thread-pty-ws",
+            "terminalId": "term-1",
+            "cwd": cwd,
+            "cols": 80,
+            "rows": 24,
+        }),
+        &mut events,
+    )
+    .await;
+
+    let pty_id = some_or_panic(
+        attach_val.pointer("/snapshot/ptyId").and_then(Value::as_str),
+        "ptyId",
+    )
+    .to_string();
+
+    // Send `[1][pty_id_len][pty_id][bytes]` binary input frame.
+    let cmd = b"echo KINGSCODE_WS_PTY_OK\n";
+    let pty_bytes = pty_id.as_bytes();
+    let len_byte = match u8::try_from(pty_bytes.len()) {
+        Ok(b) => b,
+        Err(_) => panic!("pty_id too long"),
+    };
+    let mut bin_in = Vec::with_capacity(2 + pty_bytes.len() + cmd.len());
+    bin_in.push(1u8);
+    bin_in.push(len_byte);
+    bin_in.extend_from_slice(pty_bytes);
+    bin_in.extend_from_slice(cmd);
+    ok_or_panic(ws.send(WsMessage::Binary(bin_in.into())).await, "send binary frame");
+
+    // Read binary output frames until echo marker is observed.
+    let mut out_text = String::new();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(std::time::Duration::from_millis(200), ws.next()).await {
+            Ok(Some(Ok(WsMessage::Binary(buf)))) => {
+                if buf.first().copied() == Some(1u8)
+                    && let Some(&id_len) = buf.get(1)
+                {
+                    let start = 2usize + usize::from(id_len);
+                    if buf.get(2..start) == Some(pty_bytes)
+                        && let Some(payload) = buf.get(start..)
+                    {
+                        out_text.push_str(&String::from_utf8_lossy(payload));
+                        if out_text.contains("KINGSCODE_WS_PTY_OK") {
+                            break;
+                        }
+                    }
+                }
+            }
+            Ok(Some(Ok(_))) => continue,
+            Ok(Some(Err(err))) => panic!("ws read error: {err}"),
+            Ok(None) => break,
+            Err(_) => continue,
+        }
+    }
+    assert!(
+        out_text.contains("KINGSCODE_WS_PTY_OK"),
+        "expected echo over binary WS, got: {out_text}"
+    );
+
+    let list_val = ws_rpc(&mut ws, "pty-2", "pty.list", json!({}), &mut events).await;
+    assert_eq!(
+        list_val.pointer("/terminals/0/ptyId").and_then(Value::as_str),
+        Some(pty_id.as_str())
+    );
+
+    let _ = ws_rpc(
+        &mut ws,
+        "pty-3",
+        "pty.close",
+        json!({ "threadId": "thread-pty-ws", "terminalId": "term-1" }),
+        &mut events,
+    )
+    .await;
+
+    handle.shutdown().await;
+}

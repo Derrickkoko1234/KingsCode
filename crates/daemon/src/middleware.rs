@@ -1,0 +1,176 @@
+//! Tower/Axum security middleware enforcing exact loopback `Host`, strict
+//! `Origin` allowlists (never allowing `null`), allowlisted-origin CORS
+//! headers/preflights, and Bearer token authentication.
+
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use axum::extract::{Request, State};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use tracing::warn;
+
+use crate::DaemonState;
+
+const DEFAULT_ALLOWED_CORS_HEADERS: &str =
+    "authorization, content-type, traceparent, tracestate, b3";
+
+/// Default desktop origins permitted to connect to the embedded loopback daemon.
+pub fn default_allowed_origins(extra_origins: &[String]) -> HashSet<String> {
+    let mut set = HashSet::new();
+    set.insert("tauri://localhost".to_string());
+    set.insert("http://tauri.localhost".to_string());
+    set.insert("https://tauri.localhost".to_string());
+    if cfg!(debug_assertions) || cfg!(feature = "test-bootstrap") {
+        set.insert("http://127.0.0.1:5733".to_string());
+        set.insert("http://localhost:5733".to_string());
+    }
+    for origin in extra_origins {
+        let trimmed = origin.trim();
+        if !trimmed.is_empty() && trimmed != "null" {
+            set.insert(trimmed.to_string());
+        }
+    }
+    set
+}
+
+fn validate_host_header(headers: &HeaderMap, expected_host: &str) -> bool {
+    let Some(raw) = headers.get(header::HOST) else {
+        return false;
+    };
+    let Ok(host) = raw.to_str() else {
+        return false;
+    };
+    host == expected_host
+}
+
+fn validated_origin_header(
+    headers: &HeaderMap,
+    allowed_origins: &HashSet<String>,
+) -> Option<HeaderValue> {
+    headers
+        .get(header::ORIGIN)
+        .filter(|raw| match raw.to_str() {
+            Ok(origin) => !origin.eq_ignore_ascii_case("null") && allowed_origins.contains(origin),
+            Err(_) => false,
+        })
+        .cloned()
+}
+
+fn append_vary_origin(headers: &mut HeaderMap) {
+    let has_vary_origin = headers
+        .get_all(header::VARY)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|token| token.trim().eq_ignore_ascii_case("origin"));
+    if !has_vary_origin {
+        headers.append(header::VARY, HeaderValue::from_static("Origin"));
+    }
+}
+
+fn attach_cors_headers(headers: &mut HeaderMap, allowed_origin: HeaderValue) {
+    headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, allowed_origin);
+    append_vary_origin(headers);
+}
+
+fn build_preflight_response(request_headers: &HeaderMap, allowed_origin: HeaderValue) -> Response {
+    let mut response = StatusCode::NO_CONTENT.into_response();
+    let res_headers = response.headers_mut();
+    res_headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, allowed_origin);
+    res_headers.insert(
+        header::ACCESS_CONTROL_ALLOW_METHODS,
+        HeaderValue::from_static("GET, OPTIONS"),
+    );
+    let allow_headers = match request_headers.get(header::ACCESS_CONTROL_REQUEST_HEADERS) {
+        Some(requested) => requested.clone(),
+        None => HeaderValue::from_static(DEFAULT_ALLOWED_CORS_HEADERS),
+    };
+    res_headers.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, allow_headers);
+    res_headers.insert(
+        header::ACCESS_CONTROL_MAX_AGE,
+        HeaderValue::from_static("600"),
+    );
+    res_headers.insert(
+        header::VARY,
+        HeaderValue::from_static(
+            "Origin, Access-Control-Request-Method, Access-Control-Request-Headers",
+        ),
+    );
+    response
+}
+
+/// Validates exact `Host: 127.0.0.1:<port>` and strict `Origin` allowlist on HTTP
+/// and WebSocket upgrade requests, answering CORS preflights and attaching
+/// allowlisted-origin CORS headers on non-upgrade HTTP responses.
+pub async fn host_and_origin_guard(
+    State(state): State<Arc<DaemonState>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let headers = request.headers();
+    if !validate_host_header(headers, &state.expected_host) {
+        warn!(
+            host = ?headers.get(header::HOST),
+            expected_host = %state.expected_host,
+            "rejected request with invalid Host header"
+        );
+        return (StatusCode::FORBIDDEN, "Invalid Host header").into_response();
+    }
+
+    #[cfg(feature = "test-bootstrap")]
+    if request.uri().path() == "/__test_bootstrap" {
+        let maybe_origin = validated_origin_header(headers, &state.allowed_origins);
+        if request.method() == Method::OPTIONS {
+            if let Some(allowed_origin) = maybe_origin {
+                return build_preflight_response(headers, allowed_origin);
+            }
+            return StatusCode::NO_CONTENT.into_response();
+        }
+        let mut response = next.run(request).await;
+        if let Some(allowed_origin) = maybe_origin
+            && response.status() != StatusCode::SWITCHING_PROTOCOLS
+        {
+            attach_cors_headers(response.headers_mut(), allowed_origin);
+        }
+        return response;
+    }
+
+    let Some(allowed_origin) = validated_origin_header(headers, &state.allowed_origins) else {
+        warn!(
+            origin = ?headers.get(header::ORIGIN),
+            path = %request.uri().path(),
+            "rejected request with disallowed or missing Origin header"
+        );
+        return (StatusCode::FORBIDDEN, "Disallowed or missing Origin header").into_response();
+    };
+
+    if request.method() == Method::OPTIONS {
+        return build_preflight_response(headers, allowed_origin);
+    }
+
+    let mut response = next.run(request).await;
+    if response.status() != StatusCode::SWITCHING_PROTOCOLS {
+        attach_cors_headers(response.headers_mut(), allowed_origin);
+    }
+    response
+}
+
+/// Verifies `Authorization: Bearer <launch_token>` in constant time for HTTP endpoints.
+pub async fn bearer_auth_guard(
+    State(state): State<Arc<DaemonState>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let Some(raw) = request.headers().get(header::AUTHORIZATION) else {
+        return (StatusCode::UNAUTHORIZED, "Missing Authorization header").into_response();
+    };
+    let Ok(value) = raw.to_str() else {
+        return (StatusCode::UNAUTHORIZED, "Invalid Authorization header").into_response();
+    };
+    if !state.token.verify_bearer_header(value) {
+        return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
+    }
+    next.run(request).await
+}

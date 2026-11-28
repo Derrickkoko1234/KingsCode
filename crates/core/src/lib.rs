@@ -1,0 +1,30 @@
+//! SQLite persistence, two-tier event bus, and startup crash reconciliation.
+
+pub mod bus;
+pub mod db;
+pub mod reconcile;
+pub mod store;
+
+use thiserror::Error;
+
+pub use bus::{EventBus, GlobalBroadcastItem, ThreadBroadcastItem};
+pub use db::CoreDb;
+pub use reconcile::{ReconcileReport, reconcile_on_startup};
+pub use store::{ApprovalResolution, CoreStore, ThreadSubscription, TrackedProcess};
+
+/// Errors returned by `kingscode-core` persistence and event-bus operations.
+#[derive(Debug, Error)]
+pub enum CoreError {
+    #[error("database error: {0}")]
+    Database(String),
+    #[error("I/O error: {0}")]
+    Io(String),
+    #[error("serialization error: {0}")]
+    Serialization(String),
+    #[error("not found: {0}")]
+    NotFound(String),
+    #[error("invalid input: {0}")]
+    InvalidInput(String),
+    #[error("invalid state: {0}")]
+    InvalidState(String),
+}

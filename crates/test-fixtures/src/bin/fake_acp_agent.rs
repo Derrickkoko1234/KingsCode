@@ -1,0 +1,627 @@
+//! Deterministic fake ACP agent over NDJSON stdio for testing protocol
+//! handshakes, streaming updates, approvals, cancellation, malformed frames,
+//! unknown agent->client requests, PGID escalation kills, auth discovery, and
+//! session config options.
+//!
+//! Flags: `--signed-out` (no `auth/status`; `session/new` demands sign-in) and
+//! `--legacy-models` (`models` + `session/set_model` instead of config options).
+
+use std::io::{self, BufRead, Write};
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+fn write_frame(frame: &Value) {
+    let stdout = io::stdout();
+    let mut handle = stdout.lock();
+    if let Ok(line) = serde_json::to_string(frame) {
+        let _ = writeln!(handle, "{line}");
+        let _ = handle.flush();
+    }
+}
+
+fn write_raw_line(line: &str) {
+    let stdout = io::stdout();
+    let mut handle = stdout.lock();
+    let _ = writeln!(handle, "{line}");
+    let _ = handle.flush();
+}
+
+fn send_result(id: &Value, result: Value) {
+    write_frame(&json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": result,
+    }));
+}
+
+fn send_error(id: &Value, code: i64, message: &str) {
+    write_frame(&json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": code,
+            "message": message,
+        }
+    }));
+}
+
+fn send_session_update(session_id: &str, update: Value) {
+    write_frame(&json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": session_id,
+            "update": update,
+        }
+    }));
+}
+
+fn extract_prompt_text(params: &Value) -> String {
+    let mut out = String::new();
+    if let Some(prompt) = params.get("prompt").and_then(Value::as_array) {
+        for block in prompt {
+            if block.get("type").and_then(Value::as_str) == Some("text")
+                && let Some(text) = block.get("text").and_then(Value::as_str)
+            {
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                out.push_str(text);
+            }
+        }
+    }
+    out
+}
+
+fn wait_for_response_or_cancel(rx: &Receiver<Value>, target_id: &str) -> (Option<Value>, bool) {
+    loop {
+        match rx.recv() {
+            Ok(msg) => {
+                if msg.get("method").and_then(Value::as_str) == Some("session/cancel") {
+                    // Continue waiting briefly so client's cancelled permission response arrives,
+                    // or return immediately if this is the response itself.
+                    continue;
+                }
+                let matches_id = msg.get("id").and_then(Value::as_str) == Some(target_id)
+                    || msg
+                        .get("id")
+                        .and_then(Value::as_i64)
+                        .map(|n| n.to_string())
+                        .as_deref()
+                        == Some(target_id);
+                if matches_id {
+                    let is_cancelled = msg
+                        .pointer("/result/outcome/outcome")
+                        .and_then(Value::as_str)
+                        == Some("cancelled");
+                    return (Some(msg), is_cancelled);
+                }
+            }
+            Err(_) => return (None, false),
+        }
+    }
+}
+
+const LOGIN_SCRIPT: &str =
+    "echo visit https://example.com/x; read line; echo got $line; [ \"$line\" != fail ]";
+
+/// Session settings plus the setting requests received since the last report.
+struct FakeSettings {
+    model: String,
+    effort: String,
+    received: Vec<String>,
+}
+
+impl FakeSettings {
+    fn config_options(&self) -> Value {
+        json!([
+            {
+                "id": "model", "name": "Model", "category": "model", "type": "select",
+                "currentValue": self.model,
+                "options": [
+                    { "value": "default", "name": "Default" },
+                    { "group": "large", "name": "Large", "options": [
+                        { "value": "opus", "name": "Opus", "description": "Most capable" }
+                    ] }
+                ]
+            },
+            {
+                "id": "effort", "name": "Effort", "category": "thought_level", "type": "select",
+                "currentValue": self.effort,
+                "options": [
+                    { "value": "medium", "name": "Medium" },
+                    { "value": "high", "name": "High" },
+                    { "value": "rejected", "name": "Always rejected" },
+                    { "value": "stall", "name": "Never answered" }
+                ]
+            },
+            { "id": "verbose", "name": "Verbose", "type": "boolean", "currentValue": false }
+        ])
+    }
+}
+
+/// Fails the check (by recording it) if the client sends anything before this
+/// setting request is answered.
+fn record_early_messages(rx: &Receiver<Value>, settings: &mut FakeSettings) {
+    if let Ok(early) = rx.recv_timeout(Duration::from_millis(100)) {
+        let method = match early.get("method").and_then(Value::as_str) {
+            Some(method) => method,
+            None => "response",
+        };
+        settings.received.push(format!("early:{method}"));
+    }
+}
+
+fn string_param<'a>(params: &'a Value, key: &str) -> &'a str {
+    match params.get(key).and_then(Value::as_str) {
+        Some(value) => value,
+        None => "",
+    }
+}
+
+fn handle_prompt(
+    req_id: &Value,
+    params: &Value,
+    rx: &Receiver<Value>,
+    next_agent_req_id: &mut u64,
+    settings: &mut FakeSettings,
+) {
+    let session_id = match params.get("sessionId").and_then(Value::as_str) {
+        Some(sid) => sid,
+        None => "fake-session-1",
+    };
+    let prompt_text = extract_prompt_text(params);
+
+    if prompt_text.contains("trigger_hang") {
+        send_session_update(
+            session_id,
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "hanging now..." }
+            }),
+        );
+        // Deliberately ignore session/cancel to exercise PGID escalation teardown.
+        loop {
+            thread::sleep(Duration::from_secs(10));
+        }
+    }
+
+    if prompt_text.contains("report_config") {
+        let report = format!("applied: {}", settings.received.join(","));
+        settings.received.clear();
+        send_session_update(
+            session_id,
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": report }
+            }),
+        );
+        send_result(req_id, json!({ "stopReason": "end_turn" }));
+        return;
+    }
+
+    if prompt_text.contains("trigger_malformed") {
+        write_raw_line("<<< NOT VALID JSON >>>");
+        send_session_update(
+            session_id,
+            json!({
+                "sessionUpdate": "future_extension_v99",
+                "foo": { "bar": 123 }
+            }),
+        );
+    }
+
+    if prompt_text.contains("trigger_unknown_request") {
+        *next_agent_req_id += 1;
+        let agent_req_id = format!("agent-req-{}", *next_agent_req_id);
+        write_frame(&json!({
+            "jsonrpc": "2.0",
+            "id": agent_req_id,
+            "method": "fs/read_text_file",
+            "params": { "sessionId": session_id, "path": "/tmp/nonexistent" }
+        }));
+        let (resp_opt, _) = wait_for_response_or_cancel(rx, &agent_req_id);
+        let got_method_not_found = resp_opt.is_some_and(|resp| {
+            resp.pointer("/error/code").and_then(Value::as_i64) == Some(-32601)
+        });
+        let ack = if got_method_not_found {
+            "Handled -32601 cleanly."
+        } else {
+            "Unexpected response to unknown request."
+        };
+        send_session_update(
+            session_id,
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": ack }
+            }),
+        );
+        send_result(req_id, json!({ "stopReason": "end_turn" }));
+        return;
+    }
+
+    if prompt_text.contains("trigger_permission") {
+        send_session_update(
+            session_id,
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call-perm-1",
+                "title": "Run shell command",
+                "kind": "execute",
+                "status": "pending",
+                "rawInput": { "command": "echo hello" }
+            }),
+        );
+
+        *next_agent_req_id += 1;
+        let agent_req_id = format!("perm-req-{}", *next_agent_req_id);
+        write_frame(&json!({
+            "jsonrpc": "2.0",
+            "id": agent_req_id,
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": session_id,
+                "toolCall": {
+                    "toolCallId": "call-perm-1",
+                    "title": "Run shell command: echo hello",
+                    "kind": "execute",
+                    "rawInput": { "command": "echo hello" }
+                },
+                "options": [
+                    { "optionId": "allow_once", "name": "Allow once", "kind": "allow_once" },
+                    { "optionId": "reject_once", "name": "Reject", "kind": "reject_once" }
+                ]
+            }
+        }));
+
+        let (resp_opt, is_cancelled) = wait_for_response_or_cancel(rx, &agent_req_id);
+        if is_cancelled {
+            send_session_update(
+                session_id,
+                json!({
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "call-perm-1",
+                    "status": "cancelled"
+                }),
+            );
+            send_result(req_id, json!({ "stopReason": "cancelled" }));
+            return;
+        }
+
+        let selected_id = resp_opt
+            .as_ref()
+            .and_then(|resp| resp.pointer("/result/outcome/optionId"))
+            .and_then(Value::as_str);
+
+        if selected_id == Some("allow_once") {
+            send_session_update(
+                session_id,
+                json!({
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "call-perm-1",
+                    "status": "completed",
+                    "content": [{ "type": "content", "content": { "type": "text", "text": "hello\n" } }],
+                    "rawOutput": { "exitCode": 0 }
+                }),
+            );
+            send_session_update(
+                session_id,
+                json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "Approved and executed." }
+                }),
+            );
+        } else {
+            send_session_update(
+                session_id,
+                json!({
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "call-perm-1",
+                    "status": "failed"
+                }),
+            );
+            send_session_update(
+                session_id,
+                json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "Permission denied." }
+                }),
+            );
+        }
+
+        send_result(req_id, json!({ "stopReason": "end_turn" }));
+        return;
+    }
+
+    if prompt_text.contains("trigger_slow") {
+        for idx in 0..20 {
+            if let Ok(msg) = rx.try_recv()
+                && msg.get("method").and_then(Value::as_str) == Some("session/cancel")
+            {
+                send_result(req_id, json!({ "stopReason": "cancelled" }));
+                return;
+            }
+            send_session_update(
+                session_id,
+                json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": format!("chunk-{idx} ") }
+                }),
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+        send_result(req_id, json!({ "stopReason": "end_turn" }));
+        return;
+    }
+
+    // Default happy-path streaming response with thought, text, tool call, plan, and usage.
+    send_session_update(
+        session_id,
+        json!({
+            "sessionUpdate": "agent_thought_chunk",
+            "content": { "type": "text", "text": "Analyzing request..." }
+        }),
+    );
+    send_session_update(
+        session_id,
+        json!({
+            "sessionUpdate": "plan",
+            "entries": [
+                { "content": "Inspect prompt", "priority": "high", "status": "completed" },
+                { "content": "Reply cleanly", "priority": "medium", "status": "in_progress" }
+            ]
+        }),
+    );
+    send_session_update(
+        session_id,
+        json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call-read-1",
+            "title": "Read README.md",
+            "kind": "read",
+            "status": "pending",
+            "rawInput": { "path": "README.md" }
+        }),
+    );
+    send_session_update(
+        session_id,
+        json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call-read-1",
+            "status": "completed",
+            "content": [{ "type": "content", "content": { "type": "text", "text": "# KingsCode" } }],
+            "rawOutput": { "bytes": 11 }
+        }),
+    );
+    send_session_update(
+        session_id,
+        json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": { "type": "text", "text": "Hello from " }
+        }),
+    );
+    send_session_update(
+        session_id,
+        json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": { "type": "text", "text": "fake-acp-agent!" }
+        }),
+    );
+    send_session_update(
+        session_id,
+        json!({
+            "sessionUpdate": "usage_update",
+            "used": 1200,
+            "size": 200000,
+            "cost": { "amount": 0.0021, "currency": "USD" }
+        }),
+    );
+    send_result(req_id, json!({ "stopReason": "end_turn" }));
+}
+
+fn main() {
+    let (tx, rx) = mpsc::channel::<Value>();
+    thread::spawn(move || {
+        let stdin = io::stdin();
+        for line_res in stdin.lock().lines() {
+            let Ok(line) = line_res else {
+                break;
+            };
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
+                && tx.send(parsed).is_err()
+            {
+                break;
+            }
+        }
+    });
+
+    let auth_required_mode =
+        std::env::var("FAKE_ACP_MODE").ok().as_deref() == Some("auth_required");
+    let has_flag = |flag: &str| std::env::args().any(|arg| arg == flag);
+    let is_signed_out = has_flag("--signed-out");
+    let uses_legacy_models = has_flag("--legacy-models");
+    let mut settings = FakeSettings {
+        model: "default".to_string(),
+        effort: "medium".to_string(),
+        received: Vec::new(),
+    };
+    let mut next_agent_req_id: u64 = 0;
+
+    while let Ok(msg) = rx.recv() {
+        let Some(method) = msg.get("method").and_then(Value::as_str) else {
+            continue;
+        };
+        let req_id = match msg.get("id") {
+            Some(id) => id.clone(),
+            None => continue,
+        };
+        let params = match msg.get("params") {
+            Some(p) => p.clone(),
+            None => Value::Null,
+        };
+
+        match method {
+            "initialize" => {
+                if auth_required_mode {
+                    send_error(&req_id, -32000, "Authentication required");
+                    continue;
+                }
+                let mut auth_capabilities = json!({ "logout": {} });
+                if !is_signed_out && let Some(map) = auth_capabilities.as_object_mut() {
+                    map.insert("status".to_string(), json!({}));
+                }
+                send_result(
+                    &req_id,
+                    json!({
+                        "protocolVersion": 1,
+                        "agentInfo": { "name": "fake-acp-agent", "version": "9.9.9" },
+                        "agentCapabilities": {
+                            "loadSession": true,
+                            "promptCapabilities": { "embeddedContext": true },
+                            "auth": auth_capabilities,
+                            "sessionCapabilities": { "close": {} }
+                        },
+                        "authMethods": [
+                            {
+                                "id": "fake-login",
+                                "name": "Fake Login",
+                                "description": "Sign in to the fake agent",
+                                "type": "terminal",
+                                "args": ["--ignored"],
+                                "_meta": { "terminal-auth": {
+                                    "command": "/bin/sh",
+                                    "args": ["-c", LOGIN_SCRIPT],
+                                    "label": "Fake Login"
+                                } }
+                            },
+                            {
+                                "id": "fake-console-login",
+                                "name": "Console Login",
+                                "type": "terminal",
+                                "args": ["--console"]
+                            },
+                            { "id": "fake-api-key", "name": "API key" }
+                        ]
+                    }),
+                );
+            }
+            "auth/status" => {
+                // A request from the agent mid-handshake must be refused, not ignored.
+                write_frame(&json!({
+                    "jsonrpc": "2.0",
+                    "id": "status-req",
+                    "method": "session/request_permission",
+                    "params": {}
+                }));
+                let (response, _) = wait_for_response_or_cancel(&rx, "status-req");
+                if response.is_some_and(|reply| {
+                    reply.pointer("/error/code").and_then(Value::as_i64) == Some(-32601)
+                }) {
+                    send_result(
+                        &req_id,
+                        json!({
+                            "state": "authenticated",
+                            "accounts": [
+                                { "label": "Old Account", "active": false },
+                                {
+                                    "label": "Fake Pro",
+                                    "active": true,
+                                    "email": "dev@example.com",
+                                    "organization": "Fake Org",
+                                    "_meta": { "claudeCode": { "kind": "account", "plan": "pro" } }
+                                }
+                            ]
+                        }),
+                    );
+                } else {
+                    send_error(&req_id, -32603, "permission request was not refused");
+                }
+            }
+            "session/new" => {
+                if is_signed_out {
+                    send_error(&req_id, -32000, "Authentication required");
+                } else if uses_legacy_models {
+                    send_result(
+                        &req_id,
+                        json!({
+                            "sessionId": "fake-session-1",
+                            "models": {
+                                "currentModelId": "small",
+                                "availableModels": [
+                                    { "modelId": "small", "name": "Small" },
+                                    { "modelId": "large", "name": "Large" }
+                                ]
+                            }
+                        }),
+                    );
+                } else {
+                    send_result(
+                        &req_id,
+                        json!({
+                            "sessionId": "fake-session-1",
+                            "configOptions": settings.config_options()
+                        }),
+                    );
+                }
+            }
+            "session/set_config_option" => {
+                record_early_messages(&rx, &mut settings);
+                let config_id = string_param(&params, "configId");
+                let value = string_param(&params, "value");
+                settings.received.push(format!("{config_id}={value}"));
+                match (config_id, value) {
+                    (_, "stall") => {}
+                    (_, "rejected") => send_error(&req_id, -32602, "Value rejected"),
+                    _ => {
+                        if config_id == "model" {
+                            settings.model = value.to_string();
+                        } else if config_id == "effort" {
+                            settings.effort = value.to_string();
+                        }
+                        send_result(
+                            &req_id,
+                            json!({ "configOptions": settings.config_options() }),
+                        );
+                    }
+                }
+            }
+            "session/set_model" => {
+                record_early_messages(&rx, &mut settings);
+                let model = string_param(&params, "modelId");
+                settings.received.push(format!("set_model={model}"));
+                send_result(&req_id, json!({}));
+            }
+            "session/close" | "auth/logout" => {
+                send_result(&req_id, json!({}));
+            }
+            "session/load" => {
+                let session_id = match params.get("sessionId").and_then(Value::as_str) {
+                    Some(sid) => sid,
+                    None => "fake-session-1",
+                };
+                // Emit historical replay updates prior to returning the session/load result.
+                send_session_update(
+                    session_id,
+                    json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": "Historical message replayed on load" }
+                    }),
+                );
+                send_result(&req_id, json!({ "sessionId": session_id }));
+            }
+            "session/prompt" => {
+                handle_prompt(&req_id, &params, &rx, &mut next_agent_req_id, &mut settings);
+            }
+            _ => {
+                send_error(&req_id, -32601, "Method not found");
+            }
+        }
+    }
+}

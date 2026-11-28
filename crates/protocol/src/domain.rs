@@ -1,0 +1,285 @@
+//! Core domain structs and enums matching the SQLite persistence schema
+//! and environment-health models.
+
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+
+/// How a thread checks out or edits its project repository.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceMode {
+    Local,
+    Worktree,
+}
+
+/// Backing agent adapter implementation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderKind {
+    Acp,
+    ClaudeCode,
+}
+
+/// Lifecycle state of an orchestration thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadStatus {
+    Idle,
+    SetupRunning,
+    SetupFailed,
+    Running,
+    WaitingApproval,
+    WorktreeMissing,
+    Error,
+}
+
+/// Lifecycle state of a single prompt turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnStatus {
+    Running,
+    Completed,
+    Interrupted,
+    Failed,
+    Superseded,
+}
+
+/// Lifecycle state of an interactive permission request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalStatus {
+    Pending,
+    Approved,
+    Denied,
+    Cancelled,
+    Expired,
+}
+
+/// User decision submitted for a pending tool permission approval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalDecision {
+    AllowOnce,
+    AllowProject,
+    Deny,
+}
+
+/// Registered workspace project.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct Project {
+    pub id: String,
+    pub name: String,
+    pub root_path: String,
+    pub default_branch: String,
+    pub setup_script: Option<String>,
+    #[ts(type = "number")]
+    pub created_at_ms: i64,
+    #[ts(type = "number")]
+    pub updated_at_ms: i64,
+}
+
+/// Conversation thread scoped to a project and agent provider.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct Thread {
+    pub id: String,
+    pub project_id: String,
+    pub title: String,
+    pub provider: ProviderKind,
+    pub provider_agent_id: String,
+    pub model: Option<String>,
+    pub provider_session_id: Option<String>,
+    pub workspace_mode: WorkspaceMode,
+    pub branch: Option<String>,
+    pub base_ref: Option<String>,
+    pub worktree_path: Option<String>,
+    pub status: ThreadStatus,
+    pub archived: bool,
+    #[ts(type = "number")]
+    pub last_seq: i64,
+    #[ts(type = "number")]
+    pub created_at_ms: i64,
+    #[ts(type = "number")]
+    pub updated_at_ms: i64,
+}
+
+/// Individual prompt turn executed within a thread.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct Turn {
+    pub id: String,
+    pub thread_id: String,
+    #[ts(type = "number")]
+    pub turn_index: i64,
+    pub status: TurnStatus,
+    pub head_sha: Option<String>,
+    pub pre_turn_commit_sha: Option<String>,
+    pub pre_turn_index_sha: Option<String>,
+    pub pre_turn_ref: Option<String>,
+    pub post_turn_commit_sha: Option<String>,
+    pub post_turn_ref: Option<String>,
+    #[ts(type = "number | null")]
+    pub input_tokens: Option<i64>,
+    #[ts(type = "number | null")]
+    pub output_tokens: Option<i64>,
+    #[ts(type = "number | null")]
+    pub context_used_tokens: Option<i64>,
+    #[ts(type = "number | null")]
+    pub context_window_tokens: Option<i64>,
+    pub cost_usd: Option<f64>,
+    #[ts(type = "number")]
+    pub started_at_ms: i64,
+    #[ts(type = "number | null")]
+    pub finished_at_ms: Option<i64>,
+}
+
+/// Persisted interactive tool approval request.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingApproval {
+    pub id: String,
+    pub thread_id: String,
+    pub turn_id: Option<String>,
+    pub tool_name: String,
+    pub summary: String,
+    pub payload: serde_json::Value,
+    pub status: ApprovalStatus,
+    #[ts(type = "number")]
+    pub created_at_ms: i64,
+    #[ts(type = "number | null")]
+    pub resolved_at_ms: Option<i64>,
+}
+
+/// Reference to a user attachment sent with a prompt turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentRef {
+    pub id: String,
+    pub name: String,
+    pub mime_type: String,
+    #[ts(type = "number")]
+    pub size_bytes: u64,
+    pub path: Option<String>,
+}
+
+/// Agent plan step status emitted by ACP `plan` updates.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanEntry {
+    pub content: String,
+    pub priority: Option<String>,
+    pub status: String,
+}
+
+/// Partially accumulated ephemeral message/thinking buffer for an active turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct InFlightMessage {
+    pub turn_id: String,
+    pub message_id: String,
+    pub kind: String,
+    #[ts(type = "number")]
+    pub content_index: u32,
+    pub text: String,
+}
+
+/// In-flight streaming state returned on `thread.subscribe` for mid-turn reconnects.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct InFlightSnapshot {
+    pub messages: Vec<InFlightMessage>,
+    pub pending_approvals: Vec<PendingApproval>,
+}
+
+/// Daemon metadata returned by `system.info`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemInfo {
+    pub environment_id: String,
+    pub app_name: String,
+    pub version: String,
+    pub os: String,
+    pub arch: String,
+    pub protocol_version: u32,
+    pub data_dir: String,
+}
+
+/// Discovery status of an individual CLI binary probed by `crates/env`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolProbeStatus {
+    pub name: String,
+    pub command: String,
+    pub found: bool,
+    pub path: Option<String>,
+    pub version: Option<String>,
+    pub meets_minimum: bool,
+    pub error: Option<String>,
+}
+
+/// Configured ACP agent definition and availability probe.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpAgentConfig {
+    pub id: String,
+    pub display_name: String,
+    pub command: String,
+    pub args: Vec<String>,
+    pub default_model: Option<String>,
+    pub enabled: bool,
+}
+
+/// Combined login-shell resolution and tool availability snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvHealth {
+    pub login_shell: String,
+    pub from_cache: bool,
+    #[ts(type = "number | null")]
+    pub refreshed_at_ms: Option<i64>,
+    pub git: ToolProbeStatus,
+    pub claude: ToolProbeStatus,
+    pub gh: ToolProbeStatus,
+    pub node: ToolProbeStatus,
+    pub acp_agents: Vec<ToolProbeStatus>,
+    pub configured_agents: Vec<AcpAgentConfig>,
+    pub anthropic_api_key_set: bool,
+    pub warnings: Vec<String>,
+}
+
+/// User-configurable daemon application settings persisted in SQLite.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct AppSettings {
+    pub default_agent_id: String,
+    pub worktrees_dir: Option<String>,
+    pub acp_agents: Vec<AcpAgentConfig>,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            default_agent_id: "opencode".to_string(),
+            worktrees_dir: None,
+            acp_agents: vec![
+                AcpAgentConfig {
+                    id: "opencode".to_string(),
+                    display_name: "OpenCode (ACP)".to_string(),
+                    command: "opencode".to_string(),
+                    args: vec!["acp".to_string()],
+                    default_model: Some("opencode-acp".to_string()),
+                    enabled: true,
+                },
+                AcpAgentConfig {
+                    id: "claude-agent-acp".to_string(),
+                    display_name: "Claude Code (ACP)".to_string(),
+                    command: "claude-agent-acp".to_string(),
+                    args: Vec::new(),
+                    default_model: Some("claude-sonnet-4-5".to_string()),
+                    enabled: true,
+                },
+            ],
+        }
+    }
+}

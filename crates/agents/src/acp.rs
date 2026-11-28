@@ -1,0 +1,1693 @@
+//! Non-blocking ACP Session Actor implementing JSON-RPC 2.0 over NDJSON stdio.
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use futures_util::StreamExt;
+use kingscode_core::CoreStore;
+use kingscode_protocol::{
+    AgentConfigOption, AgentConfigValue, ApprovalDecision, ApprovalStatus, AttachmentRef,
+    DurableEvent, EphemeralDelta, PlanEntry, ThreadStatus, TurnStatus,
+};
+use parking_lot::Mutex;
+use serde_json::{Value, json};
+use tokio::io::AsyncWriteExt;
+use tokio::process::{Child, Command};
+use tokio::sync::{mpsc, oneshot};
+use tokio::time::Instant;
+use tokio_util::codec::{FramedRead, LinesCodec};
+use tracing::{debug, warn};
+use uuid::Uuid;
+
+use crate::probe::{SessionConfig, parse_config_options, parse_session_config};
+use crate::process::{capture_leader_start_time, escalate_and_reap, truncate_to_tail};
+
+const MAX_NDJSON_LINE_BYTES: usize = 16 * 1024 * 1024;
+const STDERR_TAIL_MAX_BYTES: usize = 8 * 1024;
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+const INTERRUPT_GRACE: Duration = Duration::from_secs(2);
+
+/// Commands dispatched to a thread's single Session Actor.
+pub enum SessionCommand {
+    SendPrompt {
+        turn_id: String,
+        text: String,
+        attachments: Vec<AttachmentRef>,
+        model: Option<String>,
+        config_values: Vec<AgentConfigValue>,
+    },
+    Interrupt,
+    RespondPermission {
+        approval_id: String,
+        decision: ApprovalDecision,
+    },
+    Shutdown {
+        reply: oneshot::Sender<()>,
+    },
+}
+
+/// Configuration for spawning an ACP agent subprocess for a thread.
+#[derive(Debug, Clone)]
+pub struct AcpLaunchConfig {
+    pub thread_id: String,
+    pub provider_agent_id: String,
+    pub existing_session_id: Option<String>,
+    pub cwd: PathBuf,
+    pub command: String,
+    pub args: Vec<String>,
+    pub env: std::collections::BTreeMap<String, String>,
+}
+
+enum OutgoingRpcKind {
+    Initialize,
+    SessionNew,
+    SessionLoad {
+        session_id: String,
+    },
+    SessionResume {
+        session_id: String,
+    },
+    SessionPrompt {
+        turn_id: String,
+    },
+    /// `session/set_config_option` or legacy `session/set_model` sent ahead of a prompt.
+    SetSessionSetting {
+        turn_id: String,
+        config_id: String,
+        value: String,
+    },
+}
+
+struct PendingPermissionEntry {
+    jsonrpc_id: Value,
+    turn_id: Option<String>,
+    allow_option_id: String,
+    reject_option_id: String,
+}
+
+struct ActiveTurnState {
+    turn_id: String,
+    message_id: String,
+    message_buf: String,
+    message_offset: u64,
+    thinking_id: String,
+    thinking_buf: String,
+    thinking_offset: u64,
+    content_index: u32,
+    tool_calls: HashMap<String, String>,
+    last_context_used: Option<i64>,
+    last_context_size: Option<i64>,
+    last_cost_usd: Option<f64>,
+}
+
+impl ActiveTurnState {
+    fn new(turn_id: String) -> Self {
+        Self {
+            turn_id,
+            message_id: Uuid::new_v4().to_string(),
+            message_buf: String::new(),
+            message_offset: 0,
+            thinking_id: Uuid::new_v4().to_string(),
+            thinking_buf: String::new(),
+            thinking_offset: 0,
+            content_index: 0,
+            tool_calls: HashMap::new(),
+            last_context_used: None,
+            last_context_size: None,
+            last_cost_usd: None,
+        }
+    }
+}
+
+/// A spawned ACP agent with its NDJSON pipes and tracked process group.
+pub(crate) struct RunningProcess {
+    child: Child,
+    pgid: i64,
+    leader_pid: u32,
+    process_row_id: String,
+    pub(crate) stdin_tx: Option<mpsc::Sender<String>>,
+    pub(crate) stdout_rx: mpsc::Receiver<Result<String, String>>,
+    pub(crate) stderr_tail: Arc<Mutex<String>>,
+}
+
+impl RunningProcess {
+    /// Closes stdin, waits for a clean exit, then escalates signals. Returns the exit code.
+    pub(crate) async fn terminate(&mut self, store: &CoreStore) -> Option<i32> {
+        // Close stdin so clean agents exit on EOF before escalating signals.
+        self.stdin_tx = None;
+
+        match tokio::time::timeout(SHUTDOWN_GRACE, self.child.wait()).await {
+            Ok(Ok(status)) => {
+                let _ = store.unregister_process(&self.process_row_id).await;
+                status.code()
+            }
+            _ => {
+                escalate_and_reap(
+                    &mut self.child,
+                    self.pgid,
+                    self.leader_pid,
+                    store,
+                    &self.process_row_id,
+                )
+                .await
+            }
+        }
+    }
+}
+
+/// `initialize` params KingsCode sends to every ACP agent. The terminal-auth
+/// capabilities make agents advertise their sign-in commands.
+pub(crate) fn initialize_params() -> Value {
+    json!({
+        "protocolVersion": 1,
+        "clientCapabilities": {
+            "auth": { "terminal": true },
+            "_meta": { "terminal-auth": true }
+        },
+        "clientInfo": {
+            "name": "KingsCode",
+            "version": "0.1.0"
+        }
+    })
+}
+
+fn now_epoch_ms() -> i64 {
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(dur) => match i64::try_from(dur.as_millis()) {
+            Ok(ms) => ms,
+            Err(_) => i64::MAX,
+        },
+        Err(_) => 0,
+    }
+}
+
+fn jsonrpc_id_key(id: &Value) -> Option<String> {
+    if let Some(s) = id.as_str() {
+        return Some(format!("s:{s}"));
+    }
+    if let Some(n) = id.as_i64() {
+        return Some(format!("n:{n}"));
+    }
+    if let Some(u) = id.as_u64() {
+        return Some(format!("n:{u}"));
+    }
+    None
+}
+
+fn format_prompt_with_attachments(text: &str, attachments: &[AttachmentRef]) -> String {
+    if attachments.is_empty() {
+        return text.to_string();
+    }
+    let mut out = text.to_string();
+    out.push_str("\n\nAttached files:\n");
+    for att in attachments {
+        match &att.path {
+            Some(path) => out.push_str(&format!("- {} ({})\n", att.name, path)),
+            None => out.push_str(&format!("- {} ({})\n", att.name, att.mime_type)),
+        }
+    }
+    out
+}
+
+fn extract_chunk_text(update: &Value) -> Option<String> {
+    let Some(content) = update.get("content") else {
+        return None;
+    };
+    if content.get("type").and_then(Value::as_str) == Some("text")
+        && let Some(text) = content.get("text").and_then(Value::as_str)
+    {
+        return Some(text.to_string());
+    }
+    if let Some(text) = content.as_str() {
+        return Some(text.to_string());
+    }
+    None
+}
+
+fn extract_tool_output_text(update: &Value) -> Option<String> {
+    let mut collected = String::new();
+    if let Some(items) = update.get("content").and_then(Value::as_array) {
+        for item in items {
+            if let Some(text) = item
+                .pointer("/content/text")
+                .and_then(Value::as_str)
+                .or_else(|| item.get("text").and_then(Value::as_str))
+            {
+                collected.push_str(text);
+            }
+        }
+    }
+    if !collected.is_empty() {
+        return Some(collected);
+    }
+    update
+        .get("rawOutput")
+        .and_then(|v| serde_json::to_string_pretty(v).ok())
+}
+
+fn pick_permission_options(params: &Value) -> (String, String) {
+    let mut allow_id = "allow_once".to_string();
+    let mut reject_id = "reject_once".to_string();
+    let mut found_allow = false;
+    let mut found_reject = false;
+
+    if let Some(options) = params.get("options").and_then(Value::as_array) {
+        for opt in options {
+            let Some(option_id) = opt.get("optionId").and_then(Value::as_str) else {
+                continue;
+            };
+            let kind = match opt.get("kind").and_then(Value::as_str) {
+                Some(k) => k,
+                None => "",
+            };
+            if !found_allow && kind == "allow_once" {
+                allow_id = option_id.to_string();
+                found_allow = true;
+            } else if !found_reject && kind == "reject_once" {
+                reject_id = option_id.to_string();
+                found_reject = true;
+            }
+        }
+    }
+    (allow_id, reject_id)
+}
+
+pub(crate) async fn spawn_acp_process(
+    command: &str,
+    args: &[String],
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    thread_id: Option<&str>,
+    store: &CoreStore,
+) -> Result<RunningProcess, String> {
+    let mut cmd = Command::new(command);
+    cmd.args(args)
+        .current_dir(cwd)
+        .env_clear()
+        .envs(env)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    #[cfg(unix)]
+    cmd.process_group(0);
+
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            return Err(format!("failed to spawn ACP agent '{command}': {err}"));
+        }
+    };
+
+    let leader_pid = match child.id() {
+        Some(pid) => pid,
+        None => 0,
+    };
+    let pgid = i64::from(leader_pid);
+    let leader_start_time = capture_leader_start_time(leader_pid);
+    let process_row_id = match store
+        .register_process(
+            thread_id,
+            "agent",
+            pgid,
+            i64::from(leader_pid),
+            leader_start_time,
+        )
+        .await
+    {
+        Ok(id) => id,
+        Err(err) => {
+            warn!(error = %err, "failed to register agent process in SQLite");
+            String::new()
+        }
+    };
+
+    let (stdin_tx, mut stdin_rx) = mpsc::channel::<String>(256);
+    if let Some(mut stdin) = child.stdin.take() {
+        tokio::spawn(async move {
+            while let Some(line) = stdin_rx.recv().await {
+                if stdin.write_all(line.as_bytes()).await.is_err() {
+                    break;
+                }
+                if stdin.write_all(b"\n").await.is_err() {
+                    break;
+                }
+                if stdin.flush().await.is_err() {
+                    break;
+                }
+            }
+            let _ = stdin.shutdown().await;
+        });
+    }
+
+    let (stdout_tx, stdout_rx) = mpsc::channel::<Result<String, String>>(512);
+    if let Some(stdout) = child.stdout.take() {
+        tokio::spawn(async move {
+            let mut reader = FramedRead::new(
+                stdout,
+                LinesCodec::new_with_max_length(MAX_NDJSON_LINE_BYTES),
+            );
+            while let Some(item) = reader.next().await {
+                match item {
+                    Ok(line) => {
+                        if stdout_tx.send(Ok(line)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        let _ = stdout_tx
+                            .send(Err(format!("NDJSON stdout framing error: {err}")))
+                            .await;
+                        break;
+                    }
+                }
+            }
+        });
+    }
+
+    let stderr_tail = Arc::new(Mutex::new(String::new()));
+    if let Some(stderr) = child.stderr.take() {
+        let tail_ref = Arc::clone(&stderr_tail);
+        tokio::spawn(async move {
+            let mut reader = FramedRead::new(stderr, LinesCodec::new_with_max_length(64 * 1024));
+            while let Some(item) = reader.next().await {
+                let Ok(line) = item else {
+                    break;
+                };
+                let mut guard = tail_ref.lock();
+                if !guard.is_empty() {
+                    guard.push('\n');
+                }
+                guard.push_str(&line);
+                truncate_to_tail(&mut guard, STDERR_TAIL_MAX_BYTES);
+            }
+        });
+    }
+
+    Ok(RunningProcess {
+        child,
+        pgid,
+        leader_pid,
+        process_row_id,
+        stdin_tx: Some(stdin_tx),
+        stdout_rx,
+        stderr_tail,
+    })
+}
+
+/// Spawns a non-blocking ACP Session Actor for a thread.
+pub fn spawn_acp_session_actor(
+    config: AcpLaunchConfig,
+    store: CoreStore,
+    active_turns: Arc<AtomicUsize>,
+    active_turns_hook: Option<Arc<dyn Fn(usize) + Send + Sync>>,
+) -> mpsc::Sender<SessionCommand> {
+    let (cmd_tx, cmd_rx) = mpsc::channel::<SessionCommand>(64);
+    tokio::spawn(async move {
+        let actor = AcpActor {
+            config,
+            store,
+            active_turns,
+            active_turns_hook,
+            process: None,
+            acp_session_id: None,
+            supports_load: false,
+            supports_resume: false,
+            is_replaying_load: false,
+            next_rpc_id: 0,
+            outgoing_requests: HashMap::new(),
+            pending_permissions: HashMap::new(),
+            active_turn: None,
+            queued_prompt: None,
+            interrupt_deadline: None,
+            session_config: SessionConfig::default(),
+        };
+        actor.run(cmd_rx).await;
+    });
+    cmd_tx
+}
+
+/// A model or session config value a turn asks for.
+enum RequestedSetting {
+    Model(String),
+    Config(AgentConfigValue),
+}
+
+/// A prompt waiting for the session to be ready and its settings to be applied.
+struct QueuedPrompt {
+    turn_id: String,
+    text: String,
+    attachments: Vec<AttachmentRef>,
+    pending_settings: VecDeque<RequestedSetting>,
+}
+
+struct AcpActor {
+    config: AcpLaunchConfig,
+    store: CoreStore,
+    active_turns: Arc<AtomicUsize>,
+    active_turns_hook: Option<Arc<dyn Fn(usize) + Send + Sync>>,
+    process: Option<RunningProcess>,
+    acp_session_id: Option<String>,
+    supports_load: bool,
+    supports_resume: bool,
+    is_replaying_load: bool,
+    next_rpc_id: u64,
+    outgoing_requests: HashMap<String, OutgoingRpcKind>,
+    pending_permissions: HashMap<String, PendingPermissionEntry>,
+    active_turn: Option<ActiveTurnState>,
+    queued_prompt: Option<QueuedPrompt>,
+    interrupt_deadline: Option<Instant>,
+    /// Config options of the live ACP session, used to apply only changed values.
+    session_config: SessionConfig,
+}
+
+impl AcpActor {
+    fn notify_active_turns(&self, count: usize) {
+        if let Some(ref hook) = self.active_turns_hook {
+            hook(count);
+        }
+    }
+
+    fn increment_active_turns(&self) {
+        let next = self.active_turns.fetch_add(1, Ordering::SeqCst) + 1;
+        self.notify_active_turns(next);
+    }
+
+    fn decrement_active_turns(&self) {
+        let prev = self.active_turns.fetch_sub(1, Ordering::SeqCst);
+        let next = prev.saturating_sub(1);
+        self.notify_active_turns(next);
+    }
+
+    async fn send_json(&self, value: &Value) -> Result<(), String> {
+        let Some(ref proc_state) = self.process else {
+            return Err("ACP subprocess is not running".to_string());
+        };
+        let Some(ref stdin_tx) = proc_state.stdin_tx else {
+            return Err("ACP stdin pipe is closed".to_string());
+        };
+        let serialized = match serde_json::to_string(value) {
+            Ok(line) => line,
+            Err(err) => return Err(format!("serialize JSON-RPC frame: {err}")),
+        };
+        match stdin_tx.send(serialized).await {
+            Ok(()) => Ok(()),
+            Err(_) => Err("ACP stdin writer task closed".to_string()),
+        }
+    }
+
+    async fn send_request(
+        &mut self,
+        method: &str,
+        params: Value,
+        kind: OutgoingRpcKind,
+    ) -> Result<(), String> {
+        self.next_rpc_id += 1;
+        let id = format!("kc-{}", self.next_rpc_id);
+        self.outgoing_requests.insert(format!("s:{id}"), kind);
+        self.send_json(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        }))
+        .await
+    }
+
+    async fn flush_open_buffers(&self, turn: &mut ActiveTurnState) {
+        if !turn.thinking_buf.is_empty() {
+            let text = std::mem::take(&mut turn.thinking_buf);
+            let thinking_id = std::mem::replace(&mut turn.thinking_id, Uuid::new_v4().to_string());
+            let idx = turn.content_index;
+            turn.content_index += 1;
+            turn.thinking_offset = 0;
+            let _ = self
+                .store
+                .append_durable_event(
+                    &self.config.thread_id,
+                    Some(&turn.turn_id),
+                    DurableEvent::ThinkingCompleted {
+                        thread_id: self.config.thread_id.clone(),
+                        turn_id: turn.turn_id.clone(),
+                        message_id: thinking_id,
+                        content_index: idx,
+                        text,
+                    },
+                )
+                .await;
+        }
+        if !turn.message_buf.is_empty() {
+            let text = std::mem::take(&mut turn.message_buf);
+            let message_id = std::mem::replace(&mut turn.message_id, Uuid::new_v4().to_string());
+            let idx = turn.content_index;
+            turn.content_index += 1;
+            turn.message_offset = 0;
+            let _ = self
+                .store
+                .append_durable_event(
+                    &self.config.thread_id,
+                    Some(&turn.turn_id),
+                    DurableEvent::MessageCompleted {
+                        thread_id: self.config.thread_id.clone(),
+                        turn_id: turn.turn_id.clone(),
+                        message_id,
+                        content_index: idx,
+                        text,
+                    },
+                )
+                .await;
+        }
+    }
+
+    async fn fail_active_turn(&mut self, message: String, auth_required: bool) {
+        self.queued_prompt = None;
+        if let Some(mut turn) = self.active_turn.take() {
+            self.flush_open_buffers(&mut turn).await;
+            let finished_at_ms = now_epoch_ms();
+            let _ = self
+                .store
+                .finish_turn(
+                    &turn.turn_id,
+                    TurnStatus::Failed,
+                    turn.last_context_used,
+                    turn.last_context_size,
+                    turn.last_cost_usd,
+                )
+                .await;
+            let _ = self
+                .store
+                .update_thread_status(
+                    &self.config.thread_id,
+                    ThreadStatus::Error,
+                    Some(message.clone()),
+                )
+                .await;
+            self.decrement_active_turns();
+            let _ = self
+                .store
+                .append_durable_event(
+                    &self.config.thread_id,
+                    Some(&turn.turn_id),
+                    DurableEvent::TurnFailed {
+                        thread_id: self.config.thread_id.clone(),
+                        turn_id: turn.turn_id.clone(),
+                        message,
+                        auth_required,
+                        finished_at_ms,
+                    },
+                )
+                .await;
+        }
+        self.interrupt_deadline = None;
+    }
+
+    async fn interrupt_active_turn(&mut self, reason: &str) {
+        self.queued_prompt = None;
+        if let Some(mut turn) = self.active_turn.take() {
+            self.flush_open_buffers(&mut turn).await;
+            let finished_at_ms = now_epoch_ms();
+            let _ = self
+                .store
+                .finish_turn(
+                    &turn.turn_id,
+                    TurnStatus::Interrupted,
+                    turn.last_context_used,
+                    turn.last_context_size,
+                    turn.last_cost_usd,
+                )
+                .await;
+            let _ = self
+                .store
+                .update_thread_status(&self.config.thread_id, ThreadStatus::Idle, None)
+                .await;
+            self.decrement_active_turns();
+            let _ = self
+                .store
+                .append_durable_event(
+                    &self.config.thread_id,
+                    Some(&turn.turn_id),
+                    DurableEvent::TurnInterrupted {
+                        thread_id: self.config.thread_id.clone(),
+                        turn_id: turn.turn_id.clone(),
+                        reason: reason.to_string(),
+                        finished_at_ms,
+                    },
+                )
+                .await;
+        }
+        self.interrupt_deadline = None;
+    }
+
+    async fn cancel_all_pending_permissions(&mut self) {
+        let entries: Vec<(String, PendingPermissionEntry)> =
+            self.pending_permissions.drain().collect();
+        for (approval_id, entry) in entries {
+            let _ = self
+                .send_json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": entry.jsonrpc_id,
+                    "result": {
+                        "outcome": {
+                            "outcome": "cancelled"
+                        }
+                    }
+                }))
+                .await;
+            let _ = self.store.cancel_pending_approval(&approval_id).await;
+            let _ = self
+                .store
+                .append_durable_event(
+                    &self.config.thread_id,
+                    entry.turn_id.as_deref(),
+                    DurableEvent::PermissionResolved {
+                        thread_id: self.config.thread_id.clone(),
+                        turn_id: entry.turn_id.clone(),
+                        approval_id,
+                        status: ApprovalStatus::Cancelled,
+                        decision: None,
+                    },
+                )
+                .await;
+        }
+    }
+
+    async fn start_or_send_prompt(&mut self, prompt: QueuedPrompt) {
+        self.increment_active_turns();
+        self.active_turn = Some(ActiveTurnState::new(prompt.turn_id.clone()));
+        self.queued_prompt = Some(prompt);
+
+        if self.process.is_some() {
+            self.send_queued_prompt().await;
+            return;
+        }
+
+        match spawn_acp_process(
+            &self.config.command,
+            &self.config.args,
+            &self.config.cwd,
+            &self.config.env,
+            Some(&self.config.thread_id),
+            &self.store,
+        )
+        .await
+        {
+            Ok(proc_state) => {
+                self.process = Some(proc_state);
+                if let Err(err) = self
+                    .send_request(
+                        "initialize",
+                        initialize_params(),
+                        OutgoingRpcKind::Initialize,
+                    )
+                    .await
+                {
+                    self.fail_active_turn(err, false).await;
+                }
+            }
+            Err(err) => {
+                self.fail_active_turn(err, false).await;
+            }
+        }
+    }
+
+    /// Applies the queued prompt's next changed setting, or sends `session/prompt`
+    /// once none are left. Does nothing until the session is ready. Each setting
+    /// request resumes here when the agent answers, because one change (such as the
+    /// model) can alter the other options.
+    async fn send_queued_prompt(&mut self) {
+        let Some(session_id) = self.acp_session_id.clone() else {
+            return;
+        };
+        let Some(mut prompt) = self.queued_prompt.take() else {
+            return;
+        };
+
+        while let Some(setting) = prompt.pending_settings.pop_front() {
+            let Some((config_id, value)) = self.plan_setting_change(&setting) else {
+                continue;
+            };
+            let (method, params) = if self.session_config.uses_legacy_set_model {
+                (
+                    "session/set_model",
+                    json!({ "sessionId": session_id, "modelId": value }),
+                )
+            } else {
+                (
+                    "session/set_config_option",
+                    json!({ "sessionId": session_id, "configId": config_id, "value": value }),
+                )
+            };
+            let kind = OutgoingRpcKind::SetSessionSetting {
+                turn_id: prompt.turn_id.clone(),
+                config_id,
+                value,
+            };
+            self.queued_prompt = Some(prompt);
+            if let Err(err) = self.send_request(method, params, kind).await {
+                self.fail_active_turn(err, false).await;
+            }
+            return;
+        }
+
+        let prompt_text = format_prompt_with_attachments(&prompt.text, &prompt.attachments);
+        if let Err(err) = self
+            .send_request(
+                "session/prompt",
+                json!({
+                    "sessionId": session_id,
+                    "prompt": [{ "type": "text", "text": prompt_text }]
+                }),
+                OutgoingRpcKind::SessionPrompt {
+                    turn_id: prompt.turn_id,
+                },
+            )
+            .await
+        {
+            self.fail_active_turn(err, false).await;
+        }
+    }
+
+    /// Returns the `(config_id, value)` to send, or `None` when the session lacks
+    /// the option, already has the value, or does not offer it as a choice.
+    fn plan_setting_change(&self, setting: &RequestedSetting) -> Option<(String, String)> {
+        let (option, value) = match setting {
+            RequestedSetting::Model(model) => (
+                self.session_config
+                    .options
+                    .iter()
+                    .find(|option| option.category.as_deref() == Some("model")),
+                model,
+            ),
+            RequestedSetting::Config(requested) => (
+                self.session_config.options.iter().find(|option| {
+                    // Legacy agents only expose the synthetic model option.
+                    !self.session_config.uses_legacy_set_model && option.id == requested.config_id
+                }),
+                &requested.value,
+            ),
+        };
+        let Some(option) = option else {
+            debug!(
+                thread_id = %self.config.thread_id,
+                value = %value,
+                "ACP session has no matching config option; skipping"
+            );
+            return None;
+        };
+        if option.current_value.as_deref() == Some(value.as_str()) {
+            return None;
+        }
+        if !option.choices.iter().any(|choice| &choice.value == value) {
+            warn!(
+                thread_id = %self.config.thread_id,
+                config_id = %option.id,
+                value = %value,
+                "ignoring value the ACP agent does not offer"
+            );
+            return None;
+        }
+        Some((option.id.clone(), value.clone()))
+    }
+
+    fn record_applied_setting(&mut self, config_id: &str, value: String, result: &Value) {
+        if let Some(items) = result.get("configOptions").and_then(Value::as_array) {
+            self.session_config.options = parse_config_options(items);
+            return;
+        }
+        if let Some(option) = self
+            .session_config
+            .options
+            .iter_mut()
+            .find(|option: &&mut AgentConfigOption| option.id == config_id)
+        {
+            option.current_value = Some(value);
+        }
+    }
+
+    /// Resumes the queued prompt if the setting response belongs to it (the turn
+    /// may have been interrupted while the request was outstanding).
+    async fn continue_queued_prompt(&mut self, turn_id: &str) {
+        if self
+            .queued_prompt
+            .as_ref()
+            .is_some_and(|prompt| prompt.turn_id == turn_id)
+        {
+            self.send_queued_prompt().await;
+        }
+    }
+
+    async fn handle_stdout_line(&mut self, line: &str) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let value: Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(err) => {
+                debug!(
+                    thread_id = %self.config.thread_id,
+                    error = %err,
+                    "skipping malformed ACP NDJSON line"
+                );
+                return;
+            }
+        };
+
+        let has_id = value.get("id").is_some_and(|v| !v.is_null());
+        let has_method = value.get("method").and_then(Value::as_str).is_some();
+
+        if has_id && has_method {
+            self.handle_agent_request(&value).await;
+            return;
+        }
+
+        if has_method {
+            self.handle_agent_notification(&value).await;
+            return;
+        }
+
+        if has_id {
+            self.handle_agent_response(&value).await;
+        }
+    }
+
+    async fn handle_agent_request(&mut self, msg: &Value) {
+        let Some(req_id) = msg.get("id").cloned() else {
+            return;
+        };
+        let Some(method) = msg.get("method").and_then(Value::as_str) else {
+            return;
+        };
+        let params = match msg.get("params") {
+            Some(p) => p,
+            None => &Value::Null,
+        };
+
+        if method == "session/request_permission" {
+            let tool_call = params.get("toolCall");
+            let tool_name = match tool_call
+                .and_then(|tc| tc.get("kind").or_else(|| tc.get("title")))
+                .and_then(Value::as_str)
+            {
+                Some(name) => name,
+                None => "tool",
+            };
+            let summary = match tool_call
+                .and_then(|tc| tc.get("title"))
+                .and_then(Value::as_str)
+            {
+                Some(title) => title,
+                None => "Approve tool execution",
+            };
+            let (allow_option_id, reject_option_id) = pick_permission_options(params);
+            let turn_id = self.active_turn.as_ref().map(|t| t.turn_id.clone());
+
+            match self
+                .store
+                .insert_pending_approval(
+                    &self.config.thread_id,
+                    turn_id.as_deref(),
+                    tool_name,
+                    summary,
+                    params.clone(),
+                )
+                .await
+            {
+                Ok(approval) => {
+                    self.pending_permissions.insert(
+                        approval.id.clone(),
+                        PendingPermissionEntry {
+                            jsonrpc_id: req_id,
+                            turn_id: turn_id.clone(),
+                            allow_option_id,
+                            reject_option_id,
+                        },
+                    );
+                    let _ = self
+                        .store
+                        .update_thread_status(
+                            &self.config.thread_id,
+                            ThreadStatus::WaitingApproval,
+                            None,
+                        )
+                        .await;
+                    let _ = self
+                        .store
+                        .append_durable_event(
+                            &self.config.thread_id,
+                            turn_id.as_deref(),
+                            DurableEvent::PermissionRequested {
+                                thread_id: self.config.thread_id.clone(),
+                                turn_id: turn_id.clone(),
+                                approval_id: approval.id,
+                                tool_name: approval.tool_name,
+                                summary: approval.summary,
+                                payload: approval.payload,
+                            },
+                        )
+                        .await;
+                }
+                Err(err) => {
+                    warn!(error = %err, "failed to persist pending approval; rejecting");
+                    let _ = self
+                        .send_json(&json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": {
+                                "outcome": {
+                                    "outcome": "selected",
+                                    "optionId": reject_option_id
+                                }
+                            }
+                        }))
+                        .await;
+                }
+            }
+            return;
+        }
+
+        // Answer all unknown agent->client JSON-RPC requests cleanly so the agent never deadlocks.
+        let _ = self
+            .send_json(&json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {
+                    "code": -32601,
+                    "message": format!("Method '{method}' is not implemented by KingsCode")
+                }
+            }))
+            .await;
+    }
+
+    async fn handle_agent_notification(&mut self, msg: &Value) {
+        if msg.get("method").and_then(Value::as_str) != Some("session/update") {
+            debug!(method = ?msg.get("method"), "ignoring unknown ACP notification");
+            return;
+        }
+        // Tracked even between turns or during load replay so later diffs stay accurate.
+        if msg
+            .pointer("/params/update/sessionUpdate")
+            .and_then(Value::as_str)
+            == Some("config_option_update")
+        {
+            if let Some(items) = msg
+                .pointer("/params/update/configOptions")
+                .and_then(Value::as_array)
+            {
+                self.session_config = SessionConfig {
+                    options: parse_config_options(items),
+                    uses_legacy_set_model: false,
+                };
+            }
+            return;
+        }
+        if self.is_replaying_load {
+            debug!(thread_id = %self.config.thread_id, "suppressing replayed session/load update");
+            return;
+        }
+
+        let Some(update) = msg.pointer("/params/update") else {
+            return;
+        };
+        let Some(kind) = update.get("sessionUpdate").and_then(Value::as_str) else {
+            return;
+        };
+
+        let Some(mut turn) = self.active_turn.take() else {
+            debug!(kind = %kind, "ignoring session/update outside active turn");
+            return;
+        };
+
+        match kind {
+            "agent_message_chunk" => {
+                if let Some(chunk) = extract_chunk_text(update) {
+                    if !turn.thinking_buf.is_empty() {
+                        let text = std::mem::take(&mut turn.thinking_buf);
+                        let thinking_id =
+                            std::mem::replace(&mut turn.thinking_id, Uuid::new_v4().to_string());
+                        let idx = turn.content_index;
+                        turn.content_index += 1;
+                        turn.thinking_offset = 0;
+                        let _ = self
+                            .store
+                            .append_durable_event(
+                                &self.config.thread_id,
+                                Some(&turn.turn_id),
+                                DurableEvent::ThinkingCompleted {
+                                    thread_id: self.config.thread_id.clone(),
+                                    turn_id: turn.turn_id.clone(),
+                                    message_id: thinking_id,
+                                    content_index: idx,
+                                    text,
+                                },
+                            )
+                            .await;
+                    }
+                    let offset = turn.message_offset;
+                    let chunk_len = match u64::try_from(chunk.len()) {
+                        Ok(len) => len,
+                        Err(_) => 0,
+                    };
+                    turn.message_offset += chunk_len;
+                    turn.message_buf.push_str(&chunk);
+                    self.store.publish_ephemeral_delta(
+                        &self.config.thread_id,
+                        EphemeralDelta::TextDelta {
+                            thread_id: self.config.thread_id.clone(),
+                            turn_id: turn.turn_id.clone(),
+                            message_id: turn.message_id.clone(),
+                            content_index: turn.content_index,
+                            offset,
+                            text: chunk,
+                        },
+                    );
+                }
+            }
+            "agent_thought_chunk" => {
+                if let Some(chunk) = extract_chunk_text(update) {
+                    let offset = turn.thinking_offset;
+                    let chunk_len = match u64::try_from(chunk.len()) {
+                        Ok(len) => len,
+                        Err(_) => 0,
+                    };
+                    turn.thinking_offset += chunk_len;
+                    turn.thinking_buf.push_str(&chunk);
+                    self.store.publish_ephemeral_delta(
+                        &self.config.thread_id,
+                        EphemeralDelta::ThinkingDelta {
+                            thread_id: self.config.thread_id.clone(),
+                            turn_id: turn.turn_id.clone(),
+                            message_id: turn.thinking_id.clone(),
+                            content_index: turn.content_index,
+                            offset,
+                            text: chunk,
+                        },
+                    );
+                }
+            }
+            "tool_call" => {
+                self.flush_open_buffers(&mut turn).await;
+                let call_id = match update.get("toolCallId").and_then(Value::as_str) {
+                    Some(id) => id.to_string(),
+                    None => Uuid::new_v4().to_string(),
+                };
+                let title = match update.get("title").and_then(Value::as_str) {
+                    Some(t) => t.to_string(),
+                    None => "Tool call".to_string(),
+                };
+                let tool_kind = match update.get("kind").and_then(Value::as_str) {
+                    Some(k) => k.to_string(),
+                    None => "other".to_string(),
+                };
+                let raw_input = match update.get("rawInput") {
+                    Some(v) => v.clone(),
+                    None => json!({}),
+                };
+                turn.tool_calls.insert(call_id.clone(), title.clone());
+                let _ = self
+                    .store
+                    .append_durable_event(
+                        &self.config.thread_id,
+                        Some(&turn.turn_id),
+                        DurableEvent::ToolCallStarted {
+                            thread_id: self.config.thread_id.clone(),
+                            turn_id: turn.turn_id.clone(),
+                            call_id,
+                            title,
+                            tool_kind,
+                            raw_input,
+                        },
+                    )
+                    .await;
+            }
+            "tool_call_update" => {
+                let call_id = match update.get("toolCallId").and_then(Value::as_str) {
+                    Some(id) => id.to_string(),
+                    None => Uuid::new_v4().to_string(),
+                };
+                let status = match update.get("status").and_then(Value::as_str) {
+                    Some(s) => s.to_string(),
+                    None => "in_progress".to_string(),
+                };
+                let title = update
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let output = extract_tool_output_text(update);
+                let raw_output = update.get("rawOutput").cloned();
+
+                let durable =
+                    if status == "completed" || status == "failed" || status == "cancelled" {
+                        DurableEvent::ToolCallFinished {
+                            thread_id: self.config.thread_id.clone(),
+                            turn_id: turn.turn_id.clone(),
+                            call_id,
+                            status,
+                            output,
+                            raw_output,
+                        }
+                    } else {
+                        DurableEvent::ToolCallUpdated {
+                            thread_id: self.config.thread_id.clone(),
+                            turn_id: turn.turn_id.clone(),
+                            call_id,
+                            status,
+                            title,
+                            output,
+                            raw_output,
+                        }
+                    };
+                let _ = self
+                    .store
+                    .append_durable_event(&self.config.thread_id, Some(&turn.turn_id), durable)
+                    .await;
+            }
+            "plan" => {
+                let mut entries = Vec::new();
+                if let Some(arr) = update.get("entries").and_then(Value::as_array) {
+                    for item in arr {
+                        let Some(content) = item.get("content").and_then(Value::as_str) else {
+                            continue;
+                        };
+                        let status = match item.get("status").and_then(Value::as_str) {
+                            Some(s) => s.to_string(),
+                            None => "pending".to_string(),
+                        };
+                        let priority = item
+                            .get("priority")
+                            .and_then(Value::as_str)
+                            .map(str::to_string);
+                        entries.push(PlanEntry {
+                            content: content.to_string(),
+                            priority,
+                            status,
+                        });
+                    }
+                }
+                let _ = self
+                    .store
+                    .append_durable_event(
+                        &self.config.thread_id,
+                        Some(&turn.turn_id),
+                        DurableEvent::PlanUpdated {
+                            thread_id: self.config.thread_id.clone(),
+                            turn_id: turn.turn_id.clone(),
+                            entries,
+                        },
+                    )
+                    .await;
+            }
+            "current_mode_update" => {
+                if let Some(mode_id) = update.get("currentModeId").and_then(Value::as_str) {
+                    let _ = self
+                        .store
+                        .append_durable_event(
+                            &self.config.thread_id,
+                            Some(&turn.turn_id),
+                            DurableEvent::ModeChanged {
+                                thread_id: self.config.thread_id.clone(),
+                                mode_id: mode_id.to_string(),
+                            },
+                        )
+                        .await;
+                }
+            }
+            "usage_update" => {
+                let used = match update.get("used").and_then(Value::as_u64) {
+                    Some(v) => v,
+                    None => 0,
+                };
+                let size = match update.get("size").and_then(Value::as_u64) {
+                    Some(v) => v,
+                    None => 0,
+                };
+                let cost_usd = update.pointer("/cost/amount").and_then(Value::as_f64);
+                turn.last_context_used = i64::try_from(used).ok();
+                turn.last_context_size = i64::try_from(size).ok();
+                turn.last_cost_usd = cost_usd;
+                let _ = self
+                    .store
+                    .append_durable_event(
+                        &self.config.thread_id,
+                        Some(&turn.turn_id),
+                        DurableEvent::ContextUsage {
+                            thread_id: self.config.thread_id.clone(),
+                            turn_id: turn.turn_id.clone(),
+                            used,
+                            size,
+                            cost_usd,
+                        },
+                    )
+                    .await;
+            }
+            "user_message_chunk" | "available_commands_update" | "session_info_update" => {
+                debug!(kind = %kind, "received ACP informational update");
+            }
+            other => {
+                debug!(kind = %other, raw = %update, "skipping unknown ACP sessionUpdate variant");
+            }
+        }
+
+        self.active_turn = Some(turn);
+    }
+
+    async fn handle_agent_response(&mut self, msg: &Value) {
+        let Some(id_val) = msg.get("id") else {
+            return;
+        };
+        let Some(id_key) = jsonrpc_id_key(id_val) else {
+            return;
+        };
+        let Some(kind) = self.outgoing_requests.remove(&id_key) else {
+            return;
+        };
+
+        if let Some(error_obj) = msg.get("error") {
+            if let OutgoingRpcKind::SetSessionSetting {
+                turn_id,
+                config_id,
+                value,
+            } = &kind
+            {
+                warn!(
+                    thread_id = %self.config.thread_id,
+                    config_id = %config_id,
+                    value = %value,
+                    error = %error_obj,
+                    "ACP agent rejected a session setting; continuing with the prompt"
+                );
+                self.continue_queued_prompt(turn_id).await;
+                return;
+            }
+            self.is_replaying_load = false;
+            let code = match error_obj.get("code").and_then(Value::as_i64) {
+                Some(c) => c,
+                None => -1,
+            };
+            let message = match error_obj.get("message").and_then(Value::as_str) {
+                Some(m) => m.to_string(),
+                None => "ACP request failed".to_string(),
+            };
+            let auth_required = code == -32000;
+            self.fail_active_turn(message, auth_required).await;
+            // A failed handshake leaves a process with no session; stop it so the
+            // next turn (for example after signing in) starts fresh.
+            if !matches!(kind, OutgoingRpcKind::SessionPrompt { .. }) {
+                self.shutdown_process(false).await;
+            }
+            return;
+        }
+
+        let result = match msg.get("result") {
+            Some(res) => res,
+            None => &Value::Null,
+        };
+
+        match kind {
+            OutgoingRpcKind::Initialize => {
+                self.supports_load = result
+                    .pointer("/agentCapabilities/loadSession")
+                    .and_then(Value::as_bool)
+                    == Some(true);
+                self.supports_resume = result
+                    .pointer("/agentCapabilities/sessionCapabilities/resume")
+                    .is_some();
+
+                let existing_sid = self.config.existing_session_id.clone();
+                let cwd_str = self.config.cwd.to_string_lossy().into_owned();
+                if let Some(sid) = existing_sid {
+                    if self.supports_resume {
+                        if let Err(err) = self
+                            .send_request(
+                                "session/resume",
+                                json!({ "sessionId": sid, "cwd": cwd_str, "mcpServers": [] }),
+                                OutgoingRpcKind::SessionResume { session_id: sid },
+                            )
+                            .await
+                        {
+                            self.fail_active_turn(err, false).await;
+                        }
+                        return;
+                    }
+                    if self.supports_load {
+                        self.is_replaying_load = true;
+                        if let Err(err) = self
+                            .send_request(
+                                "session/load",
+                                json!({ "sessionId": sid, "cwd": cwd_str, "mcpServers": [] }),
+                                OutgoingRpcKind::SessionLoad { session_id: sid },
+                            )
+                            .await
+                        {
+                            self.is_replaying_load = false;
+                            self.fail_active_turn(err, false).await;
+                        }
+                        return;
+                    }
+                }
+
+                if let Err(err) = self
+                    .send_request(
+                        "session/new",
+                        json!({ "cwd": cwd_str, "mcpServers": [] }),
+                        OutgoingRpcKind::SessionNew,
+                    )
+                    .await
+                {
+                    self.fail_active_turn(err, false).await;
+                }
+            }
+            OutgoingRpcKind::SessionNew => {
+                let Some(sid) = result.get("sessionId").and_then(Value::as_str) else {
+                    self.fail_active_turn(
+                        "ACP session/new did not return sessionId".to_string(),
+                        false,
+                    )
+                    .await;
+                    return;
+                };
+                self.on_session_ready(sid.to_string(), result).await;
+            }
+            OutgoingRpcKind::SessionResume { session_id } => {
+                let sid = match result.get("sessionId").and_then(Value::as_str) {
+                    Some(s) => s.to_string(),
+                    None => session_id,
+                };
+                self.on_session_ready(sid, result).await;
+            }
+            OutgoingRpcKind::SessionLoad { session_id } => {
+                self.is_replaying_load = false;
+                let sid = match result.get("sessionId").and_then(Value::as_str) {
+                    Some(s) => s.to_string(),
+                    None => session_id,
+                };
+                self.on_session_ready(sid, result).await;
+            }
+            OutgoingRpcKind::SessionPrompt { turn_id } => {
+                let stop_reason = match result.get("stopReason").and_then(Value::as_str) {
+                    Some(s) => s.to_string(),
+                    None => "end_turn".to_string(),
+                };
+                self.interrupt_deadline = None;
+                self.cancel_all_pending_permissions().await;
+
+                if let Some(mut turn) = self.active_turn.take()
+                    && turn.turn_id == turn_id
+                {
+                    self.flush_open_buffers(&mut turn).await;
+                    let finished_at_ms = now_epoch_ms();
+                    if stop_reason == "cancelled" {
+                        let _ = self
+                            .store
+                            .finish_turn(
+                                &turn.turn_id,
+                                TurnStatus::Interrupted,
+                                turn.last_context_used,
+                                turn.last_context_size,
+                                turn.last_cost_usd,
+                            )
+                            .await;
+                        let _ = self
+                            .store
+                            .update_thread_status(&self.config.thread_id, ThreadStatus::Idle, None)
+                            .await;
+                        self.decrement_active_turns();
+                        let _ = self
+                            .store
+                            .append_durable_event(
+                                &self.config.thread_id,
+                                Some(&turn.turn_id),
+                                DurableEvent::TurnInterrupted {
+                                    thread_id: self.config.thread_id.clone(),
+                                    turn_id: turn.turn_id.clone(),
+                                    reason: "cancelled".to_string(),
+                                    finished_at_ms,
+                                },
+                            )
+                            .await;
+                    } else {
+                        let _ = self
+                            .store
+                            .finish_turn(
+                                &turn.turn_id,
+                                TurnStatus::Completed,
+                                turn.last_context_used,
+                                turn.last_context_size,
+                                turn.last_cost_usd,
+                            )
+                            .await;
+                        let _ = self
+                            .store
+                            .update_thread_status(&self.config.thread_id, ThreadStatus::Idle, None)
+                            .await;
+                        self.decrement_active_turns();
+                        let _ = self
+                            .store
+                            .append_durable_event(
+                                &self.config.thread_id,
+                                Some(&turn.turn_id),
+                                DurableEvent::TurnCompleted {
+                                    thread_id: self.config.thread_id.clone(),
+                                    turn_id: turn.turn_id.clone(),
+                                    stop_reason,
+                                    finished_at_ms,
+                                },
+                            )
+                            .await;
+                    }
+                }
+            }
+            OutgoingRpcKind::SetSessionSetting {
+                turn_id,
+                config_id,
+                value,
+            } => {
+                self.record_applied_setting(&config_id, value, result);
+                self.continue_queued_prompt(&turn_id).await;
+            }
+        }
+    }
+
+    async fn on_session_ready(&mut self, session_id: String, result: &Value) {
+        self.acp_session_id = Some(session_id.clone());
+        self.session_config = parse_session_config(result);
+        let _ = self
+            .store
+            .update_thread_provider_session_id(&self.config.thread_id, &session_id)
+            .await;
+
+        self.send_queued_prompt().await;
+    }
+
+    async fn handle_command(&mut self, cmd: SessionCommand) -> Option<oneshot::Sender<()>> {
+        match cmd {
+            SessionCommand::SendPrompt {
+                turn_id,
+                text,
+                attachments,
+                model,
+                config_values,
+            } => {
+                let pending_settings = model
+                    .into_iter()
+                    .map(RequestedSetting::Model)
+                    .chain(config_values.into_iter().map(RequestedSetting::Config))
+                    .collect();
+                self.start_or_send_prompt(QueuedPrompt {
+                    turn_id,
+                    text,
+                    attachments,
+                    pending_settings,
+                })
+                .await;
+                None
+            }
+            SessionCommand::RespondPermission {
+                approval_id,
+                decision,
+            } => {
+                if let Some(entry) = self.pending_permissions.remove(&approval_id) {
+                    let option_id = match decision {
+                        ApprovalDecision::AllowOnce | ApprovalDecision::AllowProject => {
+                            entry.allow_option_id
+                        }
+                        ApprovalDecision::Deny => entry.reject_option_id,
+                    };
+                    let _ = self
+                        .send_json(&json!({
+                            "jsonrpc": "2.0",
+                            "id": entry.jsonrpc_id,
+                            "result": {
+                                "outcome": {
+                                    "outcome": "selected",
+                                    "optionId": option_id
+                                }
+                            }
+                        }))
+                        .await;
+                    let status = match decision {
+                        ApprovalDecision::AllowOnce | ApprovalDecision::AllowProject => {
+                            ApprovalStatus::Approved
+                        }
+                        ApprovalDecision::Deny => ApprovalStatus::Denied,
+                    };
+                    if self.pending_permissions.is_empty() && self.active_turn.is_some() {
+                        let _ = self
+                            .store
+                            .update_thread_status(
+                                &self.config.thread_id,
+                                ThreadStatus::Running,
+                                None,
+                            )
+                            .await;
+                    }
+                    let _ = self
+                        .store
+                        .append_durable_event(
+                            &self.config.thread_id,
+                            entry.turn_id.as_deref(),
+                            DurableEvent::PermissionResolved {
+                                thread_id: self.config.thread_id.clone(),
+                                turn_id: entry.turn_id.clone(),
+                                approval_id,
+                                status,
+                                decision: Some(decision),
+                            },
+                        )
+                        .await;
+                }
+                None
+            }
+            SessionCommand::Interrupt => {
+                self.cancel_all_pending_permissions().await;
+                if let Some(ref session_id) = self.acp_session_id {
+                    let _ = self
+                        .send_json(&json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/cancel",
+                            "params": { "sessionId": session_id }
+                        }))
+                        .await;
+                }
+                if self.acp_session_id.is_some() && self.queued_prompt.is_some() {
+                    // The prompt is still waiting on a setting change, so the agent
+                    // has no prompt to cancel and would never answer it.
+                    self.interrupt_active_turn("cancelled").await;
+                } else if self.active_turn.is_some() {
+                    self.interrupt_deadline = Some(Instant::now() + INTERRUPT_GRACE);
+                }
+                None
+            }
+            SessionCommand::Shutdown { reply } => Some(reply),
+        }
+    }
+
+    async fn shutdown_process(&mut self, cancel_running: bool) {
+        if cancel_running {
+            self.cancel_all_pending_permissions().await;
+            if let Some(ref session_id) = self.acp_session_id {
+                let _ = self
+                    .send_json(&json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/cancel",
+                        "params": { "sessionId": session_id }
+                    }))
+                    .await;
+            }
+        }
+
+        let Some(mut proc_state) = self.process.take() else {
+            return;
+        };
+
+        let exit_code = proc_state.terminate(&self.store).await;
+
+        self.acp_session_id = None;
+        self.outgoing_requests.clear();
+        self.session_config = SessionConfig::default();
+        let stderr_tail = proc_state.stderr_tail.lock().clone();
+        if cancel_running && self.active_turn.is_some() {
+            self.interrupt_active_turn("shutdown").await;
+        }
+        let _ = self
+            .store
+            .append_durable_event(
+                &self.config.thread_id,
+                None,
+                DurableEvent::SessionExited {
+                    thread_id: self.config.thread_id.clone(),
+                    code: exit_code,
+                    stderr_tail,
+                },
+            )
+            .await;
+    }
+
+    async fn run(mut self, mut cmd_rx: mpsc::Receiver<SessionCommand>) {
+        loop {
+            let sleep_until = self.interrupt_deadline;
+            let has_process = self.process.is_some();
+
+            tokio::select! {
+                cmd_opt = cmd_rx.recv() => {
+                    let Some(cmd) = cmd_opt else {
+                        self.shutdown_process(self.active_turn.is_some()).await;
+                        break;
+                    };
+                    if let Some(reply) = self.handle_command(cmd).await {
+                        self.shutdown_process(self.active_turn.is_some()).await;
+                        let _ = reply.send(());
+                        break;
+                    }
+                }
+                line_opt = async {
+                    match self.process.as_mut() {
+                        Some(proc_state) => proc_state.stdout_rx.recv().await,
+                        None => std::future::pending().await,
+                    }
+                }, if has_process => {
+                    match line_opt {
+                        Some(Ok(line)) => {
+                            self.handle_stdout_line(&line).await;
+                        }
+                        Some(Err(err)) => {
+                            warn!(thread_id = %self.config.thread_id, error = %err, "ACP stdout stream error");
+                            self.cancel_all_pending_permissions().await;
+                            self.fail_active_turn(err, false).await;
+                            self.shutdown_process(false).await;
+                        }
+                        None => {
+                            // stdout closed (process exited).
+                            self.cancel_all_pending_permissions().await;
+                            if self.active_turn.is_some() {
+                                if self.interrupt_deadline.is_some() {
+                                    self.interrupt_active_turn("process exited during interrupt").await;
+                                } else {
+                                    self.fail_active_turn("ACP agent exited unexpectedly".to_string(), false).await;
+                                }
+                            }
+                            self.shutdown_process(false).await;
+                        }
+                    }
+                }
+                _ = async {
+                    match sleep_until {
+                        Some(deadline) => tokio::time::sleep_until(deadline).await,
+                        None => std::future::pending().await,
+                    }
+                }, if sleep_until.is_some() => {
+                    self.interrupt_deadline = None;
+                    if self.active_turn.is_some() {
+                        warn!(thread_id = %self.config.thread_id, "ACP interrupt timed out; escalating process group kill");
+                        self.shutdown_process(true).await;
+                    }
+                }
+            }
+        }
+    }
+}

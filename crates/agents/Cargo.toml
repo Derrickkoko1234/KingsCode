@@ -1,0 +1,31 @@
+[package]
+name = "kingscode-agents"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Non-blocking agent session actors and ACP runtime for KingsCode"
+
+[lints]
+workspace = true
+
+[dependencies]
+futures-util.workspace = true
+kingscode-core = { path = "../core" }
+kingscode-env = { path = "../env" }
+kingscode-protocol = { path = "../protocol" }
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sysinfo.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+nix.workspace = true
+
+[dev-dependencies]
+kingscode-test-fixtures = { path = "../test-fixtures" }
+tempfile.workspace = true

@@ -1,0 +1,27 @@
+[package]
+name = "kingscode-env"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Non-blocking login-shell environment resolver and CLI probe for KingsCode"
+
+[lib]
+path = "cl/lib.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+kingscode-protocol = { path = "../protocol" }
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+nix.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

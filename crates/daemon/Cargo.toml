@@ -1,0 +1,37 @@
+[package]
+name = "kingscode-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Embedded Axum HTTP/WebSocket daemon, security middleware, and RPC dispatcher for KingsCode"
+
+[lints]
+workspace = true
+
+[features]
+default = []
+test-bootstrap = []
+
+[dependencies]
+axum.workspace = true
+fs4.workspace = true
+futures-util.workspace = true
+getrandom.workspace = true
+kingscode-agents = { path = "../agents" }
+kingscode-core = { path = "../core" }
+kingscode-env = { path = "../env" }
+kingscode-protocol = { path = "../protocol" }
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tower.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+kingscode-test-fixtures = { path = "../test-fixtures" }
+tempfile.workspace = true
+tokio-tungstenite = "0.26"

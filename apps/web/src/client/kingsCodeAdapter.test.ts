@@ -1,0 +1,1067 @@
+import { describe, expect, it } from "vite-plus/test";
+import {
+  EditorId,
+  EnvironmentId,
+  ORCHESTRATION_V2_WS_METHODS,
+  ProviderAuthState,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  ServerProvider,
+  WS_METHODS,
+  type OrchestrationV2Command,
+} from "@t3tools/contracts";
+import {
+  PrimaryConnectionTarget,
+  type PreparedConnection,
+} from "@t3tools/client-runtime/connection";
+import { RpcSessionFactory } from "@t3tools/client-runtime/rpc";
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
+import type {
+  AgentLogin,
+  AgentProbe,
+  AppSettings,
+  EnvHealth,
+  Project,
+  SystemInfo,
+  SystemSettingsGetResult,
+  Thread,
+  ThreadEventRecord,
+  ThreadsSubscribeResult,
+  Turn,
+} from "@kingscode/protocol";
+
+import { parsePrimaryBearerTokenOption } from "../connection/platform";
+import type { GlobalThreadsCallbacks, KingsCodeDaemonClient } from "./daemonClient";
+import {
+  agentIdForInstanceId,
+  applyProviderInstanceMutationToAgents,
+  buildThreadProjection,
+  createKingsCodeRpcSessionLayer,
+  KINGSCODE_ENVIRONMENT_ID,
+  kingsCodeAuthenticatedSessionState,
+  mapProjectToShell,
+  mapSystemToServerConfig,
+  mapThreadToShell,
+  providerInstancesFromAgents,
+} from "./kingsCodeAdapter";
+
+function sampleSystemInfo(): SystemInfo {
+  return {
+    environmentId: "kingscode-local",
+    appName: "KingsCode",
+    version: "0.1.0",
+    os: "macos",
+    arch: "aarch64",
+    protocolVersion: 1,
+    dataDir: "/Users/test/Library/Application Support/KingsCode",
+  };
+}
+
+function sampleEnvHealth(): EnvHealth {
+  return {
+    loginShell: "/bin/zsh",
+    fromCache: false,
+    refreshedAtMs: 1_700_000_000_000,
+    git: {
+      name: "git",
+      command: "git",
+      found: true,
+      path: "/usr/bin/git",
+      version: "2.44.0",
+      meetsMinimum: true,
+      error: null,
+    },
+    claude: {
+      name: "Claude Code",
+      command: "claude",
+      found: true,
+      path: "/usr/local/bin/claude",
+      version: "1.2.3",
+      meetsMinimum: true,
+      error: null,
+    },
+    gh: {
+      name: "GitHub CLI",
+      command: "gh",
+      found: false,
+      path: null,
+      version: null,
+      meetsMinimum: false,
+      error: "not found",
+    },
+    node: {
+      name: "Node.js",
+      command: "node",
+      found: true,
+      path: "/opt/homebrew/bin/node",
+      version: "22.12.0",
+      meetsMinimum: true,
+      error: null,
+    },
+    acpAgents: [
+      {
+        name: "OpenCode (ACP)",
+        command: "opencode",
+        found: true,
+        path: "/opt/homebrew/bin/opencode",
+        version: "0.4.0",
+        meetsMinimum: true,
+        error: null,
+      },
+    ],
+    configuredAgents: [
+      {
+        id: "opencode",
+        displayName: "OpenCode (ACP)",
+        command: "opencode",
+        args: ["acp"],
+        defaultModel: "opencode-acp",
+        enabled: true,
+      },
+      {
+        id: "claude-agent-acp",
+        displayName: "Claude Code (ACP)",
+        command: "claude-agent-acp",
+        args: [],
+        defaultModel: "claude-sonnet-4-5",
+        enabled: true,
+      },
+    ],
+    anthropicApiKeySet: true,
+    warnings: ["ANTHROPIC_API_KEY is set"],
+  };
+}
+
+function sampleAppSettings(): AppSettings {
+  return {
+    defaultAgentId: "opencode",
+    worktreesDir: null,
+    acpAgents: sampleEnvHealth().configuredAgents,
+  };
+}
+
+function preparedKingsCodeConnection(): PreparedConnection {
+  return {
+    environmentId: EnvironmentId.make(KINGSCODE_ENVIRONMENT_ID),
+    label: "KingsCode Local",
+    httpBaseUrl: "http://127.0.0.1:43123",
+    socketUrl: "ws://127.0.0.1:43123/ws",
+    httpAuthorization: null,
+    target: PrimaryConnectionTarget.make({
+      environmentId: EnvironmentId.make(KINGSCODE_ENVIRONMENT_ID),
+      label: "KingsCode Local",
+      httpBaseUrl: "http://127.0.0.1:43123",
+      wsBaseUrl: "ws://127.0.0.1:43123/ws",
+    }),
+  };
+}
+
+function sampleClaudeProbe(overrides: Partial<AgentProbe> = {}): AgentProbe {
+  return {
+    agentId: "claude-agent-acp",
+    probedAtMs: 1_700_000_000_000,
+    agentName: "claude-agent-acp",
+    agentVersion: "0.9.0",
+    configOptions: [
+      {
+        id: "model",
+        name: "Model",
+        description: null,
+        category: "model",
+        currentValue: "default",
+        choices: [
+          { value: "default", name: "Default (recommended)", description: null },
+          { value: "opus", name: "Opus 5.5", description: "" },
+          { value: "sonnet", name: "  ", description: null },
+          { value: " ", name: "Blank", description: null },
+        ],
+      },
+      {
+        id: "effort",
+        name: "Effort",
+        description: "  ",
+        category: "thought_level",
+        currentValue: "high",
+        choices: [
+          { value: "default", name: "Default", description: null },
+          { value: "high", name: "High", description: "" },
+        ],
+      },
+    ],
+    authState: "authenticated",
+    account: {
+      label: "Claude Pro",
+      email: "dev@example.com",
+      organization: null,
+      plan: "pro",
+    },
+    authMethods: [
+      {
+        id: "claude-ai-login",
+        name: "Claude Subscription",
+        description: null,
+        command: "claude-agent-acp",
+        args: ["--cli", "auth", "login"],
+      },
+    ],
+    canLogout: true,
+    error: null,
+    ...overrides,
+  };
+}
+
+function mapClaudeProvider(probe: AgentProbe): ServerProvider | undefined {
+  return mapSystemToServerConfig(
+    sampleSystemInfo(),
+    sampleEnvHealth(),
+    sampleAppSettings(),
+    undefined,
+    new Map([[probe.agentId, probe]]),
+  ).providers.find((provider) => provider.instanceId === "claudeAgent");
+}
+
+describe("kingsCodeAdapter", () => {
+  it("maps an agent probe to models, option controls, and the signed-in account", () => {
+    const provider = mapClaudeProvider(sampleClaudeProbe());
+
+    // Blank agent text must not make the provider undecodable.
+    expect(Schema.is(Schema.toType(ServerProvider))(provider)).toBe(true);
+    expect(provider?.models.map((model) => [model.slug, model.name, model.isDefault])).toEqual([
+      ["default", "Default (recommended)", true],
+      ["opus", "Opus 5.5", false],
+      ["sonnet", "sonnet", false],
+    ]);
+    expect(provider?.models[0]?.capabilities?.optionDescriptors).toEqual([
+      {
+        id: "effort",
+        label: "Effort",
+        type: "select",
+        options: [
+          { id: "default", label: "Default", isDefault: false },
+          { id: "high", label: "High", isDefault: true },
+        ],
+        currentValue: "high",
+        role: "reasoning",
+      },
+    ]);
+    expect(provider?.auth).toEqual({
+      status: "authenticated",
+      label: "Claude Pro",
+      email: "dev@example.com",
+      canLogout: true,
+    });
+    expect(provider?.setup).toEqual({ canAuthenticate: true, canInstall: false });
+    expect(provider?.version).toBe("0.9.0");
+  });
+
+  it("reports signed-out, failed, and missing probes without claiming a sign-in", () => {
+    const signedOut = mapClaudeProvider(
+      sampleClaudeProbe({ authState: "unauthenticated", account: null, canLogout: false }),
+    );
+    expect(signedOut?.auth).toEqual({ status: "unauthenticated", canLogout: false });
+
+    const withOpencodeProbe = mapClaudeProvider(
+      sampleClaudeProbe({ agentId: "opencode", configOptions: [] }),
+    );
+    expect(withOpencodeProbe?.auth).toEqual({ status: "unknown" });
+    expect(withOpencodeProbe?.setup).toBeUndefined();
+    expect(withOpencodeProbe?.models.map((model) => model.slug)).toEqual(["claude-sonnet-4-5"]);
+
+    const installedButFailing = mapSystemToServerConfig(
+      sampleSystemInfo(),
+      sampleEnvHealth(),
+      sampleAppSettings(),
+      undefined,
+      new Map([
+        [
+          "opencode",
+          sampleClaudeProbe({ agentId: "opencode", configOptions: [], error: "Timed out" }),
+        ],
+      ]),
+    ).providers.find((provider) => provider.instanceId === "opencode");
+    expect(installedButFailing).toMatchObject({ status: "warning", message: "Timed out" });
+  });
+
+  it("signs in through the daemon's login command and verifies with a fresh probe", async () => {
+    const calls: Array<{ readonly method: string; readonly params: unknown }> = [];
+    const login = (overrides: Partial<AgentLogin>): AgentLogin => ({
+      loginId: "login-1",
+      agentId: "claude-agent-acp",
+      methodId: "claude-ai-login",
+      phase: "running",
+      output: "abc\n",
+      authorizationUrl: "https://claude.ai/oauth/authorize",
+      exitCode: null,
+      message: null,
+      ...overrides,
+    });
+    let statusCalls = 0;
+    const mockClient = {
+      ensureConnected: async () => undefined,
+      request: async <T>(method: string, params?: unknown): Promise<T> => {
+        calls.push({ method, params });
+        if (method === "system.info") return sampleSystemInfo() as T;
+        if (method === "system.env_health") return sampleEnvHealth() as T;
+        if (method === "system.settings_get") {
+          return { settings: sampleAppSettings() } satisfies SystemSettingsGetResult as T;
+        }
+        if (method === "agent.probe") {
+          const { agentId, refresh } = params as {
+            readonly agentId: string;
+            readonly refresh: boolean;
+          };
+          if (agentId !== "claude-agent-acp") throw new Error("probe unavailable");
+          return {
+            probe: refresh
+              ? sampleClaudeProbe({ probedAtMs: 1_700_000_001_000 })
+              : sampleClaudeProbe({ authState: "unauthenticated", account: null }),
+          } as T;
+        }
+        if (method === "agent.login.start" || method === "agent.login.input") {
+          return { login: login({}) } as T;
+        }
+        if (method === "agent.login.status") {
+          statusCalls += 1;
+          // The second report has dropped the start of the output, as the daemon's cap does.
+          return {
+            login: login(
+              statusCalls === 1
+                ? { output: "c\nPaste code: " }
+                : { phase: "succeeded", exitCode: 0 },
+            ),
+          } as T;
+        }
+        throw new Error(`Unexpected mock RPC method: ${method}`);
+      },
+    } as unknown as KingsCodeDaemonClient;
+    const instanceId = ProviderInstanceId.make("claudeAgent");
+    const probeCalls = () => calls.filter((call) => call.method === "agent.probe").length;
+
+    const result = await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const factory = yield* RpcSessionFactory;
+          const session = yield* factory.connect(preparedKingsCodeConnection());
+          yield* Effect.sleep("20 millis");
+          const [states, staleError] = yield* Effect.all(
+            [
+              session.client[WS_METHODS.providerAuthSubscribe]({ instanceId }).pipe(
+                Stream.takeUntil((state) => state.phase === "succeeded"),
+                Stream.runCollect,
+              ),
+              Effect.gen(function* () {
+                yield* Effect.sleep("20 millis");
+                yield* session.client[WS_METHODS.providerAuthStart]({ instanceId });
+                yield* session.client[WS_METHODS.providerAuthRespond]({
+                  instanceId,
+                  flowId: "login-1",
+                  interactionId: "login-1",
+                  response: { type: "terminal", data: "", size: { cols: 80, rows: 24 } },
+                });
+                yield* session.client[WS_METHODS.providerAuthRespond]({
+                  instanceId,
+                  flowId: "login-1",
+                  interactionId: "login-1",
+                  response: { type: "terminal", data: "secret-code\r" },
+                });
+                return yield* Effect.flip(
+                  session.client[WS_METHODS.providerAuthRespond]({
+                    instanceId,
+                    flowId: "old-login",
+                    interactionId: "old-login",
+                    response: { type: "terminal", data: "x" },
+                  }),
+                );
+              }),
+            ],
+            { concurrency: "unbounded" },
+          );
+          const config = yield* session.client[WS_METHODS.serverGetConfig]({});
+
+          const probesAfterSignIn = probeCalls();
+          yield* session.client[WS_METHODS.serverRefreshProviders]({ cwd: "/tmp/project" });
+          const probesAfterFolderCheck = probeCalls();
+          yield* session.client[WS_METHODS.serverRefreshProviders]({});
+
+          return {
+            states,
+            staleError,
+            config,
+            folderCheckProbes: probesAfterFolderCheck - probesAfterSignIn,
+            refreshProbes: probeCalls() - probesAfterFolderCheck,
+          };
+        }),
+      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+    );
+
+    for (const state of result.states) {
+      expect(Schema.is(Schema.toType(ProviderAuthState))(state)).toBe(true);
+    }
+    const phases = result.states
+      .map((state) => state.phase)
+      .filter((phase, index, all) => phase !== all[index - 1]);
+    expect(phases).toEqual(["idle", "starting", "waiting", "verifying", "succeeded"]);
+    expect(result.states[0]?.methods).toEqual([
+      { id: "claude-ai-login", name: "Claude Subscription", description: null, type: "terminal" },
+    ]);
+
+    const waiting = result.states.filter((state) => state.phase === "waiting");
+    expect(waiting.map((state) => state.interaction)).toEqual([
+      { type: "terminal", id: "login-1", output: "abc\r\n", outputOffset: 5 },
+      { type: "terminal", id: "login-1", output: "c\r\nPaste code: ", outputOffset: 17 },
+    ]);
+    expect(waiting[0]).toMatchObject({
+      flowId: "login-1",
+      authorizationUrl: "https://claude.ai/oauth/authorize",
+    });
+    expect(result.states.at(-1)).toMatchObject({ authorizationUrl: null, interaction: null });
+
+    expect(calls.find((call) => call.method === "agent.login.start")?.params).toEqual({
+      agentId: "claude-agent-acp",
+      methodId: "claude-ai-login",
+    });
+    expect(calls.filter((call) => call.method === "agent.login.input")).toEqual([
+      { method: "agent.login.input", params: { loginId: "login-1", data: "secret-code\n" } },
+    ]);
+    expect(result.staleError.message).toContain("no longer active");
+    expect(
+      result.config.providers.find((provider) => provider.instanceId === instanceId)?.auth.status,
+    ).toBe("authenticated");
+    expect(result.folderCheckProbes).toBe(0);
+    expect(result.refreshProbes).toBe(2);
+  });
+
+  it("launches a new thread by creating it on the daemon and sending the first message", async () => {
+    const calls: Array<[string, unknown]> = [];
+    const createdThread: Thread = {
+      id: "thread-new",
+      projectId: "proj-1",
+      title: "Hello",
+      provider: "acp",
+      providerAgentId: "claude-agent-acp",
+      model: "opus",
+      providerSessionId: null,
+      workspaceMode: "local",
+      branch: null,
+      baseRef: null,
+      worktreePath: null,
+      status: "idle",
+      archived: false,
+      lastSeq: 0,
+      createdAtMs: 1_700_000_000_000,
+      updatedAtMs: 1_700_000_000_000,
+    };
+    const mockClient = {
+      ensureConnected: async () => undefined,
+      request: async <T>(method: string, params?: unknown): Promise<T> => {
+        if (method === "system.info") return sampleSystemInfo() as T;
+        if (method === "system.env_health") return sampleEnvHealth() as T;
+        if (method === "system.settings_get") {
+          return { settings: sampleAppSettings() } satisfies SystemSettingsGetResult as T;
+        }
+        calls.push([method, params]);
+        if (method === "thread.create") return { thread: createdThread } as T;
+        if (method === "turn.send") return {} as T;
+        if (method === "thread.get") {
+          return { thread: createdThread, turns: [], pendingApprovals: [] } as T;
+        }
+        throw new Error(`Unexpected mock RPC method: ${method}`);
+      },
+    } as unknown as KingsCodeDaemonClient;
+
+    const launchInput = {
+      commandId: "command-1",
+      threadId: "thread-new",
+      projectId: "proj-1",
+      title: "Hello",
+      modelSelection: {
+        instanceId: ProviderInstanceId.make("claudeAgent"),
+        model: "opus",
+        options: [{ id: "effort", value: "high" }],
+      },
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      workspaceStrategy: { type: "root" },
+      initialMessage: { messageId: "message-new", text: "Hello", attachments: [] },
+    };
+    const launch = (input: unknown) =>
+      Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const factory = yield* RpcSessionFactory;
+            const session = yield* factory.connect(preparedKingsCodeConnection());
+            return yield* session.client[ORCHESTRATION_V2_WS_METHODS.launchThread](
+              input as never,
+            );
+          }),
+        ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+      );
+
+    const result = await launch(launchInput);
+    expect(result.threadId).toBe("thread-new");
+    expect(result.resumed).toBe(false);
+    expect(calls.map(([method]) => method)).toEqual(["thread.create", "turn.send", "thread.get"]);
+    expect(calls[0]?.[1]).toMatchObject({
+      id: "thread-new",
+      projectId: "proj-1",
+      providerAgentId: "claude-agent-acp",
+      model: "opus",
+      workspaceMode: "local",
+    });
+    expect(calls[1]?.[1]).toEqual({
+      threadId: "thread-new",
+      text: "Hello",
+      messageId: "message-new",
+      model: "opus",
+      configValues: [{ configId: "effort", value: "high" }],
+    });
+
+    // Worktree launches fail clearly instead of pretending to start a thread.
+    calls.length = 0;
+    await expect(
+      launch({ ...launchInput, workspaceStrategy: { type: "worktree", baseRef: "main" } }),
+    ).rejects.toThrow("Worktree threads aren't available");
+    expect(calls).toEqual([]);
+  });
+
+  it("sends the selected model and its string options with a turn", async () => {
+    const sentTurns: Array<unknown> = [];
+    const mockClient = {
+      ensureConnected: async () => undefined,
+      request: async <T>(method: string, params?: unknown): Promise<T> => {
+        if (method === "system.info") return sampleSystemInfo() as T;
+        if (method === "system.env_health") return sampleEnvHealth() as T;
+        if (method === "system.settings_get") {
+          return { settings: sampleAppSettings() } satisfies SystemSettingsGetResult as T;
+        }
+        if (method === "turn.send") {
+          sentTurns.push(params);
+          return {} as T;
+        }
+        throw new Error(`Unexpected mock RPC method: ${method}`);
+      },
+    } as unknown as KingsCodeDaemonClient;
+
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const factory = yield* RpcSessionFactory;
+          const session = yield* factory.connect(preparedKingsCodeConnection());
+          yield* session.client[ORCHESTRATION_V2_WS_METHODS.dispatchCommand]({
+            type: "message.dispatch",
+            threadId: "thread-1",
+            messageId: "message-1",
+            text: "Hello",
+            modelSelection: {
+              instanceId: ProviderInstanceId.make("claudeAgent"),
+              model: "opus",
+              options: [
+                { id: "effort", value: "high" },
+                { id: "thinking", value: true },
+              ],
+            },
+          } as unknown as OrchestrationV2Command);
+        }),
+      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+    );
+
+    expect(sentTurns).toEqual([
+      {
+        threadId: "thread-1",
+        text: "Hello",
+        messageId: "message-1",
+        model: "opus",
+        configValues: [{ configId: "effort", value: "high" }],
+      },
+    ]);
+  });
+
+  it("maps SystemInfo, EnvHealth, and AppSettings to ServerConfig with valid EditorId entries", () => {
+    const config = mapSystemToServerConfig(
+      sampleSystemInfo(),
+      sampleEnvHealth(),
+      sampleAppSettings(),
+    );
+
+    expect(config.environment.environmentId).toBe(KINGSCODE_ENVIRONMENT_ID);
+    expect(config.environment.platform).toEqual({
+      os: "darwin",
+      arch: "arm64",
+      machine: "desktop",
+    });
+
+    const isValidEditor = Schema.is(EditorId);
+    expect(config.availableEditors.length).toBeGreaterThan(0);
+    for (const editor of config.availableEditors) {
+      expect(isValidEditor(editor)).toBe(true);
+    }
+
+    const opencode = config.providers.find((p) => p.instanceId === "opencode");
+    expect(opencode?.status).toBe("ready");
+    expect(opencode?.installed).toBe(true);
+    expect(opencode?.driver).toBe("opencode");
+
+    // The bundled Claude ACP agent fills the Claude driver's default slot.
+    const claudeAcp = config.providers.find((p) => p.instanceId === "claudeAgent");
+    expect(claudeAcp?.status).toBe("warning");
+    expect(claudeAcp?.driver).toBe("claudeAgent");
+
+    // Codex is always listed but cannot run on the daemon, so it reports that instead of waiting.
+    const codex = config.providers.find((p) => p.instanceId === "codex");
+    expect(codex?.enabled).toBe(false);
+    expect(codex?.message).toContain("can't run");
+
+    expect(Object.keys(config.settings.providerInstances).sort()).toEqual([
+      "claudeAgent",
+      "opencode",
+    ]);
+
+    const auth = kingsCodeAuthenticatedSessionState();
+    expect(auth.authenticated).toBe(true);
+    expect(auth.scopes?.length).toBeGreaterThan(0);
+  });
+
+  it("saves provider instance changes to the daemon's ACP agents", () => {
+    const agents = sampleAppSettings().acpAgents;
+    const claudeDriver = ProviderDriverKind.make("claudeAgent");
+
+    const added = applyProviderInstanceMutationToAgents(agents, {
+      operation: "create",
+      instanceId: ProviderInstanceId.make("claudeAgent_2"),
+      instance: { driver: claudeDriver, displayName: "Work Claude", enabled: true },
+    });
+    expect(added.at(-1)).toEqual({
+      id: "claudeAgent_2",
+      displayName: "Work Claude",
+      command: "claude-agent-acp",
+      args: [],
+      defaultModel: "claude-sonnet-4-5",
+      enabled: true,
+    });
+    expect(providerInstancesFromAgents(added)["claudeAgent_2" as ProviderInstanceId]?.driver).toBe(
+      "claudeAgent",
+    );
+
+    const local = applyProviderInstanceMutationToAgents(agents, {
+      operation: "create",
+      instanceId: ProviderInstanceId.make("local_acp"),
+      instance: {
+        driver: ProviderDriverKind.make("acpRegistry"),
+        config: { source: "local", command: "/usr/local/bin/my-agent", commandArgs: ["--acp"] },
+      },
+    });
+    expect(local.at(-1)).toMatchObject({ command: "/usr/local/bin/my-agent", args: ["--acp"] });
+
+    const disabled = applyProviderInstanceMutationToAgents(agents, {
+      operation: "upsert",
+      instanceId: ProviderInstanceId.make("claudeAgent"),
+      instance: { driver: claudeDriver, enabled: false },
+    });
+    const claudeAgentId = agentIdForInstanceId("claudeAgent");
+    expect(claudeAgentId).toBe("claude-agent-acp");
+    expect(disabled.find((agent) => agent.id === claudeAgentId)?.enabled).toBe(false);
+
+    // Removing a bundled default resets it rather than deleting the agent threads rely on.
+    const reset = applyProviderInstanceMutationToAgents(disabled, {
+      operation: "remove",
+      instanceId: ProviderInstanceId.make("claudeAgent"),
+    });
+    expect(reset.find((agent) => agent.id === claudeAgentId)?.enabled).toBe(true);
+    expect(
+      applyProviderInstanceMutationToAgents(added, {
+        operation: "remove",
+        instanceId: ProviderInstanceId.make("claudeAgent_2"),
+      }),
+    ).toEqual(agents);
+
+    expect(() =>
+      applyProviderInstanceMutationToAgents(agents, {
+        operation: "create",
+        instanceId: ProviderInstanceId.make("antigravity"),
+        instance: { driver: ProviderDriverKind.make("antigravity") },
+      }),
+    ).toThrow("can't run Antigravity");
+  });
+
+  it("maps Project and Thread records to shell representations", () => {
+    const project: Project = {
+      id: "proj-1",
+      name: "KingsCode",
+      rootPath: "/tmp/kingscode",
+      defaultBranch: "main",
+      setupScript: "pnpm install",
+      createdAtMs: 1_700_000_000_000,
+      updatedAtMs: 1_700_000_005_000,
+    };
+
+    const projectShell = mapProjectToShell(project);
+    expect(projectShell.id).toBe("proj-1");
+    expect(projectShell.title).toBe("KingsCode");
+    expect(projectShell.workspaceRoot).toBe("/tmp/kingscode");
+    expect(projectShell.scripts).toHaveLength(1);
+
+    const baseThread: Thread = {
+      id: "thread-1",
+      projectId: "proj-1",
+      title: "Implement Phase 1",
+      provider: "acp",
+      providerAgentId: "opencode",
+      model: "opencode-acp",
+      providerSessionId: "sess-1",
+      workspaceMode: "local",
+      branch: "main",
+      baseRef: null,
+      worktreePath: null,
+      status: "waiting_approval",
+      archived: false,
+      lastSeq: 4,
+      createdAtMs: 1_700_000_000_000,
+      updatedAtMs: 1_700_000_010_000,
+    };
+
+    const waitingShell = mapThreadToShell(baseThread, 1);
+    expect(waitingShell.status).toBe("waiting");
+    expect(waitingShell.pendingRuntimeRequest).not.toBeNull();
+    expect(waitingShell.archivedAt).toBeNull();
+
+    const errorShell = mapThreadToShell({ ...baseThread, status: "error", archived: true });
+    expect(errorShell.status).toBe("failed");
+    expect(errorShell.archivedAt).not.toBeNull();
+  });
+
+  it("folds durable events, in-flight messages, live deltas, and bounded tool output into ThreadProjection", () => {
+    const thread: Thread = {
+      id: "thread-1",
+      projectId: "proj-1",
+      title: "Streaming Test",
+      provider: "acp",
+      providerAgentId: "opencode",
+      model: null,
+      providerSessionId: "sess-1",
+      workspaceMode: "local",
+      branch: null,
+      baseRef: null,
+      worktreePath: null,
+      status: "running",
+      archived: false,
+      lastSeq: 6,
+      createdAtMs: 1_700_000_000_000,
+      updatedAtMs: 1_700_000_020_000,
+    };
+
+    const turns: Turn[] = [
+      {
+        id: "turn-1",
+        threadId: "thread-1",
+        turnIndex: 0,
+        status: "running",
+        headSha: null,
+        preTurnCommitSha: null,
+        preTurnIndexSha: null,
+        preTurnRef: null,
+        postTurnCommitSha: null,
+        postTurnRef: null,
+        inputTokens: null,
+        outputTokens: null,
+        contextUsedTokens: null,
+        contextWindowTokens: null,
+        costUsd: null,
+        startedAtMs: 1_700_000_001_000,
+        finishedAtMs: null,
+      },
+    ];
+
+    const hugeOutput = Array.from({ length: 500 }, (_, i) => `line-${i}`).join("\n");
+
+    const events: ThreadEventRecord[] = [
+      {
+        threadId: "thread-1",
+        seq: 1,
+        turnId: "turn-1",
+        createdAtMs: 1_700_000_001_000,
+        event: {
+          kind: "turn_started",
+          thread_id: "thread-1",
+          turn_id: "turn-1",
+          turn_index: 0,
+          started_at_ms: 1_700_000_001_000,
+        },
+      },
+      {
+        threadId: "thread-1",
+        seq: 2,
+        turnId: "turn-1",
+        createdAtMs: 1_700_000_002_000,
+        event: {
+          kind: "user_message",
+          thread_id: "thread-1",
+          turn_id: "turn-1",
+          message_id: "msg-user-1",
+          text: "Run cargo test",
+          attachments: [],
+        },
+      },
+      {
+        threadId: "thread-1",
+        seq: 3,
+        turnId: "turn-1",
+        createdAtMs: 1_700_000_003_000,
+        event: {
+          kind: "thinking_completed",
+          thread_id: "thread-1",
+          turn_id: "turn-1",
+          message_id: "msg-asst-1",
+          content_index: 0,
+          text: "Running test suite",
+        },
+      },
+      {
+        threadId: "thread-1",
+        seq: 4,
+        turnId: "turn-1",
+        createdAtMs: 1_700_000_004_000,
+        event: {
+          kind: "tool_call_started",
+          thread_id: "thread-1",
+          turn_id: "turn-1",
+          call_id: "call-1",
+          title: "cargo test",
+          tool_kind: "bash",
+          raw_input: { command: "cargo test" },
+        },
+      },
+      {
+        threadId: "thread-1",
+        seq: 5,
+        turnId: "turn-1",
+        createdAtMs: 1_700_000_005_000,
+        event: {
+          kind: "tool_call_finished",
+          thread_id: "thread-1",
+          turn_id: "turn-1",
+          call_id: "call-1",
+          status: "completed",
+          output: hugeOutput,
+          raw_output: null,
+        },
+      },
+      {
+        threadId: "thread-1",
+        seq: 6,
+        turnId: "turn-1",
+        createdAtMs: 1_700_000_006_000,
+        event: {
+          kind: "plan_updated",
+          thread_id: "thread-1",
+          turn_id: "turn-1",
+          entries: [{ content: "Verify output", priority: "high", status: "in_progress" }],
+        },
+      },
+    ];
+
+    const projection = buildThreadProjection({
+      thread,
+      turns,
+      events,
+      inFlight: {
+        messages: [
+          {
+            turnId: "turn-1",
+            messageId: "msg-asst-2",
+            kind: "text",
+            contentIndex: 0,
+            text: "Working on ",
+          },
+        ],
+        pendingApprovals: [
+          {
+            id: "appr-1",
+            threadId: "thread-1",
+            turnId: "turn-1",
+            toolName: "bash",
+            summary: "Allow deleting temp file?",
+            payload: {},
+            status: "pending",
+            createdAtMs: 1_700_000_007_000,
+            resolvedAtMs: null,
+          },
+        ],
+      },
+      liveDeltas: [
+        {
+          kind: "text_delta",
+          thread_id: "thread-1",
+          turn_id: "turn-1",
+          message_id: "msg-asst-2",
+          content_index: 0,
+          offset: 11,
+          text: "the fix...",
+        },
+      ],
+    });
+
+    expect(projection.runs).toHaveLength(1);
+    expect(projection.messages).toHaveLength(2);
+    expect(projection.messages[1]?.text).toBe("Working on the fix...");
+    expect(projection.messages[1]?.streaming).toBe(true);
+
+    const toolItem = projection.turnItems.find((item) => item.type === "command_execution");
+    expect(toolItem?.type).toBe("command_execution");
+    if (toolItem && toolItem.type === "command_execution") {
+      expect(toolItem.output).toContain("output truncated: 500 lines");
+    }
+
+    expect(projection.plans).toHaveLength(1);
+    expect(projection.runtimeRequests).toHaveLength(1);
+    expect(projection.visibleTurnItems).toHaveLength(projection.turnItems.length);
+  });
+
+  it("emits server lifecycle welcome/ready and shell snapshot/synchronized on connect", async () => {
+    const project: Project = {
+      id: "proj-connect-1",
+      name: "KingsCode",
+      rootPath: "/tmp/kingscode",
+      defaultBranch: "main",
+      setupScript: null,
+      createdAtMs: 1_700_000_000_000,
+      updatedAtMs: 1_700_000_000_000,
+    };
+
+    const mockClient = {
+      ensureConnected: async () => undefined,
+      request: async <T>(method: string): Promise<T> => {
+        if (method === "system.info") {
+          return sampleSystemInfo() as T;
+        }
+        if (method === "system.env_health") {
+          return sampleEnvHealth() as T;
+        }
+        if (method === "system.settings_get") {
+          return { settings: sampleAppSettings() } satisfies SystemSettingsGetResult as T;
+        }
+        throw new Error(`Unexpected mock RPC method: ${method}`);
+      },
+      subscribeGlobalThreads: (callbacks: GlobalThreadsCallbacks) => {
+        const snapshot: ThreadsSubscribeResult = {
+          projects: [project],
+          threads: [],
+          pendingApprovalsCount: 0,
+        };
+        callbacks.onInitialSnapshot(snapshot);
+        return () => undefined;
+      },
+    } as unknown as KingsCodeDaemonClient;
+
+    const { lifecycleEvents, shellEvents } = await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const factory = yield* RpcSessionFactory;
+          const session = yield* factory.connect(preparedKingsCodeConnection());
+          const lifecycleEvents = yield* session.client[WS_METHODS.subscribeServerLifecycle](
+            {},
+          ).pipe(Stream.take(2), Stream.runCollect);
+          const shellEvents = yield* session.client[ORCHESTRATION_V2_WS_METHODS.subscribeShell](
+            {},
+          ).pipe(Stream.take(2), Stream.runCollect);
+          return {
+            lifecycleEvents,
+            shellEvents,
+          };
+        }),
+      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+    );
+
+    expect(lifecycleEvents).toHaveLength(2);
+    expect(lifecycleEvents[0]?.type).toBe("welcome");
+    if (lifecycleEvents[0]?.type === "welcome") {
+      expect(lifecycleEvents[0].payload.bootstrapStatus).toBe("complete");
+    }
+    expect(lifecycleEvents[1]?.type).toBe("ready");
+
+    expect(shellEvents).toHaveLength(2);
+    expect(shellEvents[0]?.kind).toBe("snapshot");
+    if (shellEvents[0]?.kind === "snapshot") {
+      expect(shellEvents[0].snapshot.projects).toHaveLength(1);
+    }
+    expect(shellEvents[1]?.kind).toBe("synchronized");
+  });
+
+  it("pushes settings and provider statuses to config subscribers after adding a provider", async () => {
+    const savedSettings: Array<AppSettings> = [];
+    const mockClient = {
+      ensureConnected: async () => undefined,
+      request: async <T>(method: string, params?: unknown): Promise<T> => {
+        if (method === "system.info") return sampleSystemInfo() as T;
+        if (method === "system.env_health") return sampleEnvHealth() as T;
+        if (method === "system.settings_get") {
+          return { settings: sampleAppSettings() } satisfies SystemSettingsGetResult as T;
+        }
+        if (method === "system.settings_set") {
+          const { settings } = params as { readonly settings: AppSettings };
+          savedSettings.push(settings);
+          return { settings } as T;
+        }
+        throw new Error(`Unexpected mock RPC method: ${method}`);
+      },
+    } as unknown as KingsCodeDaemonClient;
+
+    const events = await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const factory = yield* RpcSessionFactory;
+          const session = yield* factory.connect(preparedKingsCodeConnection());
+          const [collected] = yield* Effect.all(
+            [
+              session.client[WS_METHODS.subscribeServerConfig]({}).pipe(
+                Stream.take(3),
+                Stream.runCollect,
+              ),
+              Effect.sleep("20 millis").pipe(
+                Effect.andThen(
+                  session.client[WS_METHODS.serverUpdateSettings]({
+                    patch: {},
+                    providerInstanceMutation: {
+                      operation: "create",
+                      instanceId: ProviderInstanceId.make("claudeAgent_2"),
+                      instance: { driver: ProviderDriverKind.make("claudeAgent"), enabled: true },
+                    },
+                  }),
+                ),
+              ),
+            ],
+            { concurrency: "unbounded" },
+          );
+          return collected;
+        }),
+      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+    );
+
+    expect(savedSettings.at(-1)?.acpAgents.map((agent) => agent.id)).toContain("claudeAgent_2");
+    expect(events.map((event) => event.type)).toEqual([
+      "snapshot",
+      "settingsUpdated",
+      "providerStatuses",
+    ]);
+    const [, settingsEvent, statusesEvent] = events;
+    if (settingsEvent?.type === "settingsUpdated") {
+      expect(Object.keys(settingsEvent.payload.settings.providerInstances)).toContain(
+        "claudeAgent_2",
+      );
+    }
+    if (statusesEvent?.type === "providerStatuses") {
+      expect(statusesEvent.payload.providers.map((provider) => provider.instanceId)).toContain(
+        "claudeAgent_2",
+      );
+    }
+  });
+
+  it("treats blank or nullish primary bearer tokens as absent Option.none()", () => {
+    expect(Option.isNone(parsePrimaryBearerTokenOption(""))).toBe(true);
+    expect(Option.isNone(parsePrimaryBearerTokenOption("   "))).toBe(true);
+    expect(Option.isNone(parsePrimaryBearerTokenOption(null))).toBe(true);
+    expect(Option.isNone(parsePrimaryBearerTokenOption(undefined))).toBe(true);
+  });
+});

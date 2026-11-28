@@ -1,0 +1,23 @@
+{
+  "name": "kingscode",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@12.21.0",
+  "scripts": {
+    "dev:web": "pnpm --filter @kingscode/web dev",
+    "build:web": "pnpm --filter @kingscode/web build",
+    "tauri:dev": "pnpm --dir apps/desktop exec tauri dev",
+    "tauri:build": "pnpm --dir apps/desktop exec tauri build",
+    "protocol:generate": "cargo run -p kingscode-protocol --bin export_ts",
+    "protocol:check": "cargo test -p kingscode-protocol --test ts_drift",
+    "check:rust": "cargo clippy --workspace --all-targets -- -D warnings",
+    "test:rust": "cargo test --workspace",
+    "check": "pnpm protocol:check && pnpm build:web && pnpm check:rust && pnpm test:rust"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.12.6",
+    "@types/node": "catalog:",
+    "vite-plus": "catalog:"
+  }
+}

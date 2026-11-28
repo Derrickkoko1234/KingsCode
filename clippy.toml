@@ -1,0 +1,12 @@
+disallowed-methods = [
+  { path = "core::option::Option::unwrap_or", reason = "Use explicit match, if let, or let ... else instead of unwrap_or" },
+  { path = "core::option::Option::unwrap_or_else", reason = "Use explicit match, if let, or let ... else instead of unwrap_or_else" },
+  { path = "core::option::Option::unwrap_or_default", reason = "Use explicit match, if let, or let ... else instead of unwrap_or_default" },
+  { path = "core::option::Option::unwrap_unchecked", reason = "Use explicit match, if let, or let ... else instead of unwrap_unchecked" },
+  { path = "core::result::Result::unwrap_or", reason = "Use explicit match, if let, or let ... else instead of unwrap_or" },
+  { path = "core::result::Result::unwrap_or_else", reason = "Use explicit match, if let, or let ... else instead of unwrap_or_else" },
+  { path = "core::result::Result::unwrap_or_default", reason = "Use explicit match, if let, or let ... else instead of unwrap_or_default" },
+  { path = "core::result::Result::unwrap_err", reason = "Use explicit match, if let, or let ... else instead of unwrap_err" },
+  { path = "core::result::Result::expect_err", reason = "Use explicit match, if let, or let ... else instead of expect_err" },
+  { path = "core::result::Result::unwrap_unchecked", reason = "Use explicit match, if let, or let ... else instead of unwrap_unchecked" },
+]

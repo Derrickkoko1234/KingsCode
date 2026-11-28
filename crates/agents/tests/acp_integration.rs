@@ -1,0 +1,717 @@
+//! Integration tests for ACP session actor using `fake-acp-agent`.
+
+use std::fmt::Debug;
+use std::time::Duration;
+
+use kingscode_agents::AgentManager;
+use kingscode_core::{CoreDb, CoreStore, ThreadBroadcastItem};
+use kingscode_env::EnvResolver;
+use kingscode_protocol::{
+    AgentAuthState, AgentConfigValue, AgentLogin, AgentLoginPhase, AppSettings, ApprovalDecision,
+    ApprovalStatus, DurableEvent, ProjectAddParams, ThreadCreateParams, ThreadStatus, TurnStatus,
+};
+use kingscode_test_fixtures::fake_acp_agent_bin_path;
+
+fn ok_or_panic<T, E: Debug>(res: Result<T, E>, ctx: &str) -> T {
+    match res {
+        Ok(val) => val,
+        Err(err) => panic!("{ctx}: {err:?}"),
+    }
+}
+
+async fn wait_for_event<F>(
+    rx: &mut tokio::sync::broadcast::Receiver<ThreadBroadcastItem>,
+    predicate: F,
+) -> DurableEvent
+where
+    F: Fn(&DurableEvent) -> bool,
+{
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            panic!("timed out waiting for expected DurableEvent");
+        }
+        let rem = deadline - now;
+        match tokio::time::timeout(rem, rx.recv()).await {
+            Ok(Ok(ThreadBroadcastItem::Durable(rec))) => {
+                if predicate(&rec.event) {
+                    return rec.event;
+                }
+            }
+            Ok(Ok(ThreadBroadcastItem::Delta(_))) => continue,
+            Ok(Err(err)) => panic!("broadcast error waiting for event: {err}"),
+            Err(_) => panic!("timed out waiting for expected DurableEvent"),
+        }
+    }
+}
+
+async fn setup_manager() -> (
+    tempfile::TempDir,
+    tempfile::TempDir,
+    CoreStore,
+    std::sync::Arc<AgentManager>,
+) {
+    let data_dir = ok_or_panic(tempfile::tempdir(), "data tempdir");
+    let proj_dir = ok_or_panic(tempfile::tempdir(), "proj tempdir");
+    let db = ok_or_panic(CoreDb::open(data_dir.path()).await, "CoreDb::open");
+    let store = CoreStore::new(db);
+    let env_resolver = EnvResolver::new(
+        data_dir.path().to_path_buf(),
+        AppSettings::default().acp_agents,
+    );
+    let manager = AgentManager::new(store.clone(), env_resolver, None);
+    let fake_bin = ok_or_panic(fake_acp_agent_bin_path(), "build fake-acp-agent");
+    manager.set_agent_override(
+        "opencode",
+        fake_bin.to_string_lossy().into_owned(),
+        Vec::new(),
+    );
+    (data_dir, proj_dir, store, manager)
+}
+
+#[tokio::test]
+async fn acp_happy_path_permission_interrupt_unknown_malformed_and_hang() {
+    let (_data_dir, proj_dir, store, manager) = setup_manager().await;
+    let project = ok_or_panic(
+        store
+            .add_project(ProjectAddParams {
+                id: None,
+                root_path: proj_dir.path().to_string_lossy().into_owned(),
+                name: Some("AgentRepo".to_string()),
+                setup_script: None,
+            })
+            .await,
+        "add_project",
+    );
+    let thread = ok_or_panic(
+        store
+            .create_thread(
+                ThreadCreateParams {
+                    id: None,
+                    project_id: project.id.clone(),
+                    title: Some("ACP Test".to_string()),
+                    provider: None,
+                    provider_agent_id: None,
+                    model: None,
+                    workspace_mode: None,
+                },
+                "opencode",
+            )
+            .await,
+        "create_thread",
+    );
+
+    let mut sub = ok_or_panic(store.subscribe_thread(&thread.id, 0).await, "subscribe");
+
+    // 1. Happy path streaming turn
+    ok_or_panic(
+        manager
+            .send_turn(
+                &thread.id,
+                "hello world".to_string(),
+                Vec::new(),
+                None,
+                Vec::new(),
+                Some("client-message-1".to_string()),
+            )
+            .await,
+        "send happy turn",
+    );
+    // The stored user message keeps the client's id so the UI can replace its own copy.
+    wait_for_event(&mut sub.live_rx, |ev| {
+        matches!(ev, DurableEvent::UserMessage { message_id, .. } if message_id == "client-message-1")
+    })
+    .await;
+    wait_for_event(&mut sub.live_rx, |ev| {
+        matches!(ev, DurableEvent::TurnCompleted { .. })
+    })
+    .await;
+
+    // 2. Unknown agent->client JSON-RPC request (-32601)
+    ok_or_panic(
+        manager
+            .send_turn(
+                &thread.id,
+                "trigger_unknown_request".to_string(),
+                Vec::new(),
+                None,
+                Vec::new(),
+                None,
+            )
+            .await,
+        "send unknown req turn",
+    );
+    let msg_ev = wait_for_event(&mut sub.live_rx, |ev| {
+        matches!(ev, DurableEvent::MessageCompleted { .. })
+    })
+    .await;
+    if let DurableEvent::MessageCompleted { text, .. } = msg_ev {
+        assert!(text.contains("-32601"));
+    }
+    wait_for_event(&mut sub.live_rx, |ev| {
+        matches!(ev, DurableEvent::TurnCompleted { .. })
+    })
+    .await;
+
+    // 3. Malformed NDJSON + unknown sessionUpdate variant
+    ok_or_panic(
+        manager
+            .send_turn(
+                &thread.id,
+                "trigger_malformed".to_string(),
+                Vec::new(),
+                None,
+                Vec::new(),
+                None,
+            )
+            .await,
+        "send malformed turn",
+    );
+    wait_for_event(&mut sub.live_rx, |ev| {
+        matches!(ev, DurableEvent::TurnCompleted { .. })
+    })
+    .await;
+
+    // 4. Interactive permission approval -> WaitingApproval -> AllowOnce -> TurnCompleted
+    ok_or_panic(
+        manager
+            .send_turn(
+                &thread.id,
+                "trigger_permission".to_string(),
+                Vec::new(),
+                None,
+                Vec::new(),
+                None,
+            )
+            .await,
+        "send perm turn",
+    );
+    let perm_ev = wait_for_event(&mut sub.live_rx, |ev| {
+        matches!(ev, DurableEvent::PermissionRequested { .. })
+    })
+    .await;
+    let approval_id = match perm_ev {
+        DurableEvent::PermissionRequested { approval_id, .. } => approval_id,
+        _ => panic!("expected PermissionRequested"),
+    };
+    let thread_waiting = ok_or_panic(store.get_thread(&thread.id).await, "get waiting thread");
+    assert_eq!(thread_waiting.status, ThreadStatus::WaitingApproval);
+
+    let res = ok_or_panic(
+        manager
+            .respond_approval(&approval_id, ApprovalDecision::AllowOnce)
+            .await,
+        "respond AllowOnce",
+    );
+    assert!(!res.already_resolved);
+    wait_for_event(&mut sub.live_rx, |ev| {
+        matches!(ev, DurableEvent::TurnCompleted { .. })
+    })
+    .await;
+
+    // 5. Interrupt during pending permission -> cancels pending approval first, then session/cancel -> TurnInterrupted
+    ok_or_panic(
+        manager
+            .send_turn(
+                &thread.id,
+                "trigger_permission".to_string(),
+                Vec::new(),
+                None,
+                Vec::new(),
+                None,
+            )
+            .await,
+        "send perm turn 2",
+    );
+    let perm_ev2 = wait_for_event(&mut sub.live_rx, |ev| {
+        matches!(ev, DurableEvent::PermissionRequested { .. })
+    })
+    .await;
+    let approval_id2 = match perm_ev2 {
+        DurableEvent::PermissionRequested { approval_id, .. } => approval_id,
+        _ => panic!("expected PermissionRequested"),
+    };
+    ok_or_panic(manager.interrupt_turn(&thread.id).await, "interrupt_turn");
+    wait_for_event(&mut sub.live_rx, |ev| {
+        matches!(ev, DurableEvent::TurnInterrupted { .. })
+    })
+    .await;
+    let cancelled_row = ok_or_panic(
+        store.get_approval(&approval_id2).await,
+        "get cancelled approval",
+    );
+    assert_eq!(cancelled_row.status, ApprovalStatus::Cancelled);
+
+    // 6. Hung agent ignoring session/cancel -> PGID escalation kills cleanly on shutdown_all
+    ok_or_panic(
+        manager
+            .send_turn(
+                &thread.id,
+                "trigger_hang".to_string(),
+                Vec::new(),
+                None,
+                Vec::new(),
+                None,
+            )
+            .await,
+        "send hang turn",
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    manager.shutdown_all().await;
+    assert_eq!(manager.active_turn_count(), 0);
+    let turns = ok_or_panic(store.list_turns(&thread.id).await, "list_turns");
+    assert_eq!(
+        turns.last().map(|t| t.status),
+        Some(TurnStatus::Interrupted)
+    );
+}
+
+#[tokio::test]
+async fn acp_session_load_suppresses_duplicate_history_replay() {
+    let (data_dir, proj_dir, store, manager) = setup_manager().await;
+    let project = ok_or_panic(
+        store
+            .add_project(ProjectAddParams {
+                id: None,
+                root_path: proj_dir.path().to_string_lossy().into_owned(),
+                name: Some("ResumeRepo".to_string()),
+                setup_script: None,
+            })
+            .await,
+        "add_project",
+    );
+    let thread = ok_or_panic(
+        store
+            .create_thread(
+                ThreadCreateParams {
+                    id: None,
+                    project_id: project.id.clone(),
+                    title: Some("Load Test".to_string()),
+                    provider: None,
+                    provider_agent_id: None,
+                    model: None,
+                    workspace_mode: None,
+                },
+                "opencode",
+            )
+            .await,
+        "create_thread",
+    );
+    // Simulate a previous provider_session_id stored in SQLite (forcing `session/load` on first spawn).
+    ok_or_panic(
+        store
+            .update_thread_provider_session_id(&thread.id, "fake-session-1")
+            .await,
+        "seed provider_session_id",
+    );
+
+    let mut sub = ok_or_panic(store.subscribe_thread(&thread.id, 0).await, "subscribe");
+    ok_or_panic(
+        manager
+            .send_turn(
+                &thread.id,
+                "fresh prompt".to_string(),
+                Vec::new(),
+                None,
+                Vec::new(),
+                None,
+            )
+            .await,
+        "send turn after load",
+    );
+    wait_for_event(&mut sub.live_rx, |ev| {
+        matches!(ev, DurableEvent::TurnCompleted { .. })
+    })
+    .await;
+
+    let final_sub = ok_or_panic(
+        store.subscribe_thread(&thread.id, 0).await,
+        "read all events",
+    );
+    let has_replayed_history = final_sub.initial.events.iter().any(|rec| {
+        if let DurableEvent::MessageCompleted { text, .. } = &rec.event {
+            text.contains("Historical message replayed on load")
+        } else {
+            false
+        }
+    });
+    assert!(
+        !has_replayed_history,
+        "session/load history replay must NOT be persisted into thread_events"
+    );
+
+    manager.shutdown_all().await;
+    drop(data_dir);
+}
+
+fn use_fake_agent_with_flag(manager: &AgentManager, flag: &str) {
+    let fake_bin = ok_or_panic(fake_acp_agent_bin_path(), "build fake-acp-agent");
+    manager.set_agent_override(
+        "opencode",
+        fake_bin.to_string_lossy().into_owned(),
+        vec![flag.to_string()],
+    );
+}
+
+async fn create_thread_in(store: &CoreStore, proj_dir: &tempfile::TempDir) -> String {
+    let project = ok_or_panic(
+        store
+            .add_project(ProjectAddParams {
+                id: None,
+                root_path: proj_dir.path().to_string_lossy().into_owned(),
+                name: Some("ConfigRepo".to_string()),
+                setup_script: None,
+            })
+            .await,
+        "add_project",
+    );
+    let thread = ok_or_panic(
+        store
+            .create_thread(
+                ThreadCreateParams {
+                    id: None,
+                    project_id: project.id,
+                    title: Some("Config Test".to_string()),
+                    provider: None,
+                    provider_agent_id: None,
+                    model: None,
+                    workspace_mode: None,
+                },
+                "opencode",
+            )
+            .await,
+        "create_thread",
+    );
+    thread.id
+}
+
+fn config_value(config_id: &str, value: &str) -> AgentConfigValue {
+    AgentConfigValue {
+        config_id: config_id.to_string(),
+        value: value.to_string(),
+    }
+}
+
+/// Sends a `report_config` turn and returns the setting requests the agent saw
+/// before the prompt.
+async fn run_report_turn(
+    manager: &AgentManager,
+    rx: &mut tokio::sync::broadcast::Receiver<ThreadBroadcastItem>,
+    thread_id: &str,
+    model: &str,
+    config_values: Vec<AgentConfigValue>,
+) -> String {
+    ok_or_panic(
+        manager
+            .send_turn(
+                thread_id,
+                "report_config".to_string(),
+                Vec::new(),
+                Some(model.to_string()),
+                config_values,
+                None,
+            )
+            .await,
+        "send report turn",
+    );
+    let message =
+        wait_for_event(rx, |ev| matches!(ev, DurableEvent::MessageCompleted { .. })).await;
+    wait_for_event(rx, |ev| matches!(ev, DurableEvent::TurnCompleted { .. })).await;
+    match message {
+        DurableEvent::MessageCompleted { text, .. } => text,
+        other => panic!("expected MessageCompleted, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn turn_applies_changed_model_and_config_values_before_prompt() {
+    let (_data_dir, proj_dir, store, manager) = setup_manager().await;
+    let thread_id = create_thread_in(&store, &proj_dir).await;
+    let mut sub = ok_or_panic(store.subscribe_thread(&thread_id, 0).await, "subscribe");
+    let rx = &mut sub.live_rx;
+
+    let first = run_report_turn(
+        &manager,
+        rx,
+        &thread_id,
+        "opus",
+        vec![
+            config_value("effort", "high"),
+            config_value("unknown-option", "x"),
+        ],
+    )
+    .await;
+    assert_eq!(first, "applied: model=opus,effort=high");
+
+    // Unchanged values are not resent.
+    let unchanged = run_report_turn(
+        &manager,
+        rx,
+        &thread_id,
+        "opus",
+        vec![config_value("effort", "high")],
+    )
+    .await;
+    assert_eq!(unchanged, "applied: ");
+
+    // A model the agent does not offer is ignored, and a rejected value does not fail the turn.
+    let rejected = run_report_turn(
+        &manager,
+        rx,
+        &thread_id,
+        "claude-sonnet-4-5",
+        vec![
+            config_value("effort", "rejected"),
+            config_value("effort", "medium"),
+        ],
+    )
+    .await;
+    assert_eq!(rejected, "applied: effort=rejected,effort=medium");
+
+    // Interrupting while a setting request is unanswered ends the turn without a prompt.
+    ok_or_panic(
+        manager
+            .send_turn(
+                &thread_id,
+                "report_config".to_string(),
+                Vec::new(),
+                None,
+                vec![config_value("effort", "stall")],
+                None,
+            )
+            .await,
+        "send stalled turn",
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    ok_or_panic(manager.interrupt_turn(&thread_id).await, "interrupt_turn");
+    wait_for_event(rx, |ev| matches!(ev, DurableEvent::TurnInterrupted { .. })).await;
+    let after_interrupt = run_report_turn(&manager, rx, &thread_id, "default", Vec::new()).await;
+    assert_eq!(after_interrupt, "applied: effort=stall,model=default");
+
+    manager.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn legacy_agent_changes_model_with_set_model() {
+    let (_data_dir, proj_dir, store, manager) = setup_manager().await;
+    use_fake_agent_with_flag(&manager, "--legacy-models");
+
+    let probe = ok_or_panic(manager.probe("opencode", false).await, "probe");
+    let Some(model_option) = probe.config_options.first() else {
+        panic!("expected a synthetic model option: {probe:?}");
+    };
+    assert_eq!(model_option.category.as_deref(), Some("model"));
+    assert_eq!(model_option.current_value.as_deref(), Some("small"));
+    assert_eq!(model_option.choices.len(), 2);
+
+    let thread_id = create_thread_in(&store, &proj_dir).await;
+    let mut sub = ok_or_panic(store.subscribe_thread(&thread_id, 0).await, "subscribe");
+    let applied =
+        run_report_turn(&manager, &mut sub.live_rx, &thread_id, "large", Vec::new()).await;
+    assert_eq!(applied, "applied: set_model=large");
+    manager.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn signed_out_agent_reports_unauthenticated_and_each_turn_fails_cleanly() {
+    let (_data_dir, proj_dir, store, manager) = setup_manager().await;
+    use_fake_agent_with_flag(&manager, "--signed-out");
+
+    let probe = ok_or_panic(manager.probe("opencode", false).await, "probe");
+    assert_eq!(probe.error, None);
+    assert_eq!(probe.auth_state, AgentAuthState::Unauthenticated);
+    assert!(probe.config_options.is_empty());
+
+    let thread_id = create_thread_in(&store, &proj_dir).await;
+    let mut sub = ok_or_panic(store.subscribe_thread(&thread_id, 0).await, "subscribe");
+    // The second turn must not hang on the process whose session/new failed.
+    for _ in 0..2 {
+        ok_or_panic(
+            manager
+                .send_turn(
+                    &thread_id,
+                    "hello".to_string(),
+                    Vec::new(),
+                    None,
+                    Vec::new(),
+                    None,
+                )
+                .await,
+            "send signed-out turn",
+        );
+        let failed = wait_for_event(&mut sub.live_rx, |ev| {
+            matches!(ev, DurableEvent::TurnFailed { .. })
+        })
+        .await;
+        assert!(matches!(
+            failed,
+            DurableEvent::TurnFailed {
+                auth_required: true,
+                ..
+            }
+        ));
+    }
+    manager.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn probe_returns_models_account_and_sign_in_methods() {
+    let (_data_dir, _proj_dir, _store, manager) = setup_manager().await;
+    let fake_bin = ok_or_panic(fake_acp_agent_bin_path(), "fake bin")
+        .to_string_lossy()
+        .into_owned();
+
+    let probe = ok_or_panic(manager.probe("opencode", false).await, "probe");
+    assert_eq!(probe.error, None);
+    assert_eq!(probe.agent_name.as_deref(), Some("fake-acp-agent"));
+    assert_eq!(probe.agent_version.as_deref(), Some("9.9.9"));
+    assert!(probe.can_logout);
+    assert_eq!(probe.auth_state, AgentAuthState::Authenticated);
+    let account = probe
+        .account
+        .as_ref()
+        .map(|a| (a.label.as_str(), a.plan.as_deref(), a.email.as_deref()));
+    assert_eq!(
+        account,
+        Some(("Fake Pro", Some("pro"), Some("dev@example.com")))
+    );
+
+    let option_ids: Vec<&str> = probe.config_options.iter().map(|o| o.id.as_str()).collect();
+    assert_eq!(option_ids, ["model", "effort"]);
+    let model_values: Vec<&str> = probe
+        .config_options
+        .iter()
+        .take(1)
+        .flat_map(|o| o.choices.iter().map(|c| c.value.as_str()))
+        .collect();
+    assert_eq!(model_values, ["default", "opus"]);
+
+    let methods: Vec<(&str, &str, usize)> = probe
+        .auth_methods
+        .iter()
+        .map(|m| (m.id.as_str(), m.command.as_str(), m.args.len()))
+        .collect();
+    assert_eq!(
+        methods,
+        [
+            ("fake-login", "/bin/sh", 2),
+            ("fake-console-login", fake_bin.as_str(), 1),
+        ]
+    );
+
+    let cached = ok_or_panic(manager.probe("opencode", false).await, "cached probe");
+    assert_eq!(cached, probe);
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let refreshed = ok_or_panic(manager.probe("opencode", true).await, "refreshed probe");
+    assert!(refreshed.probed_at_ms > probe.probed_at_ms);
+
+    let signed_out = ok_or_panic(manager.logout("opencode").await, "logout");
+    assert_eq!(signed_out.error, None);
+    assert!(manager.probe("missing-agent", false).await.is_err());
+
+    manager.set_agent_override("opencode", "/nonexistent/agent".to_string(), Vec::new());
+    let broken = ok_or_panic(manager.probe("opencode", true).await, "broken probe");
+    assert_eq!(broken.auth_state, AgentAuthState::Unknown);
+    assert!(
+        broken
+            .error
+            .is_some_and(|e| e.contains("failed to spawn ACP agent"))
+    );
+    manager.shutdown_all().await;
+}
+
+async fn wait_for_login(
+    manager: &AgentManager,
+    login_id: &str,
+    predicate: impl Fn(&AgentLogin) -> bool,
+) -> AgentLogin {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    loop {
+        let login = ok_or_panic(manager.login_status(login_id), "login_status");
+        if predicate(&login) {
+            return login;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for login: {login:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+#[tokio::test]
+async fn login_captures_output_and_url_accepts_input_and_can_be_cancelled() {
+    let (_data_dir, _proj_dir, _store, manager) = setup_manager().await;
+
+    let before = ok_or_panic(manager.probe("opencode", false).await, "probe");
+    let started = ok_or_panic(manager.login_start("opencode", None).await, "login_start");
+    assert_eq!(started.method_id, "fake-login");
+    assert_eq!(started.phase, AgentLoginPhase::Running);
+    let waiting = wait_for_login(&manager, &started.login_id, |l| {
+        l.authorization_url.is_some()
+    })
+    .await;
+    assert_eq!(
+        waiting.authorization_url.as_deref(),
+        Some("https://example.com/x")
+    );
+    ok_or_panic(
+        manager.login_input(&started.login_id, "code-123\n".to_string()),
+        "login_input",
+    );
+    let done = wait_for_login(&manager, &started.login_id, |l| {
+        l.phase != AgentLoginPhase::Running
+    })
+    .await;
+    assert_eq!(done.phase, AgentLoginPhase::Succeeded);
+    assert_eq!(done.exit_code, Some(0));
+    assert!(done.output.contains("got code-123"), "{}", done.output);
+    assert!(
+        manager
+            .login_input(&started.login_id, "late\n".to_string())
+            .is_err()
+    );
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let after = ok_or_panic(manager.probe("opencode", false).await, "probe after login");
+    assert!(
+        after.probed_at_ms > before.probed_at_ms,
+        "a successful sign-in must invalidate the cached probe"
+    );
+
+    let failing = ok_or_panic(manager.login_start("opencode", None).await, "failing login");
+    ok_or_panic(
+        manager.login_input(&failing.login_id, "fail\n".to_string()),
+        "fail input",
+    );
+    let failed = wait_for_login(&manager, &failing.login_id, |l| {
+        l.phase != AgentLoginPhase::Running
+    })
+    .await;
+    assert_eq!(failed.phase, AgentLoginPhase::Failed);
+    assert_eq!(failed.exit_code, Some(1));
+    assert!(failed.message.is_some());
+
+    let replaced = ok_or_panic(manager.login_start("opencode", None).await, "first login");
+    let current = ok_or_panic(manager.login_start("opencode", None).await, "second login");
+    let replaced_now = ok_or_panic(manager.login_status(&replaced.login_id), "replaced status");
+    assert_eq!(replaced_now.phase, AgentLoginPhase::Cancelled);
+    let cancelled = ok_or_panic(manager.login_cancel(&current.login_id).await, "cancel");
+    assert_eq!(cancelled.phase, AgentLoginPhase::Cancelled);
+
+    assert!(
+        manager
+            .login_start("opencode", Some("nope".to_string()))
+            .await
+            .is_err()
+    );
+
+    let running = ok_or_panic(
+        manager.login_start("opencode", None).await,
+        "shutdown login",
+    );
+    manager.shutdown_all().await;
+    let stopped = ok_or_panic(manager.login_status(&running.login_id), "after shutdown");
+    assert_eq!(stopped.phase, AgentLoginPhase::Cancelled);
+    assert!(manager.login_start("opencode", None).await.is_err());
+}

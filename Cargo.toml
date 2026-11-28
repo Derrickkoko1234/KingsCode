@@ -1,0 +1,47 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/protocol",
+  "crates/env",
+  "crates/core",
+  "crates/test-fixtures",
+  "crates/agents",
+  "crates/daemon",
+  "apps/desktop/src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+question_mark_used = "deny"
+indexing_slicing = "deny"
+manual_unwrap_or = "allow"
+manual_unwrap_or_default = "allow"
+
+[workspace.dependencies]
+axum = { version = "0.8", features = ["ws", "macros"] }
+fs4 = "0.13"
+futures-util = "0.3"
+getrandom = "0.3"
+parking_lot = "0.12"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite", "migrate"] }
+subtle = "2"
+sysinfo = "0.33"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["codec"] }
+tower = { version = "0.5", features = ["util"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+ts-rs = { version = "10", features = ["serde-json-impl"] }
+url = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+nix = { version = "0.29", features = ["user", "signal", "process"] }

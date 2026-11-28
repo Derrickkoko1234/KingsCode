@@ -1,0 +1,42 @@
+[package]
+name = "kingscode-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "KingsCode Tauri v2 desktop shell"
+
+[lib]
+name = "kingscode_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[lints]
+workspace = true
+
+[build-dependencies]
+tauri-build = { version = "2.7", features = [] }
+
+[dependencies]
+kingscode-protocol = { path = "../../../crates/protocol" }
+kingscode-daemon = { path = "../../../crates/daemon" }
+kingscode-env = { path = "../../../crates/env" }
+kingscode-core = { path = "../../../crates/core" }
+tokio.workspace = true
+parking_lot.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2.12", features = [] }
+tauri-plugin-dialog = "2.8"
+tauri-plugin-notification = "2"
+tauri-plugin-opener = "2.7"
+tauri-plugin-single-instance = "2"
+tauri-plugin-window-state = "2"
+url.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["NSProcessInfo", "NSString", "NSObject"] }
+
+[dev-dependencies]
+tempfile.workspace = true

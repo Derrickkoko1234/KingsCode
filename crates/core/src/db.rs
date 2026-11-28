@@ -1,0 +1,158 @@
+//! SQLite pool configuration with separate single-writer and multi-reader pools,
+//! secure directory/file permissions, and WAL maintenance.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use sqlx::SqlitePool;
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
+
+use crate::CoreError;
+
+const DB_FILENAME: &str = "kingscode.db";
+
+/// Holds separated SQLite writer (`max_connections = 1`) and reader pools.
+#[derive(Clone)]
+pub struct CoreDb {
+    writer: SqlitePool,
+    reader: SqlitePool,
+    db_path: PathBuf,
+    blobs_dir: PathBuf,
+}
+
+fn ensure_dir_0700(path: &Path) -> Result<(), CoreError> {
+    if !path.exists()
+        && let Err(err) = fs::create_dir_all(path)
+    {
+        return Err(CoreError::Io(format!(
+            "failed to create directory {}: {err}",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(err) = fs::set_permissions(path, fs::Permissions::from_mode(0o700)) {
+            return Err(CoreError::Io(format!(
+                "failed to set 0700 permissions on {}: {err}",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn ensure_file_0600(path: &Path) -> Result<(), CoreError> {
+    #[cfg(unix)]
+    if path.exists() {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(err) = fs::set_permissions(path, fs::Permissions::from_mode(0o600)) {
+            return Err(CoreError::Io(format!(
+                "failed to set 0600 permissions on {}: {err}",
+                path.display()
+            )));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+impl CoreDb {
+    /// Opens SQLite under `data_dir/kingscode.db`, runs migrations, and configures
+    /// WAL mode with dedicated writer and reader pools.
+    pub async fn open(data_dir: &Path) -> Result<Self, CoreError> {
+        if let Err(err) = ensure_dir_0700(data_dir) {
+            return Err(err);
+        }
+        let blobs_dir = data_dir.join("blobs");
+        if let Err(err) = ensure_dir_0700(&blobs_dir) {
+            return Err(err);
+        }
+
+        let db_path = data_dir.join(DB_FILENAME);
+        let writer_opts = SqliteConnectOptions::new()
+            .filename(&db_path)
+            .create_if_missing(true)
+            .foreign_keys(true)
+            .busy_timeout(Duration::from_secs(5))
+            .journal_mode(SqliteJournalMode::Wal)
+            .synchronous(SqliteSynchronous::Normal);
+
+        let writer = match SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(writer_opts)
+            .await
+        {
+            Ok(pool) => pool,
+            Err(err) => return Err(CoreError::Database(format!("open writer pool: {err}"))),
+        };
+
+        if let Err(err) = sqlx::migrate!("./migrations").run(&writer).await {
+            return Err(CoreError::Database(format!("run migrations: {err}")));
+        }
+
+        if let Err(err) = ensure_file_0600(&db_path) {
+            return Err(err);
+        }
+
+        let reader_opts = SqliteConnectOptions::new()
+            .filename(&db_path)
+            .read_only(true)
+            .foreign_keys(true)
+            .busy_timeout(Duration::from_secs(5));
+
+        let reader = match SqlitePoolOptions::new()
+            .max_connections(4)
+            .connect_with(reader_opts)
+            .await
+        {
+            Ok(pool) => pool,
+            Err(err) => return Err(CoreError::Database(format!("open reader pool: {err}"))),
+        };
+
+        Ok(Self {
+            writer,
+            reader,
+            db_path,
+            blobs_dir,
+        })
+    }
+
+    pub fn writer(&self) -> &SqlitePool {
+        &self.writer
+    }
+
+    pub fn reader(&self) -> &SqlitePool {
+        &self.reader
+    }
+
+    pub fn db_path(&self) -> &Path {
+        &self.db_path
+    }
+
+    pub fn blobs_dir(&self) -> &Path {
+        &self.blobs_dir
+    }
+
+    /// Flushes the SQLite WAL cleanly and runs `PRAGMA optimize`.
+    pub async fn checkpoint_and_optimize(&self) -> Result<(), CoreError> {
+        if let Err(err) = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE);")
+            .execute(&self.writer)
+            .await
+        {
+            return Err(CoreError::Database(format!("wal_checkpoint: {err}")));
+        }
+        if let Err(err) = sqlx::query("PRAGMA optimize;").execute(&self.writer).await {
+            return Err(CoreError::Database(format!("pragma optimize: {err}")));
+        }
+        Ok(())
+    }
+
+    /// Closes both pools cleanly.
+    pub async fn close(&self) {
+        self.reader.close().await;
+        self.writer.close().await;
+    }
+}

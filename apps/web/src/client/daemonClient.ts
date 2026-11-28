@@ -1,0 +1,502 @@
+/**
+ * Typed WebSocket client communicating with the embedded KingsCode Rust daemon
+ * via `@kingscode/protocol`, with first-frame auth, request/response correlation,
+ * delta batching, exponential reconnect, and `afterSeq` resync replay.
+ */
+import type {
+  ClientFrame,
+  DaemonBootstrap,
+  DurableEvent,
+  EphemeralDelta,
+  InFlightSnapshot,
+  PendingApproval,
+  Project,
+  RpcError,
+  ServerFrame,
+  Thread,
+  ThreadEventRecord,
+  ThreadSubscribeResult,
+  ThreadsSubscribeResult,
+  Turn,
+} from "@kingscode/protocol";
+
+import { getKingsCodeDaemonBootstrap } from "./daemonBootstrap";
+import { DeltaBatcher } from "./deltaBatcher";
+
+const INITIAL_RECONNECT_MS = 250;
+const MAX_RECONNECT_MS = 5_000;
+const REQUEST_TIMEOUT_MS = 30_000;
+const AUTH_TIMEOUT_MS = 5_000;
+
+export type DaemonConnectionState = "disconnected" | "connecting" | "connected";
+
+export class DaemonRpcError extends Error {
+  readonly code: string;
+
+  constructor(error: RpcError) {
+    super(error.message);
+    this.name = "DaemonRpcError";
+    this.code = error.code;
+  }
+}
+
+export interface ThreadSubscriptionCallbacks {
+  readonly onInitialSnapshot: (snapshot: ThreadSubscribeResult) => void;
+  readonly onEvent: (seq: number, event: DurableEvent) => void;
+  readonly onDeltas: (deltas: ReadonlyArray<EphemeralDelta>) => void;
+  readonly onError?: (error: Error) => void;
+}
+
+export interface GlobalThreadsCallbacks {
+  readonly onInitialSnapshot: (snapshot: ThreadsSubscribeResult) => void;
+  readonly onEvent: (seq: number, event: DurableEvent) => void;
+  readonly onError?: (error: Error) => void;
+}
+
+interface PendingRpc {
+  readonly resolve: (value: unknown) => void;
+  readonly reject: (error: Error) => void;
+  readonly timeout: ReturnType<typeof setTimeout>;
+}
+
+interface ActiveThreadSubscription {
+  readonly threadId: string;
+  readonly batcher: DeltaBatcher;
+  readonly listeners: Set<ThreadSubscriptionCallbacks>;
+  lastSeq: number;
+  initialized: boolean;
+  latestSnapshot: ThreadSubscribeResult | null;
+}
+
+interface GlobalSubscriptionEntry {
+  readonly callbacks: GlobalThreadsCallbacks;
+}
+
+export class KingsCodeDaemonClient {
+  private readonly getBootstrap: () => DaemonBootstrap | null;
+  private socket: WebSocket | null = null;
+  private connectPromise: Promise<void> | null = null;
+  private connectionState: DaemonConnectionState = "disconnected";
+  private readonly stateListeners = new Set<(state: DaemonConnectionState) => void>();
+  private readonly pendingRpcs = new Map<string, PendingRpc>();
+  private readonly threadSubs = new Map<string, ActiveThreadSubscription>();
+  private readonly globalSubs = new Set<GlobalSubscriptionEntry>();
+  private reconnectAttempt = 0;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private disposed = false;
+
+  constructor(getBootstrap: () => DaemonBootstrap | null = getKingsCodeDaemonBootstrap) {
+    this.getBootstrap = getBootstrap;
+  }
+
+  getState(): DaemonConnectionState {
+    return this.connectionState;
+  }
+
+  onConnectionStateChange(listener: (state: DaemonConnectionState) => void): () => void {
+    this.stateListeners.add(listener);
+    listener(this.connectionState);
+    return () => {
+      this.stateListeners.delete(listener);
+    };
+  }
+
+  async ensureConnected(): Promise<void> {
+    if (this.disposed) {
+      throw new Error("KingsCode daemon client is disposed");
+    }
+    if (this.connectionState === "connected" && this.socket?.readyState === WebSocket.OPEN) {
+      return;
+    }
+    if (this.connectPromise) {
+      return this.connectPromise;
+    }
+
+    const bootstrap = this.getBootstrap();
+    if (!bootstrap) {
+      throw new Error("KingsCode daemon bootstrap is unavailable");
+    }
+
+    this.connectPromise = this.openAndAuthenticate(bootstrap).finally(() => {
+      this.connectPromise = null;
+    });
+    return this.connectPromise;
+  }
+
+  async request<TResult>(method: string, params: unknown = {}): Promise<TResult> {
+    await this.ensureConnected();
+    return this.sendRpcOverOpenSocket<TResult>(method, params);
+  }
+
+  subscribeGlobalThreads(callbacks: GlobalThreadsCallbacks): () => void {
+    const entry: GlobalSubscriptionEntry = { callbacks };
+    const shouldSubscribe = this.globalSubs.size === 0;
+    this.globalSubs.add(entry);
+
+    void this.ensureConnected()
+      .then(() => {
+        if (shouldSubscribe || this.globalSubs.has(entry)) {
+          return this.sendRpcOverOpenSocket<ThreadsSubscribeResult>("threads.subscribe", {});
+        }
+        return null;
+      })
+      .then((snapshot) => {
+        if (snapshot && this.globalSubs.has(entry)) {
+          entry.callbacks.onInitialSnapshot(snapshot);
+        }
+      })
+      .catch((error: unknown) => {
+        const err = error instanceof Error ? error : new Error(String(error));
+        entry.callbacks.onError?.(err);
+      });
+
+    return () => {
+      this.globalSubs.delete(entry);
+    };
+  }
+
+  subscribeThread(threadId: string, callbacks: ThreadSubscriptionCallbacks): () => void {
+    let sub = this.threadSubs.get(threadId);
+    const isNew = !sub;
+    if (!sub) {
+      const listeners = new Set<ThreadSubscriptionCallbacks>();
+      const batcher = new DeltaBatcher((deltas) => {
+        for (const listener of listeners) {
+          listener.onDeltas(deltas);
+        }
+      });
+      sub = {
+        threadId,
+        batcher,
+        listeners,
+        lastSeq: 0,
+        initialized: false,
+        latestSnapshot: null,
+      };
+      this.threadSubs.set(threadId, sub);
+    }
+
+    sub.listeners.add(callbacks);
+
+    if (sub.initialized && sub.latestSnapshot) {
+      callbacks.onInitialSnapshot(sub.latestSnapshot);
+    } else if (isNew) {
+      void this.resyncThread(threadId);
+    }
+
+    return () => {
+      const current = this.threadSubs.get(threadId);
+      if (!current) {
+        return;
+      }
+      current.listeners.delete(callbacks);
+      if (current.listeners.size === 0) {
+        current.batcher.dispose();
+        this.threadSubs.delete(threadId);
+        if (this.connectionState === "connected" && this.socket?.readyState === WebSocket.OPEN) {
+          void this.sendRpcOverOpenSocket("thread.unsubscribe", { threadId }).catch(() => undefined);
+        }
+      }
+    };
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    if (this.reconnectTimer !== null) {
+      globalThis.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    for (const sub of this.threadSubs.values()) {
+      sub.batcher.dispose();
+    }
+    this.threadSubs.clear();
+    this.globalSubs.clear();
+    this.rejectAllPending(new Error("Daemon client disposed"));
+    this.socket?.close();
+    this.socket = null;
+    this.setState("disconnected");
+  }
+
+  private setState(next: DaemonConnectionState): void {
+    if (this.connectionState === next) {
+      return;
+    }
+    this.connectionState = next;
+    for (const listener of this.stateListeners) {
+      listener(next);
+    }
+  }
+
+  private openAndAuthenticate(bootstrap: DaemonBootstrap): Promise<void> {
+    this.setState("connecting");
+    return new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const ws = new WebSocket(bootstrap.wsUrl);
+      const authTimeout = globalThis.setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          ws.close();
+          reject(new Error("Timed out authenticating with KingsCode daemon"));
+        }
+      }, AUTH_TIMEOUT_MS);
+
+      const failHandshake = (err: Error) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        globalThis.clearTimeout(authTimeout);
+        this.setState("disconnected");
+        reject(err);
+      };
+
+      ws.addEventListener("open", () => {
+        const authFrame: ClientFrame = { type: "auth", token: bootstrap.token };
+        ws.send(JSON.stringify(authFrame));
+      });
+
+      ws.addEventListener("message", (event) => {
+        if (typeof event.data !== "string") {
+          return;
+        }
+        let frame: ServerFrame;
+        try {
+          frame = JSON.parse(event.data) as ServerFrame;
+        } catch {
+          return;
+        }
+
+        if (!settled) {
+          if (frame.type === "auth_ok") {
+            settled = true;
+            globalThis.clearTimeout(authTimeout);
+            this.socket = ws;
+            this.reconnectAttempt = 0;
+            this.setState("connected");
+            this.resubscribeAllAfterReconnect();
+            resolve();
+            return;
+          }
+          if (frame.type === "auth_err") {
+            failHandshake(new Error(`Daemon authentication failed: ${frame.message}`));
+            ws.close();
+            return;
+          }
+          return;
+        }
+
+        this.handleServerFrame(frame);
+      });
+
+      ws.addEventListener("error", () => {
+        failHandshake(new Error("WebSocket connection error to KingsCode daemon"));
+      });
+
+      ws.addEventListener("close", () => {
+        if (!settled) {
+          failHandshake(new Error("WebSocket closed before daemon authentication completed"));
+          return;
+        }
+        if (this.socket === ws) {
+          this.socket = null;
+          this.setState("disconnected");
+          this.rejectAllPending(new Error("KingsCode daemon socket disconnected"));
+          this.scheduleReconnect();
+        }
+      });
+    });
+  }
+
+  private sendRpcOverOpenSocket<TResult>(method: string, params: unknown): Promise<TResult> {
+    const ws = this.socket;
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      return Promise.reject(new Error(`Cannot send RPC '${method}': socket not open`));
+    }
+
+    const id =
+      typeof globalThis.crypto?.randomUUID === "function"
+        ? globalThis.crypto.randomUUID()
+        : `req-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+
+    return new Promise<TResult>((resolve, reject) => {
+      const timeout = globalThis.setTimeout(() => {
+        this.pendingRpcs.delete(id);
+        reject(new Error(`RPC '${method}' timed out after ${REQUEST_TIMEOUT_MS}ms`));
+      }, REQUEST_TIMEOUT_MS);
+
+      this.pendingRpcs.set(id, {
+        resolve: resolve as (value: unknown) => void,
+        reject,
+        timeout,
+      });
+
+      const frame: ClientFrame = {
+        type: "req",
+        id,
+        method,
+        params: params as ClientFrame extends { params: infer P } ? P : never,
+      };
+      ws.send(JSON.stringify(frame));
+    });
+  }
+
+  private handleServerFrame(frame: ServerFrame): void {
+    switch (frame.type) {
+      case "res": {
+        const pending = this.pendingRpcs.get(frame.id);
+        if (!pending) {
+          return;
+        }
+        this.pendingRpcs.delete(frame.id);
+        globalThis.clearTimeout(pending.timeout);
+        if (frame.ok) {
+          pending.resolve(frame.result ?? null);
+        } else {
+          pending.reject(
+            frame.error
+              ? new DaemonRpcError(frame.error)
+              : new Error("Unknown daemon RPC error"),
+          );
+        }
+        return;
+      }
+
+      case "event": {
+        if (frame.topic === "threads") {
+          for (const entry of this.globalSubs) {
+            entry.callbacks.onEvent(frame.seq, frame.event);
+          }
+          return;
+        }
+        if (frame.topic.startsWith("thread:")) {
+          const threadId = frame.topic.slice("thread:".length);
+          const sub = this.threadSubs.get(threadId);
+          if (!sub) {
+            return;
+          }
+          if (frame.seq <= sub.lastSeq) {
+            return;
+          }
+          sub.lastSeq = frame.seq;
+          for (const listener of sub.listeners) {
+            listener.onEvent(frame.seq, frame.event);
+          }
+        }
+        return;
+      }
+
+      case "delta": {
+        if (frame.topic.startsWith("thread:")) {
+          const threadId = frame.topic.slice("thread:".length);
+          const sub = this.threadSubs.get(threadId);
+          sub?.batcher.push(frame.delta);
+        }
+        return;
+      }
+
+      case "resync_required": {
+        void this.resyncThread(frame.thread_id);
+        return;
+      }
+
+      case "auth_err": {
+        this.socket?.close();
+        return;
+      }
+
+      case "auth_ok":
+        return;
+    }
+  }
+
+  private async resyncThread(threadId: string): Promise<void> {
+    const sub = this.threadSubs.get(threadId);
+    if (!sub) {
+      return;
+    }
+
+    try {
+      await this.ensureConnected();
+      const result = await this.sendRpcOverOpenSocket<ThreadSubscribeResult>("thread.subscribe", {
+        threadId,
+        afterSeq: sub.initialized ? sub.lastSeq : 0,
+      });
+      if (!this.threadSubs.has(threadId)) {
+        return;
+      }
+      sub.lastSeq = Math.max(sub.lastSeq, result.lastReplayedSeq);
+      sub.initialized = true;
+      sub.latestSnapshot = result;
+      for (const listener of sub.listeners) {
+        listener.onInitialSnapshot(result);
+      }
+    } catch (error) {
+      const err = error instanceof Error ? error : new Error(String(error));
+      for (const listener of sub.listeners) {
+        listener.onError?.(err);
+      }
+    }
+  }
+
+  private resubscribeAllAfterReconnect(): void {
+    if (this.globalSubs.size > 0) {
+      void this.sendRpcOverOpenSocket<ThreadsSubscribeResult>("threads.subscribe", {})
+        .then((snapshot) => {
+          for (const entry of this.globalSubs) {
+            entry.callbacks.onInitialSnapshot(snapshot);
+          }
+        })
+        .catch(() => undefined);
+    }
+
+    for (const threadId of this.threadSubs.keys()) {
+      void this.resyncThread(threadId);
+    }
+  }
+
+  private rejectAllPending(error: Error): void {
+    for (const pending of this.pendingRpcs.values()) {
+      globalThis.clearTimeout(pending.timeout);
+      pending.reject(error);
+    }
+    this.pendingRpcs.clear();
+  }
+
+  private scheduleReconnect(): void {
+    if (this.disposed || this.reconnectTimer !== null) {
+      return;
+    }
+    const delayMs = Math.min(
+      INITIAL_RECONNECT_MS * 2 ** this.reconnectAttempt,
+      MAX_RECONNECT_MS,
+    );
+    this.reconnectAttempt += 1;
+    this.reconnectTimer = globalThis.setTimeout(() => {
+      this.reconnectTimer = null;
+      if (!this.disposed) {
+        void this.ensureConnected().catch(() => {
+          this.scheduleReconnect();
+        });
+      }
+    }, delayMs);
+  }
+}
+
+let singletonClient: KingsCodeDaemonClient | null = null;
+
+/** Returns the process-wide `KingsCodeDaemonClient` singleton. */
+export function getKingsCodeDaemonClient(): KingsCodeDaemonClient {
+  if (!singletonClient) {
+    singletonClient = new KingsCodeDaemonClient();
+  }
+  return singletonClient;
+}
+
+export type DaemonTypesCheck = {
+  project: Project;
+  thread: Thread;
+  turn: Turn;
+  event: ThreadEventRecord;
+  inFlight: InFlightSnapshot;
+  approval: PendingApproval;
+};

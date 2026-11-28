@@ -1,0 +1,26 @@
+PLAN.md
+
+# Rust / Cargo
+target/
+**/*.rs.bk
+apps/desktop/src-tauri/gen/
+apps/desktop/src-tauri/target/
+
+# Node / pnpm / Vite
+node_modules/
+dist/
+.vite/
+*.tsbuildinfo
+
+# OS / Environment
+.DS_Store
+.env
+.env.*
+!.env.example
+
+# Private planning notes
+CHECKLIST.md
+
+# Assets without a redistribution license (kept locally, never published; see NOTICE.md)
+apps/web/src/components/device/models/*.glb
+patches/@cursor__sdk@1.5.0.patch

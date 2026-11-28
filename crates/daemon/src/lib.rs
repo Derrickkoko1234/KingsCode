@@ -1,0 +1,279 @@
+//! Embedded Axum HTTP + WebSocket daemon coordinating `crates/core`,
+//! `crates/env`, and `crates/agents` with strict loopback/token/origin security.
+
+pub mod auth;
+pub mod http;
+pub mod lock;
+pub mod middleware;
+pub mod ws;
+
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use axum::Router;
+use axum::middleware as axum_middleware;
+use axum::routing::get;
+use kingscode_agents::AgentManager;
+use kingscode_core::{CoreDb, CoreError, CoreStore, reconcile_on_startup};
+use kingscode_env::EnvResolver;
+use kingscode_protocol::{DaemonBootstrap, PROTOCOL_VERSION, SystemInfo};
+use parking_lot::Mutex;
+use thiserror::Error;
+use tokio::net::TcpListener;
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
+use tracing::{info, warn};
+
+use crate::auth::LaunchToken;
+use crate::lock::DaemonLock;
+use crate::middleware::{bearer_auth_guard, default_allowed_origins, host_and_origin_guard};
+
+/// Errors produced by daemon startup, locking, or runtime operations.
+#[derive(Debug, Error)]
+pub enum DaemonError {
+    #[error("another KingsCode instance already holds lock {0}")]
+    AlreadyRunning(String),
+    #[error("I/O error: {0}")]
+    Io(String),
+    #[error("core persistence error: {0}")]
+    Core(#[from] CoreError),
+    #[error("internal error: {0}")]
+    Internal(String),
+}
+
+/// Configuration for starting the KingsCode daemon.
+#[derive(Clone)]
+pub struct DaemonConfig {
+    pub data_dir: PathBuf,
+    pub app_version: String,
+    pub extra_allowed_origins: Vec<String>,
+    pub ws_auth_timeout_ms: u64,
+    pub active_turns_hook: Option<Arc<dyn Fn(usize) + Send + Sync>>,
+}
+
+impl DaemonConfig {
+    pub fn new(data_dir: PathBuf, app_version: impl Into<String>) -> Self {
+        Self {
+            data_dir,
+            app_version: app_version.into(),
+            extra_allowed_origins: Vec::new(),
+            ws_auth_timeout_ms: 5_000,
+            active_turns_hook: None,
+        }
+    }
+}
+
+/// Shared runtime state held by the daemon and Tauri IPC handlers.
+pub struct DaemonState {
+    pub port: u16,
+    pub expected_host: String,
+    pub allowed_origins: HashSet<String>,
+    pub token: LaunchToken,
+    pub data_dir: PathBuf,
+    pub app_version: String,
+    pub ws_auth_timeout_ms: u64,
+    pub store: CoreStore,
+    pub env_resolver: Arc<EnvResolver>,
+    pub agent_manager: Arc<AgentManager>,
+    pub shutting_down: AtomicBool,
+}
+
+impl DaemonState {
+    pub fn bootstrap(&self) -> DaemonBootstrap {
+        DaemonBootstrap {
+            ws_url: format!("ws://127.0.0.1:{}/ws", self.port),
+            http_url: format!("http://127.0.0.1:{}", self.port),
+            token: self.token.as_str().to_string(),
+        }
+    }
+
+    pub fn system_info(&self) -> SystemInfo {
+        SystemInfo {
+            environment_id: "kingscode-local".to_string(),
+            app_name: "KingsCode".to_string(),
+            version: self.app_version.clone(),
+            os: std::env::consts::OS.to_string(),
+            arch: std::env::consts::ARCH.to_string(),
+            protocol_version: PROTOCOL_VERSION,
+            data_dir: self.data_dir.to_string_lossy().into_owned(),
+        }
+    }
+}
+
+/// Builds the full Axum router with Host/Origin/Bearer security middleware.
+pub fn build_router(state: Arc<DaemonState>) -> Router {
+    let api_router = Router::new()
+        .route("/health", get(http::health_handler))
+        .route("/system/info", get(http::system_info_handler))
+        .route("/system/env-health", get(http::env_health_handler))
+        .route_layer(axum_middleware::from_fn_with_state(
+            Arc::clone(&state),
+            bearer_auth_guard,
+        ));
+
+    #[allow(unused_mut)]
+    let mut app = Router::new()
+        .route("/ws", get(ws::ws_upgrade_handler))
+        .route(
+            "/.well-known/t3/environment",
+            get(http::environment_descriptor_handler),
+        )
+        .nest("/api", api_router);
+
+    #[cfg(feature = "test-bootstrap")]
+    {
+        app = app.route("/__test_bootstrap", get(http::test_bootstrap_handler));
+    }
+
+    app.layer(axum_middleware::from_fn_with_state(
+        Arc::clone(&state),
+        host_and_origin_guard,
+    ))
+    .with_state(state)
+}
+
+/// Handle to a running KingsCode daemon supporting deterministic graceful shutdown.
+pub struct DaemonHandle {
+    state: Arc<DaemonState>,
+    lock: Mutex<Option<DaemonLock>>,
+    shutdown_tx: Mutex<Option<oneshot::Sender<()>>>,
+    server_task: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl DaemonHandle {
+    /// Starts the daemon on a pre-bound loopback `TcpListener`.
+    ///
+    /// Acquires `daemon.lock` BEFORE opening SQLite or running startup reconciliation.
+    pub async fn start(
+        listener: TcpListener,
+        config: DaemonConfig,
+    ) -> Result<Arc<Self>, DaemonError> {
+        let local_addr = match listener.local_addr() {
+            Ok(addr) => addr,
+            Err(err) => return Err(DaemonError::Io(format!("read listener local_addr: {err}"))),
+        };
+        let port = local_addr.port();
+
+        let lock = match DaemonLock::acquire(&config.data_dir) {
+            Ok(lock) => lock,
+            Err(err) => return Err(err),
+        };
+
+        let db = match CoreDb::open(&config.data_dir).await {
+            Ok(db) => db,
+            Err(err) => {
+                lock.release();
+                return Err(DaemonError::Core(err));
+            }
+        };
+
+        let store = CoreStore::new(db);
+        if let Err(err) = reconcile_on_startup(&store).await {
+            warn!(error = %err, "startup crash reconciliation reported an error");
+        }
+
+        let settings = match store.get_settings().await {
+            Ok(s) => s,
+            Err(err) => {
+                warn!(error = %err, "failed to load persisted settings; using defaults");
+                kingscode_protocol::AppSettings::default()
+            }
+        };
+
+        let env_resolver = EnvResolver::new(config.data_dir.clone(), settings.acp_agents);
+        env_resolver.spawn_background_refresh();
+
+        let agent_manager = AgentManager::new(
+            store.clone(),
+            Arc::clone(&env_resolver),
+            config.active_turns_hook,
+        );
+
+        let token = match LaunchToken::generate() {
+            Ok(tok) => tok,
+            Err(err) => {
+                lock.release();
+                return Err(err);
+            }
+        };
+
+        let state = Arc::new(DaemonState {
+            port,
+            expected_host: format!("127.0.0.1:{port}"),
+            allowed_origins: default_allowed_origins(&config.extra_allowed_origins),
+            token,
+            data_dir: config.data_dir,
+            app_version: config.app_version,
+            ws_auth_timeout_ms: config.ws_auth_timeout_ms,
+            store,
+            env_resolver,
+            agent_manager,
+            shutting_down: AtomicBool::new(false),
+        });
+
+        let router = build_router(Arc::clone(&state));
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+
+        let server_task = tokio::spawn(async move {
+            let server = axum::serve(listener, router).with_graceful_shutdown(async move {
+                let _ = shutdown_rx.await;
+            });
+            if let Err(err) = server.await {
+                warn!(error = %err, "daemon HTTP/WS server exited with error");
+            }
+        });
+
+        info!(port, "KingsCode daemon listening on loopback");
+
+        Ok(Arc::new(Self {
+            state,
+            lock: Mutex::new(Some(lock)),
+            shutdown_tx: Mutex::new(Some(shutdown_tx)),
+            server_task: Mutex::new(Some(server_task)),
+        }))
+    }
+
+    pub fn state(&self) -> &Arc<DaemonState> {
+        &self.state
+    }
+
+    pub fn bootstrap(&self) -> DaemonBootstrap {
+        self.state.bootstrap()
+    }
+
+    /// Executes the deterministic bounded teardown sequence:
+    /// 1. Reject new RPCs / turn starts.
+    /// 2. Shut down all running agent sessions (cancel + stdin EOF + PGID escalation).
+    /// 3. Stop HTTP/WS server.
+    /// 4. Checkpoint SQLite WAL (`TRUNCATE`) + optimize + close pools.
+    /// 5. Release `daemon.lock`.
+    pub async fn shutdown(&self) {
+        if self.state.shutting_down.swap(true, Ordering::SeqCst) {
+            return;
+        }
+
+        self.state.agent_manager.shutdown_all().await;
+
+        let tx_opt = self.shutdown_tx.lock().take();
+        if let Some(tx) = tx_opt {
+            let _ = tx.send(());
+        }
+
+        let task_opt = self.server_task.lock().take();
+        if let Some(task) = task_opt {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(1), task).await;
+        }
+
+        if let Err(err) = self.state.store.db().checkpoint_and_optimize().await {
+            warn!(error = %err, "failed to checkpoint SQLite during shutdown");
+        }
+        self.state.store.db().close().await;
+
+        let lock_opt = self.lock.lock().take();
+        if let Some(lock) = lock_opt {
+            lock.release();
+        }
+    }
+}

@@ -1,0 +1,16 @@
+[package]
+name = "kingscode-test-fixtures"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Deterministic test fixture agent binaries for KingsCode integration tests"
+
+[lints]
+workspace = true
+
+[dependencies]
+serde_json.workspace = true
+
+[[bin]]
+name = "fake-acp-agent"
+path = "src/bin/fake_acp_agent.rs"

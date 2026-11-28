@@ -1,0 +1,566 @@
+//! Short-lived ACP handshakes outside any thread: probing an agent for its
+//! models, config options and sign-in state, signing out, and caching probes.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use kingscode_core::CoreStore;
+use kingscode_protocol::{
+    AcpAgentConfig, AgentAccount, AgentAuthMethod, AgentAuthState, AgentConfigChoice,
+    AgentConfigOption, AgentProbe,
+};
+use parking_lot::Mutex;
+use serde_json::{Value, json};
+use tokio::sync::watch;
+use tracing::debug;
+
+use crate::acp::{RunningProcess, initialize_params, spawn_acp_process};
+
+const SHORT_SESSION_TIMEOUT: Duration = Duration::from_secs(20);
+const SESSION_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+const AUTH_REQUIRED_CODE: i64 = -32000;
+const STDERR_IN_ERROR_MAX_BYTES: usize = 1024;
+
+/// Config options reported by an ACP session.
+#[derive(Debug, Default)]
+pub(crate) struct SessionConfig {
+    pub(crate) options: Vec<AgentConfigOption>,
+    /// True when the only option was synthesized from the older `models` field,
+    /// so the model is changed with `session/set_model`.
+    pub(crate) uses_legacy_set_model: bool,
+}
+
+/// A failed JSON-RPC request; `code` is `None` for transport failures.
+struct RpcFailure {
+    code: Option<i64>,
+    message: String,
+}
+
+impl RpcFailure {
+    fn transport(message: String) -> Self {
+        Self {
+            code: None,
+            message,
+        }
+    }
+}
+
+/// One agent process driven request-by-request.
+struct ShortSession {
+    process: RunningProcess,
+    next_rpc_id: u64,
+}
+
+impl ShortSession {
+    async fn spawn(
+        agent: &AcpAgentConfig,
+        env: &BTreeMap<String, String>,
+        cwd: &Path,
+        store: &CoreStore,
+    ) -> Result<Self, String> {
+        match spawn_acp_process(&agent.command, &agent.args, cwd, env, None, store).await {
+            Ok(process) => Ok(Self {
+                process,
+                next_rpc_id: 0,
+            }),
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn send(&self, frame: &Value) -> Result<(), RpcFailure> {
+        let Some(ref stdin_tx) = self.process.stdin_tx else {
+            return Err(RpcFailure::transport(
+                "ACP stdin pipe is closed".to_string(),
+            ));
+        };
+        match stdin_tx.send(frame.to_string()).await {
+            Ok(()) => Ok(()),
+            Err(_) => Err(RpcFailure::transport(
+                "ACP stdin writer task closed".to_string(),
+            )),
+        }
+    }
+
+    /// Sends a request and waits for its response. Notifications are ignored and
+    /// agent-to-client requests are refused so the agent never deadlocks.
+    async fn request(&mut self, method: &str, params: Value) -> Result<Value, RpcFailure> {
+        self.next_rpc_id += 1;
+        let request_id = format!("kc-{}", self.next_rpc_id);
+        let frame = json!({
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "method": method,
+            "params": params,
+        });
+        if let Err(failure) = self.send(&frame).await {
+            return Err(failure);
+        }
+
+        loop {
+            let line = match self.process.stdout_rx.recv().await {
+                Some(Ok(line)) => line,
+                Some(Err(err)) => return Err(RpcFailure::transport(err)),
+                None => {
+                    return Err(RpcFailure::transport(self.describe_early_exit(method)));
+                }
+            };
+            let Ok(message) = serde_json::from_str::<Value>(line.trim()) else {
+                continue;
+            };
+            let Some(id) = message.get("id").filter(|id| !id.is_null()) else {
+                continue;
+            };
+            if let Some(agent_method) = message.get("method").and_then(Value::as_str) {
+                let refusal = json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {
+                        "code": -32601,
+                        "message": format!("Method '{agent_method}' is not implemented by KingsCode")
+                    }
+                });
+                if let Err(failure) = self.send(&refusal).await {
+                    return Err(failure);
+                }
+                continue;
+            }
+            if id.as_str() != Some(request_id.as_str()) {
+                continue;
+            }
+            if let Some(error) = message.get("error") {
+                let detail = match error.get("message").and_then(Value::as_str) {
+                    Some(text) => text,
+                    None => "ACP request failed",
+                };
+                return Err(RpcFailure {
+                    code: error.get("code").and_then(Value::as_i64),
+                    message: format!("{method} failed: {detail}"),
+                });
+            }
+            return match message.get("result") {
+                Some(result) => Ok(result.clone()),
+                None => Ok(Value::Null),
+            };
+        }
+    }
+
+    fn describe_early_exit(&self, method: &str) -> String {
+        let mut stderr = self.process.stderr_tail.lock().clone();
+        crate::process::truncate_to_tail(&mut stderr, STDERR_IN_ERROR_MAX_BYTES);
+        if stderr.is_empty() {
+            format!("ACP agent exited during {method}")
+        } else {
+            format!("ACP agent exited during {method}: {stderr}")
+        }
+    }
+}
+
+fn now_epoch_ms() -> i64 {
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(duration) => match i64::try_from(duration.as_millis()) {
+            Ok(ms) => ms,
+            Err(_) => i64::MAX,
+        },
+        Err(_) => 0,
+    }
+}
+
+fn string_field(value: &Value, key: &str) -> Option<String> {
+    value.get(key).and_then(Value::as_str).map(str::to_string)
+}
+
+fn parse_choice(item: &Value, value_key: &str) -> Option<AgentConfigChoice> {
+    let Some(value) = string_field(item, value_key) else {
+        return None;
+    };
+    let name = match string_field(item, "name") {
+        Some(name) => name,
+        None => value.clone(),
+    };
+    Some(AgentConfigChoice {
+        value,
+        name,
+        description: string_field(item, "description"),
+    })
+}
+
+/// Maps ACP `configOptions` entries of type `select`, flattening option groups.
+pub(crate) fn parse_config_options(items: &[Value]) -> Vec<AgentConfigOption> {
+    let mut options = Vec::new();
+    for item in items {
+        if item.get("type").and_then(Value::as_str) != Some("select") {
+            continue;
+        }
+        let Some(id) = string_field(item, "id") else {
+            continue;
+        };
+        let mut choices = Vec::new();
+        if let Some(entries) = item.get("options").and_then(Value::as_array) {
+            for entry in entries {
+                match entry.get("options").and_then(Value::as_array) {
+                    Some(grouped) => choices.extend(
+                        grouped
+                            .iter()
+                            .filter_map(|choice| parse_choice(choice, "value")),
+                    ),
+                    None => choices.extend(parse_choice(entry, "value")),
+                }
+            }
+        }
+        let name = match string_field(item, "name") {
+            Some(name) => name,
+            None => id.clone(),
+        };
+        options.push(AgentConfigOption {
+            id,
+            name,
+            description: string_field(item, "description"),
+            category: string_field(item, "category"),
+            current_value: string_field(item, "currentValue"),
+            choices,
+        });
+    }
+    options
+}
+
+/// Reads the config of a `session/new`, `session/load` or `session/resume`
+/// result, falling back to the older `models` field.
+pub(crate) fn parse_session_config(result: &Value) -> SessionConfig {
+    if let Some(items) = result.get("configOptions").and_then(Value::as_array)
+        && !items.is_empty()
+    {
+        return SessionConfig {
+            options: parse_config_options(items),
+            uses_legacy_set_model: false,
+        };
+    }
+    let Some(models) = result
+        .pointer("/models/availableModels")
+        .and_then(Value::as_array)
+    else {
+        return SessionConfig::default();
+    };
+    SessionConfig {
+        options: vec![AgentConfigOption {
+            id: "model".to_string(),
+            name: "Model".to_string(),
+            description: None,
+            category: Some("model".to_string()),
+            current_value: result
+                .pointer("/models/currentModelId")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            choices: models
+                .iter()
+                .filter_map(|model| parse_choice(model, "modelId"))
+                .collect(),
+        }],
+        uses_legacy_set_model: true,
+    }
+}
+
+fn string_list(value: Option<&Value>) -> Vec<String> {
+    match value.and_then(Value::as_array) {
+        Some(items) => items
+            .iter()
+            .filter_map(|item| item.as_str().map(str::to_string))
+            .collect(),
+        None => Vec::new(),
+    }
+}
+
+/// Keeps only methods that sign in by running a command. Other ACP auth methods
+/// use the `authenticate` request, so running the agent for them would just start
+/// another ACP server.
+fn parse_auth_methods(initialize: &Value, agent: &AcpAgentConfig) -> Vec<AgentAuthMethod> {
+    let Some(items) = initialize.get("authMethods").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut methods = Vec::new();
+    for item in items {
+        let Some(id) = string_field(item, "id") else {
+            continue;
+        };
+        let terminal_meta = item.pointer("/_meta/terminal-auth");
+        let meta_command = terminal_meta.and_then(|meta| string_field(meta, "command"));
+        let (command, args) = match meta_command {
+            Some(command) => (
+                command,
+                string_list(terminal_meta.and_then(|meta| meta.get("args"))),
+            ),
+            None => {
+                if item.get("type").and_then(Value::as_str) != Some("terminal") {
+                    continue;
+                }
+                let mut args = agent.args.clone();
+                args.extend(string_list(item.get("args")));
+                (agent.command.clone(), args)
+            }
+        };
+        let name = match string_field(item, "name") {
+            Some(name) => name,
+            None => id.clone(),
+        };
+        methods.push(AgentAuthMethod {
+            id,
+            name,
+            description: string_field(item, "description"),
+            command,
+            args,
+        });
+    }
+    methods
+}
+
+fn apply_auth_status(status: &Value, probe: &mut AgentProbe) {
+    probe.auth_state = match status.get("state").and_then(Value::as_str) {
+        Some("authenticated") => AgentAuthState::Authenticated,
+        Some("unauthenticated") => AgentAuthState::Unauthenticated,
+        _ => AgentAuthState::Unknown,
+    };
+    let Some(accounts) = status.get("accounts").and_then(Value::as_array) else {
+        return;
+    };
+    let account = accounts
+        .iter()
+        .find(|account| account.get("active").and_then(Value::as_bool) == Some(true))
+        .or_else(|| accounts.first());
+    probe.account = account.and_then(|account| {
+        string_field(account, "label").map(|label| AgentAccount {
+            label,
+            email: string_field(account, "email"),
+            organization: string_field(account, "organization"),
+            plan: account
+                .pointer("/_meta/claudeCode/plan")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+        })
+    });
+}
+
+/// A session the agent allows closing, remembered so it can be closed after the probe.
+#[derive(Default)]
+struct ClosableSession {
+    is_close_supported: bool,
+    session_id: Option<String>,
+}
+
+/// Runs the handshake, filling `probe` as answers arrive so a failure or timeout
+/// keeps what was already learned.
+async fn run_probe_steps(
+    session: &mut ShortSession,
+    agent: &AcpAgentConfig,
+    cwd: &Path,
+    probe: &mut AgentProbe,
+    closable: &mut ClosableSession,
+) {
+    let initialize = match session.request("initialize", initialize_params()).await {
+        Ok(result) => result,
+        Err(failure) => {
+            probe.error = Some(failure.message);
+            return;
+        }
+    };
+    probe.agent_name = initialize
+        .pointer("/agentInfo/name")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    probe.agent_version = initialize
+        .pointer("/agentInfo/version")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    probe.auth_methods = parse_auth_methods(&initialize, agent);
+    let has_capability = |pointer: &str| {
+        initialize
+            .pointer(pointer)
+            .is_some_and(|value| value.is_object() || value == &Value::Bool(true))
+    };
+    probe.can_logout = has_capability("/agentCapabilities/auth/logout");
+    closable.is_close_supported = has_capability("/agentCapabilities/sessionCapabilities/close");
+
+    if has_capability("/agentCapabilities/auth/status") {
+        match session.request("auth/status", json!({})).await {
+            Ok(status) => apply_auth_status(&status, probe),
+            // Not fatal: models can still be listed.
+            Err(failure) => probe.error = Some(failure.message),
+        }
+    }
+
+    let params = json!({ "cwd": cwd.to_string_lossy(), "mcpServers": [] });
+    match session.request("session/new", params).await {
+        Ok(result) => {
+            probe.config_options = parse_session_config(&result).options;
+            closable.session_id = string_field(&result, "sessionId");
+        }
+        Err(failure) => {
+            if failure.code != Some(AUTH_REQUIRED_CODE)
+                || probe.auth_state == AgentAuthState::Authenticated
+            {
+                probe.error = Some(failure.message);
+            } else {
+                probe.auth_state = AgentAuthState::Unauthenticated;
+            }
+        }
+    }
+}
+
+/// Resolves once `cancel` turns true, and never if its sender is gone.
+async fn wait_for_cancel(mut cancel: watch::Receiver<bool>) {
+    if cancel.wait_for(|is_cancelled| *is_cancelled).await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
+/// Spawns `agent`, asks for its identity, sign-in state and session config
+/// options using `cwd` as the throwaway session directory, then stops it.
+/// Failures are reported in `AgentProbe::error`.
+pub async fn probe_acp_agent(
+    agent: &AcpAgentConfig,
+    env: &BTreeMap<String, String>,
+    store: &CoreStore,
+    cwd: &Path,
+) -> AgentProbe {
+    let (_never_cancel, cancel) = watch::channel(false);
+    probe_until_cancelled(agent, env, store, cwd, cancel).await
+}
+
+/// [`probe_acp_agent`] that stops early, still terminating the agent, when `cancel` turns true.
+pub(crate) async fn probe_until_cancelled(
+    agent: &AcpAgentConfig,
+    env: &BTreeMap<String, String>,
+    store: &CoreStore,
+    cwd: &Path,
+    cancel: watch::Receiver<bool>,
+) -> AgentProbe {
+    let mut probe = AgentProbe {
+        agent_id: agent.id.clone(),
+        probed_at_ms: now_epoch_ms(),
+        agent_name: None,
+        agent_version: None,
+        config_options: Vec::new(),
+        auth_state: AgentAuthState::Unknown,
+        account: None,
+        auth_methods: Vec::new(),
+        can_logout: false,
+        error: None,
+    };
+    let mut session = match ShortSession::spawn(agent, env, cwd, store).await {
+        Ok(session) => session,
+        Err(err) => {
+            probe.error = Some(err);
+            return probe;
+        }
+    };
+
+    let mut closable = ClosableSession::default();
+    let interruption = tokio::select! {
+        finished = tokio::time::timeout(
+            SHORT_SESSION_TIMEOUT,
+            run_probe_steps(&mut session, agent, cwd, &mut probe, &mut closable),
+        ) => finished.err().map(|_| format!(
+            "Timed out after {}s waiting for the agent",
+            SHORT_SESSION_TIMEOUT.as_secs()
+        )),
+        _ = wait_for_cancel(cancel) => Some("KingsCode is shutting down".to_string()),
+    };
+    match interruption {
+        Some(message) => probe.error = Some(message),
+        None => {
+            if closable.is_close_supported
+                && let Some(session_id) = closable.session_id
+            {
+                let close = session.request("session/close", json!({ "sessionId": session_id }));
+                if !matches!(
+                    tokio::time::timeout(SESSION_CLOSE_TIMEOUT, close).await,
+                    Ok(Ok(_))
+                ) {
+                    debug!(agent_id = %agent.id, "ACP session/close after probe failed");
+                }
+            }
+        }
+    }
+
+    session.process.terminate(store).await;
+    probe
+}
+
+async fn run_logout_steps(session: &mut ShortSession) -> Result<(), String> {
+    if let Err(failure) = session.request("initialize", initialize_params()).await {
+        return Err(failure.message);
+    }
+    match session.request("auth/logout", json!({})).await {
+        Ok(_) => Ok(()),
+        Err(failure) => Err(failure.message),
+    }
+}
+
+/// Signs the agent out with the ACP `auth/logout` request.
+pub(crate) async fn logout_until_cancelled(
+    agent: &AcpAgentConfig,
+    env: &BTreeMap<String, String>,
+    store: &CoreStore,
+    cwd: &Path,
+    cancel: watch::Receiver<bool>,
+) -> Result<(), String> {
+    let mut session = match ShortSession::spawn(agent, env, cwd, store).await {
+        Ok(session) => session,
+        Err(err) => return Err(err),
+    };
+    let outcome = tokio::select! {
+        finished = tokio::time::timeout(SHORT_SESSION_TIMEOUT, run_logout_steps(&mut session)) => {
+            match finished {
+                Ok(result) => result,
+                Err(_) => Err("Timed out waiting for the agent to sign out".to_string()),
+            }
+        }
+        _ = wait_for_cancel(cancel) => Err("KingsCode is shutting down".to_string()),
+    };
+    session.process.terminate(store).await;
+    outcome
+}
+
+#[derive(Default)]
+struct CacheSlot {
+    generation: u64,
+    probe: Option<AgentProbe>,
+}
+
+/// In-memory probes per agent id. The generation stops a probe that was already
+/// running during an invalidation from caching stale results.
+#[derive(Default)]
+pub(crate) struct ProbeCache {
+    slots: Mutex<HashMap<String, CacheSlot>>,
+}
+
+impl ProbeCache {
+    pub(crate) fn get(&self, agent_id: &str) -> Option<AgentProbe> {
+        self.slots
+            .lock()
+            .get(agent_id)
+            .and_then(|slot| slot.probe.clone())
+    }
+
+    pub(crate) fn generation(&self, agent_id: &str) -> u64 {
+        self.slots
+            .lock()
+            .entry(agent_id.to_string())
+            .or_default()
+            .generation
+    }
+
+    pub(crate) fn store_if_current(&self, generation: u64, probe: &AgentProbe) {
+        if let Some(slot) = self.slots.lock().get_mut(&probe.agent_id)
+            && slot.generation == generation
+        {
+            slot.probe = Some(probe.clone());
+        }
+    }
+
+    pub(crate) fn invalidate(&self, agent_id: &str) {
+        let mut slots = self.slots.lock();
+        let slot = slots.entry(agent_id.to_string()).or_default();
+        slot.generation += 1;
+        slot.probe = None;
+    }
+}

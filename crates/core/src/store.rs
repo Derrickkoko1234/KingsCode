@@ -1,0 +1,1779 @@
+//! Core persistence operations, transactional durable event logging,
+//! race-free `thread.subscribe`, and idempotent approval resolution.
+
+use std::fs;
+use std::path::Path;
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use kingscode_protocol::{
+    AppSettings, ApprovalDecision, ApprovalStatus, DurableEvent, EphemeralDelta, PendingApproval,
+    Project, ProjectAddParams, ProjectUpdateParams, ProviderKind, Thread, ThreadCreateParams,
+    ThreadEventRecord, ThreadStatus, ThreadSubscribeResult, Turn, TurnStatus, WorkspaceMode,
+};
+use sqlx::{Row, sqlite::SqliteRow};
+use tokio::process::Command;
+use tokio::sync::broadcast;
+use uuid::Uuid;
+
+use crate::CoreError;
+use crate::bus::{EventBus, GlobalBroadcastItem, ThreadBroadcastItem};
+use crate::db::CoreDb;
+
+/// Result of resolving a pending approval atomically.
+#[derive(Debug, Clone)]
+pub struct ApprovalResolution {
+    pub approval: PendingApproval,
+    pub already_resolved: bool,
+}
+
+/// Live subscription bundle returned by `CoreStore::subscribe_thread`.
+pub struct ThreadSubscription {
+    pub initial: ThreadSubscribeResult,
+    pub live_rx: broadcast::Receiver<ThreadBroadcastItem>,
+}
+
+/// Tracked OS process row stored in SQLite `processes`.
+#[derive(Debug, Clone)]
+pub struct TrackedProcess {
+    pub id: String,
+    pub thread_id: Option<String>,
+    pub kind: String,
+    pub pgid: i64,
+    pub leader_pid: i64,
+    pub leader_start_time: i64,
+    pub started_at_ms: i64,
+}
+
+/// Central database + event bus store shared across daemon handlers and agent actors.
+#[derive(Clone)]
+pub struct CoreStore {
+    db: CoreDb,
+    bus: Arc<EventBus>,
+}
+
+fn now_epoch_ms() -> i64 {
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(dur) => match i64::try_from(dur.as_millis()) {
+            Ok(ms) => ms,
+            Err(_) => i64::MAX,
+        },
+        Err(_) => 0,
+    }
+}
+
+fn db_err(context: &str, err: sqlx::Error) -> CoreError {
+    CoreError::Database(format!("{context}: {err}"))
+}
+
+fn row_str(row: &SqliteRow, col: &str) -> Result<String, CoreError> {
+    match row.try_get::<String, _>(col) {
+        Ok(val) => Ok(val),
+        Err(err) => Err(db_err(col, err)),
+    }
+}
+
+fn row_opt_str(row: &SqliteRow, col: &str) -> Result<Option<String>, CoreError> {
+    match row.try_get::<Option<String>, _>(col) {
+        Ok(val) => Ok(val),
+        Err(err) => Err(db_err(col, err)),
+    }
+}
+
+fn row_i64(row: &SqliteRow, col: &str) -> Result<i64, CoreError> {
+    match row.try_get::<i64, _>(col) {
+        Ok(val) => Ok(val),
+        Err(err) => Err(db_err(col, err)),
+    }
+}
+
+fn row_opt_i64(row: &SqliteRow, col: &str) -> Result<Option<i64>, CoreError> {
+    match row.try_get::<Option<i64>, _>(col) {
+        Ok(val) => Ok(val),
+        Err(err) => Err(db_err(col, err)),
+    }
+}
+
+fn row_opt_f64(row: &SqliteRow, col: &str) -> Result<Option<f64>, CoreError> {
+    match row.try_get::<Option<f64>, _>(col) {
+        Ok(val) => Ok(val),
+        Err(err) => Err(db_err(col, err)),
+    }
+}
+
+fn parse_provider(raw: &str) -> Result<ProviderKind, CoreError> {
+    match raw {
+        "acp" => Ok(ProviderKind::Acp),
+        "claude_code" => Ok(ProviderKind::ClaudeCode),
+        other => Err(CoreError::InvalidState(format!(
+            "unknown provider '{other}'"
+        ))),
+    }
+}
+
+fn provider_str(kind: ProviderKind) -> &'static str {
+    match kind {
+        ProviderKind::Acp => "acp",
+        ProviderKind::ClaudeCode => "claude_code",
+    }
+}
+
+fn parse_workspace_mode(raw: &str) -> Result<WorkspaceMode, CoreError> {
+    match raw {
+        "local" => Ok(WorkspaceMode::Local),
+        "worktree" => Ok(WorkspaceMode::Worktree),
+        other => Err(CoreError::InvalidState(format!(
+            "unknown workspace_mode '{other}'"
+        ))),
+    }
+}
+
+fn workspace_mode_str(mode: WorkspaceMode) -> &'static str {
+    match mode {
+        WorkspaceMode::Local => "local",
+        WorkspaceMode::Worktree => "worktree",
+    }
+}
+
+fn parse_thread_status(raw: &str) -> Result<ThreadStatus, CoreError> {
+    match raw {
+        "idle" => Ok(ThreadStatus::Idle),
+        "setup_running" => Ok(ThreadStatus::SetupRunning),
+        "setup_failed" => Ok(ThreadStatus::SetupFailed),
+        "running" => Ok(ThreadStatus::Running),
+        "waiting_approval" => Ok(ThreadStatus::WaitingApproval),
+        "worktree_missing" => Ok(ThreadStatus::WorktreeMissing),
+        "error" => Ok(ThreadStatus::Error),
+        other => Err(CoreError::InvalidState(format!(
+            "unknown thread status '{other}'"
+        ))),
+    }
+}
+
+pub fn thread_status_str(status: ThreadStatus) -> &'static str {
+    match status {
+        ThreadStatus::Idle => "idle",
+        ThreadStatus::SetupRunning => "setup_running",
+        ThreadStatus::SetupFailed => "setup_failed",
+        ThreadStatus::Running => "running",
+        ThreadStatus::WaitingApproval => "waiting_approval",
+        ThreadStatus::WorktreeMissing => "worktree_missing",
+        ThreadStatus::Error => "error",
+    }
+}
+
+fn parse_turn_status(raw: &str) -> Result<TurnStatus, CoreError> {
+    match raw {
+        "running" => Ok(TurnStatus::Running),
+        "completed" => Ok(TurnStatus::Completed),
+        "interrupted" => Ok(TurnStatus::Interrupted),
+        "failed" => Ok(TurnStatus::Failed),
+        "superseded" => Ok(TurnStatus::Superseded),
+        other => Err(CoreError::InvalidState(format!(
+            "unknown turn status '{other}'"
+        ))),
+    }
+}
+
+pub fn turn_status_str(status: TurnStatus) -> &'static str {
+    match status {
+        TurnStatus::Running => "running",
+        TurnStatus::Completed => "completed",
+        TurnStatus::Interrupted => "interrupted",
+        TurnStatus::Failed => "failed",
+        TurnStatus::Superseded => "superseded",
+    }
+}
+
+fn parse_approval_status(raw: &str) -> Result<ApprovalStatus, CoreError> {
+    match raw {
+        "pending" => Ok(ApprovalStatus::Pending),
+        "approved" => Ok(ApprovalStatus::Approved),
+        "denied" => Ok(ApprovalStatus::Denied),
+        "cancelled" => Ok(ApprovalStatus::Cancelled),
+        "expired" => Ok(ApprovalStatus::Expired),
+        other => Err(CoreError::InvalidState(format!(
+            "unknown approval status '{other}'"
+        ))),
+    }
+}
+
+pub fn approval_status_str(status: ApprovalStatus) -> &'static str {
+    match status {
+        ApprovalStatus::Pending => "pending",
+        ApprovalStatus::Approved => "approved",
+        ApprovalStatus::Denied => "denied",
+        ApprovalStatus::Cancelled => "cancelled",
+        ApprovalStatus::Expired => "expired",
+    }
+}
+
+fn row_to_project(row: &SqliteRow) -> Result<Project, CoreError> {
+    Ok(Project {
+        id: match row_str(row, "id") {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        },
+        name: match row_str(row, "name") {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        },
+        root_path: match row_str(row, "root_path") {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        },
+        default_branch: match row_str(row, "default_branch") {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        },
+        setup_script: match row_opt_str(row, "setup_script") {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        },
+        created_at_ms: match row_i64(row, "created_at_ms") {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        },
+        updated_at_ms: match row_i64(row, "updated_at_ms") {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        },
+    })
+}
+
+fn row_to_thread(row: &SqliteRow) -> Result<Thread, CoreError> {
+    let provider_raw = match row_str(row, "provider") {
+        Ok(v) => v,
+        Err(e) => return Err(e),
+    };
+    let mode_raw = match row_str(row, "workspace_mode") {
+        Ok(v) => v,
+        Err(e) => return Err(e),
+    };
+    let status_raw = match row_str(row, "status") {
+        Ok(v) => v,
+        Err(e) => return Err(e),
+    };
+    let archived_int = match row_i64(row, "archived") {
+        Ok(v) => v,
+        Err(e) => return Err(e),
+    };
+
+    Ok(Thread {
+        id: match row_str(row, "id") {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        },
+        project_id: match row_str(row, "project_id") {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        },
+        title: match row_str(row, "title") {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        },
+        provider: match parse_provider(&provider_raw) {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        },
+        provider_agent_id: match row_str(row, "provider_agent_id") {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        },
+        model: match row_opt_str(row, "model") {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        },
+        provider_session_id: match row_opt_str(row, "provider_session_id") {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        },
+        workspace_mode: match parse_workspace_mode(&mode_raw) {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        },
+        branch: match row_opt_str(row, "branch") {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        },
+        base_ref: match row_opt_str(row, "base_ref") {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        },
+        worktree_path: match row_opt_str(row, "worktree_path") {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        },
+        status: match parse_thread_status(&status_raw) {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        },
+        archived: archived_int != 0,
+        last_seq: match row_i64(row, "last_seq") {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        },
+        created_at_ms: match row_i64(row, "created_at_ms") {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        },
+        updated_at_ms: match row_i64(row, "updated_at_ms") {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        },
+    })
+}
+
+fn row_to_turn(row: &SqliteRow) -> Result<Turn, CoreError> {
+    let status_raw = match row_str(row, "status") {
+        Ok(v) => v,
+        Err(e) => return Err(e),
+    };
+    Ok(Turn {
+        id: match row_str(row, "id") {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        },
+        thread_id: match row_str(row, "thread_id") {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        },
+        turn_index: match row_i64(row, "turn_index") {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        },
+        status: match parse_turn_status(&status_raw) {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        },
+        head_sha: match row_opt_str(row, "head_sha") {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        },
+        pre_turn_commit_sha: match row_opt_str(row, "pre_turn_commit_sha") {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        },
+        pre_turn_index_sha: match row_opt_str(row, "pre_turn_index_sha") {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        },
+        pre_turn_ref: match row_opt_str(row, "pre_turn_ref") {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        },
+        post_turn_commit_sha: match row_opt_str(row, "post_turn_commit_sha") {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        },
+        post_turn_ref: match row_opt_str(row, "post_turn_ref") {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        },
+        input_tokens: match row_opt_i64(row, "input_tokens") {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        },
+        output_tokens: match row_opt_i64(row, "output_tokens") {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        },
+        context_used_tokens: match row_opt_i64(row, "context_used_tokens") {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        },
+        context_window_tokens: match row_opt_i64(row, "context_window_tokens") {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        },
+        cost_usd: match row_opt_f64(row, "cost_usd") {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        },
+        started_at_ms: match row_i64(row, "started_at_ms") {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        },
+        finished_at_ms: match row_opt_i64(row, "finished_at_ms") {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        },
+    })
+}
+
+fn row_to_approval(row: &SqliteRow) -> Result<PendingApproval, CoreError> {
+    let status_raw = match row_str(row, "status") {
+        Ok(v) => v,
+        Err(e) => return Err(e),
+    };
+    let payload_json = match row_str(row, "payload_json") {
+        Ok(v) => v,
+        Err(e) => return Err(e),
+    };
+    let payload = match serde_json::from_str::<serde_json::Value>(&payload_json) {
+        Ok(val) => val,
+        Err(err) => {
+            return Err(CoreError::Serialization(format!(
+                "decode approval payload: {err}"
+            )));
+        }
+    };
+    Ok(PendingApproval {
+        id: match row_str(row, "id") {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        },
+        thread_id: match row_str(row, "thread_id") {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        },
+        turn_id: match row_opt_str(row, "turn_id") {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        },
+        tool_name: match row_str(row, "tool_name") {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        },
+        summary: match row_str(row, "summary") {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        },
+        payload,
+        status: match parse_approval_status(&status_raw) {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        },
+        created_at_ms: match row_i64(row, "created_at_ms") {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        },
+        resolved_at_ms: match row_opt_i64(row, "resolved_at_ms") {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        },
+    })
+}
+
+fn row_to_event_record(row: &SqliteRow) -> Result<ThreadEventRecord, CoreError> {
+    let payload_json = match row_str(row, "payload_json") {
+        Ok(v) => v,
+        Err(e) => return Err(e),
+    };
+    let event = match serde_json::from_str::<DurableEvent>(&payload_json) {
+        Ok(ev) => ev,
+        Err(err) => {
+            return Err(CoreError::Serialization(format!(
+                "decode thread_event: {err}"
+            )));
+        }
+    };
+    Ok(ThreadEventRecord {
+        thread_id: match row_str(row, "thread_id") {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        },
+        seq: match row_i64(row, "seq") {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        },
+        turn_id: match row_opt_str(row, "turn_id") {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        },
+        event,
+        created_at_ms: match row_i64(row, "created_at_ms") {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        },
+    })
+}
+
+fn durable_event_kind(event: &DurableEvent) -> &'static str {
+    match event {
+        DurableEvent::TurnStarted { .. } => "turn_started",
+        DurableEvent::UserMessage { .. } => "user_message",
+        DurableEvent::MessageCompleted { .. } => "message_completed",
+        DurableEvent::ThinkingCompleted { .. } => "thinking_completed",
+        DurableEvent::ToolCallStarted { .. } => "tool_call_started",
+        DurableEvent::ToolCallUpdated { .. } => "tool_call_updated",
+        DurableEvent::ToolCallFinished { .. } => "tool_call_finished",
+        DurableEvent::PermissionRequested { .. } => "permission_requested",
+        DurableEvent::PermissionResolved { .. } => "permission_resolved",
+        DurableEvent::PlanUpdated { .. } => "plan_updated",
+        DurableEvent::ModeChanged { .. } => "mode_changed",
+        DurableEvent::ContextUsage { .. } => "context_usage",
+        DurableEvent::TurnCompleted { .. } => "turn_completed",
+        DurableEvent::TurnInterrupted { .. } => "turn_interrupted",
+        DurableEvent::TurnFailed { .. } => "turn_failed",
+        DurableEvent::SessionExited { .. } => "session_exited",
+        DurableEvent::ThreadStatusChanged { .. } => "thread_status_changed",
+        DurableEvent::ProjectUpdated { .. } => "project_updated",
+        DurableEvent::ProjectRemoved { .. } => "project_removed",
+        DurableEvent::ThreadUpdated { .. } => "thread_updated",
+        DurableEvent::ThreadDeleted { .. } => "thread_deleted",
+    }
+}
+
+async fn detect_default_branch(root_path: &Path) -> String {
+    let root_str = root_path.to_string_lossy().into_owned();
+    let sym = Command::new("git")
+        .args([
+            "-C",
+            &root_str,
+            "--no-optional-locks",
+            "symbolic-ref",
+            "--short",
+            "refs/remotes/origin/HEAD",
+        ])
+        .env("GIT_LITERAL_PATHSPECS", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .output()
+        .await;
+
+    if let Ok(output) = sym
+        && output.status.success()
+    {
+        let trimmed = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if !trimmed.is_empty() {
+            if let Some(stripped) = trimmed.strip_prefix("origin/")
+                && !stripped.is_empty()
+            {
+                return stripped.to_string();
+            }
+            return trimmed;
+        }
+    }
+
+    let current = Command::new("git")
+        .args([
+            "-C",
+            &root_str,
+            "--no-optional-locks",
+            "branch",
+            "--show-current",
+        ])
+        .env("GIT_LITERAL_PATHSPECS", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .output()
+        .await;
+
+    if let Ok(output) = current
+        && output.status.success()
+    {
+        let trimmed = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if !trimmed.is_empty() {
+            return trimmed;
+        }
+    }
+
+    "main".to_string()
+}
+
+impl CoreStore {
+    pub fn new(db: CoreDb) -> Self {
+        Self {
+            db,
+            bus: Arc::new(EventBus::new()),
+        }
+    }
+
+    pub fn db(&self) -> &CoreDb {
+        &self.db
+    }
+
+    pub fn bus(&self) -> &Arc<EventBus> {
+        &self.bus
+    }
+
+    pub fn subscribe_global_threads(&self) -> broadcast::Receiver<GlobalBroadcastItem> {
+        self.bus.subscribe_global()
+    }
+
+    pub async fn list_projects(&self) -> Result<Vec<Project>, CoreError> {
+        let rows = match sqlx::query(
+            "SELECT id, name, root_path, default_branch, setup_script, created_at_ms, updated_at_ms \
+             FROM projects ORDER BY updated_at_ms DESC, name ASC",
+        )
+        .fetch_all(self.db.reader())
+        .await
+        {
+            Ok(rows) => rows,
+            Err(err) => return Err(db_err("list_projects", err)),
+        };
+
+        let mut projects = Vec::with_capacity(rows.len());
+        for row in &rows {
+            match row_to_project(row) {
+                Ok(project) => projects.push(project),
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(projects)
+    }
+
+    pub async fn get_project(&self, project_id: &str) -> Result<Project, CoreError> {
+        let row_opt = match sqlx::query(
+            "SELECT id, name, root_path, default_branch, setup_script, created_at_ms, updated_at_ms \
+             FROM projects WHERE id = ?",
+        )
+        .bind(project_id)
+        .fetch_optional(self.db.reader())
+        .await
+        {
+            Ok(row) => row,
+            Err(err) => return Err(db_err("get_project", err)),
+        };
+
+        match row_opt {
+            Some(row) => row_to_project(&row),
+            None => Err(CoreError::NotFound(format!("project '{project_id}'"))),
+        }
+    }
+
+    pub async fn add_project(&self, params: ProjectAddParams) -> Result<Project, CoreError> {
+        let raw_path = Path::new(&params.root_path);
+        let canonical = match fs::canonicalize(raw_path) {
+            Ok(path) => path,
+            Err(err) => {
+                return Err(CoreError::InvalidInput(format!(
+                    "invalid project path '{}': {err}",
+                    params.root_path
+                )));
+            }
+        };
+        if !canonical.is_dir() {
+            return Err(CoreError::InvalidInput(format!(
+                "project path '{}' is not a directory",
+                canonical.display()
+            )));
+        }
+
+        let canon_str = canonical.to_string_lossy().into_owned();
+        if let Ok(Some(existing_row)) = sqlx::query(
+            "SELECT id, name, root_path, default_branch, setup_script, created_at_ms, updated_at_ms \
+             FROM projects WHERE root_path = ?",
+        )
+        .bind(&canon_str)
+        .fetch_optional(self.db.reader())
+        .await
+            && let Ok(existing) = row_to_project(&existing_row)
+        {
+            return Ok(existing);
+        }
+
+        let name = match params.name {
+            Some(custom) if !custom.trim().is_empty() => custom.trim().to_string(),
+            _ => match canonical.file_name().and_then(|s| s.to_str()) {
+                Some(folder) if !folder.is_empty() => folder.to_string(),
+                _ => "Project".to_string(),
+            },
+        };
+        let default_branch = detect_default_branch(&canonical).await;
+        let now_ms = now_epoch_ms();
+        let id = match params.id {
+            Some(raw) if !raw.trim().is_empty() => raw.trim().to_string(),
+            _ => Uuid::new_v4().to_string(),
+        };
+
+        if let Err(err) = sqlx::query(
+            "INSERT INTO projects (id, name, root_path, default_branch, setup_script, created_at_ms, updated_at_ms) \
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&id)
+        .bind(&name)
+        .bind(&canon_str)
+        .bind(&default_branch)
+        .bind(&params.setup_script)
+        .bind(now_ms)
+        .bind(now_ms)
+        .execute(self.db.writer())
+        .await
+        {
+            return Err(db_err("insert project", err));
+        }
+
+        let project = Project {
+            id,
+            name,
+            root_path: canon_str,
+            default_branch,
+            setup_script: params.setup_script,
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+        };
+        self.bus.publish_global(DurableEvent::ProjectUpdated {
+            project: project.clone(),
+        });
+        Ok(project)
+    }
+
+    pub async fn update_project(&self, params: ProjectUpdateParams) -> Result<Project, CoreError> {
+        let existing = match self.get_project(&params.project_id).await {
+            Ok(p) => p,
+            Err(err) => return Err(err),
+        };
+        let next_name = match params.name {
+            Some(name) if !name.trim().is_empty() => name.trim().to_string(),
+            _ => existing.name,
+        };
+        let next_setup_script = match params.setup_script {
+            Some(script) => {
+                if script.trim().is_empty() {
+                    None
+                } else {
+                    Some(script)
+                }
+            }
+            None => existing.setup_script,
+        };
+        let now_ms = now_epoch_ms();
+
+        if let Err(err) = sqlx::query(
+            "UPDATE projects SET name = ?, setup_script = ?, updated_at_ms = ? WHERE id = ?",
+        )
+        .bind(&next_name)
+        .bind(&next_setup_script)
+        .bind(now_ms)
+        .bind(&existing.id)
+        .execute(self.db.writer())
+        .await
+        {
+            return Err(db_err("update project", err));
+        }
+
+        let updated = Project {
+            id: existing.id,
+            name: next_name,
+            root_path: existing.root_path,
+            default_branch: existing.default_branch,
+            setup_script: next_setup_script,
+            created_at_ms: existing.created_at_ms,
+            updated_at_ms: now_ms,
+        };
+        self.bus.publish_global(DurableEvent::ProjectUpdated {
+            project: updated.clone(),
+        });
+        Ok(updated)
+    }
+
+    pub async fn remove_project(&self, project_id: &str) -> Result<bool, CoreError> {
+        let threads = match self.list_threads(Some(project_id), true).await {
+            Ok(list) => list,
+            Err(err) => return Err(err),
+        };
+
+        let result = match sqlx::query("DELETE FROM projects WHERE id = ?")
+            .bind(project_id)
+            .execute(self.db.writer())
+            .await
+        {
+            Ok(res) => res,
+            Err(err) => return Err(db_err("remove_project", err)),
+        };
+
+        let removed = result.rows_affected() > 0;
+        if removed {
+            for thread in threads {
+                self.bus.remove_thread(&thread.id);
+                self.remove_thread_blobs(&thread.id);
+                self.bus.publish_global(DurableEvent::ThreadDeleted {
+                    thread_id: thread.id,
+                });
+            }
+            self.bus.publish_global(DurableEvent::ProjectRemoved {
+                project_id: project_id.to_string(),
+            });
+        }
+        Ok(removed)
+    }
+
+    pub async fn list_threads(
+        &self,
+        project_id: Option<&str>,
+        include_archived: bool,
+    ) -> Result<Vec<Thread>, CoreError> {
+        let rows = match (project_id, include_archived) {
+            (Some(pid), true) => {
+                sqlx::query(
+                    "SELECT id, project_id, title, provider, provider_agent_id, model, provider_session_id, \
+                     workspace_mode, branch, base_ref, worktree_path, status, archived, last_seq, created_at_ms, updated_at_ms \
+                     FROM threads WHERE project_id = ? ORDER BY updated_at_ms DESC",
+                )
+                .bind(pid)
+                .fetch_all(self.db.reader())
+                .await
+            }
+            (Some(pid), false) => {
+                sqlx::query(
+                    "SELECT id, project_id, title, provider, provider_agent_id, model, provider_session_id, \
+                     workspace_mode, branch, base_ref, worktree_path, status, archived, last_seq, created_at_ms, updated_at_ms \
+                     FROM threads WHERE project_id = ? AND archived = 0 ORDER BY updated_at_ms DESC",
+                )
+                .bind(pid)
+                .fetch_all(self.db.reader())
+                .await
+            }
+            (None, true) => {
+                sqlx::query(
+                    "SELECT id, project_id, title, provider, provider_agent_id, model, provider_session_id, \
+                     workspace_mode, branch, base_ref, worktree_path, status, archived, last_seq, created_at_ms, updated_at_ms \
+                     FROM threads ORDER BY updated_at_ms DESC",
+                )
+                .fetch_all(self.db.reader())
+                .await
+            }
+            (None, false) => {
+                sqlx::query(
+                    "SELECT id, project_id, title, provider, provider_agent_id, model, provider_session_id, \
+                     workspace_mode, branch, base_ref, worktree_path, status, archived, last_seq, created_at_ms, updated_at_ms \
+                     FROM threads WHERE archived = 0 ORDER BY updated_at_ms DESC",
+                )
+                .fetch_all(self.db.reader())
+                .await
+            }
+        };
+
+        let rows = match rows {
+            Ok(rows) => rows,
+            Err(err) => return Err(db_err("list_threads", err)),
+        };
+
+        let mut threads = Vec::with_capacity(rows.len());
+        for row in &rows {
+            match row_to_thread(row) {
+                Ok(thread) => threads.push(thread),
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(threads)
+    }
+
+    pub async fn get_thread(&self, thread_id: &str) -> Result<Thread, CoreError> {
+        let row_opt = match sqlx::query(
+            "SELECT id, project_id, title, provider, provider_agent_id, model, provider_session_id, \
+             workspace_mode, branch, base_ref, worktree_path, status, archived, last_seq, created_at_ms, updated_at_ms \
+             FROM threads WHERE id = ?",
+        )
+        .bind(thread_id)
+        .fetch_optional(self.db.reader())
+        .await
+        {
+            Ok(row) => row,
+            Err(err) => return Err(db_err("get_thread", err)),
+        };
+
+        match row_opt {
+            Some(row) => row_to_thread(&row),
+            None => Err(CoreError::NotFound(format!("thread '{thread_id}'"))),
+        }
+    }
+
+    pub async fn create_thread(
+        &self,
+        params: ThreadCreateParams,
+        default_agent_id: &str,
+    ) -> Result<Thread, CoreError> {
+        let project = match self.get_project(&params.project_id).await {
+            Ok(project) => project,
+            Err(err) => return Err(err),
+        };
+
+        let now_ms = now_epoch_ms();
+        let id = match params.id {
+            Some(raw) if !raw.trim().is_empty() => raw.trim().to_string(),
+            _ => Uuid::new_v4().to_string(),
+        };
+        let title = match params.title {
+            Some(t) if !t.trim().is_empty() => t.trim().to_string(),
+            _ => "New thread".to_string(),
+        };
+        let provider = match params.provider {
+            Some(p) => p,
+            None => ProviderKind::Acp,
+        };
+        let provider_agent_id = match params.provider_agent_id {
+            Some(a) if !a.trim().is_empty() => a.trim().to_string(),
+            _ => default_agent_id.to_string(),
+        };
+        // Phase 1 runs threads in project root (`local` mode); Phase 2 adds isolated worktree checkouts.
+        let workspace_mode = match params.workspace_mode {
+            Some(mode) => mode,
+            None => WorkspaceMode::Local,
+        };
+        let worktree_path = Some(project.root_path.clone());
+        let status = ThreadStatus::Idle;
+
+        if let Err(err) = sqlx::query(
+            "INSERT INTO threads (id, project_id, title, provider, provider_agent_id, model, provider_session_id, \
+             workspace_mode, branch, base_ref, worktree_path, status, archived, last_seq, created_at_ms, updated_at_ms) \
+             VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, 0, 0, ?, ?)",
+        )
+        .bind(&id)
+        .bind(&project.id)
+        .bind(&title)
+        .bind(provider_str(provider))
+        .bind(&provider_agent_id)
+        .bind(&params.model)
+        .bind(workspace_mode_str(workspace_mode))
+        .bind(&project.default_branch)
+        .bind(&project.default_branch)
+        .bind(&worktree_path)
+        .bind(thread_status_str(status))
+        .bind(now_ms)
+        .bind(now_ms)
+        .execute(self.db.writer())
+        .await
+        {
+            return Err(db_err("insert thread", err));
+        }
+
+        let thread = Thread {
+            id,
+            project_id: project.id,
+            title,
+            provider,
+            provider_agent_id,
+            model: params.model,
+            provider_session_id: None,
+            workspace_mode,
+            branch: Some(project.default_branch.clone()),
+            base_ref: Some(project.default_branch),
+            worktree_path,
+            status,
+            archived: false,
+            last_seq: 0,
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+        };
+
+        self.bus.publish_global(DurableEvent::ThreadUpdated {
+            thread: thread.clone(),
+        });
+        Ok(thread)
+    }
+
+    pub async fn rename_thread(&self, thread_id: &str, title: &str) -> Result<Thread, CoreError> {
+        let trimmed = title.trim();
+        if trimmed.is_empty() {
+            return Err(CoreError::InvalidInput(
+                "thread title cannot be empty".to_string(),
+            ));
+        }
+        let now_ms = now_epoch_ms();
+        let res = match sqlx::query("UPDATE threads SET title = ?, updated_at_ms = ? WHERE id = ?")
+            .bind(trimmed)
+            .bind(now_ms)
+            .bind(thread_id)
+            .execute(self.db.writer())
+            .await
+        {
+            Ok(res) => res,
+            Err(err) => return Err(db_err("rename_thread", err)),
+        };
+        if res.rows_affected() == 0 {
+            return Err(CoreError::NotFound(format!("thread '{thread_id}'")));
+        }
+
+        let thread = match self.get_thread(thread_id).await {
+            Ok(t) => t,
+            Err(err) => return Err(err),
+        };
+        self.bus.publish_global(DurableEvent::ThreadUpdated {
+            thread: thread.clone(),
+        });
+        Ok(thread)
+    }
+
+    pub async fn archive_thread(
+        &self,
+        thread_id: &str,
+        archived: bool,
+    ) -> Result<Thread, CoreError> {
+        let now_ms = now_epoch_ms();
+        let archived_int: i64 = if archived { 1 } else { 0 };
+        let res =
+            match sqlx::query("UPDATE threads SET archived = ?, updated_at_ms = ? WHERE id = ?")
+                .bind(archived_int)
+                .bind(now_ms)
+                .bind(thread_id)
+                .execute(self.db.writer())
+                .await
+            {
+                Ok(res) => res,
+                Err(err) => return Err(db_err("archive_thread", err)),
+            };
+        if res.rows_affected() == 0 {
+            return Err(CoreError::NotFound(format!("thread '{thread_id}'")));
+        }
+
+        let thread = match self.get_thread(thread_id).await {
+            Ok(t) => t,
+            Err(err) => return Err(err),
+        };
+        self.bus.publish_global(DurableEvent::ThreadUpdated {
+            thread: thread.clone(),
+        });
+        Ok(thread)
+    }
+
+    pub async fn delete_thread(&self, thread_id: &str) -> Result<bool, CoreError> {
+        let res = match sqlx::query("DELETE FROM threads WHERE id = ?")
+            .bind(thread_id)
+            .execute(self.db.writer())
+            .await
+        {
+            Ok(res) => res,
+            Err(err) => return Err(db_err("delete_thread", err)),
+        };
+        let deleted = res.rows_affected() > 0;
+        if deleted {
+            self.bus.remove_thread(thread_id);
+            self.remove_thread_blobs(thread_id);
+            self.bus.publish_global(DurableEvent::ThreadDeleted {
+                thread_id: thread_id.to_string(),
+            });
+        }
+        Ok(deleted)
+    }
+
+    fn remove_thread_blobs(&self, thread_id: &str) {
+        let dir = self.db.blobs_dir().join(thread_id);
+        if dir.exists() {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    pub async fn update_thread_status(
+        &self,
+        thread_id: &str,
+        status: ThreadStatus,
+        message: Option<String>,
+    ) -> Result<ThreadEventRecord, CoreError> {
+        let now_ms = now_epoch_ms();
+        if let Err(err) = self
+            .set_thread_status_internal(thread_id, status, now_ms)
+            .await
+        {
+            return Err(err);
+        }
+
+        let record = match self
+            .append_durable_event(
+                thread_id,
+                None,
+                DurableEvent::ThreadStatusChanged {
+                    thread_id: thread_id.to_string(),
+                    status,
+                    message,
+                },
+            )
+            .await
+        {
+            Ok(rec) => rec,
+            Err(err) => return Err(err),
+        };
+
+        if let Ok(thread) = self.get_thread(thread_id).await {
+            self.bus
+                .publish_global(DurableEvent::ThreadUpdated { thread });
+        }
+
+        Ok(record)
+    }
+
+    pub(crate) async fn set_thread_status_internal(
+        &self,
+        thread_id: &str,
+        status: ThreadStatus,
+        now_ms: i64,
+    ) -> Result<(), CoreError> {
+        let res = match sqlx::query("UPDATE threads SET status = ?, updated_at_ms = ? WHERE id = ?")
+            .bind(thread_status_str(status))
+            .bind(now_ms)
+            .bind(thread_id)
+            .execute(self.db.writer())
+            .await
+        {
+            Ok(res) => res,
+            Err(err) => return Err(db_err("set_thread_status", err)),
+        };
+        if res.rows_affected() == 0 {
+            return Err(CoreError::NotFound(format!("thread '{thread_id}'")));
+        }
+        Ok(())
+    }
+
+    pub async fn update_thread_provider_session_id(
+        &self,
+        thread_id: &str,
+        provider_session_id: &str,
+    ) -> Result<(), CoreError> {
+        let now_ms = now_epoch_ms();
+        if let Err(err) = sqlx::query(
+            "UPDATE threads SET provider_session_id = ?, updated_at_ms = ? WHERE id = ?",
+        )
+        .bind(provider_session_id)
+        .bind(now_ms)
+        .bind(thread_id)
+        .execute(self.db.writer())
+        .await
+        {
+            return Err(db_err("update_thread_provider_session_id", err));
+        }
+        Ok(())
+    }
+
+    pub async fn update_thread_model(
+        &self,
+        thread_id: &str,
+        model: Option<&str>,
+    ) -> Result<(), CoreError> {
+        let now_ms = now_epoch_ms();
+        if let Err(err) =
+            sqlx::query("UPDATE threads SET model = ?, updated_at_ms = ? WHERE id = ?")
+                .bind(model)
+                .bind(now_ms)
+                .bind(thread_id)
+                .execute(self.db.writer())
+                .await
+        {
+            return Err(db_err("update_thread_model", err));
+        }
+        Ok(())
+    }
+
+    pub async fn list_turns(&self, thread_id: &str) -> Result<Vec<Turn>, CoreError> {
+        let rows = match sqlx::query(
+            "SELECT id, thread_id, turn_index, status, head_sha, pre_turn_commit_sha, pre_turn_index_sha, \
+             pre_turn_ref, post_turn_commit_sha, post_turn_ref, input_tokens, output_tokens, \
+             context_used_tokens, context_window_tokens, cost_usd, started_at_ms, finished_at_ms \
+             FROM turns WHERE thread_id = ? ORDER BY turn_index ASC",
+        )
+        .bind(thread_id)
+        .fetch_all(self.db.reader())
+        .await
+        {
+            Ok(rows) => rows,
+            Err(err) => return Err(db_err("list_turns", err)),
+        };
+
+        let mut turns = Vec::with_capacity(rows.len());
+        for row in &rows {
+            match row_to_turn(row) {
+                Ok(turn) => turns.push(turn),
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(turns)
+    }
+
+    pub async fn create_turn(&self, thread_id: &str) -> Result<Turn, CoreError> {
+        let now_ms = now_epoch_ms();
+        let turn_id = Uuid::new_v4().to_string();
+
+        let mut tx = match self.db.writer().begin().await {
+            Ok(tx) => tx,
+            Err(err) => return Err(db_err("begin create_turn tx", err)),
+        };
+
+        let max_row = match sqlx::query(
+            "SELECT COALESCE(MAX(turn_index), 0) AS max_idx FROM turns WHERE thread_id = ?",
+        )
+        .bind(thread_id)
+        .fetch_one(&mut *tx)
+        .await
+        {
+            Ok(row) => row,
+            Err(err) => return Err(db_err("query max turn_index", err)),
+        };
+        let max_idx = match row_i64(&max_row, "max_idx") {
+            Ok(idx) => idx,
+            Err(err) => return Err(err),
+        };
+        let turn_index = max_idx + 1;
+
+        if let Err(err) = sqlx::query(
+            "INSERT INTO turns (id, thread_id, turn_index, status, started_at_ms) \
+             VALUES (?, ?, ?, 'running', ?)",
+        )
+        .bind(&turn_id)
+        .bind(thread_id)
+        .bind(turn_index)
+        .bind(now_ms)
+        .execute(&mut *tx)
+        .await
+        {
+            return Err(db_err("insert turn", err));
+        }
+
+        if let Err(err) = tx.commit().await {
+            return Err(db_err("commit create_turn tx", err));
+        }
+
+        Ok(Turn {
+            id: turn_id,
+            thread_id: thread_id.to_string(),
+            turn_index,
+            status: TurnStatus::Running,
+            head_sha: None,
+            pre_turn_commit_sha: None,
+            pre_turn_index_sha: None,
+            pre_turn_ref: None,
+            post_turn_commit_sha: None,
+            post_turn_ref: None,
+            input_tokens: None,
+            output_tokens: None,
+            context_used_tokens: None,
+            context_window_tokens: None,
+            cost_usd: None,
+            started_at_ms: now_ms,
+            finished_at_ms: None,
+        })
+    }
+
+    pub async fn finish_turn(
+        &self,
+        turn_id: &str,
+        status: TurnStatus,
+        context_used_tokens: Option<i64>,
+        context_window_tokens: Option<i64>,
+        cost_usd: Option<f64>,
+    ) -> Result<(), CoreError> {
+        let now_ms = now_epoch_ms();
+        if let Err(err) = sqlx::query(
+            "UPDATE turns SET status = ?, finished_at_ms = ?, \
+             context_used_tokens = COALESCE(?, context_used_tokens), \
+             context_window_tokens = COALESCE(?, context_window_tokens), \
+             cost_usd = COALESCE(?, cost_usd) \
+             WHERE id = ?",
+        )
+        .bind(turn_status_str(status))
+        .bind(now_ms)
+        .bind(context_used_tokens)
+        .bind(context_window_tokens)
+        .bind(cost_usd)
+        .bind(turn_id)
+        .execute(self.db.writer())
+        .await
+        {
+            return Err(db_err("finish_turn", err));
+        }
+        Ok(())
+    }
+
+    /// Transactionally increments `threads.last_seq` and inserts into `thread_events`,
+    /// broadcasting to live subscribers ONLY AFTER the SQLite commit succeeds.
+    pub async fn append_durable_event(
+        &self,
+        thread_id: &str,
+        turn_id: Option<&str>,
+        event: DurableEvent,
+    ) -> Result<ThreadEventRecord, CoreError> {
+        let now_ms = now_epoch_ms();
+        let kind = durable_event_kind(&event);
+        let payload_json = match serde_json::to_string(&event) {
+            Ok(json) => json,
+            Err(err) => {
+                return Err(CoreError::Serialization(format!(
+                    "serialize durable event: {err}"
+                )));
+            }
+        };
+
+        let mut tx = match self.db.writer().begin().await {
+            Ok(tx) => tx,
+            Err(err) => return Err(db_err("begin append_durable_event tx", err)),
+        };
+
+        let seq_row = match sqlx::query(
+            "UPDATE threads SET last_seq = last_seq + 1, updated_at_ms = ? WHERE id = ? RETURNING last_seq",
+        )
+        .bind(now_ms)
+        .bind(thread_id)
+        .fetch_optional(&mut *tx)
+        .await
+        {
+            Ok(Some(row)) => row,
+            Ok(None) => return Err(CoreError::NotFound(format!("thread '{thread_id}'"))),
+            Err(err) => return Err(db_err("increment thread last_seq", err)),
+        };
+
+        let seq = match row_i64(&seq_row, "last_seq") {
+            Ok(seq) => seq,
+            Err(err) => return Err(err),
+        };
+
+        if let Err(err) = sqlx::query(
+            "INSERT INTO thread_events (thread_id, seq, turn_id, kind, payload_json, created_at_ms) \
+             VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(thread_id)
+        .bind(seq)
+        .bind(turn_id)
+        .bind(kind)
+        .bind(&payload_json)
+        .bind(now_ms)
+        .execute(&mut *tx)
+        .await
+        {
+            return Err(db_err("insert thread_event", err));
+        }
+
+        if let Err(err) = tx.commit().await {
+            return Err(db_err("commit append_durable_event tx", err));
+        }
+
+        let record = ThreadEventRecord {
+            thread_id: thread_id.to_string(),
+            seq,
+            turn_id: turn_id.map(str::to_string),
+            event: event.clone(),
+            created_at_ms: now_ms,
+        };
+
+        self.bus.publish_committed_thread_event(record.clone());
+        if let DurableEvent::ThreadStatusChanged { .. } = event {
+            self.bus.publish_global(event);
+        }
+
+        Ok(record)
+    }
+
+    /// Publishes an unsequenced ephemeral streaming delta to live subscribers.
+    pub fn publish_ephemeral_delta(&self, thread_id: &str, delta: EphemeralDelta) {
+        self.bus.publish_delta(thread_id, delta);
+    }
+
+    /// Race-free subscription: subscribes to the broadcast channel FIRST,
+    /// then reads SQLite replay (`seq > after_seq`), in-flight buffers, and pending approvals.
+    pub async fn subscribe_thread(
+        &self,
+        thread_id: &str,
+        after_seq: i64,
+    ) -> Result<ThreadSubscription, CoreError> {
+        let live_rx = self.bus.subscribe_thread_channel(thread_id);
+
+        let thread = match self.get_thread(thread_id).await {
+            Ok(thread) => thread,
+            Err(err) => return Err(err),
+        };
+        let turns = match self.list_turns(thread_id).await {
+            Ok(turns) => turns,
+            Err(err) => return Err(err),
+        };
+
+        let event_rows = match sqlx::query(
+            "SELECT thread_id, seq, turn_id, payload_json, created_at_ms \
+             FROM thread_events WHERE thread_id = ? AND seq > ? ORDER BY seq ASC",
+        )
+        .bind(thread_id)
+        .bind(after_seq)
+        .fetch_all(self.db.reader())
+        .await
+        {
+            Ok(rows) => rows,
+            Err(err) => return Err(db_err("query thread_events after_seq", err)),
+        };
+
+        let mut events = Vec::with_capacity(event_rows.len());
+        let mut last_replayed_seq = after_seq;
+        for row in &event_rows {
+            match row_to_event_record(row) {
+                Ok(rec) => {
+                    if rec.seq > last_replayed_seq {
+                        last_replayed_seq = rec.seq;
+                    }
+                    events.push(rec);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        let pending_approvals = match self.list_pending_approvals(Some(thread_id)).await {
+            Ok(list) => list,
+            Err(err) => return Err(err),
+        };
+        let in_flight = self.bus.snapshot_in_flight(thread_id, pending_approvals);
+
+        Ok(ThreadSubscription {
+            initial: ThreadSubscribeResult {
+                thread,
+                turns,
+                events,
+                in_flight,
+                last_replayed_seq,
+            },
+            live_rx,
+        })
+    }
+
+    pub async fn insert_pending_approval(
+        &self,
+        thread_id: &str,
+        turn_id: Option<&str>,
+        tool_name: &str,
+        summary: &str,
+        payload: serde_json::Value,
+    ) -> Result<PendingApproval, CoreError> {
+        let id = Uuid::new_v4().to_string();
+        let now_ms = now_epoch_ms();
+        let payload_json = match serde_json::to_string(&payload) {
+            Ok(json) => json,
+            Err(err) => return Err(CoreError::Serialization(format!("encode approval: {err}"))),
+        };
+
+        if let Err(err) = sqlx::query(
+            "INSERT INTO pending_approvals (id, thread_id, turn_id, tool_name, summary, payload_json, status, created_at_ms, resolved_at_ms) \
+             VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, NULL)",
+        )
+        .bind(&id)
+        .bind(thread_id)
+        .bind(turn_id)
+        .bind(tool_name)
+        .bind(summary)
+        .bind(&payload_json)
+        .bind(now_ms)
+        .execute(self.db.writer())
+        .await
+        {
+            return Err(db_err("insert pending_approval", err));
+        }
+
+        Ok(PendingApproval {
+            id,
+            thread_id: thread_id.to_string(),
+            turn_id: turn_id.map(str::to_string),
+            tool_name: tool_name.to_string(),
+            summary: summary.to_string(),
+            payload,
+            status: ApprovalStatus::Pending,
+            created_at_ms: now_ms,
+            resolved_at_ms: None,
+        })
+    }
+
+    pub async fn list_pending_approvals(
+        &self,
+        thread_id: Option<&str>,
+    ) -> Result<Vec<PendingApproval>, CoreError> {
+        let rows = match thread_id {
+            Some(tid) => {
+                sqlx::query(
+                    "SELECT id, thread_id, turn_id, tool_name, summary, payload_json, status, created_at_ms, resolved_at_ms \
+                     FROM pending_approvals WHERE thread_id = ? AND status = 'pending' ORDER BY created_at_ms ASC",
+                )
+                .bind(tid)
+                .fetch_all(self.db.reader())
+                .await
+            }
+            None => {
+                sqlx::query(
+                    "SELECT id, thread_id, turn_id, tool_name, summary, payload_json, status, created_at_ms, resolved_at_ms \
+                     FROM pending_approvals WHERE status = 'pending' ORDER BY created_at_ms ASC",
+                )
+                .fetch_all(self.db.reader())
+                .await
+            }
+        };
+
+        let rows = match rows {
+            Ok(rows) => rows,
+            Err(err) => return Err(db_err("list_pending_approvals", err)),
+        };
+
+        let mut list = Vec::with_capacity(rows.len());
+        for row in &rows {
+            match row_to_approval(row) {
+                Ok(item) => list.push(item),
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(list)
+    }
+
+    pub async fn get_approval(&self, approval_id: &str) -> Result<PendingApproval, CoreError> {
+        let row_opt = match sqlx::query(
+            "SELECT id, thread_id, turn_id, tool_name, summary, payload_json, status, created_at_ms, resolved_at_ms \
+             FROM pending_approvals WHERE id = ?",
+        )
+        .bind(approval_id)
+        .fetch_optional(self.db.reader())
+        .await
+        {
+            Ok(row) => row,
+            Err(err) => return Err(db_err("get_approval", err)),
+        };
+
+        match row_opt {
+            Some(row) => row_to_approval(&row),
+            None => Err(CoreError::NotFound(format!("approval '{approval_id}'"))),
+        }
+    }
+
+    /// Idempotent resolution: updates `status` ONLY IF currently `'pending'`.
+    /// Duplicate calls return `already_resolved: true` without error.
+    pub async fn resolve_pending_approval(
+        &self,
+        approval_id: &str,
+        decision: ApprovalDecision,
+    ) -> Result<ApprovalResolution, CoreError> {
+        let target_status = match decision {
+            ApprovalDecision::AllowOnce | ApprovalDecision::AllowProject => {
+                ApprovalStatus::Approved
+            }
+            ApprovalDecision::Deny => ApprovalStatus::Denied,
+        };
+        let now_ms = now_epoch_ms();
+
+        let result = match sqlx::query(
+            "UPDATE pending_approvals SET status = ?, resolved_at_ms = ? WHERE id = ? AND status = 'pending'",
+        )
+        .bind(approval_status_str(target_status))
+        .bind(now_ms)
+        .bind(approval_id)
+        .execute(self.db.writer())
+        .await
+        {
+            Ok(res) => res,
+            Err(err) => return Err(db_err("resolve_pending_approval", err)),
+        };
+
+        let already_resolved = result.rows_affected() == 0;
+        let approval = match self.get_approval(approval_id).await {
+            Ok(a) => a,
+            Err(err) => return Err(err),
+        };
+
+        Ok(ApprovalResolution {
+            approval,
+            already_resolved,
+        })
+    }
+
+    /// Marks any `'pending'` approval row for `approval_id` as `'cancelled'`.
+    pub async fn cancel_pending_approval(&self, approval_id: &str) -> Result<bool, CoreError> {
+        let now_ms = now_epoch_ms();
+        let res = match sqlx::query(
+            "UPDATE pending_approvals SET status = 'cancelled', resolved_at_ms = ? \
+             WHERE id = ? AND status = 'pending'",
+        )
+        .bind(now_ms)
+        .bind(approval_id)
+        .execute(self.db.writer())
+        .await
+        {
+            Ok(res) => res,
+            Err(err) => return Err(db_err("cancel_pending_approval", err)),
+        };
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn get_settings(&self) -> Result<AppSettings, CoreError> {
+        let row_opt =
+            match sqlx::query("SELECT value_json FROM settings WHERE key = 'app_settings'")
+                .fetch_optional(self.db.reader())
+                .await
+            {
+                Ok(row) => row,
+                Err(err) => return Err(db_err("get_settings", err)),
+            };
+
+        let Some(row) = row_opt else {
+            return Ok(AppSettings::default());
+        };
+        let raw = match row_str(&row, "value_json") {
+            Ok(val) => val,
+            Err(err) => return Err(err),
+        };
+        match serde_json::from_str::<AppSettings>(&raw) {
+            Ok(settings) => Ok(settings),
+            Err(err) => Err(CoreError::Serialization(format!(
+                "decode app_settings: {err}"
+            ))),
+        }
+    }
+
+    pub async fn set_settings(&self, settings: &AppSettings) -> Result<AppSettings, CoreError> {
+        let now_ms = now_epoch_ms();
+        let value_json = match serde_json::to_string(settings) {
+            Ok(json) => json,
+            Err(err) => {
+                return Err(CoreError::Serialization(format!(
+                    "encode app_settings: {err}"
+                )));
+            }
+        };
+
+        if let Err(err) = sqlx::query(
+            "INSERT INTO settings (key, value_json, updated_at_ms) VALUES ('app_settings', ?, ?) \
+             ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at_ms = excluded.updated_at_ms",
+        )
+        .bind(&value_json)
+        .bind(now_ms)
+        .execute(self.db.writer())
+        .await
+        {
+            return Err(db_err("set_settings", err));
+        }
+        Ok(settings.clone())
+    }
+
+    pub async fn register_process(
+        &self,
+        thread_id: Option<&str>,
+        kind: &str,
+        pgid: i64,
+        leader_pid: i64,
+        leader_start_time: i64,
+    ) -> Result<String, CoreError> {
+        let id = Uuid::new_v4().to_string();
+        let now_ms = now_epoch_ms();
+        if let Err(err) = sqlx::query(
+            "INSERT INTO processes (id, thread_id, kind, pgid, leader_pid, leader_start_time, started_at_ms) \
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&id)
+        .bind(thread_id)
+        .bind(kind)
+        .bind(pgid)
+        .bind(leader_pid)
+        .bind(leader_start_time)
+        .bind(now_ms)
+        .execute(self.db.writer())
+        .await
+        {
+            return Err(db_err("register_process", err));
+        }
+        Ok(id)
+    }
+
+    pub async fn unregister_process(&self, process_id: &str) -> Result<(), CoreError> {
+        if let Err(err) = sqlx::query("DELETE FROM processes WHERE id = ?")
+            .bind(process_id)
+            .execute(self.db.writer())
+            .await
+        {
+            return Err(db_err("unregister_process", err));
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn list_processes(&self) -> Result<Vec<TrackedProcess>, CoreError> {
+        let rows = match sqlx::query(
+            "SELECT id, thread_id, kind, pgid, leader_pid, leader_start_time, started_at_ms FROM processes",
+        )
+        .fetch_all(self.db.reader())
+        .await
+        {
+            Ok(rows) => rows,
+            Err(err) => return Err(db_err("list_processes", err)),
+        };
+
+        let mut list = Vec::with_capacity(rows.len());
+        for row in &rows {
+            list.push(TrackedProcess {
+                id: match row_str(row, "id") {
+                    Ok(v) => v,
+                    Err(e) => return Err(e),
+                },
+                thread_id: match row_opt_str(row, "thread_id") {
+                    Ok(v) => v,
+                    Err(e) => return Err(e),
+                },
+                kind: match row_str(row, "kind") {
+                    Ok(v) => v,
+                    Err(e) => return Err(e),
+                },
+                pgid: match row_i64(row, "pgid") {
+                    Ok(v) => v,
+                    Err(e) => return Err(e),
+                },
+                leader_pid: match row_i64(row, "leader_pid") {
+                    Ok(v) => v,
+                    Err(e) => return Err(e),
+                },
+                leader_start_time: match row_i64(row, "leader_start_time") {
+                    Ok(v) => v,
+                    Err(e) => return Err(e),
+                },
+                started_at_ms: match row_i64(row, "started_at_ms") {
+                    Ok(v) => v,
+                    Err(e) => return Err(e),
+                },
+            });
+        }
+        Ok(list)
+    }
+
+    pub(crate) async fn clear_processes(&self) -> Result<(), CoreError> {
+        if let Err(err) = sqlx::query("DELETE FROM processes")
+            .execute(self.db.writer())
+            .await
+        {
+            return Err(db_err("clear_processes", err));
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn mark_running_turns_interrupted(
+        &self,
+        now_ms: i64,
+    ) -> Result<u64, CoreError> {
+        match sqlx::query(
+            "UPDATE turns SET status = 'interrupted', finished_at_ms = ? WHERE status = 'running'",
+        )
+        .bind(now_ms)
+        .execute(self.db.writer())
+        .await
+        {
+            Ok(res) => Ok(res.rows_affected()),
+            Err(err) => Err(db_err("mark_running_turns_interrupted", err)),
+        }
+    }
+
+    pub(crate) async fn expire_pending_approvals(&self, now_ms: i64) -> Result<u64, CoreError> {
+        match sqlx::query(
+            "UPDATE pending_approvals SET status = 'expired', resolved_at_ms = ? WHERE status = 'pending'",
+        )
+        .bind(now_ms)
+        .execute(self.db.writer())
+        .await
+        {
+            Ok(res) => Ok(res.rows_affected()),
+            Err(err) => Err(db_err("expire_pending_approvals", err)),
+        }
+    }
+
+    pub(crate) async fn reset_crashed_thread_statuses(
+        &self,
+        now_ms: i64,
+    ) -> Result<u64, CoreError> {
+        let r1 = match sqlx::query(
+            "UPDATE threads SET status = 'idle', updated_at_ms = ? WHERE status IN ('running', 'waiting_approval')",
+        )
+        .bind(now_ms)
+        .execute(self.db.writer())
+        .await
+        {
+            Ok(res) => res.rows_affected(),
+            Err(err) => return Err(db_err("reset running threads", err)),
+        };
+
+        let r2 = match sqlx::query(
+            "UPDATE threads SET status = 'setup_failed', updated_at_ms = ? WHERE status = 'setup_running'",
+        )
+        .bind(now_ms)
+        .execute(self.db.writer())
+        .await
+        {
+            Ok(res) => res.rows_affected(),
+            Err(err) => return Err(db_err("reset setup_running threads", err)),
+        };
+
+        Ok(r1 + r2)
+    }
+}

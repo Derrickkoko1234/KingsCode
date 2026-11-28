@@ -1,0 +1,86 @@
+# KingsCode
+
+**A fast, local desktop app for working with AI coding agents.** KingsCode runs agents such as Claude Code and OpenCode on your own machine through the [Agent Client Protocol (ACP)](https://agentclientprotocol.com), and gives you a focused place to chat with them, review their tool calls, and approve or deny what they do.
+
+It pairs a Rust daemon with a Tauri v2 desktop shell, and its interface is forked from the MIT-licensed [T3 Code](https://github.com/pingdotgg/t3code). See [NOTICE.md](./NOTICE.md) for attribution.
+
+> **Status: early alpha.** KingsCode is under active development and macOS-first. Expect rough edges, and parts of the interface that are not wired to the daemon yet (see [What works today](#what-works-today)).
+
+## What works today
+
+- Projects and threads stored locally in SQLite, with live streaming replies and reconnect replay
+- ACP agents: **Claude Code** (through `claude-agent-acp`) and **OpenCode**, plus any local ACP command you add
+- Real model lists, effort and mode options read from each agent, and applied to your turns
+- Sign-in status and in-app sign-in through each agent's own login command
+- Tool-call timeline and approve/deny cards for agent permission requests
+- Interrupting a running turn
+
+Not yet available: git worktree threads, the embedded terminal, live diffs, pull requests, and the cloud, mobile, and sharing features inherited from the T3 Code interface.
+
+## Requirements
+
+- macOS 13.3 or later (Linux and Windows are not supported yet)
+- [Rust](https://rustup.rs) stable (edition 2024, Rust 1.85 or later) and Xcode Command Line Tools
+- [Node.js](https://nodejs.org) 22 or later and [pnpm](https://pnpm.io) 12 (`corepack enable`)
+- At least one ACP agent on your `PATH`:
+  - **Claude Code:** install the [Claude Code CLI](https://docs.anthropic.com/en/docs/claude-code), sign in, then install the ACP adapter:
+    ```sh
+    npm install -g @agentclientprotocol/claude-agent-acp
+    ```
+  - **OpenCode:** install [OpenCode](https://opencode.ai); KingsCode runs `opencode acp`.
+
+## Getting started
+
+```sh
+git clone https://github.com/Derrickkoko1234/KingsCode.git
+cd KingsCode
+pnpm install
+pnpm tauri:dev
+```
+
+Then:
+
+1. Open a project folder from the sidebar.
+2. Check **Settings → Providers**: each agent shows whether it is installed and signed in. Use **Sign in** if it is not.
+3. Start a new thread, pick a model, and send a message.
+
+KingsCode finds agents through your login shell's `PATH`, so a CLI that works in your terminal works in the app. Use the refresh button in **Settings → Providers** after installing a new agent.
+
+To build a release app bundle:
+
+```sh
+pnpm tauri:build
+```
+
+## Development
+
+| Command | What it does |
+| --- | --- |
+| `pnpm tauri:dev` | Run the desktop app with hot reload |
+| `pnpm dev:web` | Run only the web UI dev server |
+| `pnpm check` | Protocol drift check, web build, Clippy, and Rust tests |
+| `pnpm test:rust` | Rust tests |
+| `pnpm --filter @kingscode/web test` | Web unit and browser tests |
+| `pnpm protocol:generate` | Regenerate the TypeScript protocol types from `crates/protocol` |
+
+Rust code avoids `unwrap`, `expect`, and `?`; Clippy enforces this (see `Cargo.toml` and `clippy.toml`).
+
+## Repository layout
+
+```
+apps/
+  desktop/      Tauri v2 shell (window, native menus, daemon bootstrap)
+  web/          React UI forked from T3 Code, plus the KingsCode adapter in src/client
+crates/
+  daemon/       Local WebSocket/HTTP server with token auth
+  agents/       ACP agent sessions, probing, and sign-in
+  core/         SQLite store, events, and the thread event bus
+  env/          Login-shell environment and CLI detection
+  protocol/     Wire types shared with the UI (exported to packages/protocol)
+packages/       TypeScript workspace packages forked from T3 Code
+docs/           Design notes
+```
+
+## License
+
+KingsCode is released under the [MIT License](./LICENSE). It includes code from T3 Code, Copyright (c) 2026 T3 Tools Inc., under the same license. KingsCode is not affiliated with or endorsed by T3 Tools, Inc.; see [NOTICE.md](./NOTICE.md).

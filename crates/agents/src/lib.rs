@@ -1,6 +1,7 @@
 //! Agent runtime abstractions, ACP session actors, and process-group lifecycle management.
 
 pub mod acp;
+mod install;
 mod login;
 pub mod manager;
 pub mod probe;
@@ -28,4 +29,7 @@ pub enum AgentError {
     /// A sign-in or sign-out failure, worded for the user.
     #[error("{0}")]
     SignIn(String),
+    /// A managed agent install or removal failure, worded for the user.
+    #[error("{0}")]
+    Install(String),
 }

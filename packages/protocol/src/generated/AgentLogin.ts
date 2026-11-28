@@ -12,4 +12,8 @@ output: string,
 /**
  * First `https://` URL the command printed, for opening in a browser.
  */
-authorizationUrl: string | null, exitCode: number | null, message: string | null, };
+authorizationUrl: string | null, 
+/**
+ * One-time code from an `elicitation/create` device-code prompt, if any.
+ */
+userCode: string | null, exitCode: number | null, message: string | null, };

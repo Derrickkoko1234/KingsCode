@@ -7,8 +7,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use kingscode_core::CoreStore;
 use kingscode_protocol::{
-    AcpAgentConfig, AgentAccount, AgentAuthMethod, AgentAuthState, AgentConfigChoice,
-    AgentConfigOption, AgentProbe,
+    AcpAgentConfig, AgentAccount, AgentAuthMethod, AgentAuthMethodKind, AgentAuthState,
+    AgentConfigChoice, AgentConfigOption, AgentProbe,
 };
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -50,6 +50,8 @@ impl RpcFailure {
 struct ShortSession {
     process: RunningProcess,
     next_rpc_id: u64,
+    /// Params of the newest `auth/status_update` notification, if the agent sent one.
+    latest_auth_status: Option<Value>,
 }
 
 impl ShortSession {
@@ -63,6 +65,7 @@ impl ShortSession {
             Ok(process) => Ok(Self {
                 process,
                 next_rpc_id: 0,
+                latest_auth_status: None,
             }),
             Err(err) => Err(err),
         }
@@ -82,8 +85,9 @@ impl ShortSession {
         }
     }
 
-    /// Sends a request and waits for its response. Notifications are ignored and
-    /// agent-to-client requests are refused so the agent never deadlocks.
+    /// Sends a request and waits for its response. Notifications other than
+    /// `auth/status_update` are ignored, and agent-to-client requests are refused so
+    /// the agent never deadlocks.
     async fn request(&mut self, method: &str, params: Value) -> Result<Value, RpcFailure> {
         self.next_rpc_id += 1;
         let request_id = format!("kc-{}", self.next_rpc_id);
@@ -109,6 +113,11 @@ impl ShortSession {
                 continue;
             };
             let Some(id) = message.get("id").filter(|id| !id.is_null()) else {
+                if message.get("method").and_then(Value::as_str) == Some("auth/status_update")
+                    && let Some(params) = message.get("params")
+                {
+                    self.latest_auth_status = Some(params.clone());
+                }
                 continue;
             };
             if let Some(agent_method) = message.get("method").and_then(Value::as_str) {
@@ -270,14 +279,14 @@ fn string_list(value: Option<&Value>) -> Vec<String> {
     }
 }
 
-/// Keeps only methods that sign in by running a command. Other ACP auth methods
-/// use the `authenticate` request, so running the agent for them would just start
-/// another ACP server.
+/// Collects terminal sign-in methods first, falling back to interactive ACP `agent`
+/// sign-in methods (skipping API-key and gateway entries that need external secrets)
+/// when the agent advertises no terminal sign-in command.
 fn parse_auth_methods(initialize: &Value, agent: &AcpAgentConfig) -> Vec<AgentAuthMethod> {
     let Some(items) = initialize.get("authMethods").and_then(Value::as_array) else {
         return Vec::new();
     };
-    let mut methods = Vec::new();
+    let mut terminal_methods = Vec::new();
     for item in items {
         let Some(id) = string_field(item, "id") else {
             continue;
@@ -302,15 +311,48 @@ fn parse_auth_methods(initialize: &Value, agent: &AcpAgentConfig) -> Vec<AgentAu
             Some(name) => name,
             None => id.clone(),
         };
-        methods.push(AgentAuthMethod {
+        terminal_methods.push(AgentAuthMethod {
             id,
             name,
             description: string_field(item, "description"),
+            kind: AgentAuthMethodKind::Terminal,
             command,
             args,
         });
     }
-    methods
+    if !terminal_methods.is_empty() {
+        return terminal_methods;
+    }
+
+    let mut agent_methods = Vec::new();
+    for item in items {
+        let Some(id) = string_field(item, "id") else {
+            continue;
+        };
+        let method_type = item.get("type").and_then(Value::as_str);
+        if !matches!(method_type, None | Some("agent")) {
+            continue;
+        }
+        if id == "api-key"
+            || item.pointer("/_meta/api-key").is_some()
+            || item.pointer("/_meta/gateway").is_some()
+        {
+            continue;
+        }
+        let name = match string_field(item, "name") {
+            Some(name) => name,
+            None => id.clone(),
+        };
+        agent_methods.push(AgentAuthMethod {
+            id,
+            name,
+            description: string_field(item, "description"),
+            kind: AgentAuthMethodKind::Agent,
+            command: agent.command.clone(),
+            args: agent.args.clone(),
+        });
+    }
+    agent_methods
 }
 
 fn apply_auth_status(status: &Value, probe: &mut AgentProbe) {
@@ -388,10 +430,20 @@ async fn run_probe_steps(
     }
 
     let params = json!({ "cwd": cwd.to_string_lossy(), "mcpServers": [] });
-    match session.request("session/new", params).await {
+    let session_new = session.request("session/new", params).await;
+    // Some agents (codex-acp) answer `auth/status` with "unknown" while their account
+    // check is still running, then push the real state as a notification.
+    if let Some(status) = session.latest_auth_status.take() {
+        apply_auth_status(&status, probe);
+    }
+    match session_new {
         Ok(result) => {
             probe.config_options = parse_session_config(&result).options;
             closable.session_id = string_field(&result, "sessionId");
+            // Agents like agy omit `auth/status` and demand auth on `session/new` when signed out.
+            if probe.auth_state == AgentAuthState::Unknown && probe.can_logout {
+                probe.auth_state = AgentAuthState::Authenticated;
+            }
         }
         Err(failure) => {
             if failure.code != Some(AUTH_REQUIRED_CODE)
@@ -562,5 +614,92 @@ impl ProbeCache {
         let slot = slots.entry(agent_id.to_string()).or_default();
         slot.generation += 1;
         slot.probe = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_auth_methods;
+    use kingscode_protocol::{AcpAgentConfig, AgentAuthMethodKind};
+    use serde_json::json;
+
+    fn sample_agent(command: &str, args: &[&str]) -> AcpAgentConfig {
+        AcpAgentConfig {
+            id: "test-agent".to_string(),
+            display_name: "Test Agent".to_string(),
+            command: command.to_string(),
+            args: args.iter().map(|s| (*s).to_string()).collect(),
+            default_model: None,
+            enabled: true,
+        }
+    }
+
+    #[test]
+    fn prefers_terminal_methods_over_agent_methods() {
+        let initialize = json!({
+            "authMethods": [
+                { "id": "oauth-personal", "name": "Log in with Google" },
+                { "id": "gemini-api-key", "name": "Gemini API key" },
+                {
+                    "id": "terminal-login",
+                    "name": "Log in from the terminal",
+                    "type": "terminal",
+                    "args": ["--login"]
+                }
+            ]
+        });
+        let methods = parse_auth_methods(&initialize, &sample_agent("agy", &["acp"]));
+        assert_eq!(methods.len(), 1);
+        let Some(method) = methods.first() else {
+            panic!("expected terminal method");
+        };
+        assert_eq!(method.id, "terminal-login");
+        assert_eq!(method.kind, AgentAuthMethodKind::Terminal);
+        assert_eq!(method.command, "agy");
+        assert_eq!(method.args, vec!["acp", "--login"]);
+    }
+
+    #[test]
+    fn collects_interactive_agent_methods_when_no_terminal_method_exists() {
+        let initialize = json!({
+            "authMethods": [
+                {
+                    "id": "api-key",
+                    "name": "API Key",
+                    "_meta": { "api-key": { "provider": "openai" } }
+                },
+                {
+                    "id": "chat-gpt",
+                    "name": "ChatGPT",
+                    "description": "Use ChatGPT to authenticate"
+                },
+                {
+                    "id": "chat-gpt-device-code",
+                    "name": "ChatGPT (device code)",
+                    "type": "agent"
+                },
+                {
+                    "id": "gateway",
+                    "name": "Custom model gateway",
+                    "_meta": { "gateway": { "protocol": "openai" } }
+                }
+            ]
+        });
+        let methods = parse_auth_methods(&initialize, &sample_agent("codex-acp", &[]));
+        let summary: Vec<(&str, AgentAuthMethodKind, &str)> = methods
+            .iter()
+            .map(|m| (m.id.as_str(), m.kind, m.command.as_str()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("chat-gpt", AgentAuthMethodKind::Agent, "codex-acp"),
+                (
+                    "chat-gpt-device-code",
+                    AgentAuthMethodKind::Agent,
+                    "codex-acp"
+                ),
+            ]
+        );
     }
 }

@@ -7,13 +7,16 @@ use std::process::{ExitStatus, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures_util::StreamExt;
 use kingscode_core::{CoreError, CoreStore};
-use kingscode_protocol::{AgentAuthMethod, AgentLogin, AgentLoginPhase};
+use kingscode_protocol::{AgentAuthMethod, AgentAuthMethodKind, AgentLogin, AgentLoginPhase};
 use parking_lot::Mutex;
+use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-use tokio::process::{Child, Command};
+use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
+use tokio_util::codec::{FramedRead, LinesCodec};
 use tracing::warn;
 use uuid::Uuid;
 
@@ -28,11 +31,12 @@ const URL_IDLE: Duration = Duration::from_millis(500);
 const OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 const KILL_GRACE: Duration = Duration::from_millis(500);
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(4);
+const AGENT_AUTH_MAX_LINE_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone)]
 struct LoginHandle {
     state: Arc<Mutex<AgentLogin>>,
-    stdin_tx: mpsc::Sender<String>,
+    stdin_tx: Option<mpsc::Sender<String>>,
     cancel_tx: Arc<watch::Sender<bool>>,
     finished_rx: watch::Receiver<bool>,
 }
@@ -122,6 +126,202 @@ fn record_authorization_url(login: &mut AgentLogin, accept_unterminated: bool) {
     {
         login.authorization_url = Some(url.to_string());
     }
+}
+
+/// Pulls a one-time verification code out of a device-code prompt such as
+/// `"Sign in to ChatGPT and enter this code: ABCD-1234"`.
+fn extract_device_code(message: &str) -> Option<String> {
+    let lower = message.to_ascii_lowercase();
+    let Some(offset) = lower.find("code:") else {
+        return None;
+    };
+    let Some(after) = message.get(offset + "code:".len()..) else {
+        return None;
+    };
+    let Some(raw_token) = after.split_whitespace().next() else {
+        return None;
+    };
+    let token =
+        raw_token.trim_matches(|ch: char| matches!(ch, '.' | ',' | ';' | ')' | ']' | '"' | '\''));
+    if token.is_empty() || token.len() > 64 {
+        None
+    } else {
+        Some(token.to_string())
+    }
+}
+
+enum RpcOutcome {
+    Succeeded,
+    Cancelled,
+    Failed(String),
+}
+
+async fn send_jsonrpc(stdin: &mut ChildStdin, frame: &Value) -> Result<(), String> {
+    let Ok(serialized) = serde_json::to_string(frame) else {
+        return Err("Failed to serialize sign-in request".to_string());
+    };
+    if stdin.write_all(serialized.as_bytes()).await.is_err()
+        || stdin.write_all(b"\n").await.is_err()
+        || stdin.flush().await.is_err()
+    {
+        return Err("Sign-in agent closed stdin unexpectedly".to_string());
+    }
+    Ok(())
+}
+
+fn record_elicitation_prompt(state: &Arc<Mutex<AgentLogin>>, params: &Value) {
+    let mut login = state.lock();
+    if login.authorization_url.is_none()
+        && let Some(url) = params.get("url").and_then(Value::as_str)
+        && url.starts_with("https://")
+    {
+        login.authorization_url = Some(url.to_string());
+    }
+    if let Some(message) = params.get("message").and_then(Value::as_str) {
+        if login.user_code.is_none() {
+            login.user_code = extract_device_code(message);
+        }
+        login.output.push_str(message);
+        login.output.push('\n');
+        truncate_to_tail(&mut login.output, OUTPUT_TAIL_MAX_BYTES);
+    }
+}
+
+async fn wait_for_jsonrpc_response(
+    stdout: &mut FramedRead<tokio::process::ChildStdout, LinesCodec>,
+    stdin: &mut ChildStdin,
+    cancel_rx: &mut watch::Receiver<bool>,
+    target_id: &str,
+    state: &Arc<Mutex<AgentLogin>>,
+    handle_elicitation: bool,
+) -> RpcOutcome {
+    loop {
+        let line_item = tokio::select! {
+            item = stdout.next() => item,
+            _ = cancel_rx.wait_for(|is_cancelled| *is_cancelled) => {
+                return RpcOutcome::Cancelled;
+            }
+        };
+        let line = match line_item {
+            Some(Ok(line)) => line,
+            Some(Err(err)) => {
+                return RpcOutcome::Failed(format!("Sign-in agent framing error: {err}"));
+            }
+            None => {
+                return RpcOutcome::Failed("Sign-in exited before completing".to_string());
+            }
+        };
+        let Ok(message) = serde_json::from_str::<Value>(line.trim()) else {
+            continue;
+        };
+        let Some(id) = message.get("id").filter(|id| !id.is_null()) else {
+            continue;
+        };
+        if let Some(agent_method) = message.get("method").and_then(Value::as_str) {
+            let reply = if handle_elicitation && agent_method == "elicitation/create" {
+                let params = match message.get("params") {
+                    Some(params) => params,
+                    None => &Value::Null,
+                };
+                if params.get("mode").and_then(Value::as_str) == Some("url") {
+                    record_elicitation_prompt(state, params);
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "action": "accept" }
+                    })
+                } else {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "action": "decline" }
+                    })
+                }
+            } else {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {
+                        "code": -32601,
+                        "message": format!("Method '{agent_method}' is not implemented by KingsCode")
+                    }
+                })
+            };
+            if let Err(err) = send_jsonrpc(stdin, &reply).await {
+                return RpcOutcome::Failed(err);
+            }
+            continue;
+        }
+        if id.as_str() != Some(target_id) {
+            continue;
+        }
+        if let Some(error) = message.get("error") {
+            let detail = match error.get("message").and_then(Value::as_str) {
+                Some(text) => text.to_string(),
+                None => "Sign-in request failed".to_string(),
+            };
+            return RpcOutcome::Failed(detail);
+        }
+        return RpcOutcome::Succeeded;
+    }
+}
+
+async fn run_agent_auth(
+    child: &mut Child,
+    method_id: &str,
+    state: &Arc<Mutex<AgentLogin>>,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> RpcOutcome {
+    let Some(mut stdin) = child.stdin.take() else {
+        return RpcOutcome::Failed("Sign-in agent stdin pipe is unavailable".to_string());
+    };
+    let Some(stdout_pipe) = child.stdout.take() else {
+        return RpcOutcome::Failed("Sign-in agent stdout pipe is unavailable".to_string());
+    };
+    let mut stdout = FramedRead::new(
+        stdout_pipe,
+        LinesCodec::new_with_max_length(AGENT_AUTH_MAX_LINE_BYTES),
+    );
+    let init = json!({
+        "jsonrpc": "2.0",
+        "id": "kc-login-1",
+        "method": "initialize",
+        "params": crate::acp::initialize_params(),
+    });
+    if let Err(err) = send_jsonrpc(&mut stdin, &init).await {
+        return RpcOutcome::Failed(err);
+    }
+    match wait_for_jsonrpc_response(
+        &mut stdout,
+        &mut stdin,
+        cancel_rx,
+        "kc-login-1",
+        state,
+        false,
+    )
+    .await
+    {
+        RpcOutcome::Succeeded => {}
+        other => return other,
+    }
+    let auth = json!({
+        "jsonrpc": "2.0",
+        "id": "kc-login-2",
+        "method": "authenticate",
+        "params": { "methodId": method_id },
+    });
+    if let Err(err) = send_jsonrpc(&mut stdin, &auth).await {
+        return RpcOutcome::Failed(err);
+    }
+    wait_for_jsonrpc_response(
+        &mut stdout,
+        &mut stdin,
+        cancel_rx,
+        "kc-login-2",
+        state,
+        true,
+    )
+    .await
 }
 
 /// Decodes the complete UTF-8 in `pending`, leaving a split trailing character
@@ -314,84 +514,162 @@ impl LoginManager {
         };
 
         let login_id = Uuid::new_v4().to_string();
+        let method_id = launch.method.id;
         let state = Arc::new(Mutex::new(AgentLogin {
             login_id: login_id.clone(),
             agent_id: launch.agent_id.clone(),
-            method_id: launch.method.id,
+            method_id: method_id.clone(),
             phase: AgentLoginPhase::Running,
             output: String::new(),
             authorization_url: None,
+            user_code: None,
             exit_code: None,
             message: None,
         }));
 
-        let (stdin_tx, mut stdin_rx) = mpsc::channel::<String>(64);
-        if let Some(mut stdin) = child.stdin.take() {
-            tokio::spawn(async move {
-                while let Some(data) = stdin_rx.recv().await {
-                    if stdin.write_all(data.as_bytes()).await.is_err()
-                        || stdin.flush().await.is_err()
-                    {
-                        break;
-                    }
-                }
-            });
-        }
-
-        let mut readers = Vec::new();
-        if let Some(stdout) = child.stdout.take() {
-            readers.push(spawn_output_reader(stdout, Arc::clone(&state)));
-        }
-        if let Some(stderr) = child.stderr.take() {
-            readers.push(spawn_output_reader(stderr, Arc::clone(&state)));
-        }
-
         let (cancel_tx, mut cancel_rx) = watch::channel(false);
         let (finished_tx, finished_rx) = watch::channel(false);
-        let handle = LoginHandle {
-            state: Arc::clone(&state),
-            stdin_tx,
-            cancel_tx: Arc::new(cancel_tx),
-            finished_rx,
-        };
-        let snapshot = handle.snapshot();
-        self.logins.lock().insert(login_id, handle);
 
-        let store = store.clone();
-        tokio::spawn(async move {
-            let exit = tokio::select! {
-                status = child.wait() => Some(status),
-                _ = cancel_rx.wait_for(|is_cancelled| *is_cancelled) => None,
-            };
-            if exit.is_none() {
-                kill_process_group(&mut child).await;
-            }
-            // A background grandchild can hold the pipes open, so do not wait forever.
-            for mut reader in readers {
-                if tokio::time::timeout(OUTPUT_DRAIN_TIMEOUT, &mut reader)
-                    .await
-                    .is_err()
-                {
-                    reader.abort();
+        match launch.method.kind {
+            AgentAuthMethodKind::Terminal => {
+                let (stdin_tx, mut stdin_rx) = mpsc::channel::<String>(64);
+                if let Some(mut stdin) = child.stdin.take() {
+                    tokio::spawn(async move {
+                        while let Some(data) = stdin_rx.recv().await {
+                            if stdin.write_all(data.as_bytes()).await.is_err()
+                                || stdin.flush().await.is_err()
+                            {
+                                break;
+                            }
+                        }
+                    });
                 }
-            }
-            if let Some(row_id) = process_row_id
-                && let Err(err) = store.unregister_process(&row_id).await
-            {
-                warn!(error = %err, "failed to unregister sign-in process");
-            }
-            // Invalidate before publishing success so a client that sees it re-probes.
-            if let Some(Ok(status)) = &exit
-                && status.success()
-            {
-                probe_cache.invalidate(&launch.agent_id);
-            }
-            record_exit(&mut state.lock(), exit);
-            let _ = finished_tx.send(true);
-        });
 
-        drop(gate);
-        Ok(snapshot)
+                let mut readers = Vec::new();
+                if let Some(stdout) = child.stdout.take() {
+                    readers.push(spawn_output_reader(stdout, Arc::clone(&state)));
+                }
+                if let Some(stderr) = child.stderr.take() {
+                    readers.push(spawn_output_reader(stderr, Arc::clone(&state)));
+                }
+
+                let handle = LoginHandle {
+                    state: Arc::clone(&state),
+                    stdin_tx: Some(stdin_tx),
+                    cancel_tx: Arc::new(cancel_tx),
+                    finished_rx,
+                };
+                let snapshot = handle.snapshot();
+                self.logins.lock().insert(login_id, handle);
+
+                let store = store.clone();
+                tokio::spawn(async move {
+                    let exit = tokio::select! {
+                        status = child.wait() => Some(status),
+                        _ = cancel_rx.wait_for(|is_cancelled| *is_cancelled) => None,
+                    };
+                    if exit.is_none() {
+                        kill_process_group(&mut child).await;
+                    }
+                    // A background grandchild can hold the pipes open, so do not wait forever.
+                    for mut reader in readers {
+                        if tokio::time::timeout(OUTPUT_DRAIN_TIMEOUT, &mut reader)
+                            .await
+                            .is_err()
+                        {
+                            reader.abort();
+                        }
+                    }
+                    if let Some(row_id) = process_row_id
+                        && let Err(err) = store.unregister_process(&row_id).await
+                    {
+                        warn!(error = %err, "failed to unregister sign-in process");
+                    }
+                    // Invalidate before publishing success so a client that sees it re-probes.
+                    if let Some(Ok(status)) = &exit
+                        && status.success()
+                    {
+                        probe_cache.invalidate(&launch.agent_id);
+                    }
+                    record_exit(&mut state.lock(), exit);
+                    let _ = finished_tx.send(true);
+                });
+
+                drop(gate);
+                Ok(snapshot)
+            }
+            AgentAuthMethodKind::Agent => {
+                let mut readers = Vec::new();
+                if let Some(stderr) = child.stderr.take() {
+                    readers.push(spawn_output_reader(stderr, Arc::clone(&state)));
+                }
+
+                let handle = LoginHandle {
+                    state: Arc::clone(&state),
+                    stdin_tx: None,
+                    cancel_tx: Arc::new(cancel_tx),
+                    finished_rx,
+                };
+                let snapshot = handle.snapshot();
+                self.logins.lock().insert(login_id, handle);
+
+                let store = store.clone();
+                tokio::spawn(async move {
+                    let outcome =
+                        run_agent_auth(&mut child, &method_id, &state, &mut cancel_rx).await;
+                    if matches!(outcome, RpcOutcome::Cancelled)
+                        || tokio::time::timeout(KILL_GRACE, child.wait())
+                            .await
+                            .is_err()
+                    {
+                        kill_process_group(&mut child).await;
+                    }
+                    for mut reader in readers {
+                        if tokio::time::timeout(OUTPUT_DRAIN_TIMEOUT, &mut reader)
+                            .await
+                            .is_err()
+                        {
+                            reader.abort();
+                        }
+                    }
+                    if let Some(row_id) = process_row_id
+                        && let Err(err) = store.unregister_process(&row_id).await
+                    {
+                        warn!(error = %err, "failed to unregister sign-in process");
+                    }
+                    match outcome {
+                        RpcOutcome::Succeeded => {
+                            probe_cache.invalidate(&launch.agent_id);
+                            let mut login = state.lock();
+                            if login.phase == AgentLoginPhase::Running {
+                                login.phase = AgentLoginPhase::Succeeded;
+                                login.exit_code = Some(0);
+                                login.message = None;
+                            }
+                        }
+                        RpcOutcome::Cancelled => {}
+                        RpcOutcome::Failed(message) => {
+                            let mut login = state.lock();
+                            if login.phase == AgentLoginPhase::Running {
+                                let detail = if message == "Sign-in exited before completing"
+                                    && !login.output.trim().is_empty()
+                                {
+                                    login.output.trim().to_string()
+                                } else {
+                                    message
+                                };
+                                login.phase = AgentLoginPhase::Failed;
+                                login.message = Some(detail);
+                            }
+                        }
+                    }
+                    let _ = finished_tx.send(true);
+                });
+
+                drop(gate);
+                Ok(snapshot)
+            }
+        }
     }
 
     fn find(&self, login_id: &str) -> Result<LoginHandle, AgentError> {
@@ -414,7 +692,12 @@ impl LoginManager {
             Ok(handle) => handle,
             Err(err) => return Err(err),
         };
-        if !handle.is_running() || handle.stdin_tx.try_send(data).is_err() {
+        let Some(ref stdin_tx) = handle.stdin_tx else {
+            return Err(AgentError::SignIn(
+                "The sign-in command is not accepting input".to_string(),
+            ));
+        };
+        if !handle.is_running() || stdin_tx.try_send(data).is_err() {
             return Err(AgentError::SignIn(
                 "The sign-in command is not accepting input".to_string(),
             ));
@@ -442,7 +725,7 @@ impl LoginManager {
 
 #[cfg(test)]
 mod tests {
-    use super::{find_authorization_url, take_decodable_text};
+    use super::{extract_device_code, find_authorization_url, take_decodable_text};
 
     #[test]
     fn finds_first_url_and_reports_whether_it_is_complete() {
@@ -468,5 +751,19 @@ mod tests {
         pending.push(0x93);
         assert_eq!(take_decodable_text(&mut pending), "\u{2713}");
         assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn extracts_device_code_from_elicitation_message() {
+        assert_eq!(
+            extract_device_code("Sign in to ChatGPT and enter this code: ABCD-1234."),
+            Some("ABCD-1234".to_string())
+        );
+        assert_eq!(
+            extract_device_code("CODE:  ZXCV-9999 "),
+            Some("ZXCV-9999".to_string())
+        );
+        assert_eq!(extract_device_code("Open the browser to continue."), None);
+        assert_eq!(extract_device_code("Enter code: ..."), None);
     }
 }

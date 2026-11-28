@@ -2,6 +2,7 @@
  * What KingsCode can back today. The UI is forked from T3 Code, whose screens also cover features
  * and hosted services the KingsCode daemon lacks. Each `false` hides that feature's entry points
  * (navigation, settings, menus, shortcuts, routes); set it to `true` once the daemon supports it.
+ * docs/feature-restoration.md tracks what each flag hides and what it needs to come back.
  */
 export const KINGSCODE_SUPPORTS: Readonly<
   Record<

@@ -7,8 +7,9 @@ use kingscode_agents::AgentManager;
 use kingscode_core::{CoreDb, CoreStore, ThreadBroadcastItem};
 use kingscode_env::EnvResolver;
 use kingscode_protocol::{
-    AgentAuthState, AgentConfigValue, AgentLogin, AgentLoginPhase, AppSettings, ApprovalDecision,
-    ApprovalStatus, DurableEvent, ProjectAddParams, ThreadCreateParams, ThreadStatus, TurnStatus,
+    AgentAuthMethodKind, AgentAuthState, AgentConfigValue, AgentLogin, AgentLoginPhase,
+    AppSettings, ApprovalDecision, ApprovalStatus, DurableEvent, ProjectAddParams,
+    ThreadCreateParams, ThreadStatus, TurnStatus,
 };
 use kingscode_test_fixtures::fake_acp_agent_bin_path;
 
@@ -514,6 +515,21 @@ async fn legacy_agent_changes_model_with_set_model() {
 }
 
 #[tokio::test]
+async fn probe_uses_auth_status_update_sent_after_the_status_reply() {
+    let (_data_dir, _proj_dir, _store, manager) = setup_manager().await;
+    use_fake_agent_with_flag(&manager, "--late-auth-status");
+
+    let probe = ok_or_panic(manager.probe("opencode", false).await, "probe");
+    assert_eq!(probe.error, None);
+    assert_eq!(probe.auth_state, AgentAuthState::Authenticated);
+    assert_eq!(
+        probe.account.map(|account| account.label).as_deref(),
+        Some("Late Account")
+    );
+    manager.shutdown_all().await;
+}
+
+#[tokio::test]
 async fn signed_out_agent_reports_unauthenticated_and_each_turn_fails_cleanly() {
     let (_data_dir, proj_dir, store, manager) = setup_manager().await;
     use_fake_agent_with_flag(&manager, "--signed-out");
@@ -714,4 +730,58 @@ async fn login_captures_output_and_url_accepts_input_and_can_be_cancelled() {
     let stopped = ok_or_panic(manager.login_status(&running.login_id), "after shutdown");
     assert_eq!(stopped.phase, AgentLoginPhase::Cancelled);
     assert!(manager.login_start("opencode", None).await.is_err());
+}
+
+#[tokio::test]
+async fn agent_auth_discovers_non_terminal_methods_and_handles_device_code_elicitation() {
+    let (_data_dir, _proj_dir, _store, manager) = setup_manager().await;
+    use_fake_agent_with_flag(&manager, "--agent-auth-only");
+
+    let before = ok_or_panic(manager.probe("opencode", false).await, "probe");
+    let methods: Vec<(&str, AgentAuthMethodKind)> = before
+        .auth_methods
+        .iter()
+        .map(|m| (m.id.as_str(), m.kind))
+        .collect();
+    assert_eq!(
+        methods,
+        [
+            ("chat-gpt", AgentAuthMethodKind::Agent),
+            ("chat-gpt-device-code", AgentAuthMethodKind::Agent),
+        ]
+    );
+
+    let started = ok_or_panic(
+        manager
+            .login_start("opencode", Some("chat-gpt-device-code".to_string()))
+            .await,
+        "agent login_start",
+    );
+    assert_eq!(started.method_id, "chat-gpt-device-code");
+    assert!(
+        manager
+            .login_input(&started.login_id, "ignored\n".to_string())
+            .is_err()
+    );
+
+    let done = wait_for_login(&manager, &started.login_id, |l| {
+        l.phase != AgentLoginPhase::Running
+    })
+    .await;
+    assert_eq!(done.phase, AgentLoginPhase::Succeeded);
+    assert_eq!(
+        done.authorization_url.as_deref(),
+        Some("https://auth.example.com/device")
+    );
+    assert_eq!(done.user_code.as_deref(), Some("TEST-9876"));
+    assert_eq!(done.exit_code, Some(0));
+
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let after = ok_or_panic(manager.probe("opencode", false).await, "probe after login");
+    assert!(
+        after.probed_at_ms > before.probed_at_ms,
+        "a successful agent sign-in must invalidate the cached probe"
+    );
+
+    manager.shutdown_all().await;
 }

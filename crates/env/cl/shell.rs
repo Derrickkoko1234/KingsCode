@@ -94,8 +94,12 @@ pub fn extract_sentinel_env(bytes: &[u8]) -> Option<BTreeMap<String, String>> {
 }
 
 /// Strips transient/hazardous variables and ensures standard user tool directories
-/// exist on `PATH`.
-pub fn sanitize_env(mut env_map: BTreeMap<String, String>) -> BTreeMap<String, String> {
+/// exist on `PATH`, with `managed_bin_dir` (agents KingsCode installed) last so the
+/// user's own installs win.
+pub fn sanitize_env(
+    mut env_map: BTreeMap<String, String>,
+    managed_bin_dir: &Path,
+) -> BTreeMap<String, String> {
     for key in HAZARDOUS_VARS {
         env_map.remove(key);
     }
@@ -131,6 +135,8 @@ pub fn sanitize_env(mut env_map: BTreeMap<String, String>) -> BTreeMap<String, S
             fallback_dirs.push(fnm_aliases);
         }
     }
+
+    fallback_dirs.push(managed_bin_dir.to_path_buf());
 
     for candidate in fallback_dirs {
         if !path_entries.iter().any(|existing| existing == &candidate) {
@@ -307,6 +313,7 @@ fn missing_expected_probes(
 /// and Pass 2 (interactive sentinel fallback) if expected CLI tools are missing.
 pub async fn capture_login_env(
     acp_agents: &[AcpAgentConfig],
+    managed_bin_dir: &Path,
 ) -> (String, BTreeMap<String, String>) {
     let login_shell = resolve_login_shell();
     let pass1_env = match run_shell_capture_with_timeout(
@@ -316,7 +323,7 @@ pub async fn capture_login_env(
     )
     .await
     {
-        Ok(bytes) => Some(sanitize_env(parse_nul_env(&bytes))),
+        Ok(bytes) => Some(sanitize_env(parse_nul_env(&bytes), managed_bin_dir)),
         Err(err) => {
             debug!(error = %err, "pass 1 login-shell capture failed");
             None
@@ -340,7 +347,7 @@ pub async fn capture_login_env(
         && let Some(parsed) = extract_sentinel_env(&bytes)
         && !parsed.is_empty()
     {
-        return (login_shell, sanitize_env(parsed));
+        return (login_shell, sanitize_env(parsed, managed_bin_dir));
     }
 
     if let Some(env_map) = pass1_env
@@ -350,7 +357,7 @@ pub async fn capture_login_env(
     }
 
     let current: BTreeMap<String, String> = env::vars().collect();
-    (login_shell, sanitize_env(current))
+    (login_shell, sanitize_env(current, managed_bin_dir))
 }
 
 #[cfg(test)]
@@ -391,7 +398,7 @@ mod tests {
         input.insert("CLAUDECODE".to_string(), "1".to_string());
         input.insert("PATH".to_string(), "/usr/bin".to_string());
 
-        let sanitized = sanitize_env(input);
+        let sanitized = sanitize_env(input, std::path::Path::new("/Users/test/.kingscode/bin"));
         assert!(!sanitized.contains_key("PWD"));
         assert!(!sanitized.contains_key("OLDPWD"));
         assert!(!sanitized.contains_key("SHLVL"));
@@ -402,6 +409,7 @@ mod tests {
         };
         assert!(path.contains("/opt/homebrew/bin"));
         assert!(path.contains("/Users/test/.local/bin"));
+        assert!(path.ends_with(":/Users/test/.kingscode/bin"));
         assert_eq!(
             sanitized.get("LANG").map(String::as_str),
             Some("en_US.UTF-8")

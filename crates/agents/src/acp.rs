@@ -160,12 +160,13 @@ impl RunningProcess {
 }
 
 /// `initialize` params KingsCode sends to every ACP agent. The terminal-auth
-/// capabilities make agents advertise their sign-in commands.
+/// and URL elicitation capabilities make agents advertise their sign-in methods.
 pub(crate) fn initialize_params() -> Value {
     json!({
         "protocolVersion": 1,
         "clientCapabilities": {
             "auth": { "terminal": true },
+            "elicitation": { "url": {} },
             "_meta": { "terminal-auth": true }
         },
         "clientInfo": {

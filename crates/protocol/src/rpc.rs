@@ -348,13 +348,27 @@ pub struct AgentAccount {
     pub plan: Option<String>,
 }
 
-/// A terminal sign-in method an ACP agent advertises in `initialize.authMethods`.
+/// How KingsCode drives an agent's advertised sign-in method.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub enum AgentAuthMethodKind {
+    /// Runs `command` + `args` over pipes (ACP terminal auth).
+    #[default]
+    Terminal,
+    /// Spawns the agent and sends an ACP `authenticate` request for `id`,
+    /// forwarding any `elicitation/create` URL prompts to the UI.
+    Agent,
+}
+
+/// A sign-in method an ACP agent advertises in `initialize.authMethods`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentAuthMethod {
     pub id: String,
     pub name: String,
     pub description: Option<String>,
+    #[serde(default)]
+    pub kind: AgentAuthMethodKind,
     /// Command from `_meta["terminal-auth"]`, or the agent's own command when absent.
     pub command: String,
     pub args: Vec<String>,
@@ -417,6 +431,9 @@ pub struct AgentLogin {
     pub output: String,
     /// First `https://` URL the command printed, for opening in a browser.
     pub authorization_url: Option<String>,
+    /// One-time code from an `elicitation/create` device-code prompt, if any.
+    #[serde(default)]
+    pub user_code: Option<String>,
     pub exit_code: Option<i32>,
     pub message: Option<String>,
 }
@@ -455,4 +472,52 @@ pub struct AgentLoginResult {
 #[serde(rename_all = "camelCase")]
 pub struct AgentLogoutParams {
     pub agent_id: String,
+}
+
+/// Lifecycle of a KingsCode-managed agent install started by `agent.install.start`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub enum AgentInstallPhase {
+    /// No install is running; `installed_version` says whether one finished earlier.
+    Idle,
+    Downloading,
+    Verifying,
+    /// Unpacking the download, or installing packages with npm.
+    Extracting,
+    Succeeded,
+    Failed,
+    Cancelled,
+}
+
+/// The state of an agent's managed install, kept under KingsCode's data directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentInstall {
+    pub agent_id: String,
+    /// Set while an install runs and after it finishes; cancel uses it to target that run.
+    pub install_id: Option<String>,
+    pub phase: AgentInstallPhase,
+    /// False when KingsCode has no managed install for this agent's command.
+    pub can_install: bool,
+    #[ts(type = "number")]
+    pub downloaded_bytes: u64,
+    #[ts(type = "number | null")]
+    pub total_bytes: Option<u64>,
+    /// The version being installed, or the newest one installed.
+    pub version: Option<String>,
+    /// The version of the finished managed install, if any.
+    pub installed_version: Option<String>,
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentInstallParams {
+    pub agent_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentInstallResult {
+    pub install: AgentInstall,
 }

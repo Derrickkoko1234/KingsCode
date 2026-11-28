@@ -1,6 +1,6 @@
 # KingsCode
 
-**A fast, local desktop app for working with AI coding agents.** KingsCode runs agents such as Claude Code and OpenCode on your own machine through the [Agent Client Protocol (ACP)](https://agentclientprotocol.com), and gives you a focused place to chat with them, review their tool calls, and approve or deny what they do.
+**A fast, local desktop app for working with AI coding agents.** KingsCode runs agents such as Claude Code, Codex, Antigravity and OpenCode on your own machine through the [Agent Client Protocol (ACP)](https://agentclientprotocol.com), and gives you a focused place to chat with them, review their tool calls, and approve or deny what they do.
 
 It pairs a Rust daemon with a Tauri v2 desktop shell, and its interface is forked from the MIT-licensed [T3 Code](https://github.com/pingdotgg/t3code). See [NOTICE.md](./NOTICE.md) for attribution.
 
@@ -9,7 +9,7 @@ It pairs a Rust daemon with a Tauri v2 desktop shell, and its interface is forke
 ## What works today
 
 - Projects and threads stored locally in SQLite, with live streaming replies and reconnect replay
-- ACP agents: **Claude Code** (through `claude-agent-acp`) and **OpenCode**, plus any local ACP command you add
+- ACP agents: **Claude Code** (through `claude-agent-acp`), **Codex** (through `codex-acp`), **Antigravity** (through `agy acp`) and **OpenCode**, plus any local ACP command you add
 - Real model lists, effort and mode options read from each agent, and applied to your turns
 - Sign-in status and in-app sign-in through each agent's own login command
 - Tool-call timeline and approve/deny cards for agent permission requests
@@ -27,6 +27,11 @@ Not yet available: git worktree threads, the embedded terminal, live diffs, pull
     ```sh
     npm install -g @agentclientprotocol/claude-agent-acp
     ```
+  - **Codex:** install the [Codex CLI](https://github.com/openai/codex), sign in, then install the ACP adapter:
+    ```sh
+    npm install -g @agentclientprotocol/codex-acp
+    ```
+  - **Antigravity:** install the [Antigravity](https://antigravity.google) CLI (`agy`); KingsCode runs `agy acp`.
   - **OpenCode:** install [OpenCode](https://opencode.ai); KingsCode runs `opencode acp`.
 
 ## Getting started

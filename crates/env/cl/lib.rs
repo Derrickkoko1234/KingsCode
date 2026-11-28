@@ -5,7 +5,7 @@ pub mod probe;
 pub mod shell;
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -42,6 +42,11 @@ fn empty_probe(name: &str, command: &str) -> ToolProbeStatus {
     }
 }
 
+/// Where KingsCode puts launchers for the agents it installs.
+fn managed_bin_dir_in(data_dir: &Path) -> PathBuf {
+    data_dir.join("bin")
+}
+
 fn now_epoch_ms() -> i64 {
     match SystemTime::now().duration_since(UNIX_EPOCH) {
         Ok(dur) => match i64::try_from(dur.as_millis()) {
@@ -62,13 +67,13 @@ impl EnvResolver {
 
         let initial_state = if let Some(cached) = load_cached_env(&data_dir) {
             EnvState {
-                env_map: sanitize_env(cached.env),
+                env_map: sanitize_env(cached.env, &managed_bin_dir_in(&data_dir)),
                 health: cached.health,
             }
         } else {
             let login_shell = resolve_login_shell();
             let raw_env: BTreeMap<String, String> = std::env::vars().collect();
-            let env_map = sanitize_env(raw_env);
+            let env_map = sanitize_env(raw_env, &managed_bin_dir_in(&data_dir));
             let anthropic_api_key_set = env_map
                 .get("ANTHROPIC_API_KEY")
                 .is_some_and(|val| !val.trim().is_empty());
@@ -112,7 +117,7 @@ impl EnvResolver {
     /// Runs a full login-shell environment capture and CLI probe now, updating the on-disk cache.
     pub async fn refresh_now(&self) -> EnvHealth {
         let agents = self.acp_agents.read().clone();
-        let (login_shell, env_map) = capture_login_env(&agents).await;
+        let (login_shell, env_map) = capture_login_env(&agents, &self.managed_bin_dir()).await;
         let now_ms = now_epoch_ms();
         let health = probe_environment(&login_shell, &env_map, &agents, false, Some(now_ms)).await;
 
@@ -138,6 +143,17 @@ impl EnvResolver {
     /// Returns a snapshot of the sanitized environment map for spawning child processes.
     pub fn current_env(&self) -> BTreeMap<String, String> {
         self.state.read().env_map.clone()
+    }
+
+    /// The daemon's data directory.
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    /// The directory of launchers for KingsCode-installed agents. It is on the `PATH`
+    /// of every environment this resolver returns, after the user's own directories.
+    pub fn managed_bin_dir(&self) -> PathBuf {
+        managed_bin_dir_in(&self.data_dir)
     }
 
     /// Returns the latest `EnvHealth` snapshot.

@@ -6,10 +6,10 @@ KingsCode runs the T3 Code web UI against its own Rust daemon. `apps/web/src/cli
 
 | Status | Meaning | Count |
 | --- | --- | --- |
-| **wired** | The adapter does the work, through the daemon or Tauri. It may cover only part of what T3's server does. | 22 |
+| **wired** | The adapter does the work, through the daemon or Tauri. It may cover only part of what T3's server does. | 26 |
 | **empty** | Returns a schema-correct empty value because "there is nothing" is true. A subscription sends it once and stays open. Three background reports with no result (`server.reportClientActivity`, `preview.reportProfiles`, `pullRequests.invalidate`) are accepted, since KingsCode has nothing to do for them. | 39 |
-| **unavailable** | Fails with "&lt;Feature&gt; isn't available in KingsCode yet." Used for actions, and for reads where an empty answer would be false (a diff, a search, a usage total). | 194 |
-| **stream-idle** | An event feed with nothing to report: it stays open and never emits. | 6 |
+| **unavailable** | Fails with "&lt;Feature&gt; isn't available in KingsCode yet." Used for actions, and for reads where an empty answer would be false (a diff, a search, a usage total). | 191 |
+| **stream-idle** | An event feed with nothing to report: it stays open and never emits. | 5 |
 
 Total: 261 methods (`WS_METHODS` and `ORCHESTRATION_V2_WS_METHODS`).
 
@@ -67,10 +67,10 @@ This table is per method, so it doesn't show these:
 | `provider.chatgpt.reconnect-profile` | mutation | **unavailable** | ChatGPT profile reconnect. Fails as "Reconnecting a ChatGPT profile" |
 | `provider.chatgpt.import-profile` | mutation | **unavailable** | ChatGPT profile import. Fails as "Importing a ChatGPT profile" |
 | `provider.chatgpt.handoff.subscribe` | stream | **unavailable** | ChatGPT sign-in handoff. Fails as "ChatGPT sign-in handoff" |
-| `provider.install.start` | mutation | **unavailable** | Installing a provider. Fails as "Installing providers" |
-| `provider.install.cancel` | mutation | **unavailable** | Cancelling an install. Fails as "Cancelling a provider install" |
-| `provider.install.remove` | mutation | **unavailable** | Removing an install. Fails as "Removing a provider install" |
-| `provider.install.subscribe` | stream | **stream-idle** | Install progress |
+| `provider.install.start` | mutation | **wired** | Installing a provider |
+| `provider.install.cancel` | mutation | **wired** | Cancelling an install |
+| `provider.install.remove` | mutation | **wired** | Removing an install |
+| `provider.install.subscribe` | stream | **wired** | Install progress |
 | `provider.uploadFeedback` | mutation | **unavailable** | Sending feedback about a thread. Fails as "Sending feedback to the provider" |
 | `provider.mcpSignIn.start` | mutation | **unavailable** | MCP server sign-in. Fails as "Signing in to MCP servers" |
 | `provider.mcpSignIn.complete` | mutation | **unavailable** | MCP server sign-in. Fails as "Signing in to MCP servers" |

@@ -66,6 +66,10 @@ export const WIRED_RPC_METHODS: ReadonlySet<string> = new Set<string>([
   WS_METHODS.providerAuthRespond,
   WS_METHODS.providerAuthCancel,
   WS_METHODS.providerAuthLogout,
+  WS_METHODS.providerInstallSubscribe,
+  WS_METHODS.providerInstallStart,
+  WS_METHODS.providerInstallCancel,
+  WS_METHODS.providerInstallRemove,
   WS_METHODS.projectsMutate,
   WS_METHODS.shellOpenInEditor,
   ORCHESTRATION_V2_WS_METHODS.dispatchCommand,
@@ -289,9 +293,6 @@ export const UNAVAILABLE_RPC_FEATURES: ReadonlyMap<string, string> = new Map<str
   [WS_METHODS.chatGptImportProfile, "Importing a ChatGPT profile"],
   [WS_METHODS.chatGptHandoffSubscribe, "ChatGPT sign-in handoff"],
   [WS_METHODS.providerAuthRemoveMethod, "Removing a sign-in method"],
-  [WS_METHODS.providerInstallStart, "Installing providers"],
-  [WS_METHODS.providerInstallCancel, "Cancelling a provider install"],
-  [WS_METHODS.providerInstallRemove, "Removing a provider install"],
   [WS_METHODS.serverUpdateProvider, "Updating providers"],
   [WS_METHODS.serverSearchAcpRegistry, "Searching the ACP registry"],
   [WS_METHODS.serverPrepareAcpRegistryAgent, "Adding an ACP registry agent"],
@@ -462,7 +463,6 @@ export const UNAVAILABLE_RPC_FEATURES: ReadonlyMap<string, string> = new Map<str
 /** Event feeds with nothing to report: they stay open and never emit. */
 export const IDLE_STREAM_RPC_METHODS: ReadonlySet<string> = new Set<string>([
   ORCHESTRATION_V2_WS_METHODS.subscribePromptSuggestion,
-  WS_METHODS.providerInstallSubscribe,
   WS_METHODS.subscribeWorktreeSetup,
   WS_METHODS.subscribePreviewEvents,
   WS_METHODS.pullRequestsSubscribeRefreshes,

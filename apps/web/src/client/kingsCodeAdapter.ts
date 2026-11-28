@@ -7,6 +7,8 @@ import type {
   AcpAgentConfig,
   AgentConfigOption,
   AgentConfigValue,
+  AgentInstall,
+  AgentInstallResult,
   AgentLogin,
   AgentLoginResult,
   AgentProbe,
@@ -93,6 +95,8 @@ import {
   type ProviderAuthRespondInput,
   type ProviderAuthStartInput,
   type ProviderAuthState,
+  type ProviderInstallCancelInput,
+  type ProviderInstallState,
   type ProviderInstanceConfig,
   type ProviderInstanceMutation,
   type ProviderOptionDescriptor,
@@ -323,7 +327,8 @@ export function kingsCodeAuthenticatedSessionState(): AuthSessionState {
 
 /**
  * Provider drivers the daemon runs through a bundled ACP agent. The daemon keeps its own agent
- * ids, so each driver's default provider instance (`claudeAgent`, `opencode`) maps to one.
+ * ids, so each driver's default provider instance (`claudeAgent`, `opencode`, `codex`,
+ * `antigravity`) maps to one. Keep in sync with `AppSettings::default` in crates/protocol.
  */
 const DRIVER_ACP_AGENTS: ReadonlyArray<{
   readonly driver: ProviderDriverKind;
@@ -351,15 +356,31 @@ const DRIVER_ACP_AGENTS: ReadonlyArray<{
       enabled: true,
     },
   },
+  {
+    driver: ProviderDriverKind.make("codex"),
+    defaults: {
+      id: "codex-acp",
+      displayName: "Codex (ACP)",
+      command: "codex-acp",
+      args: [],
+      defaultModel: null,
+      enabled: true,
+    },
+  },
+  {
+    driver: ProviderDriverKind.make("antigravity"),
+    defaults: {
+      id: "antigravity-acp",
+      displayName: "Antigravity (ACP)",
+      command: "agy",
+      args: ["acp"],
+      defaultModel: null,
+      enabled: true,
+    },
+  },
 ];
 
 const ACP_REGISTRY_DRIVER = ProviderDriverKind.make("acpRegistry");
-
-/** Default drivers the settings list always shows, even when the daemon cannot run them. */
-const ALWAYS_LISTED_DRIVERS: ReadonlyArray<ProviderDriverKind> = [
-  ProviderDriverKind.make("codex"),
-  ProviderDriverKind.make("claudeAgent"),
-];
 
 /** The provider instance id the UI uses for a daemon ACP agent id. */
 export function instanceIdForAgentId(agentId: string): ProviderInstanceId {
@@ -486,7 +507,7 @@ export function applyProviderInstanceMutationToAgents(
   if (!bundledDriver && !localCommand) {
     const driverName = PROVIDER_DISPLAY_NAMES[instance.driver] ?? instance.driver;
     throw new Error(
-      `KingsCode can't run ${driverName} yet. It supports Claude Code (ACP), OpenCode, and local ACP commands.`,
+      `KingsCode can't run ${driverName} yet. It supports Claude Code, Codex, Antigravity, OpenCode, and local ACP commands.`,
     );
   }
 
@@ -610,17 +631,25 @@ function providerAuthFromProbe(probe: AgentProbe | undefined): ServerProviderAut
  * path is unknown.
  */
 const MISSING_AGENT_INSTALL_GUIDANCE: Record<string, string> = {
-  "claude-agent-acp":
-    "Claude Code's ACP adapter isn't installed. Install it with `npm install -g @agentclientprotocol/claude-agent-acp`, then refresh.",
-  opencode: "OpenCode isn't installed. Install it from https://opencode.ai, then refresh.",
+  "claude-agent-acp": "Claude Code isn't installed yet. Install it from Settings → Providers.",
+  opencode: "OpenCode isn't installed yet. Install it from Settings → Providers.",
+  "codex-acp": "Codex isn't installed yet. Install it from Settings → Providers.",
+  agy: "Antigravity isn't installed yet. Install it from Settings → Providers.",
 };
+
+const MANAGED_INSTALL_COMMANDS = new Set(["claude-agent-acp", "codex-acp", "opencode", "agy"]);
+
+function isSupportedInstallPlatform(info: SystemInfo): boolean {
+  const os = mapPlatformOs(info.os);
+  const arch = mapPlatformArch(info.arch);
+  return (os === "darwin" || os === "linux") && (arch === "arm64" || arch === "x64");
+}
 
 /**
  * Converts daemon `SystemInfo`, `EnvHealth`, and `AppSettings` into a T3 `ServerConfig`
  * populated with configured ACP/Claude providers and valid `@t3tools/contracts` editor IDs.
- * Every always-listed driver the daemon cannot run gets a disabled status entry, so the
- * settings panel never waits for a status that will not come. `probesByAgentId` supplies each
- * agent's models and sign-in state; an agent without a probe reports unknown sign-in.
+ * `probesByAgentId` supplies each agent's models and sign-in state; an agent without a probe
+ * reports unknown sign-in.
  */
 export function mapSystemToServerConfig(
   info: SystemInfo,
@@ -628,6 +657,7 @@ export function mapSystemToServerConfig(
   appSettings: AppSettings,
   serverSettings: ServerSettings = DEFAULT_SERVER_SETTINGS,
   probesByAgentId: ReadonlyMap<string, AgentProbe> = new Map(),
+  installsByAgentId: ReadonlyMap<string, AgentInstall> = new Map(),
 ): ServerConfig {
   const environmentId = EnvironmentId.make(info.environmentId || KINGSCODE_ENVIRONMENT_ID);
   const dataDir = info.dataDir.trim() || "/";
@@ -643,6 +673,10 @@ export function mapSystemToServerConfig(
     );
     const driver = driverForAgent(agent);
     const probe = probesByAgentId.get(agent.id);
+    const install = installsByAgentId.get(agent.id);
+    const canInstall =
+      install?.canInstall ??
+      (MANAGED_INSTALL_COMMANDS.has(agent.command.trim()) && isSupportedInstallPlatform(info));
     const found = toolStatus?.found ?? false;
     const version = probe?.agentVersion?.trim() || toolStatus?.version?.trim() || null;
     // Surfaced only when `found` is false (see the `installed` branch below).
@@ -667,40 +701,18 @@ export function mapSystemToServerConfig(
           : {}
         : { unavailableReason, message: unavailableReason }),
       auth: providerAuthFromProbe(probe),
-      // Omitted before the first probe, so the UI does not report that no sign-in exists.
+      // Omitted for unprobed custom commands so the UI does not report that no sign-in exists.
       ...(probe
-        ? { setup: { canAuthenticate: probe.authMethods.length > 0, canInstall: false } }
-        : {}),
+        ? { setup: { canAuthenticate: probe.authMethods.length > 0, canInstall } }
+        : canInstall
+          ? { setup: { canAuthenticate: true, canInstall: true } }
+          : {}),
       checkedAt,
       models: modelsForAgent(agent, probe),
       slashCommands: [],
       skills: [],
     };
   });
-
-  for (const driver of ALWAYS_LISTED_DRIVERS) {
-    const instanceId = defaultInstanceIdForDriver(driver);
-    if (providers.some((provider) => provider.instanceId === instanceId)) continue;
-    const driverName = PROVIDER_DISPLAY_NAMES[driver] ?? driver;
-    const message = `KingsCode can't run ${driverName} yet. Use Claude Code (ACP), OpenCode, or a local ACP command.`;
-    providers.push({
-      instanceId,
-      driver,
-      displayName: driverName,
-      enabled: false,
-      installed: false,
-      version: null,
-      status: "disabled",
-      availability: "unavailable",
-      unavailableReason: message,
-      message,
-      auth: { status: "unknown" },
-      checkedAt,
-      models: [],
-      slashCommands: [],
-      skills: [],
-    });
-  }
 
   const descriptor: ExecutionEnvironmentDescriptor = {
     environmentId,
@@ -1685,7 +1697,7 @@ function signInMethodsFromProbe(probe: AgentProbe): Array<ProviderAuthMethod> {
       id: method.id.trim(),
       name: method.name.trim() || method.id.trim(),
       description: method.description,
-      type: "terminal",
+      type: method.kind === "agent" ? ("agent" as const) : ("terminal" as const),
     }));
 }
 
@@ -1728,6 +1740,7 @@ interface ProviderSignInDependencies {
   /** Owns the status polling, so it stops when the session closes. */
   readonly sessionScope: Scope.Scope;
   readonly probesByAgentId: ReadonlyMap<string, AgentProbe>;
+  readonly driverForInstanceId: (instanceId: string) => ProviderDriverKind;
   /** Saves a newer probe and pushes the provider statuses it changes. */
   readonly applyProbe: (probe: AgentProbe) => void;
 }
@@ -1740,6 +1753,7 @@ function createProviderSignInController({
   runDaemonRpc,
   sessionScope,
   probesByAgentId,
+  driverForInstanceId,
   applyProbe,
 }: ProviderSignInDependencies) {
   type InstanceId = ProviderSetupInput["instanceId"];
@@ -1780,10 +1794,21 @@ function createProviderSignInController({
     notifyListeners(state.instanceId);
   };
 
-  const isWaitingOn = (instanceId: InstanceId, flowId: string): boolean => {
+  const isActiveFlow = (instanceId: InstanceId, flowId: string): boolean => {
     const state = statesByInstanceId.get(instanceId);
-    return state?.phase === "waiting" && state.flowId === flowId;
+    return (
+      state?.flowId === flowId &&
+      (state.phase === "starting" || state.phase === "waiting" || state.phase === "verifying")
+    );
   };
+
+  const isPasteCodeMethod = (instanceId: InstanceId, methodId: string): boolean =>
+    driverForInstanceId(instanceId) === "antigravity" || methodId === "terminal-login";
+
+  const isAgentMethod = (instanceId: InstanceId, methodId: string): boolean =>
+    probesByAgentId
+      .get(agentIdForInstanceId(instanceId))
+      ?.authMethods.find((method) => method.id === methodId)?.kind === "agent";
 
   const toSetupError = (instanceId: InstanceId, operation: string, detail: string) =>
     new ProviderSetupError({ instanceId, operation, detail });
@@ -1793,12 +1818,93 @@ function createProviderSignInController({
 
   const setWaitingState = (instanceId: InstanceId, login: AgentLogin) => {
     const current = statesByInstanceId.get(instanceId);
+    const authorizationUrl = signInUrlFromLogin(login);
+
+    if (isPasteCodeMethod(instanceId, login.methodId)) {
+      if (authorizationUrl === null) {
+        if (
+          current?.phase === "starting" &&
+          current.flowId === login.loginId &&
+          current.authorizationUrl === null &&
+          current.interaction === null
+        ) {
+          return;
+        }
+        setState({
+          ...idleState(instanceId, "starting", "Starting sign-in…"),
+          flowId: login.loginId,
+        });
+        return;
+      }
+      if (
+        current?.phase === "waiting" &&
+        current.flowId === login.loginId &&
+        current.authorizationUrl === authorizationUrl &&
+        current.interaction?.type === "credentials" &&
+        current.interaction.id === login.loginId
+      ) {
+        return;
+      }
+      setState({
+        ...idleState(instanceId, "waiting"),
+        flowId: login.loginId,
+        authorizationUrl,
+        interaction: {
+          type: "credentials",
+          id: login.loginId,
+          fields: [
+            {
+              name: "code",
+              label: "Code from the Antigravity page",
+              secret: false,
+            },
+          ],
+        },
+      });
+      return;
+    }
+
+    if (isAgentMethod(instanceId, login.methodId)) {
+      const userCode = login.userCode?.trim() || null;
+      const nextInteraction: ProviderAuthState["interaction"] =
+        authorizationUrl && userCode
+          ? {
+              type: "deviceCode",
+              id: login.loginId,
+              url: authorizationUrl,
+              userCode,
+            }
+          : authorizationUrl
+            ? {
+                type: "browser",
+                id: login.loginId,
+                url: authorizationUrl,
+                requiresConsent: false,
+                acceptsCallback: false,
+              }
+            : null;
+      if (
+        current?.phase === "waiting" &&
+        current.flowId === login.loginId &&
+        current.authorizationUrl === authorizationUrl &&
+        JSON.stringify(current.interaction) === JSON.stringify(nextInteraction)
+      ) {
+        return;
+      }
+      setState({
+        ...idleState(instanceId, "waiting"),
+        flowId: login.loginId,
+        authorizationUrl,
+        interaction: nextInteraction,
+      });
+      return;
+    }
+
     const previous =
       current?.interaction?.type === "terminal" && current.interaction.id === login.loginId
         ? current.interaction
         : null;
     const interaction = toTerminalInteraction(login, previous);
-    const authorizationUrl = signInUrlFromLogin(login);
     if (
       previous?.output === interaction.output &&
       current?.authorizationUrl === authorizationUrl
@@ -1842,10 +1948,12 @@ function createProviderSignInController({
       let login = startedLogin;
       while (login.phase === "running") {
         yield* Effect.sleep(SIGN_IN_POLL_INTERVAL);
-        if (!isWaitingOn(instanceId, loginId)) return;
+        if (!isActiveFlow(instanceId, loginId)) return;
         login = (yield* runDaemonRpc<AgentLoginResult>("agent.login.status", { loginId })).login;
-        if (!isWaitingOn(instanceId, loginId)) return;
-        if (login.phase === "running") setWaitingState(instanceId, login);
+        if (!isActiveFlow(instanceId, loginId)) return;
+        if (login.phase === "running" && statesByInstanceId.get(instanceId)?.phase !== "verifying") {
+          setWaitingState(instanceId, login);
+        }
       }
       if (login.phase === "succeeded") {
         yield* verifySignIn(instanceId);
@@ -1858,11 +1966,11 @@ function createProviderSignInController({
       Effect.catch((error) =>
         Effect.suspend(() => {
           const phase = statesByInstanceId.get(instanceId)?.phase;
-          const isStillOurs = isWaitingOn(instanceId, startedLogin.loginId);
-          if (!isStillOurs && phase !== "verifying") return Effect.void;
+          const isStillOurs = isActiveFlow(instanceId, startedLogin.loginId);
+          if (!isStillOurs) return Effect.void;
           setState(idleState(instanceId, "failed", error.message));
           // Do not leave the sign-in command running once nothing watches it.
-          return isStillOurs
+          return phase === "starting" || phase === "waiting" || phase === "verifying"
             ? cancelDaemonLogin(startedLogin.loginId).pipe(Effect.ignore)
             : Effect.void;
         }),
@@ -1879,7 +1987,11 @@ function createProviderSignInController({
         const state = statesByInstanceId.get(instanceId);
         statesByInstanceId.delete(instanceId);
         notifyListeners(instanceId);
-        return state?.phase === "waiting" && state.flowId
+        const active =
+          state?.flowId !== null &&
+          state?.flowId !== undefined &&
+          (state.phase === "starting" || state.phase === "waiting" || state.phase === "verifying");
+        return active && state.flowId
           ? cancelDaemonLogin(state.flowId).pipe(Effect.ignore)
           : Effect.void;
       }),
@@ -1937,9 +2049,30 @@ function createProviderSignInController({
 
     respond: ({ instanceId, flowId, interactionId, response }: ProviderAuthRespondInput) =>
       Effect.suspend(() => {
-        if (!isWaitingOn(instanceId, flowId) || interactionId !== flowId) {
+        if (!isActiveFlow(instanceId, flowId) || interactionId !== flowId) {
           return Effect.fail(
             toSetupError(instanceId, "respond", "This sign-in is no longer active."),
+          );
+        }
+        if (response.type === "credentials") {
+          const code = (response.values.code ?? "").trim();
+          if (!code) {
+            return Effect.fail(
+              toSetupError(instanceId, "respond", "Paste the code from the Antigravity page."),
+            );
+          }
+          return runDaemonRpc<AgentLoginResult>("agent.login.input", {
+            loginId: flowId,
+            data: `${code}\n`,
+          }).pipe(
+            Effect.map(() => {
+              setState({
+                ...idleState(instanceId, "verifying"),
+                flowId,
+              });
+              return readState(instanceId);
+            }),
+            Effect.mapError((error) => toSetupError(instanceId, "respond", error.message)),
           );
         }
         if (response.type !== "terminal") {
@@ -1961,7 +2094,7 @@ function createProviderSignInController({
 
     cancel: ({ instanceId, flowId }: ProviderAuthCancelInput) =>
       Effect.suspend(() => {
-        if (!isWaitingOn(instanceId, flowId)) return Effect.succeed(readState(instanceId));
+        if (!isActiveFlow(instanceId, flowId)) return Effect.succeed(readState(instanceId));
         return cancelDaemonLogin(flowId).pipe(
           Effect.map(() => {
             setState(idleState(instanceId, "cancelled"));
@@ -1983,6 +2116,204 @@ function createProviderSignInController({
         }),
         Effect.mapError((error) => toSetupError(instanceId, "logout", error.message)),
       ),
+  };
+}
+
+const INSTALL_POLL_INTERVAL = "400 millis";
+
+function isInstallPhaseRunning(phase: AgentInstall["phase"]): boolean {
+  return phase === "downloading" || phase === "verifying" || phase === "extracting";
+}
+
+function trimInstallString(value: string | null | undefined): string | null {
+  const trimmed = value?.trim();
+  return trimmed ? trimmed : null;
+}
+
+interface ProviderInstallDependencies {
+  readonly runDaemonRpc: <T>(method: string, params: unknown) => Effect.Effect<T, Error>;
+  readonly sessionScope: Scope.Scope;
+  readonly installsByAgentId: Map<string, AgentInstall>;
+  readonly driverForInstanceId: (instanceId: string) => ProviderDriverKind;
+  readonly findToolStatusForAgent: (
+    agentId: string,
+  ) => { readonly found: boolean; readonly path: string | null } | undefined;
+  readonly onInstallChanged: (agentId: string, removed: boolean) => Effect.Effect<void>;
+}
+
+/**
+ * Manages KingsCode-owned agent runtime installs over `agent.install.*`, streaming live
+ * download/unpack progress to subscribers and refreshing environment health on completion.
+ */
+function createProviderInstallController({
+  runDaemonRpc,
+  sessionScope,
+  installsByAgentId,
+  driverForInstanceId,
+  findToolStatusForAgent,
+  onInstallChanged,
+}: ProviderInstallDependencies) {
+  type InstanceId = ProviderSetupInput["instanceId"];
+  const listenersByInstanceId = new Map<string, Set<(state: ProviderInstallState) => void>>();
+  const pollingInstances = new Set<string>();
+
+  const toSetupError = (instanceId: InstanceId, operation: string, detail: string) =>
+    new ProviderSetupError({ instanceId, operation, detail });
+
+  const mapInstallState = (instanceId: InstanceId, install: AgentInstall): ProviderInstallState => {
+    const installedVersion = trimInstallString(install.installedVersion);
+    const tool = findToolStatusForAgent(install.agentId);
+    const source: ProviderInstallState["source"] = installedVersion
+      ? "managed"
+      : tool?.found
+        ? "local"
+        : null;
+    const executablePath = tool?.found ? trimInstallString(tool.path) : null;
+    return {
+      driver: driverForInstanceId(instanceId),
+      operationId: trimInstallString(install.installId),
+      phase: install.phase,
+      downloadedBytes: install.downloadedBytes,
+      totalBytes: install.totalBytes,
+      version: trimInstallString(install.version),
+      installedVersion,
+      executablePath,
+      source,
+      canRemove: installedVersion !== null,
+      message: install.message,
+    };
+  };
+
+  const notifyListeners = (instanceId: InstanceId, install: AgentInstall) => {
+    const mapped = mapInstallState(instanceId, install);
+    for (const listener of listenersByInstanceId.get(instanceId) ?? []) listener(mapped);
+    return mapped;
+  };
+
+  const recordInstall = (instanceId: InstanceId, install: AgentInstall): ProviderInstallState => {
+    installsByAgentId.set(install.agentId, install);
+    return notifyListeners(instanceId, install);
+  };
+
+  const followInstall = (instanceId: InstanceId, initial: AgentInstall) => {
+    if (pollingInstances.has(instanceId)) return Effect.void;
+    pollingInstances.add(instanceId);
+    return Effect.gen(function* () {
+      let current = initial;
+      while (isInstallPhaseRunning(current.phase)) {
+        yield* Effect.sleep(INSTALL_POLL_INTERVAL);
+        const { install } = yield* runDaemonRpc<AgentInstallResult>("agent.install.status", {
+          agentId: current.agentId,
+        });
+        current = install;
+        recordInstall(instanceId, current);
+      }
+      if (current.phase === "succeeded") {
+        yield* onInstallChanged(current.agentId, false);
+        notifyListeners(instanceId, current);
+      }
+    }).pipe(
+      Effect.catch((error) =>
+        Effect.logWarning(`Could not poll install status for '${instanceId}': ${error.message}`),
+      ),
+      Effect.ensuring(
+        Effect.sync(() => {
+          pollingInstances.delete(instanceId);
+        }),
+      ),
+      Effect.forkIn(sessionScope),
+    );
+  };
+
+  return {
+    notifyAllFromCache: () => {
+      for (const instanceId of listenersByInstanceId.keys()) {
+        const agentId = agentIdForInstanceId(instanceId);
+        const cached = installsByAgentId.get(agentId);
+        if (cached) notifyListeners(instanceId as InstanceId, cached);
+      }
+    },
+
+    subscribe: ({ instanceId }: ProviderSetupInput): Stream.Stream<ProviderInstallState, Error> =>
+      Stream.callback<ProviderInstallState, Error>((queue) =>
+        Effect.acquireRelease(
+          Effect.gen(function* () {
+            const agentId = agentIdForInstanceId(instanceId);
+            const listener = (state: ProviderInstallState) => {
+              Queue.offerUnsafe(queue, state);
+            };
+            const listeners = listenersByInstanceId.get(instanceId) ?? new Set();
+            listeners.add(listener);
+            listenersByInstanceId.set(instanceId, listeners);
+
+            const cached = installsByAgentId.get(agentId);
+            if (cached) {
+              Queue.offerUnsafe(queue, mapInstallState(instanceId, cached));
+              if (isInstallPhaseRunning(cached.phase)) {
+                yield* followInstall(instanceId, cached);
+              }
+            } else {
+              yield* runDaemonRpc<AgentInstallResult>("agent.install.status", { agentId }).pipe(
+                Effect.flatMap(({ install }) => {
+                  const mapped = recordInstall(instanceId, install);
+                  // `recordInstall` notifies registered listeners; if this listener was just
+                  // added, it already received `mapped` through `notifyListeners`.
+                  void mapped;
+                  return isInstallPhaseRunning(install.phase)
+                    ? followInstall(instanceId, install)
+                    : Effect.void;
+                }),
+                Effect.catch((error) =>
+                  Effect.sync(() => {
+                    Queue.failCauseUnsafe(
+                      queue,
+                      Cause.fail(toSetupError(instanceId, "subscribe", error.message)),
+                    );
+                  }),
+                ),
+                Effect.forkIn(sessionScope),
+              );
+            }
+            return listener;
+          }),
+          (listener) =>
+            Effect.sync(() => listenersByInstanceId.get(instanceId)?.delete(listener)),
+        ),
+      ),
+
+    start: ({ instanceId }: ProviderSetupInput) =>
+      runDaemonRpc<AgentInstallResult>("agent.install.start", {
+        agentId: agentIdForInstanceId(instanceId),
+      }).pipe(
+        Effect.flatMap(({ install }) => {
+          const mapped = recordInstall(instanceId, install);
+          return (
+            isInstallPhaseRunning(install.phase)
+              ? followInstall(instanceId, install)
+              : Effect.void
+          ).pipe(Effect.as(mapped));
+        }),
+        Effect.mapError((error) => toSetupError(instanceId, "install", error.message)),
+      ),
+
+    cancel: ({ instanceId }: ProviderInstallCancelInput) =>
+      runDaemonRpc<AgentInstallResult>("agent.install.cancel", {
+        agentId: agentIdForInstanceId(instanceId),
+      }).pipe(
+        Effect.map(({ install }) => recordInstall(instanceId, install)),
+        Effect.mapError((error) => toSetupError(instanceId, "cancel", error.message)),
+      ),
+
+    remove: ({ instanceId }: ProviderSetupInput) =>
+      Effect.gen(function* () {
+        const agentId = agentIdForInstanceId(instanceId);
+        const { install } = yield* runDaemonRpc<AgentInstallResult>("agent.install.remove", {
+          agentId,
+        });
+        recordInstall(instanceId, install);
+        yield* onInstallChanged(agentId, true);
+        return notifyListeners(instanceId, install);
+      }).pipe(Effect.mapError((error) => toSetupError(instanceId, "remove", error.message))),
   };
 }
 
@@ -2029,6 +2360,7 @@ export function createKingsCodeRpcSessionLayer(
         let cachedAppSettings: AppSettings;
         let cachedServerSettings: ServerSettings;
         const probesByAgentId = new Map<string, AgentProbe>();
+        const installsByAgentId = new Map<string, AgentInstall>();
         const cachedProjectsById = new Map<string, DaemonProject>();
 
         const [info, envHealth, settingsRes, uiSettingsRes] = yield* Effect.all([
@@ -2059,6 +2391,7 @@ export function createKingsCodeRpcSessionLayer(
             cachedAppSettings,
             cachedServerSettings,
             probesByAgentId,
+            installsByAgentId,
           );
         let latestServerConfig = buildServerConfig();
         // Every open server-config stream, so settings and provider changes reach the UI live.
@@ -2100,10 +2433,34 @@ export function createKingsCodeRpcSessionLayer(
           signIn.notifyListeners(instanceIdForAgentId(probe.agentId));
           return true;
         };
+        const driverForInstanceId = (instanceId: string): ProviderDriverKind => {
+          const agentId = agentIdForInstanceId(instanceId);
+          const configured = selectConfiguredAgents(cachedAppSettings, cachedEnvHealth).find(
+            (agent) => agent.id === agentId,
+          );
+          if (configured) return driverForAgent(configured);
+          const bundled = DRIVER_ACP_AGENTS.find(
+            (entry) => defaultInstanceIdForDriver(entry.driver) === instanceId,
+          );
+          return bundled?.driver ?? ACP_REGISTRY_DRIVER;
+        };
+        const findToolStatusForAgent = (agentId: string) => {
+          const agent = selectConfiguredAgents(cachedAppSettings, cachedEnvHealth).find(
+            (candidate) => candidate.id === agentId,
+          );
+          if (!agent) return undefined;
+          return cachedEnvHealth.acpAgents.find(
+            (candidate) =>
+              candidate.command === agent.command ||
+              candidate.name === agent.displayName ||
+              candidate.name === agent.id,
+          );
+        };
         const signIn = createProviderSignInController({
           runDaemonRpc,
           sessionScope,
           probesByAgentId,
+          driverForInstanceId,
           applyProbe: (probe) => {
             if (storeProbe(probe)) publishServerConfig();
           },
@@ -2131,6 +2488,28 @@ export function createKingsCodeRpcSessionLayer(
           selectConfiguredAgents(cachedAppSettings, cachedEnvHealth)
             .filter((agent) => agent.enabled)
             .map((agent) => agent.id);
+        const installs = createProviderInstallController({
+          runDaemonRpc,
+          sessionScope,
+          installsByAgentId,
+          driverForInstanceId,
+          findToolStatusForAgent,
+          onInstallChanged: (agentId, removed) =>
+            refreshEnvHealth.pipe(
+              Effect.andThen(() => {
+                if (removed) {
+                  probesByAgentId.delete(agentId);
+                  signIn.notifyListeners(instanceIdForAgentId(agentId));
+                  return findToolStatusForAgent(agentId)?.found
+                    ? probeAgent(agentId, true)
+                    : Effect.void;
+                }
+                return probeAgent(agentId, true);
+              }),
+              Effect.tap(() => Effect.sync(publishServerConfig)),
+              Effect.asVoid,
+            ),
+        });
 
         // Probes start agent processes, so connecting does not wait for them.
         yield* Effect.forEach(enabledAgentIds(), (agentId) =>
@@ -2594,6 +2973,9 @@ export function createKingsCodeRpcSessionLayer(
           if (method === WS_METHODS.providerAuthSubscribe) {
             return signIn.subscribe(payload as ProviderSetupInput);
           }
+          if (method === WS_METHODS.providerInstallSubscribe) {
+            return installs.subscribe(payload as ProviderSetupInput);
+          }
 
           switch (method) {
             case WS_METHODS.serverGetConfig:
@@ -2708,6 +3090,12 @@ export function createKingsCodeRpcSessionLayer(
               return signIn.cancel(payload as ProviderAuthCancelInput);
             case WS_METHODS.providerAuthLogout:
               return signIn.logout(payload as ProviderSetupInput);
+            case WS_METHODS.providerInstallStart:
+              return installs.start(payload as ProviderSetupInput);
+            case WS_METHODS.providerInstallCancel:
+              return installs.cancel(payload as ProviderInstallCancelInput);
+            case WS_METHODS.providerInstallRemove:
+              return installs.remove(payload as ProviderSetupInput);
             case WS_METHODS.projectsMutate:
               return Effect.tryPromise({
                 try: () => handleProjectMutation(payload as ProjectMutation),

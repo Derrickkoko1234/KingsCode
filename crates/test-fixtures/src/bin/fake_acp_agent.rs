@@ -3,8 +3,10 @@
 //! unknown agent->client requests, PGID escalation kills, auth discovery, and
 //! session config options.
 //!
-//! Flags: `--signed-out` (no `auth/status`; `session/new` demands sign-in) and
-//! `--legacy-models` (`models` + `session/set_model` instead of config options).
+//! Flags: `--signed-out` (no `auth/status`; `session/new` demands sign-in),
+//! `--legacy-models` (`models` + `session/set_model` instead of config options), and
+//! `--late-auth-status` (`auth/status` answers "unknown", then an `auth/status_update`
+//! notification reports the real state, as codex-acp does).
 
 use std::io::{self, BufRead, Write};
 use std::sync::mpsc::{self, Receiver};
@@ -447,6 +449,9 @@ fn main() {
     let has_flag = |flag: &str| std::env::args().any(|arg| arg == flag);
     let is_signed_out = has_flag("--signed-out");
     let uses_legacy_models = has_flag("--legacy-models");
+    let reports_auth_late = has_flag("--late-auth-status");
+    let agent_auth_only = has_flag("--agent-auth-only");
+    let stall_auth = has_flag("--stall-auth");
     let mut settings = FakeSettings {
         model: "default".to_string(),
         effort: "medium".to_string(),
@@ -477,6 +482,47 @@ fn main() {
                 if !is_signed_out && let Some(map) = auth_capabilities.as_object_mut() {
                     map.insert("status".to_string(), json!({}));
                 }
+                let auth_methods = if agent_auth_only {
+                    json!([
+                        {
+                            "id": "api-key",
+                            "name": "API Key",
+                            "_meta": { "api-key": { "provider": "openai" } }
+                        },
+                        {
+                            "id": "chat-gpt",
+                            "name": "ChatGPT",
+                            "description": "Use ChatGPT to authenticate"
+                        },
+                        {
+                            "id": "chat-gpt-device-code",
+                            "name": "ChatGPT (device code)",
+                            "description": "Sign in to ChatGPT by opening a verification page and entering a one-time code"
+                        }
+                    ])
+                } else {
+                    json!([
+                        {
+                            "id": "fake-login",
+                            "name": "Fake Login",
+                            "description": "Sign in to the fake agent",
+                            "type": "terminal",
+                            "args": ["--ignored"],
+                            "_meta": { "terminal-auth": {
+                                "command": "/bin/sh",
+                                "args": ["-c", LOGIN_SCRIPT],
+                                "label": "Fake Login"
+                            } }
+                        },
+                        {
+                            "id": "fake-console-login",
+                            "name": "Console Login",
+                            "type": "terminal",
+                            "args": ["--console"]
+                        },
+                        { "id": "fake-api-key", "name": "API key" }
+                    ])
+                };
                 send_result(
                     &req_id,
                     json!({
@@ -488,29 +534,20 @@ fn main() {
                             "auth": auth_capabilities,
                             "sessionCapabilities": { "close": {} }
                         },
-                        "authMethods": [
-                            {
-                                "id": "fake-login",
-                                "name": "Fake Login",
-                                "description": "Sign in to the fake agent",
-                                "type": "terminal",
-                                "args": ["--ignored"],
-                                "_meta": { "terminal-auth": {
-                                    "command": "/bin/sh",
-                                    "args": ["-c", LOGIN_SCRIPT],
-                                    "label": "Fake Login"
-                                } }
-                            },
-                            {
-                                "id": "fake-console-login",
-                                "name": "Console Login",
-                                "type": "terminal",
-                                "args": ["--console"]
-                            },
-                            { "id": "fake-api-key", "name": "API key" }
-                        ]
+                        "authMethods": auth_methods
                     }),
                 );
+            }
+            "auth/status" if reports_auth_late => {
+                send_result(&req_id, json!({ "state": "unknown" }));
+                write_frame(&json!({
+                    "jsonrpc": "2.0",
+                    "method": "auth/status_update",
+                    "params": {
+                        "state": "authenticated",
+                        "accounts": [{ "label": "Late Account", "active": true }]
+                    }
+                }));
             }
             "auth/status" => {
                 // A request from the agent mid-handshake must be refused, not ignored.
@@ -600,6 +637,40 @@ fn main() {
             }
             "session/close" | "auth/logout" => {
                 send_result(&req_id, json!({}));
+            }
+            "authenticate" => {
+                let method_id = string_param(&params, "methodId");
+                if stall_auth {
+                    continue;
+                }
+                if method_id == "chat-gpt-device-code" {
+                    next_agent_req_id += 1;
+                    let elicit_req_id = format!("elicit-req-{next_agent_req_id}");
+                    write_frame(&json!({
+                        "jsonrpc": "2.0",
+                        "id": elicit_req_id,
+                        "method": "elicitation/create",
+                        "params": {
+                            "mode": "url",
+                            "url": "https://auth.example.com/device",
+                            "message": "Sign in and enter this code: TEST-9876",
+                            "elicitationId": "elicit-1"
+                        }
+                    }));
+                    let (resp_opt, _) = wait_for_response_or_cancel(&rx, &elicit_req_id);
+                    let accepted = resp_opt
+                        .as_ref()
+                        .and_then(|resp| resp.pointer("/result/action"))
+                        .and_then(Value::as_str)
+                        == Some("accept");
+                    if accepted {
+                        send_result(&req_id, json!({}));
+                    } else {
+                        send_error(&req_id, -32000, "Elicitation was not accepted");
+                    }
+                } else {
+                    send_result(&req_id, json!({}));
+                }
             }
             "session/load" => {
                 let session_id = match params.get("sessionId").and_then(Value::as_str) {

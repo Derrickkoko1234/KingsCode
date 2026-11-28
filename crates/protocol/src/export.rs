@@ -8,8 +8,9 @@ use std::path::{Path, PathBuf};
 use ts_rs::TS;
 
 use crate::{
-    AcpAgentConfig, AgentAccount, AgentAuthMethod, AgentAuthState, AgentConfigChoice,
-    AgentConfigOption, AgentConfigValue, AgentLogin, AgentLoginIdParams, AgentLoginInputParams,
+    AcpAgentConfig, AgentAccount, AgentAuthMethod, AgentAuthMethodKind, AgentAuthState,
+    AgentConfigChoice, AgentConfigOption, AgentConfigValue, AgentInstall, AgentInstallParams,
+    AgentInstallPhase, AgentInstallResult, AgentLogin, AgentLoginIdParams, AgentLoginInputParams,
     AgentLoginPhase, AgentLoginResult, AgentLoginStartParams, AgentLogoutParams, AgentProbe,
     AgentProbeParams, AgentProbeResult, AppSettings, ApprovalDecision, ApprovalRespondParams,
     ApprovalRespondResult, ApprovalStatus, AttachmentRef, ClientFrame, DaemonBootstrap,
@@ -91,7 +92,7 @@ pub fn export_typescript_bindings(package_src_dir: &Path) -> Result<(), String> 
     }
 
     type ExporterFn = fn(&Path) -> Result<(), String>;
-    let exporters: [ExporterFn; 78] = [
+    let exporters: [ExporterFn; 83] = [
         export_one::<DaemonBootstrap>,
         export_one::<RpcError>,
         export_one::<ClientFrame>,
@@ -159,6 +160,7 @@ pub fn export_typescript_bindings(package_src_dir: &Path) -> Result<(), String> 
         export_one::<AgentConfigOption>,
         export_one::<AgentAuthState>,
         export_one::<AgentAccount>,
+        export_one::<AgentAuthMethodKind>,
         export_one::<AgentAuthMethod>,
         export_one::<AgentProbe>,
         export_one::<AgentProbeParams>,
@@ -170,6 +172,10 @@ pub fn export_typescript_bindings(package_src_dir: &Path) -> Result<(), String> 
         export_one::<AgentLoginInputParams>,
         export_one::<AgentLoginResult>,
         export_one::<AgentLogoutParams>,
+        export_one::<AgentInstallPhase>,
+        export_one::<AgentInstall>,
+        export_one::<AgentInstallParams>,
+        export_one::<AgentInstallResult>,
     ];
     for exporter in exporters {
         if let Err(err) = exporter(&generated_dir) {

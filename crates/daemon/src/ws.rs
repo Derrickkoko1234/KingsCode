@@ -14,16 +14,16 @@ use futures_util::{SinkExt, StreamExt};
 use kingscode_agents::AgentError;
 use kingscode_core::{CoreError, ThreadBroadcastItem};
 use kingscode_protocol::{
-    AgentLoginIdParams, AgentLoginInputParams, AgentLoginResult, AgentLoginStartParams,
-    AgentLogoutParams, AgentProbeParams, AgentProbeResult, ApprovalRespondParams,
-    ApprovalRespondResult, ClientFrame, PROTOCOL_VERSION, ProjectAddParams, ProjectAddResult,
-    ProjectListResult, ProjectRemoveParams, ProjectRemoveResult, ProjectUpdateParams,
-    ProjectUpdateResult, RpcError, ServerFrame, SystemSettingsGetResult, SystemSettingsSetParams,
-    SystemSettingsSetResult, SystemUiSettingsGetResult, SystemUiSettingsSetParams,
-    SystemUiSettingsSetResult, ThreadArchiveParams, ThreadArchiveResult, ThreadCreateParams,
-    ThreadCreateResult, ThreadDeleteParams, ThreadDeleteResult, ThreadGetParams, ThreadGetResult,
-    ThreadListParams, ThreadListResult, ThreadRenameParams, ThreadRenameResult,
-    ThreadSubscribeParams, ThreadUnsubscribeParams, ThreadUnsubscribeResult,
+    AgentInstallParams, AgentInstallResult, AgentLoginIdParams, AgentLoginInputParams,
+    AgentLoginResult, AgentLoginStartParams, AgentLogoutParams, AgentProbeParams, AgentProbeResult,
+    ApprovalRespondParams, ApprovalRespondResult, ClientFrame, PROTOCOL_VERSION, ProjectAddParams,
+    ProjectAddResult, ProjectListResult, ProjectRemoveParams, ProjectRemoveResult,
+    ProjectUpdateParams, ProjectUpdateResult, RpcError, ServerFrame, SystemSettingsGetResult,
+    SystemSettingsSetParams, SystemSettingsSetResult, SystemUiSettingsGetResult,
+    SystemUiSettingsSetParams, SystemUiSettingsSetResult, ThreadArchiveParams, ThreadArchiveResult,
+    ThreadCreateParams, ThreadCreateResult, ThreadDeleteParams, ThreadDeleteResult,
+    ThreadGetParams, ThreadGetResult, ThreadListParams, ThreadListResult, ThreadRenameParams,
+    ThreadRenameResult, ThreadSubscribeParams, ThreadUnsubscribeParams, ThreadUnsubscribeResult,
     ThreadsSubscribeResult, TurnInterruptParams, TurnInterruptResult, TurnSendParams,
     TurnSendResult,
 };
@@ -84,9 +84,10 @@ fn map_agent_error(err: AgentError) -> RpcError {
         AgentError::Core(core_err) => return map_core_error(core_err),
         AgentError::ThreadBusy => "thread_busy",
         AgentError::ShuttingDown => "shutting_down",
-        AgentError::ActorUnavailable | AgentError::InvalidState(_) | AgentError::SignIn(_) => {
-            "agent_error"
-        }
+        AgentError::ActorUnavailable
+        | AgentError::InvalidState(_)
+        | AgentError::SignIn(_)
+        | AgentError::Install(_) => "agent_error",
     };
     RpcError {
         code: code.to_string(),
@@ -118,7 +119,14 @@ fn response_frame(id: String, response: Result<Value, RpcError>) -> ServerFrame 
 /// RPCs that may wait on an agent process for many seconds. They run off the read
 /// loop so they cannot delay `turn.interrupt` or `approval.respond`.
 fn runs_in_background(method: &str) -> bool {
-    matches!(method, "agent.probe" | "agent.login.start" | "agent.logout")
+    matches!(
+        method,
+        "agent.probe"
+            | "agent.login.start"
+            | "agent.logout"
+            | "agent.install.cancel"
+            | "agent.install.remove"
+    )
 }
 
 fn spawn_thread_forwarder(
@@ -804,6 +812,26 @@ async fn dispatch_agent_rpc(
                 Err(err) => return Err(map_agent_error(err)),
             };
             serialize_result(AgentProbeResult { probe })
+        }
+        "agent.install.status"
+        | "agent.install.start"
+        | "agent.install.cancel"
+        | "agent.install.remove" => {
+            let parsed: AgentInstallParams = match parse_params(params) {
+                Ok(p) => p,
+                Err(e) => return Err(e),
+            };
+            let manager = &state.agent_manager;
+            let result = match method {
+                "agent.install.start" => manager.install_start(&parsed.agent_id).await,
+                "agent.install.cancel" => manager.install_cancel(&parsed.agent_id).await,
+                "agent.install.remove" => manager.install_remove(&parsed.agent_id).await,
+                _ => manager.install_status(&parsed.agent_id).await,
+            };
+            match result {
+                Ok(install) => serialize_result(AgentInstallResult { install }),
+                Err(err) => Err(map_agent_error(err)),
+            }
         }
         other => Err(unknown_method(other)),
     }

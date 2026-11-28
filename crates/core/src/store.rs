@@ -1619,7 +1619,10 @@ impl CoreStore {
             Err(err) => return Err(err),
         };
         match serde_json::from_str::<AppSettings>(&raw) {
-            Ok(settings) => Ok(settings),
+            Ok(mut settings) => {
+                settings.add_missing_default_agents();
+                Ok(settings)
+            }
             Err(err) => Err(CoreError::Serialization(format!(
                 "decode app_settings: {err}"
             ))),

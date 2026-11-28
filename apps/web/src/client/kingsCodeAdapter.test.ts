@@ -5,6 +5,7 @@ import {
   ORCHESTRATION_V2_WS_METHODS,
   ProviderAuthState,
   ProviderDriverKind,
+  ProviderInstallState,
   ProviderInstanceId,
   ServerProvider,
   WS_METHODS,
@@ -23,6 +24,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import type {
+  AgentInstall,
   AgentLogin,
   AgentProbe,
   AppSettings,
@@ -116,6 +118,24 @@ function sampleEnvHealth(): EnvHealth {
         meetsMinimum: true,
         error: null,
       },
+      {
+        name: "Codex (ACP)",
+        command: "codex-acp",
+        found: false,
+        path: null,
+        version: null,
+        meetsMinimum: false,
+        error: "not found",
+      },
+      {
+        name: "Antigravity (ACP)",
+        command: "agy",
+        found: true,
+        path: "/Users/me/.local/bin/agy",
+        version: "1.5.13",
+        meetsMinimum: true,
+        error: null,
+      },
     ],
     configuredAgents: [
       {
@@ -132,6 +152,22 @@ function sampleEnvHealth(): EnvHealth {
         command: "claude-agent-acp",
         args: [],
         defaultModel: "claude-sonnet-4-5",
+        enabled: true,
+      },
+      {
+        id: "codex-acp",
+        displayName: "Codex (ACP)",
+        command: "codex-acp",
+        args: [],
+        defaultModel: null,
+        enabled: true,
+      },
+      {
+        id: "antigravity-acp",
+        displayName: "Antigravity (ACP)",
+        command: "agy",
+        args: ["acp"],
+        defaultModel: null,
         enabled: true,
       },
     ],
@@ -208,6 +244,7 @@ function sampleClaudeProbe(overrides: Partial<AgentProbe> = {}): AgentProbe {
         id: "claude-ai-login",
         name: "Claude Subscription",
         description: null,
+        kind: "terminal",
         command: "claude-agent-acp",
         args: ["--cli", "auth", "login"],
       },
@@ -258,7 +295,7 @@ describe("kingsCodeAdapter", () => {
       email: "dev@example.com",
       canLogout: true,
     });
-    expect(provider?.setup).toEqual({ canAuthenticate: true, canInstall: false });
+    expect(provider?.setup).toEqual({ canAuthenticate: true, canInstall: true });
     expect(provider?.version).toBe("0.9.0");
   });
 
@@ -272,7 +309,7 @@ describe("kingsCodeAdapter", () => {
       sampleClaudeProbe({ agentId: "opencode", configOptions: [] }),
     );
     expect(withOpencodeProbe?.auth).toEqual({ status: "unknown" });
-    expect(withOpencodeProbe?.setup).toBeUndefined();
+    expect(withOpencodeProbe?.setup).toEqual({ canAuthenticate: true, canInstall: true });
     expect(withOpencodeProbe?.models.map((model) => model.slug)).toEqual(["claude-sonnet-4-5"]);
 
     const installedButFailing = mapSystemToServerConfig(
@@ -299,6 +336,7 @@ describe("kingsCodeAdapter", () => {
       phase: "running",
       output: "abc\n",
       authorizationUrl: "https://claude.ai/oauth/authorize",
+      userCode: null,
       exitCode: null,
       message: null,
       ...overrides,
@@ -439,7 +477,8 @@ describe("kingsCodeAdapter", () => {
       result.config.providers.find((provider) => provider.instanceId === instanceId)?.auth.status,
     ).toBe("authenticated");
     expect(result.folderCheckProbes).toBe(0);
-    expect(result.refreshProbes).toBe(2);
+    // A full refresh probes every configured agent once.
+    expect(result.refreshProbes).toBe(sampleAppSettings().acpAgents.length);
   });
 
   it("launches a new thread by creating it on the daemon and sending the first message", async () => {
@@ -627,15 +666,29 @@ describe("kingsCodeAdapter", () => {
     expect(claudeAcp?.status).toBe("warning");
     expect(claudeAcp?.driver).toBe("claudeAgent");
 
-    // Codex is always listed but cannot run on the daemon, so it reports that instead of waiting.
+    // Codex runs through its ACP adapter; when that is missing the status points to in-app install.
     const codex = config.providers.find((p) => p.instanceId === "codex");
-    expect(codex?.enabled).toBe(false);
-    expect(codex?.message).toContain("can't run");
+    expect(codex?.driver).toBe("codex");
+    expect(codex?.enabled).toBe(true);
+    expect(codex?.installed).toBe(false);
+    expect(codex?.message).toBe(
+      "Codex isn't installed yet. Install it from Settings → Providers.",
+    );
+
+    // Antigravity runs as `agy acp`.
+    const antigravity = config.providers.find((p) => p.instanceId === "antigravity");
+    expect(antigravity?.driver).toBe("antigravity");
+    expect(antigravity?.status).toBe("ready");
+    expect(antigravity?.models.length).toBeGreaterThan(0);
 
     expect(Object.keys(config.settings.providerInstances).sort()).toEqual([
+      "antigravity",
       "claudeAgent",
+      "codex",
       "opencode",
     ]);
+    expect(agentIdForInstanceId("codex")).toBe("codex-acp");
+    expect(agentIdForInstanceId("antigravity")).toBe("antigravity-acp");
 
     const auth = kingsCodeAuthenticatedSessionState();
     expect(auth.authenticated).toBe(true);
@@ -695,13 +748,20 @@ describe("kingsCodeAdapter", () => {
       }),
     ).toEqual(agents);
 
+    const secondAntigravity = applyProviderInstanceMutationToAgents(agents, {
+      operation: "create",
+      instanceId: ProviderInstanceId.make("antigravity_2"),
+      instance: { driver: ProviderDriverKind.make("antigravity") },
+    });
+    expect(secondAntigravity.at(-1)).toMatchObject({ command: "agy", args: ["acp"] });
+
     expect(() =>
       applyProviderInstanceMutationToAgents(agents, {
         operation: "create",
-        instanceId: ProviderInstanceId.make("antigravity"),
-        instance: { driver: ProviderDriverKind.make("antigravity") },
+        instanceId: ProviderInstanceId.make("cursor"),
+        instance: { driver: ProviderDriverKind.make("cursor") },
       }),
-    ).toThrow("can't run Antigravity");
+    ).toThrow("can't run Cursor");
   });
 
   it("maps Project and Thread records to shell representations", () => {
@@ -1202,12 +1262,15 @@ describe("kingsCodeAdapter", () => {
       config.providers.find((provider) => provider.displayName === displayName)?.message;
 
     expect(messageFor("Claude Code (ACP)")).toBe(
-      "Claude Code's ACP adapter isn't installed. Install it with `npm install -g @agentclientprotocol/claude-agent-acp`, then refresh.",
+      "Claude Code isn't installed yet. Install it from Settings → Providers.",
     );
     expect(messageFor("OpenCode (ACP)")).toBe(
-      "OpenCode isn't installed. Install it from https://opencode.ai, then refresh.",
+      "OpenCode isn't installed yet. Install it from Settings → Providers.",
     );
     expect(messageFor("My Agent")).toBe("'my-agent' was not found on PATH");
+    expect(
+      config.providers.find((provider) => provider.displayName === "My Agent")?.setup,
+    ).toBeUndefined();
   });
 
   it("applies the UI settings saved on the daemon when the session connects", async () => {
@@ -1245,7 +1308,12 @@ describe("kingsCodeAdapter", () => {
 
     expect(settings.fastWorktreeCheckout).toBe(true);
     expect(Duration.toMillis(settings.providerHealthRefreshInterval)).toBe(120_000);
-    expect(Object.keys(settings.providerInstances).sort()).toEqual(["claudeAgent", "opencode"]);
+    expect(Object.keys(settings.providerInstances).sort()).toEqual([
+      "antigravity",
+      "claudeAgent",
+      "codex",
+      "opencode",
+    ]);
   });
 
   it("saves UI server settings to the daemon without provider instances", async () => {
@@ -1330,5 +1398,441 @@ describe("kingsCodeAdapter", () => {
     expect(Option.isNone(parsePrimaryBearerTokenOption("   "))).toBe(true);
     expect(Option.isNone(parsePrimaryBearerTokenOption(null))).toBe(true);
     expect(Option.isNone(parsePrimaryBearerTokenOption(undefined))).toBe(true);
+  });
+
+  it("drives Antigravity paste-code sign-in with a credentials form and verifying phase", async () => {
+    const calls: Array<{ readonly method: string; readonly params: unknown }> = [];
+    const agyProbe = (authenticated: boolean): AgentProbe => ({
+      agentId: "antigravity-acp",
+      probedAtMs: authenticated ? 1_700_000_002_000 : 1_700_000_000_000,
+      agentName: "Antigravity ACP Server",
+      agentVersion: "1.5.13",
+      configOptions: [],
+      authState: authenticated ? "authenticated" : "unauthenticated",
+      account: null,
+      authMethods: [
+        {
+          id: "terminal-login",
+          name: "Log in from the terminal",
+          description: null,
+          kind: "terminal",
+          command: "agy",
+          args: ["acp", "--login"],
+        },
+      ],
+      canLogout: true,
+      error: null,
+    });
+    const login = (overrides: Partial<AgentLogin>): AgentLogin => ({
+      loginId: "agy-login-1",
+      agentId: "antigravity-acp",
+      methodId: "terminal-login",
+      phase: "running",
+      output: "",
+      authorizationUrl: null,
+      userCode: null,
+      exitCode: null,
+      message: null,
+      ...overrides,
+    });
+    let statusPolls = 0;
+    let submittedCode = false;
+    const mockClient = {
+      ensureConnected: async () => undefined,
+      request: async <T>(method: string, params?: unknown): Promise<T> => {
+        calls.push({ method, params });
+        if (method === "system.info") return sampleSystemInfo() as T;
+        if (method === "system.env_health") return sampleEnvHealth() as T;
+        if (method === "system.settings_get") {
+          return { settings: sampleAppSettings() } satisfies SystemSettingsGetResult as T;
+        }
+        if (method === "system.ui_settings_get") {
+          return { settings: null } satisfies SystemUiSettingsGetResult as T;
+        }
+        if (method === "agent.probe") {
+          const { agentId, refresh } = params as { readonly agentId: string; readonly refresh: boolean };
+          if (agentId !== "antigravity-acp") throw new Error("probe unavailable");
+          return { probe: agyProbe(refresh && submittedCode) } as T;
+        }
+        if (method === "agent.login.start") {
+          return { login: login({ output: "Starting..." }) } as T;
+        }
+        if (method === "agent.login.status") {
+          statusPolls += 1;
+          if (!submittedCode) {
+            return {
+              login: login({
+                output: "Open https://accounts.google.com/o/oauth2/auth?x=1",
+                authorizationUrl: "https://accounts.google.com/o/oauth2/auth?x=1",
+              }),
+            } as T;
+          }
+          return {
+            login: login(
+              statusPolls < 3
+                ? {
+                    authorizationUrl: "https://accounts.google.com/o/oauth2/auth?x=1",
+                  }
+                : { phase: "succeeded", exitCode: 0 },
+            ),
+          } as T;
+        }
+        if (method === "agent.login.input") {
+          submittedCode = true;
+          return {
+            login: login({ authorizationUrl: "https://accounts.google.com/o/oauth2/auth?x=1" }),
+          } as T;
+        }
+        throw new Error(`Unexpected mock RPC method: ${method}`);
+      },
+    } as unknown as KingsCodeDaemonClient;
+
+    const instanceId = ProviderInstanceId.make("antigravity");
+    const states = await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const factory = yield* RpcSessionFactory;
+          const session = yield* factory.connect(preparedKingsCodeConnection());
+          yield* Effect.sleep("20 millis");
+          const [collected] = yield* Effect.all(
+            [
+              session.client[WS_METHODS.providerAuthSubscribe]({ instanceId }).pipe(
+                Stream.takeUntil((state) => state.phase === "succeeded"),
+                Stream.runCollect,
+              ),
+              Effect.gen(function* () {
+                yield* Effect.sleep("20 millis");
+                yield* session.client[WS_METHODS.providerAuthStart]({ instanceId });
+                yield* Effect.sleep("600 millis");
+                yield* session.client[WS_METHODS.providerAuthRespond]({
+                  instanceId,
+                  flowId: "agy-login-1",
+                  interactionId: "agy-login-1",
+                  response: { type: "credentials", values: { code: "  oauth-code-abc  " } },
+                });
+              }),
+            ],
+            { concurrency: "unbounded" },
+          );
+          return collected;
+        }),
+      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+    );
+
+    for (const state of states) {
+      expect(Schema.is(Schema.toType(ProviderAuthState))(state)).toBe(true);
+    }
+    const phases = states.map((s) => s.phase).filter((p, i, all) => p !== all[i - 1]);
+    expect(phases).toEqual(["idle", "starting", "waiting", "verifying", "succeeded"]);
+    const waitingState = states.find((s) => s.phase === "waiting");
+    expect(waitingState).toMatchObject({
+      authorizationUrl: "https://accounts.google.com/o/oauth2/auth?x=1",
+      interaction: {
+        type: "credentials",
+        id: "agy-login-1",
+        fields: [{ name: "code", label: "Code from the Antigravity page", secret: false }],
+      },
+    });
+    expect(calls.filter((c) => c.method === "agent.login.input")).toEqual([
+      { method: "agent.login.input", params: { loginId: "agy-login-1", data: "oauth-code-abc\n" } },
+    ]);
+  });
+
+  it("maps Codex agent-kind auth flows to browser waiting and deviceCode interactions", async () => {
+    const codexProbe = (authenticated: boolean): AgentProbe => ({
+      agentId: "codex-acp",
+      probedAtMs: authenticated ? 1_700_000_002_000 : 1_700_000_000_000,
+      agentName: "@agentclientprotocol/codex-acp",
+      agentVersion: "2.12.1",
+      configOptions: [],
+      authState: authenticated ? "authenticated" : "unauthenticated",
+      account: null,
+      authMethods: [
+        {
+          id: "chat-gpt",
+          name: "ChatGPT",
+          description: null,
+          kind: "agent",
+          command: "codex-acp",
+          args: [],
+        },
+        {
+          id: "chat-gpt-device-code",
+          name: "ChatGPT (device code)",
+          description: null,
+          kind: "agent",
+          command: "codex-acp",
+          args: [],
+        },
+      ],
+      canLogout: true,
+      error: null,
+    });
+    let currentMethod = "chat-gpt";
+    let statusCalls = 0;
+    const mockClient = {
+      ensureConnected: async () => undefined,
+      request: async <T>(method: string, params?: unknown): Promise<T> => {
+        if (method === "system.info") return sampleSystemInfo() as T;
+        if (method === "system.env_health") return sampleEnvHealth() as T;
+        if (method === "system.settings_get") {
+          return { settings: sampleAppSettings() } satisfies SystemSettingsGetResult as T;
+        }
+        if (method === "system.ui_settings_get") {
+          return { settings: null } satisfies SystemUiSettingsGetResult as T;
+        }
+        if (method === "agent.probe") {
+          const { agentId, refresh } = params as { readonly agentId: string; readonly refresh: boolean };
+          if (agentId !== "codex-acp") throw new Error("probe unavailable");
+          return { probe: codexProbe(refresh) } as T;
+        }
+        if (method === "agent.login.start") {
+          const { methodId } = params as { readonly methodId?: string };
+          currentMethod = methodId ?? "chat-gpt";
+          statusCalls = 0;
+          return {
+            login: {
+              loginId: `codex-${currentMethod}`,
+              agentId: "codex-acp",
+              methodId: currentMethod,
+              phase: "running",
+              output: "",
+              authorizationUrl: null,
+              userCode: null,
+              exitCode: null,
+              message: null,
+            } satisfies AgentLogin,
+          } as T;
+        }
+        if (method === "agent.login.status") {
+          statusCalls += 1;
+          const isDevice = currentMethod === "chat-gpt-device-code";
+          return {
+            login: {
+              loginId: `codex-${currentMethod}`,
+              agentId: "codex-acp",
+              methodId: currentMethod,
+              phase: statusCalls >= 2 ? "succeeded" : "running",
+              output: "",
+              authorizationUrl: isDevice ? "https://auth.openai.com/codex/device" : null,
+              userCode: isDevice ? "ABCD-1234" : null,
+              exitCode: statusCalls >= 2 ? 0 : null,
+              message: null,
+            } satisfies AgentLogin,
+          } as T;
+        }
+        throw new Error(`Unexpected mock RPC method: ${method}`);
+      },
+    } as unknown as KingsCodeDaemonClient;
+
+    const instanceId = ProviderInstanceId.make("codex");
+    const result = await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const factory = yield* RpcSessionFactory;
+          const session = yield* factory.connect(preparedKingsCodeConnection());
+          yield* Effect.sleep("20 millis");
+          const [browserStates] = yield* Effect.all(
+            [
+              session.client[WS_METHODS.providerAuthSubscribe]({ instanceId }).pipe(
+                Stream.takeUntil((s) => s.phase === "succeeded"),
+                Stream.runCollect,
+              ),
+              Effect.sleep("20 millis").pipe(
+                Effect.andThen(
+                  session.client[WS_METHODS.providerAuthStart]({ instanceId, methodId: "chat-gpt" }),
+                ),
+              ),
+            ],
+            { concurrency: "unbounded" },
+          );
+          const [deviceStates] = yield* Effect.all(
+            [
+              session.client[WS_METHODS.providerAuthSubscribe]({ instanceId }).pipe(
+                // Skip the previous sign-in's settled `"succeeded"` state emitted on subscribe.
+                Stream.dropWhile((s) => s.phase === "succeeded"),
+                Stream.takeUntil((s) => s.phase === "succeeded"),
+                Stream.runCollect,
+              ),
+              Effect.sleep("20 millis").pipe(
+                Effect.andThen(
+                  session.client[WS_METHODS.providerAuthStart]({
+                    instanceId,
+                    methodId: "chat-gpt-device-code",
+                  }),
+                ),
+              ),
+            ],
+            { concurrency: "unbounded" },
+          );
+          return { browserStates, deviceStates };
+        }),
+      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+    );
+
+    const browserWaiting = result.browserStates.find((s) => s.phase === "waiting");
+    expect(browserWaiting?.interaction).toBeNull();
+    expect(browserWaiting?.methods).toEqual([
+      { id: "chat-gpt", name: "ChatGPT", description: null, type: "agent" },
+      { id: "chat-gpt-device-code", name: "ChatGPT (device code)", description: null, type: "agent" },
+    ]);
+
+    const deviceWaitings = result.deviceStates.filter((s) => s.phase === "waiting");
+    expect(deviceWaitings.at(-1)?.interaction).toEqual({
+      type: "deviceCode",
+      id: "codex-chat-gpt-device-code",
+      url: "https://auth.openai.com/codex/device",
+      userCode: "ABCD-1234",
+    });
+  });
+
+  it("streams managed provider install progress, refreshes health on success, and supports removal", async () => {
+    const calls: Array<string> = [];
+    let installed = false;
+    let statusPolls = 0;
+    const baseInstall = (overrides: Partial<AgentInstall>): AgentInstall => ({
+      agentId: "codex-acp",
+      installId: "inst-1",
+      phase: "idle",
+      canInstall: true,
+      downloadedBytes: 0,
+      totalBytes: null,
+      version: null,
+      installedVersion: installed ? "2.12.1" : null,
+      message: null,
+      ...overrides,
+    });
+    const mockClient = {
+      ensureConnected: async () => undefined,
+      request: async <T>(method: string, params?: unknown): Promise<T> => {
+        calls.push(method);
+        if (method === "system.info") return sampleSystemInfo() as T;
+        if (method === "system.env_health") {
+          const base = sampleEnvHealth();
+          return {
+            ...base,
+            acpAgents: base.acpAgents.map((agent) =>
+              agent.command === "codex-acp"
+                ? {
+                    ...agent,
+                    found: installed,
+                    path: installed ? "/data/bin/codex-acp" : null,
+                    version: installed ? "2.12.1" : null,
+                    meetsMinimum: installed,
+                    error: installed ? null : "not found",
+                  }
+                : agent,
+            ),
+          } satisfies EnvHealth as T;
+        }
+        if (method === "system.settings_get") {
+          return { settings: sampleAppSettings() } satisfies SystemSettingsGetResult as T;
+        }
+        if (method === "system.ui_settings_get") {
+          return { settings: null } satisfies SystemUiSettingsGetResult as T;
+        }
+        if (method === "agent.probe") {
+          const { agentId } = params as { readonly agentId: string };
+          if (agentId !== "codex-acp") throw new Error("probe unavailable");
+          return {
+            probe: sampleClaudeProbe({
+              agentId: "codex-acp",
+              agentVersion: installed ? "2.12.1" : null,
+              error: installed ? null : "missing",
+            }),
+          } as T;
+        }
+        if (method === "agent.install.status") {
+          statusPolls += 1;
+          if (!installed && statusPolls === 1) {
+            return { install: baseInstall({ installId: null }) } as T;
+          }
+          if (statusPolls === 2) {
+            return {
+              install: baseInstall({ phase: "extracting", version: "2.12.1" }),
+            } as T;
+          }
+          installed = true;
+          return {
+            install: baseInstall({
+              phase: "succeeded",
+              version: "2.12.1",
+              installedVersion: "2.12.1",
+            }),
+          } as T;
+        }
+        if (method === "agent.install.start") {
+          return {
+            install: baseInstall({
+              phase: "downloading",
+              downloadedBytes: 512,
+              totalBytes: 1024,
+              version: "2.12.1",
+            }),
+          } as T;
+        }
+        if (method === "agent.install.remove") {
+          installed = false;
+          return {
+            install: baseInstall({ installId: null, phase: "idle", installedVersion: null }),
+          } as T;
+        }
+        throw new Error(`Unexpected mock RPC method: ${method}`);
+      },
+    } as unknown as KingsCodeDaemonClient;
+
+    const instanceId = ProviderInstanceId.make("codex");
+    const result = await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const factory = yield* RpcSessionFactory;
+          const session = yield* factory.connect(preparedKingsCodeConnection());
+          yield* Effect.sleep("20 millis");
+          const [states] = yield* Effect.all(
+            [
+              session.client[WS_METHODS.providerInstallSubscribe]({ instanceId }).pipe(
+                Stream.takeUntil((s) => s.phase === "succeeded"),
+                Stream.runCollect,
+              ),
+              Effect.sleep("40 millis").pipe(
+                Effect.andThen(session.client[WS_METHODS.providerInstallStart]({ instanceId })),
+              ),
+            ],
+            { concurrency: "unbounded" },
+          );
+          yield* Effect.sleep("30 millis");
+          const afterInstall = yield* session.client[WS_METHODS.serverGetConfig]({});
+          const removed = yield* session.client[WS_METHODS.providerInstallRemove]({ instanceId });
+          const afterRemove = yield* session.client[WS_METHODS.serverGetConfig]({});
+          return { states, afterInstall, removed, afterRemove };
+        }),
+      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+    );
+
+    for (const state of result.states) {
+      expect(Schema.is(Schema.toType(ProviderInstallState))(state)).toBe(true);
+    }
+    expect(result.states.map((s) => s.phase)).toEqual([
+      "idle",
+      "downloading",
+      "extracting",
+      "succeeded",
+    ]);
+    expect(result.states.at(-1)).toMatchObject({
+      installedVersion: "2.12.1",
+      canRemove: true,
+    });
+    expect(
+      result.afterInstall.providers.find((p) => p.instanceId === instanceId)?.installed,
+    ).toBe(true);
+    expect(result.removed).toMatchObject({
+      phase: "idle",
+      installedVersion: null,
+      canRemove: false,
+    });
+    expect(
+      result.afterRemove.providers.find((p) => p.instanceId === instanceId)?.installed,
+    ).toBe(false);
+    expect(calls).toContain("system.env_health");
   });
 });

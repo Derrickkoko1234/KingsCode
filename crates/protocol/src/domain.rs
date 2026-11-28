@@ -287,7 +287,39 @@ impl Default for AppSettings {
                     default_model: Some("claude-sonnet-4-5".to_string()),
                     enabled: true,
                 },
+                AcpAgentConfig {
+                    id: "codex-acp".to_string(),
+                    display_name: "Codex (ACP)".to_string(),
+                    command: "codex-acp".to_string(),
+                    args: Vec::new(),
+                    default_model: None,
+                    enabled: true,
+                },
+                AcpAgentConfig {
+                    id: "antigravity-acp".to_string(),
+                    display_name: "Antigravity (ACP)".to_string(),
+                    command: "agy".to_string(),
+                    args: vec!["acp".to_string()],
+                    default_model: None,
+                    enabled: true,
+                },
             ],
+        }
+    }
+}
+
+impl AppSettings {
+    /// Appends each built-in agent whose id is missing, so settings saved before an agent was
+    /// added still list it. Saved agents, including disabled or edited built-ins, are kept as is.
+    pub fn add_missing_default_agents(&mut self) {
+        for default_agent in Self::default().acp_agents {
+            if !self
+                .acp_agents
+                .iter()
+                .any(|agent| agent.id == default_agent.id)
+            {
+                self.acp_agents.push(default_agent);
+            }
         }
     }
 }

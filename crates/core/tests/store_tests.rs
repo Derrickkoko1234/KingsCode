@@ -5,7 +5,7 @@ use std::fmt::Debug;
 
 use kingscode_core::{CoreDb, CoreStore, reconcile_on_startup};
 use kingscode_protocol::{
-    ApprovalDecision, ApprovalStatus, DurableEvent, EphemeralDelta, ProjectAddParams,
+    AppSettings, ApprovalDecision, ApprovalStatus, DurableEvent, EphemeralDelta, ProjectAddParams,
     ThreadCreateParams, ThreadStatus, TurnStatus,
 };
 
@@ -359,6 +359,46 @@ async fn ui_settings_blob_round_trips_and_overwrites() {
     );
     let reloaded = ok_or_panic(store.get_ui_settings().await, "get_ui_settings second");
     assert_eq!(reloaded, Some(second));
+
+    db.close().await;
+}
+
+#[tokio::test]
+async fn saved_settings_gain_missing_default_agents() {
+    let data_dir = ok_or_panic(tempfile::tempdir(), "tempdir");
+    let db = ok_or_panic(CoreDb::open(data_dir.path()).await, "CoreDb::open");
+    let store = CoreStore::new(db.clone());
+
+    // Settings saved before Codex and Antigravity were built in: one edited, disabled agent.
+    let mut saved = AppSettings::default();
+    saved.acp_agents.retain(|agent| agent.id == "opencode");
+    for agent in &mut saved.acp_agents {
+        agent.enabled = false;
+    }
+    ok_or_panic(store.set_settings(&saved).await, "set_settings");
+
+    let loaded = ok_or_panic(store.get_settings().await, "get_settings");
+    let ids: Vec<&str> = loaded
+        .acp_agents
+        .iter()
+        .map(|agent| agent.id.as_str())
+        .collect();
+    assert_eq!(
+        ids,
+        vec![
+            "opencode",
+            "claude-agent-acp",
+            "codex-acp",
+            "antigravity-acp"
+        ]
+    );
+    assert!(
+        loaded
+            .acp_agents
+            .iter()
+            .any(|agent| agent.id == "opencode" && !agent.enabled),
+        "saved agents keep their edits"
+    );
 
     db.close().await;
 }

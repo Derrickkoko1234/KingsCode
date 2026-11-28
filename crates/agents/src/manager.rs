@@ -10,8 +10,8 @@ use std::time::Duration;
 use kingscode_core::{ApprovalResolution, CoreError, CoreStore};
 use kingscode_env::EnvResolver;
 use kingscode_protocol::{
-    AcpAgentConfig, AgentConfigValue, AgentLogin, AgentProbe, ApprovalDecision, AttachmentRef,
-    DurableEvent, ThreadStatus, Turn,
+    AcpAgentConfig, AgentConfigValue, AgentInstall, AgentLogin, AgentProbe, ApprovalDecision,
+    AttachmentRef, DurableEvent, ThreadStatus, Turn,
 };
 use parking_lot::Mutex;
 use tokio::sync::{RwLock, mpsc, oneshot, watch};
@@ -20,6 +20,7 @@ use uuid::Uuid;
 
 use crate::AgentError;
 use crate::acp::{AcpLaunchConfig, SessionCommand, spawn_acp_session_actor};
+use crate::install::{InstallEffects, InstallManager};
 use crate::login::{LoginLaunch, LoginManager};
 use crate::probe::{ProbeCache, logout_until_cancelled, probe_until_cancelled};
 
@@ -36,6 +37,7 @@ pub struct AgentManager {
     active_turns_hook: Option<Arc<dyn Fn(usize) + Send + Sync>>,
     probe_cache: Arc<ProbeCache>,
     logins: LoginManager,
+    installs: InstallManager,
     /// Tells running probe and sign-out processes to stop.
     cancel_short_sessions: watch::Sender<bool>,
     /// Read-held by each probe or sign-out so shutdown can wait for their processes.
@@ -81,6 +83,7 @@ impl AgentManager {
             active_turns_hook,
             probe_cache: Arc::new(ProbeCache::default()),
             logins: LoginManager::default(),
+            installs: InstallManager::default(),
             cancel_short_sessions: watch::Sender::new(false),
             short_sessions: RwLock::new(()),
         })
@@ -284,6 +287,98 @@ impl AgentManager {
         }
 
         self.probe(agent_id, true).await
+    }
+
+    /// The saved config of `agent_id`, enabled or not, with every configured agent id that
+    /// runs the same command (they share one managed install).
+    async fn configured_agent(
+        &self,
+        agent_id: &str,
+    ) -> Result<(AcpAgentConfig, Vec<String>), AgentError> {
+        let settings = match self.store.get_settings().await {
+            Ok(settings) => settings,
+            Err(err) => return Err(AgentError::Core(err)),
+        };
+        let Some(agent) = settings
+            .acp_agents
+            .iter()
+            .find(|agent| agent.id == agent_id)
+            .cloned()
+        else {
+            return Err(AgentError::InvalidState(format!(
+                "unknown ACP agent '{agent_id}'"
+            )));
+        };
+        let sharing_ids = settings
+            .acp_agents
+            .iter()
+            .filter(|other| other.command.trim() == agent.command.trim())
+            .map(|other| other.id.clone())
+            .collect();
+        Ok((agent, sharing_ids))
+    }
+
+    fn install_effects(&self, agent_ids: Vec<String>) -> InstallEffects {
+        InstallEffects {
+            env_resolver: Arc::clone(&self.env_resolver),
+            probe_cache: Arc::clone(&self.probe_cache),
+            agent_ids,
+        }
+    }
+
+    /// Returns the managed install state of `agent_id`'s command.
+    pub async fn install_status(&self, agent_id: &str) -> Result<AgentInstall, AgentError> {
+        match self.configured_agent(agent_id).await {
+            Ok((agent, _)) => Ok(self.installs.status(&agent, self.env_resolver.data_dir())),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Starts installing `agent_id`'s command into the data directory, or returns the
+    /// install already running for it.
+    ///
+    /// # Errors
+    /// Fails if KingsCode has no managed install for the agent's command.
+    pub async fn install_start(&self, agent_id: &str) -> Result<AgentInstall, AgentError> {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err(AgentError::ShuttingDown);
+        }
+        let (agent, sharing_ids) = match self.configured_agent(agent_id).await {
+            Ok(found) => found,
+            Err(err) => return Err(err),
+        };
+        self.installs
+            .start(
+                &agent,
+                self.env_resolver.current_env(),
+                self.install_effects(sharing_ids),
+            )
+            .await
+    }
+
+    /// Stops a running install of `agent_id`'s command.
+    pub async fn install_cancel(&self, agent_id: &str) -> Result<AgentInstall, AgentError> {
+        match self.configured_agent(agent_id).await {
+            Ok((agent, _)) => Ok(self
+                .installs
+                .cancel(&agent, self.env_resolver.data_dir())
+                .await),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Deletes the managed install of `agent_id`'s command.
+    ///
+    /// # Errors
+    /// Fails while an install runs, or when the files cannot be removed.
+    pub async fn install_remove(&self, agent_id: &str) -> Result<AgentInstall, AgentError> {
+        let (agent, sharing_ids) = match self.configured_agent(agent_id).await {
+            Ok(found) => found,
+            Err(err) => return Err(err),
+        };
+        self.installs
+            .remove(&agent, self.install_effects(sharing_ids))
+            .await
     }
 
     /// Starts a new prompt turn on `thread_id`.
@@ -493,6 +588,7 @@ impl AgentManager {
         tokio::join!(
             self.shutdown_sessions(),
             self.logins.shutdown(),
+            self.installs.shutdown(),
             short_sessions_stopped
         );
     }

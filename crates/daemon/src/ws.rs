@@ -37,8 +37,10 @@ use kingscode_protocol::{
     ThreadUpdateModelParams, ThreadUpdateModelResult, ThreadsSubscribeResult, TurnInterruptParams,
     TurnInterruptResult, TurnQueueCancelParams, TurnQueueCancelResult, TurnQueueEditParams,
     TurnQueueReorderParams, TurnQueueResult, TurnQueueStartParams, TurnRollbackParams,
-    TurnRollbackResult, TurnSendParams, TurnSendResult, TurnStatus, WorkspaceMode,
+    TurnRollbackResult, TurnSendParams, TurnSendResult, TurnStatus, UsageSummaryParams,
+    WorkspaceMode,
 };
+use kingscode_usage::{UsageDirectories, UsageError};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -482,6 +484,25 @@ async fn dispatch_rpc(
 
     match method {
         "system.info" => serialize_result(state.system_info()),
+        "usage.summary" => {
+            let parsed: UsageSummaryParams = match parse_params(params) {
+                Ok(p) => p,
+                Err(e) => return Err(e),
+            };
+            let directories = UsageDirectories::from_env(&state.env_resolver.current_env());
+            match state.usage.summary(parsed, directories).await {
+                Ok(summary) => serialize_result(summary),
+                Err(UsageError::InvalidWindow(message)) => Err(RpcError {
+                    code: "invalid_params".to_string(),
+                    message,
+                }),
+                Err(UsageError::ScanFailed(message)) => Err(RpcError {
+                    code: "internal_error".to_string(),
+                    message,
+                }),
+            }
+        }
+        "usage.refresh_rates" => serialize_result(state.usage.refresh_rates().await),
         "system.env_health" => {
             let parsed: SystemEnvHealthParams = if params.is_null() {
                 SystemEnvHealthParams::default()
@@ -618,7 +639,7 @@ async fn dispatch_rpc(
             serialize_result(ProjectUpdateResult { project })
         }
         "project.ensure_scratch" => {
-            let scratch_root = state.store.data_dir().join("scratch");
+            let scratch_root = crate::scratch::scratch_root(state.store.data_dir());
             let project = match state.store.ensure_scratch_project(&scratch_root).await {
                 Ok(p) => p,
                 Err(err) => return Err(map_core_error(err)),
@@ -675,6 +696,11 @@ async fn dispatch_rpc(
                 Ok(s) => s,
                 Err(err) => return Err(map_core_error(err)),
             };
+            if let Err(e) =
+                crate::scratch::prepare_scratch_folder_for_thread(state, &mut parsed).await
+            {
+                return Err(e);
+            }
             let (proj_opt, wt_tid_opt) =
                 match crate::git_rpc::prepare_worktree_for_thread(state, &mut parsed).await {
                     Ok(pair) => pair,

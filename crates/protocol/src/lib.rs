@@ -6,6 +6,7 @@ pub mod envelope;
 pub mod events;
 pub mod export;
 pub mod rpc;
+pub mod usage;
 
 /// Wire protocol version negotiated during WebSocket authentication.
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -14,3 +15,4 @@ pub use domain::*;
 pub use envelope::*;
 pub use events::*;
 pub use rpc::*;
+pub use usage::*;

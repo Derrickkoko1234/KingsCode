@@ -68,6 +68,7 @@ async fn durable_events_keep_monotonic_seq_and_after_seq_replay() {
                     base_ref: None,
                     worktree_path: None,
                     start_from_origin: None,
+                    initial_message: None,
                 },
                 "opencode",
             )
@@ -181,6 +182,7 @@ async fn idempotent_approval_and_startup_reconciliation() {
                     base_ref: None,
                     worktree_path: None,
                     start_from_origin: None,
+                    initial_message: None,
                 },
                 "opencode",
             )
@@ -298,6 +300,7 @@ async fn thread_records_follow_the_latest_turn() {
                     base_ref: None,
                     worktree_path: None,
                     start_from_origin: None,
+                    initial_message: None,
                 },
                 "opencode",
             )
@@ -467,6 +470,7 @@ async fn update_thread_model_selection_updates_model_and_clears_session_on_agent
                     base_ref: None,
                     worktree_path: None,
                     start_from_origin: None,
+                    initial_message: None,
                 },
                 "opencode",
             )
@@ -536,6 +540,7 @@ async fn blob_atomic_store_range_read_bind_and_delete() {
                     base_ref: None,
                     worktree_path: None,
                     start_from_origin: None,
+                    initial_message: None,
                 },
                 "opencode",
             )
@@ -621,6 +626,7 @@ async fn append_durable_event_spills_large_tool_payloads_to_blobs() {
                     base_ref: None,
                     worktree_path: None,
                     start_from_origin: None,
+                    initial_message: None,
                 },
                 "opencode",
             )
@@ -748,6 +754,7 @@ async fn delete_thread_and_remove_project_clean_up_blob_rows_and_files() {
                     base_ref: None,
                     worktree_path: None,
                     start_from_origin: None,
+                    initial_message: None,
                 },
                 "opencode",
             )
@@ -769,6 +776,7 @@ async fn delete_thread_and_remove_project_clean_up_blob_rows_and_files() {
                     base_ref: None,
                     worktree_path: None,
                     start_from_origin: None,
+                    initial_message: None,
                 },
                 "opencode",
             )
@@ -921,6 +929,7 @@ async fn allow_project_stores_a_rule_scoped_to_project_and_agent() {
                         base_ref: None,
                         worktree_path: None,
                         start_from_origin: None,
+                        initial_message: None,
                     },
                     agent,
                 )
@@ -1028,6 +1037,7 @@ async fn queue_keeps_order_through_front_inserts_moves_edits_and_removals() {
                     base_ref: None,
                     worktree_path: None,
                     start_from_origin: None,
+                    initial_message: None,
                 },
                 "opencode",
             )
@@ -1156,6 +1166,7 @@ async fn new_thread(store: &CoreStore, project_id: &str, agent_id: Option<&str>)
                     base_ref: None,
                     worktree_path: None,
                     start_from_origin: None,
+                    initial_message: None,
                 },
                 "opencode",
             )
@@ -1706,6 +1717,7 @@ async fn search_thread_messages_matches_snippets_filters_and_short_queries() {
                     base_ref: None,
                     worktree_path: None,
                     start_from_origin: None,
+                    initial_message: None,
                 },
                 "opencode",
             )
@@ -1727,6 +1739,7 @@ async fn search_thread_messages_matches_snippets_filters_and_short_queries() {
                     base_ref: None,
                     worktree_path: None,
                     start_from_origin: None,
+                    initial_message: None,
                 },
                 "opencode",
             )
@@ -1748,6 +1761,7 @@ async fn search_thread_messages_matches_snippets_filters_and_short_queries() {
                     base_ref: None,
                     worktree_path: None,
                     start_from_origin: None,
+                    initial_message: None,
                 },
                 "opencode",
             )

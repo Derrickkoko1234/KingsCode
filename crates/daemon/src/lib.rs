@@ -7,6 +7,7 @@ pub mod http;
 pub mod lock;
 pub mod middleware;
 pub mod pty_rpc;
+mod scratch;
 pub mod ws;
 
 use std::collections::{HashMap, HashSet};
@@ -29,6 +30,7 @@ use kingscode_git::{
 };
 use kingscode_protocol::{CheckpointFileSummary, DaemonBootstrap, PROTOCOL_VERSION, SystemInfo};
 use kingscode_pty::PtyManager;
+use kingscode_usage::UsageService;
 use parking_lot::Mutex;
 use thiserror::Error;
 use tokio::net::TcpListener;
@@ -92,6 +94,8 @@ pub struct DaemonState {
     pub workspace_watcher: Arc<WorkspaceWatcher>,
     pub pr_status_cache: Arc<PrStatusCache>,
     pub pty_manager: Arc<PtyManager>,
+    /// Usage page totals scanned from local agent transcripts.
+    pub usage: UsageService,
     pub upload_tokens: Mutex<HashMap<String, http::PendingUploadToken>>,
     pub asset_tokens: Mutex<HashMap<String, http::AssetAccessToken>>,
     pub shutting_down: AtomicBool,
@@ -252,6 +256,8 @@ impl DaemonHandle {
 
         let pty_manager = PtyManager::new(store.clone(), Arc::clone(&env_resolver));
 
+        let usage = UsageService::new(config.data_dir.clone());
+
         let state = Arc::new(DaemonState {
             port,
             expected_host: format!("127.0.0.1:{port}"),
@@ -268,6 +274,7 @@ impl DaemonHandle {
             workspace_watcher,
             pr_status_cache: Arc::new(PrStatusCache::new()),
             pty_manager,
+            usage,
             upload_tokens: Mutex::new(HashMap::new()),
             asset_tokens: Mutex::new(HashMap::new()),
             shutting_down: AtomicBool::new(false),

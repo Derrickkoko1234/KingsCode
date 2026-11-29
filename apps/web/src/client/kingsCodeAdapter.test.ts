@@ -57,6 +57,7 @@ import {
   applyProviderInstanceMutationToAgents,
   buildThreadProjection,
   createKingsCodeRpcSessionLayer,
+  decodeUsageSummary,
   getCachedKingsCodeEnvHealth,
   KINGSCODE_ENVIRONMENT_ID,
   kingsCodeAuthenticatedSessionState,
@@ -67,6 +68,7 @@ import {
   resolveCommitMessageWriter,
   resolveTextGenerationAgent,
   subscribeKingsCodeEnvHealth,
+  usageLimitsFromProbe,
 } from "./kingsCodeAdapter";
 import {
   registerRollbackConfirmationOverride,
@@ -1400,6 +1402,45 @@ describe("kingsCodeAdapter", () => {
     expect(projection.plans).toHaveLength(1);
     expect(projection.runtimeRequests).toHaveLength(1);
     expect(projection.visibleTurnItems).toHaveLength(projection.turnItems.length);
+
+    // claude-agent-acp starts a command as "Terminal" and names it in a later update.
+    const toolEvent = (seq: number, event: Record<string, unknown>): ThreadEventRecord =>
+      ({
+        threadId: "thread-1",
+        seq,
+        turnId: "turn-1",
+        createdAtMs: 1_700_000_000_000 + seq,
+        event: { thread_id: "thread-1", turn_id: "turn-1", call_id: "call-t", ...event },
+      }) as ThreadEventRecord;
+    const renamed = buildThreadProjection({
+      thread,
+      turns,
+      events: [
+        events[0]!,
+        toolEvent(2, {
+          kind: "tool_call_started",
+          title: "Terminal",
+          tool_kind: "execute",
+          raw_input: {},
+        }),
+        toolEvent(3, {
+          kind: "tool_call_updated",
+          status: "in_progress",
+          title: "ls -la",
+          output: null,
+          raw_output: null,
+        }),
+        toolEvent(4, {
+          kind: "tool_call_updated",
+          status: "in_progress",
+          title: null,
+          output: null,
+          raw_output: null,
+        }),
+      ],
+    });
+    const renamedTool = renamed.turnItems.find((item) => item.type === "command_execution");
+    expect(renamedTool?.type === "command_execution" ? renamedTool.input : null).toBe("ls -la");
   });
 
   it("emits server lifecycle welcome/ready and shell snapshot/synchronized on connect", async () => {
@@ -4045,5 +4086,98 @@ describe("kingsCodeAdapter", () => {
         workspaceRoot: scratchProject.rootPath,
       },
     });
+  });
+});
+
+describe("usage mapping", () => {
+  it("decodes daemon usage totals, leaving out bucket fields the daemon sent as null", async () => {
+    const input = {
+      sinceDay: "2026-11-01",
+      untilDay: "2026-11-02",
+      timeZone: "UTC",
+    } as Parameters<typeof decodeUsageSummary>[1];
+    const summary = await Effect.runPromise(
+      decodeUsageSummary(
+        {
+          contractVersion: 6,
+          readAt: "2026-11-02T00:00:00Z",
+          timeZone: "UTC",
+          sinceDay: "2026-11-01",
+          untilDay: "2026-11-02",
+          buckets: [
+            {
+              day: "2026-11-01",
+              hourStart: null,
+              provider: "claude",
+              model: "claude-opus-5-5",
+              sourcePath: "/home/me/.claude/projects",
+              totals: {
+                uncachedInputTokens: 1,
+                cachedInputTokens: 2,
+                cacheCreationTokens: 3,
+                outputTokens: 4,
+                reasoningTokens: 0,
+              },
+              costUsd: 0.5,
+              cacheSavingsUsd: 0.1,
+              categoryCostUsd: null,
+              fastCostUsd: null,
+              ultrafastCostUsd: null,
+              speedPremiumUsd: null,
+              costSource: "modelPriced",
+              records: 1,
+              unpricedRecords: 0,
+              unpricedTokens: 0,
+              sessions: 1,
+            },
+          ],
+          sources: [],
+          pricing: { status: "fresh", source: "litellm", fetchedAt: null, knownModels: 1 },
+          scanDurationMs: 3,
+          modelFilter: null,
+        },
+        input,
+      ),
+    );
+    const [bucket] = summary.buckets;
+    expect(bucket?.sourcePath).toBe("/home/me/.claude/projects");
+    expect(bucket !== undefined && "hourStart" in bucket).toBe(false);
+    expect(bucket !== undefined && "categoryCostUsd" in bucket).toBe(false);
+    expect("modelFilter" in summary).toBe(false);
+  });
+
+  it("maps probe limits to provider usage limits", () => {
+    const limits = usageLimitsFromProbe({
+      checkedAtMs: 0,
+      windows: [
+        {
+          id: "five_hour",
+          kind: "session",
+          label: "Session",
+          usedPercent: 42,
+          resetsAt: "2026-11-29T20:00:00.123456+00:00",
+          windowDurationMins: 300,
+        },
+        {
+          id: "monthly_spend",
+          kind: "monthly",
+          label: "Monthly spend",
+          usedPercent: 120,
+          resetsAt: null,
+          windowDurationMins: null,
+        },
+      ],
+      zeroSpendCap: false,
+      unavailable: null,
+    });
+    expect(limits.checkedAt).toBe("1970-01-01T00:00:00.000Z");
+    expect(limits.windows[0]?.resetsAt).toBe("2026-11-29T20:00:00.123Z");
+    expect(limits.windows[1]).toEqual({
+      id: "monthly_spend",
+      kind: "monthly",
+      label: "Monthly spend",
+      usedPercent: 100,
+    });
+    expect("unavailable" in limits).toBe(false);
   });
 });

@@ -12,9 +12,9 @@ use crate::{
     AgentConfigChoice, AgentConfigOption, AgentConfigValue, AgentInstall, AgentInstallParams,
     AgentInstallPhase, AgentInstallResult, AgentLogin, AgentLoginIdParams, AgentLoginInputParams,
     AgentLoginPhase, AgentLoginResult, AgentLoginStartParams, AgentLogoutParams, AgentProbe,
-    AgentProbeParams, AgentProbeResult, AgentSlashCommand, AppSettings, ApprovalDecision,
-    ApprovalRespondParams, ApprovalRespondResult, ApprovalRuleCandidate, ApprovalRuleDecision,
-    ApprovalRuleRecord, ApprovalRulesDeleteParams, ApprovalRulesDeleteResult,
+    AgentProbeParams, AgentProbeResult, AgentSlashCommand, AgentUsageLimits, AppSettings,
+    ApprovalDecision, ApprovalRespondParams, ApprovalRespondResult, ApprovalRuleCandidate,
+    ApprovalRuleDecision, ApprovalRuleRecord, ApprovalRulesDeleteParams, ApprovalRulesDeleteResult,
     ApprovalRulesListParams, ApprovalRulesListResult, ApprovalRulesUpsertParams,
     ApprovalRulesUpsertResult, ApprovalStatus, AttachmentCreateAssetUrlParams,
     AttachmentCreateAssetUrlResult, AttachmentCreateUploadParams, AttachmentCreateUploadResult,
@@ -50,14 +50,14 @@ use crate::{
     ThreadsSubscribeResult, ToolProbeStatus, Turn, TurnFollowUpResult, TurnInterruptParams,
     TurnInterruptResult, TurnQueueCancelParams, TurnQueueCancelResult, TurnQueueEditParams,
     TurnQueueReorderParams, TurnQueueResult, TurnQueueStartParams, TurnRollbackParams,
-    TurnRollbackResult, TurnSendParams, TurnSendResult, TurnStatus, WorkspaceContentMatch,
-    WorkspaceContentMatchRange, WorkspaceEntryItem, WorkspaceGetMetadataParams,
-    WorkspaceGetMetadataResult, WorkspaceIgnoredFile, WorkspaceListEntriesParams,
-    WorkspaceListEntriesResult, WorkspaceListIgnoredParams, WorkspaceListIgnoredResult,
-    WorkspaceMode, WorkspacePathMetadata, WorkspaceReadFileParams, WorkspaceReadFileResult,
-    WorkspaceSearchContentsParams, WorkspaceSearchContentsResult, WorkspaceSearchEntriesParams,
-    WorkspaceSearchEntriesResult, WorkspaceWriteFileParams, WorkspaceWriteFileResult,
-    WorktreeSetupCancelResult, WorktreeSetupSnapshot, WorktreeSetupStage,
+    TurnRollbackResult, TurnSendParams, TurnSendResult, TurnStatus, UsagePricing, UsageSummary,
+    UsageSummaryParams, WorkspaceContentMatch, WorkspaceContentMatchRange, WorkspaceEntryItem,
+    WorkspaceGetMetadataParams, WorkspaceGetMetadataResult, WorkspaceIgnoredFile,
+    WorkspaceListEntriesParams, WorkspaceListEntriesResult, WorkspaceListIgnoredParams,
+    WorkspaceListIgnoredResult, WorkspaceMode, WorkspacePathMetadata, WorkspaceReadFileParams,
+    WorkspaceReadFileResult, WorkspaceSearchContentsParams, WorkspaceSearchContentsResult,
+    WorkspaceSearchEntriesParams, WorkspaceSearchEntriesResult, WorkspaceWriteFileParams,
+    WorkspaceWriteFileResult, WorktreeSetupCancelResult, WorktreeSetupSnapshot, WorktreeSetupStage,
     WorktreeSetupThreadParams,
 };
 
@@ -125,7 +125,7 @@ pub fn export_typescript_bindings(package_src_dir: &Path) -> Result<(), String> 
     }
 
     type ExporterFn = fn(&Path) -> Result<(), String>;
-    let exporters: [ExporterFn; 203] = [
+    let exporters: [ExporterFn; 207] = [
         export_one::<DaemonBootstrap>,
         export_one::<RpcError>,
         export_one::<ClientFrame>,
@@ -329,6 +329,10 @@ pub fn export_typescript_bindings(package_src_dir: &Path) -> Result<(), String> 
         export_one::<SystemKeybindingsSetParams>,
         export_one::<SystemKeybindingsSetResult>,
         export_one::<ProjectEnsureScratchResult>,
+        export_one::<UsageSummaryParams>,
+        export_one::<UsageSummary>,
+        export_one::<UsagePricing>,
+        export_one::<AgentUsageLimits>,
     ];
     for exporter in exporters {
         if let Err(err) = exporter(&generated_dir) {

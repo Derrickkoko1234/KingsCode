@@ -3,7 +3,7 @@
 //! on `thread.delete`, driven by the native Claude Code adapter and `fake-claude-cli`.
 
 use std::fmt::Debug;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
@@ -616,6 +616,36 @@ async fn wave2_search_keybindings_scratch_and_project_trust_eviction_rpcs() {
         Some(scratch_id.as_str())
     );
 
+    // Each "No project" thread gets its own folder named from its first message.
+    let scratch_thread = call_ok(
+        &mut ws,
+        "thread.create",
+        json!({
+            "projectId": scratch_id,
+            "providerAgentId": "claude-code",
+            "workspaceMode": "local",
+            "initialMessage": "Plan my week, please!"
+        }),
+    )
+    .await;
+    let scratch_folder = PathBuf::from(some_or_panic(
+        scratch_thread
+            .pointer("/thread/worktreePath")
+            .and_then(Value::as_str),
+        "scratch thread folder",
+    ));
+    assert!(scratch_folder.is_dir());
+    let canonical_scratch = ok_or_panic(
+        std::fs::canonicalize(data_dir.path().join("scratch")),
+        "canonical scratch root",
+    );
+    assert_eq!(scratch_folder.parent(), Some(canonical_scratch.as_path()));
+    let folder_name = some_or_panic(
+        scratch_folder.file_name().and_then(|name| name.to_str()),
+        "folder name",
+    );
+    assert!(folder_name.contains("-plan-my-week-please-"));
+
     // 3. thread.search_messages searches messages and titles with project filter
     let (project_id, thread_id) = create_claude_thread(&mut ws, proj_dir.path()).await;
     send_and_wait(&mut ws, &handle, &thread_id, "findable-needle-alpha").await;
@@ -675,4 +705,33 @@ async fn wave2_search_keybindings_scratch_and_project_trust_eviction_rpcs() {
     send_and_wait(&mut ws, &handle, &thread_id, "after-trust-toggle").await;
 
     handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn usage_summary_rejects_invalid_windows() {
+    let (_data_dir, _proj_dir, handle) = start_daemon().await;
+    let mut ws = connect(&handle).await;
+
+    let reversed = call(
+        &mut ws,
+        "usage.summary",
+        json!({ "sinceDay": "2026-11-02", "untilDay": "2026-11-01", "timeZone": "UTC" }),
+    )
+    .await;
+    assert!(matches!(reversed, Err((code, _)) if code == "invalid_params"));
+
+    let long_hourly = call(
+        &mut ws,
+        "usage.summary",
+        json!({
+            "sinceDay": "2026-11-01",
+            "untilDay": "2026-11-02",
+            "timeZone": "UTC",
+            "resolution": "hour",
+            "sinceTime": "2026-11-01T00:00:00Z",
+            "untilTime": "2026-11-02T01:00:00Z"
+        }),
+    )
+    .await;
+    assert!(matches!(long_hourly, Err((code, _)) if code == "invalid_params"));
 }

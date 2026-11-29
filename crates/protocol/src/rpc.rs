@@ -186,6 +186,10 @@ pub struct ThreadCreateParams {
     #[serde(default)]
     #[ts(optional)]
     pub start_from_origin: Option<bool>,
+    /// The first message, which names the thread's own folder in the "No project" project.
+    #[serde(default)]
+    #[ts(optional)]
+    pub initial_message: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -656,7 +660,7 @@ pub struct AgentSlashCommand {
 }
 
 /// What a short-lived ACP handshake learned about an agent: models, options, and sign-in.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentProbe {
     pub agent_id: String,
@@ -674,6 +678,9 @@ pub struct AgentProbe {
     pub can_logout: bool,
     /// Why the probe could not finish, such as a spawn failure or timeout.
     pub error: Option<String>,
+    /// Account usage limits (Claude Code and Codex); `None` when the agent has none to report.
+    #[serde(default)]
+    pub usage_limits: Option<crate::usage::AgentUsageLimits>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -686,7 +693,7 @@ pub struct AgentProbeParams {
     pub refresh: Option<bool>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentProbeResult {
     pub probe: AgentProbe,

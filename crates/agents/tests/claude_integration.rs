@@ -152,6 +152,7 @@ async fn setup(hook: Option<Arc<dyn TurnCheckpointHook>>) -> Fixture {
                     base_ref: None,
                     worktree_path: None,
                     start_from_origin: None,
+                    initial_message: None,
                 },
                 AGENT_ID,
             )

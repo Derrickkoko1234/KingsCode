@@ -19,6 +19,7 @@ use kingscode_core::rules::{RuleVerdict, permission_subject_from_claude_tool, ru
 use kingscode_protocol::{
     AcpAgentConfig, AgentAccount, AgentAuthMethod, AgentAuthMethodKind, AgentAuthState,
     AgentConfigChoice, AgentConfigOption, AgentConfigValue, AgentProbe, AgentSlashCommand,
+    AgentUsageLimits, AgentUsageLimitsUnavailableReason, AgentUsageWindow, AgentUsageWindowKind,
     ApprovalDecision, ApprovalStatus, AttachmentRef, DurableEvent, EphemeralDelta, ThreadStatus,
     TurnStatus,
 };
@@ -39,6 +40,11 @@ use crate::{TurnCheckpointHook, record_post_checkpoint};
 
 /// Request id of the `initialize` control request sent right after spawn.
 const INIT_REQUEST_ID: &str = "init-1";
+/// Request id of the probe's `get_usage` control request, sent after `initialize`.
+const USAGE_REQUEST_ID: &str = "usage-1";
+const PROBE_USAGE_TIMEOUT: Duration = Duration::from_secs(10);
+const SESSION_WINDOW_MINS: u32 = 300;
+const WEEK_WINDOW_MINS: u32 = 10_080;
 const MAX_INLINE_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 const MAX_INLINE_IMAGE_BYTES_U64: u64 = 10 * 1024 * 1024;
 /// Wait after the `interrupt` control request before sending `SIGINT` to the CLI.
@@ -1676,9 +1682,14 @@ fn is_auth_error(message: &str) -> bool {
 
 // ----- probe and sign-out ----------------------------------------------------------------
 
-/// Reads stdout until the `initialize` control response, refusing any inbound control request
-/// and skipping hook or other frames. Returns the response payload.
-async fn read_initialize_response(process: &mut RunningProcess) -> Result<Value, String> {
+/// Reads stdout until the control response to `request_id` (`label` names it in errors),
+/// refusing any inbound control request and skipping hook or other frames. Returns the
+/// response payload.
+async fn read_control_response(
+    process: &mut RunningProcess,
+    request_id: &str,
+    label: &str,
+) -> Result<Value, String> {
     loop {
         let line = match process.stdout_rx.recv().await {
             Some(Ok(line)) => line,
@@ -1687,9 +1698,9 @@ async fn read_initialize_response(process: &mut RunningProcess) -> Result<Value,
                 let mut stderr = process.stderr_tail.lock().clone();
                 crate::process::truncate_to_tail(&mut stderr, STDERR_IN_ERROR_MAX_BYTES);
                 return Err(if stderr.is_empty() {
-                    "Claude Code exited during initialize".to_string()
+                    format!("Claude Code exited during {label}")
                 } else {
-                    format!("Claude Code exited during initialize: {stderr}")
+                    format!("Claude Code exited during {label}: {stderr}")
                 });
             }
         };
@@ -1701,12 +1712,12 @@ async fn read_initialize_response(process: &mut RunningProcess) -> Result<Value,
                 if frame
                     .pointer("/response/request_id")
                     .and_then(Value::as_str)
-                    == Some(INIT_REQUEST_ID) =>
+                    == Some(request_id) =>
             {
                 if frame.pointer("/response/subtype").and_then(Value::as_str) == Some("error") {
                     let detail = match frame.pointer("/response/error").and_then(Value::as_str) {
                         Some(text) => text.to_string(),
-                        None => "initialize failed".to_string(),
+                        None => format!("{label} failed"),
                     };
                     return Err(detail);
                 }
@@ -2038,6 +2049,215 @@ async fn apply_auth_status(
     }
 }
 
+fn usage_window(
+    id: String,
+    kind: AgentUsageWindowKind,
+    label: String,
+    window: &Value,
+    used_key: &str,
+    duration_mins: Option<u32>,
+) -> Option<AgentUsageWindow> {
+    let Some(used_percent) = window.get(used_key).and_then(Value::as_f64) else {
+        return None;
+    };
+    Some(AgentUsageWindow {
+        id,
+        kind,
+        label,
+        used_percent: used_percent.clamp(0.0, 100.0),
+        resets_at: string_field(window, "resets_at"),
+        window_duration_mins: duration_mins,
+    })
+}
+
+/// Monthly extra-usage spend as a percentage of its cap, from `spend` (minor currency units)
+/// or the older `extra_usage` block.
+fn spend_percent(rate_limits: &Value) -> Option<f64> {
+    let percent_of = |used: Option<f64>, limit: Option<f64>| match (used, limit) {
+        (Some(used), Some(limit)) if used >= 0.0 && limit > 0.0 => {
+            Some((used / limit * 100.0).clamp(0.0, 100.0))
+        }
+        _ => None,
+    };
+    if let Some(spend) = rate_limits.get("spend")
+        && spend.get("enabled").and_then(Value::as_bool) == Some(true)
+        && spend.pointer("/used/currency") == spend.pointer("/limit/currency")
+        && spend.pointer("/used/exponent") == spend.pointer("/limit/exponent")
+        && let Some(percent) = percent_of(
+            spend.pointer("/used/amount_minor").and_then(Value::as_f64),
+            spend.pointer("/limit/amount_minor").and_then(Value::as_f64),
+        )
+    {
+        return Some(percent);
+    }
+    let Some(extra) = rate_limits.get("extra_usage") else {
+        return None;
+    };
+    if extra.get("is_enabled").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    match percent_of(
+        extra.get("used_credits").and_then(Value::as_f64),
+        extra.get("monthly_limit").and_then(Value::as_f64),
+    ) {
+        Some(percent) => Some(percent),
+        None => extra
+            .get("utilization")
+            .and_then(Value::as_f64)
+            .filter(|percent| *percent >= 0.0)
+            .map(|percent| percent.clamp(0.0, 100.0)),
+    }
+}
+
+/// Maps a `get_usage` response (percentages already 0-100) to usage limits: the 5-hour
+/// session, the week, per-model weekly allowances, and monthly extra-usage spend.
+fn usage_limits_from_response(response: &Value, checked_at_ms: i64) -> AgentUsageLimits {
+    let available = response
+        .get("rate_limits_available")
+        .and_then(Value::as_bool)
+        == Some(true);
+    let Some(rate_limits) = response
+        .get("rate_limits")
+        .filter(|value| value.is_object())
+    else {
+        return unavailable_usage_limits(
+            checked_at_ms,
+            if available {
+                AgentUsageLimitsUnavailableReason::ProbeFailed
+            } else {
+                AgentUsageLimitsUnavailableReason::Unsupported
+            },
+        );
+    };
+    if !available {
+        return unavailable_usage_limits(
+            checked_at_ms,
+            AgentUsageLimitsUnavailableReason::Unsupported,
+        );
+    }
+    let mut windows: Vec<AgentUsageWindow> = Vec::new();
+    for (id, kind, label, minutes) in [
+        (
+            "five_hour",
+            AgentUsageWindowKind::Session,
+            "Session",
+            SESSION_WINDOW_MINS,
+        ),
+        (
+            "seven_day",
+            AgentUsageWindowKind::Weekly,
+            "Weekly",
+            WEEK_WINDOW_MINS,
+        ),
+    ] {
+        if let Some(window) = rate_limits.get(id).and_then(|window| {
+            usage_window(
+                id.to_string(),
+                kind,
+                label.to_string(),
+                window,
+                "utilization",
+                Some(minutes),
+            )
+        }) {
+            windows.push(window);
+        }
+    }
+    if let Some(scoped) = rate_limits.get("model_scoped").and_then(Value::as_array) {
+        for entry in scoped {
+            let Some(name) = string_field(entry, "display_name") else {
+                continue;
+            };
+            let token: String = name
+                .to_lowercase()
+                .split(|character: char| !character.is_ascii_alphanumeric())
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join("_");
+            if let Some(window) = usage_window(
+                format!("seven_day_{token}"),
+                AgentUsageWindowKind::Weekly,
+                format!("Weekly \u{b7} {name}"),
+                entry,
+                "utilization",
+                Some(WEEK_WINDOW_MINS),
+            ) {
+                windows.push(window);
+            }
+        }
+    }
+    if let Some(percent) = spend_percent(rate_limits) {
+        windows.push(AgentUsageWindow {
+            id: "monthly_spend".to_string(),
+            kind: AgentUsageWindowKind::Monthly,
+            label: "Monthly spend".to_string(),
+            used_percent: percent,
+            resets_at: None,
+            window_duration_mins: None,
+        });
+    }
+    let zero_spend_cap = rate_limits.get("extra_usage").is_some_and(|extra| {
+        extra.get("is_enabled").and_then(Value::as_bool) == Some(true)
+            && extra.get("monthly_limit").and_then(Value::as_f64) == Some(0.0)
+    });
+    AgentUsageLimits {
+        checked_at_ms,
+        windows,
+        zero_spend_cap,
+        unavailable: None,
+    }
+}
+
+fn unavailable_usage_limits(
+    checked_at_ms: i64,
+    reason: AgentUsageLimitsUnavailableReason,
+) -> AgentUsageLimits {
+    AgentUsageLimits {
+        checked_at_ms,
+        windows: Vec::new(),
+        zero_spend_cap: false,
+        unavailable: Some(reason),
+    }
+}
+
+/// Asks an initialized probe process for the account's usage limits. Claude Code versions
+/// without `get_usage`, timeouts, and cancellation report the probe as failed.
+async fn request_usage_limits(
+    process: &mut RunningProcess,
+    cancel: watch::Receiver<bool>,
+) -> AgentUsageLimits {
+    let checked_at_ms = now_epoch_ms();
+    let failed = unavailable_usage_limits(
+        checked_at_ms,
+        AgentUsageLimitsUnavailableReason::ProbeFailed,
+    );
+    let Some(stdin_tx) = process.stdin_tx.as_ref() else {
+        return failed;
+    };
+    let request = json!({
+        "type": "control_request",
+        "request_id": USAGE_REQUEST_ID,
+        "request": { "subtype": "get_usage", "skip_behaviors": true },
+    });
+    if stdin_tx.send(request.to_string()).await.is_err() {
+        return failed;
+    }
+    tokio::select! {
+        finished = tokio::time::timeout(
+            PROBE_USAGE_TIMEOUT,
+            read_control_response(process, USAGE_REQUEST_ID, "get_usage"),
+        ) => match finished {
+            Ok(Ok(response)) => usage_limits_from_response(&response, checked_at_ms),
+            Ok(Err(err)) => {
+                debug!(error = %err, "Claude Code did not report usage limits");
+                failed
+            }
+            Err(_) => failed,
+        },
+        _ = wait_for_cancel(cancel) => failed,
+    }
+}
+
 fn apply_initialize(init: &Value, probe: &mut AgentProbe) {
     probe.agent_version = string_field(init, "claude_code_version");
     if let Some(models) = init.get("models").and_then(Value::as_array) {
@@ -2088,6 +2308,7 @@ pub(crate) async fn probe_claude_until_cancelled(
         }],
         can_logout: true,
         error: None,
+        usage_limits: None,
     };
 
     let mut args: Vec<String> = PROBE_ARGS.iter().map(|arg| (*arg).to_string()).collect();
@@ -2109,7 +2330,10 @@ pub(crate) async fn probe_claude_until_cancelled(
     }
     let cancel_for_auth = cancel.clone();
     let outcome = tokio::select! {
-        finished = tokio::time::timeout(PROBE_INIT_TIMEOUT, read_initialize_response(&mut process)) => {
+        finished = tokio::time::timeout(
+            PROBE_INIT_TIMEOUT,
+            read_control_response(&mut process, INIT_REQUEST_ID, "initialize"),
+        ) => {
             match finished {
                 Ok(result) => result,
                 Err(_) => Err(format!(
@@ -2118,8 +2342,11 @@ pub(crate) async fn probe_claude_until_cancelled(
                 )),
             }
         }
-        _ = wait_for_cancel(cancel) => Err("KingsCode is shutting down".to_string()),
+        _ = wait_for_cancel(cancel.clone()) => Err("KingsCode is shutting down".to_string()),
     };
+    if outcome.is_ok() {
+        probe.usage_limits = Some(request_usage_limits(&mut process, cancel).await);
+    }
     process.terminate(store).await;
 
     match outcome {
@@ -2154,7 +2381,10 @@ pub(crate) async fn logout_claude_until_cancelled(
 
 #[cfg(test)]
 mod tests {
-    use super::{claude_session_args, parse_claude_models, parse_result_usage};
+    use super::{
+        claude_session_args, parse_claude_models, parse_result_usage, usage_limits_from_response,
+    };
+    use kingscode_protocol::AgentUsageLimitsUnavailableReason;
     use serde_json::json;
 
     #[test]
@@ -2249,5 +2479,38 @@ mod tests {
             "total_cost_usd": 0.5
         }));
         assert_eq!(usage, Some((17, 200_000, Some(0.5))));
+    }
+
+    #[test]
+    fn usage_response_maps_session_weekly_model_and_spend_windows() {
+        let limits = usage_limits_from_response(
+            &json!({
+                "rate_limits_available": true,
+                "rate_limits": {
+                    "five_hour": { "utilization": 42.0, "resets_at": "2026-11-29T20:00:00Z" },
+                    "seven_day": { "utilization": 130.0, "resets_at": null },
+                    "model_scoped": [{ "display_name": "Opus 5", "utilization": 10.0 }],
+                    "extra_usage": { "is_enabled": true, "monthly_limit": 0, "used_credits": 0 }
+                }
+            }),
+            7,
+        );
+        let ids: Vec<&str> = limits
+            .windows
+            .iter()
+            .map(|window| window.id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["five_hour", "seven_day", "seven_day_opus_5"]);
+        let Some(weekly) = limits.windows.get(1) else {
+            panic!("expected a weekly window");
+        };
+        assert!((weekly.used_percent - 100.0).abs() < f64::EPSILON);
+        assert!(limits.zero_spend_cap);
+
+        let api_key = usage_limits_from_response(&json!({ "rate_limits_available": false }), 7);
+        assert_eq!(
+            api_key.unavailable,
+            Some(AgentUsageLimitsUnavailableReason::Unsupported)
+        );
     }
 }

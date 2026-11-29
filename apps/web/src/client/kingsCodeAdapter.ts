@@ -5,6 +5,9 @@
  */
 import type {
   AcpAgentConfig,
+  AgentUsageLimits,
+  UsageSummary as DaemonUsageSummary,
+  UsagePricing as DaemonUsagePricing,
   AgentConfigOption,
   AgentConfigValue,
   AgentInstall,
@@ -88,6 +91,10 @@ import type {
   WorktreeSetupSnapshot as DaemonWorktreeSetupSnapshot,
 } from "@kingscode/protocol";
 import {
+  UsageSummary,
+  type ServerProviderUsageLimits,
+  type UsagePricing,
+  type UsageSummaryInput,
   AuthStandardClientScopes,
   CheckpointId,
   CheckpointRef,
@@ -1097,6 +1104,89 @@ function sameCommandAndWhen(
   return rule.command === target.command && (rule.when ?? undefined) === (target.when ?? undefined);
 }
 
+/** Probe-reported account limits in the shape the Usage page and thread details read. */
+export function usageLimitsFromProbe(limits: AgentUsageLimits): ServerProviderUsageLimits {
+  return {
+    checkedAt: isoFromMs(limits.checkedAtMs),
+    windows: limits.windows.map((window) => {
+      const resetsAtMs = window.resetsAt === null ? Number.NaN : Date.parse(window.resetsAt);
+      return {
+        id: window.id,
+        kind: window.kind,
+        label: window.label,
+        usedPercent: Math.min(100, Math.max(0, window.usedPercent)),
+        ...(Number.isFinite(resetsAtMs) ? { resetsAt: isoFromMs(resetsAtMs) } : {}),
+        ...(window.windowDurationMins !== null
+          ? { windowDurationMins: window.windowDurationMins }
+          : {}),
+      };
+    }),
+    ...(limits.zeroSpendCap ? { zeroSpendCap: true } : {}),
+    ...(limits.unavailable !== null ? { unavailable: { reason: limits.unavailable } } : {}),
+  };
+}
+
+/** The daemon's `usage.summary` params: the Usage page's window plus its saved price settings. */
+export function usageSummaryParams(input: UsageSummaryInput, settings: ServerSettings) {
+  return {
+    sinceDay: input.sinceDay,
+    untilDay: input.untilDay,
+    timeZone: input.timeZone,
+    resolution: input.resolution,
+    sinceTime: input.sinceTime,
+    untilTime: input.untilTime,
+    modelFilter: input.modelFilter,
+    priceOverrides: settings.usagePriceOverrides,
+    modelAliases: settings.usageModelAliases,
+    retentionDays:
+      settings.usageHistoryRetentionDays === "unlimited"
+        ? undefined
+        : settings.usageHistoryRetentionDays,
+  };
+}
+
+/**
+ * Decodes daemon usage totals as T3's `UsageSummary`, which leaves absent bucket fields out
+ * where the daemon sends null. The applied filter is the one the page asked for.
+ */
+export function decodeUsageSummary(
+  summary: DaemonUsageSummary,
+  input: UsageSummaryInput,
+): Effect.Effect<UsageSummary, Error> {
+  const present = <K extends string, V>(key: K, value: V | null) =>
+    (value === null ? {} : { [key]: value }) as { [P in K]?: V };
+  return Schema.decodeUnknownEffect(UsageSummary)({
+    contractVersion: summary.contractVersion,
+    readAt: summary.readAt,
+    timeZone: summary.timeZone,
+    sinceDay: summary.sinceDay,
+    untilDay: summary.untilDay,
+    buckets: summary.buckets.map(
+      ({
+        hourStart,
+        sourcePath,
+        categoryCostUsd,
+        fastCostUsd,
+        ultrafastCostUsd,
+        speedPremiumUsd,
+        ...bucket
+      }) => ({
+        ...bucket,
+        ...present("hourStart", hourStart),
+        ...present("sourcePath", sourcePath),
+        ...present("categoryCostUsd", categoryCostUsd),
+        ...present("fastCostUsd", fastCostUsd),
+        ...present("ultrafastCostUsd", ultrafastCostUsd),
+        ...present("speedPremiumUsd", speedPremiumUsd),
+      }),
+    ),
+    sources: summary.sources,
+    pricing: summary.pricing,
+    scanDurationMs: summary.scanDurationMs,
+    ...(input.modelFilter === undefined ? {} : { modelFilter: input.modelFilter }),
+  }).pipe(Effect.mapError((cause) => new Error(`Usage totals were malformed: ${String(cause)}`)));
+}
+
 /**
  * Converts daemon `SystemInfo`, `EnvHealth`, and `AppSettings` into a T3 `ServerConfig`
  * populated with configured ACP/Claude providers and valid `@t3tools/contracts` editor IDs.
@@ -1173,6 +1263,7 @@ export function mapSystemToServerConfig(
       models: modelsForAgent(agent, probe),
       slashCommands: slashCommandsFromProbe(probe),
       skills: [],
+      ...(probe?.usageLimits ? { usageLimits: usageLimitsFromProbe(probe.usageLimits) } : {}),
     };
   });
 
@@ -1682,6 +1773,12 @@ interface ToolAccumulator {
   readonly nodeId: NodeId;
   title: string;
   input: string;
+  /**
+   * True while `input` is only the title, because the agent sent no raw input yet. ACP agents
+   * such as claude-agent-acp start a command as "Terminal" and send the command in a later
+   * title update, which then replaces the placeholder.
+   */
+  inputIsTitle: boolean;
   rawOutput: string;
   status: OrchestrationV2TurnItemStatus;
   outputIndicatesFailure: boolean;
@@ -2006,13 +2103,15 @@ export function buildThreadProjection(
       case "tool_call_started": {
         const runId = toRunId(evt.turn_id);
         const nodeId = NodeId.make(`node-tool-${evt.call_id}`);
+        const input = formatRawInputSummary(evt.title, evt.raw_input);
         const acc: ToolAccumulator = {
           callId: evt.call_id,
           turnId: evt.turn_id,
           runId,
           nodeId,
           title: evt.title,
-          input: formatRawInputSummary(evt.title, evt.raw_input),
+          input,
+          inputIsTitle: input === (evt.title || "tool_call"),
           rawOutput: "",
           status: "running",
           outputIndicatesFailure: false,
@@ -2055,6 +2154,7 @@ export function buildThreadProjection(
         if (existing) {
           if (evt.kind === "tool_call_updated" && evt.title) {
             existing.title = evt.title;
+            if (existing.inputIsTitle) existing.input = evt.title;
           }
           if (nextOutput.length > 0) {
             existing.rawOutput = nextOutput;
@@ -2102,6 +2202,7 @@ export function buildThreadProjection(
             nodeId,
             title: evt.kind === "tool_call_updated" && evt.title ? evt.title : evt.call_id,
             input: evt.kind === "tool_call_updated" && evt.title ? evt.title : evt.call_id,
+            inputIsTitle: true,
             rawOutput: nextOutput,
             status: mappedStatus,
             outputIndicatesFailure: failed,
@@ -3895,6 +3996,8 @@ export function createKingsCodeRpcSessionLayer(
               model: input.modelSelection.model,
               workspaceMode: strategy.type === "root" ? "local" : "worktree",
               ...(strategy.branch ? { branch: strategy.branch } : {}),
+              // Names the thread's own folder when it starts in "No project".
+              ...(input.initialMessage?.text ? { initialMessage: input.initialMessage.text } : {}),
             };
             if (strategy.type === "worktree") {
               createParams.baseRef = strategy.baseRef;
@@ -4756,6 +4859,17 @@ export function createKingsCodeRpcSessionLayer(
             }
             case WS_METHODS.serverGetSettings:
               return Effect.succeed(latestServerConfig.settings);
+            case WS_METHODS.serverGetUsageSummary: {
+              const input = payload as UsageSummaryInput;
+              return runDaemonRpc<DaemonUsageSummary>(
+                "usage.summary",
+                usageSummaryParams(input, cachedServerSettings),
+              ).pipe(Effect.flatMap((summary) => decodeUsageSummary(summary, input)));
+            }
+            case WS_METHODS.serverRefreshUsageRates:
+              return runDaemonRpc<DaemonUsagePricing>("usage.refresh_rates").pipe(
+                Effect.map((pricing): UsagePricing => pricing as UsagePricing),
+              );
             case WS_METHODS.serverUpdateSettings: {
               const { patch, providerInstanceMutation } = (payload ?? {}) as {
                 readonly patch?: Partial<ServerSettings>;

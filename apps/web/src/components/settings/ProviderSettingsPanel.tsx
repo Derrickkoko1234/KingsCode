@@ -1148,7 +1148,7 @@ export function EnvironmentProviderSettings({
         </SettingsGroup>
       </SettingsSection>
 
-      {KINGSCODE_SUPPORTS.usage ? (
+      {KINGSCODE_SUPPORTS.usageLimitExtras ? (
         <UsageProviderSettings
           key={environmentId}
           environmentId={environmentId}

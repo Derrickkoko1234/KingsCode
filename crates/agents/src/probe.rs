@@ -8,8 +8,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use kingscode_core::CoreStore;
 use kingscode_protocol::{
     AcpAgentConfig, AgentAccount, AgentAuthMethod, AgentAuthMethodKind, AgentAuthState,
-    AgentConfigChoice, AgentConfigOption, AgentProbe, AgentSlashCommand,
+    AgentConfigChoice, AgentConfigOption, AgentProbe, AgentSlashCommand, AgentUsageLimits,
 };
+use kingscode_usage::{codex_sessions_dir, read_codex_usage_limits};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use tokio::sync::watch;
@@ -570,6 +571,29 @@ pub(crate) async fn wait_for_cancel(mut cancel: watch::Receiver<bool>) {
     }
 }
 
+/// Codex writes the account limits it last saw into its rollouts, so `codex-acp` probes read
+/// the newest report from disk; other agents have none.
+async fn codex_usage_limits(
+    agent: &AcpAgentConfig,
+    env: &BTreeMap<String, String>,
+) -> Option<AgentUsageLimits> {
+    let command_name = Path::new(&agent.command)
+        .file_stem()
+        .and_then(|name| name.to_str());
+    if command_name != Some("codex-acp") {
+        return None;
+    }
+    let sessions_dir = codex_sessions_dir(env);
+    match tokio::task::spawn_blocking(move || {
+        read_codex_usage_limits(&sessions_dir, now_epoch_ms())
+    })
+    .await
+    {
+        Ok(limits) => limits,
+        Err(_) => None,
+    }
+}
+
 /// Spawns `agent`, asks for its identity, sign-in state and session config
 /// options using `cwd` as the throwaway session directory, then stops it.
 /// Failures are reported in `AgentProbe::error`.
@@ -603,6 +627,7 @@ pub(crate) async fn probe_until_cancelled(
         auth_methods: Vec::new(),
         can_logout: false,
         error: None,
+        usage_limits: codex_usage_limits(agent, env).await,
     };
     let mut session = match ShortSession::spawn(agent, env, cwd, store).await {
         Ok(session) => session,

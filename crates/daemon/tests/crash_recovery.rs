@@ -224,6 +224,7 @@ async fn three_parallel_worktrees_crash_recovery_reaps_orphans_and_preserves_sta
                                     base_ref: Some(created.base_ref),
                                     worktree_path: Some(created.path.clone()),
                                     start_from_origin: None,
+                                    initial_message: None,
                                 },
                                 agent_id,
                             )
@@ -592,6 +593,7 @@ async fn stress_10k_line_diff_and_50k_line_blob_spill() {
                     base_ref: None,
                     worktree_path: None,
                     start_from_origin: None,
+                    initial_message: None,
                 },
                 "claude-code",
             )

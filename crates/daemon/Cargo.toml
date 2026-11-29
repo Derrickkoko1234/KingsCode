@@ -23,12 +23,14 @@ base64.workspace = true
 fs4.workspace = true
 futures-util.workspace = true
 getrandom.workspace = true
+jiff.workspace = true
 kingscode-agents = { path = "../agents" }
 kingscode-core = { path = "../core" }
 kingscode-env = { path = "../env" }
 kingscode-git = { path = "../git" }
 kingscode-protocol = { path = "../protocol" }
 kingscode-pty = { path = "../pty" }
+kingscode-usage = { path = "../usage" }
 parking_lot.workspace = true
 serde.workspace = true
 serde_json.workspace = true

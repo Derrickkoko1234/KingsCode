@@ -102,6 +102,7 @@ async fn acp_happy_path_permission_interrupt_unknown_malformed_and_hang() {
                     base_ref: None,
                     worktree_path: None,
                     start_from_origin: None,
+                    initial_message: None,
                 },
                 "opencode",
             )
@@ -408,6 +409,7 @@ async fn acp_session_load_suppresses_duplicate_history_replay() {
                     base_ref: None,
                     worktree_path: None,
                     start_from_origin: None,
+                    initial_message: None,
                 },
                 "opencode",
             )
@@ -499,6 +501,7 @@ async fn create_thread_in(store: &CoreStore, proj_dir: &tempfile::TempDir) -> St
                     base_ref: None,
                     worktree_path: None,
                     start_from_origin: None,
+                    initial_message: None,
                 },
                 "opencode",
             )
@@ -971,6 +974,7 @@ async fn acp_binds_uploaded_attachment_and_sends_image_content_block() {
                     base_ref: None,
                     worktree_path: None,
                     start_from_origin: None,
+                    initial_message: None,
                 },
                 "opencode",
             )
@@ -1076,6 +1080,7 @@ async fn local_mode_rejects_concurrent_turns_on_same_project_while_worktree_succ
                     base_ref: None,
                     worktree_path: None,
                     start_from_origin: None,
+                    initial_message: None,
                 },
                 "opencode",
             )
@@ -1097,6 +1102,7 @@ async fn local_mode_rejects_concurrent_turns_on_same_project_while_worktree_succ
                     base_ref: None,
                     worktree_path: None,
                     start_from_origin: None,
+                    initial_message: None,
                 },
                 "opencode",
             )
@@ -1118,6 +1124,7 @@ async fn local_mode_rejects_concurrent_turns_on_same_project_while_worktree_succ
                     base_ref: Some("main".to_string()),
                     worktree_path: Some(wt_dir.path().to_string_lossy().into_owned()),
                     start_from_origin: None,
+                    initial_message: None,
                 },
                 "opencode",
             )
@@ -1236,6 +1243,7 @@ async fn queue_drains_on_completion_pauses_on_interrupt_and_steers() {
                     base_ref: None,
                     worktree_path: None,
                     start_from_origin: None,
+                    initial_message: None,
                 },
                 "opencode",
             )

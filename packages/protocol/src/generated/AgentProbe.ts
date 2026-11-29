@@ -4,6 +4,7 @@ import type { AgentAuthMethod } from "./AgentAuthMethod";
 import type { AgentAuthState } from "./AgentAuthState";
 import type { AgentConfigOption } from "./AgentConfigOption";
 import type { AgentSlashCommand } from "./AgentSlashCommand";
+import type { AgentUsageLimits } from "./AgentUsageLimits";
 
 /**
  * What a short-lived ACP handshake learned about an agent: models, options, and sign-in.
@@ -16,4 +17,8 @@ canLogout: boolean,
 /**
  * Why the probe could not finish, such as a spawn failure or timeout.
  */
-error: string | null, };
+error: string | null, 
+/**
+ * Account usage limits (Claude Code and Codex); `None` when the agent has none to report.
+ */
+usageLimits: AgentUsageLimits | null, };

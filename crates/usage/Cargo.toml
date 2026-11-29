@@ -1,0 +1,24 @@
+[package]
+name = "kingscode-usage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Token and cost usage scanned from local agent transcripts, priced with LiteLLM rates"
+
+[lints]
+workspace = true
+
+[dependencies]
+jiff.workspace = true
+kingscode-protocol = { path = "../protocol" }
+reqwest.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -228,7 +228,7 @@ const FEATURE_SETTING_IDS: Readonly<
   ],
   remoteAccess: ["guest-links", "linked-environments-beta", "mobile-app"],
   workflows: ["workflows-beta", "workflow-skipped-runs"],
-  usage: ["snooze-limited-threads", "auto-resume-limited-threads", "usage-providers"],
+  usageLimitExtras: ["snooze-limited-threads", "auto-resume-limited-threads", "usage-providers"],
   preview: ["simlock-hosts"],
   welcomeSetup: ["welcome-page"],
   promptSuggestions: ["prompt-suggestions-beta"],

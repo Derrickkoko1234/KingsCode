@@ -14,6 +14,7 @@ futures-util.workspace = true
 kingscode-core = { path = "../core" }
 kingscode-env = { path = "../env" }
 kingscode-protocol = { path = "../protocol" }
+kingscode-usage = { path = "../usage" }
 parking_lot.workspace = true
 serde.workspace = true
 serde_json.workspace = true

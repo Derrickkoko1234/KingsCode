@@ -13,6 +13,7 @@ export const KINGSCODE_SUPPORTS: Readonly<
     | "workflows"
     | "scheduledTasks"
     | "usage"
+    | "usageLimitExtras"
     | "preview"
     | "welcomeSetup"
     | "t3Services"
@@ -34,8 +35,10 @@ export const KINGSCODE_SUPPORTS: Readonly<
   remoteAccess: false,
   workflows: false,
   scheduledTasks: false,
-  /** The usage page, usage limits, and usage providers. */
-  usage: false,
+  /** The usage page, provider usage limits, and usage limits in thread details. */
+  usage: true,
+  /** Usage limit hubs in Settings → Providers, and resuming or snoozing threads when limits reset. */
+  usageLimitExtras: false,
   /** The in-app browser preview and simulator or emulator devices. */
   preview: false,
   /** The T3 Code first-run page, which also sets up cloud access and the phone app. */

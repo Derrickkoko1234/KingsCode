@@ -2560,6 +2560,7 @@ dependencies = [
  "kingscode-env",
  "kingscode-protocol",
  "kingscode-test-fixtures",
+ "kingscode-usage",
  "nix 0.29.0",
  "parking_lot",
  "serde",
@@ -2603,6 +2604,7 @@ dependencies = [
  "fs4",
  "futures-util",
  "getrandom 0.3.4",
+ "jiff 0.2.46",
  "kingscode-agents",
  "kingscode-core",
  "kingscode-env",
@@ -2610,6 +2612,7 @@ dependencies = [
  "kingscode-protocol",
  "kingscode-pty",
  "kingscode-test-fixtures",
+ "kingscode-usage",
  "parking_lot",
  "serde",
  "serde_json",
@@ -2719,6 +2722,23 @@ name = "kingscode-test-fixtures"
 version = "0.1.0"
 dependencies = [
  "serde_json",
+]
+
+[[package]]
+name = "kingscode-usage"
+version = "0.1.0"
+dependencies = [
+ "jiff 0.2.46",
+ "kingscode-protocol",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]

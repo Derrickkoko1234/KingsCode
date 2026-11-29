@@ -57,6 +57,8 @@ export const WIRED_RPC_METHODS: ReadonlySet<string> = new Set<string>([
   WS_METHODS.serverProbe,
   WS_METHODS.serverRefreshProviders,
   WS_METHODS.serverGetSettings,
+  WS_METHODS.serverGetUsageSummary,
+  WS_METHODS.serverRefreshUsageRates,
   WS_METHODS.serverUpdateSettings,
   WS_METHODS.providerAuthStart,
   WS_METHODS.providerAuthRespond,
@@ -340,10 +342,6 @@ export const UNAVAILABLE_RPC_FEATURES: ReadonlyMap<string, string> = new Map<str
   [WS_METHODS.serverRetryResourceTelemetry, "Resource monitoring"],
   [WS_METHODS.subscribeResourceTelemetry, "Resource monitoring"],
   [WS_METHODS.serverSignalProcess, "Stopping processes"],
-
-  // Usage
-  [WS_METHODS.serverGetUsageSummary, "Usage tracking"],
-  [WS_METHODS.serverRefreshUsageRates, "Refreshing usage prices"],
 
   // Linked environments, remote access and cloud
   [WS_METHODS.peerLinksLink, "Linking environments"],

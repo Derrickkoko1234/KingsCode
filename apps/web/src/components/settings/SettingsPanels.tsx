@@ -2072,7 +2072,7 @@ export function ThreadsSettingsPanel() {
         </SettingsSection>
       ) : null}
 
-      {KINGSCODE_SUPPORTS.usage ? (
+      {KINGSCODE_SUPPORTS.usageLimitExtras ? (
         <SettingsSection id="usage-limits" title={gt("Usage limits")}>
           <SettingsRow
             serverScoped

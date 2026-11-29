@@ -1,0 +1,904 @@
+//! Deterministic fake Claude Code CLI binary matching the `2.1.332` NDJSON
+//! `stream-json` control protocol, plus `--version` and `auth` subcommands.
+
+use std::io::{self, BufRead, Write};
+use std::process;
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+#[derive(Debug, Default)]
+struct CliOptions {
+    show_version: bool,
+    print_mode: bool,
+    auth_subcommand: Option<String>,
+    model: Option<String>,
+    effort: Option<String>,
+    resume: Option<String>,
+    fork_session: bool,
+    replay_user_messages: bool,
+    permission_mode: Option<String>,
+    permission_prompt_tool: Option<String>,
+    has_system_note: bool,
+}
+
+fn parse_flag_value(
+    arg: &str,
+    flag: &str,
+    rest: &mut impl Iterator<Item = String>,
+) -> Option<Option<String>> {
+    if arg == flag {
+        return Some(rest.next());
+    }
+    let prefix = format!("{flag}=");
+    if let Some(val) = arg.strip_prefix(&prefix) {
+        return Some(Some(val.to_string()));
+    }
+    None
+}
+
+fn parse_cli_options() -> CliOptions {
+    let mut opts = CliOptions::default();
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--version" || arg == "-v" {
+            opts.show_version = true;
+            continue;
+        }
+        if arg == "-p" || arg == "--print" {
+            opts.print_mode = true;
+            continue;
+        }
+        if arg == "--fork-session" {
+            opts.fork_session = true;
+            continue;
+        }
+        if arg == "--replay-user-messages" {
+            opts.replay_user_messages = true;
+            continue;
+        }
+        if let Some(val) = parse_flag_value(&arg, "--model", &mut args) {
+            opts.model = val;
+            continue;
+        }
+        if let Some(val) = parse_flag_value(&arg, "--effort", &mut args) {
+            opts.effort = val;
+            continue;
+        }
+        if let Some(val) = parse_flag_value(&arg, "--resume", &mut args) {
+            opts.resume = val;
+            continue;
+        }
+        if let Some(val) = parse_flag_value(&arg, "--permission-mode", &mut args) {
+            opts.permission_mode = val;
+            continue;
+        }
+        if let Some(val) = parse_flag_value(&arg, "--permission-prompt-tool", &mut args) {
+            opts.permission_prompt_tool = val;
+            continue;
+        }
+        if let Some(val) = parse_flag_value(&arg, "--append-system-prompt", &mut args) {
+            if val.is_some_and(|text| !text.is_empty()) {
+                opts.has_system_note = true;
+            }
+            continue;
+        }
+        if let Some(val) = parse_flag_value(&arg, "--system-prompt", &mut args) {
+            if val.is_some_and(|text| !text.is_empty()) {
+                opts.has_system_note = true;
+            }
+            continue;
+        }
+        if let Some(val) = parse_flag_value(&arg, "--append-system-prompt-file", &mut args) {
+            if val.is_some_and(|text| !text.is_empty()) {
+                opts.has_system_note = true;
+            }
+            continue;
+        }
+        if parse_flag_value(&arg, "--output-format", &mut args).is_some()
+            || parse_flag_value(&arg, "--input-format", &mut args).is_some()
+        {
+            continue;
+        }
+        if arg == "auth"
+            && opts.auth_subcommand.is_none()
+            && let Some(sub) = args.next()
+        {
+            opts.auth_subcommand = Some(sub);
+        }
+    }
+    opts
+}
+
+fn is_signed_out() -> bool {
+    std::env::var("FAKE_CLAUDE_SIGNED_OUT").ok().as_deref() == Some("1")
+}
+
+fn write_frame(frame: &Value) {
+    let stdout = io::stdout();
+    let mut handle = stdout.lock();
+    if let Ok(line) = serde_json::to_string(frame) {
+        let _ = writeln!(handle, "{line}");
+        let _ = handle.flush();
+    }
+}
+
+fn write_raw_line(line: &str) {
+    let stdout = io::stdout();
+    let mut handle = stdout.lock();
+    let _ = writeln!(handle, "{line}");
+    let _ = handle.flush();
+}
+
+fn send_control_success(request_id: &str, response: Value) {
+    write_frame(&json!({
+        "type": "control_response",
+        "response": {
+            "subtype": "success",
+            "request_id": request_id,
+            "response": response,
+        }
+    }));
+}
+
+fn send_control_error(request_id: &str, error: &str) {
+    write_frame(&json!({
+        "type": "control_response",
+        "response": {
+            "subtype": "error",
+            "request_id": request_id,
+            "error": error,
+        }
+    }));
+}
+
+fn send_assistant_text(session_id: &str, text: &str) {
+    write_frame(&json!({
+        "type": "assistant",
+        "session_id": session_id,
+        "message": {
+            "role": "assistant",
+            "content": [
+                {
+                    "type": "text",
+                    "text": text
+                }
+            ]
+        }
+    }));
+}
+
+fn send_result_success(session_id: &str) {
+    write_frame(&json!({
+        "type": "result",
+        "subtype": "success",
+        "is_error": false,
+        "session_id": session_id,
+        "total_cost_usd": 0.0042,
+        "usage": {
+            "input_tokens": 120,
+            "output_tokens": 45
+        }
+    }));
+}
+
+fn send_result_interrupted(session_id: &str) {
+    write_frame(&json!({
+        "type": "result",
+        "subtype": "interrupted",
+        "is_error": false,
+        "stop_reason": "interrupted",
+        "session_id": session_id
+    }));
+}
+
+fn send_stream_block_start_thinking(session_id: &str, index: usize) {
+    write_frame(&json!({
+        "type": "stream_event",
+        "session_id": session_id,
+        "event": {
+            "type": "content_block_start",
+            "index": index,
+            "content_block": {
+                "type": "thinking",
+                "thinking": ""
+            }
+        }
+    }));
+}
+
+fn send_stream_thinking_delta(session_id: &str, index: usize, thinking: &str) {
+    write_frame(&json!({
+        "type": "stream_event",
+        "session_id": session_id,
+        "event": {
+            "type": "content_block_delta",
+            "index": index,
+            "delta": {
+                "type": "thinking_delta",
+                "thinking": thinking
+            }
+        }
+    }));
+}
+
+fn send_stream_block_start_text(session_id: &str, index: usize) {
+    write_frame(&json!({
+        "type": "stream_event",
+        "session_id": session_id,
+        "event": {
+            "type": "content_block_start",
+            "index": index,
+            "content_block": {
+                "type": "text",
+                "text": ""
+            }
+        }
+    }));
+}
+
+fn send_stream_text_delta(session_id: &str, index: usize, text: &str) {
+    write_frame(&json!({
+        "type": "stream_event",
+        "session_id": session_id,
+        "event": {
+            "type": "content_block_delta",
+            "index": index,
+            "delta": {
+                "type": "text_delta",
+                "text": text
+            }
+        }
+    }));
+}
+
+fn send_stream_block_stop(session_id: &str, index: usize) {
+    write_frame(&json!({
+        "type": "stream_event",
+        "session_id": session_id,
+        "event": {
+            "type": "content_block_stop",
+            "index": index
+        }
+    }));
+}
+
+fn extract_user_text(msg: &Value) -> String {
+    let Some(content) = msg.pointer("/message/content") else {
+        return String::new();
+    };
+    match content {
+        Value::String(text) => text.clone(),
+        Value::Array(blocks) => {
+            let mut out = String::new();
+            for block in blocks {
+                if block.get("type").and_then(Value::as_str) == Some("text")
+                    && let Some(text) = block.get("text").and_then(Value::as_str)
+                {
+                    if !out.is_empty() {
+                        out.push('\n');
+                    }
+                    out.push_str(text);
+                }
+            }
+            out
+        }
+        _ => String::new(),
+    }
+}
+
+fn control_request_info(msg: &Value) -> Option<(&str, &str, &Value)> {
+    if msg.get("type").and_then(Value::as_str) != Some("control_request") {
+        return None;
+    }
+    let request_id = match msg.get("request_id").and_then(Value::as_str) {
+        Some(id) => id,
+        None => "",
+    };
+    let request = match msg.get("request") {
+        Some(req) => req,
+        None => return None,
+    };
+    let subtype = match request.get("subtype").and_then(Value::as_str) {
+        Some(sub) => sub,
+        None => return None,
+    };
+    Some((request_id, subtype, request))
+}
+
+fn check_system_note_in_request(request: &Value, has_system_note: &mut bool) {
+    for key in [
+        "appendSystemPrompt",
+        "append_system_prompt",
+        "systemPrompt",
+        "system_prompt",
+    ] {
+        if request
+            .get(key)
+            .and_then(Value::as_str)
+            .is_some_and(|val| !val.trim().is_empty())
+        {
+            *has_system_note = true;
+        }
+    }
+}
+
+struct SessionState {
+    session_id: String,
+    model: String,
+    effort: Option<String>,
+    resume: Option<String>,
+    fork_session: bool,
+    replay_user_messages: bool,
+    permission_mode: String,
+    permission_prompt_tool: Option<String>,
+    has_system_note: bool,
+    emitted_init: bool,
+    signed_out: bool,
+}
+
+impl SessionState {
+    fn handle_control_request(&mut self, request_id: &str, subtype: &str, request: &Value) {
+        match subtype {
+            "initialize" => {
+                check_system_note_in_request(request, &mut self.has_system_note);
+                let mut payload = json!({
+                    "claude_code_version": "2.1.332",
+                    "current_permission_mode": self.permission_mode,
+                    "capabilities": ["ui_surface_v1"],
+                    "commands": [
+                        { "name": "review", "description": "Review changes", "argumentHint": "" },
+                        { "name": "compact", "description": "Compact context", "argumentHint": "[instructions]" }
+                    ],
+                    "models": [
+                        {
+                            "value": "default",
+                            "resolvedModel": "claude-opus-5-5",
+                            "displayName": "Default (recommended)",
+                            "description": "Opus 5.5 · Best for everyday, complex tasks",
+                            "supportsEffort": true,
+                            "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"],
+                            "supportsFastMode": true
+                        },
+                        {
+                            "value": "sonnet",
+                            "resolvedModel": "claude-sonnet-5-5",
+                            "displayName": "Sonnet 5.5",
+                            "description": "Fast everyday coding",
+                            "supportsEffort": true,
+                            "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"],
+                            "supportsFastMode": false
+                        }
+                    ]
+                });
+                if !self.signed_out
+                    && let Some(map) = payload.as_object_mut()
+                {
+                    map.insert(
+                        "account".to_string(),
+                        json!({
+                            "email": "dev@kingscode.test",
+                            "organization": "KingsCode Test",
+                            "subscriptionType": "max",
+                            "apiProvider": "firstParty"
+                        }),
+                    );
+                }
+                send_control_success(request_id, payload);
+            }
+            "interrupt" => {
+                send_control_success(request_id, json!({}));
+            }
+            "set_permission_mode" => {
+                if let Some(mode) = request.get("mode").and_then(Value::as_str) {
+                    self.permission_mode = mode.to_string();
+                }
+                send_control_success(request_id, json!({}));
+            }
+            "set_model" => {
+                if let Some(model) = request.get("model").and_then(Value::as_str) {
+                    self.model = model.to_string();
+                }
+                send_control_success(request_id, json!({}));
+            }
+            _ => {
+                send_control_error(
+                    request_id,
+                    &format!("Unsupported control request: {subtype}"),
+                );
+            }
+        }
+    }
+}
+
+fn permission_request_for_prompt(prompt_text: &str) -> (&'static str, Value) {
+    if prompt_text.contains("trigger_permission_git") {
+        return (
+            "Edit",
+            json!({
+                "file_path": ".git/config",
+                "old_string": "a",
+                "new_string": "b"
+            }),
+        );
+    }
+    if let Some((_, tail)) = prompt_text.split_once("trigger_permission_edit:") {
+        let path = match tail.split_whitespace().next() {
+            Some(token) if !token.is_empty() => token,
+            _ => "src/main.rs",
+        };
+        return (
+            "Edit",
+            json!({
+                "file_path": path,
+                "old_string": "a",
+                "new_string": "b"
+            }),
+        );
+    }
+    if let Some((_, tail)) = prompt_text.split_once("trigger_permission_cmd:") {
+        let first_line = match tail.lines().next() {
+            Some(line) => line.trim(),
+            None => "",
+        };
+        let cmd = if first_line.is_empty() {
+            "echo hello"
+        } else {
+            first_line
+        };
+        return ("Bash", json!({ "command": cmd }));
+    }
+    ("Bash", json!({ "command": "echo hello" }))
+}
+
+fn response_request_id(msg: &Value) -> Option<&str> {
+    if let Some(id) = msg.pointer("/response/request_id").and_then(Value::as_str) {
+        return Some(id);
+    }
+    msg.get("request_id").and_then(Value::as_str)
+}
+
+fn wait_for_control_response_or_interrupt(
+    rx: &Receiver<Value>,
+    target_request_id: &str,
+    timeout: Duration,
+    state: &mut SessionState,
+) -> (Option<Value>, bool) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return (None, false);
+        };
+        match rx.recv_timeout(remaining) {
+            Ok(msg) => {
+                if let Some((req_id, subtype, request)) = control_request_info(&msg) {
+                    if subtype == "interrupt" {
+                        send_control_success(req_id, json!({}));
+                        return (None, true);
+                    }
+                    state.handle_control_request(req_id, subtype, request);
+                    continue;
+                }
+                if msg.get("type").and_then(Value::as_str) == Some("control_response")
+                    && response_request_id(&msg) == Some(target_request_id)
+                {
+                    return (Some(msg), false);
+                }
+            }
+            Err(_) => return (None, false),
+        }
+    }
+}
+
+fn handle_user_turn(msg: &Value, rx: &Receiver<Value>, state: &mut SessionState) {
+    if !state.emitted_init {
+        state.emitted_init = true;
+        let cwd = match std::env::current_dir() {
+            Ok(path) => path.to_string_lossy().into_owned(),
+            Err(_) => ".".to_string(),
+        };
+        write_frame(&json!({
+            "type": "system",
+            "subtype": "init",
+            "session_id": state.session_id,
+            "cwd": cwd,
+            "model": state.model,
+            "permissionMode": state.permission_mode,
+            "tools": ["Bash", "Read", "Edit", "Write"]
+        }));
+    }
+
+    if state.replay_user_messages {
+        let message_payload = match msg.get("message") {
+            Some(inner) => inner.clone(),
+            None => Value::Null,
+        };
+        write_frame(&json!({
+            "type": "user",
+            "isReplay": true,
+            "session_id": state.session_id,
+            "message": message_payload
+        }));
+    }
+
+    let prompt_text = extract_user_text(msg);
+
+    if prompt_text.contains("trigger_auth_required") {
+        let err_msg = "Authentication required: run claude auth login";
+        send_assistant_text(&state.session_id, err_msg);
+        write_frame(&json!({
+            "type": "result",
+            "subtype": "error_during_execution",
+            "is_error": true,
+            "session_id": state.session_id,
+            "result": err_msg
+        }));
+        return;
+    }
+
+    if prompt_text.contains("trigger_malformed") {
+        write_raw_line("{not valid json");
+        write_frame(&json!({
+            "type": "future_unknown_frame",
+            "foo": 123
+        }));
+        send_stream_block_start_text(&state.session_id, 0);
+        send_stream_text_delta(&state.session_id, 0, "recovered");
+        send_stream_block_stop(&state.session_id, 0);
+        send_assistant_text(&state.session_id, "recovered");
+        send_result_success(&state.session_id);
+        return;
+    }
+
+    if prompt_text.contains("trigger_unknown_control") {
+        write_frame(&json!({
+            "type": "control_request",
+            "request_id": "req-unk-1",
+            "request": {
+                "subtype": "future_hook_callback",
+                "data": { "x": 1 }
+            }
+        }));
+        let (resp_opt, interrupted) =
+            wait_for_control_response_or_interrupt(rx, "req-unk-1", Duration::from_secs(5), state);
+        if interrupted {
+            send_result_interrupted(&state.session_id);
+            return;
+        }
+        let is_error_resp = resp_opt.is_some_and(|resp| {
+            resp.pointer("/response/subtype").and_then(Value::as_str) == Some("error")
+        });
+        if is_error_resp {
+            send_assistant_text(&state.session_id, "unknown_control_handled");
+            send_result_success(&state.session_id);
+        } else {
+            send_assistant_text(&state.session_id, "unknown_control_unexpected");
+            write_frame(&json!({
+                "type": "result",
+                "subtype": "error_during_execution",
+                "is_error": true,
+                "session_id": state.session_id,
+                "result": "unknown_control_unexpected"
+            }));
+        }
+        return;
+    }
+
+    if prompt_text.contains("trigger_permission") {
+        let (tool_name, input) = permission_request_for_prompt(&prompt_text);
+        write_frame(&json!({
+            "type": "assistant",
+            "session_id": state.session_id,
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "toolu_1",
+                        "name": tool_name,
+                        "input": input
+                    }
+                ]
+            }
+        }));
+        write_frame(&json!({
+            "type": "control_request",
+            "request_id": "perm-1",
+            "request": {
+                "subtype": "can_use_tool",
+                "tool_name": tool_name,
+                "input": input,
+                "tool_use_id": "toolu_1"
+            }
+        }));
+        let (resp_opt, interrupted) =
+            wait_for_control_response_or_interrupt(rx, "perm-1", Duration::from_secs(10), state);
+        if interrupted {
+            send_result_interrupted(&state.session_id);
+            return;
+        }
+        let Some(resp) = resp_opt else {
+            send_result_interrupted(&state.session_id);
+            return;
+        };
+        let behavior = resp
+            .pointer("/response/response/behavior")
+            .and_then(Value::as_str);
+        let deny_interrupt = resp
+            .pointer("/response/response/interrupt")
+            .and_then(Value::as_bool)
+            == Some(true);
+
+        if behavior == Some("allow") {
+            write_frame(&json!({
+                "type": "user",
+                "session_id": state.session_id,
+                "message": {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "toolu_1",
+                            "content": "ok"
+                        }
+                    ]
+                }
+            }));
+            send_assistant_text(&state.session_id, "permission_allowed");
+            send_result_success(&state.session_id);
+        } else if behavior == Some("deny") && deny_interrupt {
+            send_result_interrupted(&state.session_id);
+        } else {
+            write_frame(&json!({
+                "type": "user",
+                "session_id": state.session_id,
+                "message": {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "toolu_1",
+                            "is_error": true,
+                            "content": "denied"
+                        }
+                    ]
+                }
+            }));
+            send_assistant_text(&state.session_id, "permission_denied");
+            send_result_success(&state.session_id);
+        }
+        return;
+    }
+
+    if prompt_text.contains("trigger_mid_turn") {
+        send_stream_block_start_text(&state.session_id, 0);
+        send_stream_text_delta(&state.session_id, 0, "chunk1 ");
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                send_stream_block_stop(&state.session_id, 0);
+                send_assistant_text(&state.session_id, "chunk1 mid_turn_timeout");
+                send_result_success(&state.session_id);
+                return;
+            };
+            match rx.recv_timeout(remaining) {
+                Ok(next_msg) => {
+                    if let Some((req_id, subtype, request)) = control_request_info(&next_msg) {
+                        if subtype == "interrupt" {
+                            send_control_success(req_id, json!({}));
+                            send_result_interrupted(&state.session_id);
+                            return;
+                        }
+                        state.handle_control_request(req_id, subtype, request);
+                        continue;
+                    }
+                    if next_msg.get("type").and_then(Value::as_str) == Some("user") {
+                        if state.replay_user_messages {
+                            let message_payload = match next_msg.get("message") {
+                                Some(inner) => inner.clone(),
+                                None => Value::Null,
+                            };
+                            write_frame(&json!({
+                                "type": "user",
+                                "isReplay": true,
+                                "session_id": state.session_id,
+                                "message": message_payload
+                            }));
+                        }
+                        let second_text = extract_user_text(&next_msg);
+                        let reply = format!("mid_turn_ok:{second_text}");
+                        send_stream_text_delta(&state.session_id, 0, &reply);
+                        send_stream_block_stop(&state.session_id, 0);
+                        send_assistant_text(&state.session_id, &reply);
+                        send_result_success(&state.session_id);
+                        return;
+                    }
+                }
+                Err(_) => {
+                    send_stream_block_stop(&state.session_id, 0);
+                    send_assistant_text(&state.session_id, "chunk1 mid_turn_timeout");
+                    send_result_success(&state.session_id);
+                    return;
+                }
+            }
+        }
+    }
+
+    if prompt_text.contains("trigger_slow") {
+        send_stream_block_start_thinking(&state.session_id, 0);
+        send_stream_thinking_delta(&state.session_id, 0, "thinking...");
+        send_stream_block_stop(&state.session_id, 0);
+        send_stream_block_start_text(&state.session_id, 1);
+        send_stream_text_delta(&state.session_id, 1, "working...");
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                send_stream_block_stop(&state.session_id, 1);
+                send_assistant_text(&state.session_id, "slow_done");
+                send_result_success(&state.session_id);
+                return;
+            };
+            match rx.recv_timeout(remaining) {
+                Ok(next_msg) => {
+                    if let Some((req_id, subtype, request)) = control_request_info(&next_msg) {
+                        if subtype == "interrupt" {
+                            send_control_success(req_id, json!({}));
+                            send_result_interrupted(&state.session_id);
+                            return;
+                        }
+                        state.handle_control_request(req_id, subtype, request);
+                    }
+                }
+                Err(_) => {
+                    send_stream_block_stop(&state.session_id, 1);
+                    send_assistant_text(&state.session_id, "slow_done");
+                    send_result_success(&state.session_id);
+                    return;
+                }
+            }
+        }
+    }
+
+    if prompt_text.contains("report_args") {
+        let report = json!({
+            "session_id": state.session_id,
+            "model": state.model,
+            "effort": state.effort,
+            "resume": state.resume,
+            "fork_session": state.fork_session,
+            "permission_mode": state.permission_mode,
+            "permission_prompt_tool": state.permission_prompt_tool,
+            "note_seen": format!("note_seen:{}", state.has_system_note)
+        });
+        send_assistant_text(&state.session_id, &report.to_string());
+        send_result_success(&state.session_id);
+        return;
+    }
+
+    // Default normal turn: thinking + text stream events, final assistant message, and result.
+    let reply = format!("fake-claude: {prompt_text}");
+    send_stream_block_start_thinking(&state.session_id, 0);
+    send_stream_thinking_delta(&state.session_id, 0, "Analyzing request...");
+    send_stream_block_stop(&state.session_id, 0);
+    send_stream_block_start_text(&state.session_id, 1);
+    send_stream_text_delta(&state.session_id, 1, &reply);
+    send_stream_block_stop(&state.session_id, 1);
+    send_assistant_text(&state.session_id, &reply);
+    send_result_success(&state.session_id);
+}
+
+fn main() {
+    let opts = parse_cli_options();
+    let signed_out = is_signed_out();
+
+    if opts.show_version {
+        let version = match std::env::var("FAKE_CLAUDE_VERSION") {
+            Ok(val) if !val.trim().is_empty() => val,
+            _ => "2.1.332 (Claude Code)".to_string(),
+        };
+        println!("{version}");
+        return;
+    }
+
+    if let Some(ref auth_cmd) = opts.auth_subcommand {
+        match auth_cmd.as_str() {
+            "status" => {
+                let logged_in = !signed_out;
+                let payload = json!({
+                    "loggedIn": logged_in,
+                    "authMethod": "claude.ai",
+                    "apiProvider": "firstParty",
+                    "email": "dev@kingscode.test",
+                    "subscriptionType": "max",
+                    "planTier": "default_claude_max_20x"
+                });
+                println!("{payload}");
+                if !logged_in {
+                    process::exit(1);
+                }
+                return;
+            }
+            "logout" => {
+                println!("Logged out");
+                return;
+            }
+            "login" => {
+                println!(
+                    "Open this URL in your browser: https://claude.ai/oauth/authorize?code=fake"
+                );
+                return;
+            }
+            _ => {
+                eprintln!("Unknown auth subcommand: {auth_cmd}");
+                process::exit(2);
+            }
+        }
+    }
+
+    let pid = process::id();
+    let session_id = match (&opts.resume, opts.fork_session) {
+        (Some(id), false) => id.clone(),
+        (Some(id), true) => format!("forked-{id}-{pid}"),
+        (None, true) => format!("claude-sess-fork-{pid}"),
+        (None, false) => format!("claude-sess-{pid}"),
+    };
+    let initial_model = match opts.model {
+        Some(model) => model,
+        None => "default".to_string(),
+    };
+    let initial_permission_mode = match opts.permission_mode {
+        Some(mode) => mode,
+        None => "default".to_string(),
+    };
+
+    let mut state = SessionState {
+        session_id,
+        model: initial_model,
+        effort: opts.effort,
+        resume: opts.resume,
+        fork_session: opts.fork_session,
+        replay_user_messages: opts.replay_user_messages,
+        permission_mode: initial_permission_mode,
+        permission_prompt_tool: opts.permission_prompt_tool,
+        has_system_note: opts.has_system_note,
+        emitted_init: false,
+        signed_out,
+    };
+
+    let (tx, rx) = mpsc::channel::<Value>();
+    thread::spawn(move || {
+        let stdin = io::stdin();
+        for line_res in stdin.lock().lines() {
+            let Ok(line) = line_res else {
+                break;
+            };
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
+                && tx.send(parsed).is_err()
+            {
+                break;
+            }
+        }
+    });
+
+    while let Ok(msg) = rx.recv() {
+        if let Some((req_id, subtype, request)) = control_request_info(&msg) {
+            state.handle_control_request(req_id, subtype, request);
+            continue;
+        }
+        if msg.get("type").and_then(Value::as_str) == Some("user") {
+            handle_user_turn(&msg, &rx, &mut state);
+            if opts.print_mode && !state.replay_user_messages {
+                // In `-p --output-format stream-json --input-format stream-json`,
+                // continue reading stdin until EOF so multi-turn sessions work cleanly.
+            }
+        }
+    }
+}

@@ -17,6 +17,8 @@ import { ToolActivityIconView, type WorkEntryIconName } from "./TimelineToolActi
 import { TimelineRowCtx } from "./timelineRowContext";
 import { WorkLogRow } from "./WorkLog";
 
+const RAW_TOOL_INPUT_LABEL = msg("Raw tool input");
+
 const APPROVAL_PRESENTATION = {
   command: {
     icon: "terminal",
@@ -90,6 +92,33 @@ export const TimelinePendingApprovalRow = memo(function TimelinePendingApprovalR
         ) : null}
         {approval.reason ? (
           <span className="text-muted-foreground select-text wrap-anywhere">{approval.reason}</span>
+        ) : null}
+        {approval.rawInput && approval.rawInput !== approval.detail ? (
+          <div className="my-1 rounded-md border border-border/70 bg-muted/40 p-2">
+            <div className="mb-1 text-[11px] font-medium text-muted-foreground">
+              <T>Raw input</T>
+            </div>
+            <ApprovalText
+              text={approval.rawInput}
+              label={m(RAW_TOOL_INPUT_LABEL)}
+              className="max-h-56 text-[11px] leading-relaxed"
+            />
+          </div>
+        ) : null}
+        {approval.ruleCandidate ? (
+          <div className="flex flex-wrap items-baseline gap-1 text-muted-foreground">
+            <span>
+              <T>Project rule pattern:</T>
+            </span>
+            <code className="rounded bg-muted/60 px-1 py-0.5 font-mono text-[11px] text-foreground select-text! break-all">
+              {approval.ruleCandidate.toolKind}: {approval.ruleCandidate.pattern}
+            </code>
+            {approval.ruleCandidate.toolKind === "execute" ? (
+              <span className="text-[11px]">
+                <T>(command prefix — allows extra arguments)</T>
+              </span>
+            ) : null}
+          </div>
         ) : null}
         <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
           {canRespond ? (

@@ -392,7 +392,11 @@ pub async fn status(
             }
         } else if line.starts_with("2 ") {
             // Porcelain v2 rename/copy format puts path at end of record, plus extra orig_path record after NUL.
-            if let Some(path) = line.split('\t').next_back().or_else(|| line.split_whitespace().last()) {
+            if let Some(path) = line
+                .split('\t')
+                .next_back()
+                .or_else(|| line.split_whitespace().last())
+            {
                 let trimmed = path.trim();
                 if !trimmed.is_empty() {
                     changed_paths.push(trimmed.to_string());
@@ -1045,16 +1049,21 @@ fn synthesize_untracked_patch(root: &Path, rel_path: &str) -> Option<(String, u3
     Some((patch, clamp_u32(count)))
 }
 
-fn clamp_diff_patch(mut diff: String) -> (String, bool) {
-    if diff.len() <= MAX_DIFF_PATCH_BYTES {
-        return (diff, false);
+fn clamp_diff_patch(diff: String) -> (String, bool) {
+    clamp_utf8(diff, MAX_DIFF_PATCH_BYTES)
+}
+
+/// Truncates `text` to at most `max_bytes` on a UTF-8 char boundary; returns whether it was cut.
+pub(crate) fn clamp_utf8(mut text: String, max_bytes: usize) -> (String, bool) {
+    if text.len() <= max_bytes {
+        return (text, false);
     }
-    let mut end = MAX_DIFF_PATCH_BYTES;
-    while end > 0 && !diff.is_char_boundary(end) {
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
         end -= 1;
     }
-    diff.truncate(end);
-    (diff, true)
+    text.truncate(end);
+    (text, true)
 }
 
 fn compute_diff_hash(clamped_diff: &str, files: &[DiffFileStatItem]) -> String {
@@ -1108,7 +1117,9 @@ pub async fn diff_preview(
 
     if let Some(sha_raw) = commit_sha.map(str::trim).filter(|s| !s.is_empty()) {
         if !is_valid_object_or_head(sha_raw) {
-            return Err(GitError::InvalidRef(format!("invalid commitSha '{sha_raw}'")));
+            return Err(GitError::InvalidRef(format!(
+                "invalid commitSha '{sha_raw}'"
+            )));
         }
         let file_filter = file_path_filter.map(|(p, _, _)| p);
         let src = match build_commit_diff_source(
@@ -1251,14 +1262,28 @@ async fn build_working_tree_diff_source(
             st_args.push(path);
         }
         if let Ok(ns_out) = runner
-            .run(root, base_env, &ns_args, true, DEFAULT_GIT_READ_TIMEOUT, None)
+            .run(
+                root,
+                base_env,
+                &ns_args,
+                true,
+                DEFAULT_GIT_READ_TIMEOUT,
+                None,
+            )
             .await
             && ns_out.success
         {
             parse_numstat_z(&ns_out.stdout, &mut numstat_map);
         }
         if let Ok(st_out) = runner
-            .run(root, base_env, &st_args, true, DEFAULT_GIT_READ_TIMEOUT, None)
+            .run(
+                root,
+                base_env,
+                &st_args,
+                true,
+                DEFAULT_GIT_READ_TIMEOUT,
+                None,
+            )
             .await
             && st_out.success
         {
@@ -1287,7 +1312,14 @@ async fn build_working_tree_diff_source(
                 p_args.push(path);
             }
             if let Ok(p_out) = runner
-                .run(root, base_env, &p_args, true, DEFAULT_GIT_READ_TIMEOUT, None)
+                .run(
+                    root,
+                    base_env,
+                    &p_args,
+                    true,
+                    DEFAULT_GIT_READ_TIMEOUT,
+                    None,
+                )
                 .await
                 && p_out.success
             {
@@ -1414,14 +1446,28 @@ async fn build_branch_range_diff_source(
         }
 
         if let Ok(ns_out) = runner
-            .run(root, base_env, &ns_args, true, DEFAULT_GIT_READ_TIMEOUT, None)
+            .run(
+                root,
+                base_env,
+                &ns_args,
+                true,
+                DEFAULT_GIT_READ_TIMEOUT,
+                None,
+            )
             .await
             && ns_out.success
         {
             parse_numstat_z(&ns_out.stdout, &mut numstat_map);
         }
         if let Ok(st_out) = runner
-            .run(root, base_env, &st_args, true, DEFAULT_GIT_READ_TIMEOUT, None)
+            .run(
+                root,
+                base_env,
+                &st_args,
+                true,
+                DEFAULT_GIT_READ_TIMEOUT,
+                None,
+            )
             .await
             && st_out.success
         {
@@ -1452,7 +1498,14 @@ async fn build_branch_range_diff_source(
                 p_args.push(path);
             }
             if let Ok(p_out) = runner
-                .run(root, base_env, &p_args, true, DEFAULT_GIT_READ_TIMEOUT, None)
+                .run(
+                    root,
+                    base_env,
+                    &p_args,
+                    true,
+                    DEFAULT_GIT_READ_TIMEOUT,
+                    None,
+                )
                 .await
                 && p_out.success
             {
@@ -1577,7 +1630,14 @@ async fn build_commit_diff_source(
     }
 
     if let Ok(ns_out) = runner
-        .run(root, base_env, &ns_args, true, DEFAULT_GIT_READ_TIMEOUT, None)
+        .run(
+            root,
+            base_env,
+            &ns_args,
+            true,
+            DEFAULT_GIT_READ_TIMEOUT,
+            None,
+        )
         .await
         && ns_out.success
     {
@@ -1585,7 +1645,14 @@ async fn build_commit_diff_source(
     }
     let mut files = Vec::new();
     if let Ok(st_out) = runner
-        .run(root, base_env, &st_args, true, DEFAULT_GIT_READ_TIMEOUT, None)
+        .run(
+            root,
+            base_env,
+            &st_args,
+            true,
+            DEFAULT_GIT_READ_TIMEOUT,
+            None,
+        )
         .await
         && st_out.success
     {
@@ -1616,7 +1683,14 @@ async fn build_commit_diff_source(
             p_args.push(path);
         }
         if let Ok(p_out) = runner
-            .run(root, base_env, &p_args, true, DEFAULT_GIT_READ_TIMEOUT, None)
+            .run(
+                root,
+                base_env,
+                &p_args,
+                true,
+                DEFAULT_GIT_READ_TIMEOUT,
+                None,
+            )
             .await
             && p_out.success
         {
@@ -1836,7 +1910,9 @@ pub async fn stage_hunk(
         Err(err) => return Err(err),
     };
     if !out.success {
-        return Err(GitError::CommandFailed(out.stderr_lossy().trim().to_string()));
+        return Err(GitError::CommandFailed(
+            out.stderr_lossy().trim().to_string(),
+        ));
     }
     Ok(())
 }
@@ -1953,7 +2029,13 @@ pub async fn run_stacked_action(
                 return Err(err);
             }
         } else if let Err(err) = runner
-            .run_ok(&root, base_env, &["add", "-A"], false, DEFAULT_GIT_WRITE_TIMEOUT)
+            .run_ok(
+                &root,
+                base_env,
+                &["add", "-A"],
+                false,
+                DEFAULT_GIT_WRITE_TIMEOUT,
+            )
             .await
         {
             return Err(err);
@@ -2052,7 +2134,13 @@ pub async fn run_stacked_action(
             vec!["push", "-u", "origin", &br]
         };
         if let Err(err) = runner
-            .run_ok(&root, base_env, &push_args, false, DEFAULT_GIT_WRITE_TIMEOUT)
+            .run_ok(
+                &root,
+                base_env,
+                &push_args,
+                false,
+                DEFAULT_GIT_WRITE_TIMEOUT,
+            )
             .await
         {
             return Err(err);

@@ -122,7 +122,7 @@ pub fn ensure_secure_dir(dir: &Path) -> Result<(), String> {
 mod tests {
     use std::collections::BTreeMap;
 
-    use kingscode_protocol::{AppSettings, EnvHealth, ToolProbeStatus};
+    use kingscode_protocol::{AppSettings, ClaudeSettingsSource, EnvHealth, ToolProbeStatus};
 
     use super::{is_secret_env_key, load_cached_env, redact_secrets_for_cache, save_cached_env};
 
@@ -175,6 +175,15 @@ mod tests {
             configured_agents: AppSettings::default().acp_agents,
             anthropic_api_key_set: true,
             warnings: Vec::new(),
+            claude_settings_sources: vec![ClaudeSettingsSource {
+                scope: "user".to_string(),
+                path: "/home/me/.claude/settings.json".to_string(),
+                exists: true,
+                allow_rules: vec!["Bash(git status:*)".to_string()],
+                deny_rules: Vec::new(),
+                ask_rules: Vec::new(),
+                hook_events: vec!["PreToolUse".to_string()],
+            }],
         };
 
         if let Err(err) = save_cached_env(temp.path(), "/bin/zsh", &env, &health) {
@@ -193,5 +202,9 @@ mod tests {
         };
         assert!(loaded.health.from_cache);
         assert!(loaded.health.anthropic_api_key_set);
+        assert_eq!(
+            loaded.health.claude_settings_sources,
+            health.claude_settings_sources
+        );
     }
 }

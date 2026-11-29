@@ -17,6 +17,7 @@ const DB_FILENAME: &str = "kingscode.db";
 pub struct CoreDb {
     writer: SqlitePool,
     reader: SqlitePool,
+    data_dir: PathBuf,
     db_path: PathBuf,
     blobs_dir: PathBuf,
 }
@@ -115,6 +116,7 @@ impl CoreDb {
         Ok(Self {
             writer,
             reader,
+            data_dir: data_dir.to_path_buf(),
             db_path,
             blobs_dir,
         })
@@ -126,6 +128,11 @@ impl CoreDb {
 
     pub fn reader(&self) -> &SqlitePool {
         &self.reader
+    }
+
+    /// The daemon data directory this database lives in.
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
     }
 
     pub fn db_path(&self) -> &Path {

@@ -14,10 +14,12 @@ pub enum WorkspaceMode {
     Worktree,
 }
 
-/// Backing agent adapter implementation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+/// Backing agent adapter implementation. Defaults to `Acp` so agent configs saved before
+/// native Claude Code support deserialize unchanged.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum ProviderKind {
+    #[default]
     Acp,
     ClaudeCode,
 }
@@ -142,6 +144,28 @@ pub struct Turn {
     pub started_at_ms: i64,
     #[ts(type = "number | null")]
     pub finished_at_ms: Option<i64>,
+    /// Checkpoint capture state (for example `captured`, `skipped`, `failed`); `None` for turns
+    /// recorded before checkpoints existed.
+    #[serde(default)]
+    pub checkpoint_status: Option<String>,
+    #[serde(default)]
+    pub checkpoint_warning: Option<String>,
+    /// Files the turn changed between its pre- and post-turn checkpoints.
+    #[serde(default)]
+    pub checkpoint_files: Vec<CheckpointFileSummary>,
+}
+
+/// One file changed by a turn, as recorded by its post-turn checkpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckpointFileSummary {
+    pub path: String,
+    /// Change kind such as `added`, `modified`, `deleted` or `renamed`.
+    pub kind: String,
+    #[ts(type = "number")]
+    pub additions: i64,
+    #[ts(type = "number")]
+    pub deletions: i64,
 }
 
 /// Persisted interactive tool approval request.
@@ -173,6 +197,28 @@ pub struct ApprovalRuleCandidate {
     pub pattern: String,
 }
 
+/// Whether a saved approval rule allows or denies matching tool calls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalRuleDecision {
+    Allow,
+    Deny,
+}
+
+/// A saved approval rule, scoped to one project or global when `project_id` is `None`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalRuleRecord {
+    pub id: String,
+    pub project_id: Option<String>,
+    pub provider_agent_id: String,
+    pub tool_kind: String,
+    pub pattern: String,
+    pub decision: ApprovalRuleDecision,
+    #[ts(type = "number")]
+    pub created_at_ms: i64,
+}
+
 /// Reference to a user attachment sent with a prompt turn.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -200,6 +246,15 @@ pub struct QueuedMessage {
     pub message_id: Option<String>,
     pub model: Option<String>,
     pub config_values: Vec<AgentConfigValue>,
+    /// Prompt sent to the agent when it differs from the displayed `text` (for example with
+    /// inline diff comments expanded).
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub provider_text: Option<String>,
+    /// Structured client context attached to the message (for example inline diff comments).
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub context_json: Option<serde_json::Value>,
     #[ts(type = "number")]
     pub created_at_ms: i64,
 }
@@ -259,7 +314,7 @@ pub struct ToolProbeStatus {
     pub error: Option<String>,
 }
 
-/// Configured ACP agent definition and availability probe.
+/// Configured agent definition and availability probe.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct AcpAgentConfig {
@@ -269,6 +324,24 @@ pub struct AcpAgentConfig {
     pub args: Vec<String>,
     pub default_model: Option<String>,
     pub enabled: bool,
+    /// Adapter that runs this agent; missing in settings saved before native Claude Code.
+    #[serde(default)]
+    pub provider: ProviderKind,
+}
+
+/// Read-only summary of one Claude Code settings file: its permission rules and hook event
+/// names. Never carries `env` values or other secrets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ClaudeSettingsSource {
+    /// `user`, `user_local`, `project` or `project_local`.
+    pub scope: String,
+    pub path: String,
+    pub exists: bool,
+    pub allow_rules: Vec<String>,
+    pub deny_rules: Vec<String>,
+    pub ask_rules: Vec<String>,
+    pub hook_events: Vec<String>,
 }
 
 /// Combined login-shell resolution and tool availability snapshot.
@@ -287,6 +360,8 @@ pub struct EnvHealth {
     pub configured_agents: Vec<AcpAgentConfig>,
     pub anthropic_api_key_set: bool,
     pub warnings: Vec<String>,
+    #[serde(default)]
+    pub claude_settings_sources: Vec<ClaudeSettingsSource>,
 }
 
 /// User-configurable daemon application settings persisted in SQLite.
@@ -311,6 +386,16 @@ impl Default for AppSettings {
                     args: vec!["acp".to_string()],
                     default_model: Some("opencode-acp".to_string()),
                     enabled: true,
+                    provider: ProviderKind::Acp,
+                },
+                AcpAgentConfig {
+                    id: "claude-code".to_string(),
+                    display_name: "Claude Code".to_string(),
+                    command: "claude".to_string(),
+                    args: Vec::new(),
+                    default_model: Some("default".to_string()),
+                    enabled: true,
+                    provider: ProviderKind::ClaudeCode,
                 },
                 AcpAgentConfig {
                     id: "claude-agent-acp".to_string(),
@@ -319,6 +404,7 @@ impl Default for AppSettings {
                     args: Vec::new(),
                     default_model: Some("claude-sonnet-4-5".to_string()),
                     enabled: true,
+                    provider: ProviderKind::Acp,
                 },
                 AcpAgentConfig {
                     id: "codex-acp".to_string(),
@@ -327,6 +413,7 @@ impl Default for AppSettings {
                     args: Vec::new(),
                     default_model: None,
                     enabled: true,
+                    provider: ProviderKind::Acp,
                 },
                 AcpAgentConfig {
                     id: "antigravity-acp".to_string(),
@@ -335,6 +422,7 @@ impl Default for AppSettings {
                     args: vec!["acp".to_string()],
                     default_model: None,
                     enabled: true,
+                    provider: ProviderKind::Acp,
                 },
             ],
         }
@@ -343,15 +431,19 @@ impl Default for AppSettings {
 
 impl AppSettings {
     /// Appends each built-in agent whose id is missing, so settings saved before an agent was
-    /// added still list it. Saved agents, including disabled or edited built-ins, are kept as is.
+    /// added still list it. Saved agents, including disabled or edited built-ins, keep their
+    /// edits, except that a built-in always keeps its built-in `provider`: settings saved before
+    /// the field existed (or by a client that drops it) would otherwise turn `claude-code` into
+    /// an ACP agent.
     pub fn add_missing_default_agents(&mut self) {
         for default_agent in Self::default().acp_agents {
-            if !self
+            match self
                 .acp_agents
-                .iter()
-                .any(|agent| agent.id == default_agent.id)
+                .iter_mut()
+                .find(|agent| agent.id == default_agent.id)
             {
-                self.acp_agents.push(default_agent);
+                Some(saved) => saved.provider = default_agent.provider,
+                None => self.acp_agents.push(default_agent),
             }
         }
     }

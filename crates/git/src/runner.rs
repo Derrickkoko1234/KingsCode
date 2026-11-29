@@ -2,6 +2,7 @@
 //! strict branch/ref validation, bounded output capture, and timeouts.
 
 use std::collections::{BTreeMap, HashMap};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -10,7 +11,7 @@ use std::time::Duration;
 use parking_lot::Mutex;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
 use crate::GitError;
 
@@ -49,6 +50,56 @@ impl GitOutput {
     }
 }
 
+/// Raw output of an unlocked Git invocation: undecoded bytes plus the numeric exit code
+/// (`None` when the process was terminated by a signal).
+#[derive(Debug, Clone)]
+pub struct RawGitOutput {
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub exit_code: Option<i32>,
+    pub truncated: bool,
+}
+
+impl RawGitOutput {
+    pub fn success(&self) -> bool {
+        self.exit_code == Some(0)
+    }
+
+    pub fn stderr_lossy(&self) -> String {
+        String::from_utf8_lossy(&self.stderr).into_owned()
+    }
+}
+
+/// Converts a single path printed by Git (trailing newline allowed) into a `PathBuf`,
+/// preserving non-UTF-8 bytes on Unix. Returns `None` for empty output.
+pub(crate) fn path_from_git_stdout(stdout: &[u8]) -> Option<PathBuf> {
+    let trimmed = stdout.trim_ascii();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(path_from_bytes(trimmed))
+}
+
+/// Converts raw path bytes emitted by Git into a `PathBuf` (lossless on Unix).
+#[cfg(unix)]
+pub(crate) fn path_from_bytes(bytes: &[u8]) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    PathBuf::from(OsStr::from_bytes(bytes))
+}
+
+/// Converts raw path bytes emitted by Git into a `PathBuf` (lossy off Unix).
+#[cfg(not(unix))]
+pub(crate) fn path_from_bytes(bytes: &[u8]) -> PathBuf {
+    PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
+}
+
+fn describe_args<S: AsRef<OsStr>>(args: &[S]) -> String {
+    args.iter()
+        .map(|arg| arg.as_ref().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 async fn read_bounded<R: AsyncRead + Unpin>(
     mut reader: R,
     max_bytes: usize,
@@ -84,6 +135,14 @@ async fn read_bounded<R: AsyncRead + Unpin>(
     Ok((buf, truncated))
 }
 
+struct ExecutedGit {
+    exit_code: Option<i32>,
+    success: bool,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    truncated: bool,
+}
+
 /// Coordinates Git CLI invocations across repositories.
 pub struct GitRunner {
     repo_locks: Mutex<HashMap<PathBuf, Arc<AsyncMutex<()>>>>,
@@ -102,11 +161,48 @@ impl GitRunner {
         }
     }
 
-    fn lock_for_repo(&self, cwd: &Path) -> Arc<AsyncMutex<()>> {
-        let key = match dunce::canonicalize(cwd) {
+    /// Resolves the per-repository lock key: the canonical `--git-common-dir`, so every linked
+    /// worktree of one repository shares a single mutation mutex. Falls back to canonical `cwd`.
+    async fn repo_lock_key(&self, cwd: &Path) -> PathBuf {
+        let canonical_cwd = match dunce::canonicalize(cwd) {
             Ok(p) => p,
             Err(_) => cwd.to_path_buf(),
         };
+        let empty_env = BTreeMap::new();
+        let output = self
+            .execute(
+                &canonical_cwd,
+                &empty_env,
+                &["--no-optional-locks", "rev-parse", "--git-common-dir"],
+                true,
+                DEFAULT_GIT_READ_TIMEOUT,
+                None,
+                &[],
+                false,
+            )
+            .await;
+        let Ok(output) = output else {
+            return canonical_cwd;
+        };
+        if !output.success {
+            return canonical_cwd;
+        }
+        let Some(common_dir) = path_from_git_stdout(&output.stdout) else {
+            return canonical_cwd;
+        };
+        let absolute = if common_dir.is_absolute() {
+            common_dir
+        } else {
+            canonical_cwd.join(common_dir)
+        };
+        match dunce::canonicalize(&absolute) {
+            Ok(p) => p,
+            Err(_) => canonical_cwd,
+        }
+    }
+
+    async fn lock_for_repo(&self, cwd: &Path) -> Arc<AsyncMutex<()>> {
+        let key = self.repo_lock_key(cwd).await;
         let mut guard = self.repo_locks.lock();
         if let Some(lock) = guard.get(&key) {
             return Arc::clone(lock);
@@ -114,6 +210,89 @@ impl GitRunner {
         let lock = Arc::new(AsyncMutex::new(()));
         guard.insert(key, Arc::clone(&lock));
         lock
+    }
+
+    /// Acquires the repository mutation mutex for a multi-step Git transaction (checkpoints,
+    /// rollback). While held, issue commands only via `run_raw_unlocked`: `run` with
+    /// `read_only == false` would wait on this same lock and deadlock.
+    pub async fn lock_repo(&self, cwd: &Path) -> OwnedMutexGuard<()> {
+        self.lock_for_repo(cwd).await.lock_owned().await
+    }
+
+    /// Runs `git` without taking the repository mutex and returns raw bytes plus exit code.
+    ///
+    /// Always sets `GIT_LITERAL_PATHSPECS=1` and `GIT_TERMINAL_PROMPT=0` (plus
+    /// `GIT_OPTIONAL_LOCKS=0` when `read_only`); these override anything in `extra_env`.
+    /// Callers performing writes must already hold `lock_repo`.
+    pub(crate) async fn run_raw_unlocked<S: AsRef<OsStr>>(
+        &self,
+        cwd: &Path,
+        args: &[S],
+        stdin_bytes: Option<&[u8]>,
+        extra_env: &[(&str, &OsStr)],
+        read_only: bool,
+        timeout: Duration,
+    ) -> Result<RawGitOutput, GitError> {
+        self.execute_raw(cwd, args, stdin_bytes, extra_env, read_only, timeout, true)
+            .await
+    }
+
+    /// Runs read-only `git check-ignore --no-index -z --stdin` with `stdin_paths`.
+    ///
+    /// `check-ignore` rejects every pathspec magic, including `GIT_LITERAL_PATHSPECS`, so this is
+    /// the one command run without it. Callers must prefix each path with `./` so names such
+    /// as `:!keep` or `:(top)x` cannot be parsed as magic; Git echoes matches back verbatim.
+    pub(crate) async fn run_check_ignore_unlocked(
+        &self,
+        cwd: &Path,
+        stdin_paths: &[u8],
+        timeout: Duration,
+    ) -> Result<RawGitOutput, GitError> {
+        self.execute_raw(
+            cwd,
+            &["check-ignore", "--no-index", "-z", "--stdin"],
+            Some(stdin_paths),
+            &[],
+            true,
+            timeout,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_raw<S: AsRef<OsStr>>(
+        &self,
+        cwd: &Path,
+        args: &[S],
+        stdin_bytes: Option<&[u8]>,
+        extra_env: &[(&str, &OsStr)],
+        read_only: bool,
+        timeout: Duration,
+        literal_pathspecs: bool,
+    ) -> Result<RawGitOutput, GitError> {
+        let empty_env = BTreeMap::new();
+        match self
+            .execute(
+                cwd,
+                &empty_env,
+                args,
+                read_only,
+                timeout,
+                stdin_bytes,
+                extra_env,
+                literal_pathspecs,
+            )
+            .await
+        {
+            Ok(out) => Ok(RawGitOutput {
+                stdout: out.stdout,
+                stderr: out.stderr,
+                exit_code: out.exit_code,
+                truncated: out.truncated,
+            }),
+            Err(err) => Err(err),
+        }
     }
 
     /// Executes a `git` command in `cwd` using sanitized non-interactive environment variables.
@@ -129,13 +308,52 @@ impl GitRunner {
         let repo_lock = if read_only {
             None
         } else {
-            Some(self.lock_for_repo(cwd))
+            Some(self.lock_for_repo(cwd).await)
         };
         let _write_guard = match repo_lock {
             Some(ref lock) => Some(lock.lock().await),
             None => None,
         };
+        match self
+            .execute(
+                cwd,
+                base_env,
+                args,
+                read_only,
+                timeout,
+                stdin_bytes,
+                &[],
+                false,
+            )
+            .await
+        {
+            Ok(out) => Ok(GitOutput {
+                status_code: match out.exit_code {
+                    Some(code) => code,
+                    None => -1,
+                },
+                success: out.success,
+                stdout: out.stdout,
+                stderr: out.stderr,
+                truncated: out.truncated,
+            }),
+            Err(err) => Err(err),
+        }
+    }
 
+    /// Spawns `git -C <cwd> <args>` with a sanitized environment and bounded output capture.
+    #[allow(clippy::too_many_arguments)]
+    async fn execute<S: AsRef<OsStr>>(
+        &self,
+        cwd: &Path,
+        base_env: &BTreeMap<String, String>,
+        args: &[S],
+        read_only: bool,
+        timeout: Duration,
+        stdin_bytes: Option<&[u8]>,
+        extra_env: &[(&str, &OsStr)],
+        literal_pathspecs: bool,
+    ) -> Result<ExecutedGit, GitError> {
         let mut cmd = Command::new("git");
         cmd.arg("-C").arg(cwd).args(args);
         cmd.env_clear();
@@ -146,10 +364,16 @@ impl GitRunner {
                 cmd.env(key, val);
             }
         }
+        for (key, val) in extra_env {
+            cmd.env(key, val);
+        }
         cmd.env("GIT_TERMINAL_PROMPT", "0");
         cmd.env("GIT_ASKPASS", "");
         cmd.env("SSH_ASKPASS", "");
         cmd.env("LC_ALL", "C");
+        if literal_pathspecs {
+            cmd.env("GIT_LITERAL_PATHSPECS", "1");
+        }
         if read_only {
             cmd.env("GIT_OPTIONAL_LOCKS", "0");
         }
@@ -165,16 +389,6 @@ impl GitRunner {
             Ok(child) => child,
             Err(err) => return Err(GitError::Io(format!("spawn git: {err}"))),
         };
-
-        if let Some(input) = stdin_bytes
-            && let Some(mut stdin) = child.stdin.take()
-        {
-            if let Err(err) = stdin.write_all(input).await {
-                let _ = child.kill().await;
-                return Err(GitError::Io(format!("write git stdin: {err}")));
-            }
-            drop(stdin);
-        }
 
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
@@ -192,6 +406,28 @@ impl GitRunner {
             }
         });
 
+        // Feed stdin only after the output readers are running: Git may stream output while
+        // still consuming stdin (e.g. `check-ignore --stdin`), and full pipes would deadlock.
+        if let Some(input) = stdin_bytes
+            && let Some(mut stdin) = child.stdin.take()
+        {
+            let write_res = tokio::time::timeout(timeout, stdin.write_all(input)).await;
+            drop(stdin);
+            let write_err = match write_res {
+                Ok(Ok(())) => None,
+                Ok(Err(err)) => Some(format!("write git stdin: {err}")),
+                Err(_) => Some(format!(
+                    "git {} timed out writing stdin after {}ms",
+                    describe_args(args),
+                    timeout.as_millis()
+                )),
+            };
+            if let Some(message) = write_err {
+                let _ = child.kill().await;
+                return Err(GitError::Io(message));
+            }
+        }
+
         let wait_res = tokio::time::timeout(timeout, child.wait()).await;
         let status = match wait_res {
             Ok(Ok(status)) => status,
@@ -200,7 +436,7 @@ impl GitRunner {
                 let _ = child.kill().await;
                 return Err(GitError::Timeout(format!(
                     "git {} timed out after {}ms",
-                    args.join(" "),
+                    describe_args(args),
                     timeout.as_millis()
                 )));
             }
@@ -217,12 +453,8 @@ impl GitRunner {
             Err(err) => return Err(GitError::Io(format!("join stderr reader: {err}"))),
         };
 
-        let status_code = match status.code() {
-            Some(code) => code,
-            None => -1,
-        };
-        Ok(GitOutput {
-            status_code,
+        Ok(ExecutedGit {
+            exit_code: status.code(),
             success: status.success(),
             stdout,
             stderr,
@@ -238,7 +470,10 @@ impl GitRunner {
         read_only: bool,
         timeout: Duration,
     ) -> Result<GitOutput, GitError> {
-        let out = match self.run(cwd, base_env, args, read_only, timeout, None).await {
+        let out = match self
+            .run(cwd, base_env, args, read_only, timeout, None)
+            .await
+        {
             Ok(o) => o,
             Err(err) => return Err(err),
         };
@@ -271,9 +506,11 @@ impl GitRunner {
             || trimmed.ends_with(".lock")
             || trimmed.contains("..")
             || trimmed.contains("@{")
-            || trimmed
-                .chars()
-                .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '~' | '^' | ':' | '?' | '*' | '[' | '\\'))
+            || trimmed.chars().any(|c| {
+                c.is_control()
+                    || c.is_whitespace()
+                    || matches!(c, '~' | '^' | ':' | '?' | '*' | '[' | '\\')
+            })
         {
             return Err(GitError::InvalidRef(format!(
                 "invalid branch name '{trimmed}'"

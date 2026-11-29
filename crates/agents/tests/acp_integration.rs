@@ -120,6 +120,8 @@ async fn acp_happy_path_permission_interrupt_unknown_malformed_and_hang() {
                 None,
                 Vec::new(),
                 Some("client-message-1".to_string()),
+                None,
+                None,
             )
             .await,
         "send happy turn",
@@ -153,6 +155,8 @@ async fn acp_happy_path_permission_interrupt_unknown_malformed_and_hang() {
                 None,
                 Vec::new(),
                 None,
+                None,
+                None,
             )
             .await,
         "send unknown req turn",
@@ -179,6 +183,8 @@ async fn acp_happy_path_permission_interrupt_unknown_malformed_and_hang() {
                 None,
                 Vec::new(),
                 None,
+                None,
+                None,
             )
             .await,
         "send malformed turn",
@@ -197,6 +203,8 @@ async fn acp_happy_path_permission_interrupt_unknown_malformed_and_hang() {
                 Vec::new(),
                 None,
                 Vec::new(),
+                None,
+                None,
                 None,
             )
             .await,
@@ -235,6 +243,8 @@ async fn acp_happy_path_permission_interrupt_unknown_malformed_and_hang() {
                 None,
                 Vec::new(),
                 None,
+                None,
+                None,
             )
             .await,
         "send perm turn 2",
@@ -268,6 +278,8 @@ async fn acp_happy_path_permission_interrupt_unknown_malformed_and_hang() {
                 Vec::new(),
                 None,
                 Vec::new(),
+                None,
+                None,
                 None,
             )
             .await,
@@ -311,6 +323,8 @@ async fn acp_happy_path_permission_interrupt_unknown_malformed_and_hang() {
                 None,
                 Vec::new(),
                 None,
+                None,
+                None,
             )
             .await,
         "send perm turn 4",
@@ -347,6 +361,8 @@ async fn acp_happy_path_permission_interrupt_unknown_malformed_and_hang() {
                 Vec::new(),
                 None,
                 Vec::new(),
+                None,
+                None,
                 None,
             )
             .await,
@@ -414,6 +430,8 @@ async fn acp_session_load_suppresses_duplicate_history_replay() {
                 Vec::new(),
                 None,
                 Vec::new(),
+                None,
+                None,
                 None,
             )
             .await,
@@ -514,6 +532,8 @@ async fn run_report_turn(
                 Some(model.to_string()),
                 config_values,
                 None,
+                None,
+                None,
             )
             .await,
         "send report turn",
@@ -581,6 +601,8 @@ async fn turn_applies_changed_model_and_config_values_before_prompt() {
                 Vec::new(),
                 None,
                 vec![config_value("effort", "stall")],
+                None,
+                None,
                 None,
             )
             .await,
@@ -653,6 +675,8 @@ async fn signed_out_agent_reports_unauthenticated_and_each_turn_fails_cleanly() 
                     Vec::new(),
                     None,
                     Vec::new(),
+                    None,
+                    None,
                     None,
                 )
                 .await,
@@ -732,7 +756,11 @@ async fn probe_returns_models_account_and_sign_in_methods() {
         slash_commands,
         [
             ("help", Some("Show available agent commands"), None),
-            ("plan", Some("Create an implementation plan"), Some("<topic>")),
+            (
+                "plan",
+                Some("Create an implementation plan"),
+                Some("<topic>")
+            ),
         ]
     );
 
@@ -974,6 +1002,8 @@ async fn acp_binds_uploaded_attachment_and_sends_image_content_block() {
                 None,
                 Vec::new(),
                 None,
+                None,
+                None,
             )
             .await,
         "send_turn with image attachment",
@@ -981,7 +1011,10 @@ async fn acp_binds_uploaded_attachment_and_sends_image_content_block() {
 
     let bound = ok_or_panic(store.get_blob("att-img-1").await, "get bound blob");
     assert_eq!(bound.thread_id.as_deref(), Some(thread.id.as_str()));
-    assert_eq!(bound.storage_relpath, format!("{}/att-img-1.blob", thread.id));
+    assert_eq!(
+        bound.storage_relpath,
+        format!("{}/att-img-1.blob", thread.id)
+    );
 
     let msg_ev = wait_for_event(&mut sub.live_rx, |ev| {
         matches!(ev, DurableEvent::MessageCompleted { .. })
@@ -1101,6 +1134,8 @@ async fn local_mode_rejects_concurrent_turns_on_same_project_while_worktree_succ
                 None,
                 Vec::new(),
                 None,
+                None,
+                None,
             )
             .await,
         "start local_a slow turn",
@@ -1115,6 +1150,8 @@ async fn local_mode_rejects_concurrent_turns_on_same_project_while_worktree_succ
             None,
             Vec::new(),
             None,
+            None,
+            None,
         )
         .await;
     assert!(
@@ -1123,7 +1160,10 @@ async fn local_mode_rejects_concurrent_turns_on_same_project_while_worktree_succ
     );
 
     // Worktree-mode thread in the same project can run concurrently!
-    let mut sub_c = ok_or_panic(store.subscribe_thread(&worktree_c.id, 0).await, "sub worktree_c");
+    let mut sub_c = ok_or_panic(
+        store.subscribe_thread(&worktree_c.id, 0).await,
+        "sub worktree_c",
+    );
     ok_or_panic(
         manager
             .send_turn(
@@ -1132,6 +1172,8 @@ async fn local_mode_rejects_concurrent_turns_on_same_project_while_worktree_succ
                 Vec::new(),
                 None,
                 Vec::new(),
+                None,
+                None,
                 None,
             )
             .await,
@@ -1207,6 +1249,8 @@ async fn queue_drains_on_completion_pauses_on_interrupt_and_steers() {
             Vec::new(),
             None,
             Vec::new(),
+            None,
+            None,
             None,
         )
     };

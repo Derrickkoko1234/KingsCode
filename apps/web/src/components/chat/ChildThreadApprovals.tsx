@@ -51,6 +51,33 @@ function ChildApproval({ entry }: { entry: ChildThreadApproval }) {
         </p>
       ) : null}
       {approval.reason ? <p className="mt-2 text-muted-foreground">{approval.reason}</p> : null}
+      {approval.rawInput && approval.rawInput !== approval.detail ? (
+        <div className="mt-2 rounded-md border border-border/70 bg-muted/40 p-2">
+          <div className="mb-1 text-[11px] font-medium text-muted-foreground">
+            <T>Raw input</T>
+          </div>
+          <ApprovalText
+            text={approval.rawInput}
+            label={gt("Raw tool input")}
+            className="max-h-56 text-[11px] leading-relaxed"
+          />
+        </div>
+      ) : null}
+      {approval.ruleCandidate ? (
+        <p className="mt-2 flex flex-wrap items-baseline gap-1 text-muted-foreground">
+          <span>
+            <T>Project rule pattern:</T>
+          </span>
+          <code className="rounded bg-muted/60 px-1 py-0.5 font-mono text-[11px] text-foreground select-text! break-all">
+            {approval.ruleCandidate.toolKind}: {approval.ruleCandidate.pattern}
+          </code>
+          {approval.ruleCandidate.toolKind === "execute" ? (
+            <span className="text-[11px]">
+              <T>(command prefix — allows extra arguments)</T>
+            </span>
+          ) : null}
+        </p>
+      ) : null}
       {approval.fullAccessOverride ? (
         <p className="mt-2 text-muted-foreground">
           {fullAccessOverrideExplanation(approval.fullAccessOverride, messages)}

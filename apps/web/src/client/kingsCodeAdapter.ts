@@ -21,6 +21,8 @@ import type {
   TurnQueueEditParams,
   TurnQueueReorderParams,
   TurnQueueStartParams,
+  TurnRollbackParams,
+  TurnRollbackResult,
   TurnSendParams,
   AttachmentCreateAssetUrlResult as DaemonAttachmentCreateAssetUrlResult,
   AttachmentCreateUploadResult as DaemonAttachmentCreateUploadResult,
@@ -35,15 +37,20 @@ import type {
   GitDiffFileContentsResult as DaemonGitDiffFileContentsResult,
   GitDiffPreviewResult as DaemonGitDiffPreviewResult,
   GitListRefsResult as DaemonGitListRefsResult,
+  GitPrStatusResult as DaemonGitPrStatusResult,
+  GitPullRequestStatus as DaemonGitPullRequestStatus,
   GitPullResult as DaemonGitPullResult,
   GitRunStackedActionResult as DaemonGitRunStackedActionResult,
   GitStatusResult as DaemonGitStatusResult,
   GitSwitchRefResult as DaemonGitSwitchRefResult,
+  GitTurnDiffResult as DaemonGitTurnDiffResult,
   InFlightSnapshot,
+  JsonValue,
   Project as DaemonProject,
   ProjectAddResult,
   ProjectListResult,
   ProjectUpdateResult,
+  ProviderKind,
   PtyAttachResult,
   PtyLifecycleEvent,
   PtyListResult,
@@ -76,6 +83,9 @@ import type {
 } from "@kingscode/protocol";
 import {
   AuthStandardClientScopes,
+  CheckpointId,
+  CheckpointRef,
+  CheckpointScopeId,
   DEFAULT_SERVER_SETTINGS,
   defaultInstanceIdForDriver,
   EnvironmentId,
@@ -83,6 +93,7 @@ import {
   NodeId,
   ORCHESTRATION_PROTOCOL_VERSION,
   ORCHESTRATION_V2_WS_METHODS,
+  OrchestrationMessageContext,
   PlanId,
   PROVIDER_DISPLAY_NAMES,
   ProjectId,
@@ -120,15 +131,23 @@ import {
   type GitRunStackedActionResult,
   type IsoDateTime,
   type ModelSelection,
+  type OrchestrationGetFullThreadDiffInput,
+  type OrchestrationGetFullThreadDiffResult,
+  type OrchestrationGetTurnDiffInput,
+  type OrchestrationGetTurnDiffResult,
   type OrchestrationProjectShell,
   type OrchestrationV2AppThread,
   type OrchestrationV2ArchivedShellSnapshot,
+  type OrchestrationV2Checkpoint,
+  type OrchestrationV2CheckpointFileSummary,
+  type OrchestrationV2CheckpointScope,
   type OrchestrationV2Command,
   type OrchestrationV2ConversationMessage,
   type OrchestrationV2GetWorktreeThreadIdsInput,
   type OrchestrationV2PlanArtifact,
   type OrchestrationV2PlanStep,
   type OrchestrationV2ProjectedTurnItem,
+  type OrchestrationV2ProviderThread,
   type OrchestrationV2Run,
   type OrchestrationV2RuntimeRequest,
   type OrchestrationV2ShellSnapshot,
@@ -232,12 +251,18 @@ import {
   ConnectionTransientError,
   type PreparedConnection,
 } from "@t3tools/client-runtime/connection";
-import { RpcSessionFactory, type RpcSession, type WsRpcProtocolClient } from "@t3tools/client-runtime/rpc";
+import {
+  RpcSessionFactory,
+  type RpcSession,
+  type WsRpcProtocolClient,
+} from "@t3tools/client-runtime/rpc";
+import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
@@ -251,6 +276,29 @@ import { truncateToolOutput } from "./toolOutputTruncate";
 
 /** Stable local environment identifier reported by the embedded KingsCode daemon. */
 export const KINGSCODE_ENVIRONMENT_ID = EnvironmentId.make("kingscode-local");
+
+let cachedKingsCodeEnvHealth: EnvHealth | null = null;
+const kingsCodeEnvHealthListeners = new Set<() => void>();
+
+function setCachedKingsCodeEnvHealth(next: EnvHealth | null): void {
+  cachedKingsCodeEnvHealth = next;
+  for (const listener of kingsCodeEnvHealthListeners) {
+    listener();
+  }
+}
+
+/** Latest `EnvHealth` snapshot observed by the active KingsCode daemon session. */
+export function getCachedKingsCodeEnvHealth(): EnvHealth | null {
+  return cachedKingsCodeEnvHealth;
+}
+
+/** Subscribes to updates to `getCachedKingsCodeEnvHealth()` for `useSyncExternalStore`. */
+export function subscribeKingsCodeEnvHealth(listener: () => void): () => void {
+  kingsCodeEnvHealthListeners.add(listener);
+  return () => {
+    kingsCodeEnvHealthListeners.delete(listener);
+  };
+}
 
 const KINGSCODE_AUTH_DESCRIPTOR: ServerAuthDescriptor = {
   policy: "desktop-managed-local",
@@ -274,9 +322,7 @@ function isoFromMs(ms: number): IsoDateTime {
   return new Date(Number.isFinite(ms) ? ms : Date.now()).toISOString() as IsoDateTime;
 }
 
-function mapPlatformOs(
-  os: string,
-): ExecutionEnvironmentDescriptor["platform"]["os"] {
+function mapPlatformOs(os: string): ExecutionEnvironmentDescriptor["platform"]["os"] {
   switch (os.toLowerCase()) {
     case "macos":
     case "darwin":
@@ -291,9 +337,7 @@ function mapPlatformOs(
   }
 }
 
-function mapPlatformArch(
-  arch: string,
-): ExecutionEnvironmentDescriptor["platform"]["arch"] {
+function mapPlatformArch(arch: string): ExecutionEnvironmentDescriptor["platform"]["arch"] {
   switch (arch.toLowerCase()) {
     case "aarch64":
     case "arm64":
@@ -334,7 +378,7 @@ function mapTurnStatusToRunStatus(status: DaemonTurn["status"]): OrchestrationV2
     case "failed":
       return "failed";
     case "superseded":
-      return "cancelled";
+      return "rolled_back";
   }
 }
 
@@ -414,7 +458,10 @@ function mapPlanStepStatus(status: string): OrchestrationV2PlanStep["status"] {
   return "pending";
 }
 
-function mapToolStatus(status: string, fallback: OrchestrationV2TurnItemStatus): OrchestrationV2TurnItemStatus {
+function mapToolStatus(
+  status: string,
+  fallback: OrchestrationV2TurnItemStatus,
+): OrchestrationV2TurnItemStatus {
   const normalized = status.toLowerCase();
   if (normalized === "completed" || normalized === "done" || normalized === "success") {
     return "completed";
@@ -472,6 +519,33 @@ function extractRawOutputText(output: string | null, rawOutput: unknown): string
   return "";
 }
 
+/**
+ * Extracts full, unredacted tool-call input from either ACP (`payload.toolCall.rawInput`)
+ * or native Claude Code (`payload.input` / `payload.toolInput`) approval payloads.
+ */
+function extractUnredactedRawInput(payload: unknown): string | undefined {
+  if (payload === null || typeof payload !== "object") {
+    return undefined;
+  }
+  const obj = payload as {
+    readonly toolCall?: { readonly rawInput?: unknown } | null;
+    readonly input?: unknown;
+    readonly toolInput?: unknown;
+  };
+  const rawInput = obj.toolCall?.rawInput ?? obj.input ?? obj.toolInput;
+  if (rawInput === undefined || rawInput === null) {
+    return undefined;
+  }
+  if (typeof rawInput === "string") {
+    return rawInput;
+  }
+  try {
+    return JSON.stringify(rawInput, null, 2);
+  } catch {
+    return String(rawInput);
+  }
+}
+
 function isTauriEnvironment(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
@@ -509,6 +583,7 @@ const DRIVER_ACP_AGENTS: ReadonlyArray<{
       args: [],
       defaultModel: "claude-sonnet-4-5",
       enabled: true,
+      provider: "acp",
     },
   },
   {
@@ -520,6 +595,7 @@ const DRIVER_ACP_AGENTS: ReadonlyArray<{
       args: ["acp"],
       defaultModel: "opencode-acp",
       enabled: true,
+      provider: "acp",
     },
   },
   {
@@ -531,6 +607,7 @@ const DRIVER_ACP_AGENTS: ReadonlyArray<{
       args: [],
       defaultModel: null,
       enabled: true,
+      provider: "acp",
     },
   },
   {
@@ -542,11 +619,13 @@ const DRIVER_ACP_AGENTS: ReadonlyArray<{
       args: ["acp"],
       defaultModel: null,
       enabled: true,
+      provider: "acp",
     },
   },
 ];
 
 const ACP_REGISTRY_DRIVER = ProviderDriverKind.make("acpRegistry");
+const CLAUDE_AGENT_DRIVER = ProviderDriverKind.make("claudeAgent");
 
 /** The provider instance id the UI uses for a daemon ACP agent id. */
 export function instanceIdForAgentId(agentId: string): ProviderInstanceId {
@@ -567,12 +646,36 @@ function commandBaseName(command: string): string {
   return segments[segments.length - 1] ?? "";
 }
 
-/** Infers the provider driver from the command an ACP agent launches. */
+function isNativeClaudeCodeAgent(
+  agent: Pick<AcpAgentConfig, "id" | "command" | "provider">,
+): boolean {
+  if (agent.provider === "acp") {
+    return false;
+  }
+  return (
+    agent.provider === "claude_code" ||
+    agent.id === "claude-code" ||
+    commandBaseName(agent.command) === "claude"
+  );
+}
+
+/** Infers the provider driver from the configured agent's provider kind and launch command. */
 function driverForAgent(agent: AcpAgentConfig): ProviderDriverKind {
+  if (isNativeClaudeCodeAgent(agent)) {
+    return CLAUDE_AGENT_DRIVER;
+  }
   const baseName = commandBaseName(agent.command);
   const bundled = DRIVER_ACP_AGENTS.find(
     (entry) => commandBaseName(entry.defaults.command) === baseName,
   );
+  return bundled ? bundled.driver : ACP_REGISTRY_DRIVER;
+}
+
+function driverForAgentId(agentId: string): ProviderDriverKind {
+  if (agentId === "claude-code" || agentId === "claude-agent-acp") {
+    return CLAUDE_AGENT_DRIVER;
+  }
+  const bundled = DRIVER_ACP_AGENTS.find((entry) => entry.defaults.id === agentId);
   return bundled ? bundled.driver : ACP_REGISTRY_DRIVER;
 }
 
@@ -680,10 +783,17 @@ export function applyProviderInstanceMutationToAgents(
   // Keep the stored launch command unless this instance changes driver or gives a local command.
   const keepsExistingLaunch =
     existing !== undefined && !localCommand && driverForAgent(existing) === instance.driver;
-  const launch = localCommand ??
+  const launch =
+    localCommand ??
     (keepsExistingLaunch
       ? { command: existing.command, args: existing.args }
       : { command: bundledDriver!.defaults.command, args: bundledDriver!.defaults.args });
+  const provider: ProviderKind = localCommand
+    ? "acp"
+    : (existing?.provider ??
+      (mutation.instanceId === "claude-code"
+        ? "claude_code"
+        : (bundledDriver?.defaults.provider ?? "acp")));
   const next: AcpAgentConfig = {
     id: agentId,
     displayName:
@@ -695,6 +805,7 @@ export function applyProviderInstanceMutationToAgents(
     args: [...launch.args],
     defaultModel: existing?.defaultModel ?? bundledDriver?.defaults.defaultModel ?? null,
     enabled: resolveProviderInstanceEnabled(instance),
+    provider,
   };
   return existing
     ? agents.map((agent) => (agent.id === agentId ? next : agent))
@@ -850,26 +961,34 @@ export function mapSystemToServerConfig(
   const configuredAgents = selectConfiguredAgents(appSettings, envHealth);
 
   const providers: ServerProvider[] = configuredAgents.map((agent) => {
-    const toolStatus = envHealth.acpAgents.find(
-      (candidate) =>
-        candidate.command === agent.command ||
-        candidate.name === agent.displayName ||
-        candidate.name === agent.id,
-    );
+    const isNativeClaude = isNativeClaudeCodeAgent(agent);
+    const toolStatus = isNativeClaude
+      ? envHealth.claude
+      : envHealth.acpAgents.find(
+          (candidate) =>
+            candidate.command === agent.command ||
+            candidate.name === agent.displayName ||
+            candidate.name === agent.id,
+        );
     const driver = driverForAgent(agent);
     const probe = probesByAgentId.get(agent.id);
     const install = installsByAgentId.get(agent.id);
     const canInstall =
       install?.canInstall ??
-      (MANAGED_INSTALL_COMMANDS.has(agent.command.trim()) && isSupportedInstallPlatform(info));
+      (!isNativeClaude &&
+        MANAGED_INSTALL_COMMANDS.has(agent.command.trim()) &&
+        isSupportedInstallPlatform(info));
     const found = toolStatus?.found ?? false;
+    const meetsMinimum = toolStatus?.meetsMinimum ?? true;
     const version = probe?.agentVersion?.trim() || toolStatus?.version?.trim() || null;
+    const toolError = found && !meetsMinimum ? toolStatus?.error?.trim() : undefined;
     // Surfaced only when `found` is false (see the `installed` branch below).
     const unavailableReason =
+      (isNativeClaude ? toolStatus?.error : undefined) ??
       MISSING_AGENT_INSTALL_GUIDANCE[agent.command] ??
       toolStatus?.error ??
       `${agent.command} not found on PATH`;
-    const probeError = probe?.error?.trim();
+    const probeError = probe?.error?.trim() || toolError;
 
     return {
       instanceId: instanceIdForAgentId(agent.id),
@@ -1198,7 +1317,9 @@ function mapDaemonWorktreeSetupSnapshot(snap: DaemonWorktreeSetupSnapshot): Work
   };
 }
 
-function mapDaemonGitRunStackedResult(res: DaemonGitRunStackedActionResult): GitRunStackedActionResult {
+function mapDaemonGitRunStackedResult(
+  res: DaemonGitRunStackedActionResult,
+): GitRunStackedActionResult {
   const action = res.action as GitRunStackedActionInput["action"];
   const title =
     res.commitStatus === "created" && res.pushStatus === "pushed"
@@ -1305,6 +1426,92 @@ export interface BuildThreadProjectionInput {
   readonly events: ReadonlyArray<ThreadEventRecord>;
   readonly inFlight?: InFlightSnapshot;
   readonly liveDeltas?: ReadonlyArray<EphemeralDelta>;
+  readonly projectRootPath?: string | null;
+}
+
+const decodeMessageContextOption = Schema.decodeUnknownOption(OrchestrationMessageContext);
+
+function buildSendContextPayload(
+  text: string,
+  context: OrchestrationMessageContext | undefined,
+): { readonly providerText?: string; readonly contextJson?: JsonValue } {
+  if (!context || context.records.length === 0) {
+    return {};
+  }
+  return {
+    providerText: projectComposerContextForProvider({
+      text,
+      records: context.records,
+    }),
+    contextJson: context as unknown as JsonValue,
+  };
+}
+
+function normalizeCheckpointFileKind(kind: string): "added" | "modified" | "deleted" | "renamed" {
+  switch (kind.trim().toLowerCase()) {
+    case "added":
+    case "add":
+    case "a":
+      return "added";
+    case "deleted":
+    case "delete":
+    case "d":
+      return "deleted";
+    case "renamed":
+    case "rename":
+    case "r":
+      return "renamed";
+    case "modified":
+    case "modify":
+    case "m":
+    case "type_changed":
+    default:
+      return "modified";
+  }
+}
+
+function mapCheckpointFiles(
+  files: ReadonlyArray<DaemonCheckpointFileSummary> | undefined,
+): Array<OrchestrationV2CheckpointFileSummary> {
+  if (!files || files.length === 0) return [];
+  return files
+    .filter((file) => file.path.length > 0)
+    .map((file) => ({
+      path: file.path,
+      kind: normalizeCheckpointFileKind(file.kind),
+      additions: Math.max(0, Math.trunc(file.additions)),
+      deletions: Math.max(0, Math.trunc(file.deletions)),
+    }));
+}
+
+function parseCheckpointTurnIndex(checkpointId: string): number | null {
+  const match = /^cp:.+:(\d+)$/.exec(checkpointId);
+  if (!match) return null;
+  const parsed = Number.parseInt(match[1]!, 10);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
+}
+
+function mapDaemonPrStatus(
+  pr: DaemonGitPullRequestStatus | null | undefined,
+): VcsStatusRemoteResult["pr"] {
+  if (!pr) return null;
+  const title = pr.title.trim();
+  const baseRef = pr.baseRef.trim();
+  const headRef = pr.headRef.trim();
+  if (!title || !baseRef || !headRef || pr.number <= 0) return null;
+  const normalizedState = pr.state.trim().toLowerCase();
+  const state: NonNullable<VcsStatusRemoteResult["pr"]>["state"] =
+    normalizedState === "closed" || normalizedState === "merged" ? normalizedState : "open";
+  return {
+    number: Math.trunc(pr.number),
+    title,
+    url: pr.url,
+    baseRef,
+    headRef,
+    state,
+    isDraft: pr.isDraft,
+    updatedAt: pr.updatedAt,
+  };
 }
 
 interface ToolAccumulator {
@@ -1331,7 +1538,7 @@ interface ToolAccumulator {
 export function buildThreadProjection(
   input: BuildThreadProjectionInput,
 ): OrchestrationV2ThreadProjection {
-  const { thread, turns, events, inFlight, liveDeltas = [] } = input;
+  const { thread, turns, events, inFlight, liveDeltas = [], projectRootPath } = input;
   const threadId = ThreadId.make(thread.id);
   const instanceId = instanceIdForAgentId(thread.providerAgentId || "opencode");
   const modelSelection: ModelSelection = {
@@ -1340,6 +1547,10 @@ export function buildThreadProjection(
   };
   const createdAt = utcFromMs(thread.createdAtMs);
   const updatedAt = utcFromMs(thread.updatedAtMs);
+  const resolvedProviderThreadId =
+    turns.length > 0 || thread.providerSessionId
+      ? ProviderThreadId.make(thread.providerSessionId || `session-${thread.id}`)
+      : null;
 
   const appThread: OrchestrationV2AppThread = {
     createdBy: "user",
@@ -1353,9 +1564,7 @@ export function buildThreadProjection(
     interactionMode: "default",
     branch: thread.branch?.trim() ? thread.branch : null,
     worktreePath: thread.worktreePath?.trim() ? thread.worktreePath : null,
-    activeProviderThreadId: thread.providerSessionId
-      ? ProviderThreadId.make(thread.providerSessionId)
-      : null,
+    activeProviderThreadId: resolvedProviderThreadId,
     lineage: {
       parentThreadId: null,
       relationshipToParent: null,
@@ -1387,23 +1596,111 @@ export function buildThreadProjection(
     }
   }
 
-  const runs: OrchestrationV2Run[] = turns.map((turn, idx) => ({
-    id: RunId.make(turn.id),
-    threadId,
-    ordinal: Math.max(1, turn.turnIndex + 1, idx + 1),
-    providerInstanceId: instanceId,
-    modelSelection,
-    providerThreadId: appThread.activeProviderThreadId,
-    userMessageId: userMessageByTurn.get(turn.id) ?? MessageId.make(`user-${turn.id}`),
-    rootNodeId: NodeId.make(`root-${turn.id}`),
-    activeAttemptId: null,
-    status: mapTurnStatusToRunStatus(turn.status),
-    requestedAt: utcFromMs(turn.startedAtMs),
-    startedAt: utcFromMs(turn.startedAtMs),
-    completedAt: turn.finishedAtMs !== null ? utcFromMs(turn.finishedAtMs) : null,
-    checkpointId: null,
-    contextHandoffId: null,
-  }));
+  const hasZeroBasedTurns = turns.some((t) => t.turnIndex === 0);
+  const turnOrdinalFor = (turn: DaemonTurn, idx: number): number =>
+    hasZeroBasedTurns
+      ? Math.max(1, turn.turnIndex + 1, idx + 1)
+      : Math.max(1, turn.turnIndex, idx + 1);
+
+  const checkpointScopes: Array<OrchestrationV2CheckpointScope> = [];
+  const checkpoints: Array<OrchestrationV2Checkpoint> = [];
+  const checkpointIdByRunId = new Map<RunId, CheckpointId>();
+  const hasWorkspacePath = Boolean(thread.worktreePath?.trim() || projectRootPath?.trim());
+
+  if (turns.length > 0 || hasWorkspacePath) {
+    const rootScopeId = CheckpointScopeId.make(`scope:${thread.id}`);
+    const scopeCwd = thread.worktreePath?.trim() || projectRootPath?.trim() || "/";
+    checkpointScopes.push({
+      id: rootScopeId,
+      threadId,
+      runId: null,
+      nodeId: NodeId.make(`scope-node-${thread.id}`),
+      parentScopeId: null,
+      providerThreadId: resolvedProviderThreadId,
+      kind: "root_run",
+      ordinalWithinParent: 0,
+      advancesAppRunCount: true,
+      cwd: scopeCwd,
+      createdAt,
+    });
+
+    if (turns.length > 0) {
+      const firstTurn = turns[0]!;
+      const baselineCheckpointId = CheckpointId.make(`cp:${thread.id}:0`);
+      checkpoints.push({
+        id: baselineCheckpointId,
+        threadId,
+        scopeId: rootScopeId,
+        runId: null,
+        nodeId: NodeId.make(`cp-node-${thread.id}-0`),
+        parentCheckpointId: null,
+        ordinalWithinScope: 0,
+        appRunOrdinal: null,
+        ref: CheckpointRef.make(
+          firstTurn.preTurnRef?.trim() || `refs/kingscode/checkpoints/${thread.id}/baseline`,
+        ),
+        status: firstTurn.preTurnCommitSha ? "ready" : "missing",
+        files: [],
+        capturedAt: utcFromMs(firstTurn.startedAtMs),
+      });
+
+      let previousCheckpointId: CheckpointId = baselineCheckpointId;
+      for (const turn of turns) {
+        if (turn.status === "superseded" || turn.turnIndex < 1) continue;
+        const cpId = CheckpointId.make(`cp:${thread.id}:${turn.turnIndex}`);
+        const runId = RunId.make(turn.id);
+        const cpStatus: OrchestrationV2Checkpoint["status"] =
+          turn.postTurnCommitSha || turn.preTurnCommitSha
+            ? "ready"
+            : turn.checkpointStatus === "error" ||
+                turn.checkpointStatus === "aborted" ||
+                turn.checkpointStatus === "failed"
+              ? "error"
+              : "missing";
+        checkpoints.push({
+          id: cpId,
+          threadId,
+          scopeId: rootScopeId,
+          runId,
+          nodeId: NodeId.make(`root-${turn.id}`),
+          parentCheckpointId: previousCheckpointId,
+          ordinalWithinScope: turn.turnIndex,
+          appRunOrdinal: turn.turnIndex,
+          ref: CheckpointRef.make(
+            turn.postTurnRef?.trim() ||
+              turn.preTurnRef?.trim() ||
+              `refs/kingscode/checkpoints/${thread.id}/${turn.id}`,
+          ),
+          status: cpStatus,
+          files: mapCheckpointFiles(turn.checkpointFiles),
+          capturedAt: utcFromMs(turn.finishedAtMs ?? turn.startedAtMs),
+        });
+        previousCheckpointId = cpId;
+        checkpointIdByRunId.set(runId, cpId);
+      }
+    }
+  }
+
+  const runs: OrchestrationV2Run[] = turns.map((turn, idx) => {
+    const runId = RunId.make(turn.id);
+    return {
+      id: runId,
+      threadId,
+      ordinal: turnOrdinalFor(turn, idx),
+      providerInstanceId: instanceId,
+      modelSelection,
+      providerThreadId: appThread.activeProviderThreadId,
+      userMessageId: userMessageByTurn.get(turn.id) ?? MessageId.make(`user-${turn.id}`),
+      rootNodeId: NodeId.make(`root-${turn.id}`),
+      activeAttemptId: null,
+      status: mapTurnStatusToRunStatus(turn.status),
+      requestedAt: utcFromMs(turn.startedAtMs),
+      startedAt: utcFromMs(turn.startedAtMs),
+      completedAt: turn.finishedAtMs !== null ? utcFromMs(turn.finishedAtMs) : null,
+      checkpointId: checkpointIdByRunId.get(runId) ?? null,
+      contextHandoffId: null,
+    };
+  });
 
   const turnById = new Map<string, DaemonTurn>(turns.map((t) => [t.id, t]));
   const messages: OrchestrationV2ConversationMessage[] = [];
@@ -1429,6 +1726,11 @@ export function buildThreadProjection(
         const runId = toRunId(evt.turn_id);
         const nodeId = NodeId.make(`node-user-${evt.message_id}`);
         const mappedAttachments = mapDaemonAttachmentsToChat(evt.attachments);
+        const decodedContext =
+          evt.context_json !== undefined && evt.context_json !== null
+            ? decodeMessageContextOption(evt.context_json)
+            : Option.none();
+        const contextField = Option.isSome(decodedContext) ? { context: decodedContext.value } : {};
         messages.push({
           createdBy: "user",
           creationSource: "user_ui",
@@ -1438,6 +1740,7 @@ export function buildThreadProjection(
           nodeId,
           role: "user",
           text: evt.text,
+          ...contextField,
           attachments: mappedAttachments,
           streaming: false,
           createdAt: evtTimestamp,
@@ -1464,6 +1767,7 @@ export function buildThreadProjection(
           messageId,
           inputIntent: "turn_start",
           text: evt.text,
+          ...contextField,
           attachments: mappedAttachments,
         });
         break;
@@ -1739,6 +2043,7 @@ export function buildThreadProjection(
         });
         const idx = rawItems.length;
         approvalItemIndexById.set(evt.approval_id, idx);
+        const rawInput = extractUnredactedRawInput(evt.payload);
         rawItems.push({
           id: TurnItemId.make(`item-approval-${evt.approval_id}`),
           threadId,
@@ -1758,6 +2063,15 @@ export function buildThreadProjection(
           requestId,
           requestKind: "permission",
           prompt: evt.summary || `Approve ${evt.tool_name}?`,
+          ...(rawInput !== undefined ? { rawInput } : {}),
+          ...(evt.rule_candidate
+            ? {
+                ruleCandidate: {
+                  toolKind: evt.rule_candidate.toolKind,
+                  pattern: evt.rule_candidate.pattern,
+                },
+              }
+            : {}),
           options: approvalOptionsFor(evt.rule_candidate),
         });
         break;
@@ -1846,6 +2160,8 @@ export function buildThreadProjection(
       case "project_removed":
       case "thread_updated":
       case "thread_deleted":
+      case "checkpoint_captured":
+      case "thread_rolled_back":
         break;
     }
   }
@@ -2062,6 +2378,7 @@ export function buildThreadProjection(
       createdAt: reqTs,
       resolvedAt: null,
     });
+    const rawInput = extractUnredactedRawInput(pending.payload);
     rawItems.push({
       id: TurnItemId.make(`item-approval-${pending.id}`),
       threadId,
@@ -2081,6 +2398,15 @@ export function buildThreadProjection(
       requestId,
       requestKind: "permission",
       prompt: pending.summary || `Approve ${pending.toolName}?`,
+      ...(rawInput !== undefined ? { rawInput } : {}),
+      ...(pending.ruleCandidate
+        ? {
+            ruleCandidate: {
+              toolKind: pending.ruleCandidate.toolKind,
+              pattern: pending.ruleCandidate.pattern,
+            },
+          }
+        : {}),
       options: approvalOptionsFor(pending.ruleCandidate),
     });
   }
@@ -2102,30 +2428,68 @@ export function buildThreadProjection(
 
   // The client labels a running run "Starting <provider>" until it has a running provider turn.
   // The daemon records none, so a run gets one once the agent has produced output.
+  // Settled runs also receive a providerTurn + activeAttemptId so `deriveAvailableRevertTurnCounts`
+  // allows rewinding to any completed/interrupted/failed turn.
   const answeringRunIds = new Set<RunId>(
     normalizedItems.flatMap((item) =>
       item.runId !== null && item.type !== "user_message" ? [item.runId] : [],
     ),
   );
   const providerTurns: Array<OrchestrationV2ThreadProjection["providerTurns"][number]> = [];
+  const providerThreadIdForTurns =
+    resolvedProviderThreadId ?? ProviderThreadId.make(`session-${thread.id}`);
   const presentedRuns = runs.map((run) => {
-    if (run.status !== "running" || !answeringRunIds.has(run.id)) return run;
+    const isAnsweredRunning = run.status === "running" && answeringRunIds.has(run.id);
+    const isSettled =
+      run.status === "completed" || run.status === "interrupted" || run.status === "failed";
+    if (!isAnsweredRunning && !isSettled) return run;
     const activeAttemptId = RunAttemptId.make(`attempt-${run.id}`);
     providerTurns.push({
       id: ProviderTurnId.make(`provider-turn-${run.id}`),
-      // This stream's thread record can predate the session id.
-      providerThreadId:
-        appThread.activeProviderThreadId ?? ProviderThreadId.make(`session-${thread.id}`),
+      providerThreadId: providerThreadIdForTurns,
       nodeId: NodeId.make(`root-${run.id}`),
       runAttemptId: activeAttemptId,
       nativeTurnRef: null,
       ordinal: run.ordinal,
-      status: "running",
+      status: run.status,
       startedAt: run.startedAt,
-      completedAt: null,
+      completedAt: run.completedAt,
     });
     return { ...run, activeAttemptId };
   });
+
+  const activeTurnOrdinals = turns.flatMap((turn, idx) =>
+    turn.status === "superseded" ? [] : [turnOrdinalFor(turn, idx)],
+  );
+  const providerThreads: Array<OrchestrationV2ProviderThread> =
+    resolvedProviderThreadId === null
+      ? []
+      : [
+          {
+            id: resolvedProviderThreadId,
+            driver: driverForAgentId(thread.providerAgentId),
+            providerInstanceId: instanceId,
+            providerSessionId: ProviderSessionId.make(
+              thread.providerSessionId || `session-${thread.id}`,
+            ),
+            appThreadId: threadId,
+            ownerNodeId: null,
+            nativeThreadRef: null,
+            nativeConversationHeadRef: null,
+            status:
+              thread.status === "running" || thread.status === "waiting_approval"
+                ? "active"
+                : thread.status === "error"
+                  ? "error"
+                  : "idle",
+            firstRunOrdinal: activeTurnOrdinals.length > 0 ? Math.min(...activeTurnOrdinals) : null,
+            lastRunOrdinal: activeTurnOrdinals.length > 0 ? Math.max(...activeTurnOrdinals) : null,
+            handoffIds: [],
+            forkedFrom: null,
+            createdAt,
+            updatedAt,
+          },
+        ];
 
   return {
     thread: appThread,
@@ -2134,14 +2498,14 @@ export function buildThreadProjection(
     nodes: [],
     subagents: [],
     providerSessions: [],
-    providerThreads: [],
+    providerThreads,
     providerTurns,
     runtimeRequests: Array.from(runtimeRequestsById.values()),
     messages,
     plans: Array.from(plansById.values()),
     turnItems: normalizedItems,
-    checkpointScopes: [],
-    checkpoints: [],
+    checkpointScopes,
+    checkpoints,
     contextHandoffs: [],
     contextTransfers: [],
     visibleTurnItems,
@@ -2211,7 +2575,10 @@ function signInUrlFromLogin(login: AgentLogin): string | null {
 }
 
 function signInFailureMessage(login: AgentLogin): string {
-  const lastOutputLine = login.output.trim().split(/[\r\n]+/).at(-1);
+  const lastOutputLine = login.output
+    .trim()
+    .split(/[\r\n]+/)
+    .at(-1);
   return login.message?.trim() || lastOutputLine?.trim() || "Sign-in failed.";
 }
 
@@ -2385,10 +2752,7 @@ function createProviderSignInController({
         ? current.interaction
         : null;
     const interaction = toTerminalInteraction(login, previous);
-    if (
-      previous?.output === interaction.output &&
-      current?.authorizationUrl === authorizationUrl
-    ) {
+    if (previous?.output === interaction.output && current?.authorizationUrl === authorizationUrl) {
       return;
     }
     setState({
@@ -2431,7 +2795,10 @@ function createProviderSignInController({
         if (!isActiveFlow(instanceId, loginId)) return;
         login = (yield* runDaemonRpc<AgentLoginResult>("agent.login.status", { loginId })).login;
         if (!isActiveFlow(instanceId, loginId)) return;
-        if (login.phase === "running" && statesByInstanceId.get(instanceId)?.phase !== "verifying") {
+        if (
+          login.phase === "running" &&
+          statesByInstanceId.get(instanceId)?.phase !== "verifying"
+        ) {
           setWaitingState(instanceId, login);
         }
       }
@@ -2489,8 +2856,7 @@ function createProviderSignInController({
             listenersByInstanceId.set(instanceId, listeners);
             return listener;
           }),
-          (listener) =>
-            Effect.sync(() => listenersByInstanceId.get(instanceId)?.delete(listener)),
+          (listener) => Effect.sync(() => listenersByInstanceId.get(instanceId)?.delete(listener)),
         ),
       ),
 
@@ -2756,8 +3122,7 @@ function createProviderInstallController({
             }
             return listener;
           }),
-          (listener) =>
-            Effect.sync(() => listenersByInstanceId.get(instanceId)?.delete(listener)),
+          (listener) => Effect.sync(() => listenersByInstanceId.get(instanceId)?.delete(listener)),
         ),
       ),
 
@@ -2768,9 +3133,7 @@ function createProviderInstallController({
         Effect.flatMap(({ install }) => {
           const mapped = recordInstall(instanceId, install);
           return (
-            isInstallPhaseRunning(install.phase)
-              ? followInstall(instanceId, install)
-              : Effect.void
+            isInstallPhaseRunning(install.phase) ? followInstall(instanceId, install) : Effect.void
           ).pipe(Effect.as(mapped));
         }),
         Effect.mapError((error) => toSetupError(instanceId, "install", error.message)),
@@ -2807,15 +3170,10 @@ export function createKingsCodeRpcSessionLayer(
   return Layer.succeed(
     RpcSessionFactory,
     RpcSessionFactory.of({
-      connect: Effect.fn("kingsCodeAdapter.connect")(function* (
-        connection: PreparedConnection,
-      ) {
+      connect: Effect.fn("kingsCodeAdapter.connect")(function* (connection: PreparedConnection) {
         const daemonClient = clientOverride ?? getKingsCodeDaemonClient();
 
-        const runDaemonRpc = <T>(
-          method: string,
-          params: unknown = {},
-        ): Effect.Effect<T, Error> =>
+        const runDaemonRpc = <T>(method: string, params: unknown = {}): Effect.Effect<T, Error> =>
           Effect.tryPromise({
             try: () => daemonClient.request<T>(method, params),
             catch: (cause) => (cause instanceof Error ? cause : new Error(String(cause))),
@@ -2862,6 +3220,7 @@ export function createKingsCodeRpcSessionLayer(
 
         cachedInfo = info;
         cachedEnvHealth = envHealth;
+        setCachedKingsCodeEnvHealth(envHealth);
         cachedAppSettings = settingsRes.settings;
         cachedServerSettings = yield* decodeStoredUiServerSettings(uiSettingsRes.settings);
         const buildServerConfig = () =>
@@ -2899,6 +3258,7 @@ export function createKingsCodeRpcSessionLayer(
         }).pipe(
           Effect.map((refreshedHealth) => {
             cachedEnvHealth = refreshedHealth;
+            setCachedKingsCodeEnvHealth(refreshedHealth);
           }),
         );
 
@@ -2919,6 +3279,7 @@ export function createKingsCodeRpcSessionLayer(
             (agent) => agent.id === agentId,
           );
           if (configured) return driverForAgent(configured);
+          if (instanceId === "claude-code") return CLAUDE_AGENT_DRIVER;
           const bundled = DRIVER_ACP_AGENTS.find(
             (entry) => defaultInstanceIdForDriver(entry.driver) === instanceId,
           );
@@ -2929,6 +3290,9 @@ export function createKingsCodeRpcSessionLayer(
             (candidate) => candidate.id === agentId,
           );
           if (!agent) return undefined;
+          if (isNativeClaudeCodeAgent(agent)) {
+            return cachedEnvHealth.claude;
+          }
           return cachedEnvHealth.acpAgents.find(
             (candidate) =>
               candidate.command === agent.command ||
@@ -3029,9 +3393,7 @@ export function createKingsCodeRpcSessionLayer(
             const count = gitWatcherRefCounts.get(cwd) ?? 1;
             if (count <= 1) {
               gitWatcherRefCounts.delete(cwd);
-              void daemonClient
-                .request("git.unsubscribe_status", { cwd })
-                .catch(() => undefined);
+              void daemonClient.request("git.unsubscribe_status", { cwd }).catch(() => undefined);
             } else {
               gitWatcherRefCounts.set(cwd, count - 1);
             }
@@ -3039,8 +3401,7 @@ export function createKingsCodeRpcSessionLayer(
         };
 
         const ptyIdByTerminalKey = new Map<string, string>();
-        const terminalKey = (threadId: string, terminalId: string) =>
-          `${threadId}\0${terminalId}`;
+        const terminalKey = (threadId: string, terminalId: string) => `${threadId}\0${terminalId}`;
         const createTerminalAttachOrObserveStream = (
           mode: "attach" | "observe",
           input: TerminalAttachInput | TerminalObserveInput,
@@ -3286,6 +3647,29 @@ export function createKingsCodeRpcSessionLayer(
           }
         };
 
+        const prCacheByCwdBranch = new Map<string, VcsStatusRemoteResult["pr"]>();
+        const fetchPrStatus = async (
+          cwd: string,
+          branch: string | null,
+          forceRefresh: boolean,
+        ): Promise<VcsStatusRemoteResult["pr"]> => {
+          if (!branch) {
+            prCacheByCwdBranch.set(`${cwd}\0`, null);
+            return null;
+          }
+          try {
+            const res = await daemonClient.request<DaemonGitPrStatusResult>("git.pr_status", {
+              cwd,
+              forceRefresh,
+            });
+            const mapped = mapDaemonPrStatus(res.pr);
+            prCacheByCwdBranch.set(`${cwd}\0${branch}`, mapped);
+            return mapped;
+          } catch {
+            return null;
+          }
+        };
+
         const fetchThreadProjection = async (
           threadId: string,
         ): Promise<OrchestrationV2ThreadProjection> => {
@@ -3295,6 +3679,7 @@ export function createKingsCodeRpcSessionLayer(
             turns: res.turns,
             events: [],
             inFlight: { messages: [], pendingApprovals: res.pendingApprovals },
+            projectRootPath: cachedProjectsById.get(res.thread.projectId)?.rootPath,
           });
         };
 
@@ -3344,6 +3729,10 @@ export function createKingsCodeRpcSessionLayer(
           if (input.initialMessage !== undefined) {
             const configValues = configValuesFromSelections(input.modelSelection.options);
             const daemonAttachments = mapChatAttachmentsToDaemon(input.initialMessage.attachments);
+            const contextPayload = buildSendContextPayload(
+              input.initialMessage.text,
+              input.initialMessage.context,
+            );
             await daemonClient.request("turn.send", {
               threadId,
               text: input.initialMessage.text,
@@ -3353,12 +3742,15 @@ export function createKingsCodeRpcSessionLayer(
                 : { messageId: input.initialMessage.messageId }),
               model: input.modelSelection.model,
               ...(configValues.length > 0 ? { configValues } : {}),
-            });
+              ...contextPayload,
+            } satisfies TurnSendParams);
           }
           return { threadId, projection: await fetchThreadProjection(threadId), resumed };
         };
 
-        const dispatchCommand = async (cmd: OrchestrationV2Command): Promise<{ sequence: number }> => {
+        const dispatchCommand = async (
+          cmd: OrchestrationV2Command,
+        ): Promise<{ sequence: number }> => {
           switch (cmd.type) {
             case "thread.create": {
               const created = await daemonClient.request<ThreadCreateResult>("thread.create", {
@@ -3417,6 +3809,7 @@ export function createKingsCodeRpcSessionLayer(
             case "message.dispatch": {
               const configValues = configValuesFromSelections(cmd.modelSelection?.options);
               const daemonAttachments = mapChatAttachmentsToDaemon(cmd.attachments);
+              const contextPayload = buildSendContextPayload(cmd.text, cmd.context);
               await daemonClient.request(daemonMethodForDispatch(cmd), {
                 threadId: cmd.threadId,
                 text: cmd.text,
@@ -3425,6 +3818,7 @@ export function createKingsCodeRpcSessionLayer(
                 messageId: cmd.messageId,
                 ...(cmd.modelSelection?.model ? { model: cmd.modelSelection.model } : {}),
                 ...(configValues.length > 0 ? { configValues } : {}),
+                ...contextPayload,
               } satisfies TurnSendParams);
               return { sequence: 0 };
             }
@@ -3466,8 +3860,44 @@ export function createKingsCodeRpcSessionLayer(
             case "thread.fork":
             case "thread.merge_back":
               throw new Error("Forking threads isn't available in KingsCode yet.");
-            case "checkpoint.rollback":
-              throw new Error("Rolling back checkpoints isn't available in KingsCode yet.");
+            case "checkpoint.rollback": {
+              let targetTurnIndex = parseCheckpointTurnIndex(cmd.checkpointId);
+              if (targetTurnIndex === null) {
+                const projection = await fetchThreadProjection(cmd.threadId);
+                const matched = projection.checkpoints.find((cp) => cp.id === cmd.checkpointId);
+                if (!matched) {
+                  throw new Error(`Checkpoint ${cmd.checkpointId} is unavailable for rollback.`);
+                }
+                targetTurnIndex = matched.appRunOrdinal ?? matched.ordinalWithinScope;
+              }
+              const restoreFiles = cmd.restoreFiles !== false;
+              const result = await daemonClient.request<TurnRollbackResult>("turn.rollback", {
+                threadId: cmd.threadId,
+                targetTurnIndex,
+                restoreFiles,
+                restoreIndex: restoreFiles,
+              } satisfies TurnRollbackParams);
+              if (result.status === "needs_confirmation") {
+                const reason = result.confirmationReason?.trim() || "confirmation required";
+                const detail = result.warning?.trim();
+                const affectedCount = result.affectedPaths.length;
+                const pathsSuffix =
+                  affectedCount > 0
+                    ? ` (${affectedCount} affected path${affectedCount === 1 ? "" : "s"})`
+                    : "";
+                throw new Error(
+                  detail
+                    ? `Rollback requires confirmation (${reason}): ${detail}${pathsSuffix}`
+                    : `Rollback requires confirmation (${reason})${pathsSuffix}.`,
+                );
+              }
+              if (result.headDrifted && result.warning) {
+                console.warn(
+                  `[kingsCodeAdapter] Rollback completed with HEAD drift warning: ${result.warning}`,
+                );
+              }
+              return { sequence: 0 };
+            }
             // On an idle thread these start the message; during a turn they steer it.
             case "queue.resume": {
               await daemonClient.request("turn.queue_start", {
@@ -3505,6 +3935,7 @@ export function createKingsCodeRpcSessionLayer(
               return { sequence: 0 };
             }
             case "queued-run.edit": {
+              const contextPayload = buildSendContextPayload(cmd.text, cmd.context);
               await daemonClient.request("turn.queue_edit", {
                 threadId: cmd.threadId,
                 queuedMessageId: cmd.runId,
@@ -3512,6 +3943,7 @@ export function createKingsCodeRpcSessionLayer(
                 ...(cmd.attachments !== undefined
                   ? { attachments: mapChatAttachmentsToDaemon(cmd.attachments) }
                   : {}),
+                ...contextPayload,
               } satisfies TurnQueueEditParams);
               return { sequence: 0 };
             }
@@ -3655,6 +4087,7 @@ export function createKingsCodeRpcSessionLayer(
                     events: currentEvents,
                     inFlight: currentInFlight,
                     liveDeltas: currentLiveDeltas,
+                    projectRootPath: cachedProjectsById.get(currentThread.projectId)?.rootPath,
                   });
                   Queue.offerUnsafe(queue, {
                     kind: "snapshot",
@@ -3714,8 +4147,44 @@ export function createKingsCodeRpcSessionLayer(
                           costUsd: null,
                           startedAtMs: event.started_at_ms,
                           finishedAtMs: null,
+                          checkpointStatus: null,
+                          checkpointWarning: null,
+                          checkpointFiles: [],
                         });
                       }
+                    } else if (event.kind === "checkpoint_captured") {
+                      currentTurns = currentTurns.map((t) => {
+                        if (t.id !== event.turn_id) return t;
+                        if (event.stage === "pre") {
+                          return {
+                            ...t,
+                            preTurnCommitSha: event.commit_sha ?? t.preTurnCommitSha,
+                            preTurnRef: event.ref_name ?? t.preTurnRef,
+                            checkpointStatus:
+                              event.warning && !event.commit_sha ? "error" : t.checkpointStatus,
+                            checkpointWarning: event.warning ?? t.checkpointWarning,
+                          };
+                        }
+                        return {
+                          ...t,
+                          postTurnCommitSha: event.commit_sha ?? t.postTurnCommitSha,
+                          postTurnRef: event.ref_name ?? t.postTurnRef,
+                          checkpointFiles: event.files,
+                          checkpointStatus: event.commit_sha
+                            ? "captured"
+                            : event.warning
+                              ? "error"
+                              : t.checkpointStatus,
+                          checkpointWarning: event.warning ?? t.checkpointWarning,
+                        };
+                      });
+                    } else if (event.kind === "thread_rolled_back") {
+                      const supersededSet = new Set(event.superseded_turn_ids);
+                      currentTurns = currentTurns.map((t) =>
+                        supersededSet.has(t.id) || t.turnIndex > event.target_turn_index
+                          ? { ...t, status: "superseded" }
+                          : t,
+                      );
                     } else if (
                       event.kind === "turn_completed" ||
                       event.kind === "turn_interrupted" ||
@@ -3735,7 +4204,10 @@ export function createKingsCodeRpcSessionLayer(
                             }
                           : t,
                       );
-                      currentInFlight = { messages: [], pendingApprovals: currentInFlight.pendingApprovals };
+                      currentInFlight = {
+                        messages: [],
+                        pendingApprovals: currentInFlight.pendingApprovals,
+                      };
                       currentLiveDeltas = [];
                     } else if (
                       event.kind === "message_completed" ||
@@ -3981,6 +4453,42 @@ export function createKingsCodeRpcSessionLayer(
                 catch: (cause) => (cause instanceof Error ? cause : new Error(String(cause))),
               });
             }
+            case ORCHESTRATION_V2_WS_METHODS.getTurnDiff: {
+              const input = payload as OrchestrationGetTurnDiffInput;
+              return runDaemonRpc<DaemonGitTurnDiffResult>("git.turn_diff", {
+                threadId: input.threadId,
+                fromTurnIndex: input.fromTurnCount,
+                toTurnIndex: input.toTurnCount,
+                ...(input.ignoreWhitespace !== undefined
+                  ? { ignoreWhitespace: input.ignoreWhitespace }
+                  : {}),
+              }).pipe(
+                Effect.map((res): OrchestrationGetTurnDiffResult => ({
+                  threadId: ThreadId.make(res.threadId),
+                  fromTurnCount: res.fromTurnIndex,
+                  toTurnCount: res.toTurnIndex,
+                  diff: res.diff,
+                })),
+              );
+            }
+            case ORCHESTRATION_V2_WS_METHODS.getFullThreadDiff: {
+              const input = payload as OrchestrationGetFullThreadDiffInput;
+              return runDaemonRpc<DaemonGitTurnDiffResult>("git.turn_diff", {
+                threadId: input.threadId,
+                fromTurnIndex: 0,
+                toTurnIndex: input.toTurnCount,
+                ...(input.ignoreWhitespace !== undefined
+                  ? { ignoreWhitespace: input.ignoreWhitespace }
+                  : {}),
+              }).pipe(
+                Effect.map((res): OrchestrationGetFullThreadDiffResult => ({
+                  threadId: ThreadId.make(res.threadId),
+                  fromTurnCount: 0,
+                  toTurnCount: res.toTurnIndex,
+                  diff: res.diff,
+                })),
+              );
+            }
             case ORCHESTRATION_V2_WS_METHODS.getArchivedShellSnapshot:
               return Effect.all([
                 runDaemonRpc<ProjectListResult>("project.list"),
@@ -4007,11 +4515,9 @@ export function createKingsCodeRpcSessionLayer(
               return runDaemonRpc<ThreadWorktreeOccupantsResult>("thread.worktree_occupants", {
                 worktreePath: input.worktreePath,
               }).pipe(
-                Effect.map(
-                  (res): OrchestrationV2WorktreeThreadIds => ({
-                    threadIds: res.threadIds.map(ThreadId.make),
-                  }),
-                ),
+                Effect.map((res): OrchestrationV2WorktreeThreadIds => ({
+                  threadIds: res.threadIds.map(ThreadId.make),
+                })),
               );
             }
             case ORCHESTRATION_V2_WS_METHODS.launchThread:
@@ -4027,16 +4533,14 @@ export function createKingsCodeRpcSessionLayer(
                   ? { directoryPath: input.directoryPath }
                   : {}),
               }).pipe(
-                Effect.map(
-                  (res): ProjectListEntriesResult => ({
-                    entries: res.entries.map((e) => ({
-                      path: e.path,
-                      kind: e.kind as "file" | "directory",
-                      ignored: e.ignored,
-                    })),
-                    truncated: res.truncated,
-                  }),
-                ),
+                Effect.map((res): ProjectListEntriesResult => ({
+                  entries: res.entries.map((e) => ({
+                    path: e.path,
+                    kind: e.kind as "file" | "directory",
+                    ignored: e.ignored,
+                  })),
+                  truncated: res.truncated,
+                })),
               );
             }
             case WS_METHODS.projectsReadFile: {
@@ -4046,15 +4550,13 @@ export function createKingsCodeRpcSessionLayer(
                 relativePath: input.relativePath,
                 ...(input.allowMissing !== undefined ? { allowMissing: input.allowMissing } : {}),
               }).pipe(
-                Effect.map(
-                  (res): ProjectReadFileResult => ({
-                    relativePath: res.relativePath,
-                    contents: res.contents,
-                    byteLength: res.byteLength,
-                    truncated: res.truncated,
-                    exists: res.exists,
-                  }),
-                ),
+                Effect.map((res): ProjectReadFileResult => ({
+                  relativePath: res.relativePath,
+                  contents: res.contents,
+                  byteLength: res.byteLength,
+                  truncated: res.truncated,
+                  exists: res.exists,
+                })),
               );
             }
             case WS_METHODS.projectsWriteFile: {
@@ -4064,11 +4566,9 @@ export function createKingsCodeRpcSessionLayer(
                 relativePath: input.relativePath,
                 contents: input.contents,
               }).pipe(
-                Effect.map(
-                  (res): ProjectWriteFileResult => ({
-                    relativePath: res.relativePath,
-                  }),
-                ),
+                Effect.map((res): ProjectWriteFileResult => ({
+                  relativePath: res.relativePath,
+                })),
               );
             }
             case WS_METHODS.projectsSearchEntries: {
@@ -4080,16 +4580,14 @@ export function createKingsCodeRpcSessionLayer(
                 ...(input.kind !== undefined ? { kind: input.kind } : {}),
                 ...(input.imageOnly !== undefined ? { imageOnly: input.imageOnly } : {}),
               }).pipe(
-                Effect.map(
-                  (res): ProjectSearchEntriesResult => ({
-                    entries: res.entries.map((e) => ({
-                      path: e.path,
-                      kind: e.kind as "file" | "directory",
-                      ignored: e.ignored,
-                    })),
-                    truncated: res.truncated,
-                  }),
-                ),
+                Effect.map((res): ProjectSearchEntriesResult => ({
+                  entries: res.entries.map((e) => ({
+                    path: e.path,
+                    kind: e.kind as "file" | "directory",
+                    ignored: e.ignored,
+                  })),
+                  truncated: res.truncated,
+                })),
               );
             }
             case WS_METHODS.projectsSearchContents: {
@@ -4105,20 +4603,18 @@ export function createKingsCodeRpcSessionLayer(
                   useRegex: input.useRegex,
                 },
               ).pipe(
-                Effect.map(
-                  (res): ProjectSearchContentsResult => ({
-                    matches: res.matches.map((m) => ({
-                      path: m.path,
-                      lineNumber: m.lineNumber,
-                      lineContent: m.lineContent,
-                      matchRanges: m.matchRanges.map((r) => ({ start: r.start, end: r.end })),
-                    })),
-                    truncated: res.truncated,
-                    ...(res.regexFallbackError !== undefined && res.regexFallbackError !== null
-                      ? { regexFallbackError: res.regexFallbackError }
-                      : {}),
-                  }),
-                ),
+                Effect.map((res): ProjectSearchContentsResult => ({
+                  matches: res.matches.map((m) => ({
+                    path: m.path,
+                    lineNumber: m.lineNumber,
+                    lineContent: m.lineContent,
+                    matchRanges: m.matchRanges.map((r) => ({ start: r.start, end: r.end })),
+                  })),
+                  truncated: res.truncated,
+                  ...(res.regexFallbackError !== undefined && res.regexFallbackError !== null
+                    ? { regexFallbackError: res.regexFallbackError }
+                    : {}),
+                })),
               );
             }
             case WS_METHODS.projectsListIgnoredFiles: {
@@ -4130,12 +4626,10 @@ export function createKingsCodeRpcSessionLayer(
                   ...(input.query !== undefined ? { query: input.query } : {}),
                 },
               ).pipe(
-                Effect.map(
-                  (res): ProjectListIgnoredFilesResult => ({
-                    files: res.files.map((f) => ({ path: f.path, byteLength: f.byteLength })),
-                    truncated: res.truncated,
-                  }),
-                ),
+                Effect.map((res): ProjectListIgnoredFilesResult => ({
+                  files: res.files.map((f) => ({ path: f.path, byteLength: f.byteLength })),
+                  truncated: res.truncated,
+                })),
               );
             }
             case WS_METHODS.filesystemBrowse:
@@ -4157,23 +4651,21 @@ export function createKingsCodeRpcSessionLayer(
               return runDaemonRpc<DaemonWorkspaceGetMetadataResult>("workspace.get_metadata", {
                 paths: [...input.paths],
               }).pipe(
-                Effect.map(
-                  (res): FilesystemGetMetadataResult => ({
-                    entries: res.entries.map((entry) =>
-                      entry === null
-                        ? null
-                        : {
-                            kind: entry.kind as "file" | "directory" | "other",
-                            ...(entry.byteLength !== undefined && entry.byteLength !== null
-                              ? { byteLength: entry.byteLength }
-                              : {}),
-                            ...(entry.mimeType !== undefined && entry.mimeType !== null
-                              ? { mimeType: entry.mimeType }
-                              : {}),
-                          },
-                    ),
-                  }),
-                ),
+                Effect.map((res): FilesystemGetMetadataResult => ({
+                  entries: res.entries.map((entry) =>
+                    entry === null
+                      ? null
+                      : {
+                          kind: entry.kind as "file" | "directory" | "other",
+                          ...(entry.byteLength !== undefined && entry.byteLength !== null
+                            ? { byteLength: entry.byteLength }
+                            : {}),
+                          ...(entry.mimeType !== undefined && entry.mimeType !== null
+                            ? { mimeType: entry.mimeType }
+                            : {}),
+                        },
+                  ),
+                })),
               );
             }
             case WS_METHODS.vcsListRefs: {
@@ -4191,30 +4683,78 @@ export function createKingsCodeRpcSessionLayer(
             }
             case WS_METHODS.vcsRefreshStatus: {
               const input = payload as VcsStatusInput & { readonly localOnly?: boolean };
-              return runDaemonRpc<DaemonGitStatusResult>("git.status", { cwd: input.cwd }).pipe(
-                Effect.map(mapDaemonGitStatusToRefreshResult),
-              );
+              return Effect.tryPromise({
+                try: async () => {
+                  const st = await daemonClient.request<DaemonGitStatusResult>("git.status", {
+                    cwd: input.cwd,
+                  });
+                  const cachedPr =
+                    prCacheByCwdBranch.get(`${input.cwd}\0${st.refName ?? ""}`) ?? null;
+                  const pr =
+                    !input.localOnly && st.isRepo && st.refName
+                      ? await fetchPrStatus(input.cwd, st.refName, true)
+                      : cachedPr;
+                  return {
+                    ...mapDaemonGitStatusToRefreshResult(st),
+                    pr,
+                  };
+                },
+                catch: (cause) => (cause instanceof Error ? cause : new Error(String(cause))),
+              });
             }
             case WS_METHODS.subscribeVcsStatus: {
               const input = payload as VcsStatusSubscriptionInput;
               return Stream.callback<VcsStatusStreamEvent, Error>((queue) =>
                 Effect.acquireRelease(
-                  Effect.sync(() =>
-                    subscribeGitStatusTopic(
+                  Effect.sync(() => {
+                    let active = true;
+                    let latestStatus: DaemonGitStatusResult | null = null;
+                    let lastQueriedBranch: string | null | undefined = undefined;
+                    const unsubscribeTopic = subscribeGitStatusTopic(
                       input.cwd,
                       (st) => {
+                        latestStatus = st;
+                        const branch = st.isRepo ? st.refName : null;
+                        const cachedPr =
+                          branch !== null
+                            ? (prCacheByCwdBranch.get(`${input.cwd}\0${branch}`) ?? null)
+                            : null;
                         Queue.offerUnsafe(queue, {
                           _tag: "snapshot",
                           local: mapDaemonGitStatusToLocal(st),
-                          remote: mapDaemonGitStatusToRemote(st),
+                          remote: {
+                            ...mapDaemonGitStatusToRemote(st),
+                            pr: cachedPr,
+                          },
                         });
+                        if (input.includeRemote !== false && branch !== lastQueriedBranch) {
+                          lastQueriedBranch = branch;
+                          if (branch !== null) {
+                            void fetchPrStatus(input.cwd, branch, false).then((pr) => {
+                              if (!active || !latestStatus || latestStatus.refName !== branch) {
+                                return;
+                              }
+                              Queue.offerUnsafe(queue, {
+                                _tag: "remoteUpdated",
+                                remote: {
+                                  ...mapDaemonGitStatusToRemote(latestStatus),
+                                  pr,
+                                },
+                              });
+                            });
+                          }
+                        }
                       },
                       (err) => {
                         Queue.failCauseUnsafe(queue, Cause.fail(err));
                       },
-                    ),
-                  ),
-                  (unsubscribe) => Effect.sync(unsubscribe),
+                    );
+                    return () => {
+                      active = false;
+                      unsubscribeTopic();
+                    };
+                  }),
+                  (cleanup) => Effect.sync(cleanup),
                 ),
               );
             }
@@ -4253,13 +4793,11 @@ export function createKingsCodeRpcSessionLayer(
             case WS_METHODS.vcsPull: {
               const input = payload as VcsPullInput;
               return runDaemonRpc<DaemonGitPullResult>("git.pull", { cwd: input.cwd }).pipe(
-                Effect.map(
-                  (res): VcsPullResult => ({
-                    status: res.status as VcsPullResult["status"],
-                    refName: res.refName,
-                    upstreamRef: res.upstreamRef,
-                  }),
-                ),
+                Effect.map((res): VcsPullResult => ({
+                  status: res.status as VcsPullResult["status"],
+                  refName: res.refName,
+                  upstreamRef: res.upstreamRef,
+                })),
               );
             }
             case WS_METHODS.vcsCreateRef: {
@@ -4269,11 +4807,9 @@ export function createKingsCodeRpcSessionLayer(
                 refName: input.refName,
                 ...(input.switchRef !== undefined ? { switchRef: input.switchRef } : {}),
               }).pipe(
-                Effect.map(
-                  (res): VcsCreateRefResult => ({
-                    refName: res.refName,
-                  }),
-                ),
+                Effect.map((res): VcsCreateRefResult => ({
+                  refName: res.refName,
+                })),
               );
             }
             case WS_METHODS.vcsSwitchRef: {
@@ -4282,11 +4818,9 @@ export function createKingsCodeRpcSessionLayer(
                 cwd: input.cwd,
                 refName: input.refName,
               }).pipe(
-                Effect.map(
-                  (res): VcsSwitchRefResult => ({
-                    refName: res.refName,
-                  }),
-                ),
+                Effect.map((res): VcsSwitchRefResult => ({
+                  refName: res.refName,
+                })),
               );
             }
             case WS_METHODS.vcsInit: {
@@ -4305,14 +4839,12 @@ export function createKingsCodeRpcSessionLayer(
                 ...(input.baseRefName !== undefined ? { baseRefName: input.baseRefName } : {}),
                 ...(input.path !== null && input.path !== undefined ? { path: input.path } : {}),
               }).pipe(
-                Effect.map(
-                  (res): VcsCreateWorktreeResult => ({
-                    worktree: {
-                      path: res.path,
-                      refName: res.refName,
-                    },
-                  }),
-                ),
+                Effect.map((res): VcsCreateWorktreeResult => ({
+                  worktree: {
+                    path: res.path,
+                    refName: res.refName,
+                  },
+                })),
               );
             }
             case WS_METHODS.vcsRemoveWorktree: {
@@ -4328,11 +4860,9 @@ export function createKingsCodeRpcSessionLayer(
               return runDaemonRpc<DaemonWorktreeSetupCancelResult>("worktree.setup_cancel", {
                 threadId: input.threadId,
               }).pipe(
-                Effect.map(
-                  (res): WorktreeSetupCancelResult => ({
-                    cancelled: res.cancelled,
-                  }),
-                ),
+                Effect.map((res): WorktreeSetupCancelResult => ({
+                  cancelled: res.cancelled,
+                })),
               );
             }
             case WS_METHODS.subscribeWorktreeSetup: {
@@ -4347,7 +4877,9 @@ export function createKingsCodeRpcSessionLayer(
                         if (active) {
                           Queue.offerUnsafe(
                             queue,
-                            ev === null ? null : mapDaemonWorktreeSetupSnapshot(ev as DaemonWorktreeSetupSnapshot),
+                            ev === null
+                              ? null
+                              : mapDaemonWorktreeSetupSnapshot(ev as DaemonWorktreeSetupSnapshot),
                           );
                         }
                       },
@@ -4519,36 +5051,32 @@ export function createKingsCodeRpcSessionLayer(
                     }
                   : {}),
               }).pipe(
-                Effect.map(
-                  (res): ReviewDiffPreviewResult => ({
-                    cwd: res.cwd,
-                    generatedAt: utcFromMs(res.generatedAtMs),
-                    sources: res.sources.map(
-                      (s): ReviewDiffPreviewSource => ({
-                        id: s.id,
-                        kind: s.kind as ReviewDiffPreviewSourceKind,
-                        title: s.title,
-                        ...(s.commitSubject ? { commitSubject: s.commitSubject } : {}),
-                        baseRef: s.baseRef,
-                        headRef: s.headRef,
-                        ...(s.mergeBase
-                          ? { mergeBase: s.mergeBase as ReviewDiffPreviewSource["mergeBase"] }
-                          : {}),
-                        diff: s.diff,
-                        diffHash: s.diffHash,
-                        truncated: s.truncated,
-                        ...(s.patchesDeferred ? { patchesDeferred: true } : {}),
-                        files: s.files.map((f) => ({
-                          path: f.path,
-                          previousPath: f.previousPath,
-                          changeType: f.changeType as ReviewDiffChangeType,
-                          additions: f.additions,
-                          deletions: f.deletions,
-                        })),
-                      }),
-                    ),
-                  }),
-                ),
+                Effect.map((res): ReviewDiffPreviewResult => ({
+                  cwd: res.cwd,
+                  generatedAt: utcFromMs(res.generatedAtMs),
+                  sources: res.sources.map((s): ReviewDiffPreviewSource => ({
+                    id: s.id,
+                    kind: s.kind as ReviewDiffPreviewSourceKind,
+                    title: s.title,
+                    ...(s.commitSubject ? { commitSubject: s.commitSubject } : {}),
+                    baseRef: s.baseRef,
+                    headRef: s.headRef,
+                    ...(s.mergeBase
+                      ? { mergeBase: s.mergeBase as ReviewDiffPreviewSource["mergeBase"] }
+                      : {}),
+                    diff: s.diff,
+                    diffHash: s.diffHash,
+                    truncated: s.truncated,
+                    ...(s.patchesDeferred ? { patchesDeferred: true } : {}),
+                    files: s.files.map((f) => ({
+                      path: f.path,
+                      previousPath: f.previousPath,
+                      changeType: f.changeType as ReviewDiffChangeType,
+                      additions: f.additions,
+                      deletions: f.deletions,
+                    })),
+                  })),
+                })),
               );
             }
             case WS_METHODS.reviewGetDiffFileContents: {
@@ -4562,12 +5090,10 @@ export function createKingsCodeRpcSessionLayer(
                 oldPath: input.oldPath,
                 newPath: input.newPath,
               }).pipe(
-                Effect.map(
-                  (res): ReviewDiffFileContentsResult => ({
-                    oldContents: res.oldContents,
-                    newContents: res.newContents,
-                  }),
-                ),
+                Effect.map((res): ReviewDiffFileContentsResult => ({
+                  oldContents: res.oldContents,
+                  newContents: res.newContents,
+                })),
               );
             }
             case WS_METHODS.reviewGetBranchCommits: {
@@ -4576,12 +5102,10 @@ export function createKingsCodeRpcSessionLayer(
                 cwd: input.cwd,
                 ...(input.baseRef !== undefined ? { baseRef: input.baseRef } : {}),
               }).pipe(
-                Effect.map(
-                  (res): ReviewBranchCommitsResult => ({
-                    commits: res.commits,
-                    truncated: res.truncated,
-                  }),
-                ),
+                Effect.map((res): ReviewBranchCommitsResult => ({
+                  commits: res.commits,
+                  truncated: res.truncated,
+                })),
               );
             }
             case WS_METHODS.subscribeTerminalMetadata: {
@@ -4656,10 +5180,7 @@ export function createKingsCodeRpcSessionLayer(
               }).pipe(
                 Effect.tap((snap) =>
                   Effect.sync(() => {
-                    ptyIdByTerminalKey.set(
-                      terminalKey(snap.threadId, snap.terminalId),
-                      snap.ptyId,
-                    );
+                    ptyIdByTerminalKey.set(terminalKey(snap.threadId, snap.terminalId), snap.ptyId);
                   }),
                 ),
                 Effect.map(mapDaemonPtySnapshot),
@@ -4790,13 +5311,11 @@ export function createKingsCodeRpcSessionLayer(
                 mimeType: input.mimeType,
                 sizeBytes: input.sizeBytes,
               }).pipe(
-                Effect.map(
-                  (res): AttachmentCreateUploadUrlResult => ({
-                    attachmentId: res.attachmentId,
-                    relativeUrl: res.relativeUrl as AttachmentCreateUploadUrlResult["relativeUrl"],
-                    expiresAt: res.expiresAtMs,
-                  }),
-                ),
+                Effect.map((res): AttachmentCreateUploadUrlResult => ({
+                  attachmentId: res.attachmentId,
+                  relativeUrl: res.relativeUrl as AttachmentCreateUploadUrlResult["relativeUrl"],
+                  expiresAt: res.expiresAtMs,
+                })),
               );
             }
             case WS_METHODS.attachmentsDelete: {
@@ -4901,7 +5420,9 @@ export function createKingsCodeRpcSessionLayer(
               }
 
               return Effect.fail(
-                new Error("Loading external or tool-output assets isn't available in KingsCode yet."),
+                new Error(
+                  "Loading external or tool-output assets isn't available in KingsCode yet.",
+                ),
               );
             }
             default:

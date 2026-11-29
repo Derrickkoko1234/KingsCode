@@ -70,6 +70,8 @@ export const WIRED_RPC_METHODS: ReadonlySet<string> = new Set<string>([
   WS_METHODS.shellOpenInEditor,
   ORCHESTRATION_V2_WS_METHODS.dispatchCommand,
   ORCHESTRATION_V2_WS_METHODS.getThreadProjection,
+  ORCHESTRATION_V2_WS_METHODS.getTurnDiff,
+  ORCHESTRATION_V2_WS_METHODS.getFullThreadDiff,
   ORCHESTRATION_V2_WS_METHODS.getArchivedShellSnapshot,
   ORCHESTRATION_V2_WS_METHODS.getWorktreeThreadIds,
   ORCHESTRATION_V2_WS_METHODS.launchThread,
@@ -127,7 +129,10 @@ export const EMPTY_RPC_VALUES: ReadonlyMap<string, unknown> = new Map<string, un
   ],
 
   // Threads
-  [ORCHESTRATION_V2_WS_METHODS.getThreadTitles, {} satisfies typeof OrchestrationV2ThreadTitles.Type],
+  [
+    ORCHESTRATION_V2_WS_METHODS.getThreadTitles,
+    {} satisfies typeof OrchestrationV2ThreadTitles.Type,
+  ],
   [
     ORCHESTRATION_V2_WS_METHODS.getOlderSettledThreads,
     {
@@ -191,7 +196,12 @@ export const EMPTY_RPC_VALUES: ReadonlyMap<string, unknown> = new Map<string, un
   [WS_METHODS.pullRequestsListStats, { stats: [] } satisfies PullRequestListStatsResult],
   [
     WS_METHODS.pullRequestsFilterOptions,
-    { labels: [], authors: [], references: [], truncated: false } satisfies PullRequestFilterOptions,
+    {
+      labels: [],
+      authors: [],
+      references: [],
+      truncated: false,
+    } satisfies PullRequestFilterOptions,
   ],
   [WS_METHODS.pullRequestsLinkedThreads, { threads: [] } satisfies PullRequestLinkedThreadsResult],
   [WS_METHODS.pullRequestsStack, null],
@@ -275,8 +285,6 @@ export const UNAVAILABLE_RPC_FEATURES: ReadonlyMap<string, string> = new Map<str
   [WS_METHODS.mcpAppsUpdateModelContext, "Sharing MCP app context with the agent"],
 
   // Threads
-  [ORCHESTRATION_V2_WS_METHODS.getTurnDiff, "Viewing a turn's changes"],
-  [ORCHESTRATION_V2_WS_METHODS.getFullThreadDiff, "Viewing a thread's changes"],
   [ORCHESTRATION_V2_WS_METHODS.searchThreads, "Searching thread messages"],
   [ORCHESTRATION_V2_WS_METHODS.searchThread, "Searching within a thread"],
   [ORCHESTRATION_V2_WS_METHODS.searchThreadStream, "Searching within a thread"],
@@ -467,9 +475,7 @@ export function answerUnsupportedRpc(
   const isStream = isStreamMethod(method);
   if (EMPTY_RPC_VALUES.has(method)) {
     const value = EMPTY_RPC_VALUES.get(method);
-    return isStream
-      ? Stream.concat(Stream.succeed(value), Stream.never)
-      : Effect.succeed(value);
+    return isStream ? Stream.concat(Stream.succeed(value), Stream.never) : Effect.succeed(value);
   }
   const feature = UNAVAILABLE_RPC_FEATURES.get(method);
   if (isStream && feature === undefined) return Stream.never;

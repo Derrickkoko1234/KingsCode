@@ -1,10 +1,10 @@
 //! Agent manager routing thread turns, approvals, interrupts, and shutdown
 //! across active Session Actors, plus agent probing and sign-in.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use kingscode_core::queue::NewQueuedMessage;
@@ -12,28 +12,40 @@ use kingscode_core::{ApprovalResolution, CoreError, CoreStore};
 use kingscode_env::EnvResolver;
 use kingscode_protocol::{
     AcpAgentConfig, AgentConfigValue, AgentInstall, AgentLogin, AgentProbe, ApprovalDecision,
-    AttachmentRef, DurableEvent, Thread, ThreadStatus, Turn, TurnFollowUpResult,
+    AttachmentRef, DurableEvent, ProviderKind, Thread, ThreadStatus, Turn, TurnFollowUpResult,
 };
 use parking_lot::Mutex;
 use tokio::sync::{RwLock, mpsc, oneshot, watch};
 use tracing::warn;
 use uuid::Uuid;
 
-use crate::AgentError;
 use crate::acp::{
     AcpLaunchConfig, SessionCommand, TurnEndedHook, TurnOutcome, spawn_acp_session_actor,
+};
+use crate::claude::{
+    ClaudeLaunchConfig, logout_claude_until_cancelled, probe_claude_until_cancelled,
+    spawn_claude_session_actor,
 };
 use crate::install::{InstallEffects, InstallManager};
 use crate::login::{LoginLaunch, LoginManager};
 use crate::probe::{ProbeCache, logout_until_cancelled, probe_until_cancelled};
+use crate::{AgentError, TurnCheckpointHook, record_pre_checkpoint};
 
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// A live Session Actor and what it supports.
+#[derive(Clone)]
+struct SessionHandle {
+    tx: mpsc::Sender<SessionCommand>,
+    /// True for native Claude Code, which accepts user input while a turn runs.
+    supports_mid_turn_input: bool,
+}
 
 /// Coordinates per-thread agent Session Actors, approvals, and bounded shutdown.
 pub struct AgentManager {
     store: CoreStore,
     env_resolver: Arc<EnvResolver>,
-    sessions: Mutex<HashMap<String, mpsc::Sender<SessionCommand>>>,
+    sessions: Mutex<HashMap<String, SessionHandle>>,
     agent_overrides: Mutex<HashMap<String, (String, Vec<String>)>>,
     shutting_down: AtomicBool,
     active_turns: Arc<AtomicUsize>,
@@ -49,6 +61,30 @@ pub struct AgentManager {
     turn_ended_tx: mpsc::UnboundedSender<(String, TurnOutcome)>,
     /// Per thread, the queued message a steer interrupted the active turn to start.
     pending_steers: Mutex<HashMap<String, String>>,
+    /// Snapshots the workspace before and after each turn; set once by the daemon.
+    checkpoint_hook: OnceLock<Arc<dyn TurnCheckpointHook>>,
+    /// Threads with a rollback in progress; no turn may start on them meanwhile.
+    rolling_back_threads: Arc<Mutex<HashSet<String>>>,
+}
+
+/// Marks a thread as rolling back until dropped; see [`AgentManager::begin_rollback`].
+pub struct RollbackGuard {
+    rolling_back_threads: Arc<Mutex<HashSet<String>>>,
+    thread_id: String,
+}
+
+impl Drop for RollbackGuard {
+    fn drop(&mut self) {
+        self.rolling_back_threads.lock().remove(&self.thread_id);
+    }
+}
+
+/// Result of offering a steering message to a running turn.
+enum SteerAttempt {
+    Delivered(Box<TurnFollowUpResult>),
+    /// The actor did not take it (the turn just ended, or stdin failed); the message comes
+    /// back so it can be started or queued instead of lost.
+    Rejected(NewQueuedMessage),
 }
 
 /// An empty working directory for a probe or sign-out, removed on drop.
@@ -96,6 +132,8 @@ impl AgentManager {
             short_sessions: RwLock::new(()),
             turn_ended_tx,
             pending_steers: Mutex::new(HashMap::new()),
+            checkpoint_hook: OnceLock::new(),
+            rolling_back_threads: Arc::new(Mutex::new(HashSet::new())),
         });
         // Runs apart from the actors so a finished turn can start the next one without an
         // actor waiting on itself; holds only a weak reference so the manager can drop.
@@ -111,11 +149,44 @@ impl AgentManager {
         manager
     }
 
+    /// Installs the hook that checkpoints the workspace around every turn. Only the first hook
+    /// set is kept; turns started earlier run without checkpoints.
+    pub fn with_checkpoint_hook(self: Arc<Self>, hook: Arc<dyn TurnCheckpointHook>) -> Arc<Self> {
+        if self.checkpoint_hook.set(hook).is_err() {
+            warn!("checkpoint hook already set; keeping the first one");
+        }
+        self
+    }
+
     /// Registers an explicit command/args override for a `provider_agent_id` (useful for
     /// deterministic integration tests and custom binaries).
     pub fn set_agent_override(&self, agent_id: &str, command: String, args: Vec<String>) {
         let mut guard = self.agent_overrides.lock();
         guard.insert(agent_id.to_string(), (command, args));
+    }
+
+    /// Marks `thread_id` as rolling back until the returned guard drops. While it is held,
+    /// `send_turn`, `queue_message`, `steer`, `start_queued` and another `begin_rollback` on
+    /// the thread fail with [`AgentError::ThreadBusy`].
+    ///
+    /// # Errors
+    /// [`AgentError::ThreadBusy`] when a rollback of the thread is already in progress.
+    pub fn begin_rollback(&self, thread_id: &str) -> Result<RollbackGuard, AgentError> {
+        if !self
+            .rolling_back_threads
+            .lock()
+            .insert(thread_id.to_string())
+        {
+            return Err(AgentError::ThreadBusy);
+        }
+        Ok(RollbackGuard {
+            rolling_back_threads: Arc::clone(&self.rolling_back_threads),
+            thread_id: thread_id.to_string(),
+        })
+    }
+
+    fn is_rolling_back(&self, thread_id: &str) -> bool {
+        self.rolling_back_threads.lock().contains(thread_id)
     }
 
     /// Returns the count of currently running turns across all threads.
@@ -124,7 +195,23 @@ impl AgentManager {
     }
 
     async fn resolve_acp_agent(&self, agent_id: &str) -> Result<AcpAgentConfig, AgentError> {
-        if let Some((command, args)) = self.agent_overrides.lock().get(agent_id).cloned() {
+        let settings = match self.store.get_settings().await {
+            Ok(s) => s,
+            Err(err) => return Err(AgentError::Core(err)),
+        };
+
+        let override_opt = self.agent_overrides.lock().get(agent_id).cloned();
+        if let Some((command, args)) = override_opt {
+            // An override replaces only the command; the configured adapter still applies.
+            let provider = match settings
+                .acp_agents
+                .iter()
+                .find(|agent| agent.id == agent_id)
+            {
+                Some(agent) => agent.provider,
+                None if agent_id == "claude-code" => ProviderKind::ClaudeCode,
+                None => ProviderKind::Acp,
+            };
             return Ok(AcpAgentConfig {
                 id: agent_id.to_string(),
                 display_name: agent_id.to_string(),
@@ -132,13 +219,9 @@ impl AgentManager {
                 args,
                 default_model: None,
                 enabled: true,
+                provider,
             });
         }
-
-        let settings = match self.store.get_settings().await {
-            Ok(s) => s,
-            Err(err) => return Err(AgentError::Core(err)),
-        };
 
         let found: Option<AcpAgentConfig> = settings
             .acp_agents
@@ -183,14 +266,16 @@ impl AgentManager {
             Err(err) => return Err(err),
         };
         let generation = self.probe_cache.generation(agent_id);
-        let probe = probe_until_cancelled(
-            &agent,
-            &self.env_resolver.current_env(),
-            &self.store,
-            &scratch.0,
-            self.cancel_short_sessions.subscribe(),
-        )
-        .await;
+        let env = self.env_resolver.current_env();
+        let cancel = self.cancel_short_sessions.subscribe();
+        let probe = match agent.provider {
+            ProviderKind::ClaudeCode => {
+                probe_claude_until_cancelled(&agent, &env, &self.store, &scratch.0, cancel).await
+            }
+            ProviderKind::Acp => {
+                probe_until_cancelled(&agent, &env, &self.store, &scratch.0, cancel).await
+            }
+        };
         if probe.error.is_none() {
             self.probe_cache.store_if_current(generation, &probe);
         }
@@ -293,14 +378,16 @@ impl AgentManager {
                 Ok(dir) => dir,
                 Err(err) => return Err(err),
             };
-            let outcome = logout_until_cancelled(
-                &agent,
-                &self.env_resolver.current_env(),
-                &self.store,
-                &scratch.0,
-                self.cancel_short_sessions.subscribe(),
-            )
-            .await;
+            let env = self.env_resolver.current_env();
+            let cancel = self.cancel_short_sessions.subscribe();
+            let outcome = match agent.provider {
+                ProviderKind::ClaudeCode => {
+                    logout_claude_until_cancelled(&agent, &env, &scratch.0, cancel).await
+                }
+                ProviderKind::Acp => {
+                    logout_until_cancelled(&agent, &env, &self.store, &scratch.0, cancel).await
+                }
+            };
             // Even a failed sign-out may have changed the account.
             self.probe_cache.invalidate(agent_id);
             if let Err(err) = outcome {
@@ -404,6 +491,12 @@ impl AgentManager {
     }
 
     /// Starts a new prompt turn on `thread_id`.
+    ///
+    /// `text` is what the user sees; `provider_text` (when given) is what the agent receives
+    /// instead, for example with inline diff comments expanded. A pending rollback note is
+    /// prepended to the agent prompt only, and a pending session fork restarts a Claude Code
+    /// session with `--resume <id> --fork-session`.
+    #[allow(clippy::too_many_arguments)]
     pub async fn send_turn(
         &self,
         thread_id: &str,
@@ -412,9 +505,14 @@ impl AgentManager {
         model: Option<String>,
         config_values: Vec<AgentConfigValue>,
         message_id: Option<String>,
+        provider_text: Option<String>,
+        context_json: Option<serde_json::Value>,
     ) -> Result<Turn, AgentError> {
         if self.shutting_down.load(Ordering::SeqCst) {
             return Err(AgentError::ShuttingDown);
+        }
+        if self.is_rolling_back(thread_id) {
+            return Err(AgentError::ThreadBusy);
         }
 
         let thread = match self.store.get_thread(thread_id).await {
@@ -510,6 +608,7 @@ impl AgentManager {
                     message_id: user_message_id(message_id),
                     text: text.clone(),
                     attachments: resolved_attachments.clone(),
+                    context_json,
                 },
             )
             .await
@@ -517,19 +616,52 @@ impl AgentManager {
             return Err(AgentError::Core(err));
         }
 
-        let existing_tx = self.sessions.lock().get(thread_id).cloned();
+        let (rollback_note, fork_session) =
+            match self.store.take_thread_rollback_state(thread_id).await {
+                Ok(state) => state,
+                Err(err) => {
+                    warn!(error = %err, "failed to read pending rollback state");
+                    (None, false)
+                }
+            };
+        let mut prompt_text = match provider_text {
+            Some(provider_text) if !provider_text.trim().is_empty() => provider_text,
+            _ => text,
+        };
+        if let Some(note) = rollback_note {
+            prompt_text = format!("[System note: {note}]\n\n{prompt_text}");
+        }
+        let is_claude = thread.provider == ProviderKind::ClaudeCode
+            || agent.provider == ProviderKind::ClaudeCode;
+        let fork_session = fork_session && is_claude;
+        if fork_session {
+            // The fork only applies when the CLI is (re)started with `--resume`.
+            self.evict_session(thread_id).await;
+        }
+
+        let pre_commit_sha = record_pre_checkpoint(
+            &self.store,
+            self.checkpoint_hook.get(),
+            thread_id,
+            &turn.id,
+            cwd.clone(),
+        )
+        .await;
+
+        let existing = self.sessions.lock().get(thread_id).cloned();
         let mut cmd_opt = Some(SessionCommand::SendPrompt {
             turn_id: turn.id.clone(),
-            text,
+            text: prompt_text,
             attachments: resolved_attachments,
             model,
             config_values,
+            pre_commit_sha,
         });
 
-        if let Some(tx) = existing_tx
+        if let Some(handle) = existing
             && let Some(cmd) = cmd_opt.take()
         {
-            match tx.send(cmd).await {
+            match handle.tx.send(cmd).await {
                 Ok(()) => return Ok(turn),
                 Err(send_err) => {
                     cmd_opt = Some(send_err.0);
@@ -537,31 +669,62 @@ impl AgentManager {
             }
         }
 
-        let launch_cfg = AcpLaunchConfig {
-            thread_id: thread_id.to_string(),
-            provider_agent_id: thread.provider_agent_id,
-            existing_session_id: thread.provider_session_id,
-            cwd,
-            command: agent.command,
-            args: agent.args,
-            env: self.env_resolver.current_env(),
-        };
-
         let turn_ended_tx = self.turn_ended_tx.clone();
         let turn_ended_hook: TurnEndedHook = Arc::new(move |ended_thread_id, outcome| {
             // Fails only once the manager is gone, when there is no queue to drain.
             let _ = turn_ended_tx.send((ended_thread_id, outcome));
         });
-        let tx = spawn_acp_session_actor(
-            launch_cfg,
-            self.store.clone(),
-            Arc::clone(&self.active_turns),
-            self.active_turns_hook.clone(),
-            Some(turn_ended_hook),
-        );
+        let checkpoint_hook = self.checkpoint_hook.get().cloned();
+        let handle = if is_claude {
+            let tx = spawn_claude_session_actor(
+                ClaudeLaunchConfig {
+                    thread_id: thread_id.to_string(),
+                    provider_agent_id: thread.provider_agent_id,
+                    existing_session_id: thread.provider_session_id,
+                    fork_session,
+                    model: thread.model,
+                    effort: None,
+                    cwd,
+                    command: agent.command,
+                    extra_args: agent.args,
+                    env: self.env_resolver.current_env(),
+                },
+                self.store.clone(),
+                Arc::clone(&self.active_turns),
+                self.active_turns_hook.clone(),
+                Some(turn_ended_hook),
+                checkpoint_hook,
+            );
+            SessionHandle {
+                tx,
+                supports_mid_turn_input: true,
+            }
+        } else {
+            let tx = spawn_acp_session_actor(
+                AcpLaunchConfig {
+                    thread_id: thread_id.to_string(),
+                    provider_agent_id: thread.provider_agent_id,
+                    existing_session_id: thread.provider_session_id,
+                    cwd,
+                    command: agent.command,
+                    args: agent.args,
+                    env: self.env_resolver.current_env(),
+                },
+                self.store.clone(),
+                Arc::clone(&self.active_turns),
+                self.active_turns_hook.clone(),
+                Some(turn_ended_hook),
+                checkpoint_hook,
+            );
+            SessionHandle {
+                tx,
+                supports_mid_turn_input: false,
+            }
+        };
+        let tx = handle.tx.clone();
         {
             let mut guard = self.sessions.lock();
-            guard.insert(thread_id.to_string(), tx.clone());
+            guard.insert(thread_id.to_string(), handle);
         }
 
         let Some(cmd_to_send) = cmd_opt else {
@@ -610,6 +773,9 @@ impl AgentManager {
         thread_id: &str,
         message: NewQueuedMessage,
     ) -> Result<TurnFollowUpResult, AgentError> {
+        if self.is_rolling_back(thread_id) {
+            return Err(AgentError::ThreadBusy);
+        }
         let thread = match self.store.get_thread(thread_id).await {
             Ok(t) => t,
             Err(err) => return Err(AgentError::Core(err)),
@@ -626,20 +792,47 @@ impl AgentManager {
         self.enqueue(thread_id, message, false).await
     }
 
-    /// Redirects the active turn. ACP agents can't take input mid-turn, so the message goes to
-    /// the front of the queue, the active turn is interrupted, and the message starts as soon as
-    /// the interruption lands. With no active turn, the message simply starts.
+    /// Redirects the active turn. Native Claude Code takes the message straight into the running
+    /// turn. ACP agents can't take input mid-turn (nor can a turn waiting on an approval), so
+    /// the message goes to the front of the queue, the active turn is interrupted, and the
+    /// message starts as soon as the interruption lands. With no active turn, the message
+    /// simply starts. If the running turn ends before Claude Code takes the message, it falls
+    /// back to those paths, so the message is never dropped.
     pub async fn steer(
         &self,
         thread_id: &str,
-        message: NewQueuedMessage,
+        mut message: NewQueuedMessage,
     ) -> Result<TurnFollowUpResult, AgentError> {
+        if self.is_rolling_back(thread_id) {
+            return Err(AgentError::ThreadBusy);
+        }
         let thread = match self.store.get_thread(thread_id).await {
             Ok(t) => t,
             Err(err) => return Err(AgentError::Core(err)),
         };
         if !is_thread_busy(&thread) {
             return self.start_message_now(thread_id, message).await;
+        }
+        let live = self.sessions.lock().get(thread_id).cloned();
+        if thread.status == ThreadStatus::Running
+            && let Some(handle) = live.filter(|handle| handle.supports_mid_turn_input)
+            && let Some(turn_id) = thread.latest_turn_id.clone()
+        {
+            match self
+                .steer_into_running_turn(thread_id, &turn_id, handle.tx, message)
+                .await
+            {
+                Ok(SteerAttempt::Delivered(result)) => return Ok(*result),
+                Ok(SteerAttempt::Rejected(returned)) => message = returned,
+                Err(err) => return Err(err),
+            }
+            let thread = match self.store.get_thread(thread_id).await {
+                Ok(t) => t,
+                Err(err) => return Err(AgentError::Core(err)),
+            };
+            if !is_thread_busy(&thread) {
+                return self.start_message_now(thread_id, message).await;
+            }
         }
         let result = match self.enqueue(thread_id, message, true).await {
             Ok(result) => result,
@@ -651,6 +844,58 @@ impl AgentManager {
         Ok(result)
     }
 
+    /// Offers the steering message to the actor as mid-turn input. The actor records it as a
+    /// user message of the running turn only once Claude Code has received it; otherwise the
+    /// message comes back as [`SteerAttempt::Rejected`].
+    async fn steer_into_running_turn(
+        &self,
+        thread_id: &str,
+        turn_id: &str,
+        tx: mpsc::Sender<SessionCommand>,
+        mut message: NewQueuedMessage,
+    ) -> Result<SteerAttempt, AgentError> {
+        message.attachments = match self
+            .resolve_attachments(thread_id, message.attachments)
+            .await
+        {
+            Ok(list) => list,
+            Err(err) => return Err(err),
+        };
+        let text = match message.provider_text {
+            Some(ref provider_text) if !provider_text.trim().is_empty() => provider_text.clone(),
+            _ => message.text.clone(),
+        };
+        let user_message = DurableEvent::UserMessage {
+            thread_id: thread_id.to_string(),
+            turn_id: turn_id.to_string(),
+            message_id: user_message_id(message.message_id.clone()),
+            text: message.text.clone(),
+            attachments: message.attachments.clone(),
+            context_json: message.context_json.clone(),
+        };
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let command = SessionCommand::MidTurnInput {
+            text,
+            attachments: message.attachments.clone(),
+            user_message: Box::new(user_message),
+            reply: reply_tx,
+        };
+        if tx.send(command).await.is_err() {
+            return Ok(SteerAttempt::Rejected(message));
+        }
+        match reply_rx.await {
+            Ok(true) => {}
+            Ok(false) | Err(_) => return Ok(SteerAttempt::Rejected(message)),
+        }
+        match self.store.get_turn(turn_id).await {
+            Ok(turn) => Ok(SteerAttempt::Delivered(Box::new(TurnFollowUpResult {
+                turn,
+                queued: None,
+            }))),
+            Err(err) => Err(AgentError::Core(err)),
+        }
+    }
+
     /// Sends a queued message now: the first one when `queued_message_id` is `None`. On an idle
     /// thread it starts a turn (this is how a paused queue resumes); during a turn it steers.
     pub async fn start_queued(
@@ -658,6 +903,9 @@ impl AgentManager {
         thread_id: &str,
         queued_message_id: Option<&str>,
     ) -> Result<TurnFollowUpResult, AgentError> {
+        if self.is_rolling_back(thread_id) {
+            return Err(AgentError::ThreadBusy);
+        }
         let queued = match self
             .store
             .get_queued_message(thread_id, queued_message_id)
@@ -707,6 +955,8 @@ impl AgentManager {
                 queued.model.clone(),
                 queued.config_values.clone(),
                 queued.message_id.clone(),
+                queued.provider_text.clone(),
+                queued.context_json.clone(),
             )
             .await
         {
@@ -727,13 +977,16 @@ impl AgentManager {
         })
     }
 
-    /// Replaces a queued message's text, and its attachments when given (binding new uploads).
+    /// Replaces a queued message's text, its attachments when given (binding new uploads), and
+    /// its agent-facing text and client context.
     pub async fn edit_queued(
         &self,
         thread_id: &str,
         queued_message_id: &str,
         text: &str,
         attachments: Option<Vec<AttachmentRef>>,
+        provider_text: Option<&str>,
+        context_json: Option<&serde_json::Value>,
     ) -> Result<Vec<kingscode_protocol::QueuedMessage>, AgentError> {
         let attachments = match attachments {
             Some(list) => match self.resolve_attachments(thread_id, list).await {
@@ -744,7 +997,14 @@ impl AgentManager {
         };
         match self
             .store
-            .edit_queued_message(thread_id, queued_message_id, text, attachments.as_deref())
+            .edit_queued_message(
+                thread_id,
+                queued_message_id,
+                text,
+                attachments.as_deref(),
+                provider_text,
+                context_json,
+            )
             .await
         {
             Ok(queue) => Ok(queue),
@@ -799,6 +1059,8 @@ impl AgentManager {
                 message.model,
                 message.config_values,
                 message.message_id,
+                message.provider_text,
+                message.context_json,
             )
             .await
         {
@@ -853,11 +1115,35 @@ impl AgentManager {
 
     /// Requests interruption of the active turn on `thread_id`.
     pub async fn interrupt_turn(&self, thread_id: &str) -> Result<bool, AgentError> {
-        let tx_opt = self.sessions.lock().get(thread_id).cloned();
-        let Some(tx) = tx_opt else {
+        let handle_opt = self.sessions.lock().get(thread_id).cloned();
+        let Some(handle) = handle_opt else {
             return Ok(false);
         };
-        Ok(tx.send(SessionCommand::Interrupt).await.is_ok())
+        Ok(handle.tx.send(SessionCommand::Interrupt).await.is_ok())
+    }
+
+    /// Stops the thread's live session (if any) and waits, bounded, for its process to exit,
+    /// so the next turn starts a fresh process (after a rollback, or to fork the session).
+    pub async fn evict_session(&self, thread_id: &str) {
+        let handle_opt = self.sessions.lock().remove(thread_id);
+        let Some(handle) = handle_opt else {
+            return;
+        };
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if handle
+            .tx
+            .send(SessionCommand::Shutdown { reply: reply_tx })
+            .await
+            .is_err()
+        {
+            return;
+        }
+        if tokio::time::timeout(SHUTDOWN_TIMEOUT, reply_rx)
+            .await
+            .is_err()
+        {
+            warn!(thread_id = %thread_id, "timed out waiting for an evicted session to stop");
+        }
     }
 
     /// Idempotently resolves a pending approval in SQLite and unblocks the owning actor.
@@ -879,13 +1165,14 @@ impl AgentManager {
             return Ok(resolution);
         }
 
-        let tx_opt = self
+        let handle_opt = self
             .sessions
             .lock()
             .get(&resolution.approval.thread_id)
             .cloned();
-        if let Some(tx) = tx_opt {
-            let _ = tx
+        if let Some(handle) = handle_opt {
+            let _ = handle
+                .tx
                 .send(SessionCommand::RespondPermission {
                     approval_id: approval_id.to_string(),
                     decision,
@@ -920,7 +1207,7 @@ impl AgentManager {
     async fn shutdown_sessions(&self) {
         let senders: Vec<mpsc::Sender<SessionCommand>> = {
             let mut guard = self.sessions.lock();
-            guard.drain().map(|(_, tx)| tx).collect()
+            guard.drain().map(|(_, handle)| handle.tx).collect()
         };
 
         if senders.is_empty() {

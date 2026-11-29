@@ -18,6 +18,7 @@ use tokio::sync::broadcast;
 use uuid::Uuid;
 
 use crate::GitError;
+use crate::checkpoint::delete_thread_checkpoint_refs;
 use crate::runner::{DEFAULT_GIT_READ_TIMEOUT, DEFAULT_GIT_WRITE_TIMEOUT, GitRunner};
 use crate::workspace_fs::expand_tilde;
 
@@ -321,7 +322,10 @@ impl SetupScriptRunner {
                     stage.ended_at_ms = Some(ended_at_ms);
                     stage.detail = Some("Setup cancelled".to_string());
                 }
-                ("cancelled".to_string(), Some("Worktree setup cancelled".to_string()))
+                (
+                    "cancelled".to_string(),
+                    Some("Worktree setup cancelled".to_string()),
+                )
             } else {
                 match outcome {
                     Ok(()) => {
@@ -435,7 +439,7 @@ fn repo_slug(repo_root: &Path) -> String {
     format!("{label}-{short_hex}")
 }
 
-fn validate_segment(raw: &str, label: &str) -> Result<(), GitError> {
+pub(crate) fn validate_segment(raw: &str, label: &str) -> Result<(), GitError> {
     if raw.is_empty()
         || raw.len() > 128
         || !raw
@@ -691,10 +695,7 @@ pub async fn is_branch_merged(
         Err(err) => return Err(err),
     };
     let target = match base_ref.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(raw) => match runner
-            .validate_branch_name(&repo_root, base_env, raw)
-            .await
-        {
+        Some(raw) => match runner.validate_branch_name(&repo_root, base_env, raw).await {
             Ok(b) => b,
             Err(err) => return Err(err),
         },
@@ -781,38 +782,9 @@ pub async fn remove_worktree(
         return Err(err);
     }
 
-    // Clean up any checkpoint refs stored for this thread.
-    if let Some(tid) = thread_id
-        && validate_segment(tid, "thread_id").is_ok()
-    {
-        let prefix = format!("refs/kingscode/checkpoints/{tid}/");
-        if let Ok(refs_out) = runner
-            .run(
-                &repo_root,
-                base_env,
-                &["for-each-ref", "--format=%(refname)", &prefix],
-                true,
-                DEFAULT_GIT_READ_TIMEOUT,
-                None,
-            )
-            .await
-        {
-            for line in refs_out.stdout_lossy().lines() {
-                let ref_name = line.trim();
-                if ref_name.starts_with(&prefix) {
-                    let _ = runner
-                        .run(
-                            &repo_root,
-                            base_env,
-                            &["update-ref", "-d", ref_name],
-                            false,
-                            DEFAULT_GIT_WRITE_TIMEOUT,
-                            None,
-                        )
-                        .await;
-                }
-            }
-        }
+    // Best-effort cleanup of checkpoint refs stored for this thread.
+    if let Some(tid) = thread_id {
+        let _ = delete_thread_checkpoint_refs(runner, &repo_root, tid).await;
     }
 
     if let Some(branch) = branch_to_delete.map(str::trim).filter(|s| !s.is_empty()) {

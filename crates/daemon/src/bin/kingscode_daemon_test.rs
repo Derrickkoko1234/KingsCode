@@ -75,6 +75,7 @@ async fn main() {
                 args: Vec::new(),
                 default_model: Some("opus".to_string()),
                 enabled: true,
+                provider: kingscode_protocol::ProviderKind::Acp,
             }],
         };
         if let Err(err) = state.store.set_settings(&settings).await {

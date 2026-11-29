@@ -14,3 +14,7 @@ serde_json.workspace = true
 [[bin]]
 name = "fake-acp-agent"
 path = "src/bin/fake_acp_agent.rs"
+
+[[bin]]
+name = "fake-claude-cli"
+path = "src/bin/fake_claude_cli.rs"

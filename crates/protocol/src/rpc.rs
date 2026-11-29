@@ -4,8 +4,9 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::domain::{
-    AppSettings, ApprovalDecision, AttachmentRef, InFlightSnapshot, PendingApproval, Project,
-    ProviderKind, QueuedMessage, Thread, Turn, WorkspaceMode,
+    AppSettings, ApprovalDecision, ApprovalRuleDecision, ApprovalRuleRecord, AttachmentRef,
+    InFlightSnapshot, PendingApproval, Project, ProviderKind, QueuedMessage, Thread, Turn,
+    WorkspaceMode,
 };
 use crate::events::ThreadEventRecord;
 
@@ -304,6 +305,15 @@ pub struct TurnSendParams {
     #[serde(default)]
     #[ts(optional)]
     pub config_values: Option<Vec<AgentConfigValue>>,
+    /// Prompt sent to the agent when it differs from the displayed `text` (for example with
+    /// inline diff comments expanded).
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub provider_text: Option<String>,
+    /// Structured client context sent with the message (for example inline diff comments).
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub context_json: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -367,6 +377,15 @@ pub struct TurnQueueEditParams {
     #[serde(default)]
     #[ts(optional)]
     pub attachments: Option<Vec<AttachmentRef>>,
+    /// Prompt sent to the agent when it differs from the displayed `text` (for example with
+    /// inline diff comments expanded).
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub provider_text: Option<String>,
+    /// Structured client context sent with the message (for example inline diff comments).
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub context_json: Option<serde_json::Value>,
 }
 
 /// The thread's queue, in run order, after a reorder or edit.
@@ -374,6 +393,45 @@ pub struct TurnQueueEditParams {
 #[serde(rename_all = "camelCase")]
 pub struct TurnQueueResult {
     pub queued: Vec<QueuedMessage>,
+}
+
+/// `turn.rollback`: rewinds a thread to `target_turn_index`, optionally restoring files from
+/// that turn's checkpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnRollbackParams {
+    pub thread_id: String,
+    #[ts(type = "number")]
+    pub target_turn_index: i64,
+    pub restore_files: bool,
+    #[serde(default)]
+    #[ts(optional, as = "Option<bool>")]
+    pub restore_index: bool,
+    #[serde(default)]
+    #[ts(optional)]
+    pub fork_session: Option<bool>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub allow_without_safety_snapshot: Option<bool>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub allow_large_delete: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnRollbackResult {
+    /// `completed` or `needs_confirmation`.
+    pub status: String,
+    #[ts(type = "number")]
+    pub rolled_back_to_turn_index: i64,
+    pub superseded_turn_ids: Vec<String>,
+    pub safety_commit_sha: Option<String>,
+    pub head_drifted: bool,
+    pub warning: Option<String>,
+    /// Why the rollback needs confirmation when `status` is `needs_confirmation`.
+    pub confirmation_reason: Option<String>,
+    pub affected_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -400,6 +458,54 @@ pub struct ApprovalRespondParams {
 pub struct ApprovalRespondResult {
     pub approval: PendingApproval,
     pub already_resolved: bool,
+}
+
+/// `approval_rules.list`: rules for one project plus global rules, or every rule when
+/// `project_id` is absent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalRulesListParams {
+    #[serde(default)]
+    #[ts(optional)]
+    pub project_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalRulesListResult {
+    pub rules: Vec<ApprovalRuleRecord>,
+}
+
+/// `approval_rules.upsert`: creates a rule, or changes the decision of the rule with the same
+/// scope, agent, tool kind and pattern.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalRulesUpsertParams {
+    #[serde(default)]
+    #[ts(optional)]
+    pub project_id: Option<String>,
+    pub provider_agent_id: String,
+    pub tool_kind: String,
+    pub pattern: String,
+    pub decision: ApprovalRuleDecision,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalRulesUpsertResult {
+    pub rule: ApprovalRuleRecord,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalRulesDeleteParams {
+    pub rule_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalRulesDeleteResult {
+    pub deleted: bool,
 }
 
 /// One ACP session config value to set with `session/set_config_option`.
@@ -937,6 +1043,75 @@ pub struct WorkspaceGetMetadataResult {
 #[serde(rename_all = "camelCase")]
 pub struct GitCwdParams {
     pub cwd: String,
+}
+
+/// `system.env_health` parameters; `cwd` adds that workspace's `.claude` settings files to
+/// `claudeSettingsSources`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemEnvHealthParams {
+    #[serde(default)]
+    #[ts(optional)]
+    pub refresh: Option<bool>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub cwd: Option<String>,
+}
+
+/// `git.turn_diff`: unified diff between two turns' checkpoints in a thread.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct GitTurnDiffParams {
+    pub thread_id: String,
+    #[ts(type = "number")]
+    pub from_turn_index: i64,
+    #[ts(type = "number")]
+    pub to_turn_index: i64,
+    #[serde(default)]
+    #[ts(optional)]
+    pub ignore_whitespace: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct GitTurnDiffResult {
+    pub thread_id: String,
+    #[ts(type = "number")]
+    pub from_turn_index: i64,
+    #[ts(type = "number")]
+    pub to_turn_index: i64,
+    pub diff: String,
+    pub truncated: bool,
+}
+
+/// Read-only summary of the GitHub pull request for the current branch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct GitPullRequestStatus {
+    #[ts(type = "number")]
+    pub number: i64,
+    pub title: String,
+    pub url: String,
+    pub base_ref: String,
+    pub head_ref: String,
+    pub state: String,
+    pub is_draft: bool,
+    pub updated_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct GitPrStatusParams {
+    pub cwd: String,
+    #[serde(default)]
+    #[ts(optional)]
+    pub force_refresh: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct GitPrStatusResult {
+    pub pr: Option<GitPullRequestStatus>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

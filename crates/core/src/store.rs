@@ -8,10 +8,11 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use kingscode_protocol::{
-    AppSettings, ApprovalDecision, ApprovalRuleCandidate, ApprovalStatus, DurableEvent,
-    EphemeralDelta, PendingApproval, Project, ProjectAddParams, ProjectUpdateParams, ProviderKind,
-    Thread, ThreadCreateParams, ThreadEventRecord, ThreadStatus, ThreadSubscribeResult, Turn,
-    TurnStatus, WorkspaceMode,
+    AppSettings, ApprovalDecision, ApprovalRuleCandidate, ApprovalRuleDecision, ApprovalRuleRecord,
+    ApprovalRulesUpsertParams, ApprovalStatus, CheckpointFileSummary, DurableEvent, EphemeralDelta,
+    PendingApproval, Project, ProjectAddParams, ProjectUpdateParams, ProviderKind, Thread,
+    ThreadCreateParams, ThreadEventRecord, ThreadStatus, ThreadSubscribeResult, Turn, TurnStatus,
+    WorkspaceMode,
 };
 use sqlx::{Row, sqlite::SqliteRow};
 use tokio::process::Command;
@@ -23,7 +24,19 @@ use crate::bus::{EventBus, GlobalBroadcastItem, ThreadBroadcastItem};
 use crate::db::CoreDb;
 use crate::rules::{
     ApprovalRule, PermissionSubject, RuleDecision, RuleSubject, RuleVerdict, evaluate_rules,
+    validate_rule_pattern,
 };
+
+/// Columns `row_to_turn` reads, in `SELECT` order.
+const TURN_COLUMNS: &str = "id, thread_id, turn_index, status, head_sha, pre_turn_commit_sha, \
+                            pre_turn_index_sha, pre_turn_ref, post_turn_commit_sha, post_turn_ref, \
+                            input_tokens, output_tokens, context_used_tokens, \
+                            context_window_tokens, cost_usd, started_at_ms, finished_at_ms, \
+                            checkpoint_status, checkpoint_warning, checkpoint_files_json";
+
+/// Columns `row_to_approval_rule` reads, in `SELECT` order.
+const APPROVAL_RULE_COLUMNS: &str =
+    "id, project_id, provider_agent_id, tool_kind, pattern, decision, created_at_ms";
 
 /// Result of resolving a pending approval atomically.
 #[derive(Debug, Clone)]
@@ -387,6 +400,18 @@ fn row_to_turn(row: &SqliteRow) -> Result<Turn, CoreError> {
         Ok(v) => v,
         Err(e) => return Err(e),
     };
+    let checkpoint_files = match row_opt_str(row, "checkpoint_files_json") {
+        Ok(Some(raw)) => match serde_json::from_str::<Vec<CheckpointFileSummary>>(&raw) {
+            Ok(files) => files,
+            Err(err) => {
+                return Err(CoreError::Serialization(format!(
+                    "decode checkpoint_files_json: {err}"
+                )));
+            }
+        },
+        Ok(None) => Vec::new(),
+        Err(e) => return Err(e),
+    };
     Ok(Turn {
         id: match row_str(row, "id") {
             Ok(v) => v,
@@ -453,6 +478,64 @@ fn row_to_turn(row: &SqliteRow) -> Result<Turn, CoreError> {
             Err(e) => return Err(e),
         },
         finished_at_ms: match row_opt_i64(row, "finished_at_ms") {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        },
+        checkpoint_status: match row_opt_str(row, "checkpoint_status") {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        },
+        checkpoint_warning: match row_opt_str(row, "checkpoint_warning") {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        },
+        checkpoint_files,
+    })
+}
+
+fn approval_rule_decision_str(decision: ApprovalRuleDecision) -> &'static str {
+    match decision {
+        ApprovalRuleDecision::Allow => "allow",
+        ApprovalRuleDecision::Deny => "deny",
+    }
+}
+
+fn row_to_approval_rule(row: &SqliteRow) -> Result<ApprovalRuleRecord, CoreError> {
+    let decision = match row_str(row, "decision") {
+        Ok(raw) => match raw.as_str() {
+            "allow" => ApprovalRuleDecision::Allow,
+            "deny" => ApprovalRuleDecision::Deny,
+            other => {
+                return Err(CoreError::Serialization(format!(
+                    "unknown approval rule decision '{other}'"
+                )));
+            }
+        },
+        Err(e) => return Err(e),
+    };
+    Ok(ApprovalRuleRecord {
+        id: match row_str(row, "id") {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        },
+        project_id: match row_opt_str(row, "project_id") {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        },
+        provider_agent_id: match row_str(row, "provider_agent_id") {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        },
+        tool_kind: match row_str(row, "tool_kind") {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        },
+        pattern: match row_str(row, "pattern") {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        },
+        decision,
+        created_at_ms: match row_i64(row, "created_at_ms") {
             Ok(v) => v,
             Err(e) => return Err(e),
         },
@@ -585,6 +668,8 @@ fn durable_event_kind(event: &DurableEvent) -> &'static str {
         DurableEvent::ProjectRemoved { .. } => "project_removed",
         DurableEvent::ThreadUpdated { .. } => "thread_updated",
         DurableEvent::ThreadDeleted { .. } => "thread_deleted",
+        DurableEvent::CheckpointCaptured { .. } => "checkpoint_captured",
+        DurableEvent::ThreadRolledBack { .. } => "thread_rolled_back",
     }
 }
 
@@ -655,6 +740,11 @@ impl CoreStore {
 
     pub fn db(&self) -> &CoreDb {
         &self.db
+    }
+
+    /// The daemon data directory (holds the database, blobs and rollback trash).
+    pub fn data_dir(&self) -> &Path {
+        self.db.data_dir()
     }
 
     pub fn bus(&self) -> &Arc<EventBus> {
@@ -973,13 +1063,16 @@ impl CoreStore {
             Some(t) if !t.trim().is_empty() => t.trim().to_string(),
             _ => "New thread".to_string(),
         };
-        let provider = match params.provider {
-            Some(p) => p,
-            None => ProviderKind::Acp,
-        };
         let provider_agent_id = match params.provider_agent_id {
             Some(a) if !a.trim().is_empty() => a.trim().to_string(),
             _ => default_agent_id.to_string(),
+        };
+        let provider = match params.provider {
+            Some(p) => p,
+            None => match self.provider_for_agent(&provider_agent_id).await {
+                Ok(p) => p,
+                Err(err) => return Err(err),
+            },
         };
         let workspace_mode = match params.workspace_mode {
             Some(mode) => mode,
@@ -1052,12 +1145,39 @@ impl CoreStore {
         Ok(thread)
     }
 
+    /// The adapter configured for `provider_agent_id` in settings: native Claude Code for the
+    /// bundled `claude-code` agent or any agent configured with that provider, else ACP.
+    async fn provider_for_agent(&self, provider_agent_id: &str) -> Result<ProviderKind, CoreError> {
+        if provider_agent_id == "claude-code" {
+            return Ok(ProviderKind::ClaudeCode);
+        }
+        let settings = match self.get_settings().await {
+            Ok(settings) => settings,
+            Err(err) => return Err(err),
+        };
+        Ok(
+            match settings
+                .acp_agents
+                .iter()
+                .find(|agent| agent.id == provider_agent_id)
+            {
+                Some(agent) => agent.provider,
+                None => ProviderKind::Acp,
+            },
+        )
+    }
+
     /// Returns thread IDs in the database currently pointing at `worktree_path`.
-    pub async fn list_worktree_thread_ids(&self, worktree_path: &str) -> Result<Vec<String>, CoreError> {
-        let rows = match sqlx::query("SELECT id FROM threads WHERE worktree_path = ? ORDER BY created_at_ms ASC")
-            .bind(worktree_path.trim())
-            .fetch_all(self.db.reader())
-            .await
+    pub async fn list_worktree_thread_ids(
+        &self,
+        worktree_path: &str,
+    ) -> Result<Vec<String>, CoreError> {
+        let rows = match sqlx::query(
+            "SELECT id FROM threads WHERE worktree_path = ? ORDER BY created_at_ms ASC",
+        )
+        .bind(worktree_path.trim())
+        .fetch_all(self.db.reader())
+        .await
         {
             Ok(rows) => rows,
             Err(err) => return Err(db_err("list_worktree_thread_ids", err)),
@@ -1373,12 +1493,9 @@ impl CoreStore {
     }
 
     pub async fn list_turns(&self, thread_id: &str) -> Result<Vec<Turn>, CoreError> {
-        let rows = match sqlx::query(
-            "SELECT id, thread_id, turn_index, status, head_sha, pre_turn_commit_sha, pre_turn_index_sha, \
-             pre_turn_ref, post_turn_commit_sha, post_turn_ref, input_tokens, output_tokens, \
-             context_used_tokens, context_window_tokens, cost_usd, started_at_ms, finished_at_ms \
-             FROM turns WHERE thread_id = ? ORDER BY turn_index ASC",
-        )
+        let rows = match sqlx::query(&format!(
+            "SELECT {TURN_COLUMNS} FROM turns WHERE thread_id = ? ORDER BY turn_index ASC"
+        ))
         .bind(thread_id)
         .fetch_all(self.db.reader())
         .await
@@ -1458,7 +1575,234 @@ impl CoreStore {
             cost_usd: None,
             started_at_ms: now_ms,
             finished_at_ms: None,
+            checkpoint_status: None,
+            checkpoint_warning: None,
+            checkpoint_files: Vec::new(),
         })
+    }
+
+    /// One turn by ID, or `None` if it does not exist.
+    pub async fn get_turn(&self, turn_id: &str) -> Result<Option<Turn>, CoreError> {
+        let row = match sqlx::query(&format!("SELECT {TURN_COLUMNS} FROM turns WHERE id = ?"))
+            .bind(turn_id)
+            .fetch_optional(self.db.reader())
+            .await
+        {
+            Ok(row) => row,
+            Err(err) => return Err(db_err("get_turn", err)),
+        };
+        match row {
+            Some(row) => match row_to_turn(&row) {
+                Ok(turn) => Ok(Some(turn)),
+                Err(err) => Err(err),
+            },
+            None => Ok(None),
+        }
+    }
+
+    /// Records a turn's pre-turn checkpoint (or why none was captured, via `status` and
+    /// `warning`).
+    ///
+    /// # Errors
+    /// `NotFound` when the turn does not exist.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn set_turn_pre_checkpoint(
+        &self,
+        turn_id: &str,
+        head_sha: Option<&str>,
+        pre_commit_sha: Option<&str>,
+        pre_index_sha: Option<&str>,
+        pre_ref: Option<&str>,
+        status: &str,
+        warning: Option<&str>,
+    ) -> Result<(), CoreError> {
+        let result = match sqlx::query(
+            "UPDATE turns SET head_sha = ?, pre_turn_commit_sha = ?, pre_turn_index_sha = ?, \
+             pre_turn_ref = ?, checkpoint_status = ?, checkpoint_warning = ? WHERE id = ?",
+        )
+        .bind(head_sha)
+        .bind(pre_commit_sha)
+        .bind(pre_index_sha)
+        .bind(pre_ref)
+        .bind(status)
+        .bind(warning)
+        .bind(turn_id)
+        .execute(self.db.writer())
+        .await
+        {
+            Ok(result) => result,
+            Err(err) => return Err(db_err("set_turn_pre_checkpoint", err)),
+        };
+        if result.rows_affected() == 0 {
+            return Err(CoreError::NotFound(format!("turn '{turn_id}'")));
+        }
+        Ok(())
+    }
+
+    /// Records a turn's post-turn checkpoint and the files it changed.
+    ///
+    /// # Errors
+    /// `NotFound` when the turn does not exist.
+    pub async fn set_turn_post_checkpoint(
+        &self,
+        turn_id: &str,
+        post_commit_sha: Option<&str>,
+        post_ref: Option<&str>,
+        files: &[CheckpointFileSummary],
+        status: &str,
+        warning: Option<&str>,
+    ) -> Result<(), CoreError> {
+        let files_json = match serde_json::to_string(files) {
+            Ok(json) => json,
+            Err(err) => {
+                return Err(CoreError::Serialization(format!(
+                    "encode checkpoint files: {err}"
+                )));
+            }
+        };
+        let result = match sqlx::query(
+            "UPDATE turns SET post_turn_commit_sha = ?, post_turn_ref = ?, \
+             checkpoint_files_json = ?, checkpoint_status = ?, checkpoint_warning = ? WHERE id = ?",
+        )
+        .bind(post_commit_sha)
+        .bind(post_ref)
+        .bind(&files_json)
+        .bind(status)
+        .bind(warning)
+        .bind(turn_id)
+        .execute(self.db.writer())
+        .await
+        {
+            Ok(result) => result,
+            Err(err) => return Err(db_err("set_turn_post_checkpoint", err)),
+        };
+        if result.rows_affected() == 0 {
+            return Err(CoreError::NotFound(format!("turn '{turn_id}'")));
+        }
+        Ok(())
+    }
+
+    /// Marks every turn after `target_turn_index` as `superseded` (rows are kept for history)
+    /// and returns their IDs in turn order. Already superseded turns are left out.
+    pub async fn supersede_turns_after(
+        &self,
+        thread_id: &str,
+        target_turn_index: i64,
+    ) -> Result<Vec<String>, CoreError> {
+        let mut tx = match self.db.writer().begin().await {
+            Ok(tx) => tx,
+            Err(err) => return Err(db_err("begin supersede_turns_after tx", err)),
+        };
+        let rows = match sqlx::query(
+            "SELECT id FROM turns WHERE thread_id = ? AND turn_index > ? AND status != 'superseded' \
+             ORDER BY turn_index ASC",
+        )
+        .bind(thread_id)
+        .bind(target_turn_index)
+        .fetch_all(&mut *tx)
+        .await
+        {
+            Ok(rows) => rows,
+            Err(err) => return Err(db_err("select turns to supersede", err)),
+        };
+        let mut turn_ids = Vec::with_capacity(rows.len());
+        for row in &rows {
+            match row_str(row, "id") {
+                Ok(id) => turn_ids.push(id),
+                Err(err) => return Err(err),
+            }
+        }
+        if let Err(err) = sqlx::query(
+            "UPDATE turns SET status = 'superseded' \
+             WHERE thread_id = ? AND turn_index > ? AND status != 'superseded'",
+        )
+        .bind(thread_id)
+        .bind(target_turn_index)
+        .execute(&mut *tx)
+        .await
+        {
+            return Err(db_err("supersede turns", err));
+        }
+        if let Err(err) = tx.commit().await {
+            return Err(db_err("commit supersede_turns_after tx", err));
+        }
+        Ok(turn_ids)
+    }
+
+    /// Stores the note and session-fork flag a rollback leaves for the thread's next turn,
+    /// replacing any earlier pending state.
+    ///
+    /// # Errors
+    /// `NotFound` when the thread does not exist.
+    pub async fn set_thread_rollback_state(
+        &self,
+        thread_id: &str,
+        note: Option<&str>,
+        fork_session: bool,
+    ) -> Result<(), CoreError> {
+        let result = match sqlx::query(
+            "UPDATE threads SET pending_rollback_note = ?, pending_fork_session = ? WHERE id = ?",
+        )
+        .bind(note)
+        .bind(i64::from(fork_session))
+        .bind(thread_id)
+        .execute(self.db.writer())
+        .await
+        {
+            Ok(result) => result,
+            Err(err) => return Err(db_err("set_thread_rollback_state", err)),
+        };
+        if result.rows_affected() == 0 {
+            return Err(CoreError::NotFound(format!("thread '{thread_id}'")));
+        }
+        Ok(())
+    }
+
+    /// Reads and clears the thread's pending rollback note and session-fork flag in one
+    /// transaction, so only one turn ever consumes them.
+    ///
+    /// # Errors
+    /// `NotFound` when the thread does not exist.
+    pub async fn take_thread_rollback_state(
+        &self,
+        thread_id: &str,
+    ) -> Result<(Option<String>, bool), CoreError> {
+        let mut tx = match self.db.writer().begin().await {
+            Ok(tx) => tx,
+            Err(err) => return Err(db_err("begin take_thread_rollback_state tx", err)),
+        };
+        let row = match sqlx::query(
+            "SELECT pending_rollback_note, pending_fork_session FROM threads WHERE id = ?",
+        )
+        .bind(thread_id)
+        .fetch_optional(&mut *tx)
+        .await
+        {
+            Ok(Some(row)) => row,
+            Ok(None) => return Err(CoreError::NotFound(format!("thread '{thread_id}'"))),
+            Err(err) => return Err(db_err("read thread rollback state", err)),
+        };
+        let note = match row_opt_str(&row, "pending_rollback_note") {
+            Ok(note) => note,
+            Err(err) => return Err(err),
+        };
+        let fork_session = match row_i64(&row, "pending_fork_session") {
+            Ok(flag) => flag != 0,
+            Err(err) => return Err(err),
+        };
+        if let Err(err) = sqlx::query(
+            "UPDATE threads SET pending_rollback_note = NULL, pending_fork_session = 0 WHERE id = ?",
+        )
+        .bind(thread_id)
+        .execute(&mut *tx)
+        .await
+        {
+            return Err(db_err("clear thread rollback state", err));
+        }
+        if let Err(err) = tx.commit().await {
+            return Err(db_err("commit take_thread_rollback_state tx", err));
+        }
+        Ok((note, fork_session))
     }
 
     pub async fn finish_turn(
@@ -1926,6 +2270,179 @@ impl CoreStore {
             });
         }
         Ok(evaluate_rules(&rules, subject))
+    }
+
+    /// Saved approval rules newest first: one project's rules plus global rules, or every rule
+    /// when `project_id` is `None`.
+    pub async fn list_approval_rules(
+        &self,
+        project_id: Option<&str>,
+    ) -> Result<Vec<ApprovalRuleRecord>, CoreError> {
+        let rows = match project_id {
+            Some(pid) => {
+                sqlx::query(&format!(
+                    "SELECT {APPROVAL_RULE_COLUMNS} FROM approval_rules \
+                     WHERE project_id = ? OR project_id IS NULL \
+                     ORDER BY created_at_ms DESC, id ASC"
+                ))
+                .bind(pid)
+                .fetch_all(self.db.reader())
+                .await
+            }
+            None => {
+                sqlx::query(&format!(
+                    "SELECT {APPROVAL_RULE_COLUMNS} FROM approval_rules \
+                     ORDER BY created_at_ms DESC, id ASC"
+                ))
+                .fetch_all(self.db.reader())
+                .await
+            }
+        };
+        let rows = match rows {
+            Ok(rows) => rows,
+            Err(err) => return Err(db_err("list_approval_rules", err)),
+        };
+        let mut rules = Vec::with_capacity(rows.len());
+        for row in &rows {
+            match row_to_approval_rule(row) {
+                Ok(rule) => rules.push(rule),
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(rules)
+    }
+
+    /// Saves an approval rule. A rule with the same scope (project or global), agent, tool kind
+    /// and normalized pattern keeps its ID and gets the new decision.
+    ///
+    /// # Errors
+    /// `InvalidInput` for an empty agent ID or a pattern `validate_rule_pattern` rejects;
+    /// `NotFound` for an unknown project.
+    pub async fn upsert_approval_rule(
+        &self,
+        params: &ApprovalRulesUpsertParams,
+    ) -> Result<ApprovalRuleRecord, CoreError> {
+        let provider_agent_id = params.provider_agent_id.trim();
+        if provider_agent_id.is_empty() {
+            return Err(CoreError::InvalidInput(
+                "approval rule needs a provider agent ID".to_string(),
+            ));
+        }
+        let tool_kind = params.tool_kind.trim().to_ascii_lowercase();
+        let pattern = match validate_rule_pattern(&tool_kind, &params.pattern) {
+            Ok(pattern) => pattern,
+            Err(message) => return Err(CoreError::InvalidInput(message)),
+        };
+        let project_id = match params.project_id.as_deref().map(str::trim) {
+            Some(pid) if !pid.is_empty() => Some(pid.to_string()),
+            _ => None,
+        };
+        if let Some(pid) = project_id.as_deref()
+            && let Err(err) = self.get_project(pid).await
+        {
+            return Err(err);
+        }
+        let decision = approval_rule_decision_str(params.decision);
+
+        let mut tx = match self.db.writer().begin().await {
+            Ok(tx) => tx,
+            Err(err) => return Err(db_err("begin upsert_approval_rule tx", err)),
+        };
+        // `project_id = NULL` never matches, so the global scope needs its own query (and has
+        // its own partial unique index).
+        let existing =
+            match project_id.as_deref() {
+                Some(pid) => sqlx::query(
+                    "SELECT id FROM approval_rules WHERE project_id = ? AND provider_agent_id = ? \
+                     AND tool_kind = ? AND pattern = ?",
+                )
+                .bind(pid)
+                .bind(provider_agent_id)
+                .bind(&tool_kind)
+                .bind(&pattern)
+                .fetch_optional(&mut *tx)
+                .await,
+                None => {
+                    sqlx::query(
+                        "SELECT id FROM approval_rules WHERE project_id IS NULL \
+                     AND provider_agent_id = ? AND tool_kind = ? AND pattern = ?",
+                    )
+                    .bind(provider_agent_id)
+                    .bind(&tool_kind)
+                    .bind(&pattern)
+                    .fetch_optional(&mut *tx)
+                    .await
+                }
+            };
+        let rule_id = match existing {
+            Ok(Some(row)) => {
+                let id = match row_str(&row, "id") {
+                    Ok(id) => id,
+                    Err(err) => return Err(err),
+                };
+                if let Err(err) = sqlx::query("UPDATE approval_rules SET decision = ? WHERE id = ?")
+                    .bind(decision)
+                    .bind(&id)
+                    .execute(&mut *tx)
+                    .await
+                {
+                    return Err(db_err("update approval rule", err));
+                }
+                id
+            }
+            Ok(None) => {
+                let id = Uuid::new_v4().to_string();
+                if let Err(err) = sqlx::query(
+                    "INSERT INTO approval_rules \
+                     (id, project_id, provider_agent_id, tool_kind, pattern, decision, created_at_ms) \
+                     VALUES (?, ?, ?, ?, ?, ?, ?)",
+                )
+                .bind(&id)
+                .bind(&project_id)
+                .bind(provider_agent_id)
+                .bind(&tool_kind)
+                .bind(&pattern)
+                .bind(decision)
+                .bind(now_epoch_ms())
+                .execute(&mut *tx)
+                .await
+                {
+                    return Err(db_err("insert approval rule", err));
+                }
+                id
+            }
+            Err(err) => return Err(db_err("find approval rule", err)),
+        };
+        let row = match sqlx::query(&format!(
+            "SELECT {APPROVAL_RULE_COLUMNS} FROM approval_rules WHERE id = ?"
+        ))
+        .bind(&rule_id)
+        .fetch_one(&mut *tx)
+        .await
+        {
+            Ok(row) => row,
+            Err(err) => return Err(db_err("read approval rule", err)),
+        };
+        let rule = match row_to_approval_rule(&row) {
+            Ok(rule) => rule,
+            Err(err) => return Err(err),
+        };
+        if let Err(err) = tx.commit().await {
+            return Err(db_err("commit upsert_approval_rule tx", err));
+        }
+        Ok(rule)
+    }
+
+    /// Deletes an approval rule; `false` when no rule had that ID.
+    pub async fn delete_approval_rule(&self, rule_id: &str) -> Result<bool, CoreError> {
+        match sqlx::query("DELETE FROM approval_rules WHERE id = ?")
+            .bind(rule_id)
+            .execute(self.db.writer())
+            .await
+        {
+            Ok(result) => Ok(result.rows_affected() > 0),
+            Err(err) => Err(db_err("delete_approval_rule", err)),
+        }
     }
 
     pub async fn list_pending_approvals(

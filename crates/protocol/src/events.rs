@@ -5,8 +5,8 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::domain::{
-    ApprovalDecision, ApprovalRuleCandidate, ApprovalStatus, AttachmentRef, PlanEntry, Project,
-    QueuedMessage, Thread, ThreadStatus,
+    ApprovalDecision, ApprovalRuleCandidate, ApprovalStatus, AttachmentRef, CheckpointFileSummary,
+    PlanEntry, Project, QueuedMessage, Thread, ThreadStatus,
 };
 use crate::rpc::AgentSlashCommand;
 
@@ -39,8 +39,13 @@ pub enum DurableEvent {
         thread_id: String,
         turn_id: String,
         message_id: String,
+        /// The prompt as the user wrote it, for display.
         text: String,
         attachments: Vec<AttachmentRef>,
+        /// Structured client context sent with the message (for example inline diff comments).
+        #[serde(default)]
+        #[ts(optional = nullable)]
+        context_json: Option<serde_json::Value>,
     },
     MessageCompleted {
         thread_id: String,
@@ -171,6 +176,27 @@ pub enum DurableEvent {
     },
     ThreadDeleted {
         thread_id: String,
+    },
+    /// A pre- or post-turn checkpoint was captured (or skipped, with `warning`).
+    CheckpointCaptured {
+        thread_id: String,
+        turn_id: String,
+        /// `pre` or `post`.
+        stage: String,
+        commit_sha: Option<String>,
+        ref_name: Option<String>,
+        files: Vec<CheckpointFileSummary>,
+        warning: Option<String>,
+    },
+    /// The thread was rolled back to `target_turn_index`; later turns are now superseded.
+    ThreadRolledBack {
+        thread_id: String,
+        #[ts(type = "number")]
+        target_turn_index: i64,
+        superseded_turn_ids: Vec<String>,
+        restore_files: bool,
+        head_drifted: bool,
+        warning: Option<String>,
     },
 }
 

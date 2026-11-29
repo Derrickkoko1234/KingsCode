@@ -15,6 +15,9 @@ use tracing::warn;
 
 use crate::cache::{ensure_secure_dir, load_cached_env, save_cached_env};
 use crate::probe::probe_environment;
+pub use crate::probe::{
+    MIN_CLAUDE_VERSION, default_home_dir, inspect_claude_settings_sources, meets_claude_minimum,
+};
 use crate::shell::{capture_login_env, resolve_login_shell, sanitize_env};
 
 #[derive(Debug, Clone)]
@@ -95,6 +98,10 @@ impl EnvResolver {
                     configured_agents: acp_agents.clone(),
                     anthropic_api_key_set,
                     warnings: Vec::new(),
+                    claude_settings_sources: inspect_claude_settings_sources(
+                        default_home_dir().as_deref(),
+                        None,
+                    ),
                 },
             }
         };

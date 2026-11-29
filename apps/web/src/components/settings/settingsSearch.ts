@@ -592,6 +592,13 @@ export const SETTINGS_SEARCH_ITEMS = [
     ],
   },
   {
+    id: "approval-rules",
+    title: msg("Approval rules"),
+    to: "/settings/chat",
+    targetId: "approval-rules",
+    searchTerms: ["approval", "rules", "permissions", "always allow", "deny", "tool"],
+  },
+  {
     id: "screen-reader-announcements",
     title: msg("Screen reader announcements"),
     to: "/settings/chat",

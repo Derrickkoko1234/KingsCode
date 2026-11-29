@@ -271,6 +271,13 @@ export function RevertConfirmHost(props: {
               </T>
             )}
           </AlertDialogDescription>
+          <p className="text-muted-foreground text-xs leading-relaxed">
+            <T>
+              Ignored files (such as .env and node_modules) are preserved, and removed files are
+              moved to trash for 7 days. Submodules record commit SHAs only, and empty directories
+              or non-executable file permissions aren’t tracked by Git checkpoints.
+            </T>
+          </p>
         </AlertDialogHeader>
         <AlertDialogFooter>
           <AlertDialogClose render={<Button variant="outline" />}>

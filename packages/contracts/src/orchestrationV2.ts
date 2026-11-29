@@ -2020,6 +2020,10 @@ export const OrchestrationV2TurnItem = Schema.Union([
     requestKind: ProviderRequestKind,
     prompt: Schema.optional(Schema.String),
     reason: Schema.optional(Schema.String),
+    rawInput: Schema.optional(Schema.String),
+    ruleCandidate: Schema.optional(
+      Schema.Struct({ toolKind: Schema.String, pattern: Schema.String }),
+    ),
     fullAccessOverride: Schema.optional(ProviderApprovalFullAccessOverride),
     appName: Schema.optional(Schema.String),
     pushHooks: Schema.optional(ProviderApprovalPushHooks),
@@ -2922,6 +2926,10 @@ export const OrchestrationV2TurnItemJson = Schema.Union([
     requestKind: ProviderRequestKind,
     prompt: Schema.optional(Schema.String),
     reason: Schema.optional(Schema.String),
+    rawInput: Schema.optional(Schema.String),
+    ruleCandidate: Schema.optional(
+      Schema.Struct({ toolKind: Schema.String, pattern: Schema.String }),
+    ),
     fullAccessOverride: Schema.optional(ProviderApprovalFullAccessOverride),
     appName: Schema.optional(Schema.String),
     pushHooks: Schema.optional(ProviderApprovalPushHooks),

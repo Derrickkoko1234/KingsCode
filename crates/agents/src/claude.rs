@@ -1,0 +1,2106 @@
+//! Native Claude Code adapter: a non-blocking Session Actor speaking the Claude Code CLI
+//! `stream-json` control protocol (`claude -p --input-format stream-json ...`) over NDJSON
+//! stdio, plus the short-lived probe and sign-out used outside any thread.
+//!
+//! Every inbound line is parsed into a `serde_json::Value` first; unknown or malformed frames
+//! are logged and skipped so protocol drift never fails a turn. Inbound `control_request`s are
+//! always answered (unknown subtypes with an error) so the CLI never deadlocks.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use base64::Engine;
+use kingscode_core::CoreStore;
+use kingscode_core::rules::{RuleVerdict, permission_subject_from_claude_tool, rule_candidate};
+use kingscode_protocol::{
+    AcpAgentConfig, AgentAccount, AgentAuthMethod, AgentAuthMethodKind, AgentAuthState,
+    AgentConfigChoice, AgentConfigOption, AgentConfigValue, AgentProbe, AgentSlashCommand,
+    ApprovalDecision, ApprovalStatus, AttachmentRef, DurableEvent, EphemeralDelta, ThreadStatus,
+    TurnStatus,
+};
+use serde_json::{Value, json};
+use tokio::process::Command;
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::time::Instant;
+use tracing::{debug, warn};
+use uuid::Uuid;
+
+use crate::acp::{
+    RunningProcess, SessionCommand, TurnEndedHook, TurnOutcome, format_prompt_with_attachments,
+    now_epoch_ms, spawn_acp_process,
+};
+use crate::probe::wait_for_cancel;
+use crate::{TurnCheckpointHook, record_post_checkpoint};
+
+/// Request id of the `initialize` control request sent right after spawn.
+const INIT_REQUEST_ID: &str = "init-1";
+const MAX_INLINE_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+const MAX_INLINE_IMAGE_BYTES_U64: u64 = 10 * 1024 * 1024;
+/// Wait after the `interrupt` control request before sending `SIGINT` to the CLI.
+const INTERRUPT_SIGINT_AFTER: Duration = Duration::from_secs(1);
+/// Further wait after `SIGINT` before killing the process group.
+const INTERRUPT_KILL_AFTER: Duration = Duration::from_secs(2);
+const PROBE_INIT_TIMEOUT: Duration = Duration::from_secs(8);
+const AUTH_COMMAND_TIMEOUT: Duration = Duration::from_secs(20);
+const STDERR_IN_ERROR_MAX_BYTES: usize = 1024;
+
+/// Flags every Claude Code process gets: NDJSON in and out, permission prompts over stdio,
+/// and user-level settings only. Repository `.claude/settings*.json` files are untrusted:
+/// their hooks would run commands and their `permissions.allow` rules would pre-approve tools
+/// without ever reaching KingsCode's approval flow.
+const PROBE_ARGS: [&str; 12] = [
+    "-p",
+    "--output-format",
+    "stream-json",
+    "--input-format",
+    "stream-json",
+    "--verbose",
+    "--permission-mode",
+    "default",
+    "--permission-prompt-tool",
+    "stdio",
+    "--setting-sources",
+    "user",
+];
+
+/// Configuration for spawning a Claude Code CLI process for a thread.
+#[derive(Debug, Clone)]
+pub struct ClaudeLaunchConfig {
+    pub thread_id: String,
+    pub provider_agent_id: String,
+    /// Session to `--resume`, if the thread already has one.
+    pub existing_session_id: Option<String>,
+    /// Adds `--fork-session` to the first `--resume` (after a rollback).
+    pub fork_session: bool,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub cwd: PathBuf,
+    pub command: String,
+    pub extra_args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+}
+
+/// CLI arguments for a session process. `--fork-session` is only meaningful with `--resume`,
+/// so it is dropped without a session id; `default` (or an empty value) means "no `--model`".
+pub fn claude_session_args(
+    resume_session_id: Option<&str>,
+    fork_session: bool,
+    model: Option<&str>,
+    effort: Option<&str>,
+    extra_args: &[String],
+) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "-p".into(),
+        "--output-format".into(),
+        "stream-json".into(),
+        "--input-format".into(),
+        "stream-json".into(),
+        "--verbose".into(),
+        "--include-partial-messages".into(),
+        "--replay-user-messages".into(),
+        "--permission-mode".into(),
+        "default".into(),
+        "--permission-prompt-tool".into(),
+        "stdio".into(),
+        // Only user settings: see `PROBE_ARGS` for why project settings are never loaded.
+        "--setting-sources".into(),
+        "user".into(),
+    ];
+    if let Some(sid) = resume_session_id
+        .map(str::trim)
+        .filter(|sid| !sid.is_empty())
+    {
+        args.push("--resume".into());
+        args.push(sid.to_string());
+        if fork_session {
+            args.push("--fork-session".into());
+        }
+    }
+    if let Some(model) = model
+        .map(str::trim)
+        .filter(|model| !model.is_empty() && *model != "default")
+    {
+        args.push("--model".into());
+        args.push(model.to_string());
+    }
+    if let Some(effort) = effort.map(str::trim).filter(|effort| !effort.is_empty()) {
+        args.push("--effort".into());
+        args.push(effort.to_string());
+    }
+    args.extend(extra_args.iter().cloned());
+    args
+}
+
+/// A partially streamed text or thinking block.
+struct StreamBlock {
+    message_id: String,
+    content_index: u32,
+    text: String,
+    offset: u64,
+}
+
+struct ClaudeTurn {
+    turn_id: String,
+    pre_commit_sha: Option<String>,
+    is_interrupting: bool,
+    next_content_index: u32,
+    text_block: Option<StreamBlock>,
+    thinking_block: Option<StreamBlock>,
+    /// Thinking finalized from `content_block_stop`; a later `assistant` frame repeating the
+    /// same text is skipped so it is never stored twice.
+    stream_finalized_thinking: Vec<String>,
+    last_context_used: Option<i64>,
+    last_context_size: Option<i64>,
+    last_cost_usd: Option<f64>,
+}
+
+impl ClaudeTurn {
+    fn new(turn_id: String, pre_commit_sha: Option<String>) -> Self {
+        Self {
+            turn_id,
+            pre_commit_sha,
+            is_interrupting: false,
+            next_content_index: 0,
+            text_block: None,
+            thinking_block: None,
+            stream_finalized_thinking: Vec::new(),
+            last_context_used: None,
+            last_context_size: None,
+            last_cost_usd: None,
+        }
+    }
+
+    fn new_block(&mut self) -> StreamBlock {
+        let content_index = self.next_content_index;
+        self.next_content_index += 1;
+        StreamBlock {
+            message_id: Uuid::new_v4().to_string(),
+            content_index,
+            text: String::new(),
+            offset: 0,
+        }
+    }
+}
+
+/// An inbound `can_use_tool` request waiting for the user.
+struct PendingClaudeApproval {
+    request_id: String,
+    original_input: Value,
+    turn_id: Option<String>,
+}
+
+/// How a turn ends.
+enum TurnEnd {
+    Completed {
+        stop_reason: String,
+    },
+    Interrupted {
+        reason: String,
+    },
+    Failed {
+        message: String,
+        auth_required: bool,
+    },
+}
+
+/// Escalation step armed by an interrupt.
+#[derive(Clone, Copy)]
+enum InterruptStage {
+    SendSigint,
+    ForceKill,
+}
+
+/// Spawns a non-blocking native Claude Code Session Actor for a thread.
+pub fn spawn_claude_session_actor(
+    config: ClaudeLaunchConfig,
+    store: CoreStore,
+    active_turns: Arc<AtomicUsize>,
+    active_turns_hook: Option<Arc<dyn Fn(usize) + Send + Sync>>,
+    turn_ended_hook: Option<TurnEndedHook>,
+    checkpoint_hook: Option<Arc<dyn TurnCheckpointHook>>,
+) -> mpsc::Sender<SessionCommand> {
+    let (cmd_tx, cmd_rx) = mpsc::channel::<SessionCommand>(64);
+    tokio::spawn(async move {
+        let actor = ClaudeActor {
+            session_id: config.existing_session_id.clone(),
+            fork_next_spawn: config.fork_session,
+            model: config.model.clone(),
+            effort: config.effort.clone(),
+            config,
+            store,
+            active_turns,
+            active_turns_hook,
+            turn_ended_hook,
+            checkpoint_hook,
+            process: None,
+            launched_settings: None,
+            initialized: false,
+            pending_frames: Vec::new(),
+            next_request_seq: 0,
+            active_turn: None,
+            pending_approvals: HashMap::new(),
+            interrupt_stage: None,
+        };
+        actor.run(cmd_rx).await;
+    });
+    cmd_tx
+}
+
+struct ClaudeActor {
+    config: ClaudeLaunchConfig,
+    store: CoreStore,
+    active_turns: Arc<AtomicUsize>,
+    active_turns_hook: Option<Arc<dyn Fn(usize) + Send + Sync>>,
+    turn_ended_hook: Option<TurnEndedHook>,
+    checkpoint_hook: Option<Arc<dyn TurnCheckpointHook>>,
+    process: Option<RunningProcess>,
+    /// Newest session id reported by `system/init` or `result`.
+    session_id: Option<String>,
+    /// Whether the next spawn adds `--fork-session` (cleared once used).
+    fork_next_spawn: bool,
+    /// Model and effort the next turn should run with.
+    model: Option<String>,
+    effort: Option<String>,
+    /// Model and effort the running process was started with.
+    launched_settings: Option<(Option<String>, Option<String>)>,
+    /// True once the CLI answered `initialize`; user frames wait until then.
+    initialized: bool,
+    pending_frames: Vec<Value>,
+    next_request_seq: u64,
+    active_turn: Option<ClaudeTurn>,
+    pending_approvals: HashMap<String, PendingClaudeApproval>,
+    interrupt_stage: Option<(Instant, InterruptStage)>,
+}
+
+impl ClaudeActor {
+    fn notify_active_turns(&self, count: usize) {
+        if let Some(ref hook) = self.active_turns_hook {
+            hook(count);
+        }
+    }
+
+    fn increment_active_turns(&self) {
+        let next = self.active_turns.fetch_add(1, Ordering::SeqCst) + 1;
+        self.notify_active_turns(next);
+    }
+
+    fn decrement_active_turns(&self) {
+        let prev = self.active_turns.fetch_sub(1, Ordering::SeqCst);
+        self.notify_active_turns(prev.saturating_sub(1));
+    }
+
+    fn notify_turn_ended(&self, outcome: TurnOutcome) {
+        if let Some(ref hook) = self.turn_ended_hook {
+            hook(self.config.thread_id.clone(), outcome);
+        }
+    }
+
+    async fn append_event(&self, turn_id: Option<&str>, event: DurableEvent) {
+        if let Err(err) = self
+            .store
+            .append_durable_event(&self.config.thread_id, turn_id, event)
+            .await
+        {
+            warn!(thread_id = %self.config.thread_id, error = %err, "failed to append durable event");
+        }
+    }
+
+    async fn send_json(&self, value: &Value) -> Result<(), String> {
+        let Some(ref proc_state) = self.process else {
+            return Err("Claude Code process is not running".to_string());
+        };
+        let Some(ref stdin_tx) = proc_state.stdin_tx else {
+            return Err("Claude Code stdin pipe is closed".to_string());
+        };
+        match stdin_tx.send(value.to_string()).await {
+            Ok(()) => Ok(()),
+            Err(_) => Err("Claude Code stdin writer task closed".to_string()),
+        }
+    }
+
+    /// Writes a user frame now, or once the CLI has answered `initialize`.
+    async fn send_user_frame(&mut self, frame: Value) -> Result<(), String> {
+        if self.initialized {
+            self.send_json(&frame).await
+        } else {
+            self.pending_frames.push(frame);
+            Ok(())
+        }
+    }
+
+    async fn send_control_request(&mut self, prefix: &str, request: Value) -> Result<(), String> {
+        self.next_request_seq += 1;
+        let request_id = format!("{prefix}-{}", self.next_request_seq);
+        self.send_json(&json!({
+            "type": "control_request",
+            "request_id": request_id,
+            "request": request,
+        }))
+        .await
+    }
+
+    async fn send_control_success(&self, request_id: &str, response: Value) {
+        if let Err(err) = self
+            .send_json(&json!({
+                "type": "control_response",
+                "response": {
+                    "subtype": "success",
+                    "request_id": request_id,
+                    "response": response,
+                }
+            }))
+            .await
+        {
+            debug!(error = %err, "failed to send control_response");
+        }
+    }
+
+    async fn send_control_error(&self, request_id: &str, error: &str) {
+        if let Err(err) = self
+            .send_json(&json!({
+                "type": "control_response",
+                "response": {
+                    "subtype": "error",
+                    "request_id": request_id,
+                    "error": error,
+                }
+            }))
+            .await
+        {
+            debug!(error = %err, "failed to send control_response error");
+        }
+    }
+
+    /// Persists a newly reported session id (they change on `--fork-session` and may change on
+    /// `--resume`).
+    async fn record_session_id(&mut self, frame: &Value) {
+        let Some(sid) = frame
+            .get("session_id")
+            .and_then(Value::as_str)
+            .filter(|sid| !sid.is_empty())
+        else {
+            return;
+        };
+        if self.session_id.as_deref() == Some(sid) {
+            return;
+        }
+        self.session_id = Some(sid.to_string());
+        if let Err(err) = self
+            .store
+            .update_thread_provider_session_id(&self.config.thread_id, sid)
+            .await
+        {
+            warn!(error = %err, "failed to persist Claude Code session id");
+        }
+    }
+
+    // ----- process lifecycle -------------------------------------------------------------
+
+    async fn spawn_process(&mut self) -> Result<(), String> {
+        let resume = self.session_id.clone();
+        let fork = self.fork_next_spawn && resume.is_some();
+        let args = claude_session_args(
+            resume.as_deref(),
+            fork,
+            self.model.as_deref(),
+            self.effort.as_deref(),
+            &self.config.extra_args,
+        );
+        let process = match spawn_acp_process(
+            &self.config.command,
+            &args,
+            &self.config.cwd,
+            &self.config.env,
+            Some(&self.config.thread_id),
+            &self.store,
+        )
+        .await
+        {
+            Ok(process) => process,
+            Err(err) => return Err(err),
+        };
+        self.process = Some(process);
+        self.fork_next_spawn = false;
+        self.initialized = false;
+        self.pending_frames.clear();
+        self.launched_settings = Some((self.model.clone(), self.effort.clone()));
+        self.send_json(&json!({
+            "type": "control_request",
+            "request_id": INIT_REQUEST_ID,
+            "request": { "subtype": "initialize" },
+        }))
+        .await
+    }
+
+    /// Stops the process (stdin EOF, then signal escalation). The session id is kept so the
+    /// next spawn resumes it.
+    async fn stop_process(&mut self, emit_exit_event: bool, force: bool) {
+        let Some(mut proc_state) = self.process.take() else {
+            return;
+        };
+        let exit_code = if force {
+            proc_state.force_kill(&self.store).await
+        } else {
+            proc_state.terminate(&self.store).await
+        };
+        self.initialized = false;
+        self.pending_frames.clear();
+        self.launched_settings = None;
+        if emit_exit_event {
+            let stderr_tail = proc_state.stderr_tail.lock().clone();
+            self.append_event(
+                None,
+                DurableEvent::SessionExited {
+                    thread_id: self.config.thread_id.clone(),
+                    code: exit_code,
+                    stderr_tail,
+                },
+            )
+            .await;
+        }
+    }
+
+    fn stderr_summary(&self) -> String {
+        let Some(ref proc_state) = self.process else {
+            return String::new();
+        };
+        let mut tail = proc_state.stderr_tail.lock().clone();
+        crate::process::truncate_to_tail(&mut tail, STDERR_IN_ERROR_MAX_BYTES);
+        tail
+    }
+
+    // ----- turn lifecycle ----------------------------------------------------------------
+
+    async fn flush_open_buffers(&self, turn: &mut ClaudeTurn) {
+        if let Some(block) = turn.thinking_block.take()
+            && !block.text.is_empty()
+        {
+            self.append_event(
+                Some(&turn.turn_id),
+                DurableEvent::ThinkingCompleted {
+                    thread_id: self.config.thread_id.clone(),
+                    turn_id: turn.turn_id.clone(),
+                    message_id: block.message_id,
+                    content_index: block.content_index,
+                    text: block.text,
+                },
+            )
+            .await;
+        }
+        if let Some(block) = turn.text_block.take()
+            && !block.text.is_empty()
+        {
+            self.append_event(
+                Some(&turn.turn_id),
+                DurableEvent::MessageCompleted {
+                    thread_id: self.config.thread_id.clone(),
+                    turn_id: turn.turn_id.clone(),
+                    message_id: block.message_id,
+                    content_index: block.content_index,
+                    text: block.text,
+                },
+            )
+            .await;
+        }
+    }
+
+    /// Finishes the active turn: flushes streamed text, captures the post-turn checkpoint,
+    /// stores the final status and event, then reports the outcome (in that order, so the next
+    /// queued turn starts only after the checkpoint is stored).
+    async fn end_turn(&mut self, end: TurnEnd) {
+        self.interrupt_stage = None;
+        self.cancel_all_pending_approvals(false).await;
+        let Some(mut turn) = self.active_turn.take() else {
+            return;
+        };
+        self.flush_open_buffers(&mut turn).await;
+        record_post_checkpoint(
+            &self.store,
+            self.checkpoint_hook.as_ref(),
+            &self.config.thread_id,
+            &turn.turn_id,
+            self.config.cwd.clone(),
+            turn.pre_commit_sha.take(),
+        )
+        .await;
+
+        let (status, thread_status, thread_message, outcome) = match &end {
+            TurnEnd::Completed { .. } => (
+                TurnStatus::Completed,
+                ThreadStatus::Idle,
+                None,
+                TurnOutcome::Completed,
+            ),
+            TurnEnd::Interrupted { .. } => (
+                TurnStatus::Interrupted,
+                ThreadStatus::Idle,
+                None,
+                TurnOutcome::Interrupted,
+            ),
+            TurnEnd::Failed { message, .. } => (
+                TurnStatus::Failed,
+                ThreadStatus::Error,
+                Some(message.clone()),
+                TurnOutcome::Failed,
+            ),
+        };
+        if let Err(err) = self
+            .store
+            .finish_turn(
+                &turn.turn_id,
+                status,
+                turn.last_context_used,
+                turn.last_context_size,
+                turn.last_cost_usd,
+            )
+            .await
+        {
+            warn!(error = %err, "failed to finish Claude Code turn");
+        }
+        if let Err(err) = self
+            .store
+            .update_thread_status(&self.config.thread_id, thread_status, thread_message)
+            .await
+        {
+            warn!(error = %err, "failed to update thread status");
+        }
+        self.decrement_active_turns();
+        let finished_at_ms = now_epoch_ms();
+        let thread_id = self.config.thread_id.clone();
+        let turn_id = turn.turn_id.clone();
+        let event = match end {
+            TurnEnd::Completed { stop_reason } => DurableEvent::TurnCompleted {
+                thread_id,
+                turn_id,
+                stop_reason,
+                finished_at_ms,
+            },
+            TurnEnd::Interrupted { reason } => DurableEvent::TurnInterrupted {
+                thread_id,
+                turn_id,
+                reason,
+                finished_at_ms,
+            },
+            TurnEnd::Failed {
+                message,
+                auth_required,
+            } => DurableEvent::TurnFailed {
+                thread_id,
+                turn_id,
+                message,
+                auth_required,
+                finished_at_ms,
+            },
+        };
+        self.append_event(Some(&turn.turn_id), event).await;
+        self.notify_turn_ended(outcome);
+    }
+
+    /// Answers every pending `can_use_tool` with a deny (`interrupt: true` when the turn is
+    /// being interrupted) and marks the approvals cancelled.
+    async fn cancel_all_pending_approvals(&mut self, interrupt: bool) {
+        let entries: Vec<(String, PendingClaudeApproval)> =
+            self.pending_approvals.drain().collect();
+        for (approval_id, entry) in entries {
+            self.send_control_success(
+                &entry.request_id,
+                json!({
+                    "behavior": "deny",
+                    "message": "Turn interrupted by user",
+                    "interrupt": interrupt,
+                }),
+            )
+            .await;
+            if let Err(err) = self.store.cancel_pending_approval(&approval_id).await {
+                warn!(error = %err, "failed to cancel pending approval");
+            }
+            self.append_event(
+                entry.turn_id.as_deref(),
+                DurableEvent::PermissionResolved {
+                    thread_id: self.config.thread_id.clone(),
+                    turn_id: entry.turn_id.clone(),
+                    approval_id,
+                    status: ApprovalStatus::Cancelled,
+                    decision: None,
+                },
+            )
+            .await;
+        }
+    }
+
+    /// Marks every pending approval cancelled after the CLI died. Unlike
+    /// `cancel_all_pending_approvals`, nothing is written to the (closed) stdin.
+    async fn cancel_orphaned_approvals(&mut self) {
+        let entries: Vec<(String, PendingClaudeApproval)> =
+            self.pending_approvals.drain().collect();
+        for (approval_id, entry) in entries {
+            if let Err(err) = self.store.cancel_pending_approval(&approval_id).await {
+                warn!(error = %err, "failed to cancel orphaned approval");
+            }
+            self.append_event(
+                entry.turn_id.as_deref(),
+                DurableEvent::PermissionResolved {
+                    thread_id: self.config.thread_id.clone(),
+                    turn_id: entry.turn_id.clone(),
+                    approval_id,
+                    status: ApprovalStatus::Cancelled,
+                    decision: None,
+                },
+            )
+            .await;
+        }
+    }
+
+    // ----- commands ----------------------------------------------------------------------
+
+    async fn start_turn(
+        &mut self,
+        turn_id: String,
+        text: String,
+        attachments: Vec<AttachmentRef>,
+        model: Option<String>,
+        config_values: Vec<AgentConfigValue>,
+        pre_commit_sha: Option<String>,
+    ) {
+        if self.active_turn.is_some() {
+            warn!(thread_id = %self.config.thread_id, "Claude Code turn already active; rejecting new prompt");
+            let _ = self
+                .store
+                .finish_turn(&turn_id, TurnStatus::Failed, None, None, None)
+                .await;
+            self.append_event(
+                Some(&turn_id),
+                DurableEvent::TurnFailed {
+                    thread_id: self.config.thread_id.clone(),
+                    turn_id: turn_id.clone(),
+                    message: "Another turn is still running".to_string(),
+                    auth_required: false,
+                    finished_at_ms: now_epoch_ms(),
+                },
+            )
+            .await;
+            return;
+        }
+        if let Some(model) = model {
+            self.model = Some(model);
+        }
+        for value in config_values {
+            match value.config_id.as_str() {
+                "effort" => self.effort = Some(value.value),
+                "model" => self.model = Some(value.value),
+                other => debug!(config_id = %other, "ignoring unsupported Claude Code option"),
+            }
+        }
+
+        self.increment_active_turns();
+        self.active_turn = Some(ClaudeTurn::new(turn_id, pre_commit_sha));
+        let frame = user_frame(&text, &attachments).await;
+
+        // Model and effort are launch flags; changing them restarts the CLI on the same session.
+        let desired = (self.model.clone(), self.effort.clone());
+        if self.process.is_some() && self.launched_settings.as_ref() != Some(&desired) {
+            self.stop_process(false, false).await;
+        }
+        if self.process.is_none()
+            && let Err(err) = self.spawn_process().await
+        {
+            self.end_turn(TurnEnd::Failed {
+                message: err,
+                auth_required: false,
+            })
+            .await;
+            self.stop_process(false, true).await;
+            return;
+        }
+        if let Err(err) = self.send_user_frame(frame).await {
+            self.end_turn(TurnEnd::Failed {
+                message: err,
+                auth_required: false,
+            })
+            .await;
+        }
+    }
+
+    async fn handle_command(&mut self, cmd: SessionCommand) -> Option<oneshot::Sender<()>> {
+        match cmd {
+            SessionCommand::SendPrompt {
+                turn_id,
+                text,
+                attachments,
+                model,
+                config_values,
+                pre_commit_sha,
+            } => {
+                self.start_turn(
+                    turn_id,
+                    text,
+                    attachments,
+                    model,
+                    config_values,
+                    pre_commit_sha,
+                )
+                .await;
+                None
+            }
+            SessionCommand::MidTurnInput {
+                text,
+                attachments,
+                user_message,
+                reply,
+            } => {
+                // Acknowledge only input the running turn actually received; on `false` the
+                // manager queues or starts it instead of losing it.
+                let active_turn_id = match (&self.active_turn, &self.process) {
+                    (Some(turn), Some(_)) => Some(turn.turn_id.clone()),
+                    _ => None,
+                };
+                let Some(active_turn_id) = active_turn_id else {
+                    debug!(thread_id = %self.config.thread_id, "no active Claude Code turn for mid-turn input");
+                    let _ = reply.send(false);
+                    return None;
+                };
+                let frame = user_frame(&text, &attachments).await;
+                if let Err(err) = self.send_user_frame(frame).await {
+                    warn!(error = %err, "failed to send mid-turn input");
+                    let _ = reply.send(false);
+                    return None;
+                }
+                // Persisted here, before any output the input causes is handled, so the
+                // message always precedes the reply and the turn end in the timeline.
+                let mut event = *user_message;
+                if let DurableEvent::UserMessage { turn_id, .. } = &mut event {
+                    turn_id.clone_from(&active_turn_id);
+                }
+                self.append_event(Some(&active_turn_id), event).await;
+                let _ = reply.send(true);
+                None
+            }
+            SessionCommand::RespondPermission {
+                approval_id,
+                decision,
+            } => {
+                self.respond_permission(approval_id, decision).await;
+                None
+            }
+            SessionCommand::Interrupt => {
+                self.interrupt().await;
+                None
+            }
+            SessionCommand::Shutdown { reply } => Some(reply),
+        }
+    }
+
+    async fn respond_permission(&mut self, approval_id: String, decision: ApprovalDecision) {
+        let Some(entry) = self.pending_approvals.remove(&approval_id) else {
+            return;
+        };
+        let (response, status) = match decision {
+            ApprovalDecision::AllowOnce | ApprovalDecision::AllowProject => (
+                json!({ "behavior": "allow", "updatedInput": entry.original_input }),
+                ApprovalStatus::Approved,
+            ),
+            ApprovalDecision::Deny => (
+                json!({ "behavior": "deny", "message": "Denied by user", "interrupt": false }),
+                ApprovalStatus::Denied,
+            ),
+        };
+        self.send_control_success(&entry.request_id, response).await;
+        if self.pending_approvals.is_empty() && self.active_turn.is_some() {
+            let _ = self
+                .store
+                .update_thread_status(&self.config.thread_id, ThreadStatus::Running, None)
+                .await;
+        }
+        self.append_event(
+            entry.turn_id.as_deref(),
+            DurableEvent::PermissionResolved {
+                thread_id: self.config.thread_id.clone(),
+                turn_id: entry.turn_id.clone(),
+                approval_id,
+                status,
+                decision: Some(decision),
+            },
+        )
+        .await;
+    }
+
+    async fn interrupt(&mut self) {
+        self.cancel_all_pending_approvals(true).await;
+        let Some(turn) = self.active_turn.as_mut() else {
+            return;
+        };
+        turn.is_interrupting = true;
+        if self.process.is_none() {
+            self.end_turn(TurnEnd::Interrupted {
+                reason: "cancelled".to_string(),
+            })
+            .await;
+            return;
+        }
+        if let Err(err) = self
+            .send_control_request("int", json!({ "subtype": "interrupt" }))
+            .await
+        {
+            debug!(error = %err, "failed to send interrupt control request");
+        }
+        if self.interrupt_stage.is_none() {
+            self.interrupt_stage = Some((
+                Instant::now() + INTERRUPT_SIGINT_AFTER,
+                InterruptStage::SendSigint,
+            ));
+        }
+    }
+
+    async fn on_interrupt_timer(&mut self, stage: InterruptStage) {
+        self.interrupt_stage = None;
+        if self.active_turn.is_none() {
+            return;
+        }
+        match stage {
+            InterruptStage::SendSigint => {
+                warn!(thread_id = %self.config.thread_id, "Claude Code ignored interrupt; sending SIGINT");
+                if let Some(ref proc_state) = self.process {
+                    send_sigint(proc_state.leader_pid);
+                }
+                self.interrupt_stage = Some((
+                    Instant::now() + INTERRUPT_KILL_AFTER,
+                    InterruptStage::ForceKill,
+                ));
+            }
+            InterruptStage::ForceKill => {
+                warn!(thread_id = %self.config.thread_id, "Claude Code still running after SIGINT; killing it");
+                // Kill and reap first so the post-turn checkpoint in `end_turn` never captures
+                // files a hung process is still writing.
+                self.stop_process(true, true).await;
+                self.end_turn(TurnEnd::Interrupted {
+                    reason: "interrupt timed out".to_string(),
+                })
+                .await;
+            }
+        }
+    }
+
+    // ----- inbound frames ----------------------------------------------------------------
+
+    async fn handle_stdout_line(&mut self, line: &str) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let frame: Value = match serde_json::from_str(trimmed) {
+            Ok(value) => value,
+            Err(err) => {
+                debug!(thread_id = %self.config.thread_id, error = %err, "skipping malformed Claude Code NDJSON line");
+                return;
+            }
+        };
+        let frame_type = match frame.get("type").and_then(Value::as_str) {
+            Some(kind) => kind.to_string(),
+            None => {
+                debug!("skipping Claude Code frame without a type");
+                return;
+            }
+        };
+        match frame_type.as_str() {
+            "system" => {
+                if frame.get("subtype").and_then(Value::as_str) == Some("init") {
+                    self.record_session_id(&frame).await;
+                }
+            }
+            "stream_event" => self.handle_stream_event(&frame).await,
+            "assistant" => self.handle_assistant(&frame).await,
+            "user" => self.handle_user(&frame).await,
+            "result" => self.handle_result(&frame).await,
+            "control_request" => self.handle_control_request(&frame).await,
+            "control_response" => self.handle_control_response(&frame).await,
+            other => debug!(frame_type = %other, "skipping unknown Claude Code frame"),
+        }
+    }
+
+    async fn handle_control_response(&mut self, frame: &Value) {
+        let Some(response) = frame.get("response") else {
+            return;
+        };
+        let request_id = match response.get("request_id").and_then(Value::as_str) {
+            Some(id) => id,
+            None => "",
+        };
+        let is_error = response.get("subtype").and_then(Value::as_str) == Some("error");
+        if is_error {
+            warn!(
+                thread_id = %self.config.thread_id,
+                request_id = %request_id,
+                error = ?response.get("error"),
+                "Claude Code rejected a control request"
+            );
+        }
+        if request_id == INIT_REQUEST_ID && !self.initialized {
+            // A CLI without `initialize` still runs stream-json turns, so an error here is
+            // not fatal.
+            self.initialized = true;
+            let frames = std::mem::take(&mut self.pending_frames);
+            for pending in frames {
+                if let Err(err) = self.send_json(&pending).await {
+                    self.end_turn(TurnEnd::Failed {
+                        message: err,
+                        auth_required: false,
+                    })
+                    .await;
+                    return;
+                }
+            }
+        }
+    }
+
+    async fn handle_control_request(&mut self, frame: &Value) {
+        let request_id = match frame.get("request_id").and_then(Value::as_str) {
+            Some(id) => id.to_string(),
+            None => {
+                debug!("skipping Claude Code control_request without request_id");
+                return;
+            }
+        };
+        let request = match frame.get("request") {
+            Some(request) => request,
+            None => &Value::Null,
+        };
+        let subtype = match request.get("subtype").and_then(Value::as_str) {
+            Some(subtype) => subtype,
+            None => "",
+        };
+        if subtype == "can_use_tool" {
+            self.handle_can_use_tool(request_id, request).await;
+            return;
+        }
+        self.send_control_error(
+            &request_id,
+            &format!("Unsupported control_request subtype: {subtype}"),
+        )
+        .await;
+    }
+
+    async fn handle_can_use_tool(&mut self, request_id: String, request: &Value) {
+        let tool_name = match request.get("tool_name").and_then(Value::as_str) {
+            Some(name) => name.to_string(),
+            None => "tool".to_string(),
+        };
+        let input = match request.get("input") {
+            Some(input) if input.is_object() => input.clone(),
+            _ => json!({}),
+        };
+        let subject = permission_subject_from_claude_tool(&tool_name, &input, &self.config.cwd);
+        let verdict = match self
+            .store
+            .evaluate_approval_rules(&self.config.thread_id, &subject)
+            .await
+        {
+            Ok(verdict) => verdict,
+            Err(err) => {
+                warn!(error = %err, "failed to evaluate approval rules; asking the user");
+                RuleVerdict::Ask
+            }
+        };
+        match verdict {
+            RuleVerdict::Allow => {
+                self.send_control_success(
+                    &request_id,
+                    json!({ "behavior": "allow", "updatedInput": input }),
+                )
+                .await;
+                return;
+            }
+            RuleVerdict::Deny => {
+                self.send_control_success(
+                    &request_id,
+                    json!({
+                        "behavior": "deny",
+                        "message": "Denied by KingsCode approval rule",
+                        "interrupt": false,
+                    }),
+                )
+                .await;
+                return;
+            }
+            RuleVerdict::Ask => {}
+        }
+
+        let turn_id = self.active_turn.as_ref().map(|turn| turn.turn_id.clone());
+        let payload = json!({
+            "toolName": tool_name,
+            "input": input,
+            "toolUseId": request.get("tool_use_id"),
+            "decisionReason": request.get("decision_reason"),
+            "blockedPath": request.get("blocked_path"),
+        });
+        let summary = tool_title(&tool_name, &input);
+        let approval = match self
+            .store
+            .insert_pending_approval(
+                &self.config.thread_id,
+                turn_id.as_deref(),
+                &tool_name,
+                &summary,
+                payload,
+                rule_candidate(&subject),
+            )
+            .await
+        {
+            Ok(approval) => approval,
+            Err(err) => {
+                warn!(error = %err, "failed to persist pending approval; denying");
+                self.send_control_success(
+                    &request_id,
+                    json!({
+                        "behavior": "deny",
+                        "message": "KingsCode could not record the approval request",
+                        "interrupt": false,
+                    }),
+                )
+                .await;
+                return;
+            }
+        };
+        self.pending_approvals.insert(
+            approval.id.clone(),
+            PendingClaudeApproval {
+                request_id,
+                original_input: input,
+                turn_id: turn_id.clone(),
+            },
+        );
+        let _ = self
+            .store
+            .update_thread_status(&self.config.thread_id, ThreadStatus::WaitingApproval, None)
+            .await;
+        self.append_event(
+            turn_id.as_deref(),
+            DurableEvent::PermissionRequested {
+                thread_id: self.config.thread_id.clone(),
+                turn_id: turn_id.clone(),
+                approval_id: approval.id,
+                tool_name: approval.tool_name,
+                summary: approval.summary,
+                payload: approval.payload,
+                rule_candidate: approval.rule_candidate,
+            },
+        )
+        .await;
+    }
+
+    async fn handle_stream_event(&mut self, frame: &Value) {
+        let Some(event) = frame.get("event") else {
+            return;
+        };
+        let Some(mut turn) = self.active_turn.take() else {
+            return;
+        };
+        match event.get("type").and_then(Value::as_str) {
+            Some("content_block_start") => {
+                match event.pointer("/content_block/type").and_then(Value::as_str) {
+                    Some("text") if turn.text_block.is_none() => {
+                        turn.text_block = Some(turn.new_block());
+                    }
+                    Some("thinking") if turn.thinking_block.is_none() => {
+                        turn.thinking_block = Some(turn.new_block());
+                    }
+                    _ => {}
+                }
+            }
+            Some("content_block_delta") => {
+                let delta = event.get("delta");
+                match delta.and_then(|d| d.get("type")).and_then(Value::as_str) {
+                    Some("text_delta") => {
+                        if let Some(text) =
+                            delta.and_then(|d| d.get("text")).and_then(Value::as_str)
+                        {
+                            self.push_delta(&mut turn, text, false);
+                        }
+                    }
+                    Some("thinking_delta") => {
+                        if let Some(text) = delta
+                            .and_then(|d| d.get("thinking"))
+                            .and_then(Value::as_str)
+                        {
+                            self.push_delta(&mut turn, text, true);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Some("content_block_stop") => {
+                // Thinking may never be repeated in an `assistant` frame, so finalize it here.
+                if let Some(block) = turn.thinking_block.take() {
+                    if block.text.is_empty() {
+                        turn.thinking_block = Some(block);
+                    } else {
+                        turn.stream_finalized_thinking.push(block.text.clone());
+                        self.append_event(
+                            Some(&turn.turn_id),
+                            DurableEvent::ThinkingCompleted {
+                                thread_id: self.config.thread_id.clone(),
+                                turn_id: turn.turn_id.clone(),
+                                message_id: block.message_id,
+                                content_index: block.content_index,
+                                text: block.text,
+                            },
+                        )
+                        .await;
+                    }
+                }
+            }
+            _ => {}
+        }
+        self.active_turn = Some(turn);
+    }
+
+    fn push_delta(&self, turn: &mut ClaudeTurn, text: &str, is_thinking: bool) {
+        let mut block = match if is_thinking {
+            turn.thinking_block.take()
+        } else {
+            turn.text_block.take()
+        } {
+            Some(block) => block,
+            None => turn.new_block(),
+        };
+        let offset = block.offset;
+        block.offset += match u64::try_from(text.len()) {
+            Ok(len) => len,
+            Err(_) => 0,
+        };
+        block.text.push_str(text);
+        let thread_id = self.config.thread_id.clone();
+        let turn_id = turn.turn_id.clone();
+        let message_id = block.message_id.clone();
+        let content_index = block.content_index;
+        let delta = if is_thinking {
+            EphemeralDelta::ThinkingDelta {
+                thread_id,
+                turn_id,
+                message_id,
+                content_index,
+                offset,
+                text: text.to_string(),
+            }
+        } else {
+            EphemeralDelta::TextDelta {
+                thread_id,
+                turn_id,
+                message_id,
+                content_index,
+                offset,
+                text: text.to_string(),
+            }
+        };
+        self.store
+            .publish_ephemeral_delta(&self.config.thread_id, delta);
+        if is_thinking {
+            turn.thinking_block = Some(block);
+        } else {
+            turn.text_block = Some(block);
+        }
+    }
+
+    async fn handle_assistant(&mut self, frame: &Value) {
+        self.record_session_id(frame).await;
+        let Some(items) = frame.pointer("/message/content").and_then(Value::as_array) else {
+            return;
+        };
+        let Some(mut turn) = self.active_turn.take() else {
+            return;
+        };
+        for item in items {
+            match item.get("type").and_then(Value::as_str) {
+                Some("thinking") => {
+                    let Some(text) = item.get("thinking").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let block = match turn.thinking_block.take() {
+                        Some(block) => block,
+                        None => {
+                            if let Some(pos) = turn
+                                .stream_finalized_thinking
+                                .iter()
+                                .position(|done| done == text)
+                            {
+                                turn.stream_finalized_thinking.remove(pos);
+                                continue;
+                            }
+                            turn.new_block()
+                        }
+                    };
+                    if text.is_empty() {
+                        continue;
+                    }
+                    self.append_event(
+                        Some(&turn.turn_id),
+                        DurableEvent::ThinkingCompleted {
+                            thread_id: self.config.thread_id.clone(),
+                            turn_id: turn.turn_id.clone(),
+                            message_id: block.message_id,
+                            content_index: block.content_index,
+                            text: text.to_string(),
+                        },
+                    )
+                    .await;
+                }
+                Some("text") => {
+                    let Some(text) = item.get("text").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    // Reuse the streamed block's id so the UI swaps its buffer for the final text.
+                    let block = match turn.text_block.take() {
+                        Some(block) => block,
+                        None => turn.new_block(),
+                    };
+                    if text.is_empty() {
+                        continue;
+                    }
+                    self.append_event(
+                        Some(&turn.turn_id),
+                        DurableEvent::MessageCompleted {
+                            thread_id: self.config.thread_id.clone(),
+                            turn_id: turn.turn_id.clone(),
+                            message_id: block.message_id,
+                            content_index: block.content_index,
+                            text: text.to_string(),
+                        },
+                    )
+                    .await;
+                }
+                Some("tool_use") => {
+                    let call_id = match item.get("id").and_then(Value::as_str) {
+                        Some(id) => id.to_string(),
+                        None => Uuid::new_v4().to_string(),
+                    };
+                    let name = match item.get("name").and_then(Value::as_str) {
+                        Some(name) => name,
+                        None => "tool",
+                    };
+                    let raw_input = match item.get("input") {
+                        Some(input) => input.clone(),
+                        None => json!({}),
+                    };
+                    // Large inputs are spilled to blobs by `append_durable_event`.
+                    self.append_event(
+                        Some(&turn.turn_id),
+                        DurableEvent::ToolCallStarted {
+                            thread_id: self.config.thread_id.clone(),
+                            turn_id: turn.turn_id.clone(),
+                            call_id,
+                            title: tool_title(name, &raw_input),
+                            tool_kind: claude_tool_kind(name).to_string(),
+                            raw_input,
+                        },
+                    )
+                    .await;
+                }
+                _ => {}
+            }
+        }
+        self.active_turn = Some(turn);
+    }
+
+    async fn handle_user(&mut self, frame: &Value) {
+        // Echo of our own prompt from `--replay-user-messages`; the UserMessage is already stored.
+        if frame.get("isReplay") == Some(&Value::Bool(true)) {
+            return;
+        }
+        let Some(items) = frame.pointer("/message/content").and_then(Value::as_array) else {
+            return;
+        };
+        let Some(turn_id) = self.active_turn.as_ref().map(|turn| turn.turn_id.clone()) else {
+            return;
+        };
+        for item in items {
+            if item.get("type").and_then(Value::as_str) != Some("tool_result") {
+                continue;
+            }
+            let call_id = match item.get("tool_use_id").and_then(Value::as_str) {
+                Some(id) => id.to_string(),
+                None => continue,
+            };
+            let is_error = item.get("is_error").and_then(Value::as_bool) == Some(true);
+            let output = tool_result_text(item.get("content"));
+            self.append_event(
+                Some(&turn_id),
+                DurableEvent::ToolCallFinished {
+                    thread_id: self.config.thread_id.clone(),
+                    turn_id: turn_id.clone(),
+                    call_id,
+                    status: if is_error { "failed" } else { "completed" }.to_string(),
+                    output,
+                    raw_output: None,
+                },
+            )
+            .await;
+        }
+    }
+
+    async fn handle_result(&mut self, frame: &Value) {
+        self.record_session_id(frame).await;
+        let Some(turn) = self.active_turn.as_mut() else {
+            debug!("ignoring Claude Code result outside an active turn");
+            return;
+        };
+        let usage = parse_result_usage(frame);
+        let turn_id = turn.turn_id.clone();
+        let is_interrupting = turn.is_interrupting;
+        if let Some((used, size, cost_usd)) = usage {
+            turn.last_context_used = i64::try_from(used).ok();
+            turn.last_context_size = if size > 0 {
+                i64::try_from(size).ok()
+            } else {
+                None
+            };
+            turn.last_cost_usd = cost_usd;
+            self.append_event(
+                Some(&turn_id),
+                DurableEvent::ContextUsage {
+                    thread_id: self.config.thread_id.clone(),
+                    turn_id: turn_id.clone(),
+                    used,
+                    size,
+                    cost_usd,
+                },
+            )
+            .await;
+        }
+
+        let subtype = match frame.get("subtype").and_then(Value::as_str) {
+            Some(subtype) => subtype,
+            None => "",
+        };
+        let stop_reason = frame.get("stop_reason").and_then(Value::as_str);
+        let end =
+            if subtype == "interrupted" || stop_reason == Some("interrupted") || is_interrupting {
+                TurnEnd::Interrupted {
+                    reason: "cancelled".to_string(),
+                }
+            } else if frame.get("is_error").and_then(Value::as_bool) == Some(true) {
+                let message = result_error_message(frame, subtype);
+                let auth_required = is_auth_error(&message);
+                TurnEnd::Failed {
+                    message,
+                    auth_required,
+                }
+            } else {
+                TurnEnd::Completed {
+                    stop_reason: match stop_reason {
+                        Some(reason) if !reason.is_empty() => reason.to_string(),
+                        _ => "end_turn".to_string(),
+                    },
+                }
+            };
+        self.end_turn(end).await;
+    }
+
+    /// Stdout closed: the CLI exited (or crashed).
+    async fn on_process_exited(&mut self) {
+        self.cancel_orphaned_approvals().await;
+        if let Some(turn) = self.active_turn.as_ref() {
+            let end = if turn.is_interrupting {
+                TurnEnd::Interrupted {
+                    reason: "process exited during interrupt".to_string(),
+                }
+            } else {
+                let stderr = self.stderr_summary();
+                let message = if stderr.is_empty() {
+                    "Claude Code exited unexpectedly".to_string()
+                } else {
+                    format!("Claude Code exited unexpectedly: {stderr}")
+                };
+                let auth_required = is_auth_error(&message);
+                TurnEnd::Failed {
+                    message,
+                    auth_required,
+                }
+            };
+            self.end_turn(end).await;
+        }
+        self.stop_process(true, false).await;
+    }
+
+    async fn shutdown(&mut self) {
+        if self.active_turn.is_some() {
+            self.cancel_all_pending_approvals(true).await;
+            if let Err(err) = self
+                .send_control_request("int", json!({ "subtype": "interrupt" }))
+                .await
+            {
+                debug!(error = %err, "failed to send interrupt during shutdown");
+            }
+            self.end_turn(TurnEnd::Interrupted {
+                reason: "shutdown".to_string(),
+            })
+            .await;
+        }
+        self.stop_process(true, false).await;
+    }
+
+    async fn run(mut self, mut cmd_rx: mpsc::Receiver<SessionCommand>) {
+        loop {
+            let timer = self.interrupt_stage;
+            let has_process = self.process.is_some();
+            tokio::select! {
+                cmd_opt = cmd_rx.recv() => {
+                    let Some(cmd) = cmd_opt else {
+                        self.shutdown().await;
+                        break;
+                    };
+                    if let Some(reply) = self.handle_command(cmd).await {
+                        self.shutdown().await;
+                        let _ = reply.send(());
+                        break;
+                    }
+                }
+                line_opt = async {
+                    match self.process.as_mut() {
+                        Some(proc_state) => proc_state.stdout_rx.recv().await,
+                        None => std::future::pending().await,
+                    }
+                }, if has_process => {
+                    match line_opt {
+                        Some(Ok(line)) => self.handle_stdout_line(&line).await,
+                        Some(Err(err)) => {
+                            warn!(thread_id = %self.config.thread_id, error = %err, "Claude Code stdout stream error");
+                            self.on_process_exited().await;
+                        }
+                        None => self.on_process_exited().await,
+                    }
+                }
+                _ = async {
+                    match timer {
+                        Some((deadline, _)) => tokio::time::sleep_until(deadline).await,
+                        None => std::future::pending().await,
+                    }
+                }, if timer.is_some() => {
+                    if let Some((_, stage)) = timer {
+                        self.on_interrupt_timer(stage).await;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Sends `SIGINT` to the CLI leader only (not its process group), like Ctrl-C in a terminal.
+fn send_sigint(leader_pid: u32) {
+    #[cfg(unix)]
+    {
+        if let Ok(pid) = i32::try_from(leader_pid)
+            && pid > 0
+        {
+            let _ = nix::sys::signal::kill(
+                nix::unistd::Pid::from_raw(pid),
+                nix::sys::signal::Signal::SIGINT,
+            );
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = leader_pid;
+    }
+}
+
+/// Builds a `{"type":"user"}` stdin frame: one text block (listing non-image attachments)
+/// plus base64 image blocks for supported images.
+async fn user_frame(text: &str, attachments: &[AttachmentRef]) -> Value {
+    let mut path_only = Vec::new();
+    let mut image_blocks = Vec::new();
+    for att in attachments {
+        let mime = att.mime_type.trim().to_ascii_lowercase();
+        let is_supported_image = matches!(
+            mime.as_str(),
+            "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+        );
+        if is_supported_image
+            && att.size_bytes <= MAX_INLINE_IMAGE_BYTES_U64
+            && let Some(ref path) = att.path
+            && let Ok(bytes) = tokio::fs::read(path).await
+            && bytes.len() <= MAX_INLINE_IMAGE_BYTES
+        {
+            image_blocks.push(json!({
+                "type": "image",
+                "source": {
+                    "type": "base64",
+                    "media_type": mime,
+                    "data": base64::engine::general_purpose::STANDARD.encode(&bytes),
+                }
+            }));
+        } else {
+            path_only.push(att.clone());
+        }
+    }
+    let mut blocks = vec![json!({
+        "type": "text",
+        "text": format_prompt_with_attachments(text, &path_only),
+    })];
+    blocks.extend(image_blocks);
+    json!({
+        "type": "user",
+        "message": { "role": "user", "content": blocks },
+    })
+}
+
+/// ACP-style tool kind for a Claude Code tool name.
+fn claude_tool_kind(name: &str) -> &'static str {
+    match name {
+        "Bash" | "BashOutput" | "KillShell" => "execute",
+        "Read" => "read",
+        "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => "edit",
+        "Glob" | "Grep" => "search",
+        "WebFetch" | "WebSearch" => "fetch",
+        "Task" | "TodoWrite" => "think",
+        _ => "other",
+    }
+}
+
+/// Short label for a tool call: the tool name plus its command, path or pattern.
+fn tool_title(name: &str, input: &Value) -> String {
+    let detail = [
+        "command",
+        "file_path",
+        "notebook_path",
+        "path",
+        "pattern",
+        "url",
+    ]
+    .iter()
+    .find_map(|key| input.get(*key).and_then(Value::as_str))
+    .and_then(|text| text.lines().next())
+    .map(str::trim)
+    .filter(|text| !text.is_empty())
+    .map(str::to_string);
+    match detail {
+        Some(detail) => format!("{name}: {detail}"),
+        None => name.to_string(),
+    }
+}
+
+/// Text of a `tool_result` content: a string, or the text blocks of an array.
+fn tool_result_text(content: Option<&Value>) -> Option<String> {
+    match content {
+        Some(Value::String(text)) => Some(text.clone()),
+        Some(Value::Array(blocks)) => {
+            let text: Vec<&str> = blocks
+                .iter()
+                .filter_map(|block| block.get("text").and_then(Value::as_str))
+                .collect();
+            if text.is_empty() {
+                None
+            } else {
+                Some(text.join("\n"))
+            }
+        }
+        _ => None,
+    }
+}
+
+/// `(used_tokens, context_window, cost_usd)` from a `result` frame, or `None` without `usage`.
+/// Used tokens count input plus cache reads and writes; the window comes from `modelUsage`
+/// (0 when unknown).
+fn parse_result_usage(frame: &Value) -> Option<(u64, u64, Option<f64>)> {
+    let Some(usage) = frame.get("usage").filter(|usage| usage.is_object()) else {
+        return None;
+    };
+    let field = |key: &str| match usage.get(key).and_then(Value::as_u64) {
+        Some(value) => value,
+        None => 0,
+    };
+    let used = field("input_tokens")
+        .saturating_add(field("cache_read_input_tokens"))
+        .saturating_add(field("cache_creation_input_tokens"));
+    let largest_window = frame
+        .get("modelUsage")
+        .and_then(Value::as_object)
+        .and_then(|models| {
+            models
+                .values()
+                .filter_map(|model| model.get("contextWindow").and_then(Value::as_u64))
+                .max()
+        });
+    let size = match largest_window {
+        Some(window) => window,
+        None => 0,
+    };
+    Some((
+        used,
+        size,
+        frame.get("total_cost_usd").and_then(Value::as_f64),
+    ))
+}
+
+fn result_error_message(frame: &Value, subtype: &str) -> String {
+    if let Some(text) = frame
+        .get("result")
+        .and_then(Value::as_str)
+        .filter(|text| !text.trim().is_empty())
+    {
+        return text.to_string();
+    }
+    if let Some(errors) = frame.get("errors").and_then(Value::as_array) {
+        let joined: Vec<&str> = errors.iter().filter_map(Value::as_str).collect();
+        if !joined.is_empty() {
+            return joined.join("; ");
+        }
+    }
+    format!("Claude Code turn failed ({subtype})")
+}
+
+fn is_auth_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    [
+        "authentication",
+        "auth login",
+        "not logged in",
+        "/login",
+        "invalid api key",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+// ----- probe and sign-out ----------------------------------------------------------------
+
+/// Reads stdout until the `initialize` control response, refusing any inbound control request
+/// and skipping hook or other frames. Returns the response payload.
+async fn read_initialize_response(process: &mut RunningProcess) -> Result<Value, String> {
+    loop {
+        let line = match process.stdout_rx.recv().await {
+            Some(Ok(line)) => line,
+            Some(Err(err)) => return Err(err),
+            None => {
+                let mut stderr = process.stderr_tail.lock().clone();
+                crate::process::truncate_to_tail(&mut stderr, STDERR_IN_ERROR_MAX_BYTES);
+                return Err(if stderr.is_empty() {
+                    "Claude Code exited during initialize".to_string()
+                } else {
+                    format!("Claude Code exited during initialize: {stderr}")
+                });
+            }
+        };
+        let Ok(frame) = serde_json::from_str::<Value>(line.trim()) else {
+            continue;
+        };
+        match frame.get("type").and_then(Value::as_str) {
+            Some("control_response")
+                if frame
+                    .pointer("/response/request_id")
+                    .and_then(Value::as_str)
+                    == Some(INIT_REQUEST_ID) =>
+            {
+                if frame.pointer("/response/subtype").and_then(Value::as_str) == Some("error") {
+                    let detail = match frame.pointer("/response/error").and_then(Value::as_str) {
+                        Some(text) => text.to_string(),
+                        None => "initialize failed".to_string(),
+                    };
+                    return Err(detail);
+                }
+                return Ok(match frame.pointer("/response/response") {
+                    Some(payload) => payload.clone(),
+                    None => Value::Null,
+                });
+            }
+            Some("control_request") => {
+                if let (Some(request_id), Some(stdin_tx)) = (
+                    frame.get("request_id").and_then(Value::as_str),
+                    process.stdin_tx.as_ref(),
+                ) {
+                    let refusal = json!({
+                        "type": "control_response",
+                        "response": {
+                            "subtype": "error",
+                            "request_id": request_id,
+                            "error": "KingsCode probe does not handle control requests",
+                        }
+                    });
+                    let _ = stdin_tx.send(refusal.to_string()).await;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn string_field(value: &Value, key: &str) -> Option<String> {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
+}
+
+/// Model and effort options from the `initialize` response's `models`.
+pub(crate) fn parse_claude_models(models: &[Value]) -> Vec<AgentConfigOption> {
+    let mut model_choices = Vec::new();
+    let mut effort_levels: Vec<String> = Vec::new();
+    for model in models {
+        let Some(value) = string_field(model, "value") else {
+            continue;
+        };
+        let name = match string_field(model, "displayName") {
+            Some(name) => name,
+            None => value.clone(),
+        };
+        let description = match string_field(model, "description") {
+            Some(description) => Some(description),
+            None => string_field(model, "resolvedModel"),
+        };
+        if let Some(levels) = model.get("supportedEffortLevels").and_then(Value::as_array) {
+            for level in levels.iter().filter_map(Value::as_str) {
+                if !effort_levels.iter().any(|known| known == level) {
+                    effort_levels.push(level.to_string());
+                }
+            }
+        }
+        model_choices.push(AgentConfigChoice {
+            value,
+            name,
+            description,
+        });
+    }
+    let mut options = Vec::new();
+    if !model_choices.is_empty() {
+        let current = if model_choices.iter().any(|choice| choice.value == "default") {
+            Some("default".to_string())
+        } else {
+            model_choices.first().map(|choice| choice.value.clone())
+        };
+        options.push(AgentConfigOption {
+            id: "model".to_string(),
+            name: "Model".to_string(),
+            description: None,
+            category: Some("model".to_string()),
+            current_value: current,
+            choices: model_choices,
+        });
+    }
+    if !effort_levels.is_empty() {
+        options.push(AgentConfigOption {
+            id: "effort".to_string(),
+            name: "Effort".to_string(),
+            description: None,
+            category: Some("thought_level".to_string()),
+            current_value: None,
+            choices: effort_levels
+                .into_iter()
+                .map(|level| AgentConfigChoice {
+                    name: capitalize(&level),
+                    value: level,
+                    description: None,
+                })
+                .collect(),
+        });
+    }
+    options
+}
+
+fn capitalize(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+fn parse_claude_commands(commands: &[Value]) -> Vec<AgentSlashCommand> {
+    commands
+        .iter()
+        .filter_map(|item| {
+            let raw_name = string_field(item, "name");
+            let name = match raw_name {
+                Some(raw) => raw.trim_start_matches('/').to_string(),
+                None => return None,
+            };
+            if name.is_empty() {
+                return None;
+            }
+            Some(AgentSlashCommand {
+                name,
+                description: string_field(item, "description"),
+                input_hint: string_field(item, "argumentHint"),
+            })
+        })
+        .collect()
+}
+
+fn account_from(
+    email: Option<String>,
+    organization: Option<String>,
+    plan: Option<String>,
+) -> AgentAccount {
+    let label = match (&email, &organization) {
+        (Some(email), _) => email.clone(),
+        (None, Some(org)) => org.clone(),
+        (None, None) => "Claude account".to_string(),
+    };
+    AgentAccount {
+        label,
+        email,
+        organization,
+        plan,
+    }
+}
+
+/// Runs `<command> <args> auth <subcommand...>` and returns its stdout, stderr and success.
+async fn run_auth_command(
+    agent: &AcpAgentConfig,
+    env: &BTreeMap<String, String>,
+    cwd: &Path,
+    subcommand: &[&str],
+) -> Result<(String, String, bool), String> {
+    let mut cmd = Command::new(&agent.command);
+    cmd.args(&agent.args)
+        .arg("auth")
+        .args(subcommand)
+        .current_dir(cwd)
+        .env_clear()
+        .envs(env)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    match tokio::time::timeout(AUTH_COMMAND_TIMEOUT, cmd.output()).await {
+        Ok(Ok(output)) => Ok((
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+            output.status.success(),
+        )),
+        Ok(Err(err)) => Err(format!("failed to run '{} auth': {err}", agent.command)),
+        Err(_) => Err(format!(
+            "Timed out after {}s running '{} auth'",
+            AUTH_COMMAND_TIMEOUT.as_secs(),
+            agent.command
+        )),
+    }
+}
+
+/// Fills sign-in state from `claude auth status --json` (it exits non-zero when signed out but
+/// still prints JSON).
+async fn apply_auth_status(
+    agent: &AcpAgentConfig,
+    env: &BTreeMap<String, String>,
+    cwd: &Path,
+    probe: &mut AgentProbe,
+) {
+    let (stdout, _, _) = match run_auth_command(agent, env, cwd, &["status", "--json"]).await {
+        Ok(output) => output,
+        Err(err) => {
+            debug!(error = %err, "claude auth status failed");
+            return;
+        }
+    };
+    let Ok(status) = serde_json::from_str::<Value>(stdout.trim()) else {
+        return;
+    };
+    match status.get("loggedIn").and_then(Value::as_bool) {
+        Some(true) => {
+            probe.auth_state = AgentAuthState::Authenticated;
+            let plan = match string_field(&status, "subscriptionType") {
+                Some(plan) => Some(plan),
+                None => string_field(&status, "planTier"),
+            };
+            probe.account = Some(account_from(
+                string_field(&status, "email"),
+                string_field(&status, "orgName"),
+                plan,
+            ));
+        }
+        Some(false) => {
+            probe.auth_state = AgentAuthState::Unauthenticated;
+            probe.account = None;
+        }
+        None => {}
+    }
+}
+
+fn apply_initialize(init: &Value, probe: &mut AgentProbe) {
+    probe.agent_version = string_field(init, "claude_code_version");
+    if let Some(models) = init.get("models").and_then(Value::as_array) {
+        probe.config_options = parse_claude_models(models);
+    }
+    if let Some(commands) = init.get("commands").and_then(Value::as_array) {
+        probe.slash_commands = parse_claude_commands(commands);
+    }
+    if let Some(account) = init.get("account").filter(|account| account.is_object()) {
+        probe.auth_state = AgentAuthState::Authenticated;
+        probe.account = Some(account_from(
+            string_field(account, "email"),
+            string_field(account, "organization"),
+            string_field(account, "subscriptionType"),
+        ));
+    }
+}
+
+/// Spawns Claude Code for an `initialize` handshake (models, effort levels, slash commands,
+/// account), falling back to `claude auth status --json` for sign-in state, then stops it.
+/// Stops early, still terminating the CLI, when `cancel` turns true. Failures are reported in
+/// `AgentProbe::error`.
+pub(crate) async fn probe_claude_until_cancelled(
+    agent: &AcpAgentConfig,
+    env: &BTreeMap<String, String>,
+    store: &CoreStore,
+    cwd: &Path,
+    cancel: watch::Receiver<bool>,
+) -> AgentProbe {
+    let mut login_args = agent.args.clone();
+    login_args.extend(["auth".to_string(), "login".to_string()]);
+    let mut probe = AgentProbe {
+        agent_id: agent.id.clone(),
+        probed_at_ms: now_epoch_ms(),
+        agent_name: Some("Claude Code".to_string()),
+        agent_version: None,
+        config_options: Vec::new(),
+        slash_commands: Vec::new(),
+        auth_state: AgentAuthState::Unknown,
+        account: None,
+        auth_methods: vec![AgentAuthMethod {
+            id: "claude-auth-login".to_string(),
+            name: "Sign in with Claude".to_string(),
+            description: Some("Runs `claude auth login`".to_string()),
+            kind: AgentAuthMethodKind::Terminal,
+            command: agent.command.clone(),
+            args: login_args,
+        }],
+        can_logout: true,
+        error: None,
+    };
+
+    let mut args: Vec<String> = PROBE_ARGS.iter().map(|arg| (*arg).to_string()).collect();
+    args.extend(agent.args.iter().cloned());
+    let mut process = match spawn_acp_process(&agent.command, &args, cwd, env, None, store).await {
+        Ok(process) => process,
+        Err(err) => {
+            probe.error = Some(err);
+            return probe;
+        }
+    };
+    if let Some(ref stdin_tx) = process.stdin_tx {
+        let init = json!({
+            "type": "control_request",
+            "request_id": INIT_REQUEST_ID,
+            "request": { "subtype": "initialize" },
+        });
+        let _ = stdin_tx.send(init.to_string()).await;
+    }
+    let cancel_for_auth = cancel.clone();
+    let outcome = tokio::select! {
+        finished = tokio::time::timeout(PROBE_INIT_TIMEOUT, read_initialize_response(&mut process)) => {
+            match finished {
+                Ok(result) => result,
+                Err(_) => Err(format!(
+                    "Timed out after {}s waiting for Claude Code",
+                    PROBE_INIT_TIMEOUT.as_secs()
+                )),
+            }
+        }
+        _ = wait_for_cancel(cancel) => Err("KingsCode is shutting down".to_string()),
+    };
+    process.terminate(store).await;
+
+    match outcome {
+        Ok(init) => apply_initialize(&init, &mut probe),
+        Err(err) => probe.error = Some(err),
+    }
+    if probe.account.is_none() && !*cancel_for_auth.borrow() {
+        apply_auth_status(agent, env, cwd, &mut probe).await;
+    }
+    probe
+}
+
+/// Signs Claude Code out with `claude auth logout`.
+pub(crate) async fn logout_claude_until_cancelled(
+    agent: &AcpAgentConfig,
+    env: &BTreeMap<String, String>,
+    cwd: &Path,
+    cancel: watch::Receiver<bool>,
+) -> Result<(), String> {
+    tokio::select! {
+        result = run_auth_command(agent, env, cwd, &["logout"]) => match result {
+            Ok((_, _, true)) => Ok(()),
+            Ok((stdout, stderr, false)) => {
+                let detail = if stderr.trim().is_empty() { stdout } else { stderr };
+                Err(format!("Claude Code sign-out failed: {}", detail.trim()))
+            }
+            Err(err) => Err(err),
+        },
+        _ = wait_for_cancel(cancel) => Err("KingsCode is shutting down".to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{claude_session_args, parse_claude_models, parse_result_usage};
+    use serde_json::json;
+
+    #[test]
+    fn session_args_resume_fork_model_and_effort() {
+        let args = claude_session_args(Some("sid-1"), true, Some("sonnet"), Some("high"), &[]);
+        let tail: Vec<&str> = args.iter().skip(14).map(String::as_str).collect();
+        assert_eq!(
+            tail,
+            vec![
+                "--resume",
+                "sid-1",
+                "--fork-session",
+                "--model",
+                "sonnet",
+                "--effort",
+                "high"
+            ]
+        );
+    }
+
+    #[test]
+    fn session_args_skip_fork_without_resume_and_default_model() {
+        let args = claude_session_args(None, true, Some("default"), None, &["--x".to_string()]);
+        assert!(!args.iter().any(|arg| arg == "--fork-session"));
+        assert!(!args.iter().any(|arg| arg == "--model"));
+        assert_eq!(args.last().map(String::as_str), Some("--x"));
+        assert!(args.iter().any(|arg| arg == "--replay-user-messages"));
+    }
+
+    #[test]
+    fn session_args_load_only_user_settings() {
+        let args = claude_session_args(Some("sid-1"), false, None, None, &[]);
+        let position = args.iter().position(|arg| arg == "--setting-sources");
+        let value = position.and_then(|index| args.get(index + 1));
+        assert_eq!(value.map(String::as_str), Some("user"));
+        assert_eq!(
+            args.iter()
+                .filter(|arg| *arg == "--setting-sources")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn models_yield_model_and_effort_options() {
+        let options = parse_claude_models(&[
+            json!({ "value": "default", "displayName": "Default", "supportedEffortLevels": ["low", "high"] }),
+            json!({ "value": "sonnet", "supportedEffortLevels": ["high", "max"] }),
+        ]);
+        let ids: Vec<&str> = options.iter().map(|option| option.id.as_str()).collect();
+        assert_eq!(ids, vec!["model", "effort"]);
+        let Some(effort) = options.get(1) else {
+            panic!("expected an effort option");
+        };
+        let efforts: Vec<&str> = effort.choices.iter().map(|c| c.value.as_str()).collect();
+        assert_eq!(efforts, vec!["low", "high", "max"]);
+    }
+
+    #[test]
+    fn usage_sums_cache_tokens_and_reads_context_window() {
+        let usage = parse_result_usage(&json!({
+            "usage": { "input_tokens": 10, "cache_read_input_tokens": 5, "cache_creation_input_tokens": 2 },
+            "modelUsage": { "m": { "contextWindow": 200000 } },
+            "total_cost_usd": 0.5
+        }));
+        assert_eq!(usage, Some((17, 200_000, Some(0.5))));
+    }
+}

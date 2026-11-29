@@ -29,6 +29,7 @@ use crate::probe::{
     SessionConfig, parse_available_commands, parse_config_options, parse_session_config,
 };
 use crate::process::{capture_leader_start_time, escalate_and_reap, truncate_to_tail};
+use crate::{TurnCheckpointHook, record_post_checkpoint};
 
 const MAX_NDJSON_LINE_BYTES: usize = 16 * 1024 * 1024;
 const STDERR_TAIL_MAX_BYTES: usize = 8 * 1024;
@@ -37,7 +38,7 @@ const MAX_INLINE_IMAGE_BYTES_U64: u64 = 10 * 1024 * 1024;
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 const INTERRUPT_GRACE: Duration = Duration::from_secs(2);
 
-/// Commands dispatched to a thread's single Session Actor.
+/// Commands dispatched to a thread's single Session Actor (ACP or native Claude Code).
 pub enum SessionCommand {
     SendPrompt {
         turn_id: String,
@@ -45,6 +46,19 @@ pub enum SessionCommand {
         attachments: Vec<AttachmentRef>,
         model: Option<String>,
         config_values: Vec<AgentConfigValue>,
+        /// Pre-turn checkpoint commit, passed back to the post-turn checkpoint hook.
+        pre_commit_sha: Option<String>,
+    },
+    /// Extra user input for the running turn. Only actors that report mid-turn input support
+    /// (native Claude Code) act on it; ACP actors reject it. `reply` gets `true` only once the
+    /// input was written to the running turn, so callers can fall back instead of losing it.
+    MidTurnInput {
+        text: String,
+        attachments: Vec<AttachmentRef>,
+        /// The `UserMessage` to persist once the input is written, before the actor handles
+        /// any output it causes (its `turn_id` is replaced with the active turn's).
+        user_message: Box<DurableEvent>,
+        reply: oneshot::Sender<bool>,
     },
     Interrupt,
     RespondPermission {
@@ -97,6 +111,7 @@ struct PendingPermissionEntry {
 
 struct ActiveTurnState {
     turn_id: String,
+    pre_commit_sha: Option<String>,
     message_id: String,
     message_buf: String,
     message_offset: u64,
@@ -111,9 +126,10 @@ struct ActiveTurnState {
 }
 
 impl ActiveTurnState {
-    fn new(turn_id: String) -> Self {
+    fn new(turn_id: String, pre_commit_sha: Option<String>) -> Self {
         Self {
             turn_id,
+            pre_commit_sha,
             message_id: Uuid::new_v4().to_string(),
             message_buf: String::new(),
             message_offset: 0,
@@ -133,7 +149,7 @@ impl ActiveTurnState {
 pub(crate) struct RunningProcess {
     child: Child,
     pgid: i64,
-    leader_pid: u32,
+    pub(crate) leader_pid: u32,
     process_row_id: String,
     pub(crate) stdin_tx: Option<mpsc::Sender<String>>,
     pub(crate) stdout_rx: mpsc::Receiver<Result<String, String>>,
@@ -151,17 +167,21 @@ impl RunningProcess {
                 let _ = store.unregister_process(&self.process_row_id).await;
                 status.code()
             }
-            _ => {
-                escalate_and_reap(
-                    &mut self.child,
-                    self.pgid,
-                    self.leader_pid,
-                    store,
-                    &self.process_row_id,
-                )
-                .await
-            }
+            _ => self.force_kill(store).await,
         }
+    }
+
+    /// Runs the signal escalation ladder right away, without waiting for a clean exit.
+    pub(crate) async fn force_kill(&mut self, store: &CoreStore) -> Option<i32> {
+        self.stdin_tx = None;
+        escalate_and_reap(
+            &mut self.child,
+            self.pgid,
+            self.leader_pid,
+            store,
+            &self.process_row_id,
+        )
+        .await
     }
 }
 
@@ -182,7 +202,7 @@ pub(crate) fn initialize_params() -> Value {
     })
 }
 
-fn now_epoch_ms() -> i64 {
+pub(crate) fn now_epoch_ms() -> i64 {
     match SystemTime::now().duration_since(UNIX_EPOCH) {
         Ok(dur) => match i64::try_from(dur.as_millis()) {
             Ok(ms) => ms,
@@ -205,7 +225,7 @@ fn jsonrpc_id_key(id: &Value) -> Option<String> {
     None
 }
 
-fn format_prompt_with_attachments(text: &str, attachments: &[AttachmentRef]) -> String {
+pub(crate) fn format_prompt_with_attachments(text: &str, attachments: &[AttachmentRef]) -> String {
     if attachments.is_empty() {
         return text.to_string();
     }
@@ -407,7 +427,6 @@ pub(crate) async fn spawn_acp_process(
     })
 }
 
-/// Spawns a non-blocking ACP Session Actor for a thread.
 /// How a turn ended, reported so the thread's message queue can drain or pause.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TurnOutcome {
@@ -420,12 +439,14 @@ pub enum TurnOutcome {
 /// no longer marked running.
 pub type TurnEndedHook = Arc<dyn Fn(String, TurnOutcome) + Send + Sync>;
 
+/// Spawns a non-blocking ACP Session Actor for a thread.
 pub fn spawn_acp_session_actor(
     config: AcpLaunchConfig,
     store: CoreStore,
     active_turns: Arc<AtomicUsize>,
     active_turns_hook: Option<Arc<dyn Fn(usize) + Send + Sync>>,
     turn_ended_hook: Option<TurnEndedHook>,
+    checkpoint_hook: Option<Arc<dyn TurnCheckpointHook>>,
 ) -> mpsc::Sender<SessionCommand> {
     let (cmd_tx, cmd_rx) = mpsc::channel::<SessionCommand>(64);
     tokio::spawn(async move {
@@ -435,6 +456,7 @@ pub fn spawn_acp_session_actor(
             active_turns,
             active_turns_hook,
             turn_ended_hook,
+            checkpoint_hook,
             process: None,
             acp_session_id: None,
             supports_load: false,
@@ -463,6 +485,7 @@ enum RequestedSetting {
 /// A prompt waiting for the session to be ready and its settings to be applied.
 struct QueuedPrompt {
     turn_id: String,
+    pre_commit_sha: Option<String>,
     text: String,
     attachments: Vec<AttachmentRef>,
     pending_settings: VecDeque<RequestedSetting>,
@@ -474,6 +497,7 @@ struct AcpActor {
     active_turns: Arc<AtomicUsize>,
     active_turns_hook: Option<Arc<dyn Fn(usize) + Send + Sync>>,
     turn_ended_hook: Option<TurnEndedHook>,
+    checkpoint_hook: Option<Arc<dyn TurnCheckpointHook>>,
     process: Option<RunningProcess>,
     acp_session_id: Option<String>,
     supports_load: bool,
@@ -512,6 +536,19 @@ impl AcpActor {
         let prev = self.active_turns.fetch_sub(1, Ordering::SeqCst);
         let next = prev.saturating_sub(1);
         self.notify_active_turns(next);
+    }
+
+    /// Captures the post-turn checkpoint; runs before the turn is reported as ended.
+    async fn capture_post_checkpoint(&self, turn: &mut ActiveTurnState) {
+        record_post_checkpoint(
+            &self.store,
+            self.checkpoint_hook.as_ref(),
+            &self.config.thread_id,
+            &turn.turn_id,
+            self.config.cwd.clone(),
+            turn.pre_commit_sha.take(),
+        )
+        .await;
     }
 
     async fn send_json(&self, value: &Value) -> Result<(), String> {
@@ -598,6 +635,7 @@ impl AcpActor {
         self.queued_prompt = None;
         if let Some(mut turn) = self.active_turn.take() {
             self.flush_open_buffers(&mut turn).await;
+            self.capture_post_checkpoint(&mut turn).await;
             let finished_at_ms = now_epoch_ms();
             let _ = self
                 .store
@@ -641,6 +679,7 @@ impl AcpActor {
         self.queued_prompt = None;
         if let Some(mut turn) = self.active_turn.take() {
             self.flush_open_buffers(&mut turn).await;
+            self.capture_post_checkpoint(&mut turn).await;
             let finished_at_ms = now_epoch_ms();
             let _ = self
                 .store
@@ -710,7 +749,10 @@ impl AcpActor {
 
     async fn start_or_send_prompt(&mut self, prompt: QueuedPrompt) {
         self.increment_active_turns();
-        self.active_turn = Some(ActiveTurnState::new(prompt.turn_id.clone()));
+        self.active_turn = Some(ActiveTurnState::new(
+            prompt.turn_id.clone(),
+            prompt.pre_commit_sha.clone(),
+        ));
         self.queued_prompt = Some(prompt);
 
         if self.process.is_some() {
@@ -1541,6 +1583,7 @@ impl AcpActor {
                     && turn.turn_id == turn_id
                 {
                     self.flush_open_buffers(&mut turn).await;
+                    self.capture_post_checkpoint(&mut turn).await;
                     let finished_at_ms = now_epoch_ms();
                     if stop_reason == "cancelled" {
                         let _ = self
@@ -1635,6 +1678,7 @@ impl AcpActor {
                 attachments,
                 model,
                 config_values,
+                pre_commit_sha,
             } => {
                 let pending_settings = model
                     .into_iter()
@@ -1643,6 +1687,7 @@ impl AcpActor {
                     .collect();
                 self.start_or_send_prompt(QueuedPrompt {
                     turn_id,
+                    pre_commit_sha,
                     text,
                     attachments,
                     pending_settings,
@@ -1714,6 +1759,14 @@ impl AcpActor {
                 } else if self.active_turn.is_some() {
                     self.interrupt_deadline = Some(Instant::now() + INTERRUPT_GRACE);
                 }
+                None
+            }
+            SessionCommand::MidTurnInput { reply, .. } => {
+                warn!(
+                    thread_id = %self.config.thread_id,
+                    "ACP sessions cannot take input mid-turn; rejecting it"
+                );
+                let _ = reply.send(false);
                 None
             }
             SessionCommand::Shutdown { reply } => Some(reply),

@@ -6,9 +6,9 @@ KingsCode runs the T3 Code web UI against its own Rust daemon. `apps/web/src/cli
 
 | Status | Meaning | Count |
 | --- | --- | --- |
-| **wired** | The adapter does the work, through the daemon or Tauri. It may cover only part of what T3's server does. | 62 |
+| **wired** | The adapter does the work, through the daemon or Tauri. It may cover only part of what T3's server does. | 64 |
 | **empty** | Returns a schema-correct empty value because "there is nothing" is true. A subscription sends it once and stays open. Three background reports with no result (`server.reportClientActivity`, `preview.reportProfiles`, `pullRequests.invalidate`) are accepted, since KingsCode has nothing to do for them. | 35 |
-| **unavailable** | Fails with "&lt;Feature&gt; isn't available in KingsCode yet." Used for actions, and for reads where an empty answer would be false (a diff, a search, a usage total). | 160 |
+| **unavailable** | Fails with "&lt;Feature&gt; isn't available in KingsCode yet." Used for actions, and for reads where an empty answer would be false (a diff, a search, a usage total). | 158 |
 | **stream-idle** | An event feed with nothing to report: it stays open and never emits. | 4 |
 
 Total: 261 methods (`WS_METHODS` and `ORCHESTRATION_V2_WS_METHODS`).
@@ -34,8 +34,8 @@ This table is per method, so it doesn't show these:
 | `orchestration.getThreadProjection` | query | **wired** | Loading a thread before sending |
 | `orchestration.subscribeShell` | stream | **wired** | Sidebar projects and threads |
 | `orchestration.subscribeThread` | stream | **wired** | Thread timeline |
-| `orchestration.getTurnDiff` | query | **unavailable** | Changes made by one turn. Fails as "Viewing a turn's changes" |
-| `orchestration.getFullThreadDiff` | query | **unavailable** | Changes made by the whole thread. Fails as "Viewing a thread's changes" |
+| `orchestration.getTurnDiff` | query | **wired** | Changes made by one turn |
+| `orchestration.getFullThreadDiff` | query | **wired** | Changes made by the whole thread |
 | `orchestration.searchThreads` | query | **unavailable** | Message search in the sidebar, command palette and thread pickers. Fails as "Searching thread messages" |
 | `orchestration.searchThread` | query | **unavailable** | Find in thread. Fails as "Searching within a thread" |
 | `orchestration.searchThreadStream` | stream | **unavailable** | Find in thread, progressive results. Fails as "Searching within a thread" |

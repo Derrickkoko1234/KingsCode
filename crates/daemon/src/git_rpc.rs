@@ -1,7 +1,8 @@
 //! RPC dispatchers for confined workspace filesystem queries, Git operations,
 //! managed worktrees, setup scripts, and live repository status subscriptions.
 
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use kingscode_git::diff::{self, GitStatusSummary};
@@ -12,11 +13,12 @@ use kingscode_protocol::{
     GitBranchMergedResult, GitCreateRefParams, GitCreateRefResult, GitCreateWorktreeParams,
     GitCreateWorktreeResult, GitCwdParams, GitDiffFileContentsParams, GitDiffFileContentsResult,
     GitDiffFileStat, GitDiffPreviewParams, GitDiffPreviewResult, GitDiffSource,
-    GitDiscardFileParams, GitListRefsParams, GitListRefsResult, GitPullResult, GitRefItem,
-    GitRemoveWorktreeParams, GitRemoveWorktreeResult, GitRunStackedActionParams,
-    GitRunStackedActionResult, GitStageHunkParams, GitStatusFileStat, GitStatusResult,
-    GitSwitchRefParams, GitSwitchRefResult, Project, RpcError, ServerFrame, ThreadCreateParams,
-    ThreadStatus, ThreadWorktreeOccupantsParams, ThreadWorktreeOccupantsResult,
+    GitDiscardFileParams, GitListRefsParams, GitListRefsResult, GitPrStatusParams,
+    GitPrStatusResult, GitPullRequestStatus, GitPullResult, GitRefItem, GitRemoveWorktreeParams,
+    GitRemoveWorktreeResult, GitRunStackedActionParams, GitRunStackedActionResult,
+    GitStageHunkParams, GitStatusFileStat, GitStatusResult, GitSwitchRefParams, GitSwitchRefResult,
+    GitTurnDiffParams, GitTurnDiffResult, Project, RpcError, ServerFrame, ThreadCreateParams,
+    ThreadStatus, ThreadWorktreeOccupantsParams, ThreadWorktreeOccupantsResult, Turn, TurnStatus,
     WorkspaceContentMatch, WorkspaceContentMatchRange, WorkspaceEntryItem,
     WorkspaceGetMetadataParams, WorkspaceGetMetadataResult, WorkspaceIgnoredFile,
     WorkspaceListEntriesParams, WorkspaceListEntriesResult, WorkspaceListIgnoredParams,
@@ -54,6 +56,98 @@ fn serialize_result<T: Serialize>(value: T) -> Result<Value, RpcError> {
             message: format!("Failed to serialize RPC result: {err}"),
         }),
     }
+}
+
+/// The workspace snapshot "after turn N" within a thread (N = 0: before its first turn).
+pub(crate) struct TurnBoundary {
+    pub(crate) commit_sha: Option<String>,
+    /// `HEAD` at that point, used to detect commits made since.
+    pub(crate) head_sha: Option<String>,
+    /// Staged index tree at that point, when known.
+    pub(crate) index_sha: Option<String>,
+}
+
+/// Locates the checkpoint after turn `turn_index` in `turns` (non-superseded, in turn order).
+///
+/// Index 0 is the first turn's pre-turn checkpoint. Index `k` uses turn `k`'s post-turn
+/// checkpoint, falling back to the next turn's pre-turn checkpoint; `HEAD` and the index come
+/// from the next turn's pre-turn capture when there is one. Returns `None` when no live turn
+/// has index `k`. With no turns at all, index 0 yields an empty boundary.
+pub(crate) fn turn_boundary(turns: &[Turn], turn_index: i64) -> Option<TurnBoundary> {
+    if turn_index == 0 {
+        return Some(match turns.first() {
+            Some(first) => TurnBoundary {
+                commit_sha: first.pre_turn_commit_sha.clone(),
+                head_sha: first.head_sha.clone(),
+                index_sha: first.pre_turn_index_sha.clone(),
+            },
+            None => TurnBoundary {
+                commit_sha: None,
+                head_sha: None,
+                index_sha: None,
+            },
+        });
+    }
+    let Some(position) = turns.iter().position(|turn| turn.turn_index == turn_index) else {
+        return None;
+    };
+    let Some(turn) = turns.get(position) else {
+        return None;
+    };
+    let next = turns.get(position + 1);
+    let commit_sha = match turn.post_turn_commit_sha.clone() {
+        Some(sha) => Some(sha),
+        None => next.and_then(|next| next.pre_turn_commit_sha.clone()),
+    };
+    let head_sha = match next.and_then(|next| next.head_sha.clone()) {
+        Some(sha) => Some(sha),
+        None => turn.head_sha.clone(),
+    };
+    Some(TurnBoundary {
+        commit_sha,
+        head_sha,
+        index_sha: next.and_then(|next| next.pre_turn_index_sha.clone()),
+    })
+}
+
+/// Canonicalizes `cwd` and checks it lies inside a registered project root or thread worktree.
+pub(crate) async fn authorize_cwd(
+    state: &Arc<DaemonState>,
+    cwd: &str,
+) -> Result<PathBuf, RpcError> {
+    let requested = match tokio::fs::canonicalize(cwd).await {
+        Ok(path) => path,
+        Err(err) => {
+            return Err(RpcError {
+                code: "invalid_params".to_string(),
+                message: format!("Cannot access '{cwd}': {err}"),
+            });
+        }
+    };
+    let projects = match state.store.list_projects().await {
+        Ok(list) => list,
+        Err(err) => return Err(crate::ws::map_core_error(err)),
+    };
+    let threads = match state.store.list_threads(None, true).await {
+        Ok(list) => list,
+        Err(err) => return Err(crate::ws::map_core_error(err)),
+    };
+    let roots = projects.into_iter().map(|project| project.root_path).chain(
+        threads
+            .into_iter()
+            .filter_map(|thread| thread.worktree_path),
+    );
+    for root in roots {
+        if let Ok(canonical_root) = tokio::fs::canonicalize(&root).await
+            && requested.starts_with(&canonical_root)
+        {
+            return Ok(requested);
+        }
+    }
+    Err(RpcError {
+        code: "outside_root".to_string(),
+        message: format!("'{cwd}' is not inside a registered project or worktree"),
+    })
 }
 
 pub(crate) fn map_git_error(err: GitError) -> RpcError {
@@ -149,7 +243,12 @@ pub(crate) async fn prepare_worktree_for_thread(
         Err(err) => return Err(crate::ws::map_core_error(err)),
     };
 
-    let thread_id = match params.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let thread_id = match params
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         Some(existing) => existing.to_string(),
         None => Uuid::new_v4().to_string(),
     };
@@ -245,15 +344,7 @@ pub(crate) fn maybe_start_worktree_setup(
                 }
             });
         });
-        runner.spawn_setup_script(
-            tid,
-            wt_path,
-            branch,
-            base_ref,
-            script,
-            env_map,
-            on_finish,
-        );
+        runner.spawn_setup_script(tid, wt_path, branch, base_ref, script, env_map, on_finish);
     });
 }
 
@@ -488,8 +579,9 @@ pub(crate) async fn dispatch_workspace_or_git_rpc(
                 Ok(p) => p,
                 Err(e) => return Err(e),
             };
-            let res = tokio::task::spawn_blocking(move || workspace_fs::get_metadata(&parsed.paths))
-                .await;
+            let res =
+                tokio::task::spawn_blocking(move || workspace_fs::get_metadata(&parsed.paths))
+                    .await;
             let entries = match res {
                 Ok(Ok(list)) => list,
                 Ok(Err(err)) => return Err(map_git_error(err)),
@@ -511,6 +603,49 @@ pub(crate) async fn dispatch_workspace_or_git_rpc(
                         })
                     })
                     .collect(),
+            })
+        }
+        "git.turn_diff" => {
+            let parsed: GitTurnDiffParams = match parse_params(params) {
+                Ok(p) => p,
+                Err(e) => return Err(e),
+            };
+            turn_diff(state, parsed).await
+        }
+        "git.pr_status" => {
+            let parsed: GitPrStatusParams = match parse_params(params) {
+                Ok(p) => p,
+                Err(e) => return Err(e),
+            };
+            let cwd = match authorize_cwd(state, &parsed.cwd).await {
+                Ok(path) => path,
+                Err(e) => return Err(e),
+            };
+            let env_map: HashMap<String, String> =
+                state.env_resolver.current_env().into_iter().collect();
+            let info = match kingscode_git::fetch_pr_status(
+                &state.git_runner,
+                &state.pr_status_cache,
+                &cwd,
+                &env_map,
+                parsed.force_refresh == Some(true),
+            )
+            .await
+            {
+                Ok(info) => info,
+                Err(err) => return Err(map_git_error(err)),
+            };
+            serialize_result(GitPrStatusResult {
+                pr: info.map(|pr| GitPullRequestStatus {
+                    number: pr.number,
+                    title: pr.title,
+                    url: pr.url,
+                    base_ref: pr.base_ref,
+                    head_ref: pr.head_ref,
+                    state: pr.state,
+                    is_draft: pr.is_draft,
+                    updated_at: pr.updated_at,
+                }),
             })
         }
         "git.status" => {
@@ -978,7 +1113,8 @@ pub(crate) async fn dispatch_workspace_or_git_rpc(
                         }
                     }
                 });
-                subs.git_tasks.insert(parsed.cwd.clone(), (watch_key, handle));
+                subs.git_tasks
+                    .insert(parsed.cwd.clone(), (watch_key, handle));
             }
             let initial =
                 match diff::status(&state.git_runner, Path::new(&parsed.cwd), &env_map).await {
@@ -1054,4 +1190,82 @@ pub(crate) async fn dispatch_workspace_or_git_rpc(
             message: format!("Unknown RPC method '{other}'"),
         }),
     }
+}
+
+/// `git.turn_diff`: unified diff between the checkpoints after `from_turn_index` and after
+/// `to_turn_index` (0 = before the first turn), over the thread's non-superseded turns.
+async fn turn_diff(state: &Arc<DaemonState>, params: GitTurnDiffParams) -> Result<Value, RpcError> {
+    let invalid = |message: String| RpcError {
+        code: "invalid_params".to_string(),
+        message,
+    };
+    if params.from_turn_index < 0 || params.from_turn_index > params.to_turn_index {
+        return Err(invalid(
+            "Expected 0 <= fromTurnIndex <= toTurnIndex".to_string(),
+        ));
+    }
+    let empty = GitTurnDiffResult {
+        thread_id: params.thread_id.clone(),
+        from_turn_index: params.from_turn_index,
+        to_turn_index: params.to_turn_index,
+        diff: String::new(),
+        truncated: false,
+    };
+    if params.from_turn_index == params.to_turn_index {
+        return serialize_result(empty);
+    }
+    let thread = match state.store.get_thread(&params.thread_id).await {
+        Ok(t) => t,
+        Err(err) => return Err(crate::ws::map_core_error(err)),
+    };
+    let cwd = match thread.worktree_path {
+        Some(ref path) => PathBuf::from(path),
+        None => match state.store.get_project(&thread.project_id).await {
+            Ok(project) => PathBuf::from(project.root_path),
+            Err(err) => return Err(crate::ws::map_core_error(err)),
+        },
+    };
+    let turns: Vec<Turn> = match state.store.list_turns(&thread.id).await {
+        Ok(list) => list
+            .into_iter()
+            .filter(|turn| turn.status != TurnStatus::Superseded)
+            .collect(),
+        Err(err) => return Err(crate::ws::map_core_error(err)),
+    };
+    let mut commits = Vec::with_capacity(2);
+    for index in [params.from_turn_index, params.to_turn_index] {
+        let Some(boundary) = turn_boundary(&turns, index) else {
+            return Err(invalid(format!(
+                "Turn {index} does not exist or was rolled back"
+            )));
+        };
+        let Some(commit) = boundary.commit_sha else {
+            return Err(RpcError {
+                code: "invalid_state".to_string(),
+                message: format!("No checkpoint was captured for turn {index}"),
+            });
+        };
+        commits.push(commit);
+    }
+    let (Some(from_commit), Some(to_commit)) = (commits.first(), commits.get(1)) else {
+        return Err(invalid("Missing checkpoint commits".to_string()));
+    };
+    let (diff, truncated) = match kingscode_git::compute_checkpoint_unified_diff(
+        &state.git_runner,
+        &cwd,
+        from_commit,
+        to_commit,
+        params.ignore_whitespace == Some(true),
+        kingscode_git::checkpoint::DEFAULT_CHECKPOINT_DIFF_MAX_BYTES,
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(err) => return Err(map_git_error(err)),
+    };
+    serialize_result(GitTurnDiffResult {
+        diff,
+        truncated,
+        ..empty
+    })
 }

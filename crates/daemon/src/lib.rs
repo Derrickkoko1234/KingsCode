@@ -10,7 +10,7 @@ pub mod pty_rpc;
 pub mod ws;
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -18,11 +18,16 @@ use axum::Router;
 use axum::extract::DefaultBodyLimit;
 use axum::middleware as axum_middleware;
 use axum::routing::{get, post};
-use kingscode_agents::AgentManager;
+use kingscode_agents::{
+    AgentManager, CheckpointFuture, PostCheckpointOutcome, PreCheckpointOutcome, TurnCheckpointHook,
+};
 use kingscode_core::{CoreDb, CoreError, CoreStore, reconcile_on_startup};
 use kingscode_env::EnvResolver;
-use kingscode_git::{GitRunner, SetupScriptRunner, WorkspaceWatcher};
-use kingscode_protocol::{DaemonBootstrap, PROTOCOL_VERSION, SystemInfo};
+use kingscode_git::{
+    CheckpointCaptureResult, GitRunner, PrStatusCache, SetupScriptRunner, WorkspaceWatcher,
+    capture_checkpoint, compute_checkpoint_files,
+};
+use kingscode_protocol::{CheckpointFileSummary, DaemonBootstrap, PROTOCOL_VERSION, SystemInfo};
 use kingscode_pty::PtyManager;
 use parking_lot::Mutex;
 use thiserror::Error;
@@ -85,6 +90,7 @@ pub struct DaemonState {
     pub git_runner: Arc<GitRunner>,
     pub setup_runner: Arc<SetupScriptRunner>,
     pub workspace_watcher: Arc<WorkspaceWatcher>,
+    pub pr_status_cache: Arc<PrStatusCache>,
     pub pty_manager: Arc<PtyManager>,
     pub upload_tokens: Mutex<HashMap<String, http::PendingUploadToken>>,
     pub asset_tokens: Mutex<HashMap<String, http::AssetAccessToken>>,
@@ -224,11 +230,17 @@ impl DaemonHandle {
         let env_resolver = EnvResolver::new(config.data_dir.clone(), settings.acp_agents);
         env_resolver.spawn_background_refresh();
 
+        let git_runner = Arc::new(GitRunner::new());
+        let workspace_watcher = Arc::new(WorkspaceWatcher::new());
         let agent_manager = AgentManager::new(
             store.clone(),
             Arc::clone(&env_resolver),
             config.active_turns_hook,
-        );
+        )
+        .with_checkpoint_hook(Arc::new(DaemonCheckpointHook {
+            git_runner: Arc::clone(&git_runner),
+            workspace_watcher: Arc::clone(&workspace_watcher),
+        }));
 
         let token = match LaunchToken::generate() {
             Ok(tok) => tok,
@@ -251,9 +263,10 @@ impl DaemonHandle {
             store,
             env_resolver,
             agent_manager,
-            git_runner: Arc::new(GitRunner::new()),
+            git_runner,
             setup_runner: Arc::new(SetupScriptRunner::new()),
-            workspace_watcher: Arc::new(WorkspaceWatcher::new()),
+            workspace_watcher,
+            pr_status_cache: Arc::new(PrStatusCache::new()),
             pty_manager,
             upload_tokens: Mutex::new(HashMap::new()),
             asset_tokens: Mutex::new(HashMap::new()),
@@ -325,5 +338,159 @@ impl DaemonHandle {
         if let Some(lock) = lock_opt {
             lock.release();
         }
+    }
+}
+
+/// Git snapshots around every agent turn, pinned under
+/// `refs/kingscode/checkpoints/<thread_id>/<turn_id>/{pre,post}`. Directories outside a Git
+/// repository record nothing.
+struct DaemonCheckpointHook {
+    git_runner: Arc<GitRunner>,
+    workspace_watcher: Arc<WorkspaceWatcher>,
+}
+
+/// One checkpoint capture as stored on a turn.
+struct StageCapture {
+    commit_sha: Option<String>,
+    ref_name: Option<String>,
+    head_sha: Option<String>,
+    index_tree_sha: Option<String>,
+    status: String,
+    warning: Option<String>,
+}
+
+impl StageCapture {
+    fn without_commit(status: &str, warning: String) -> Self {
+        Self {
+            commit_sha: None,
+            ref_name: None,
+            head_sha: None,
+            index_tree_sha: None,
+            status: status.to_string(),
+            warning: Some(warning),
+        }
+    }
+}
+
+/// Captures one checkpoint; `None` outside a Git repository.
+async fn capture_stage(
+    git_runner: &GitRunner,
+    workspace_watcher: &WorkspaceWatcher,
+    cwd: &Path,
+    thread_id: &str,
+    ref_suffix: &str,
+) -> Option<StageCapture> {
+    match capture_checkpoint(
+        git_runner,
+        Some(workspace_watcher),
+        cwd,
+        thread_id,
+        ref_suffix,
+    )
+    .await
+    {
+        Ok(CheckpointCaptureResult::Captured {
+            head_sha,
+            index_tree_sha,
+            commit_sha,
+            ref_name,
+            warning,
+        }) => Some(StageCapture {
+            commit_sha: Some(commit_sha),
+            ref_name: Some(ref_name),
+            head_sha,
+            index_tree_sha,
+            status: "captured".to_string(),
+            warning,
+        }),
+        Ok(CheckpointCaptureResult::Aborted { reason, .. }) => {
+            Some(StageCapture::without_commit("aborted", reason))
+        }
+        Ok(CheckpointCaptureResult::Skipped { .. }) => None,
+        Err(err) => {
+            warn!(thread_id = %thread_id, error = %err, "checkpoint capture failed");
+            Some(StageCapture::without_commit(
+                "failed",
+                format!("Checkpoint failed: {err}"),
+            ))
+        }
+    }
+}
+
+impl TurnCheckpointHook for DaemonCheckpointHook {
+    fn before_turn(
+        &self,
+        thread_id: String,
+        turn_id: String,
+        cwd: PathBuf,
+    ) -> CheckpointFuture<PreCheckpointOutcome> {
+        let git_runner = Arc::clone(&self.git_runner);
+        let workspace_watcher = Arc::clone(&self.workspace_watcher);
+        Box::pin(async move {
+            let suffix = format!("{turn_id}/pre");
+            let Some(capture) =
+                capture_stage(&git_runner, &workspace_watcher, &cwd, &thread_id, &suffix).await
+            else {
+                return None;
+            };
+            Some(PreCheckpointOutcome {
+                head_sha: capture.head_sha,
+                pre_commit_sha: capture.commit_sha,
+                pre_index_sha: capture.index_tree_sha,
+                pre_ref: capture.ref_name,
+                status: capture.status,
+                warning: capture.warning,
+            })
+        })
+    }
+
+    fn after_turn(
+        &self,
+        thread_id: String,
+        turn_id: String,
+        cwd: PathBuf,
+        pre_commit_sha: Option<String>,
+    ) -> CheckpointFuture<PostCheckpointOutcome> {
+        let git_runner = Arc::clone(&self.git_runner);
+        let workspace_watcher = Arc::clone(&self.workspace_watcher);
+        Box::pin(async move {
+            let suffix = format!("{turn_id}/post");
+            let Some(capture) =
+                capture_stage(&git_runner, &workspace_watcher, &cwd, &thread_id, &suffix).await
+            else {
+                return None;
+            };
+            let mut warning = capture.warning;
+            let mut files = Vec::new();
+            if let (Some(pre), Some(post)) =
+                (pre_commit_sha.as_deref(), capture.commit_sha.as_deref())
+            {
+                match compute_checkpoint_files(&git_runner, &cwd, pre, post).await {
+                    Ok(changed) => {
+                        files = changed
+                            .into_iter()
+                            .map(|file| CheckpointFileSummary {
+                                path: file.path,
+                                kind: file.kind,
+                                additions: file.additions,
+                                deletions: file.deletions,
+                            })
+                            .collect();
+                    }
+                    Err(err) => {
+                        if warning.is_none() {
+                            warning = Some(format!("Could not list changed files: {err}"));
+                        }
+                    }
+                }
+            }
+            Some(PostCheckpointOutcome {
+                post_commit_sha: capture.commit_sha,
+                post_ref: capture.ref_name,
+                files,
+                status: capture.status,
+                warning,
+            })
+        })
     }
 }

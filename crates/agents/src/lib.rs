@@ -1,14 +1,23 @@
-//! Agent runtime abstractions, ACP session actors, and process-group lifecycle management.
+//! Agent runtime abstractions, ACP and native Claude Code session actors, per-turn checkpoint
+//! hooks, and process-group lifecycle management.
 
 pub mod acp;
+pub mod claude;
 mod install;
 mod login;
 pub mod manager;
 pub mod probe;
 pub mod process;
 
-use kingscode_core::CoreError;
+use std::future::Future;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::Arc;
+
+use kingscode_core::{CoreError, CoreStore};
+use kingscode_protocol::{CheckpointFileSummary, DurableEvent};
 use thiserror::Error;
+use tracing::warn;
 
 pub use manager::AgentManager;
 pub use probe::probe_acp_agent;
@@ -20,7 +29,9 @@ pub enum AgentError {
     Core(CoreError),
     #[error("thread already has an active turn running")]
     ThreadBusy,
-    #[error("another local thread ({0}) is already running in this project; stop it or use a worktree thread")]
+    #[error(
+        "another local thread ({0}) is already running in this project; stop it or use a worktree thread"
+    )]
     LocalWorkspaceBusy(String),
     #[error("daemon is shutting down")]
     ShuttingDown,
@@ -34,4 +45,160 @@ pub enum AgentError {
     /// A managed agent install or removal failure, worded for the user.
     #[error("{0}")]
     Install(String),
+}
+
+/// What a pre-turn checkpoint captured (or why it did not, via `status` and `warning`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreCheckpointOutcome {
+    pub head_sha: Option<String>,
+    pub pre_commit_sha: Option<String>,
+    pub pre_index_sha: Option<String>,
+    pub pre_ref: Option<String>,
+    /// For example `captured`, `aborted` or `failed`.
+    pub status: String,
+    pub warning: Option<String>,
+}
+
+/// What a post-turn checkpoint captured and the files the turn changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PostCheckpointOutcome {
+    pub post_commit_sha: Option<String>,
+    pub post_ref: Option<String>,
+    pub files: Vec<CheckpointFileSummary>,
+    pub status: String,
+    pub warning: Option<String>,
+}
+
+/// Boxed future returned by [`TurnCheckpointHook`] methods.
+pub type CheckpointFuture<T> = Pin<Box<dyn Future<Output = Option<T>> + Send>>;
+
+/// Snapshots the workspace around each turn. Implemented by the daemon (with Git) so this crate
+/// stays independent of `kingscode-git`. Returning `None` records nothing (for example outside
+/// a Git repository).
+pub trait TurnCheckpointHook: Send + Sync {
+    fn before_turn(
+        &self,
+        thread_id: String,
+        turn_id: String,
+        cwd: PathBuf,
+    ) -> CheckpointFuture<PreCheckpointOutcome>;
+
+    fn after_turn(
+        &self,
+        thread_id: String,
+        turn_id: String,
+        cwd: PathBuf,
+        pre_commit_sha: Option<String>,
+    ) -> CheckpointFuture<PostCheckpointOutcome>;
+}
+
+/// Runs the pre-turn hook, stores the result on the turn, emits `CheckpointCaptured`, and
+/// returns the pre-turn commit for the matching post-turn diff.
+pub(crate) async fn record_pre_checkpoint(
+    store: &CoreStore,
+    hook: Option<&Arc<dyn TurnCheckpointHook>>,
+    thread_id: &str,
+    turn_id: &str,
+    cwd: PathBuf,
+) -> Option<String> {
+    let Some(hook) = hook else {
+        return None;
+    };
+    let Some(outcome) = hook
+        .before_turn(thread_id.to_string(), turn_id.to_string(), cwd)
+        .await
+    else {
+        return None;
+    };
+    if let Err(err) = store
+        .set_turn_pre_checkpoint(
+            turn_id,
+            outcome.head_sha.as_deref(),
+            outcome.pre_commit_sha.as_deref(),
+            outcome.pre_index_sha.as_deref(),
+            outcome.pre_ref.as_deref(),
+            &outcome.status,
+            outcome.warning.as_deref(),
+        )
+        .await
+    {
+        warn!(error = %err, "failed to store pre-turn checkpoint");
+    }
+    if let Err(err) = store
+        .append_durable_event(
+            thread_id,
+            Some(turn_id),
+            DurableEvent::CheckpointCaptured {
+                thread_id: thread_id.to_string(),
+                turn_id: turn_id.to_string(),
+                stage: "pre".to_string(),
+                commit_sha: outcome.pre_commit_sha.clone(),
+                ref_name: outcome.pre_ref,
+                files: Vec::new(),
+                warning: outcome.warning,
+            },
+        )
+        .await
+    {
+        warn!(error = %err, "failed to record pre-turn checkpoint event");
+    }
+    outcome.pre_commit_sha
+}
+
+/// Runs the post-turn hook, stores the result on the turn and emits `CheckpointCaptured`.
+/// Actors call this before reporting the turn as ended, so the next queued turn's pre-turn
+/// checkpoint can never run first.
+pub(crate) async fn record_post_checkpoint(
+    store: &CoreStore,
+    hook: Option<&Arc<dyn TurnCheckpointHook>>,
+    thread_id: &str,
+    turn_id: &str,
+    cwd: PathBuf,
+    pre_commit_sha: Option<String>,
+) {
+    let Some(hook) = hook else {
+        return;
+    };
+    let Some(outcome) = hook
+        .after_turn(
+            thread_id.to_string(),
+            turn_id.to_string(),
+            cwd,
+            pre_commit_sha,
+        )
+        .await
+    else {
+        return;
+    };
+    if let Err(err) = store
+        .set_turn_post_checkpoint(
+            turn_id,
+            outcome.post_commit_sha.as_deref(),
+            outcome.post_ref.as_deref(),
+            &outcome.files,
+            &outcome.status,
+            outcome.warning.as_deref(),
+        )
+        .await
+    {
+        warn!(error = %err, "failed to store post-turn checkpoint");
+    }
+    if let Err(err) = store
+        .append_durable_event(
+            thread_id,
+            Some(turn_id),
+            DurableEvent::CheckpointCaptured {
+                thread_id: thread_id.to_string(),
+                turn_id: turn_id.to_string(),
+                stage: "post".to_string(),
+                commit_sha: outcome.post_commit_sha,
+                ref_name: outcome.post_ref,
+                files: outcome.files,
+                warning: outcome.warning,
+            },
+        )
+        .await
+    {
+        warn!(error = %err, "failed to record post-turn checkpoint event");
+    }
 }

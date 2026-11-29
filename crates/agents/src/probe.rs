@@ -549,7 +549,7 @@ async fn run_probe_steps(
 }
 
 /// Resolves once `cancel` turns true, and never if its sender is gone.
-async fn wait_for_cancel(mut cancel: watch::Receiver<bool>) {
+pub(crate) async fn wait_for_cancel(mut cancel: watch::Receiver<bool>) {
     if cancel.wait_for(|is_cancelled| *is_cancelled).await.is_err() {
         std::future::pending::<()>().await;
     }
@@ -723,6 +723,7 @@ mod tests {
             args: args.iter().map(|s| (*s).to_string()).collect(),
             default_model: None,
             enabled: true,
+            provider: kingscode_protocol::ProviderKind::Acp,
         }
     }
 

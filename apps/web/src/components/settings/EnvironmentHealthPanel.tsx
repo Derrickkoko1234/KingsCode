@@ -3,8 +3,14 @@
  * login shell resolution, probed CLI tools (`git >= 2.26`, `claude`, `gh`, `node`,
  * ACP agents), and subscription vs. `ANTHROPIC_API_KEY` billing warnings.
  */
-import type { EnvHealth, ToolProbeStatus } from "@kingscode/protocol";
-import { AlertTriangleIcon, CheckCircle2Icon, TerminalIcon, XCircleIcon } from "lucide-react";
+import type { ClaudeSettingsSource, EnvHealth, ToolProbeStatus } from "@kingscode/protocol";
+import {
+  AlertTriangleIcon,
+  CheckCircle2Icon,
+  FileCodeIcon,
+  TerminalIcon,
+  XCircleIcon,
+} from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { useGT } from "gt-react";
 
@@ -38,6 +44,169 @@ function ToolStatusBadge({ tool }: { readonly tool: ToolProbeStatus }) {
       <CheckCircle2Icon className="size-3" />
       Ready
     </span>
+  );
+}
+
+function claudeScopeLabel(scope: string): string {
+  switch (scope) {
+    case "user":
+      return "User";
+    case "user_local":
+      return "User local";
+    case "project":
+      return "Project";
+    case "project_local":
+      return "Project local";
+    default:
+      return scope;
+  }
+}
+
+function ClaudeSettingsSourceRow({ source }: { readonly source: ClaudeSettingsSource }) {
+  const gt = useGT();
+  const hasRulesOrHooks =
+    source.allowRules.length > 0 ||
+    source.denyRules.length > 0 ||
+    source.askRules.length > 0 ||
+    source.hookEvents.length > 0;
+
+  return (
+    <div className={cn("space-y-2 px-4 py-2.5 text-xs", !source.exists && "opacity-65")}>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="min-w-0 flex-1 space-y-0.5">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="font-medium text-foreground">{claudeScopeLabel(source.scope)}</span>
+            <span
+              className={cn(
+                "rounded-full px-2 py-0.5 text-2xs font-medium",
+                source.exists
+                  ? "bg-emerald-500/12 text-emerald-500"
+                  : "bg-muted text-muted-foreground",
+              )}
+            >
+              {source.exists ? gt("Active") : gt("Not found")}
+            </span>
+          </div>
+          <code className="block truncate font-mono text-2xs text-muted-foreground">
+            {source.path}
+          </code>
+        </div>
+        {source.exists ? (
+          <div className="flex flex-wrap items-center gap-1.5 text-2xs">
+            <span
+              className={cn(
+                "rounded-full px-2 py-0.5 font-medium",
+                source.allowRules.length > 0
+                  ? "bg-emerald-500/12 text-emerald-500"
+                  : "bg-muted text-muted-foreground",
+              )}
+            >
+              {gt("Allow")}: {source.allowRules.length}
+            </span>
+            <span
+              className={cn(
+                "rounded-full px-2 py-0.5 font-medium",
+                source.denyRules.length > 0
+                  ? "bg-destructive/12 text-destructive"
+                  : "bg-muted text-muted-foreground",
+              )}
+            >
+              {gt("Deny")}: {source.denyRules.length}
+            </span>
+            <span
+              className={cn(
+                "rounded-full px-2 py-0.5 font-medium",
+                source.askRules.length > 0
+                  ? "bg-amber-500/15 text-amber-500"
+                  : "bg-muted text-muted-foreground",
+              )}
+            >
+              {gt("Ask")}: {source.askRules.length}
+            </span>
+            <span
+              className={cn(
+                "rounded-full px-2 py-0.5 font-medium",
+                source.hookEvents.length > 0
+                  ? "bg-blue-500/12 text-blue-400"
+                  : "bg-muted text-muted-foreground",
+              )}
+            >
+              {gt("Hooks")}: {source.hookEvents.length}
+            </span>
+          </div>
+        ) : null}
+      </div>
+
+      {source.exists && hasRulesOrHooks ? (
+        <details open className="rounded-lg border border-border/60 bg-muted/30 px-3 py-2">
+          <summary className="cursor-pointer text-2xs font-medium text-muted-foreground select-none">
+            {gt("Rules and hook events")}
+          </summary>
+          <div className="mt-2 space-y-2 text-2xs">
+            {source.allowRules.length > 0 ? (
+              <div className="space-y-1">
+                <div className="font-medium text-emerald-500">{gt("Allow rules")}</div>
+                <div className="flex flex-wrap gap-1">
+                  {source.allowRules.map((rule) => (
+                    <code
+                      key={rule}
+                      className="rounded bg-background/80 px-1.5 py-0.5 font-mono text-foreground select-text break-all"
+                    >
+                      {rule}
+                    </code>
+                  ))}
+                </div>
+              </div>
+            ) : null}
+            {source.denyRules.length > 0 ? (
+              <div className="space-y-1">
+                <div className="font-medium text-destructive">{gt("Deny rules")}</div>
+                <div className="flex flex-wrap gap-1">
+                  {source.denyRules.map((rule) => (
+                    <code
+                      key={rule}
+                      className="rounded bg-background/80 px-1.5 py-0.5 font-mono text-foreground select-text break-all"
+                    >
+                      {rule}
+                    </code>
+                  ))}
+                </div>
+              </div>
+            ) : null}
+            {source.askRules.length > 0 ? (
+              <div className="space-y-1">
+                <div className="font-medium text-amber-500">{gt("Ask rules")}</div>
+                <div className="flex flex-wrap gap-1">
+                  {source.askRules.map((rule) => (
+                    <code
+                      key={rule}
+                      className="rounded bg-background/80 px-1.5 py-0.5 font-mono text-foreground select-text break-all"
+                    >
+                      {rule}
+                    </code>
+                  ))}
+                </div>
+              </div>
+            ) : null}
+            {source.hookEvents.length > 0 ? (
+              <div className="space-y-1">
+                <div className="font-medium text-blue-400">{gt("Hook events")}</div>
+                <div className="flex flex-wrap gap-1">
+                  {source.hookEvents.map((hookEvent) => (
+                    <code
+                      key={hookEvent}
+                      className="rounded bg-background/80 px-1.5 py-0.5 font-mono text-foreground select-text break-all"
+                    >
+                      {hookEvent}
+                    </code>
+                  ))}
+                </div>
+              </div>
+            ) : null}
+          </div>
+        </details>
+      ) : null}
+    </div>
   );
 }
 
@@ -194,6 +363,25 @@ export function EnvironmentHealthPanel() {
             </div>
           ))}
         </SettingsGroup>
+
+        {health && health.claudeSettingsSources.length > 0 ? (
+          <SettingsGroup>
+            <div className="space-y-1 px-4 py-3 text-xs">
+              <div className="flex items-center gap-2 font-medium text-foreground">
+                <FileCodeIcon className="size-3.5 text-muted-foreground" />
+                <span>{gt("Claude Code settings sources")}</span>
+              </div>
+              <p className="text-muted-foreground">
+                {gt(
+                  "Claude Code may auto-allow, deny, or run hooks based on these CLI settings files before KingsCode's approval prompt fires.",
+                )}
+              </p>
+            </div>
+            {health.claudeSettingsSources.map((source) => (
+              <ClaudeSettingsSourceRow key={`${source.scope}:${source.path}`} source={source} />
+            ))}
+          </SettingsGroup>
+        ) : null}
       </div>
     </SettingsSection>
   );

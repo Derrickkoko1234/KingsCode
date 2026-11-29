@@ -1,6 +1,7 @@
 //! Hardened approval rules.
 //!
-//! Turns an ACP `session/request_permission` into something a stored rule can match without
+//! Turns an ACP `session/request_permission` (or a native Claude Code tool call) into something
+//! a stored rule can match without
 //! being fooled: a plain command's argv (never a raw shell string) or canonical
 //! workspace-relative paths (never a lexical path that `..` or a symlink could escape).
 //! Anything that cannot be matched safely is [`RuleSubject::Unmatchable`] and always goes to
@@ -98,6 +99,131 @@ pub fn permission_subject(params: &Value, workspace_root: &Path) -> PermissionSu
     };
 
     PermissionSubject { tool_kind, subject }
+}
+
+/// Reads a native Claude Code tool call (`tool_name` plus its `input` object) into a
+/// [`PermissionSubject`], with the same argv and canonical-path hardening as ACP requests.
+///
+/// `Bash` maps to `execute`; `Read`/`Glob`/`Grep` to `read`; `Edit`/`Write`/`MultiEdit`/
+/// `NotebookEdit` to `edit`. Any other tool keeps its lowercased name and is always
+/// [`RuleSubject::Unmatchable`], so no rule ever auto-allows an unknown tool.
+pub fn permission_subject_from_claude_tool(
+    tool_name: &str,
+    tool_input: &Value,
+    workspace_root: &Path,
+) -> PermissionSubject {
+    let name = tool_name.trim();
+    match name {
+        "Bash" => PermissionSubject {
+            tool_kind: TOOL_KIND_EXECUTE.to_string(),
+            subject: match tool_input.get("command") {
+                Some(command) => command_subject(command),
+                None => RuleSubject::Unmatchable,
+            },
+        },
+        "Glob" => PermissionSubject {
+            tool_kind: "read".to_string(),
+            subject: match tool_input.get("pattern").and_then(Value::as_str) {
+                Some(pattern) if is_contained_glob_pattern(pattern) => {
+                    claude_paths_subject(tool_input, workspace_root)
+                }
+                _ => RuleSubject::Unmatchable,
+            },
+        },
+        "Read" | "Grep" => PermissionSubject {
+            tool_kind: "read".to_string(),
+            subject: claude_paths_subject(tool_input, workspace_root),
+        },
+        "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => PermissionSubject {
+            tool_kind: "edit".to_string(),
+            subject: claude_paths_subject(tool_input, workspace_root),
+        },
+        _ => PermissionSubject {
+            tool_kind: name.to_ascii_lowercase(),
+            subject: RuleSubject::Unmatchable,
+        },
+    }
+}
+
+/// The paths a Claude Code file tool names in `file_path`, `path` or `notebook_path`.
+/// A tool with no path (for example `Glob` in the current directory) is unmatchable.
+fn claude_paths_subject(tool_input: &Value, workspace_root: &Path) -> RuleSubject {
+    paths_subject(None, Some(tool_input), workspace_root)
+}
+
+/// Returns `true` for a path component no rule may cover: `.git` (repository internals),
+/// `.claude` (Claude Code settings, hooks and permission rules) and `.mcp.json` (MCP server
+/// launch commands). Compared case-insensitively for case-insensitive filesystems.
+fn is_protected_component(name: &str) -> bool {
+    [".git", ".claude", ".mcp.json"]
+        .iter()
+        .any(|protected| name.eq_ignore_ascii_case(protected))
+}
+
+/// Whether a Claude `Glob` pattern stays inside its search directory: a pattern can name
+/// absolute (`/`, `\`, `~`) or parent (`..`) locations on its own, and the matched paths are
+/// never seen, so such patterns (and any naming a protected directory) are unmatchable.
+fn is_contained_glob_pattern(pattern: &str) -> bool {
+    let lowered = pattern.to_ascii_lowercase();
+    !(pattern.starts_with('/')
+        || pattern.starts_with('\\')
+        || pattern.starts_with('~')
+        || pattern.contains("..")
+        || [".git", ".claude", ".mcp.json"]
+            .iter()
+            .any(|protected| lowered.contains(protected)))
+}
+
+/// Checks a user-entered rule pattern for `tool_kind` and returns it normalized.
+///
+/// `execute` patterns must be one plain command (no shell syntax) and come back re-quoted;
+/// path patterns (`read`, `edit`, `delete`) must be valid relative globs with no `..`,
+/// `.git`, `.claude` or `.mcp.json` segment (any case). Other tool kinds are rejected: their requests are never matchable, so a rule
+/// for them would never apply.
+///
+/// # Errors
+/// A user-facing message describing why the pattern was rejected.
+pub fn validate_rule_pattern(tool_kind: &str, pattern: &str) -> Result<String, String> {
+    let trimmed = pattern.trim();
+    if trimmed.is_empty() {
+        return Err("Rule pattern cannot be empty.".to_string());
+    }
+    if tool_kind == TOOL_KIND_EXECUTE {
+        let Some(argv) = parse_plain_command(trimmed) else {
+            return Err(
+                "Command rules must be one plain command without shell operators, \
+                 redirections, expansions or inline variables."
+                    .to_string(),
+            );
+        };
+        return match shlex::try_join(argv.iter().map(String::as_str)) {
+            Ok(joined) => Ok(joined),
+            Err(_) => Err("Command rule contains characters that cannot be quoted.".to_string()),
+        };
+    }
+    if !PATH_TOOL_KINDS.contains(&tool_kind) {
+        return Err(format!(
+            "Rules are not supported for tool kind '{tool_kind}'; use execute, read, edit or delete."
+        ));
+    }
+    if trimmed.starts_with('/') || trimmed.contains('\\') || trimmed.chars().any(char::is_control) {
+        return Err("Path rules must be workspace-relative globs using '/'.".to_string());
+    }
+    for segment in trimmed.split('/') {
+        if segment == ".." {
+            return Err("Path rules cannot contain '..'.".to_string());
+        }
+        if is_protected_component(segment) {
+            return Err(
+                "Path rules cannot cover .git, .claude or .mcp.json; those always need approval."
+                    .to_string(),
+            );
+        }
+    }
+    if let Err(err) = GlobBuilder::new(trimmed).literal_separator(true).build() {
+        return Err(format!("Invalid path glob: {err}"));
+    }
+    Ok(trimmed.to_string())
 }
 
 /// The exact rule "Always allow in project" would store, or `None` when none is safe.
@@ -285,8 +411,8 @@ fn paths_subject(
 ///
 /// Files that don't exist yet resolve through their nearest existing ancestor. Returns `None`
 /// for `..` components, paths that resolve outside the root (including through symlinks and the
-/// linked worktree gitdir), the root itself, anything inside a `.git` directory, and non-UTF-8
-/// paths.
+/// linked worktree gitdir), the root itself, anything inside `.git` or `.claude` or named
+/// `.mcp.json` (any case), and non-UTF-8 paths.
 pub fn canonical_workspace_path(canonical_root: &Path, raw: &str) -> Option<String> {
     let raw_path = Path::new(raw);
     let joined = if raw_path.is_absolute() {
@@ -328,7 +454,7 @@ pub fn canonical_workspace_path(canonical_root: &Path, raw: &str) -> Option<Stri
                 let Some(name) = name.to_str() else {
                     return None;
                 };
-                if name == ".git" {
+                if is_protected_component(name) {
                     return None;
                 }
                 parts.push(name);
@@ -530,6 +656,233 @@ mod tests {
         assert_eq!(rule_candidate(&unmatchable), None);
     }
 
+    fn tempdir() -> tempfile::TempDir {
+        match tempfile::tempdir() {
+            Ok(dir) => dir,
+            Err(err) => panic!("tempdir: {err}"),
+        }
+    }
+
+    #[test]
+    fn claude_bash_plain_and_compound_commands() {
+        let root = Path::new("/");
+        let plain = permission_subject_from_claude_tool(
+            "Bash",
+            &json!({ "command": "cargo test -p core", "description": "run tests" }),
+            root,
+        );
+        assert_eq!(plain.tool_kind, TOOL_KIND_EXECUTE);
+        assert_eq!(plain.subject, argv(&["cargo", "test", "-p", "core"]));
+
+        for compound in ["cargo test && rm -rf /", "echo $(id)", "ls | sh", "a; b"] {
+            let subject =
+                permission_subject_from_claude_tool("Bash", &json!({ "command": compound }), root);
+            assert_eq!(subject.tool_kind, TOOL_KIND_EXECUTE);
+            assert_eq!(subject.subject, RuleSubject::Unmatchable, "{compound:?}");
+        }
+
+        let missing = permission_subject_from_claude_tool("Bash", &json!({}), root);
+        assert_eq!(missing.subject, RuleSubject::Unmatchable);
+    }
+
+    #[test]
+    fn claude_file_tools_resolve_workspace_paths() {
+        let workspace = tempdir();
+        let root = workspace.path();
+        if let Err(err) = fs::create_dir_all(root.join("src")) {
+            panic!("mkdir: {err}");
+        }
+        if let Err(err) = fs::write(root.join("src/lib.rs"), "") {
+            panic!("write: {err}");
+        }
+        let absolute = root.join("src/lib.rs").to_string_lossy().into_owned();
+        let expected = RuleSubject::Paths(vec!["src/lib.rs".to_string()]);
+
+        let read =
+            permission_subject_from_claude_tool("Read", &json!({ "file_path": absolute }), root);
+        assert_eq!(read.tool_kind, "read");
+        assert_eq!(read.subject, expected);
+
+        let grep = permission_subject_from_claude_tool(
+            "Grep",
+            &json!({ "pattern": "fn", "path": "src" }),
+            root,
+        );
+        assert_eq!(grep.tool_kind, "read");
+        assert_eq!(grep.subject, RuleSubject::Paths(vec!["src".to_string()]));
+
+        let glob_without_path =
+            permission_subject_from_claude_tool("Glob", &json!({ "pattern": "**/*.rs" }), root);
+        assert_eq!(glob_without_path.subject, RuleSubject::Unmatchable);
+
+        for tool in ["Edit", "Write", "MultiEdit"] {
+            let subject =
+                permission_subject_from_claude_tool(tool, &json!({ "file_path": absolute }), root);
+            assert_eq!(subject.tool_kind, "edit", "{tool}");
+            assert_eq!(subject.subject, expected, "{tool}");
+        }
+        let new_file = permission_subject_from_claude_tool(
+            "Write",
+            &json!({ "file_path": "src/new/mod.rs", "content": "" }),
+            root,
+        );
+        assert_eq!(
+            new_file.subject,
+            RuleSubject::Paths(vec!["src/new/mod.rs".to_string()])
+        );
+        let notebook = permission_subject_from_claude_tool(
+            "NotebookEdit",
+            &json!({ "notebook_path": "notes.ipynb" }),
+            root,
+        );
+        assert_eq!(notebook.tool_kind, "edit");
+        assert_eq!(
+            notebook.subject,
+            RuleSubject::Paths(vec!["notes.ipynb".to_string()])
+        );
+    }
+
+    #[test]
+    fn claude_file_tools_never_match_git_or_escapes() {
+        let main_repo = tempdir();
+        let worktree = tempdir();
+        let outside = tempdir();
+        let root = worktree.path();
+        let gitdir = main_repo.path().join(".git/worktrees/feature");
+        if let Err(err) = fs::create_dir_all(&gitdir) {
+            panic!("mkdir gitdir: {err}");
+        }
+        // A linked worktree's `.git` is a file pointing at the main repository's gitdir.
+        if let Err(err) = fs::write(root.join(".git"), format!("gitdir: {}\n", gitdir.display())) {
+            panic!("write .git file: {err}");
+        }
+        #[cfg(unix)]
+        if let Err(err) = std::os::unix::fs::symlink(outside.path(), root.join("escape")) {
+            panic!("symlink: {err}");
+        }
+
+        let gitdir_config = gitdir.join("config").to_string_lossy().into_owned();
+        let mut rejected = vec![
+            ".git".to_string(),
+            ".git/config".to_string(),
+            ".GIT/config".to_string(),
+            "sub/.git/config".to_string(),
+            ".claude/settings.local.json".to_string(),
+            ".mcp.json".to_string(),
+            gitdir_config,
+            "../outside.txt".to_string(),
+            "/etc/passwd".to_string(),
+        ];
+        if cfg!(unix) {
+            rejected.push("escape/secret.txt".to_string());
+        }
+        for path in rejected {
+            for tool in ["Read", "Edit", "Write"] {
+                let subject =
+                    permission_subject_from_claude_tool(tool, &json!({ "file_path": path }), root);
+                assert_eq!(subject.subject, RuleSubject::Unmatchable, "{tool} {path}");
+            }
+        }
+    }
+
+    #[test]
+    fn claude_glob_patterns_cannot_escape_or_name_protected_paths() {
+        let workspace = tempdir();
+        let root = workspace.path();
+        let contained = permission_subject_from_claude_tool(
+            "Glob",
+            &json!({ "pattern": "**/*.rs", "path": "." }),
+            root,
+        );
+        assert_eq!(contained.subject, RuleSubject::Unmatchable, "root itself");
+        if let Err(err) = fs::create_dir_all(root.join("src")) {
+            panic!("mkdir: {err}");
+        }
+        let in_src = permission_subject_from_claude_tool(
+            "Glob",
+            &json!({ "pattern": "**/*.rs", "path": "src" }),
+            root,
+        );
+        assert_eq!(in_src.subject, RuleSubject::Paths(vec!["src".to_string()]));
+        for pattern in [
+            "/Users/x/.ssh/*",
+            "../secret",
+            "src/../../secret",
+            "~/.aws/*",
+            "\\\\server\\share",
+            ".git/**",
+            "**/.claude/*",
+            ".MCP.json",
+        ] {
+            let subject = permission_subject_from_claude_tool(
+                "Glob",
+                &json!({ "pattern": pattern, "path": "src" }),
+                root,
+            );
+            assert_eq!(subject.subject, RuleSubject::Unmatchable, "{pattern}");
+        }
+        let allow_all = [rule("read", "**", RuleDecision::Allow)];
+        let escaping = permission_subject_from_claude_tool(
+            "Glob",
+            &json!({ "pattern": "../secret", "path": "src" }),
+            root,
+        );
+        assert_eq!(evaluate_rules(&allow_all, &escaping), RuleVerdict::Ask);
+    }
+
+    #[test]
+    fn claude_unknown_tools_are_unmatchable() {
+        let root = Path::new("/");
+        for tool in ["WebFetch", "Task", " mcp__github__create_issue "] {
+            let subject =
+                permission_subject_from_claude_tool(tool, &json!({ "file_path": "a.rs" }), root);
+            assert_eq!(subject.subject, RuleSubject::Unmatchable, "{tool}");
+            assert_eq!(subject.tool_kind, tool.trim().to_ascii_lowercase());
+        }
+        let allow_all = [rule("webfetch", "**", RuleDecision::Allow)];
+        let fetch = permission_subject_from_claude_tool("WebFetch", &json!({}), root);
+        assert_eq!(evaluate_rules(&allow_all, &fetch), RuleVerdict::Ask);
+    }
+
+    #[test]
+    fn rule_patterns_are_validated_and_normalized() {
+        assert_eq!(
+            validate_rule_pattern("execute", "  git   commit -m \"fix bug\" "),
+            Ok("git commit -m 'fix bug'".to_string())
+        );
+        for bad in [
+            "",
+            "   ",
+            "npm test && rm -rf /",
+            "echo $HOME",
+            "FOO=1 npm test",
+            "a | b",
+        ] {
+            assert!(validate_rule_pattern("execute", bad).is_err(), "{bad:?}");
+        }
+
+        assert_eq!(
+            validate_rule_pattern("edit", " src/** "),
+            Ok("src/**".to_string())
+        );
+        for bad in [
+            ".git/**",
+            ".GIT/config",
+            "sub/.git/config",
+            ".claude/**",
+            ".Claude/settings.json",
+            ".mcp.json",
+            "sub/.MCP.json",
+            "../secrets",
+            "/etc/passwd",
+            "src/[",
+            "",
+        ] {
+            assert!(validate_rule_pattern("read", bad).is_err(), "{bad:?}");
+        }
+        assert!(validate_rule_pattern("fetch", "https://example.com").is_err());
+    }
+
     #[test]
     fn paths_are_canonical_and_confined() {
         let workspace = match tempfile::tempdir() {
@@ -577,7 +930,12 @@ mod tests {
             "src/../src/main.rs",
             ".git/config",
             ".git/hooks/pre-commit",
+            ".GIT/config",
             "vendor/.git/config",
+            ".claude/settings.local.json",
+            ".Claude/settings.json",
+            ".mcp.json",
+            ".MCP.JSON",
             "/etc/passwd",
             ".",
         ] {

@@ -1,11 +1,14 @@
 //! Startup crash reconciliation: reaps verified orphan processes, interrupts
-//! crashed runs, expires stale pending approvals, and flags missing worktrees.
+//! crashed runs, expires stale pending approvals, flags missing worktrees, and removes
+//! rollback trash older than seven days.
 
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sysinfo::{Pid, ProcessesToUpdate, System};
 use tracing::{info, warn};
+
+use kingscode_git::checkpoint::TRASH_RETENTION_MS;
 
 use crate::CoreError;
 use crate::store::CoreStore;
@@ -19,6 +22,7 @@ pub struct ReconcileReport {
     pub reset_threads: u64,
     pub missing_worktrees: u64,
     pub removed_orphaned_blobs: usize,
+    pub removed_trash_dirs: usize,
 }
 
 fn now_epoch_ms() -> i64 {
@@ -128,6 +132,26 @@ pub async fn reconcile_on_startup(store: &CoreStore) -> Result<ReconcileReport, 
         Ok(count) => count,
         Err(err) => {
             warn!(error = %err, "failed to sweep orphaned blobs during startup reconciliation");
+            0
+        }
+    };
+
+    // Rollbacks move overwritten files to `<data_dir>/trash/<rollback_id>`; a failed sweep is
+    // retried next startup, so it never blocks the daemon.
+    let trash_root = store.data_dir().join("trash");
+    report.removed_trash_dirs = match kingscode_git::checkpoint::gc_expired_trash(
+        &trash_root,
+        now_ms,
+        TRASH_RETENTION_MS,
+    ) {
+        Ok(count) => {
+            if count > 0 {
+                info!(count, "removed expired rollback trash directories");
+            }
+            count
+        }
+        Err(err) => {
+            warn!(error = %err, "failed to sweep rollback trash during startup reconciliation");
             0
         }
     };

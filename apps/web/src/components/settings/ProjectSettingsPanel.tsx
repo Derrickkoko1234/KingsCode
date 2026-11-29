@@ -52,6 +52,7 @@ import {
   ProjectFaviconPickerDialog,
 } from "./ProjectFaviconPickerDialog";
 import { ProjectActionsSettings } from "./ProjectActionsSettings";
+import { ApprovalRulesPanel } from "./ApprovalRulesPanel";
 import { ProjectDefaultsSettings } from "./ProjectDefaultsSettings";
 import { ProjectRepositoriesSettings } from "./ProjectRepositoriesSettings";
 import { ProjectWorktreeLayoutSettings } from "./ProjectWorktreeLayoutSettings";
@@ -694,6 +695,7 @@ function ProjectDetail({
         </SettingsSection>
         <ProjectDefaultsSettings category="project" />
         <ProjectActionsSettings />
+        <ApprovalRulesPanel projectId={group.id} projectName={group.displayName} />
         {KINGSCODE_SUPPORTS.worktrees ? (
           <>
             <ProjectRepositoriesSettings members={group.memberProjects} />

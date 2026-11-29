@@ -58,6 +58,8 @@ export interface ThreadPendingApproval {
   readonly createdAt: string;
   readonly detail?: string;
   readonly reason?: string;
+  readonly rawInput?: string;
+  readonly ruleCandidate?: { readonly toolKind: string; readonly pattern: string };
   readonly fullAccessOverride?: ProviderApprovalFullAccessOverride;
   readonly appName?: string;
   /** Set when T3 Code itself asks to run a repository's push hooks; `detail` is the same in one sentence. */
@@ -532,6 +534,10 @@ export function derivePendingThreadRequests(
       createdAt: DateTime.formatIso(request.createdAt),
       ...(item?.type === "approval_request" && item.prompt ? { detail: item.prompt } : {}),
       ...(item?.type === "approval_request" && item.reason ? { reason: item.reason } : {}),
+      ...(item?.type === "approval_request" && item.rawInput ? { rawInput: item.rawInput } : {}),
+      ...(item?.type === "approval_request" && item.ruleCandidate
+        ? { ruleCandidate: item.ruleCandidate }
+        : {}),
       ...(item?.type === "approval_request" && item.fullAccessOverride
         ? { fullAccessOverride: item.fullAccessOverride }
         : {}),

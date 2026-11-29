@@ -18,29 +18,33 @@ use kingscode_core::{CoreError, ThreadBroadcastItem};
 use kingscode_protocol::{
     AgentInstallParams, AgentInstallResult, AgentLoginIdParams, AgentLoginInputParams,
     AgentLoginResult, AgentLoginStartParams, AgentLogoutParams, AgentProbeParams, AgentProbeResult,
-    ApprovalRespondParams, ApprovalRespondResult, AttachmentCreateAssetUrlParams,
+    ApprovalRespondParams, ApprovalRespondResult, ApprovalRulesDeleteParams,
+    ApprovalRulesDeleteResult, ApprovalRulesListParams, ApprovalRulesListResult,
+    ApprovalRulesUpsertParams, ApprovalRulesUpsertResult, AttachmentCreateAssetUrlParams,
     AttachmentCreateAssetUrlResult, AttachmentCreateUploadParams, AttachmentCreateUploadResult,
     AttachmentDeleteParams, AttachmentDeleteResult, AttachmentPersistInlineParams,
     AttachmentPersistInlineResult, AttachmentRef, BlobReadParams, BlobReadResult, ClientFrame,
-    PROTOCOL_VERSION, ProjectAddParams, ProjectAddResult, ProjectListResult, ProjectRemoveParams,
-    ProjectRemoveResult, ProjectUpdateParams, ProjectUpdateResult, RpcError, ServerFrame,
-    SystemSettingsGetResult, SystemSettingsSetParams, SystemSettingsSetResult,
-    SystemUiSettingsGetResult, SystemUiSettingsSetParams, SystemUiSettingsSetResult,
-    ThreadArchiveParams, ThreadArchiveResult, ThreadCreateParams, ThreadCreateResult,
-    ThreadDeleteParams, ThreadDeleteResult, ThreadGetParams, ThreadGetResult, ThreadListParams,
-    ThreadListResult, ThreadRenameParams, ThreadRenameResult, ThreadSubscribeParams,
-    ThreadUnsubscribeParams, ThreadUnsubscribeResult, ThreadUpdateModelParams,
-    ThreadUpdateModelResult, ThreadsSubscribeResult, TurnInterruptParams, TurnInterruptResult,
-    TurnQueueCancelParams, TurnQueueCancelResult, TurnQueueEditParams, TurnQueueReorderParams,
-    TurnQueueResult, TurnQueueStartParams, TurnSendParams, TurnSendResult, WorkspaceMode,
+    DurableEvent, PROTOCOL_VERSION, ProjectAddParams, ProjectAddResult, ProjectListResult,
+    ProjectRemoveParams, ProjectRemoveResult, ProjectUpdateParams, ProjectUpdateResult,
+    ProviderKind, RpcError, ServerFrame, SystemEnvHealthParams, SystemSettingsGetResult,
+    SystemSettingsSetParams, SystemSettingsSetResult, SystemUiSettingsGetResult,
+    SystemUiSettingsSetParams, SystemUiSettingsSetResult, ThreadArchiveParams, ThreadArchiveResult,
+    ThreadCreateParams, ThreadCreateResult, ThreadDeleteParams, ThreadDeleteResult,
+    ThreadGetParams, ThreadGetResult, ThreadListParams, ThreadListResult, ThreadRenameParams,
+    ThreadRenameResult, ThreadStatus, ThreadSubscribeParams, ThreadUnsubscribeParams,
+    ThreadUnsubscribeResult, ThreadUpdateModelParams, ThreadUpdateModelResult,
+    ThreadsSubscribeResult, TurnInterruptParams, TurnInterruptResult, TurnQueueCancelParams,
+    TurnQueueCancelResult, TurnQueueEditParams, TurnQueueReorderParams, TurnQueueResult,
+    TurnQueueStartParams, TurnRollbackParams, TurnRollbackResult, TurnSendParams, TurnSendResult,
+    TurnStatus, WorkspaceMode,
 };
-use uuid::Uuid;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
+use uuid::Uuid;
 
 use crate::DaemonState;
 
@@ -477,15 +481,29 @@ async fn dispatch_rpc(
     match method {
         "system.info" => serialize_result(state.system_info()),
         "system.env_health" => {
-            let refresh = match params.get("refresh").and_then(Value::as_bool) {
-                Some(b) => b,
-                None => false,
+            let parsed: SystemEnvHealthParams = if params.is_null() {
+                SystemEnvHealthParams::default()
+            } else {
+                match parse_params(params) {
+                    Ok(p) => p,
+                    Err(e) => return Err(e),
+                }
             };
-            let health = if refresh {
+            let mut health = if parsed.refresh == Some(true) {
                 state.env_resolver.refresh_now().await
             } else {
                 state.env_resolver.current_health()
             };
+            if let Some(cwd) = parsed.cwd.filter(|cwd| !cwd.trim().is_empty()) {
+                let workspace = match crate::git_rpc::authorize_cwd(state, &cwd).await {
+                    Ok(path) => path,
+                    Err(e) => return Err(e),
+                };
+                health.claude_settings_sources = kingscode_env::inspect_claude_settings_sources(
+                    kingscode_env::default_home_dir().as_deref(),
+                    Some(&workspace),
+                );
+            }
             serialize_result(health)
         }
         "system.settings_get" => {
@@ -707,19 +725,17 @@ async fn dispatch_rpc(
                 Ok(p) => p,
                 Err(e) => return Err(e),
             };
-            let _ = state.agent_manager.interrupt_turn(&parsed.thread_id).await;
-            let pre_delete = if parsed.delete_worktree == Some(true) {
-                match state.store.get_thread(&parsed.thread_id).await {
-                    Ok(t) => state
-                        .store
-                        .get_project(&t.project_id)
-                        .await
-                        .ok()
-                        .map(|p| (t, p)),
-                    Err(_) => None,
-                }
-            } else {
-                None
+            // Stop the session first so a final post-turn checkpoint cannot recreate refs
+            // after they are deleted below.
+            state.agent_manager.evict_session(&parsed.thread_id).await;
+            let pre_delete = match state.store.get_thread(&parsed.thread_id).await {
+                Ok(t) => state
+                    .store
+                    .get_project(&t.project_id)
+                    .await
+                    .ok()
+                    .map(|p| (t, p)),
+                Err(_) => None,
             };
             let deleted = match state.store.delete_thread(&parsed.thread_id).await {
                 Ok(d) => d,
@@ -732,8 +748,11 @@ async fn dispatch_rpc(
                 .pty_manager
                 .close_for_thread(&parsed.thread_id, None)
                 .await;
-            if deleted
-                && let Some((thread, project)) = pre_delete
+            let Some((thread, project)) = pre_delete.filter(|_| deleted) else {
+                return serialize_result(ThreadDeleteResult { deleted });
+            };
+            let mut removed_worktree = false;
+            if parsed.delete_worktree == Some(true)
                 && thread.workspace_mode == WorkspaceMode::Worktree
                 && let Some(ref wt_path) = thread.worktree_path
                 && let Ok(occupants) = state.store.list_worktree_thread_ids(wt_path).await
@@ -759,6 +778,18 @@ async fn dispatch_rpc(
                 {
                     return Err(crate::git_rpc::map_git_error(err));
                 }
+                // `remove_worktree` also deletes the thread's checkpoint refs.
+                removed_worktree = true;
+            }
+            if !removed_worktree
+                && let Err(err) = kingscode_git::delete_thread_checkpoint_refs(
+                    &state.git_runner,
+                    std::path::Path::new(&project.root_path),
+                    &thread.id,
+                )
+                .await
+            {
+                debug!(thread_id = %thread.id, error = %err, "skipped checkpoint ref cleanup");
             }
             serialize_result(ThreadDeleteResult { deleted })
         }
@@ -854,6 +885,8 @@ async fn dispatch_rpc(
                     parsed.model,
                     config_values,
                     parsed.message_id,
+                    parsed.provider_text,
+                    parsed.context_json,
                 )
                 .await
             {
@@ -880,6 +913,8 @@ async fn dispatch_rpc(
                     Some(list) => list,
                     None => Vec::new(),
                 },
+                provider_text: parsed.provider_text,
+                context_json: parsed.context_json,
             };
             let result = if method == "turn.steer" {
                 state.agent_manager.steer(&thread_id, message).await
@@ -949,11 +984,23 @@ async fn dispatch_rpc(
                     &parsed.queued_message_id,
                     &parsed.text,
                     parsed.attachments,
+                    parsed.provider_text.as_deref(),
+                    parsed.context_json.as_ref(),
                 )
                 .await
             {
                 Ok(queued) => serialize_result(TurnQueueResult { queued }),
                 Err(err) => Err(map_agent_error(err)),
+            }
+        }
+        "turn.rollback" => {
+            let parsed: TurnRollbackParams = match parse_params(params) {
+                Ok(p) => p,
+                Err(e) => return Err(e),
+            };
+            match rollback_thread(state, parsed).await {
+                Ok(result) => serialize_result(result),
+                Err(e) => Err(e),
             }
         }
         "turn.interrupt" => {
@@ -985,6 +1032,44 @@ async fn dispatch_rpc(
                 already_resolved: res.already_resolved,
             })
         }
+        "approval_rules.list" => {
+            let parsed: ApprovalRulesListParams = if params.is_null() {
+                ApprovalRulesListParams::default()
+            } else {
+                match parse_params(params) {
+                    Ok(p) => p,
+                    Err(e) => return Err(e),
+                }
+            };
+            match state
+                .store
+                .list_approval_rules(parsed.project_id.as_deref())
+                .await
+            {
+                Ok(rules) => serialize_result(ApprovalRulesListResult { rules }),
+                Err(err) => Err(map_core_error(err)),
+            }
+        }
+        "approval_rules.upsert" => {
+            let parsed: ApprovalRulesUpsertParams = match parse_params(params) {
+                Ok(p) => p,
+                Err(e) => return Err(e),
+            };
+            match state.store.upsert_approval_rule(&parsed).await {
+                Ok(rule) => serialize_result(ApprovalRulesUpsertResult { rule }),
+                Err(err) => Err(map_core_error(err)),
+            }
+        }
+        "approval_rules.delete" => {
+            let parsed: ApprovalRulesDeleteParams = match parse_params(params) {
+                Ok(p) => p,
+                Err(e) => return Err(e),
+            };
+            match state.store.delete_approval_rule(&parsed.rule_id).await {
+                Ok(deleted) => serialize_result(ApprovalRulesDeleteResult { deleted }),
+                Err(err) => Err(map_core_error(err)),
+            }
+        }
         other if other.starts_with("agent.") => dispatch_agent_rpc(state, other, params).await,
         "blob.read" => {
             let parsed: BlobReadParams = match parse_params(params) {
@@ -1003,7 +1088,11 @@ async fn dispatch_rpc(
                 None => MAX_BLOB_READ_RPC_BYTES,
             };
             let limit = requested_limit.clamp(1, MAX_BLOB_READ_RPC_BYTES);
-            let (record, bytes) = match state.store.read_blob_range(&parsed.blob_id, offset, limit).await {
+            let (record, bytes) = match state
+                .store
+                .read_blob_range(&parsed.blob_id, offset, limit)
+                .await
+            {
                 Ok(res) => res,
                 Err(err) => return Err(map_core_error(err)),
             };
@@ -1217,8 +1306,16 @@ async fn dispatch_rpc(
                     None,
                 )
             } else if let (Some(cwd), Some(path)) = (
-                parsed.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()),
-                parsed.path.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                parsed
+                    .cwd
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+                parsed
+                    .path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
             ) {
                 let cwd_owned = cwd.to_string();
                 let path_owned = path.to_string();
@@ -1304,6 +1401,281 @@ async fn dispatch_rpc(
             crate::git_rpc::dispatch_workspace_or_git_rpc(state, other, params, out_tx, subs).await
         }
         other => Err(unknown_method(other)),
+    }
+}
+
+fn rpc_error(code: &str, message: impl Into<String>) -> RpcError {
+    RpcError {
+        code: code.to_string(),
+        message: message.into(),
+    }
+}
+
+/// `turn.rollback`: rewinds an idle thread to `target_turn_index` (0 = before the first turn).
+/// Stops the live agent session, optionally restores files from the checkpoint after that
+/// turn, marks later turns superseded, and leaves a note (and, for Claude Code, a session
+/// fork) for the next turn. Returns `needs_confirmation` without changing anything when the
+/// file restore needs an explicit `allow_*` flag.
+async fn rollback_thread(
+    state: &Arc<DaemonState>,
+    params: TurnRollbackParams,
+) -> Result<TurnRollbackResult, RpcError> {
+    // Held for the whole rollback: no turn may start on this thread (`turn.send`,
+    // `turn.queue_add`, `turn.steer`, queued starts) and no second rollback may run meanwhile.
+    let _rollback_guard = match state.agent_manager.begin_rollback(&params.thread_id) {
+        Ok(guard) => guard,
+        Err(err) => return Err(map_agent_error(err)),
+    };
+    let thread = match state.store.get_thread(&params.thread_id).await {
+        Ok(t) => t,
+        Err(err) => return Err(map_core_error(err)),
+    };
+    if matches!(
+        thread.status,
+        ThreadStatus::Running | ThreadStatus::WaitingApproval | ThreadStatus::SetupRunning
+    ) {
+        return Err(rpc_error(
+            "thread_busy",
+            "Stop the running turn before rolling back this thread",
+        ));
+    }
+    if thread.workspace_mode == WorkspaceMode::Local {
+        match state
+            .store
+            .has_other_active_local_thread(&thread.project_id, &thread.id)
+            .await
+        {
+            Ok(Some(other_id)) => {
+                return Err(map_agent_error(AgentError::LocalWorkspaceBusy(other_id)));
+            }
+            Ok(None) => {}
+            Err(err) => return Err(map_core_error(err)),
+        }
+    }
+    if params.target_turn_index < 0 {
+        return Err(rpc_error(
+            "invalid_params",
+            "targetTurnIndex must be 0 or greater",
+        ));
+    }
+    let project = match state.store.get_project(&thread.project_id).await {
+        Ok(p) => p,
+        Err(err) => return Err(map_core_error(err)),
+    };
+    let turns = match state.store.list_turns(&thread.id).await {
+        Ok(list) => list
+            .into_iter()
+            .filter(|turn| turn.status != TurnStatus::Superseded)
+            .collect::<Vec<_>>(),
+        Err(err) => return Err(map_core_error(err)),
+    };
+    let Some(boundary) = crate::git_rpc::turn_boundary(&turns, params.target_turn_index) else {
+        return Err(rpc_error(
+            "invalid_params",
+            format!(
+                "Turn {} does not exist or was already rolled back",
+                params.target_turn_index
+            ),
+        ));
+    };
+    let cwd = match thread.worktree_path {
+        Some(ref path) => std::path::PathBuf::from(path),
+        None => std::path::PathBuf::from(&project.root_path),
+    };
+    match other_active_thread_in_workspace(state, &thread.id, &cwd).await {
+        Ok(Some(other_id)) => {
+            return Err(rpc_error(
+                "thread_busy",
+                format!(
+                    "Thread {other_id} is running in the same workspace; stop it before rolling back"
+                ),
+            ));
+        }
+        Ok(None) => {}
+        Err(err) => return Err(err),
+    }
+
+    state.agent_manager.evict_session(&thread.id).await;
+
+    let mut safety_commit_sha = None;
+    let mut head_drifted = false;
+    let mut warning = None;
+    if params.restore_files {
+        let Some(target_commit_sha) = boundary.commit_sha else {
+            return Err(rpc_error(
+                "invalid_state",
+                format!(
+                    "No checkpoint was captured for turn {}, so files cannot be restored",
+                    params.target_turn_index
+                ),
+            ));
+        };
+        let request = kingscode_git::RollbackRequest {
+            repo_path: cwd,
+            thread_id: thread.id.clone(),
+            rollback_id: Uuid::new_v4().to_string(),
+            trash_root: state.store.data_dir().join("trash"),
+            target_commit_sha,
+            target_head_sha: boundary.head_sha,
+            target_index_sha: boundary.index_sha,
+            restore_index: params.restore_index,
+            allow_without_safety_snapshot: params.allow_without_safety_snapshot == Some(true),
+            allow_large_delete: params.allow_large_delete == Some(true),
+        };
+        match kingscode_git::rollback_to_checkpoint(
+            &state.git_runner,
+            Some(&state.workspace_watcher),
+            &request,
+        )
+        .await
+        {
+            Ok(kingscode_git::RollbackOutcome::RolledBack {
+                safety_commit_sha: safety,
+                head_drifted: drifted,
+                warning: rollback_warning,
+                ..
+            }) => {
+                safety_commit_sha = safety;
+                head_drifted = drifted;
+                warning = rollback_warning;
+            }
+            Ok(kingscode_git::RollbackOutcome::NeedsConfirmation {
+                reason,
+                message,
+                affected_paths,
+            }) => {
+                let reason = match reason {
+                    kingscode_git::RollbackConfirmationReason::SafetySnapshotAborted => {
+                        "safety_snapshot_aborted"
+                    }
+                    kingscode_git::RollbackConfirmationReason::TooManyDeletions => {
+                        "too_many_deletions"
+                    }
+                };
+                return Ok(TurnRollbackResult {
+                    status: "needs_confirmation".to_string(),
+                    rolled_back_to_turn_index: params.target_turn_index,
+                    superseded_turn_ids: Vec::new(),
+                    safety_commit_sha: None,
+                    head_drifted: false,
+                    warning: Some(message),
+                    confirmation_reason: Some(reason.to_string()),
+                    affected_paths,
+                });
+            }
+            Err(err) => return Err(crate::git_rpc::map_git_error(err)),
+        }
+    }
+
+    let superseded_turn_ids = match state
+        .store
+        .supersede_turns_after(&thread.id, params.target_turn_index)
+        .await
+    {
+        Ok(ids) => ids,
+        Err(err) => return Err(map_core_error(err)),
+    };
+    let position = if params.target_turn_index == 0 {
+        "before turn 1".to_string()
+    } else {
+        format!("after turn {}", params.target_turn_index)
+    };
+    let note = if params.restore_files {
+        format!("Workspace files were rolled back to the state {position}.")
+    } else {
+        format!("Conversation was rewound to {position}; workspace files were left unchanged.")
+    };
+    let fork_session = match params.fork_session {
+        Some(fork) => fork,
+        None => thread.provider == ProviderKind::ClaudeCode,
+    };
+    if let Err(err) = state
+        .store
+        .set_thread_rollback_state(&thread.id, Some(&note), fork_session)
+        .await
+    {
+        return Err(map_core_error(err));
+    }
+    if let Err(err) = state
+        .store
+        .append_durable_event(
+            &thread.id,
+            None,
+            DurableEvent::ThreadRolledBack {
+                thread_id: thread.id.clone(),
+                target_turn_index: params.target_turn_index,
+                superseded_turn_ids: superseded_turn_ids.clone(),
+                restore_files: params.restore_files,
+                head_drifted,
+                warning: warning.clone(),
+            },
+        )
+        .await
+    {
+        return Err(map_core_error(err));
+    }
+    Ok(TurnRollbackResult {
+        status: "completed".to_string(),
+        rolled_back_to_turn_index: params.target_turn_index,
+        superseded_turn_ids,
+        safety_commit_sha,
+        head_drifted,
+        warning,
+        confirmation_reason: None,
+        affected_paths: Vec::new(),
+    })
+}
+
+/// Returns the id of another non-archived thread whose workspace directory resolves to the
+/// same place as `cwd` (shared worktrees included) and that is running, waiting on an
+/// approval, or running setup.
+async fn other_active_thread_in_workspace(
+    state: &Arc<DaemonState>,
+    thread_id: &str,
+    cwd: &std::path::Path,
+) -> Result<Option<String>, RpcError> {
+    let target = canonical_or_raw(cwd);
+    let threads = match state.store.list_threads(None, false).await {
+        Ok(list) => list,
+        Err(err) => return Err(map_core_error(err)),
+    };
+    let mut project_roots: std::collections::HashMap<String, std::path::PathBuf> =
+        std::collections::HashMap::new();
+    for other in threads {
+        if other.id == thread_id
+            || !matches!(
+                other.status,
+                ThreadStatus::Running | ThreadStatus::WaitingApproval | ThreadStatus::SetupRunning
+            )
+        {
+            continue;
+        }
+        let other_cwd = match other.worktree_path {
+            Some(ref path) => std::path::PathBuf::from(path),
+            None => match project_roots.get(&other.project_id) {
+                Some(root) => root.clone(),
+                None => match state.store.get_project(&other.project_id).await {
+                    Ok(project) => {
+                        let root = std::path::PathBuf::from(&project.root_path);
+                        project_roots.insert(other.project_id.clone(), root.clone());
+                        root
+                    }
+                    Err(err) => return Err(map_core_error(err)),
+                },
+            },
+        };
+        if canonical_or_raw(&other_cwd) == target {
+            return Ok(Some(other.id));
+        }
+    }
+    Ok(None)
+}
+
+/// `path` with symlinks resolved, or as given when it cannot be resolved (e.g. missing).
+fn canonical_or_raw(path: &std::path::Path) -> std::path::PathBuf {
+    match std::fs::canonicalize(path) {
+        Ok(resolved) => resolved,
+        Err(_) => path.to_path_buf(),
     }
 }
 

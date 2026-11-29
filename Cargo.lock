@@ -2500,6 +2500,7 @@ name = "kingscode-core"
 version = "0.1.0"
 dependencies = [
  "globset",
+ "kingscode-git",
  "kingscode-protocol",
  "nix 0.29.0",
  "parking_lot",
@@ -2597,6 +2598,7 @@ dependencies = [
  "notify",
  "parking_lot",
  "regex",
+ "serde_json",
  "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",

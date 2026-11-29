@@ -5,13 +5,21 @@ import { useStableCallback } from "../../hooks/useStableCallback";
 import { type EnvironmentId } from "@t3tools/contracts";
 import { type EnvironmentConnectionPresentation } from "@t3tools/client-runtime/connection";
 import { useAtomValue } from "@effect/atom-react";
-import { useState } from "react";
-import { useNavigate } from "@tanstack/react-router";
+import { useState, useSyncExternalStore } from "react";
+import { useNavigate, useParams } from "@tanstack/react-router";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
-import { WifiOffIcon } from "lucide-react";
+import { AlertTriangleIcon, WifiOffIcon } from "lucide-react";
+import { isKingsCodeDaemonActive } from "../../client/daemonBootstrap";
+import {
+  getCachedKingsCodeEnvHealth,
+  subscribeKingsCodeEnvHealth,
+} from "../../client/kingsCodeAdapter";
+import { useComposerDraftStore } from "../../composerDraftStore";
+import { useThreadShell } from "../../state/entities";
+import { resolveThreadRouteTarget } from "../../threadRoutes";
 import { stackedThreadToast, toastManager } from "../ui/toast";
 import { environmentCatalog } from "../../connection/catalog";
 import { ConnectionDiagnosisHeadline } from "../settings/ConnectionDiagnosisDetails";
@@ -52,6 +60,29 @@ interface SystemComposerBannersInput {
   readonly hasMultipleRegisteredEnvironments: boolean;
   readonly automaticEnvironment: boolean;
   readonly autoUpdateEnvironments: ReadonlyArray<EnvironmentPresentation>;
+}
+
+const subscribeNoop = () => () => {};
+const getNullEnvHealth = () => null;
+
+function isClaudeInstanceOrDriver(
+  instanceId: string | null | undefined,
+  serverConfig: EnvironmentPresentation["serverConfig"] | null,
+): boolean {
+  const providers = Array.isArray(serverConfig?.providers) ? serverConfig.providers : [];
+  if (!instanceId) {
+    const firstEnabled = providers.find((provider) => provider.enabled);
+    return firstEnabled?.driver === "claudeAgent";
+  }
+  const matched = providers.find((provider) => provider.instanceId === instanceId);
+  if (matched) {
+    return matched.driver === "claudeAgent";
+  }
+  return (
+    instanceId === "claudeAgent" ||
+    instanceId === "claude-code" ||
+    instanceId === "claude-agent-acp"
+  );
 }
 
 /**
@@ -162,6 +193,37 @@ export function useSystemComposerBanners(input: SystemComposerBannersInput) {
   const serverUpdateFailureDismissed =
     serverUpdateState === dismissedServerUpdateState ||
     isServerUpdateFailureDismissed(serverUpdateState);
+  const kingsCodeDaemonActive = isKingsCodeDaemonActive();
+  const kingsCodeEnvHealth = useSyncExternalStore(
+    kingsCodeDaemonActive ? subscribeKingsCodeEnvHealth : subscribeNoop,
+    kingsCodeDaemonActive ? getCachedKingsCodeEnvHealth : getNullEnvHealth,
+    getNullEnvHealth,
+  );
+  const [dismissedAnthropicKeyWarning, setDismissedAnthropicKeyWarning] = useState(false);
+  const routeTarget = resolveThreadRouteTarget(useParams({ strict: false }));
+  const draftTarget =
+    routeTarget?.kind === "server"
+      ? routeTarget.threadRef
+      : routeTarget?.kind === "draft"
+        ? routeTarget.draftId
+        : null;
+  const composerActiveProvider = useComposerDraftStore((store) =>
+    draftTarget ? (store.getComposerDraft(draftTarget)?.activeProvider ?? null) : null,
+  );
+  const composerDraftModelInstanceId = useComposerDraftStore((store) => {
+    const draft = draftTarget ? store.getComposerDraft(draftTarget) : null;
+    return draft?.activeProvider
+      ? (draft.modelSelectionByProvider[draft.activeProvider]?.instanceId ?? null)
+      : null;
+  });
+  const routeThread = useThreadShell(routeTarget?.kind === "server" ? routeTarget.threadRef : null);
+  const activeComposerInstanceId =
+    composerActiveProvider ??
+    composerDraftModelInstanceId ??
+    routeThread?.modelSelection.instanceId ??
+    routeThread?.providerInstanceId ??
+    null;
+  const isClaudeActiveInComposer = isClaudeInstanceOrDriver(activeComposerInstanceId, serverConfig);
   return (() => {
     const items: ComposerBannerStackItem[] = [];
     const updateRunning = serverUpdateState.status === "running";
@@ -293,6 +355,23 @@ export function useSystemComposerBanners(input: SystemComposerBannersInput) {
       });
     }
     if (autoBalanceUpdateBanner) items.push(autoBalanceUpdateBanner);
+    if (
+      kingsCodeDaemonActive &&
+      kingsCodeEnvHealth?.anthropicApiKeySet &&
+      !dismissedAnthropicKeyWarning &&
+      isClaudeActiveInComposer
+    ) {
+      items.push({
+        id: "kingscode-anthropic-api-key-warning",
+        variant: "warning",
+        group: "attention",
+        icon: <AlertTriangleIcon />,
+        title: gt("ANTHROPIC_API_KEY is set in your login environment"),
+        description: gt("Claude Code will use API billing instead of your subscription."),
+        dismissLabel: gt("Dismiss billing warning"),
+        onDismiss: () => setDismissedAnthropicKeyWarning(true),
+      });
+    }
     return items;
   })() as ComposerBannerStackItem[];
 }

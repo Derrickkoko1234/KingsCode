@@ -31,6 +31,11 @@ Sources of truth:
 | [ ] | `preview` | In-app browser preview and Browser settings, simulator/emulator devices and Devices settings, Labs Simlock, preview shortcuts, Browser/Device right-panel tabs. | `RightPanelTabs.tsx`, `settings/LabsSettingsPanel.tsx`, `settings/settingsSearch.ts`, `shortcuts/chatRouteCommands.ts` | Embedded preview (deferred to post-v1 in the plan) and device streaming. The 3D device frame also needs the Apple models (see "Excluded assets"). |
 | [ ] | `welcomeSetup` | The T3 first-run Welcome page (`/welcome` redirects to `/`), the About → Welcome page row, first-run setup in the root route. | `routes/welcome.tsx`, `routes/__root.tsx`, `settings/SettingsPanels.tsx` | A KingsCode onboarding flow (choose a project folder, install and sign in to an agent). The T3 page also sets up cloud and the phone app. |
 | [ ] | `t3Services` | GitHub star prompt for T3's repository, "T3 Code for GitHub" app install prompt. | `GitHubStarPrompt.tsx`, `sourceControlAppAccessToast.ts` | Replace them with KingsCode's own repository and GitHub app, or leave them off. |
+| [ ] | `voice` | Voice transcription and Voice settings page. | `settings/settingsSearch.ts` | Local or daemon speech-to-text transcription pipeline. |
+| [ ] | `snapShots` | Electron-only SnapShots capture settings page. | `settings/settingsSearch.ts` | Desktop screenshot/capture workflow (Electron SnapShots is T3-specific). |
+| [ ] | `promptSuggestions` | Labs "Suggest next prompt" setting. | `settings/LabsSettingsPanel.tsx` | Daemon prompt-suggestion generation (`subscribePromptSuggestion`). |
+| [ ] | `textGeneration` | Custom text generation models and thread-title generator settings. | `settings/ProviderSettingsPanel.tsx`, `settings/SettingsPanels.tsx` | Text generator model listing and title-generation backend (`listTextGeneratorModels`). |
+| [ ] | `advancedDiagnostics` | T3 Server trace diagnostics, host resource telemetry, and OTLP export in Diagnostics (keeps clean `EnvironmentHealthPanel`). | `settings/DiagnosticsSettings.tsx` | Daemon trace/resource telemetry and OTLP export endpoints. |
 
 Redirects: `/usage`, `/workflows`, `/pull-requests`, `/issues` and `/welcome` go to `/`. Hidden settings pages (Browser, Devices, Scheduled tasks, Source control & issues, Worktrees, Environments, Sharing & access) go to Settings → General (`routes/_chat.settings.tsx`).
 
@@ -44,14 +49,14 @@ These have no flag yet. They are still visible and show an error when used. Each
 | [x] | Viewing and saving project files | Wired via `cap-std`/`dunce` confined `workspace.read_file` / `workspace.write_file`. |
 | [x] | Project file and content search | Wired via `workspace.search_entries` and `workspace.search_contents` (`ignore`/`regex`). |
 | [x] | Message attachments | Wired via SQLite `blobs` + atomic `BlobStore`, `/api/attachments/*` & `/api/assets/*`, and base64 `image` ContentBlocks. |
-| [ ] | Thread search and find in thread | |
+| [x] | Thread search and find in thread | Wired via `thread.search_messages`, `orchestration.searchThreads`, `orchestration.searchThread`, and `orchestration.searchThreadStream`. |
 | [x] | Archived threads list | Wired via `orchestration.getArchivedShellSnapshot`. |
-| [ ] | Saving and removing keyboard shortcuts | |
-| [ ] | Diagnostics page | |
-| [ ] | Starting a thread without a project | |
+| [x] | Saving and removing keyboard shortcuts | Wired via `system.keybindings_get` / `system.keybindings_set`, `server.upsertKeybinding`, and `server.removeKeybinding`. |
+| [x] | Diagnostics page | Clean `EnvironmentHealthPanel` shown in `DiagnosticsSettings.tsx` with T3-only telemetry/OTLP gated behind `KINGSCODE_SUPPORTS.advancedDiagnostics`. |
+| [x] | Starting a thread without a project | Wired via `project.ensure_scratch` and `projects.ensureScratch` (with `scratchWorkspaceRoot`). |
 | [x] | Thread actions other than create/rename/archive/delete/send/interrupt/approve | `thread.model-selection.set` persists via `thread.update_model`, and unsupported `dispatchCommand` command types now fail explicitly with `"isn't available in KingsCode yet."` (UI-local watermark/mode toggles remain quiet). |
 
-Maybe unsupported, not reviewed yet: Voice settings, SnapShots settings, Labs "Suggest next prompt", text generation settings, and the `/guest` and `/connect-agent` routes.
+Maybe unsupported, not reviewed yet: the `/guest` and `/connect-agent` routes.
 
 ## Excluded assets
 

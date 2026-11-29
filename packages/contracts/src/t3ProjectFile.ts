@@ -150,8 +150,7 @@ export const T3ProjectFile = Schema.Struct({
   ),
 }).annotate({
   title: "KingsCode project file",
-  description:
-    "Checked-in project configuration for KingsCode (t3.json at the repository root).",
+  description: "Checked-in project configuration for KingsCode (t3.json at the repository root).",
 });
 export type T3ProjectFile = typeof T3ProjectFile.Type;
 

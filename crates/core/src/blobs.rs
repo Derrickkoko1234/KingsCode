@@ -149,13 +149,19 @@ fn read_file_slice(path: &Path, offset: u64, limit: usize) -> Result<Vec<u8>, Co
             return Err(CoreError::NotFound(format!("blob file {}", path.display())));
         }
         Err(err) => {
-            return Err(CoreError::Io(format!("open blob {}: {err}", path.display())));
+            return Err(CoreError::Io(format!(
+                "open blob {}: {err}",
+                path.display()
+            )));
         }
     };
     if offset > 0
         && let Err(err) = file.seek(SeekFrom::Start(offset))
     {
-        return Err(CoreError::Io(format!("seek blob {}: {err}", path.display())));
+        return Err(CoreError::Io(format!(
+            "seek blob {}: {err}",
+            path.display()
+        )));
     }
     let limit_u64 = match u64::try_from(limit) {
         Ok(n) => n,
@@ -164,7 +170,10 @@ fn read_file_slice(path: &Path, offset: u64, limit: usize) -> Result<Vec<u8>, Co
     let mut limited = file.take(limit_u64);
     let mut buf = Vec::new();
     if let Err(err) = limited.read_to_end(&mut buf) {
-        return Err(CoreError::Io(format!("read blob {}: {err}", path.display())));
+        return Err(CoreError::Io(format!(
+            "read blob {}: {err}",
+            path.display()
+        )));
     }
     Ok(buf)
 }
@@ -538,7 +547,9 @@ impl CoreStore {
             .execute(&mut **tx)
             .await
         {
-            return Err(CoreError::Database(format!("delete thread blob rows: {err}")));
+            return Err(CoreError::Database(format!(
+                "delete thread blob rows: {err}"
+            )));
         }
         Ok(paths)
     }
@@ -580,7 +591,9 @@ impl CoreStore {
             .await
             {
                 Ok(r) => r,
-                Err(err) => return Err(CoreError::Database(format!("delete expired blobs: {err}"))),
+                Err(err) => {
+                    return Err(CoreError::Database(format!("delete expired blobs: {err}")));
+                }
             };
             if let Ok(n) = usize::try_from(res.rows_affected()) {
                 removed_count += n;

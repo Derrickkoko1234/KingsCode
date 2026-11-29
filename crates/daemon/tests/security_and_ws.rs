@@ -786,7 +786,10 @@ async fn attachment_upload_asset_urls_and_blob_range_endpoints_enforce_security_
         &mut events,
     )
     .await;
-    let project_id = some_or_panic(proj_val.pointer("/project/id").and_then(Value::as_str), "pid");
+    let project_id = some_or_panic(
+        proj_val.pointer("/project/id").and_then(Value::as_str),
+        "pid",
+    );
     let thread_val = ws_rpc(
         &mut ws,
         "att-4",
@@ -795,7 +798,10 @@ async fn attachment_upload_asset_urls_and_blob_range_endpoints_enforce_security_
         &mut events,
     )
     .await;
-    let thread_id = some_or_panic(thread_val.pointer("/thread/id").and_then(Value::as_str), "tid");
+    let thread_id = some_or_panic(
+        thread_val.pointer("/thread/id").and_then(Value::as_str),
+        "tid",
+    );
 
     // Inline base64 persist for SVG
     let svg_b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b"<svg/>");
@@ -817,7 +823,9 @@ async fn attachment_upload_asset_urls_and_blob_range_endpoints_enforce_security_
     )
     .await;
     assert_eq!(
-        persisted.pointer("/attachments/0/id").and_then(Value::as_str),
+        persisted
+            .pointer("/attachments/0/id")
+            .and_then(Value::as_str),
         Some("svg-blob-1")
     );
 
@@ -954,7 +962,9 @@ async fn workspace_git_worktree_and_asset_file_rpcs_work_end_to_end() {
     )
     .await;
     assert_eq!(
-        search_res.pointer("/matches/0/path").and_then(Value::as_str),
+        search_res
+            .pointer("/matches/0/path")
+            .and_then(Value::as_str),
         Some("notes/hello.txt")
     );
 
@@ -988,7 +998,14 @@ async fn workspace_git_worktree_and_asset_file_rpcs_work_end_to_end() {
     assert_eq!(readme_bytes.as_ref(), b"# KingsCode\n");
 
     // Git status & diff preview show untracked notes/hello.txt.
-    let st = ws_rpc(&mut ws, "git-5", "git.status", json!({ "cwd": cwd }), &mut events).await;
+    let st = ws_rpc(
+        &mut ws,
+        "git-5",
+        "git.status",
+        json!({ "cwd": cwd }),
+        &mut events,
+    )
+    .await;
     assert_eq!(st.get("isRepo").and_then(Value::as_bool), Some(true));
     assert_eq!(
         st.get("hasWorkingTreeChanges").and_then(Value::as_bool),
@@ -1051,7 +1068,10 @@ async fn workspace_git_worktree_and_asset_file_rpcs_work_end_to_end() {
         &mut events,
     )
     .await;
-    let wt_tid = some_or_panic(wt_thread.pointer("/thread/id").and_then(Value::as_str), "tid");
+    let wt_tid = some_or_panic(
+        wt_thread.pointer("/thread/id").and_then(Value::as_str),
+        "tid",
+    );
 
     let occ = ws_rpc(
         &mut ws,
@@ -1061,7 +1081,10 @@ async fn workspace_git_worktree_and_asset_file_rpcs_work_end_to_end() {
         &mut events,
     )
     .await;
-    assert_eq!(occ.pointer("/threadIds/0").and_then(Value::as_str), Some(wt_tid));
+    assert_eq!(
+        occ.pointer("/threadIds/0").and_then(Value::as_str),
+        Some(wt_tid)
+    );
 
     let _ = ws_rpc(
         &mut ws,
@@ -1106,7 +1129,9 @@ async fn pty_binary_websocket_frames_and_lifecycle_rpcs_work_end_to_end() {
     .await;
 
     let pty_id = some_or_panic(
-        attach_val.pointer("/snapshot/ptyId").and_then(Value::as_str),
+        attach_val
+            .pointer("/snapshot/ptyId")
+            .and_then(Value::as_str),
         "ptyId",
     )
     .to_string();
@@ -1123,7 +1148,10 @@ async fn pty_binary_websocket_frames_and_lifecycle_rpcs_work_end_to_end() {
     bin_in.push(len_byte);
     bin_in.extend_from_slice(pty_bytes);
     bin_in.extend_from_slice(cmd);
-    ok_or_panic(ws.send(WsMessage::Binary(bin_in.into())).await, "send binary frame");
+    ok_or_panic(
+        ws.send(WsMessage::Binary(bin_in.into())).await,
+        "send binary frame",
+    );
 
     // Read binary output frames until echo marker is observed.
     let mut out_text = String::new();
@@ -1158,7 +1186,9 @@ async fn pty_binary_websocket_frames_and_lifecycle_rpcs_work_end_to_end() {
 
     let list_val = ws_rpc(&mut ws, "pty-2", "pty.list", json!({}), &mut events).await;
     assert_eq!(
-        list_val.pointer("/terminals/0/ptyId").and_then(Value::as_str),
+        list_val
+            .pointer("/terminals/0/ptyId")
+            .and_then(Value::as_str),
         Some(pty_id.as_str())
     );
 

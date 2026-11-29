@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
@@ -11,6 +12,8 @@ import {
   PRIMARY_LOCAL_ENVIRONMENT_ID,
   type DesktopBridge,
   type DesktopPreviewBridge,
+  type DesktopUpdateActionResult,
+  type DesktopUpdateCheckResult,
   type DesktopUpdateState,
 } from "@t3tools/contracts";
 
@@ -326,7 +329,6 @@ export async function installTauriDesktopBridge(): Promise<void> {
   installWindowCloseShortcutGuard();
   const fullscreenTracker = createWindowFullscreenTracker();
 
-  const disabledUpdateState = createDisabledUpdateState();
   const stageLabel = import.meta.env.DEV ? "Dev" : "Beta";
 
   const bridge: DesktopBridge = {
@@ -523,20 +525,102 @@ export async function installTauriDesktopBridge(): Promise<void> {
     getWindowFullscreenState: fullscreenTracker.get,
     onWindowFullscreenStateChange: fullscreenTracker.subscribe,
     getWindowZoomFactor: () => 1,
-    getUpdateState: async () => disabledUpdateState,
-    setUpdateChannel: async () => disabledUpdateState,
-    checkForUpdate: async () => ({ checked: false, state: disabledUpdateState }),
-    downloadUpdate: async () => ({
-      accepted: false,
-      completed: false,
-      state: disabledUpdateState,
-    }),
-    installUpdate: async () => ({
-      accepted: false,
-      completed: false,
-      state: disabledUpdateState,
-    }),
-    onUpdateState: noopUnsubscribe,
+    getUpdateState: async () => {
+      if (!isTauriRuntime()) {
+        return createDisabledUpdateState();
+      }
+      try {
+        return await invoke<DesktopUpdateState>("get_desktop_update_state");
+      } catch {
+        return createDisabledUpdateState();
+      }
+    },
+    setUpdateChannel: async () => {
+      if (!isTauriRuntime()) {
+        return createDisabledUpdateState();
+      }
+      try {
+        return await invoke<DesktopUpdateState>("get_desktop_update_state");
+      } catch {
+        return createDisabledUpdateState();
+      }
+    },
+    checkForUpdate: async (): Promise<DesktopUpdateCheckResult> => {
+      if (!isTauriRuntime()) {
+        return { checked: false, state: createDisabledUpdateState() };
+      }
+      try {
+        return await invoke<DesktopUpdateCheckResult>("check_desktop_update");
+      } catch {
+        return { checked: false, state: createDisabledUpdateState() };
+      }
+    },
+    downloadUpdate: async (): Promise<DesktopUpdateActionResult> => {
+      if (!isTauriRuntime()) {
+        return {
+          accepted: false,
+          completed: false,
+          state: createDisabledUpdateState(),
+        };
+      }
+      try {
+        return await invoke<DesktopUpdateActionResult>("download_and_install_desktop_update");
+      } catch {
+        return {
+          accepted: false,
+          completed: false,
+          state: createDisabledUpdateState(),
+        };
+      }
+    },
+    installUpdate: async (expectedVersion?: string): Promise<DesktopUpdateActionResult> => {
+      if (!isTauriRuntime()) {
+        return {
+          accepted: false,
+          completed: false,
+          state: createDisabledUpdateState(),
+        };
+      }
+      try {
+        return await invoke<DesktopUpdateActionResult>("download_and_install_desktop_update", {
+          expectedVersion: expectedVersion ?? null,
+          restart: true,
+        });
+      } catch {
+        return {
+          accepted: false,
+          completed: false,
+          state: createDisabledUpdateState(),
+        };
+      }
+    },
+    onUpdateState: (listener) => {
+      if (!isTauriRuntime()) {
+        return () => undefined;
+      }
+      let disposed = false;
+      let unlisten: (() => void) | null = null;
+      void listen<DesktopUpdateState>("kingscode://update-state", (event) => {
+        if (!disposed) {
+          listener(event.payload);
+        }
+      })
+        .then((fn) => {
+          if (disposed) {
+            fn();
+          } else {
+            unlisten = fn;
+          }
+        })
+        .catch(() => undefined);
+      return () => {
+        disposed = true;
+        if (unlisten !== null) {
+          unlisten();
+          unlisten = null;
+        }
+      };
+    },
     cliCommand: {
       getState: async () => ({
         supported: false,

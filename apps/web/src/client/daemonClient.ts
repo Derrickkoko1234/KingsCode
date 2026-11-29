@@ -197,7 +197,9 @@ export class KingsCodeDaemonClient {
         current.batcher.dispose();
         this.threadSubs.delete(threadId);
         if (this.connectionState === "connected" && this.socket?.readyState === WebSocket.OPEN) {
-          void this.sendRpcOverOpenSocket("thread.unsubscribe", { threadId }).catch(() => undefined);
+          void this.sendRpcOverOpenSocket("thread.unsubscribe", { threadId }).catch(
+            () => undefined,
+          );
         }
       }
     };
@@ -447,9 +449,7 @@ export class KingsCodeDaemonClient {
           pending.resolve(frame.result ?? null);
         } else {
           pending.reject(
-            frame.error
-              ? new DaemonRpcError(frame.error)
-              : new Error("Unknown daemon RPC error"),
+            frame.error ? new DaemonRpcError(frame.error) : new Error("Unknown daemon RPC error"),
           );
         }
         return;
@@ -570,10 +570,7 @@ export class KingsCodeDaemonClient {
     if (this.disposed || this.reconnectTimer !== null) {
       return;
     }
-    const delayMs = Math.min(
-      INITIAL_RECONNECT_MS * 2 ** this.reconnectAttempt,
-      MAX_RECONNECT_MS,
-    );
+    const delayMs = Math.min(INITIAL_RECONNECT_MS * 2 ** this.reconnectAttempt, MAX_RECONNECT_MS);
     this.reconnectAttempt += 1;
     this.reconnectTimer = globalThis.setTimeout(() => {
       this.reconnectTimer = null;

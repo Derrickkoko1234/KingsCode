@@ -23,6 +23,7 @@ use kingscode_protocol::{
     TurnStatus,
 };
 use serde_json::{Value, json};
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
@@ -82,6 +83,9 @@ pub struct ClaudeLaunchConfig {
     pub command: String,
     pub extra_args: Vec<String>,
     pub env: BTreeMap<String, String>,
+    /// Whether repository `.claude/settings*.json` files (`project`, `local`) are trusted
+    /// for this project's sessions.
+    pub trust_claude_settings: bool,
 }
 
 /// CLI arguments for a session process. `--fork-session` is only meaningful with `--resume`,
@@ -92,7 +96,13 @@ pub fn claude_session_args(
     model: Option<&str>,
     effort: Option<&str>,
     extra_args: &[String],
+    trust_claude_settings: bool,
 ) -> Vec<String> {
+    let setting_sources = if trust_claude_settings {
+        "user,project,local"
+    } else {
+        "user"
+    };
     let mut args: Vec<String> = vec![
         "-p".into(),
         "--output-format".into(),
@@ -106,9 +116,8 @@ pub fn claude_session_args(
         "default".into(),
         "--permission-prompt-tool".into(),
         "stdio".into(),
-        // Only user settings: see `PROBE_ARGS` for why project settings are never loaded.
         "--setting-sources".into(),
-        "user".into(),
+        setting_sources.into(),
     ];
     if let Some(sid) = resume_session_id
         .map(str::trim)
@@ -409,6 +418,7 @@ impl ClaudeActor {
             self.model.as_deref(),
             self.effort.as_deref(),
             &self.config.extra_args,
+            self.config.trust_claude_settings,
         );
         let process = match spawn_acp_process(
             &self.config.command,
@@ -1847,6 +1857,115 @@ fn account_from(
     }
 }
 
+/// How long a one-shot generation (such as a commit message) may run.
+const TEXT_GENERATION_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// Runs one prompt through `claude -p` with no tools, hooks, MCP servers or saved session, and
+/// returns the JSON object matching `schema`. Stops early when `cancel` turns true.
+pub(crate) async fn run_claude_json_until_cancelled(
+    agent: &AcpAgentConfig,
+    env: &BTreeMap<String, String>,
+    cwd: &Path,
+    model: Option<&str>,
+    prompt: &str,
+    schema: &Value,
+    cancel: watch::Receiver<bool>,
+) -> Result<Value, String> {
+    let schema_json = schema.to_string();
+    let mut args: Vec<&str> = vec![
+        "-p",
+        "--output-format",
+        "json",
+        "--json-schema",
+        &schema_json,
+        "--tools",
+        "",
+        "--setting-sources",
+        "user",
+        "--settings",
+        r#"{"disableAllHooks":true}"#,
+        "--strict-mcp-config",
+        "--disable-slash-commands",
+        "--no-session-persistence",
+        "--permission-mode",
+        "dontAsk",
+    ];
+    if let Some(model) = model
+        .map(str::trim)
+        .filter(|model| !model.is_empty() && *model != "default")
+    {
+        args.extend(["--model", model]);
+    }
+    let mut cmd = Command::new(&agent.command);
+    cmd.args(&agent.args)
+        .args(&args)
+        .current_dir(cwd)
+        .env_clear()
+        .envs(env)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(err) => return Err(format!("failed to start '{}': {err}", agent.command)),
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        if let Err(err) = stdin.write_all(prompt.as_bytes()).await {
+            return Err(format!("failed to send the prompt to Claude Code: {err}"));
+        }
+        // Dropping stdin closes it, which tells `claude -p` the prompt is complete.
+        drop(stdin);
+    }
+    let output = tokio::select! {
+        finished = tokio::time::timeout(TEXT_GENERATION_TIMEOUT, child.wait_with_output()) => {
+            match finished {
+                Ok(Ok(output)) => output,
+                Ok(Err(err)) => return Err(format!("failed to read Claude Code output: {err}")),
+                Err(_) => return Err(format!(
+                    "Claude Code did not answer within {}s",
+                    TEXT_GENERATION_TIMEOUT.as_secs()
+                )),
+            }
+        }
+        _ = wait_for_cancel(cancel) => return Err("KingsCode is shutting down".to_string()),
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let envelope = serde_json::from_str::<Value>(stdout.trim()).ok();
+    let result_text = envelope
+        .as_ref()
+        .and_then(|value| value.get("result"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty());
+    let is_error = envelope
+        .as_ref()
+        .and_then(|value| value.get("is_error"))
+        .and_then(Value::as_bool)
+        == Some(true);
+    if !output.status.success() || is_error {
+        let mut stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        crate::process::truncate_to_tail(&mut stderr, STDERR_IN_ERROR_MAX_BYTES);
+        return Err(match result_text {
+            Some(text) => text.to_string(),
+            None if !stderr.is_empty() => stderr,
+            None => format!("Claude Code exited with {}", output.status),
+        });
+    }
+    if let Some(structured) = envelope
+        .as_ref()
+        .and_then(|value| value.get("structured_output"))
+        .filter(|value| value.is_object())
+    {
+        return Ok(structured.clone());
+    }
+    // Older CLIs ignore `--json-schema` and put the JSON in the plain result text.
+    match result_text.and_then(crate::text_generation::extract_json_object) {
+        Some(value) => Ok(value),
+        None => Err("Claude Code returned no structured output".to_string()),
+    }
+}
+
 /// Runs `<command> <args> auth <subcommand...>` and returns its stdout, stderr and success.
 async fn run_auth_command(
     agent: &AcpAgentConfig,
@@ -2040,7 +2159,14 @@ mod tests {
 
     #[test]
     fn session_args_resume_fork_model_and_effort() {
-        let args = claude_session_args(Some("sid-1"), true, Some("sonnet"), Some("high"), &[]);
+        let args = claude_session_args(
+            Some("sid-1"),
+            true,
+            Some("sonnet"),
+            Some("high"),
+            &[],
+            false,
+        );
         let tail: Vec<&str> = args.iter().skip(14).map(String::as_str).collect();
         assert_eq!(
             tail,
@@ -2058,7 +2184,14 @@ mod tests {
 
     #[test]
     fn session_args_skip_fork_without_resume_and_default_model() {
-        let args = claude_session_args(None, true, Some("default"), None, &["--x".to_string()]);
+        let args = claude_session_args(
+            None,
+            true,
+            Some("default"),
+            None,
+            &["--x".to_string()],
+            false,
+        );
         assert!(!args.iter().any(|arg| arg == "--fork-session"));
         assert!(!args.iter().any(|arg| arg == "--model"));
         assert_eq!(args.last().map(String::as_str), Some("--x"));
@@ -2066,11 +2199,25 @@ mod tests {
     }
 
     #[test]
-    fn session_args_load_only_user_settings() {
-        let args = claude_session_args(Some("sid-1"), false, None, None, &[]);
+    fn session_args_load_only_user_settings_when_untrusted() {
+        let args = claude_session_args(Some("sid-1"), false, None, None, &[], false);
         let position = args.iter().position(|arg| arg == "--setting-sources");
         let value = position.and_then(|index| args.get(index + 1));
         assert_eq!(value.map(String::as_str), Some("user"));
+        assert_eq!(
+            args.iter()
+                .filter(|arg| *arg == "--setting-sources")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn session_args_load_project_and_local_settings_when_trusted() {
+        let args = claude_session_args(Some("sid-1"), false, None, None, &[], true);
+        let position = args.iter().position(|arg| arg == "--setting-sources");
+        let value = position.and_then(|index| args.get(index + 1));
+        assert_eq!(value.map(String::as_str), Some("user,project,local"));
         assert_eq!(
             args.iter()
                 .filter(|arg| *arg == "--setting-sources")

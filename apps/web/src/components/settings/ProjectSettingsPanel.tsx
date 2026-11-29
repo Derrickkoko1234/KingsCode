@@ -16,8 +16,12 @@ import {
 } from "../../hooks/useProjectGroupUpdate";
 import { Navigate, useLocation, useNavigate } from "@tanstack/react-router";
 import { InfoIcon, Trash2Icon } from "lucide-react";
-import { lazy, Suspense, useRef, useState, type ReactNode } from "react";
+import { lazy, Suspense, useEffect, useRef, useState, type ReactNode } from "react";
 import { T, useGT, useMessages } from "gt-react";
+import type { ProjectListResult, ProjectUpdateResult } from "@kingscode/protocol";
+
+import { isKingsCodeDaemonActive } from "../../client/daemonBootstrap";
+import { getKingsCodeDaemonClient } from "../../client/daemonClient";
 
 import { useComposerDraftStore } from "../../composerDraftStore";
 import { releaseProjectDraftUploads } from "../../lib/composerDraftUploads";
@@ -259,6 +263,116 @@ export function ProjectSettingsPanel({
       allMembers={selected.memberProjects}
       hasOtherMembers={members.length < selected.memberProjects.length}
     />
+  );
+}
+
+function ProjectClaudeTrustSettings({
+  projectId,
+  members,
+}: {
+  readonly projectId: string;
+  readonly members: ReadonlyArray<SidebarProjectGroupMember>;
+}) {
+  const gt = useGT();
+  const daemonActive = isKingsCodeDaemonActive();
+  const [trusted, setTrusted] = useState<boolean | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const memberIdsKey = members.map((member) => member.id).join("\0");
+
+  useEffect(() => {
+    if (!daemonActive) {
+      return;
+    }
+    let cancelled = false;
+    setLoading(true);
+    setError(null);
+    const memberIds = new Set(memberIdsKey ? memberIdsKey.split("\0") : [projectId]);
+    void getKingsCodeDaemonClient()
+      .request<ProjectListResult>("project.list", {})
+      .then((result) => {
+        if (cancelled) return;
+        const matched =
+          result.projects.find((project) => project.id === projectId) ??
+          result.projects.find((project) => memberIds.has(project.id));
+        setTrusted(matched?.trustClaudeSettings ?? false);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setError(err instanceof Error ? err.message : String(err));
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [daemonActive, memberIdsKey, projectId]);
+
+  if (!daemonActive) {
+    return null;
+  }
+
+  const handleToggle = async (next: boolean) => {
+    if (saving) return;
+    setSaving(true);
+    setError(null);
+    const targetIds =
+      members.length > 0 ? Array.from(new Set(members.map((m) => m.id))) : [projectId];
+    try {
+      const client = getKingsCodeDaemonClient();
+      await Promise.all(
+        targetIds.map((id) =>
+          client.request<ProjectUpdateResult>("project.update", {
+            projectId: id,
+            trustClaudeSettings: next,
+          }),
+        ),
+      );
+      setTrusted(next);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <SettingsSection id="claude-project-trust" title={gt("Claude Code")}>
+      <SettingsRow
+        title={
+          <T>
+            Trust project <code className="font-mono text-xs">.claude</code> settings
+          </T>
+        }
+        description={
+          <T>
+            Allow native Claude Code sessions in this repository to load{" "}
+            <code className="font-mono text-2xs">.claude/settings.json</code> and{" "}
+            <code className="font-mono text-2xs">.claude/settings.local.json</code> (including repo
+            hooks and permission rules). Leave off for untrusted repositories to load only user
+            settings (<code className="font-mono text-2xs">~/.claude/settings.json</code>).
+          </T>
+        }
+        status={
+          error !== null ? (
+            <span role="alert" className="text-destructive">
+              {error}
+            </span>
+          ) : null
+        }
+        control={
+          <Switch
+            checked={trusted ?? false}
+            disabled={loading || saving || trusted === null}
+            onCheckedChange={(checked) => void handleToggle(Boolean(checked))}
+            aria-label={gt("Trust project .claude settings")}
+          />
+        }
+      />
+    </SettingsSection>
   );
 }
 
@@ -695,6 +809,7 @@ function ProjectDetail({
         </SettingsSection>
         <ProjectDefaultsSettings category="project" />
         <ProjectActionsSettings />
+        <ProjectClaudeTrustSettings projectId={group.id} members={group.memberProjects} />
         <ApprovalRulesPanel projectId={group.id} projectName={group.displayName} />
         {KINGSCODE_SUPPORTS.worktrees ? (
           <>

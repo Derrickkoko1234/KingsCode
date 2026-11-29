@@ -24,11 +24,17 @@ use crate::acp::{
 };
 use crate::claude::{
     ClaudeLaunchConfig, logout_claude_until_cancelled, probe_claude_until_cancelled,
-    spawn_claude_session_actor,
+    run_claude_json_until_cancelled, spawn_claude_session_actor,
 };
 use crate::install::{InstallEffects, InstallManager};
 use crate::login::{LoginLaunch, LoginManager};
-use crate::probe::{ProbeCache, logout_until_cancelled, probe_until_cancelled};
+use crate::probe::{
+    ProbeCache, logout_until_cancelled, probe_until_cancelled, prompt_once_until_cancelled,
+};
+use crate::text_generation::{
+    CommitMessage, CommitStyle, commit_message_from_json, commit_message_from_text,
+    commit_message_schema,
+};
 use crate::{AgentError, TurnCheckpointHook, record_pre_checkpoint};
 
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -280,6 +286,88 @@ impl AgentManager {
             self.probe_cache.store_if_current(generation, &probe);
         }
         Ok(probe)
+    }
+
+    /// Asks `agent_id` (with `model`, when it offers it) for the commit message `prompt` requests
+    /// (see [`commit_message_prompt`](crate::text_generation::commit_message_prompt)), the way
+    /// T3 Code's text generation does, and cleans the reply up for `style`. The provider runs
+    /// in `cwd` without tools, so it can only answer from what the prompt gives it.
+    ///
+    /// # Errors
+    /// Fails for an unknown or disabled agent, during shutdown, or with
+    /// [`AgentError::TextGeneration`] when the provider fails or its reply is unusable.
+    pub async fn generate_commit_message(
+        &self,
+        agent_id: &str,
+        model: Option<&str>,
+        cwd: &std::path::Path,
+        prompt: &str,
+        style: &CommitStyle,
+    ) -> Result<CommitMessage, AgentError> {
+        let agent = match self.resolve_acp_agent(agent_id).await {
+            Ok(agent) => agent,
+            Err(err) => return Err(err),
+        };
+        let _running = self.short_sessions.read().await;
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err(AgentError::ShuttingDown);
+        }
+        let env = self.env_resolver.current_env();
+        let cancel = self.cancel_short_sessions.subscribe();
+        let generated = match agent.provider {
+            ProviderKind::ClaudeCode => {
+                let schema = commit_message_schema();
+                match run_claude_json_until_cancelled(
+                    &agent, &env, cwd, model, prompt, &schema, cancel,
+                )
+                .await
+                {
+                    Ok(reply) => commit_message_from_json(&reply, style),
+                    Err(err) => Err(err),
+                }
+            }
+            ProviderKind::Acp => {
+                match prompt_once_until_cancelled(
+                    &agent,
+                    &env,
+                    &self.store,
+                    cwd,
+                    model,
+                    prompt,
+                    cancel,
+                )
+                .await
+                {
+                    Ok(reply) => commit_message_from_text(&reply, style),
+                    Err(err) => Err(err),
+                }
+            }
+        };
+        match generated {
+            Ok(message) => Ok(message),
+            Err(detail) => Err(AgentError::TextGeneration(format!(
+                "{} couldn't write a commit message: {detail}",
+                agent.display_name
+            ))),
+        }
+    }
+
+    /// Whether `agent_id` runs Claude (native Claude Code or the Claude ACP adapter), whose
+    /// repositories keep instructions in `CLAUDE.md`. False for unknown or disabled agents.
+    pub async fn is_claude_agent(&self, agent_id: &str) -> bool {
+        match self.resolve_acp_agent(agent_id).await {
+            Ok(agent) => {
+                agent.provider == ProviderKind::ClaudeCode || {
+                    let program = agent.command.trim();
+                    let base_name = match program.rsplit(['/', '\\']).next() {
+                        Some(name) => name,
+                        None => program,
+                    };
+                    base_name.starts_with("claude")
+                }
+            }
+            Err(_) => false,
+        }
     }
 
     /// Drops cached probes for agents added, removed, or edited in settings.
@@ -688,6 +776,7 @@ impl AgentManager {
                     command: agent.command,
                     extra_args: agent.args,
                     env: self.env_resolver.current_env(),
+                    trust_claude_settings: project.trust_claude_settings,
                 },
                 self.store.clone(),
                 Arc::clone(&self.active_turns),
@@ -1143,6 +1232,33 @@ impl AgentManager {
             .is_err()
         {
             warn!(thread_id = %thread_id, "timed out waiting for an evicted session to stop");
+        }
+    }
+
+    /// Stops all live agent sessions belonging to `project_id` so subsequent turns
+    /// pick up updated project settings (such as `trust_claude_settings`).
+    pub async fn evict_project_sessions(&self, project_id: &str) {
+        let threads = match self.store.list_threads(Some(project_id), true).await {
+            Ok(list) => list,
+            Err(err) => {
+                warn!(
+                    project_id = %project_id,
+                    error = %err,
+                    "failed to list project threads for session eviction"
+                );
+                return;
+            }
+        };
+        let active_ids: Vec<String> = {
+            let guard = self.sessions.lock();
+            threads
+                .into_iter()
+                .filter(|thread| guard.contains_key(&thread.id))
+                .map(|thread| thread.id)
+                .collect()
+        };
+        for thread_id in active_ids {
+            self.evict_session(&thread_id).await;
         }
     }
 

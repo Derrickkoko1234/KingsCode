@@ -240,7 +240,7 @@ pub(crate) fn format_prompt_with_attachments(text: &str, attachments: &[Attachme
     out
 }
 
-fn extract_chunk_text(update: &Value) -> Option<String> {
+pub(crate) fn extract_chunk_text(update: &Value) -> Option<String> {
     let Some(content) = update.get("content") else {
         return None;
     };

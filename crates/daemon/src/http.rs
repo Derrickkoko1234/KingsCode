@@ -117,10 +117,7 @@ pub(crate) fn sanitize_url_filename(raw: &str) -> String {
         }
     }
     let trimmed = out.trim_matches('.');
-    if trimmed.is_empty()
-        || out.eq_ignore_ascii_case("%2e")
-        || out.eq_ignore_ascii_case("%2e%2e")
-    {
+    if trimmed.is_empty() || out.eq_ignore_ascii_case("%2e") || out.eq_ignore_ascii_case("%2e%2e") {
         "attachment.bin".to_string()
     } else {
         out
@@ -374,7 +371,10 @@ pub async fn attachments_upload_bearer_handler(
     if body.is_empty() {
         return (StatusCode::BAD_REQUEST, "Attachment body must not be empty").into_response();
     }
-    let mime_type = match headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()) {
+    let mime_type = match headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+    {
         Some(raw) if !raw.trim().is_empty() => raw.trim().to_string(),
         _ => "application/octet-stream".to_string(),
     };
@@ -384,7 +384,11 @@ pub async fn attachments_upload_bearer_handler(
         MAX_FILE_ATTACHMENT_BYTES
     };
     if body.len() > max_bytes {
-        return (StatusCode::PAYLOAD_TOO_LARGE, "Attachment exceeds size limit").into_response();
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Attachment exceeds size limit",
+        )
+            .into_response();
     }
 
     let name = match headers

@@ -3,4 +3,4 @@
 /**
  * Registered workspace project.
  */
-export type Project = { id: string, name: string, rootPath: string, defaultBranch: string, setupScript: string | null, createdAtMs: number, updatedAtMs: number, };
+export type Project = { id: string, name: string, rootPath: string, defaultBranch: string, setupScript: string | null, trustClaudeSettings: boolean, createdAtMs: number, updatedAtMs: number, };

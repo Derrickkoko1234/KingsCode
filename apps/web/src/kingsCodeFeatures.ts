@@ -15,7 +15,12 @@ export const KINGSCODE_SUPPORTS: Readonly<
     | "usage"
     | "preview"
     | "welcomeSetup"
-    | "t3Services",
+    | "t3Services"
+    | "voice"
+    | "snapShots"
+    | "promptSuggestions"
+    | "textGeneration"
+    | "advancedDiagnostics",
     boolean
   >
 > = {
@@ -37,4 +42,14 @@ export const KINGSCODE_SUPPORTS: Readonly<
   welcomeSetup: false,
   /** Prompts for T3 Code's own repository and GitHub app. */
   t3Services: false,
+  /** Voice transcription and Voice settings. */
+  voice: false,
+  /** Electron-only SnapShots capture settings. */
+  snapShots: false,
+  /** Labs "Suggest next prompt". */
+  promptSuggestions: false,
+  /** Custom text generation models and thread-title generators. */
+  textGeneration: false,
+  /** T3 Server trace diagnostics, host resource telemetry, and OTLP export; EnvironmentHealthPanel remains visible. */
+  advancedDiagnostics: false,
 };

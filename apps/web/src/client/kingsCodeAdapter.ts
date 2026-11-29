@@ -48,6 +48,7 @@ import type {
   JsonValue,
   Project as DaemonProject,
   ProjectAddResult,
+  ProjectEnsureScratchResult as DaemonProjectEnsureScratchResult,
   ProjectListResult,
   ProjectUpdateResult,
   ProviderKind,
@@ -58,6 +59,9 @@ import type {
   PtySessionSnapshot,
   PtySummary,
   SystemInfo,
+  SystemKeybindingsGetResult,
+  SystemKeybindingsSetParams,
+  SystemKeybindingsSetResult,
   SystemSettingsGetResult,
   SystemSettingsSetResult,
   SystemUiSettingsGetResult,
@@ -67,6 +71,8 @@ import type {
   ThreadEventRecord,
   ThreadGetResult,
   ThreadListResult,
+  ThreadSearchMessagesParams,
+  ThreadSearchMessagesResult,
   ThreadSubscribeResult,
   ThreadWorktreeOccupantsResult,
   ThreadsSubscribeResult,
@@ -87,8 +93,11 @@ import {
   CheckpointRef,
   CheckpointScopeId,
   DEFAULT_SERVER_SETTINGS,
+  DEFAULT_TEXT_GENERATION_MODEL_BY_PROVIDER,
   defaultInstanceIdForDriver,
   EnvironmentId,
+  KeybindingRule,
+  MAX_KEYBINDINGS_COUNT,
   MessageId,
   NodeId,
   ORCHESTRATION_PROTOCOL_VERSION,
@@ -136,6 +145,7 @@ import {
   type OrchestrationGetTurnDiffInput,
   type OrchestrationGetTurnDiffResult,
   type OrchestrationProjectShell,
+  type OrchestrationThreadSearchMatch,
   type OrchestrationV2AppThread,
   type OrchestrationV2ArchivedShellSnapshot,
   type OrchestrationV2Checkpoint,
@@ -150,6 +160,10 @@ import {
   type OrchestrationV2ProviderThread,
   type OrchestrationV2Run,
   type OrchestrationV2RuntimeRequest,
+  type OrchestrationV2SearchThreadInput,
+  type OrchestrationV2SearchThreadResult,
+  type OrchestrationV2SearchThreadsInput,
+  type OrchestrationV2SearchThreadsResult,
   type OrchestrationV2ShellSnapshot,
   type OrchestrationV2ShellStreamItem,
   type OrchestrationV2ShellThreadStatus,
@@ -164,6 +178,7 @@ import {
   type PersistChatAttachmentsInput,
   type PersistChatAttachmentsResult,
   type Project as ContractProject,
+  type ProjectEnsureScratchResult,
   type ProjectListEntriesInput,
   type ProjectListEntriesResult,
   type ProjectListIgnoredFilesInput,
@@ -191,6 +206,8 @@ import {
   type ProviderOptionDescriptor,
   type ProviderOptionSelection,
   type ProviderSetupInput,
+  type ResolvedKeybindingRule,
+  type ResolvedKeybindingsConfig,
   type ReviewBranchCommitsInput,
   type ReviewBranchCommitsResult,
   type ReviewDiffChangeType,
@@ -202,12 +219,17 @@ import {
   type ReviewDiffPreviewSourceKind,
   type ServerAuthDescriptor,
   type ServerConfig,
+  type ServerConfigIssue,
   type ServerConfigStreamEvent,
   type ServerLifecycleStreamEvent,
   type ServerProvider,
   type ServerProviderAuth,
   type ServerProviderModel,
   type ServerProviderSlashCommand,
+  type ServerRemoveKeybindingInput,
+  type ServerRemoveKeybindingResult,
+  type ServerUpsertKeybindingInput,
+  type ServerUpsertKeybindingResult,
   type TerminalAttachInput,
   type TerminalAttachStreamEvent,
   type TerminalClearInput,
@@ -257,6 +279,10 @@ import {
   type WsRpcProtocolClient,
 } from "@t3tools/client-runtime/rpc";
 import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
+import { compileResolvedKeybindingRule } from "@t3tools/shared/keybindings";
+import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
+import { searchableMessageSegments, searchablePlanSegments } from "@t3tools/shared/threadFindText";
+import { findThreadSearchOccurrences } from "@t3tools/shared/threadSearch";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -272,6 +298,10 @@ import { invoke } from "@tauri-apps/api/core";
 import { notifyIfUnfocused } from "../bridge/installTauriDesktopBridge";
 import { getKingsCodeDaemonClient, type KingsCodeDaemonClient } from "./daemonClient";
 import { answerUnsupportedRpc } from "./kingsCodeUnsupported";
+import {
+  RollbackConfirmationRequiredError,
+  consumeRollbackConfirmationOverride,
+} from "./rollbackConfirmation";
 import { truncateToolOutput } from "./toolOutputTruncate";
 
 /** Stable local environment identifier reported by the embedded KingsCode daemon. */
@@ -641,6 +671,74 @@ export function agentIdForInstanceId(instanceId: string): string {
   return bundled ? bundled.defaults.id : instanceId;
 }
 
+/**
+ * The daemon agent and model that write commit messages: the Settings text generation model
+ * when its provider is enabled and installed, otherwise the first such provider with its cheap
+ * generation default, as the Settings page shows. Null when no provider can run.
+ */
+export function resolveTextGenerationAgent(
+  selection: ModelSelection | undefined,
+  providers: ReadonlyArray<ServerProvider>,
+): { readonly agentId: string; readonly model: string | null } | null {
+  const usable = providers.filter(
+    (provider) => provider.enabled && provider.availability !== "unavailable",
+  );
+  const selected = usable.find((provider) => provider.instanceId === selection?.instanceId);
+  const provider = selected ?? usable[0];
+  if (!provider) return null;
+  const offers = (slug: string | undefined): slug is string =>
+    slug !== undefined && slug !== "" && provider.models.some((model) => model.slug === slug);
+  const preferred = [
+    selected ? selection?.model : undefined,
+    DEFAULT_TEXT_GENERATION_MODEL_BY_PROVIDER[provider.driver],
+    provider.models.find((model) => model.isDefault)?.slug,
+  ];
+  return {
+    agentId: agentIdForInstanceId(provider.instanceId),
+    model: preferred.find(offers) ?? null,
+  };
+}
+
+/**
+ * What writes a blank commit message, following T3: the Source Control writer model when one is
+ * set and its provider can run, otherwise the text generation model (see
+ * `resolveTextGenerationAgent`), plus the Source Control writing style. Pass settings with the
+ * project's overrides already applied. Null when no provider can run.
+ */
+export function resolveCommitMessageWriter(
+  settings: Pick<
+    ServerSettings,
+    | "sourceControlWriterModelSelection"
+    | "textGenerationModelSelection"
+    | "sourceControlWritingStyle"
+  >,
+  providers: ReadonlyArray<ServerProvider>,
+): {
+  readonly agentId: string;
+  readonly model: string | null;
+  readonly style: { readonly mode: string; readonly customInstructions?: string };
+} | null {
+  const writer = settings.sourceControlWriterModelSelection;
+  const isWriterUsable =
+    writer !== null &&
+    providers.some(
+      (provider) =>
+        provider.instanceId === writer.instanceId &&
+        provider.enabled &&
+        provider.availability !== "unavailable",
+    );
+  const agent = resolveTextGenerationAgent(
+    isWriterUsable ? writer : settings.textGenerationModelSelection,
+    providers,
+  );
+  if (!agent) return null;
+  const { mode, customInstructions } = settings.sourceControlWritingStyle;
+  return {
+    ...agent,
+    style: mode === "custom" && customInstructions ? { mode, customInstructions } : { mode },
+  };
+}
+
 function commandBaseName(command: string): string {
   const segments = command.trim().split(/[\\/]/);
   return segments[segments.length - 1] ?? "";
@@ -941,6 +1039,64 @@ function isSupportedInstallPlatform(info: SystemInfo): boolean {
   return (os === "darwin" || os === "linux") && (arch === "arm64" || arch === "x64");
 }
 
+const decodeKeybindingRuleOption = Schema.decodeUnknownOption(KeybindingRule);
+
+function compileKeybindingsWithIssues(rawRules: unknown): {
+  readonly rules: KeybindingRule[];
+  readonly keybindings: ResolvedKeybindingsConfig;
+  readonly issues: ServerConfigIssue[];
+} {
+  const entries = Array.isArray(rawRules) ? rawRules : [];
+  const validRules: KeybindingRule[] = [];
+  const compiled: ResolvedKeybindingRule[] = [];
+  const issues: ServerConfigIssue[] = [];
+  for (let index = 0; index < entries.length; index += 1) {
+    const decoded = decodeKeybindingRuleOption(entries[index]);
+    if (Option.isNone(decoded)) {
+      issues.push({
+        kind: "keybindings.invalid-entry",
+        message: `Invalid keybinding entry at index ${index}.`,
+        index,
+      });
+      continue;
+    }
+    const resolved = compileResolvedKeybindingRule(decoded.value);
+    if (!resolved) {
+      issues.push({
+        kind: "keybindings.invalid-entry",
+        message: `Invalid keybinding shortcut or condition at index ${index}.`,
+        index,
+      });
+      continue;
+    }
+    validRules.push(decoded.value);
+    compiled.push(resolved);
+  }
+  return {
+    rules: validRules.slice(-MAX_KEYBINDINGS_COUNT),
+    keybindings: compiled.slice(-MAX_KEYBINDINGS_COUNT),
+    issues,
+  };
+}
+
+function matchesKeybindingTarget(
+  rule: KeybindingRule,
+  target: Pick<KeybindingRule, "key" | "command" | "when">,
+): boolean {
+  return (
+    rule.command === target.command &&
+    rule.key === target.key &&
+    (rule.when ?? undefined) === (target.when ?? undefined)
+  );
+}
+
+function sameCommandAndWhen(
+  rule: KeybindingRule,
+  target: Pick<KeybindingRule, "command" | "when">,
+): boolean {
+  return rule.command === target.command && (rule.when ?? undefined) === (target.when ?? undefined);
+}
+
 /**
  * Converts daemon `SystemInfo`, `EnvHealth`, and `AppSettings` into a T3 `ServerConfig`
  * populated with configured ACP/Claude providers and valid `@t3tools/contracts` editor IDs.
@@ -954,6 +1110,8 @@ export function mapSystemToServerConfig(
   serverSettings: ServerSettings = DEFAULT_SERVER_SETTINGS,
   probesByAgentId: ReadonlyMap<string, AgentProbe> = new Map(),
   installsByAgentId: ReadonlyMap<string, AgentInstall> = new Map(),
+  keybindings: ResolvedKeybindingsConfig = [],
+  issues: ReadonlyArray<ServerConfigIssue> = [],
 ): ServerConfig {
   const environmentId = EnvironmentId.make(info.environmentId || KINGSCODE_ENVIRONMENT_ID);
   const dataDir = info.dataDir.trim() || "/";
@@ -1040,10 +1198,13 @@ export function mapSystemToServerConfig(
     auth: KINGSCODE_AUTH_DESCRIPTOR,
     cwd: dataDir,
     keybindingsConfigPath: `${dataDir}/keybindings.json`,
-    keybindings: [],
-    issues: [],
+    keybindings: [...keybindings],
+    issues: [...issues],
     providers,
     availableEditors: [...VALID_AVAILABLE_EDITORS],
+    threadFind: true,
+    threadFindProgressive: true,
+    scratchWorkspaceRoot: `${dataDir}/scratch`,
     observability: {
       logsDirectoryPath: `${dataDir}/logs`,
       localTracingEnabled: false,
@@ -3197,15 +3358,21 @@ export function createKingsCodeRpcSessionLayer(
         let cachedEnvHealth: EnvHealth;
         let cachedAppSettings: AppSettings;
         let cachedServerSettings: ServerSettings;
+        let cachedKeybindingRules: KeybindingRule[] = [];
+        let cachedKeybindings: ResolvedKeybindingsConfig = [];
+        let cachedKeybindingIssues: ServerConfigIssue[] = [];
         const probesByAgentId = new Map<string, AgentProbe>();
         const installsByAgentId = new Map<string, AgentInstall>();
         const cachedProjectsById = new Map<string, DaemonProject>();
 
-        const [info, envHealth, settingsRes, uiSettingsRes] = yield* Effect.all([
+        const [info, envHealth, settingsRes, uiSettingsRes, keybindingsRes] = yield* Effect.all([
           runDaemonRpc<SystemInfo>("system.info"),
           runDaemonRpc<EnvHealth>("system.env_health", { refresh: false }),
           runDaemonRpc<SystemSettingsGetResult>("system.settings_get"),
           runDaemonRpc<SystemUiSettingsGetResult>("system.ui_settings_get"),
+          runDaemonRpc<SystemKeybindingsGetResult>("system.keybindings_get").pipe(
+            Effect.catch(() => Effect.succeed<SystemKeybindingsGetResult>({ rules: [] })),
+          ),
         ]).pipe(
           Effect.mapError(
             (cause) =>
@@ -3223,6 +3390,10 @@ export function createKingsCodeRpcSessionLayer(
         setCachedKingsCodeEnvHealth(envHealth);
         cachedAppSettings = settingsRes.settings;
         cachedServerSettings = yield* decodeStoredUiServerSettings(uiSettingsRes.settings);
+        const compiledInitialKeybindings = compileKeybindingsWithIssues(keybindingsRes.rules);
+        cachedKeybindingRules = compiledInitialKeybindings.rules;
+        cachedKeybindings = compiledInitialKeybindings.keybindings;
+        cachedKeybindingIssues = compiledInitialKeybindings.issues;
         const buildServerConfig = () =>
           mapSystemToServerConfig(
             cachedInfo,
@@ -3231,6 +3402,8 @@ export function createKingsCodeRpcSessionLayer(
             cachedServerSettings,
             probesByAgentId,
             installsByAgentId,
+            cachedKeybindings,
+            cachedKeybindingIssues,
           );
         let latestServerConfig = buildServerConfig();
         // Every open server-config stream, so settings and provider changes reach the UI live.
@@ -3251,6 +3424,20 @@ export function createKingsCodeRpcSessionLayer(
           ];
           for (const listener of serverConfigListeners) {
             for (const event of events) listener(event);
+          }
+        };
+        const emitKeybindingsUpdated = () => {
+          latestServerConfig = buildServerConfig();
+          const event: ServerConfigStreamEvent = {
+            version: 1,
+            type: "keybindingsUpdated",
+            payload: {
+              keybindings: latestServerConfig.keybindings,
+              issues: latestServerConfig.issues,
+            },
+          };
+          for (const listener of serverConfigListeners) {
+            listener(event);
           }
         };
         const refreshEnvHealth = runDaemonRpc<EnvHealth>("system.env_health", {
@@ -3871,11 +4058,16 @@ export function createKingsCodeRpcSessionLayer(
                 targetTurnIndex = matched.appRunOrdinal ?? matched.ordinalWithinScope;
               }
               const restoreFiles = cmd.restoreFiles !== false;
+              const overrides = consumeRollbackConfirmationOverride(cmd.commandId);
               const result = await daemonClient.request<TurnRollbackResult>("turn.rollback", {
                 threadId: cmd.threadId,
                 targetTurnIndex,
                 restoreFiles,
                 restoreIndex: restoreFiles,
+                ...(overrides?.allowLargeDelete ? { allowLargeDelete: true } : {}),
+                ...(overrides?.allowWithoutSafetySnapshot
+                  ? { allowWithoutSafetySnapshot: true }
+                  : {}),
               } satisfies TurnRollbackParams);
               if (result.status === "needs_confirmation") {
                 const reason = result.confirmationReason?.trim() || "confirmation required";
@@ -3885,11 +4077,14 @@ export function createKingsCodeRpcSessionLayer(
                   affectedCount > 0
                     ? ` (${affectedCount} affected path${affectedCount === 1 ? "" : "s"})`
                     : "";
-                throw new Error(
-                  detail
-                    ? `Rollback requires confirmation (${reason}): ${detail}${pathsSuffix}`
-                    : `Rollback requires confirmation (${reason})${pathsSuffix}.`,
-                );
+                const message = detail
+                  ? `Rollback requires confirmation (${reason}): ${detail}${pathsSuffix}`
+                  : `Rollback requires confirmation (${reason})${pathsSuffix}.`;
+                throw new RollbackConfirmationRequiredError(message, {
+                  reason: result.confirmationReason ?? "unknown",
+                  warning: result.warning,
+                  affectedPaths: result.affectedPaths,
+                });
               }
               if (result.headDrifted && result.warning) {
                 console.warn(
@@ -3978,12 +4173,28 @@ export function createKingsCodeRpcSessionLayer(
           }
         };
 
+        const shellProjectListeners = new Set<(project: DaemonProject) => void>();
+        const emitShellProjectUpdated = (project: DaemonProject) => {
+          for (const listener of shellProjectListeners) {
+            listener(project);
+          }
+        };
+
         const createShellStream = (): Stream.Stream<OrchestrationV2ShellStreamItem, Error> =>
           Stream.callback<OrchestrationV2ShellStreamItem, Error>((queue) =>
             Effect.acquireRelease(
               Effect.sync(() => {
                 let shellSeq = 0;
-                return daemonClient.subscribeGlobalThreads({
+                const projectListener = (project: DaemonProject) => {
+                  shellSeq += 1;
+                  Queue.offerUnsafe(queue, {
+                    kind: "project.updated",
+                    sequence: shellSeq,
+                    project: mapProjectToShell(project),
+                  });
+                };
+                shellProjectListeners.add(projectListener);
+                const unsubscribeGlobal = daemonClient.subscribeGlobalThreads({
                   onInitialSnapshot: (snapshot: ThreadsSubscribeResult) => {
                     for (const p of snapshot.projects) {
                       cachedProjectsById.set(p.id, p);
@@ -4059,10 +4270,23 @@ export function createKingsCodeRpcSessionLayer(
                     Queue.failCauseUnsafe(queue, Cause.fail(err));
                   },
                 });
+                return () => {
+                  shellProjectListeners.delete(projectListener);
+                  unsubscribeGlobal();
+                };
               }),
-              (unsubscribe) => Effect.sync(unsubscribe),
+              (cleanup) => Effect.sync(cleanup),
             ),
           );
+
+        const liveThreadProjections = new Map<
+          string,
+          {
+            readonly projection: OrchestrationV2ThreadProjection;
+            readonly snapshotSequence: number;
+          }
+        >();
+        const liveThreadStreamCounts = new Map<string, number>();
 
         const createThreadStream = (
           threadId: string,
@@ -4076,6 +4300,10 @@ export function createKingsCodeRpcSessionLayer(
                 let currentInFlight: InFlightSnapshot = { messages: [], pendingApprovals: [] };
                 let currentLiveDeltas: EphemeralDelta[] = [];
                 let streamSeq = 0;
+                liveThreadStreamCounts.set(
+                  threadId,
+                  (liveThreadStreamCounts.get(threadId) ?? 0) + 1,
+                );
 
                 const emitProjectionSnapshot = (markSynchronized: boolean) => {
                   if (!currentThread) {
@@ -4089,9 +4317,18 @@ export function createKingsCodeRpcSessionLayer(
                     liveDeltas: currentLiveDeltas,
                     projectRootPath: cachedProjectsById.get(currentThread.projectId)?.rootPath,
                   });
+                  const snapshotSequence = ++streamSeq;
+                  liveThreadProjections.set(threadId, {
+                    projection,
+                    snapshotSequence: Math.max(
+                      0,
+                      Math.trunc(currentThread.lastSeq),
+                      snapshotSequence,
+                    ),
+                  });
                   Queue.offerUnsafe(queue, {
                     kind: "snapshot",
-                    snapshotSequence: ++streamSeq,
+                    snapshotSequence,
                     projection,
                   });
                   if (markSynchronized) {
@@ -4099,7 +4336,7 @@ export function createKingsCodeRpcSessionLayer(
                   }
                 };
 
-                return daemonClient.subscribeThread(threadId, {
+                const unsubscribeThread = daemonClient.subscribeThread(threadId, {
                   onInitialSnapshot: (snapshot: ThreadSubscribeResult) => {
                     currentThread = snapshot.thread;
                     currentTurns = [...snapshot.turns];
@@ -4234,10 +4471,194 @@ export function createKingsCodeRpcSessionLayer(
                     Queue.failCauseUnsafe(queue, Cause.fail(err));
                   },
                 });
+                return () => {
+                  const remaining = (liveThreadStreamCounts.get(threadId) ?? 1) - 1;
+                  if (remaining <= 0) {
+                    liveThreadStreamCounts.delete(threadId);
+                    liveThreadProjections.delete(threadId);
+                  } else {
+                    liveThreadStreamCounts.set(threadId, remaining);
+                  }
+                  unsubscribeThread();
+                };
               }),
-              (unsubscribe) => Effect.sync(unsubscribe),
+              (cleanup) => Effect.sync(cleanup),
             ),
           );
+
+        const loadThreadProjectionForSearch = async (
+          threadId: string,
+        ): Promise<{
+          readonly projection: OrchestrationV2ThreadProjection;
+          readonly snapshotSequence: number;
+        }> => {
+          const cached = liveThreadProjections.get(threadId);
+          if (cached) {
+            return cached;
+          }
+          const threadRes = await daemonClient.request<ThreadGetResult>("thread.get", {
+            threadId,
+          });
+          let subRes: ThreadSubscribeResult | null = null;
+          try {
+            subRes = await daemonClient.request<ThreadSubscribeResult>("thread.subscribe", {
+              threadId,
+              afterSeq: 0,
+            });
+          } catch {
+            subRes = null;
+          } finally {
+            if (subRes !== null && !liveThreadStreamCounts.has(threadId)) {
+              await daemonClient.request("thread.unsubscribe", { threadId }).catch(() => undefined);
+            }
+          }
+          const sourceThread = subRes?.thread ?? threadRes.thread;
+          const projection = buildThreadProjection({
+            thread: sourceThread,
+            turns: subRes?.turns ?? threadRes.turns,
+            events: subRes?.events ?? [],
+            inFlight: subRes?.inFlight ?? {
+              messages: [],
+              pendingApprovals: threadRes.pendingApprovals,
+            },
+            projectRootPath: cachedProjectsById.get(sourceThread.projectId)?.rootPath,
+          });
+          return {
+            projection,
+            snapshotSequence: Math.max(0, Math.trunc(sourceThread.lastSeq)),
+          };
+        };
+
+        const searchSingleThread = async (
+          input: OrchestrationV2SearchThreadInput,
+        ): Promise<OrchestrationV2SearchThreadResult> => {
+          const query = input.query.trim();
+          const { projection, snapshotSequence } = await loadThreadProjectionForSearch(
+            input.threadId,
+          );
+          const cwd =
+            projection.thread.worktreePath ??
+            cachedProjectsById.get(projection.thread.projectId)?.rootPath ??
+            undefined;
+          const skills = input.skills ?? [];
+          const allMatches: Array<{
+            readonly entryId: string;
+            readonly runId: RunId | null;
+            readonly occurrence: number;
+          }> = [];
+          const allNavigation: Array<{
+            readonly entryId: string;
+            readonly runId: RunId | null;
+            readonly startIndex: number;
+            readonly count: number;
+          }> = [];
+
+          if (query.length > 0) {
+            for (const projected of projection.visibleTurnItems) {
+              const { item } = projected;
+              let entryId: string | null = null;
+              let segments: readonly string[] | null = null;
+              if (item.type === "user_message") {
+                entryId = item.messageId;
+                segments = searchableMessageSegments(
+                  {
+                    role: "user",
+                    text: item.text,
+                    streaming: false,
+                    ...(item.context ? { context: item.context } : {}),
+                  },
+                  cwd,
+                  skills,
+                  input.theme,
+                );
+              } else if (item.type === "assistant_message") {
+                entryId = item.messageId;
+                segments = searchableMessageSegments(
+                  {
+                    role: "assistant",
+                    text: item.text,
+                    streaming: item.streaming,
+                  },
+                  cwd,
+                  skills,
+                  input.theme,
+                );
+              } else if (item.type === "proposed_plan") {
+                entryId = item.id;
+                segments = searchablePlanSegments(item.markdown, cwd, input.theme);
+              }
+
+              if (!entryId || !segments || segments.length === 0) {
+                continue;
+              }
+
+              const startIndex = allMatches.length;
+              let occurrence = 0;
+              for (const segment of segments) {
+                for (const _offset of findThreadSearchOccurrences(segment, query)) {
+                  allMatches.push({
+                    entryId,
+                    runId: item.runId,
+                    occurrence,
+                  });
+                  occurrence += 1;
+                }
+              }
+              if (occurrence > 0) {
+                allNavigation.push({
+                  entryId,
+                  runId: item.runId,
+                  startIndex,
+                  count: occurrence,
+                });
+              }
+            }
+          }
+
+          const totalMatches = allMatches.length;
+          let activeIndex = 0;
+          if (totalMatches > 0) {
+            let baseIndex = 0;
+            if (input.start !== undefined) {
+              const exactIdx = allMatches.findIndex(
+                (m) =>
+                  m.entryId === input.start!.entryId && m.occurrence === input.start!.occurrence,
+              );
+              if (exactIdx !== -1) {
+                baseIndex = exactIdx;
+              } else {
+                const entryIdx = allMatches.findIndex((m) => m.entryId === input.start!.entryId);
+                baseIndex = entryIdx !== -1 ? entryIdx : 0;
+              }
+            } else if (input.index !== undefined) {
+              baseIndex = Math.trunc(input.index);
+            }
+            const offset = input.offset !== undefined ? Math.trunc(input.offset) : 0;
+            activeIndex = (((baseIndex + offset) % totalMatches) + totalMatches) % totalMatches;
+          }
+
+          let navigation = allNavigation;
+          if (allNavigation.length > 17) {
+            let activeNavIdx = allNavigation.findIndex(
+              (nav) => activeIndex >= nav.startIndex && activeIndex < nav.startIndex + nav.count,
+            );
+            if (activeNavIdx === -1) activeNavIdx = 0;
+            let startNav = Math.max(0, activeNavIdx - 8);
+            if (startNav + 17 > allNavigation.length) {
+              startNav = Math.max(0, allNavigation.length - 17);
+            }
+            navigation = allNavigation.slice(startNav, startNav + 17);
+          }
+
+          return {
+            complete: true,
+            snapshotSequence,
+            totalMatches,
+            activeIndex,
+            match: allMatches[activeIndex] ?? null,
+            navigation,
+          };
+        };
 
         const subscribeServerConfig = (): Stream.Stream<ServerConfigStreamEvent, Error> =>
           Stream.callback<ServerConfigStreamEvent, Error>((queue) =>
@@ -4408,6 +4829,69 @@ export function createKingsCodeRpcSessionLayer(
                 }),
               );
             }
+            case WS_METHODS.serverUpsertKeybinding: {
+              const input = payload as ServerUpsertKeybindingInput;
+              const nextRule: KeybindingRule = {
+                key: input.key,
+                command: input.command,
+                ...(input.when !== undefined ? { when: input.when } : {}),
+              };
+              if (!compileResolvedKeybindingRule(nextRule)) {
+                return Effect.fail(new Error("Invalid keybinding shortcut or when condition."));
+              }
+              const replaceTarget = input.replace;
+              const nextRules = [
+                ...cachedKeybindingRules.filter((rule) => {
+                  if (replaceTarget && matchesKeybindingTarget(rule, replaceTarget)) {
+                    return false;
+                  }
+                  if (
+                    matchesKeybindingTarget(rule, nextRule) ||
+                    sameCommandAndWhen(rule, nextRule)
+                  ) {
+                    return false;
+                  }
+                  return true;
+                }),
+                nextRule,
+              ].slice(-MAX_KEYBINDINGS_COUNT);
+              return runDaemonRpc<SystemKeybindingsSetResult>("system.keybindings_set", {
+                rules: nextRules as unknown as Array<JsonValue>,
+              } satisfies SystemKeybindingsSetParams).pipe(
+                Effect.map((saved): ServerUpsertKeybindingResult => {
+                  const compiled = compileKeybindingsWithIssues(saved.rules);
+                  cachedKeybindingRules = compiled.rules;
+                  cachedKeybindings = compiled.keybindings;
+                  cachedKeybindingIssues = compiled.issues;
+                  emitKeybindingsUpdated();
+                  return {
+                    keybindings: compiled.keybindings,
+                    issues: compiled.issues,
+                  };
+                }),
+              );
+            }
+            case WS_METHODS.serverRemoveKeybinding: {
+              const input = payload as ServerRemoveKeybindingInput;
+              const nextRules = cachedKeybindingRules.filter(
+                (rule) => !matchesKeybindingTarget(rule, input),
+              );
+              return runDaemonRpc<SystemKeybindingsSetResult>("system.keybindings_set", {
+                rules: nextRules as unknown as Array<JsonValue>,
+              } satisfies SystemKeybindingsSetParams).pipe(
+                Effect.map((saved): ServerRemoveKeybindingResult => {
+                  const compiled = compileKeybindingsWithIssues(saved.rules);
+                  cachedKeybindingRules = compiled.rules;
+                  cachedKeybindings = compiled.keybindings;
+                  cachedKeybindingIssues = compiled.issues;
+                  emitKeybindingsUpdated();
+                  return {
+                    keybindings: compiled.keybindings,
+                    issues: compiled.issues,
+                  };
+                }),
+              );
+            }
             case WS_METHODS.providerAuthStart:
               return signIn.start(payload as ProviderAuthStartInput);
             case WS_METHODS.providerAuthRespond:
@@ -4427,6 +4911,17 @@ export function createKingsCodeRpcSessionLayer(
                 try: () => handleProjectMutation(payload as ProjectMutation),
                 catch: (cause) => (cause instanceof Error ? cause : new Error(String(cause))),
               });
+            case WS_METHODS.projectsEnsureScratch:
+              return runDaemonRpc<DaemonProjectEnsureScratchResult>(
+                "project.ensure_scratch",
+                {},
+              ).pipe(
+                Effect.map((res): ProjectEnsureScratchResult => {
+                  cachedProjectsById.set(res.project.id, res.project);
+                  emitShellProjectUpdated(res.project);
+                  return { projectId: ProjectId.make(res.project.id) };
+                }),
+              );
             case WS_METHODS.shellOpenInEditor: {
               const { cwd, editor } = (payload ?? {}) as {
                 readonly cwd: string;
@@ -4525,6 +5020,43 @@ export function createKingsCodeRpcSessionLayer(
                 try: () => launchThread(payload as OrchestrationV2ThreadLaunchInput),
                 catch: (cause) => (cause instanceof Error ? cause : new Error(String(cause))),
               });
+            case ORCHESTRATION_V2_WS_METHODS.searchThreads: {
+              const input = payload as OrchestrationV2SearchThreadsInput;
+              return runDaemonRpc<ThreadSearchMessagesResult>("thread.search_messages", {
+                query: input.query,
+                projectIds: input.projectIds ? [...input.projectIds] : null,
+                limit: input.limit ?? null,
+                titlesOnly: input.titlesOnly ?? null,
+              } satisfies ThreadSearchMessagesParams).pipe(
+                Effect.map((res): OrchestrationV2SearchThreadsResult => {
+                  const matches: OrchestrationThreadSearchMatch[] = res.matches.map((match) => ({
+                    threadId: ThreadId.make(match.threadId),
+                    projectId: ProjectId.make(match.projectId),
+                    source: match.source === "assistant" ? "assistant" : "user",
+                    snippet: match.snippet.slice(0, 240),
+                    messageCreatedAt: isoFromMs(match.createdAtMs),
+                    hits: match.hits,
+                    ...(match.messageId ? { messageId: MessageId.make(match.messageId) } : {}),
+                  }));
+                  const threads = res.threads.map((thread) =>
+                    mapThreadToShell(thread, thread.status === "waiting_approval" ? 1 : 0),
+                  );
+                  return { matches, threads };
+                }),
+              );
+            }
+            case ORCHESTRATION_V2_WS_METHODS.searchThread:
+              return Effect.tryPromise({
+                try: () => searchSingleThread(payload as OrchestrationV2SearchThreadInput),
+                catch: (cause) => (cause instanceof Error ? cause : new Error(String(cause))),
+              });
+            case ORCHESTRATION_V2_WS_METHODS.searchThreadStream:
+              return Stream.fromEffect(
+                Effect.tryPromise({
+                  try: () => searchSingleThread(payload as OrchestrationV2SearchThreadInput),
+                  catch: (cause) => (cause instanceof Error ? cause : new Error(String(cause))),
+                }),
+              );
             case WS_METHODS.projectsListEntries: {
               const input = payload as ProjectListEntriesInput;
               return runDaemonRpc<DaemonWorkspaceListEntriesResult>("workspace.list_entries", {
@@ -4962,6 +5494,22 @@ export function createKingsCodeRpcSessionLayer(
                       };
                     }
 
+                    // A blank message is written with the project's Source Control settings.
+                    const projectId =
+                      input.projectId ??
+                      [...cachedProjectsById.values()].find(
+                        (project) => project.rootPath === input.cwd,
+                      )?.id;
+                    const textGenerator =
+                      phases.includes("commit") && input.commitMessage === undefined
+                        ? resolveCommitMessageWriter(
+                            resolveProjectSettings(
+                              cachedServerSettings,
+                              projectId === undefined ? null : ProjectId.make(projectId),
+                            ).settings,
+                            latestServerConfig.providers,
+                          )
+                        : null;
                     const firstPhase = phases[0];
                     if (firstPhase) {
                       Queue.offerUnsafe(queue, {
@@ -4974,7 +5522,9 @@ export function createKingsCodeRpcSessionLayer(
                           firstPhase === "branch"
                             ? "Creating feature branch"
                             : firstPhase === "commit"
-                              ? "Committing changes"
+                              ? textGenerator
+                                ? "Generating commit message..."
+                                : "Committing changes"
                               : "Pushing changes",
                       });
                     }
@@ -4992,6 +5542,15 @@ export function createKingsCodeRpcSessionLayer(
                           : {}),
                         ...(input.filePaths !== undefined
                           ? { filePaths: [...input.filePaths] }
+                          : {}),
+                        ...(textGenerator
+                          ? {
+                              textGenerationAgentId: textGenerator.agentId,
+                              ...(textGenerator.model !== null
+                                ? { textGenerationModel: textGenerator.model }
+                                : {}),
+                              commitStyle: textGenerator.style,
+                            }
                           : {}),
                       })
                       .then((res) => {

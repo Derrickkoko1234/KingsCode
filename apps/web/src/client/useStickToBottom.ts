@@ -24,8 +24,7 @@ export function useStickToBottom(
     }
 
     const handleScroll = () => {
-      const distanceFromBottom =
-        element.scrollHeight - element.clientHeight - element.scrollTop;
+      const distanceFromBottom = element.scrollHeight - element.clientHeight - element.scrollTop;
       isPinnedRef.current = distanceFromBottom <= thresholdPx;
     };
 

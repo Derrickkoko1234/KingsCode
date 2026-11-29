@@ -186,6 +186,10 @@ const SETTINGS_NAV_GROUPS_WITHOUT_SECRETS = ALL_SETTINGS_NAV_GROUPS.map((group) 
 /** Whether KingsCode can back this settings page; unsupported pages leave nav, search and routes. */
 export function isSettingsPathSupported(pathname: string): boolean {
   switch (pathname) {
+    case "/settings/voice":
+      return KINGSCODE_SUPPORTS.voice;
+    case "/settings/snap-shot":
+      return KINGSCODE_SUPPORTS.snapShots;
     case "/settings/browser":
     case "/settings/devices":
       return KINGSCODE_SUPPORTS.preview;
@@ -227,6 +231,14 @@ const FEATURE_SETTING_IDS: Readonly<
   usage: ["snooze-limited-threads", "auto-resume-limited-threads", "usage-providers"],
   preview: ["simlock-hosts"],
   welcomeSetup: ["welcome-page"],
+  promptSuggestions: ["prompt-suggestions-beta"],
+  textGeneration: [
+    "text-generators",
+    "text-generation-model",
+    "thread-title-instructions",
+    "response-streaming",
+  ],
+  advancedDiagnostics: ["telemetry-export"],
 };
 
 function isSettingSupported(item: SettingsSearchItem): boolean {
@@ -1557,7 +1569,9 @@ export const SETTINGS_SEARCH_ITEMS = [
     id: "remote-environments",
     title: msg("Environments"),
     to: "/settings/connections",
-    searchTerms: [msg("add pair backend host code ssh config agent tunnel saved kingscode connect")],
+    searchTerms: [
+      msg("add pair backend host code ssh config agent tunnel saved kingscode connect"),
+    ],
   },
   {
     id: "load-balancing",

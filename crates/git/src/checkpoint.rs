@@ -129,21 +129,21 @@ pub enum RollbackOutcome {
 }
 
 /// Resolved locations for one worktree.
-struct RepoContext {
-    work_root: PathBuf,
+pub(crate) struct RepoContext {
+    pub(crate) work_root: PathBuf,
     git_dir: PathBuf,
     index_path: PathBuf,
 }
 
 /// Copy of the real index used as `GIT_INDEX_FILE`; deleted on drop on every path.
-struct TempIndexFile {
+pub(crate) struct TempIndexFile {
     path: PathBuf,
 }
 
 impl TempIndexFile {
     /// Creates a temp index path inside the git dir, seeded from the real index when one
     /// exists. Returns whether the real index existed.
-    fn create(ctx: &RepoContext) -> Result<(Self, bool), GitError> {
+    pub(crate) fn create(ctx: &RepoContext) -> Result<(Self, bool), GitError> {
         let temp = Self {
             path: ctx
                 .git_dir
@@ -159,7 +159,7 @@ impl TempIndexFile {
         }
     }
 
-    fn env(&self) -> [(&'static str, &OsStr); 1] {
+    pub(crate) fn env(&self) -> [(&'static str, &OsStr); 1] {
         [("GIT_INDEX_FILE", self.path.as_os_str())]
     }
 }
@@ -191,7 +191,7 @@ struct TrashCandidate {
     expected_sha: Option<String>,
 }
 
-async fn git_raw<S: AsRef<OsStr>>(
+pub(crate) async fn git_raw<S: AsRef<OsStr>>(
     runner: &GitRunner,
     cwd: &Path,
     args: &[S],
@@ -209,7 +209,7 @@ async fn git_raw<S: AsRef<OsStr>>(
         .await
 }
 
-fn command_failed<S: AsRef<OsStr>>(args: &[S], out: &RawGitOutput) -> GitError {
+pub(crate) fn command_failed<S: AsRef<OsStr>>(args: &[S], out: &RawGitOutput) -> GitError {
     let rendered = args
         .iter()
         .map(|arg| arg.as_ref().to_string_lossy().into_owned())
@@ -224,7 +224,7 @@ fn command_failed<S: AsRef<OsStr>>(args: &[S], out: &RawGitOutput) -> GitError {
 }
 
 /// Runs Git and returns stdout, failing on a non-zero exit or truncated output.
-async fn git_ok<S: AsRef<OsStr>>(
+pub(crate) async fn git_ok<S: AsRef<OsStr>>(
     runner: &GitRunner,
     cwd: &Path,
     args: &[S],
@@ -247,7 +247,7 @@ async fn git_ok<S: AsRef<OsStr>>(
     Ok(out.stdout)
 }
 
-fn trimmed_text(bytes: &[u8]) -> String {
+pub(crate) fn trimmed_text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes.trim_ascii()).into_owned()
 }
 
@@ -348,7 +348,7 @@ fn os_str_bytes(value: &OsStr) -> Vec<u8> {
 }
 
 /// Resolves worktree root, git dir and index path; `Ok(None)` when not inside a worktree.
-async fn resolve_repo_context(
+pub(crate) async fn resolve_repo_context(
     runner: &GitRunner,
     repo_path: &Path,
 ) -> Result<Option<RepoContext>, GitError> {

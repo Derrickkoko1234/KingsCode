@@ -37,7 +37,15 @@ describe("installWindowCloseShortcutGuard", () => {
       return preventDefault;
     };
 
-    expect(isWindowCloseShortcut({ metaKey: true, ctrlKey: false, altKey: false, shiftKey: false, key: "w" })).toBe(true);
+    expect(
+      isWindowCloseShortcut({
+        metaKey: true,
+        ctrlKey: false,
+        altKey: false,
+        shiftKey: false,
+        key: "w",
+      }),
+    ).toBe(true);
     expect(dispatchKey({ metaKey: true, key: "w" })).toHaveBeenCalledTimes(1);
     expect(dispatchKey({ ctrlKey: true, key: "W" })).toHaveBeenCalledTimes(1);
     expect(dispatchKey({ metaKey: true, shiftKey: true, key: "w" })).not.toHaveBeenCalled();

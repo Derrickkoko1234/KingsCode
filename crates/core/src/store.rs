@@ -1,6 +1,7 @@
 //! Core persistence operations, transactional durable event logging,
 //! race-free `thread.subscribe`, and idempotent approval resolution.
 
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::process::Stdio;
@@ -11,7 +12,8 @@ use kingscode_protocol::{
     AppSettings, ApprovalDecision, ApprovalRuleCandidate, ApprovalRuleDecision, ApprovalRuleRecord,
     ApprovalRulesUpsertParams, ApprovalStatus, CheckpointFileSummary, DurableEvent, EphemeralDelta,
     PendingApproval, Project, ProjectAddParams, ProjectUpdateParams, ProviderKind, Thread,
-    ThreadCreateParams, ThreadEventRecord, ThreadStatus, ThreadSubscribeResult, Turn, TurnStatus,
+    ThreadCreateParams, ThreadEventRecord, ThreadSearchMatch, ThreadSearchMessagesParams,
+    ThreadSearchMessagesResult, ThreadStatus, ThreadSubscribeResult, Turn, TurnStatus,
     WorkspaceMode,
 };
 use sqlx::{Row, sqlite::SqliteRow};
@@ -26,6 +28,10 @@ use crate::rules::{
     ApprovalRule, PermissionSubject, RuleDecision, RuleSubject, RuleVerdict, evaluate_rules,
     validate_rule_pattern,
 };
+
+/// Columns `row_to_project` reads, in `SELECT` order.
+const PROJECT_COLUMNS: &str = "id, name, root_path, default_branch, setup_script, \
+                               trust_claude_settings, created_at_ms, updated_at_ms";
 
 /// Columns `row_to_turn` reads, in `SELECT` order.
 const TURN_COLUMNS: &str = "id, thread_id, turn_index, status, head_sha, pre_turn_commit_sha, \
@@ -241,6 +247,10 @@ pub fn approval_status_str(status: ApprovalStatus) -> &'static str {
 }
 
 fn row_to_project(row: &SqliteRow) -> Result<Project, CoreError> {
+    let trust_claude_settings = match row_i64(row, "trust_claude_settings") {
+        Ok(v) => v != 0,
+        Err(e) => return Err(e),
+    };
     Ok(Project {
         id: match row_str(row, "id") {
             Ok(v) => v,
@@ -262,6 +272,7 @@ fn row_to_project(row: &SqliteRow) -> Result<Project, CoreError> {
             Ok(v) => v,
             Err(e) => return Err(e),
         },
+        trust_claude_settings,
         created_at_ms: match row_i64(row, "created_at_ms") {
             Ok(v) => v,
             Err(e) => return Err(e),
@@ -756,10 +767,9 @@ impl CoreStore {
     }
 
     pub async fn list_projects(&self) -> Result<Vec<Project>, CoreError> {
-        let rows = match sqlx::query(
-            "SELECT id, name, root_path, default_branch, setup_script, created_at_ms, updated_at_ms \
-             FROM projects ORDER BY updated_at_ms DESC, name ASC",
-        )
+        let rows = match sqlx::query(&format!(
+            "SELECT {PROJECT_COLUMNS} FROM projects ORDER BY updated_at_ms DESC, name ASC"
+        ))
         .fetch_all(self.db.reader())
         .await
         {
@@ -778,10 +788,9 @@ impl CoreStore {
     }
 
     pub async fn get_project(&self, project_id: &str) -> Result<Project, CoreError> {
-        let row_opt = match sqlx::query(
-            "SELECT id, name, root_path, default_branch, setup_script, created_at_ms, updated_at_ms \
-             FROM projects WHERE id = ?",
-        )
+        let row_opt = match sqlx::query(&format!(
+            "SELECT {PROJECT_COLUMNS} FROM projects WHERE id = ?"
+        ))
         .bind(project_id)
         .fetch_optional(self.db.reader())
         .await
@@ -815,10 +824,9 @@ impl CoreStore {
         }
 
         let canon_str = canonical.to_string_lossy().into_owned();
-        if let Ok(Some(existing_row)) = sqlx::query(
-            "SELECT id, name, root_path, default_branch, setup_script, created_at_ms, updated_at_ms \
-             FROM projects WHERE root_path = ?",
-        )
+        if let Ok(Some(existing_row)) = sqlx::query(&format!(
+            "SELECT {PROJECT_COLUMNS} FROM projects WHERE root_path = ?"
+        ))
         .bind(&canon_str)
         .fetch_optional(self.db.reader())
         .await
@@ -842,8 +850,8 @@ impl CoreStore {
         };
 
         if let Err(err) = sqlx::query(
-            "INSERT INTO projects (id, name, root_path, default_branch, setup_script, created_at_ms, updated_at_ms) \
-             VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO projects (id, name, root_path, default_branch, setup_script, trust_claude_settings, created_at_ms, updated_at_ms) \
+             VALUES (?, ?, ?, ?, ?, 0, ?, ?)",
         )
         .bind(&id)
         .bind(&name)
@@ -864,6 +872,7 @@ impl CoreStore {
             root_path: canon_str,
             default_branch,
             setup_script: params.setup_script,
+            trust_claude_settings: false,
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
         };
@@ -892,13 +901,18 @@ impl CoreStore {
             }
             None => existing.setup_script,
         };
+        let next_trust_claude_settings = match params.trust_claude_settings {
+            Some(v) => v,
+            None => existing.trust_claude_settings,
+        };
         let now_ms = now_epoch_ms();
 
         if let Err(err) = sqlx::query(
-            "UPDATE projects SET name = ?, setup_script = ?, updated_at_ms = ? WHERE id = ?",
+            "UPDATE projects SET name = ?, setup_script = ?, trust_claude_settings = ?, updated_at_ms = ? WHERE id = ?",
         )
         .bind(&next_name)
         .bind(&next_setup_script)
+        .bind(i64::from(next_trust_claude_settings))
         .bind(now_ms)
         .bind(&existing.id)
         .execute(self.db.writer())
@@ -913,6 +927,7 @@ impl CoreStore {
             root_path: existing.root_path,
             default_branch: existing.default_branch,
             setup_script: next_setup_script,
+            trust_claude_settings: next_trust_claude_settings,
             created_at_ms: existing.created_at_ms,
             updated_at_ms: now_ms,
         };
@@ -920,6 +935,111 @@ impl CoreStore {
             project: updated.clone(),
         });
         Ok(updated)
+    }
+
+    /// Ensures the scratch workspace directory and its singleton `"Scratch"` project exist.
+    pub async fn ensure_scratch_project(&self, scratch_root: &Path) -> Result<Project, CoreError> {
+        if let Err(err) = tokio::fs::create_dir_all(scratch_root).await {
+            return Err(CoreError::Io(format!(
+                "failed to create scratch directory {}: {err}",
+                scratch_root.display()
+            )));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Err(err) =
+                tokio::fs::set_permissions(scratch_root, fs::Permissions::from_mode(0o700)).await
+            {
+                return Err(CoreError::Io(format!(
+                    "failed to set 0700 permissions on {}: {err}",
+                    scratch_root.display()
+                )));
+            }
+        }
+
+        let canonical = match fs::canonicalize(scratch_root) {
+            Ok(path) => path,
+            Err(err) => {
+                return Err(CoreError::InvalidInput(format!(
+                    "invalid scratch project path '{}': {err}",
+                    scratch_root.display()
+                )));
+            }
+        };
+        if !canonical.is_dir() {
+            return Err(CoreError::InvalidInput(format!(
+                "scratch project path '{}' is not a directory",
+                canonical.display()
+            )));
+        }
+        let canon_str = canonical.to_string_lossy().into_owned();
+
+        let mut tx = match self.db.writer().begin().await {
+            Ok(tx) => tx,
+            Err(err) => return Err(db_err("begin ensure_scratch_project tx", err)),
+        };
+
+        let existing_row = match sqlx::query(&format!(
+            "SELECT {PROJECT_COLUMNS} FROM projects WHERE root_path = ?"
+        ))
+        .bind(&canon_str)
+        .fetch_optional(&mut *tx)
+        .await
+        {
+            Ok(row) => row,
+            Err(err) => return Err(db_err("select scratch project", err)),
+        };
+        if let Some(row) = existing_row {
+            let project = match row_to_project(&row) {
+                Ok(p) => p,
+                Err(err) => return Err(err),
+            };
+            if let Err(err) = tx.commit().await {
+                return Err(db_err("commit ensure_scratch_project read tx", err));
+            }
+            return Ok(project);
+        }
+
+        let id = Uuid::new_v4().to_string();
+        let now_ms = now_epoch_ms();
+        let name = "Scratch".to_string();
+        let default_branch = "main".to_string();
+
+        if let Err(err) = sqlx::query(
+            "INSERT INTO projects (id, name, root_path, default_branch, setup_script, trust_claude_settings, created_at_ms, updated_at_ms) \
+             VALUES (?, ?, ?, ?, NULL, 0, ?, ?)",
+        )
+        .bind(&id)
+        .bind(&name)
+        .bind(&canon_str)
+        .bind(&default_branch)
+        .bind(now_ms)
+        .bind(now_ms)
+        .execute(&mut *tx)
+        .await
+        {
+            return Err(db_err("insert scratch project", err));
+        }
+
+        if let Err(err) = tx.commit().await {
+            return Err(db_err("commit ensure_scratch_project tx", err));
+        }
+
+        let project = Project {
+            id,
+            name,
+            root_path: canon_str,
+            default_branch,
+            setup_script: None,
+            trust_claude_settings: false,
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+        };
+        self.bus.publish_global(DurableEvent::ProjectUpdated {
+            project: project.clone(),
+        });
+        Ok(project)
     }
 
     pub async fn remove_project(&self, project_id: &str) -> Result<bool, CoreError> {
@@ -1026,6 +1146,323 @@ impl CoreStore {
             }
         }
         Ok(threads)
+    }
+
+    /// Searches non-archived thread titles and message events (`user_message` and
+    /// `message_completed`) for whitespace-separated case-insensitive query tokens.
+    pub async fn search_thread_messages(
+        &self,
+        params: &ThreadSearchMessagesParams,
+    ) -> Result<ThreadSearchMessagesResult, CoreError> {
+        let trimmed = params.query.trim();
+        if trimmed.chars().count() < 2 {
+            return Ok(ThreadSearchMessagesResult {
+                matches: Vec::new(),
+                threads: Vec::new(),
+            });
+        }
+
+        let limit = match params.limit {
+            Some(val) => match usize::try_from(val.clamp(1, 50)) {
+                Ok(n) => n,
+                Err(_) => 30,
+            },
+            None => 30,
+        };
+
+        let project_filter: Option<HashSet<String>> = match &params.project_ids {
+            Some(ids) if ids.is_empty() => {
+                return Ok(ThreadSearchMessagesResult {
+                    matches: Vec::new(),
+                    threads: Vec::new(),
+                });
+            }
+            Some(ids) => Some(ids.iter().cloned().collect()),
+            None => None,
+        };
+
+        let mut tokens: Vec<String> = Vec::new();
+        for raw in trimmed.split_whitespace() {
+            let lower = raw.to_lowercase();
+            if !lower.is_empty() && !tokens.contains(&lower) {
+                tokens.push(lower);
+            }
+        }
+        if tokens.is_empty() {
+            return Ok(ThreadSearchMessagesResult {
+                matches: Vec::new(),
+                threads: Vec::new(),
+            });
+        }
+        let full_query_lower = trimmed.to_lowercase();
+        let titles_only = params.titles_only == Some(true);
+
+        let all_threads = match self.list_threads(None, false).await {
+            Ok(list) => list,
+            Err(err) => return Err(err),
+        };
+        let mut threads_by_id: HashMap<String, Thread> = HashMap::new();
+        for thread in all_threads {
+            if let Some(filter) = &project_filter
+                && !filter.contains(&thread.project_id)
+            {
+                continue;
+            }
+            threads_by_id.insert(thread.id.clone(), thread);
+        }
+        if threads_by_id.is_empty() {
+            return Ok(ThreadSearchMessagesResult {
+                matches: Vec::new(),
+                threads: Vec::new(),
+            });
+        }
+
+        let mut matches = Vec::new();
+        let mut matched_thread_ids = HashSet::new();
+
+        if !titles_only {
+            let rows = match &project_filter {
+                Some(filter) if filter.len() <= 500 => {
+                    let placeholders = vec!["?"; filter.len()].join(", ");
+                    let sql = format!(
+                        "SELECT te.thread_id, te.kind, te.payload_json, te.created_at_ms \
+                         FROM thread_events te \
+                         JOIN threads t ON t.id = te.thread_id \
+                         WHERE te.kind IN ('user_message', 'message_completed') \
+                           AND t.archived = 0 \
+                           AND t.project_id IN ({placeholders}) \
+                         ORDER BY te.created_at_ms DESC, te.seq DESC"
+                    );
+                    let mut q = sqlx::query(&sql);
+                    for pid in filter {
+                        q = q.bind(pid);
+                    }
+                    q.fetch_all(self.db.reader()).await
+                }
+                _ => {
+                    sqlx::query(
+                        "SELECT te.thread_id, te.kind, te.payload_json, te.created_at_ms \
+                         FROM thread_events te \
+                         JOIN threads t ON t.id = te.thread_id \
+                         WHERE te.kind IN ('user_message', 'message_completed') \
+                           AND t.archived = 0 \
+                         ORDER BY te.created_at_ms DESC, te.seq DESC",
+                    )
+                    .fetch_all(self.db.reader())
+                    .await
+                }
+            };
+            let rows = match rows {
+                Ok(rows) => rows,
+                Err(err) => return Err(db_err("search_thread_messages", err)),
+            };
+
+            for row in &rows {
+                let thread_id = match row_str(row, "thread_id") {
+                    Ok(v) => v,
+                    Err(err) => return Err(err),
+                };
+                let Some(thread) = threads_by_id.get(&thread_id) else {
+                    continue;
+                };
+                let kind = match row_str(row, "kind") {
+                    Ok(v) => v,
+                    Err(err) => return Err(err),
+                };
+                let payload_json = match row_str(row, "payload_json") {
+                    Ok(v) => v,
+                    Err(err) => return Err(err),
+                };
+                let created_at_ms = match row_i64(row, "created_at_ms") {
+                    Ok(v) => v,
+                    Err(err) => return Err(err),
+                };
+                let Ok(payload) = serde_json::from_str::<serde_json::Value>(&payload_json) else {
+                    continue;
+                };
+                let Some(text) = payload.get("text").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                if text.trim().is_empty() {
+                    continue;
+                }
+                let Some((hits, match_char_idx)) =
+                    Self::score_search_text(text, &tokens, &full_query_lower)
+                else {
+                    continue;
+                };
+                let message_id = payload
+                    .get("message_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                let source = if kind == "user_message" {
+                    "user".to_string()
+                } else {
+                    "assistant".to_string()
+                };
+                let snippet = Self::build_search_snippet(text, match_char_idx);
+                matched_thread_ids.insert(thread_id.clone());
+                matches.push(ThreadSearchMatch {
+                    thread_id,
+                    project_id: thread.project_id.clone(),
+                    source,
+                    snippet,
+                    created_at_ms,
+                    message_id,
+                    hits,
+                });
+            }
+        }
+
+        for thread in threads_by_id.values() {
+            if !titles_only && matched_thread_ids.contains(&thread.id) {
+                continue;
+            }
+            if let Some((hits, _)) =
+                Self::score_search_text(&thread.title, &tokens, &full_query_lower)
+            {
+                matches.push(ThreadSearchMatch {
+                    thread_id: thread.id.clone(),
+                    project_id: thread.project_id.clone(),
+                    source: "user".to_string(),
+                    snippet: thread.title.clone(),
+                    created_at_ms: thread.updated_at_ms,
+                    message_id: None,
+                    hits,
+                });
+            }
+        }
+
+        matches.sort_by(|a, b| {
+            b.hits
+                .cmp(&a.hits)
+                .then_with(|| b.created_at_ms.cmp(&a.created_at_ms))
+        });
+        matches.truncate(limit);
+
+        let mut seen_threads = HashSet::new();
+        let mut threads = Vec::new();
+        for item in &matches {
+            if seen_threads.insert(item.thread_id.clone())
+                && let Some(thread) = threads_by_id.get(&item.thread_id)
+            {
+                threads.push(thread.clone());
+            }
+        }
+
+        Ok(ThreadSearchMessagesResult { matches, threads })
+    }
+
+    fn score_search_text(
+        text: &str,
+        tokens: &[String],
+        full_query_lower: &str,
+    ) -> Option<(i64, usize)> {
+        let lower = text.to_lowercase();
+        let mut total_hits: usize = 0;
+        let mut earliest_byte: Option<usize> = None;
+
+        for token in tokens {
+            let mut count = 0usize;
+            for (idx, _) in lower.match_indices(token.as_str()) {
+                if count == 0 {
+                    earliest_byte = Some(match earliest_byte {
+                        Some(prev) => prev.min(idx),
+                        None => idx,
+                    });
+                }
+                count += 1;
+            }
+            if count == 0 {
+                return None;
+            }
+            total_hits = total_hits.saturating_add(count);
+        }
+
+        let match_byte = if tokens.len() > 1 {
+            match lower.find(full_query_lower) {
+                Some(phrase_idx) => {
+                    total_hits = total_hits.saturating_add(1);
+                    phrase_idx
+                }
+                None => match earliest_byte {
+                    Some(idx) => idx,
+                    None => 0,
+                },
+            }
+        } else {
+            match earliest_byte {
+                Some(idx) => idx,
+                None => 0,
+            }
+        };
+
+        let prefix = match lower.get(..match_byte) {
+            Some(s) => s,
+            None => "",
+        };
+        let match_char_idx = prefix.chars().count();
+        let hits = match i64::try_from(total_hits) {
+            Ok(val) => val,
+            Err(_) => i64::MAX,
+        };
+        Some((hits, match_char_idx))
+    }
+
+    fn build_search_snippet(text: &str, match_char_idx: usize) -> String {
+        const MAX_SNIPPET_CHARS: usize = 240;
+
+        let mut char_byte_starts: Vec<usize> = text.char_indices().map(|(idx, _)| idx).collect();
+        let total_chars = char_byte_starts.len();
+        if total_chars <= MAX_SNIPPET_CHARS {
+            return text.to_string();
+        }
+        char_byte_starts.push(text.len());
+
+        let anchor = match_char_idx.min(total_chars);
+        let half_window = MAX_SNIPPET_CHARS / 2;
+        let mut start_char = anchor.saturating_sub(half_window);
+        let mut end_char = start_char
+            .saturating_add(MAX_SNIPPET_CHARS)
+            .min(total_chars);
+        if end_char == total_chars {
+            start_char = total_chars.saturating_sub(MAX_SNIPPET_CHARS);
+        }
+
+        let has_leading = start_char > 0;
+        let has_trailing = end_char < total_chars;
+        if has_leading {
+            start_char = start_char.saturating_add(1);
+        }
+        if has_trailing {
+            end_char = end_char.saturating_sub(1);
+        }
+        if end_char < start_char {
+            end_char = start_char;
+        }
+
+        let start_byte = match char_byte_starts.get(start_char) {
+            Some(b) => *b,
+            None => 0,
+        };
+        let end_byte = match char_byte_starts.get(end_char) {
+            Some(b) => *b,
+            None => text.len(),
+        };
+        let slice = match text.get(start_byte..end_byte) {
+            Some(s) => s,
+            None => "",
+        };
+
+        let mut out = String::with_capacity(slice.len() + 6);
+        if has_leading {
+            out.push('…');
+        }
+        out.push_str(slice);
+        if has_trailing {
+            out.push('…');
+        }
+        out
     }
 
     pub async fn get_thread(&self, thread_id: &str) -> Result<Thread, CoreError> {
@@ -1937,11 +2374,12 @@ impl CoreStore {
                 raw_output,
             } => {
                 let output = match output {
-                    Some(text) => match self.spill_text_string(thread_id, "tool_output", text).await
-                    {
-                        Ok(t) => Some(t),
-                        Err(err) => return Err(err),
-                    },
+                    Some(text) => {
+                        match self.spill_text_string(thread_id, "tool_output", text).await {
+                            Ok(t) => Some(t),
+                            Err(err) => return Err(err),
+                        }
+                    }
                     None => None,
                 };
                 let raw_output = match raw_output {
@@ -1975,11 +2413,12 @@ impl CoreStore {
                 raw_output,
             } => {
                 let output = match output {
-                    Some(text) => match self.spill_text_string(thread_id, "tool_output", text).await
-                    {
-                        Ok(t) => Some(t),
-                        Err(err) => return Err(err),
-                    },
+                    Some(text) => {
+                        match self.spill_text_string(thread_id, "tool_output", text).await {
+                            Ok(t) => Some(t),
+                            Err(err) => return Err(err),
+                        }
+                    }
                     None => None,
                 };
                 let raw_output = match raw_output {
@@ -2709,6 +3148,60 @@ impl CoreStore {
             return Err(db_err("set_ui_settings", err));
         }
         Ok(settings.clone())
+    }
+
+    /// Loads persisted global keybinding rules, or an empty vector before the first save.
+    pub async fn get_keybindings(&self) -> Result<Vec<serde_json::Value>, CoreError> {
+        let row_opt = match sqlx::query("SELECT value_json FROM settings WHERE key = 'keybindings'")
+            .fetch_optional(self.db.reader())
+            .await
+        {
+            Ok(row) => row,
+            Err(err) => return Err(db_err("get_keybindings", err)),
+        };
+
+        let Some(row) = row_opt else {
+            return Ok(Vec::new());
+        };
+        let raw = match row_str(&row, "value_json") {
+            Ok(val) => val,
+            Err(err) => return Err(err),
+        };
+        match serde_json::from_str::<Vec<serde_json::Value>>(&raw) {
+            Ok(rules) => Ok(rules),
+            Err(err) => Err(CoreError::Serialization(format!(
+                "decode keybindings: {err}"
+            ))),
+        }
+    }
+
+    /// Replaces persisted global keybinding rules in SQLite and returns the saved list.
+    pub async fn set_keybindings(
+        &self,
+        rules: &[serde_json::Value],
+    ) -> Result<Vec<serde_json::Value>, CoreError> {
+        let now_ms = now_epoch_ms();
+        let value_json = match serde_json::to_string(rules) {
+            Ok(json) => json,
+            Err(err) => {
+                return Err(CoreError::Serialization(format!(
+                    "encode keybindings: {err}"
+                )));
+            }
+        };
+
+        if let Err(err) = sqlx::query(
+            "INSERT INTO settings (key, value_json, updated_at_ms) VALUES ('keybindings', ?, ?) \
+             ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at_ms = excluded.updated_at_ms",
+        )
+        .bind(&value_json)
+        .bind(now_ms)
+        .execute(self.db.writer())
+        .await
+        {
+            return Err(db_err("set_keybindings", err));
+        }
+        Ok(rules.to_vec())
     }
 
     pub async fn register_process(

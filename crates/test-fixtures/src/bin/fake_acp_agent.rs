@@ -201,6 +201,26 @@ fn handle_prompt(
         }
     }
 
+    if prompt_text.starts_with("You write concise git commit messages.") {
+        // Wrapped in prose and a code fence, as real agents often answer.
+        send_session_update(
+            session_id,
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Here it is:\n```json\n{\"subject\": \"Add greeting file.\", " }
+            }),
+        );
+        send_session_update(
+            session_id,
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "\"body\": \"- adds hello.txt\"}\n```" }
+            }),
+        );
+        send_result(req_id, json!({ "stopReason": "end_turn" }));
+        return;
+    }
+
     if prompt_text.contains("report_config") {
         let report = format!("applied: {}", settings.received.join(","));
         settings.received.clear();

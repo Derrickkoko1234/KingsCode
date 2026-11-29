@@ -564,4 +564,115 @@ async fn rollback_guard_rejects_concurrent_turns_and_shared_workspace_activity()
     )
     .await;
     assert_eq!(rolled.get("status"), Some(&json!("completed")));
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn wave2_search_keybindings_scratch_and_project_trust_eviction_rpcs() {
+    let (data_dir, proj_dir, handle) = start_daemon().await;
+    let mut ws = connect(&handle).await;
+
+    // 1. system.keybindings_get & system.keybindings_set
+    let initial_kb = call_ok(&mut ws, "system.keybindings_get", Value::Null).await;
+    assert_eq!(initial_kb.get("rules"), Some(&json!([])));
+
+    let custom_rules = json!([
+        { "key": "mod+k", "command": "commandPalette.toggle" },
+        { "key": "mod+shift+f", "command": "thread.search" }
+    ]);
+    let saved_kb = call_ok(
+        &mut ws,
+        "system.keybindings_set",
+        json!({ "rules": custom_rules }),
+    )
+    .await;
+    assert_eq!(saved_kb.get("rules"), Some(&custom_rules));
+
+    let loaded_kb = call_ok(&mut ws, "system.keybindings_get", Value::Null).await;
+    assert_eq!(loaded_kb.get("rules"), Some(&custom_rules));
+
+    // 2. project.ensure_scratch is idempotent and creates <data_dir>/scratch
+    let scratch1 = call_ok(&mut ws, "project.ensure_scratch", Value::Null).await;
+    let scratch_id = some_or_panic(
+        scratch1.pointer("/project/id").and_then(Value::as_str),
+        "scratch id",
+    )
+    .to_string();
+    assert_eq!(
+        scratch1.pointer("/project/name").and_then(Value::as_str),
+        Some("Scratch")
+    );
+    assert_eq!(
+        scratch1
+            .pointer("/project/trustClaudeSettings")
+            .and_then(Value::as_bool),
+        Some(false)
+    );
+    assert!(data_dir.path().join("scratch").is_dir());
+
+    let scratch2 = call_ok(&mut ws, "project.ensure_scratch", Value::Null).await;
+    assert_eq!(
+        scratch2.pointer("/project/id").and_then(Value::as_str),
+        Some(scratch_id.as_str())
+    );
+
+    // 3. thread.search_messages searches messages and titles with project filter
+    let (project_id, thread_id) = create_claude_thread(&mut ws, proj_dir.path()).await;
+    send_and_wait(&mut ws, &handle, &thread_id, "findable-needle-alpha").await;
+
+    let search = call_ok(
+        &mut ws,
+        "thread.search_messages",
+        json!({
+            "query": "findable-needle-alpha",
+            "projectIds": [project_id]
+        }),
+    )
+    .await;
+    let matches = some_or_panic(search.get("matches").and_then(Value::as_array), "matches");
+    assert!(
+        matches
+            .iter()
+            .any(|m| m.get("threadId").and_then(Value::as_str) == Some(thread_id.as_str())),
+        "{matches:?}"
+    );
+    let threads = some_or_panic(search.get("threads").and_then(Value::as_array), "threads");
+    assert_eq!(threads.len(), 1);
+
+    let title_search = call_ok(
+        &mut ws,
+        "thread.search_messages",
+        json!({
+            "query": "P3",
+            "titlesOnly": true,
+            "projectIds": [project_id]
+        }),
+    )
+    .await;
+    let title_matches = some_or_panic(
+        title_search.get("matches").and_then(Value::as_array),
+        "title matches",
+    );
+    assert_eq!(title_matches.len(), 1);
+
+    // 4. project.update with trustClaudeSettings updates flag and evicts live sessions
+    let updated = call_ok(
+        &mut ws,
+        "project.update",
+        json!({
+            "projectId": project_id,
+            "trustClaudeSettings": true
+        }),
+    )
+    .await;
+    assert_eq!(
+        updated
+            .pointer("/project/trustClaudeSettings")
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+    // Subsequent turn after eviction succeeds cleanly on the trusted session.
+    send_and_wait(&mut ws, &handle, &thread_id, "after-trust-toggle").await;
+
+    handle.shutdown().await;
 }

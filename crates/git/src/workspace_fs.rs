@@ -89,7 +89,12 @@ fn canonical_root(cwd: &str) -> Result<PathBuf, GitError> {
     };
     let meta = match fs::metadata(&canonical) {
         Ok(m) => m,
-        Err(err) => return Err(GitError::Io(format!("stat '{}': {err}", canonical.display()))),
+        Err(err) => {
+            return Err(GitError::Io(format!(
+                "stat '{}': {err}",
+                canonical.display()
+            )));
+        }
     };
     if !meta.is_dir() {
         return Err(GitError::InvalidInput(format!(
@@ -498,7 +503,12 @@ pub fn read_asset_file_bytes(
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             return Err(GitError::NotFound(format!("asset '{}'", rel.display())));
         }
-        Err(err) => return Err(GitError::Io(format!("open asset '{}': {err}", rel.display()))),
+        Err(err) => {
+            return Err(GitError::Io(format!(
+                "open asset '{}': {err}",
+                rel.display()
+            )));
+        }
     };
     let meta = match file.metadata() {
         Ok(m) => m,
@@ -671,7 +681,9 @@ pub fn search_contents(
     use_regex: bool,
 ) -> Result<WorkspaceSearchContentsOutput, GitError> {
     if query.is_empty() {
-        return Err(GitError::InvalidInput("query must not be empty".to_string()));
+        return Err(GitError::InvalidInput(
+            "query must not be empty".to_string(),
+        ));
     }
     let root = match canonical_root(cwd) {
         Ok(r) => r,

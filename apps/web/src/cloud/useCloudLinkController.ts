@@ -76,7 +76,8 @@ export function useCloudLinkController(environmentId: EnvironmentId | null) {
   const [tunnelLimit, setTunnelLimit] = useState<number | null>(null);
 
   const reportUpdateFailure = (cause: unknown, reason?: string) => {
-    const message = thrownErrorMessage(cause, m) ?? m(msg("Could not update KingsCode Connect access."));
+    const message =
+      thrownErrorMessage(cause, m) ?? m(msg("Could not update KingsCode Connect access."));
     const traceId = findErrorTraceId(cause);
     console.error("[t3-connect] Could not update KingsCode Connect", { message, traceId, cause });
     setOperationError(
@@ -131,7 +132,11 @@ export function useCloudLinkController(environmentId: EnvironmentId | null) {
       ) {
         reportUpdateFailure(
           new Error(
-            m(msg("This connection needs permission to view and manage KingsCode Connect settings.")),
+            m(
+              msg(
+                "This connection needs permission to view and manage KingsCode Connect settings.",
+              ),
+            ),
           ),
         );
         return false;
@@ -170,7 +175,11 @@ export function useCloudLinkController(environmentId: EnvironmentId | null) {
           reportUpdateFailure(
             cause,
             relayKeptLink
-              ? m(msg("Disconnected here, but KingsCode Connect still lists it. Remove it in Account."))
+              ? m(
+                  msg(
+                    "Disconnected here, but KingsCode Connect still lists it. Remove it in Account.",
+                  ),
+                )
               : undefined,
           );
         }
@@ -187,7 +196,9 @@ export function useCloudLinkController(environmentId: EnvironmentId | null) {
       }
       const clerkToken = tokenResult.value;
       if (!clerkToken) {
-        reportUpdateFailure(new Error(m(msg("Sign in to KingsCode Connect before enabling this."))));
+        reportUpdateFailure(
+          new Error(m(msg("Sign in to KingsCode Connect before enabling this."))),
+        );
         return false;
       }
       if (cloudChangeReplacesLink(currentLinkState, relayProviderKind, desired)) {

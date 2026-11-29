@@ -1159,7 +1159,8 @@ export function EnvironmentProviderSettings({
       ) : null}
 
       {/* The server drops text generators under a provider allow-list. */}
-      {managedPolicy?.limits?.providers?.allowedDrivers === undefined ? (
+      {KINGSCODE_SUPPORTS.textGeneration &&
+      managedPolicy?.limits?.providers?.allowedDrivers === undefined ? (
         <TextGeneratorsSettings
           key={`text-generators:${environmentId}`}
           environmentId={environmentId}

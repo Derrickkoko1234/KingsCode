@@ -8,7 +8,7 @@ import type {
 } from "@t3tools/contracts";
 import { rewindFileRestore } from "@t3tools/client-runtime/state/thread-repositories";
 import { useAtomValue } from "@effect/atom-react";
-import { T, Var } from "gt-react";
+import { T, useGT, Var } from "gt-react";
 import { Atom } from "effect/reactivity";
 
 import { appAtomRegistry } from "~/rpc/atomRegistry";
@@ -30,6 +30,10 @@ import { WizardPopup } from "../ui/wizard";
 import { findRevertCheckpoint } from "../../session-logic";
 import { filesystemEnvironment } from "../../state/filesystem";
 import { useEnvironmentQuery } from "../../state/query";
+import {
+  type RollbackConfirmationDetails,
+  type RollbackConfirmationOverrides,
+} from "../../client/rollbackConfirmation";
 import { registerThreadOverlay } from "./threadOverlayRetention";
 
 /**
@@ -296,6 +300,112 @@ export function RevertConfirmHost(props: {
           </Button>
           <Button onClick={() => confirm(false)}>
             <T>Revert and keep changes</T>
+          </Button>
+        </AlertDialogFooter>
+      </AlertDialogPopup>
+    </AlertDialog>
+  );
+}
+
+interface PendingRollbackForceConfirm {
+  readonly turnCount: number;
+  readonly messageId: MessageId;
+  readonly restoreFiles: boolean;
+  readonly details: RollbackConfirmationDetails;
+  readonly overrides: RollbackConfirmationOverrides;
+}
+
+const rollbackForceConfirmAtom =
+  makeThreadOverlayAtom<PendingRollbackForceConfirm>("revert-force-confirm");
+
+export function openRollbackForceConfirm(
+  threadKey: string,
+  pending: PendingRollbackForceConfirm,
+): void {
+  appAtomRegistry.set(rollbackForceConfirmAtom, { threadKey, value: pending });
+}
+
+export function RollbackForceConfirmHost(props: {
+  readonly threadKey: string;
+  readonly onConfirm: (
+    turnCount: number,
+    messageId: MessageId,
+    restoreFiles: boolean,
+    overrides: RollbackConfirmationOverrides,
+  ) => void;
+}) {
+  const gt = useGT();
+  const pending = useThreadOverlay(rollbackForceConfirmAtom, props.threadKey);
+  const details = pending?.details;
+  const title =
+    details?.reason === "too_many_deletions"
+      ? gt("Confirm large file deletion")
+      : details?.reason === "safety_snapshot_aborted"
+        ? gt("Continue without safety snapshot?")
+        : gt("Confirm file rollback");
+  const warningText =
+    details?.warning ??
+    (details?.reason === "too_many_deletions"
+      ? gt("Rolling back this turn will delete a large number of files from your workspace.")
+      : details?.reason === "safety_snapshot_aborted"
+        ? gt("A safety snapshot could not be created before rolling back your workspace files.")
+        : gt("Rolling back workspace files requires your confirmation before continuing."));
+  const affectedPaths = details?.affectedPaths ?? [];
+  const visiblePaths = affectedPaths.slice(0, 15);
+  const extraPathCount = Math.max(0, affectedPaths.length - visiblePaths.length);
+
+  const confirm = () => {
+    if (pending === null) return;
+    const nextOverrides: RollbackConfirmationOverrides = {
+      ...pending.overrides,
+      ...(pending.details.reason === "too_many_deletions"
+        ? { allowLargeDelete: true }
+        : pending.details.reason === "safety_snapshot_aborted"
+          ? { allowWithoutSafetySnapshot: true }
+          : { allowLargeDelete: true, allowWithoutSafetySnapshot: true }),
+    };
+    closeThreadOverlay(rollbackForceConfirmAtom);
+    props.onConfirm(pending.turnCount, pending.messageId, pending.restoreFiles, nextOverrides);
+  };
+
+  return (
+    <AlertDialog
+      open={pending !== null}
+      onOpenChange={(open) => {
+        if (!open) closeThreadOverlay(rollbackForceConfirmAtom);
+      }}
+    >
+      <AlertDialogPopup>
+        <AlertDialogHeader>
+          <AlertDialogTitle>{title}</AlertDialogTitle>
+          <AlertDialogDescription>
+            {warningText} <T>Nothing on disk or in chat has been changed yet.</T>
+          </AlertDialogDescription>
+          {visiblePaths.length > 0 ? (
+            <div className="mt-1 max-h-40 overflow-y-auto rounded-md border border-border/60 bg-muted/40 p-2 font-mono text-2xs leading-relaxed text-muted-foreground">
+              <ul className="space-y-0.5">
+                {visiblePaths.map((path) => (
+                  <li key={path} className="truncate">
+                    {path}
+                  </li>
+                ))}
+              </ul>
+              {extraPathCount > 0 ? (
+                <p className="mt-1 text-foreground/80">
+                  <T>
+                    + <Var>{extraPathCount}</Var> more files
+                  </T>
+                </p>
+              ) : null}
+            </div>
+          ) : null}
+        </AlertDialogHeader>
+        <AlertDialogFooter>
+          <AlertDialogClose render={<Button variant="outline" />}>
+            <T>Cancel</T>
+          </AlertDialogClose>
+          <Button variant="destructive" onClick={confirm}>
+            <T>Continue rollback</T>
           </Button>
         </AlertDialogFooter>
       </AlertDialogPopup>

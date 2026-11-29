@@ -14,9 +14,7 @@ fn ok_or_panic<T, E: std::fmt::Display>(res: Result<T, E>, ctx: &str) -> T {
     }
 }
 
-async fn setup_manager(
-    initial_credit: usize,
-) -> (tempfile::TempDir, CoreStore, Arc<PtyManager>) {
+async fn setup_manager(initial_credit: usize) -> (tempfile::TempDir, CoreStore, Arc<PtyManager>) {
     let dir = ok_or_panic(tempdir(), "create tempdir");
     let db = ok_or_panic(CoreDb::open(dir.path()).await, "open CoreDb");
     let store = CoreStore::new(db);
@@ -133,7 +131,8 @@ async fn credit_backpressure_stalls_without_dropping_bytes_until_replenished() {
 
     // Emit ~4 KiB of numbered lines so output exceeds 256-byte initial credit.
     let cmd = "python3 -c 'for i in range(120): print(f\"LINE_{i:03d}_END\")'\n";
-    let fallback_cmd = "i=0; while [ $i -lt 120 ]; do printf 'LINE_%03d_END\\n' $i; i=$((i+1)); done\n";
+    let fallback_cmd =
+        "i=0; while [ $i -lt 120 ]; do printf 'LINE_%03d_END\\n' $i; i=$((i+1)); done\n";
     let script = if std::process::Command::new("python3")
         .arg("--version")
         .output()
@@ -162,7 +161,10 @@ async fn credit_backpressure_stalls_without_dropping_bytes_until_replenished() {
             }
         }
     }
-    assert!(!total.contains("LINE_119_END"), "stream should pause on zero credit");
+    assert!(
+        !total.contains("LINE_119_END"),
+        "stream should pause on zero credit"
+    );
 
     // Replenish credit until all 120 lines arrive intact.
     let resume_deadline = tokio::time::Instant::now() + Duration::from_secs(6);

@@ -15,10 +15,12 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 use tracing::debug;
 
-use crate::acp::{RunningProcess, initialize_params, spawn_acp_process};
+use crate::acp::{RunningProcess, extract_chunk_text, initialize_params, spawn_acp_process};
 
 const SHORT_SESSION_TIMEOUT: Duration = Duration::from_secs(20);
 const SESSION_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long a one-shot prompt (such as a commit message) may run.
+const TEXT_GENERATION_TIMEOUT: Duration = Duration::from_secs(180);
 const AUTH_REQUIRED_CODE: i64 = -32000;
 const STDERR_IN_ERROR_MAX_BYTES: usize = 1024;
 
@@ -54,6 +56,8 @@ struct ShortSession {
     latest_auth_status: Option<Value>,
     /// Slash commands reported via `session/update` (`available_commands_update`).
     available_commands: Vec<AgentSlashCommand>,
+    /// Text of every `agent_message_chunk` so far; only prompts produce any.
+    agent_text: String,
 }
 
 impl ShortSession {
@@ -69,6 +73,7 @@ impl ShortSession {
                 next_rpc_id: 0,
                 latest_auth_status: None,
                 available_commands: Vec::new(),
+                agent_text: String::new(),
             }),
             Err(err) => Err(err),
         }
@@ -84,12 +89,22 @@ impl ShortSession {
             self.latest_auth_status = Some(params.clone());
             return;
         }
-        if method == "session/update"
-            && let Some(update) = message.pointer("/params/update")
-            && update.get("sessionUpdate").and_then(Value::as_str)
-                == Some("available_commands_update")
-        {
-            self.available_commands = parse_available_commands(update);
+        let Some(update) = message
+            .pointer("/params/update")
+            .filter(|_| method == "session/update")
+        else {
+            return;
+        };
+        match update.get("sessionUpdate").and_then(Value::as_str) {
+            Some("available_commands_update") => {
+                self.available_commands = parse_available_commands(update);
+            }
+            Some("agent_message_chunk") => {
+                if let Some(text) = extract_chunk_text(update) {
+                    self.agent_text.push_str(&text);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -627,6 +642,123 @@ pub(crate) async fn probe_until_cancelled(
 
     session.process.terminate(store).await;
     probe
+}
+
+/// Opens a session, picks `model` when the agent offers it, sends `prompt`, and returns the
+/// agent's reply text. Tool permission requests are refused, so the agent can only answer.
+async fn run_prompt_steps(
+    session: &mut ShortSession,
+    cwd: &Path,
+    model: Option<&str>,
+    prompt: &str,
+    closable: &mut ClosableSession,
+) -> Result<String, String> {
+    let initialize = match session.request("initialize", initialize_params()).await {
+        Ok(result) => result,
+        Err(failure) => return Err(failure.message),
+    };
+    closable.is_close_supported = initialize
+        .pointer("/agentCapabilities/sessionCapabilities/close")
+        .is_some_and(|value| value.is_object() || value == &Value::Bool(true));
+
+    let params = json!({ "cwd": cwd.to_string_lossy(), "mcpServers": [] });
+    let created = match session.request("session/new", params).await {
+        Ok(result) => result,
+        Err(failure) => return Err(failure.message),
+    };
+    let Some(session_id) = string_field(&created, "sessionId") else {
+        return Err("the agent did not open a session".to_string());
+    };
+    closable.session_id = Some(session_id.clone());
+
+    if let Some(model) = model
+        .map(str::trim)
+        .filter(|model| !model.is_empty() && *model != "default")
+    {
+        let config = parse_session_config(&created);
+        let model_option = config
+            .options
+            .iter()
+            .find(|option| option.category.as_deref() == Some("model"));
+        if let Some(option) = model_option
+            && option.current_value.as_deref() != Some(model)
+            && option.choices.iter().any(|choice| choice.value == model)
+        {
+            let (method, params) = if config.uses_legacy_set_model {
+                (
+                    "session/set_model",
+                    json!({ "sessionId": session_id, "modelId": model }),
+                )
+            } else {
+                (
+                    "session/set_config_option",
+                    json!({ "sessionId": session_id, "configId": option.id, "value": model }),
+                )
+            };
+            if let Err(failure) = session.request(method, params).await {
+                return Err(failure.message);
+            }
+        }
+    }
+
+    session.agent_text.clear();
+    let prompt_params = json!({
+        "sessionId": session_id,
+        "prompt": [{ "type": "text", "text": prompt }],
+    });
+    let result = match session.request("session/prompt", prompt_params).await {
+        Ok(result) => result,
+        Err(failure) => return Err(failure.message),
+    };
+    if result.get("stopReason").and_then(Value::as_str) == Some("refusal") {
+        return Err("the agent refused the request".to_string());
+    }
+    Ok(std::mem::take(&mut session.agent_text))
+}
+
+/// Runs one prompt in a fresh session of `agent` and returns its reply text. Stops early,
+/// still terminating the agent, when `cancel` turns true.
+pub(crate) async fn prompt_once_until_cancelled(
+    agent: &AcpAgentConfig,
+    env: &BTreeMap<String, String>,
+    store: &CoreStore,
+    cwd: &Path,
+    model: Option<&str>,
+    prompt: &str,
+    cancel: watch::Receiver<bool>,
+) -> Result<String, String> {
+    let mut session = match ShortSession::spawn(agent, env, cwd, store).await {
+        Ok(session) => session,
+        Err(err) => return Err(err),
+    };
+    let mut closable = ClosableSession::default();
+    let outcome = tokio::select! {
+        finished = tokio::time::timeout(
+            TEXT_GENERATION_TIMEOUT,
+            run_prompt_steps(&mut session, cwd, model, prompt, &mut closable),
+        ) => match finished {
+            Ok(result) => result,
+            Err(_) => Err(format!(
+                "Timed out after {}s waiting for the agent",
+                TEXT_GENERATION_TIMEOUT.as_secs()
+            )),
+        },
+        _ = wait_for_cancel(cancel) => Err("KingsCode is shutting down".to_string()),
+    };
+    if outcome.is_ok()
+        && closable.is_close_supported
+        && let Some(session_id) = closable.session_id
+    {
+        let close = session.request("session/close", json!({ "sessionId": session_id }));
+        if !matches!(
+            tokio::time::timeout(SESSION_CLOSE_TIMEOUT, close).await,
+            Ok(Ok(_))
+        ) {
+            debug!(agent_id = %agent.id, "ACP session/close after prompt failed");
+        }
+    }
+    session.process.terminate(store).await;
+    outcome
 }
 
 async fn run_logout_steps(session: &mut ShortSession) -> Result<(), String> {

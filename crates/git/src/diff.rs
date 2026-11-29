@@ -10,6 +10,9 @@ use std::path::Path;
 use sha2::{Digest, Sha256};
 
 use crate::GitError;
+use crate::checkpoint::{
+    TempIndexFile, command_failed, git_ok, git_raw, resolve_repo_context, trimmed_text,
+};
 use crate::runner::{DEFAULT_GIT_READ_TIMEOUT, DEFAULT_GIT_WRITE_TIMEOUT, GitRunner};
 use crate::workspace_fs::write_file;
 
@@ -1970,6 +1973,150 @@ pub async fn discard_file(
     Ok(())
 }
 
+/// `git add` arguments staging what a commit takes: the given paths, or every change.
+fn commit_stage_args(file_paths: Option<&[String]>) -> Vec<&str> {
+    match file_paths.filter(|paths| !paths.is_empty()) {
+        Some(paths) => {
+            let mut args = vec!["add", "--"];
+            args.extend(paths.iter().map(String::as_str));
+            args
+        }
+        None => vec!["add", "-A"],
+    }
+}
+
+/// What a commit of the current changes would contain, for writing its message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitContext {
+    /// Current branch; `None` when HEAD is detached.
+    pub branch: Option<String>,
+    /// `git diff --cached --name-status` of the commit.
+    pub staged_summary: String,
+    /// The commit's patch. Cut short, not rejected, when Git's output exceeds the capture limit.
+    pub staged_patch: String,
+}
+
+/// Stages what `run_stacked_action` would commit into a throwaway copy of the index and
+/// describes it, leaving the real index untouched. `Ok(None)` when nothing would be committed.
+///
+/// # Errors
+/// Fails outside a Git worktree or when a Git command fails.
+pub async fn prepare_commit_context(
+    runner: &GitRunner,
+    cwd: &Path,
+    file_paths: Option<&[String]>,
+) -> Result<Option<CommitContext>, GitError> {
+    let ctx = match resolve_repo_context(runner, cwd).await {
+        Ok(Some(ctx)) => ctx,
+        Ok(None) => return Err(GitError::NotARepository(cwd.display().to_string())),
+        Err(err) => return Err(err),
+    };
+    let temp_index = match TempIndexFile::create(&ctx) {
+        Ok((temp_index, _)) => temp_index,
+        Err(err) => return Err(err),
+    };
+    let env = temp_index.env();
+    let root = ctx.work_root.as_path();
+    {
+        // `git add` writes objects even into a scratch index, so it takes the repository lock.
+        let _lock = runner.lock_repo(root).await;
+        if let Err(err) = git_ok(
+            runner,
+            root,
+            &commit_stage_args(file_paths),
+            None,
+            &env,
+            false,
+        )
+        .await
+        {
+            return Err(err);
+        }
+    }
+    let summary = match git_ok(
+        runner,
+        root,
+        &[
+            "-c",
+            "diff.relative=false",
+            "diff",
+            "--cached",
+            "--name-status",
+        ],
+        None,
+        &env,
+        true,
+    )
+    .await
+    {
+        Ok(out) => trimmed_text(&out),
+        Err(err) => return Err(err),
+    };
+    if summary.is_empty() {
+        return Ok(None);
+    }
+    let patch_args = [
+        "-c",
+        "diff.relative=false",
+        "diff",
+        "--cached",
+        "--no-color",
+        "--no-ext-diff",
+    ];
+    let patch = match git_raw(runner, root, &patch_args, None, &env, true).await {
+        Ok(out) if out.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
+        Ok(out) => return Err(command_failed(&patch_args, &out)),
+        Err(err) => return Err(err),
+    };
+    let branch = match git_ok(runner, root, &["branch", "--show-current"], None, &[], true).await {
+        Ok(out) => Some(trimmed_text(&out)).filter(|name| !name.is_empty()),
+        Err(err) => return Err(err),
+    };
+    Ok(Some(CommitContext {
+        branch,
+        staged_summary: summary,
+        staged_patch: patch,
+    }))
+}
+
+/// The last 20 non-merge commit subjects on HEAD, newest first, as examples of the
+/// repository's commit style.
+///
+/// # Errors
+/// Fails when Git fails, including in a repository with no commits yet.
+pub async fn recent_commit_subjects(
+    runner: &GitRunner,
+    cwd: &Path,
+    base_env: &BTreeMap<String, String>,
+) -> Result<Vec<String>, GitError> {
+    match runner
+        .run_ok(
+            cwd,
+            base_env,
+            &[
+                "log",
+                "-n",
+                "20",
+                "--no-merges",
+                "--no-show-signature",
+                "--pretty=format:%s",
+            ],
+            true,
+            DEFAULT_GIT_READ_TIMEOUT,
+        )
+        .await
+    {
+        Ok(out) => Ok(out
+            .stdout_lossy()
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_string)
+            .collect()),
+        Err(err) => Err(err),
+    }
+}
+
 pub async fn run_stacked_action(
     runner: &GitRunner,
     cwd: &Path,
@@ -2017,22 +2164,11 @@ pub async fn run_stacked_action(
     let mut commit_status = "skipped_not_requested";
 
     if wants_commit {
-        if let Some(paths) = file_paths.filter(|p| !p.is_empty()) {
-            let mut args: Vec<&str> = vec!["add", "--"];
-            for p in paths {
-                args.push(p.as_str());
-            }
-            if let Err(err) = runner
-                .run_ok(&root, base_env, &args, false, DEFAULT_GIT_WRITE_TIMEOUT)
-                .await
-            {
-                return Err(err);
-            }
-        } else if let Err(err) = runner
+        if let Err(err) = runner
             .run_ok(
                 &root,
                 base_env,
-                &["add", "-A"],
+                &commit_stage_args(file_paths),
                 false,
                 DEFAULT_GIT_WRITE_TIMEOUT,
             )

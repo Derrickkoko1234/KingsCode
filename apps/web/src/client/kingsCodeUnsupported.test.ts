@@ -81,7 +81,9 @@ describe("answerUnsupportedRpc", () => {
     await expect(failureMessage(WS_METHODS.projectsCreateNew)).resolves.toBe(
       "Creating a new project isn't available in KingsCode yet.",
     );
-    expect(Effect.isEffect(answerUnsupportedRpc(WS_METHODS.subscribeResourceTelemetry))).toBe(false);
+    expect(Effect.isEffect(answerUnsupportedRpc(WS_METHODS.subscribeResourceTelemetry))).toBe(
+      false,
+    );
     await expect(failureMessage(WS_METHODS.subscribeResourceTelemetry)).resolves.toContain(
       "isn't available in KingsCode yet.",
     );
@@ -94,7 +96,10 @@ describe("answerUnsupportedRpc", () => {
   });
 
   it("sends a subscription's empty item and stays open", async () => {
-    const answer = answerUnsupportedRpc(WS_METHODS.workflowsCounts) as Stream.Stream<unknown, Error>;
+    const answer = answerUnsupportedRpc(WS_METHODS.workflowsCounts) as Stream.Stream<
+      unknown,
+      Error
+    >;
     const outcome = await Effect.runPromise(
       Stream.runCollect(Stream.take(answer, 2)).pipe(Effect.timeoutOption("20 millis")),
     );

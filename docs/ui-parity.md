@@ -6,9 +6,9 @@ KingsCode runs the T3 Code web UI against its own Rust daemon. `apps/web/src/cli
 
 | Status | Meaning | Count |
 | --- | --- | --- |
-| **wired** | The adapter does the work, through the daemon or Tauri. It may cover only part of what T3's server does. | 64 |
+| **wired** | The adapter does the work, through the daemon or Tauri. It may cover only part of what T3's server does. | 70 |
 | **empty** | Returns a schema-correct empty value because "there is nothing" is true. A subscription sends it once and stays open. Three background reports with no result (`server.reportClientActivity`, `preview.reportProfiles`, `pullRequests.invalidate`) are accepted, since KingsCode has nothing to do for them. | 35 |
-| **unavailable** | Fails with "&lt;Feature&gt; isn't available in KingsCode yet." Used for actions, and for reads where an empty answer would be false (a diff, a search, a usage total). | 158 |
+| **unavailable** | Fails with "&lt;Feature&gt; isn't available in KingsCode yet." Used for actions, and for reads where an empty answer would be false (a diff, a search, a usage total). | 152 |
 | **stream-idle** | An event feed with nothing to report: it stays open and never emits. | 4 |
 
 Total: 261 methods (`WS_METHODS` and `ORCHESTRATION_V2_WS_METHODS`).
@@ -22,7 +22,7 @@ To wire a method: add its case to `invokeRpcMethod`, move it to `WIRED_RPC_METHO
 This table is per method, so it doesn't show these:
 
 - `orchestration.dispatchCommand`: unsupported command types fail loudly (`isn't available in KingsCode yet.`), while UI-local read/mode updates (`thread.visit`, `thread.mark-unread`, `thread.runtime-mode.set`, `thread.interaction-mode.set`) stay quiet until a server store exists, and `thread.metadata.update` applies only `title` (rejecting other fields).
-- `git.runStackedAction`: `commit`, `push`, and `commit_push` are wired (with optional `featureBranch`); `create_pr` and `commit_push_pr` fail because pull requests aren't available in KingsCode yet.
+- `git.runStackedAction`: `commit`, `push`, and `commit_push` are wired (with optional `featureBranch`); `create_pr` and `commit_push_pr` fail because pull requests aren't available in KingsCode yet. A blank commit message is written like T3 does it: by the Source Control writer model (or the text generation model), in the Source Control writing style. The feature branch is still named `feat/<id>` rather than generated.
 - `shell.openInEditor`: outside the Tauri app it succeeds without opening anything.
 
 ## Threads and orchestration
@@ -36,9 +36,9 @@ This table is per method, so it doesn't show these:
 | `orchestration.subscribeThread` | stream | **wired** | Thread timeline |
 | `orchestration.getTurnDiff` | query | **wired** | Changes made by one turn |
 | `orchestration.getFullThreadDiff` | query | **wired** | Changes made by the whole thread |
-| `orchestration.searchThreads` | query | **unavailable** | Message search in the sidebar, command palette and thread pickers. Fails as "Searching thread messages" |
-| `orchestration.searchThread` | query | **unavailable** | Find in thread. Fails as "Searching within a thread" |
-| `orchestration.searchThreadStream` | stream | **unavailable** | Find in thread, progressive results. Fails as "Searching within a thread" |
+| `orchestration.searchThreads` | query | **wired** | Message search in the sidebar, command palette and thread pickers (`thread.search_messages`) |
+| `orchestration.searchThread` | query | **wired** | Find in thread |
+| `orchestration.searchThreadStream` | stream | **wired** | Find in thread, progressive results |
 | `orchestration.getArchivedShellSnapshot` | query | **wired** | Archived threads settings page and related-thread menu |
 | `orchestration.getThreadFamily` | query | **unavailable** | Related threads when deleting (only if the server advertises thread families). Fails as "Loading related threads" |
 | `orchestration.getThreadTitles` | query | **empty** | Titles for thread links |
@@ -105,8 +105,8 @@ This table is per method, so it doesn't show these:
 | `server.updateServer` | mutation | **unavailable** | Updating a host. Fails as "Updating the server" |
 | `server.updateServerWithProgress` | stream | **unavailable** | Updating a host with progress. Fails as "Updating the server" |
 | `server.commitDesktopUpdate` | mutation | **unavailable** | Applying a desktop update. Fails as "Installing desktop updates" |
-| `server.upsertKeybinding` | mutation | **unavailable** | Saving a keyboard shortcut. Fails as "Saving keyboard shortcuts" |
-| `server.removeKeybinding` | mutation | **unavailable** | Removing a keyboard shortcut. Fails as "Removing keyboard shortcuts" |
+| `server.upsertKeybinding` | mutation | **wired** | Saving a keyboard shortcut (`system.keybindings_set`) |
+| `server.removeKeybinding` | mutation | **wired** | Removing a keyboard shortcut (`system.keybindings_set`) |
 | `server.runStorageCleanup` | mutation | **unavailable** | Storage settings: run cleanup. Fails as "Storage cleanup" |
 | `server.getStorageCleanupReport` | stream | **empty** | Storage settings: last cleanup report |
 | `server.getDatabaseStorage` | stream | **empty** | Database size notice |
@@ -142,7 +142,7 @@ This table is per method, so it doesn't show these:
 | `projects.searchContents` | query | **wired** | Content search |
 | `projects.searchEntries` | query | **wired** | File search and composer mentions |
 | `projects.writeFile` | mutation | **wired** | Saving a file or plan |
-| `projects.ensureScratch` | mutation | **unavailable** | Starting without a project. Fails as "Starting without a project" |
+| `projects.ensureScratch` | mutation | **wired** | Starting without a project (`project.ensure_scratch`) |
 | `projects.createNew` | mutation | **unavailable** | New empty project. Fails as "Creating a new project" |
 | `projects.createFromThread` | mutation | **unavailable** | Project from a thread. Fails as "Creating a project from a thread" |
 | `shell.openInEditor` | mutation | **wired** | Open in editor |

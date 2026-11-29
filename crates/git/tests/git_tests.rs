@@ -37,7 +37,10 @@ fn run_git_sync(cwd: &Path, args: &[&str]) {
 fn init_test_repo() -> tempfile::TempDir {
     let dir = ok_or_panic(tempfile::tempdir(), "repo tempdir");
     run_git_sync(dir.path(), &["init", "-b", "main"]);
-    run_git_sync(dir.path(), &["config", "user.email", "test@kingscode.local"]);
+    run_git_sync(
+        dir.path(),
+        &["config", "user.email", "test@kingscode.local"],
+    );
     run_git_sync(dir.path(), &["config", "user.name", "KingsCode Test"]);
     ok_or_panic(
         fs::write(dir.path().join("README.md"), "# Hello\nline2\n"),
@@ -99,7 +102,10 @@ fn workspace_fs_blocks_traversal_and_symlink_escapes_and_searches_respecting_git
         Err(GitError::OutsideRoot(_))
     ));
 
-    let missing = ok_or_panic(workspace_fs::read_file(&cwd, "absent.txt", true), "allow_missing");
+    let missing = ok_or_panic(
+        workspace_fs::read_file(&cwd, "absent.txt", true),
+        "allow_missing",
+    );
     assert!(!missing.exists);
 
     ok_or_panic(
@@ -151,9 +157,7 @@ async fn worktree_create_lock_diff_branch_merge_and_remove_cleanup() {
 
     // Branch name validation rejects unsafe names.
     assert!(matches!(
-        runner
-            .validate_branch_name(repo.path(), &env, "-bad")
-            .await,
+        runner.validate_branch_name(repo.path(), &env, "-bad").await,
         Err(GitError::InvalidRef(_))
     ));
     assert!(matches!(
@@ -196,12 +200,22 @@ async fn worktree_create_lock_diff_branch_merge_and_remove_cleanup() {
             .await,
         "worktree list",
     );
-    assert!(list_out.stdout_lossy().contains("locked kingscode:thread-wt-1"));
+    assert!(
+        list_out
+            .stdout_lossy()
+            .contains("locked kingscode:thread-wt-1")
+    );
 
     // Create a checkpoint ref in this thread namespace to verify removal cleans it up.
     let head_sha = ok_or_panic(
         runner
-            .run_ok(wt_path, &env, &["rev-parse", "HEAD"], true, Duration::from_secs(5))
+            .run_ok(
+                wt_path,
+                &env,
+                &["rev-parse", "HEAD"],
+                true,
+                Duration::from_secs(5),
+            )
             .await,
         "rev-parse HEAD",
     );
@@ -240,7 +254,19 @@ async fn worktree_create_lock_diff_branch_merge_and_remove_cleanup() {
     assert!(st.files.iter().any(|f| f.path == "untracked.txt"));
 
     let preview = ok_or_panic(
-        diff::diff_preview(&runner, wt_path, &env, Some("main"), None, None, false, Some("working-tree"), false, None).await,
+        diff::diff_preview(
+            &runner,
+            wt_path,
+            &env,
+            Some("main"),
+            None,
+            None,
+            false,
+            Some("working-tree"),
+            false,
+            None,
+        )
+        .await,
         "diff preview",
     );
     assert_eq!(preview.len(), 1);
@@ -295,9 +321,18 @@ async fn worktree_create_lock_diff_branch_merge_and_remove_cleanup() {
     ));
 
     // Discard test on clean README modification.
-    ok_or_panic(fs::write(wt_path.join("README.md"), "dirty"), "dirty README");
-    ok_or_panic(diff::discard_file(&runner, wt_path, &env, "README.md").await, "discard");
-    let restored = ok_or_panic(fs::read_to_string(wt_path.join("README.md")), "read restored");
+    ok_or_panic(
+        fs::write(wt_path.join("README.md"), "dirty"),
+        "dirty README",
+    );
+    ok_or_panic(
+        diff::discard_file(&runner, wt_path, &env, "README.md").await,
+        "discard",
+    );
+    let restored = ok_or_panic(
+        fs::read_to_string(wt_path.join("README.md")),
+        "read restored",
+    );
     assert!(restored.contains("edited line 3"));
 
     // Remove worktree, clean checkpoints, force-delete unmerged branch.
@@ -346,7 +381,10 @@ async fn setup_script_runner_and_workspace_watcher_work() {
         "watch repo",
     );
     tokio::time::sleep(Duration::from_millis(50)).await;
-    ok_or_panic(fs::write(repo.path().join("README.md"), "changed"), "touch README");
+    ok_or_panic(
+        fs::write(repo.path().join("README.md"), "changed"),
+        "touch README",
+    );
     let got_event = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await;
     assert!(matches!(got_event, Ok(Ok(ref key)) if key == &watch_key));
     watcher.unwatch(&watch_key);
@@ -487,4 +525,61 @@ async fn branch_range_diff_preview_on_default_branch_includes_working_tree_and_f
     );
     assert!(!contents.old_contents.contains("BRANCH_RANGE_EDIT"));
     assert!(contents.new_contents.contains("BRANCH_RANGE_EDIT"));
+}
+
+#[tokio::test]
+async fn commit_context_describes_the_commit_without_touching_the_index() {
+    let repo = init_test_repo();
+    let runner = GitRunner::new();
+    ok_or_panic(
+        fs::write(repo.path().join("README.md"), "# Hello\nchanged\n"),
+        "edit README",
+    );
+    ok_or_panic(
+        fs::write(repo.path().join("new.txt"), "brand new\n"),
+        "write new",
+    );
+
+    let all = ok_or_panic(
+        diff::prepare_commit_context(&runner, repo.path(), None).await,
+        "context for all changes",
+    );
+    let Some(all) = all else {
+        panic!("expected changes to commit");
+    };
+    assert_eq!(all.branch.as_deref(), Some("main"));
+    assert_eq!(all.staged_summary, "M\tREADME.md\nA\tnew.txt");
+    assert!(all.staged_patch.contains("+changed"));
+    assert!(all.staged_patch.contains("+brand new"));
+
+    let only_readme = ok_or_panic(
+        diff::prepare_commit_context(&runner, repo.path(), Some(&["README.md".to_string()])).await,
+        "context for one path",
+    );
+    assert_eq!(
+        only_readme.map(|context| context.staged_summary),
+        Some("M\tREADME.md".to_string())
+    );
+
+    // The real index is untouched: the new file is still untracked.
+    let status = ok_or_panic(
+        Command::new("git")
+            .arg("-C")
+            .arg(repo.path())
+            .args(["status", "--porcelain"])
+            .output(),
+        "git status",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&status.stdout),
+        " M README.md\n?? new.txt\n"
+    );
+
+    run_git_sync(repo.path(), &["checkout", "--", "README.md"]);
+    ok_or_panic(fs::remove_file(repo.path().join("new.txt")), "remove new");
+    let clean = ok_or_panic(
+        diff::prepare_commit_context(&runner, repo.path(), None).await,
+        "context for a clean tree",
+    );
+    assert_eq!(clean, None);
 }

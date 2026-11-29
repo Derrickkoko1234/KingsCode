@@ -48,6 +48,13 @@ import {
   waitForRevertedMessage,
 } from "../ChatView.logic";
 import { readPreparedConnection } from "../../state/session";
+import {
+  consumeRollbackConfirmationOverride,
+  registerRollbackConfirmationOverride,
+  unwrapRollbackConfirmationError,
+  type RollbackConfirmationDetails,
+  type RollbackConfirmationOverrides,
+} from "../../client/rollbackConfirmation";
 import { recallComposerMessage } from "./composerPromptHistory";
 
 // Kept per route so a send in flight, and the multiple-model selections, survive
@@ -172,6 +179,7 @@ export async function rewindToMessage(input: {
   readonly threadId: ThreadId;
   readonly turnCount: number;
   readonly restoreFiles: boolean;
+  readonly rollbackOverrides?: RollbackConfirmationOverrides;
   readonly checkpoint: ReturnType<typeof findRevertCheckpoint>;
   readonly draftTarget: ScopedThreadRef | DraftId;
   readonly composerHasPendingAttachments: boolean;
@@ -190,8 +198,13 @@ export async function rewindToMessage(input: {
     };
   }) => Promise<AtomCommandResult<unknown, unknown>>;
 }): Promise<
-  | { readonly error: string; readonly prompt?: never }
-  | { readonly error: null; readonly prompt: string }
+  | { readonly error: string; readonly prompt?: never; readonly needsConfirmation?: never }
+  | { readonly error: null; readonly prompt: string; readonly needsConfirmation?: never }
+  | {
+      readonly error: null;
+      readonly prompt?: never;
+      readonly needsConfirmation: RollbackConfirmationDetails;
+    }
 > {
   const { message, environmentId, draftTarget } = input;
   try {
@@ -217,26 +230,39 @@ export async function rewindToMessage(input: {
       );
     }
     const commandId = CommandId.make(randomUUID());
-    const unrestored = await waitForRevertedMessage(
-      input.routeThreadRef,
-      input.turnCount,
-      commandId,
-      async () => {
-        const result = await input.revertThreadCheckpoint({
-          environmentId,
-          input: {
-            commandId,
-            threadId: input.threadId,
-            turnCount: input.turnCount,
-            restoreFiles: input.restoreFiles,
-            ...(input.checkpoint === undefined
-              ? {}
-              : { checkpointId: input.checkpoint.id, scopeId: input.checkpoint.scopeId }),
-          },
-        });
-        if (result._tag === "Failure") throw squashAtomCommandFailure(result);
-      },
-    );
+    const hasOverrides =
+      Boolean(input.rollbackOverrides?.allowLargeDelete) ||
+      Boolean(input.rollbackOverrides?.allowWithoutSafetySnapshot);
+    if (hasOverrides && input.rollbackOverrides) {
+      registerRollbackConfirmationOverride(commandId, input.rollbackOverrides);
+    }
+    let unrestored: ReadonlyArray<string>;
+    try {
+      unrestored = await waitForRevertedMessage(
+        input.routeThreadRef,
+        input.turnCount,
+        commandId,
+        async () => {
+          const result = await input.revertThreadCheckpoint({
+            environmentId,
+            input: {
+              commandId,
+              threadId: input.threadId,
+              turnCount: input.turnCount,
+              restoreFiles: input.restoreFiles,
+              ...(input.checkpoint === undefined
+                ? {}
+                : { checkpointId: input.checkpoint.id, scopeId: input.checkpoint.scopeId }),
+            },
+          });
+          if (result._tag === "Failure") throw squashAtomCommandFailure(result);
+        },
+      );
+    } finally {
+      if (hasOverrides) {
+        consumeRollbackConfirmationOverride(commandId);
+      }
+    }
     if (unrestored.length > 0) {
       toastManager.add({
         type: "warning",
@@ -283,6 +309,10 @@ export async function rewindToMessage(input: {
     store.addFiles(draftTarget, restoredFiles, { allowDuplicates: true });
     return { error: null, prompt: nextPrompt };
   } catch (error) {
+    const confirmationError = unwrapRollbackConfirmationError(error);
+    if (confirmationError !== null) {
+      return { error: null, needsConfirmation: confirmationError.details };
+    }
     return {
       error: error instanceof Error ? error.message : m(msg("Failed to revert thread state.")),
     };

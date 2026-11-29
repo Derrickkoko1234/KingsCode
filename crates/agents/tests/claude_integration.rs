@@ -14,8 +14,8 @@ use kingscode_env::EnvResolver;
 use kingscode_protocol::{
     AgentAuthMethodKind, AgentAuthState, AgentConfigValue, AppSettings, ApprovalDecision,
     ApprovalRuleDecision, ApprovalRulesUpsertParams, ApprovalStatus, CheckpointFileSummary,
-    DurableEvent, EphemeralDelta, ProjectAddParams, ProviderKind, ThreadCreateParams, ThreadStatus,
-    TurnStatus,
+    DurableEvent, EphemeralDelta, ProjectAddParams, ProjectUpdateParams, ProviderKind,
+    ThreadCreateParams, ThreadStatus, TurnStatus,
 };
 use kingscode_test_fixtures::fake_claude_cli_bin_path;
 use parking_lot::Mutex;
@@ -1016,5 +1016,71 @@ async fn claude_rollback_guard_blocks_turns_until_dropped() {
     );
     fx.send("after rollback").await;
     collect_until(&mut sub.live_rx, is_turn_end).await;
+    fx.manager.shutdown_all().await;
+}
+
+/// Verifies per-project `trust_claude_settings` toggles `--setting-sources` between
+/// `user` and `user,project,local` and that `evict_project_sessions` applies the change
+/// to subsequent turns.
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_trust_claude_settings_controls_setting_sources_and_eviction() {
+    let fx = setup(None).await;
+    let wrapper_dir = ok_or_panic(tempfile::tempdir(), "wrapper tempdir");
+    let (args_file, _pid_file) = install_recording_wrapper(&fx, wrapper_dir.path());
+    let mut sub = ok_or_panic(
+        fx.store.subscribe_thread(&fx.thread_id, 0).await,
+        "subscribe",
+    );
+
+    let read_setting_sources = || {
+        let args = ok_or_panic(std::fs::read_to_string(&args_file), "read args");
+        let lines: Vec<String> = args.lines().map(str::to_string).collect();
+        let position = lines.iter().position(|arg| arg == "--setting-sources");
+        position.and_then(|index| lines.get(index + 1).cloned())
+    };
+
+    // Untrusted by default -> user only.
+    fx.send("first").await;
+    collect_until(&mut sub.live_rx, is_turn_end).await;
+    assert_eq!(read_setting_sources().as_deref(), Some("user"));
+
+    // Enable trust + evict active project sessions -> next turn loads user,project,local.
+    ok_or_panic(
+        fx.store
+            .update_project(ProjectUpdateParams {
+                project_id: fx.project_id.clone(),
+                name: None,
+                setup_script: None,
+                trust_claude_settings: Some(true),
+            })
+            .await,
+        "enable trust_claude_settings",
+    );
+    fx.manager.evict_project_sessions(&fx.project_id).await;
+    fx.send("second").await;
+    collect_until(&mut sub.live_rx, is_turn_end).await;
+    assert_eq!(
+        read_setting_sources().as_deref(),
+        Some("user,project,local")
+    );
+
+    // Disable trust + evict again -> reverts to user only.
+    ok_or_panic(
+        fx.store
+            .update_project(ProjectUpdateParams {
+                project_id: fx.project_id.clone(),
+                name: None,
+                setup_script: None,
+                trust_claude_settings: Some(false),
+            })
+            .await,
+        "disable trust_claude_settings",
+    );
+    fx.manager.evict_project_sessions(&fx.project_id).await;
+    fx.send("third").await;
+    collect_until(&mut sub.live_rx, is_turn_end).await;
+    assert_eq!(read_setting_sources().as_deref(), Some("user"));
+
     fx.manager.shutdown_all().await;
 }

@@ -160,7 +160,11 @@ async function spawnTestDaemon(binPath, envVars) {
   const ready = await new Promise((resolve, reject) => {
     const rlOut = readline.createInterface({ input: child.stdout });
     const timer = setTimeout(() => {
-      reject(new Error(`Timed out waiting for kingscode-daemon-test ready line. stderr:\n${stderrLines.join("\n")}`));
+      reject(
+        new Error(
+          `Timed out waiting for kingscode-daemon-test ready line. stderr:\n${stderrLines.join("\n")}`,
+        ),
+      );
     }, 20_000);
 
     rlOut.on("line", (line) => {
@@ -352,15 +356,16 @@ async function main() {
     await page.keyboard.type("Please run trigger_permission now");
 
     const sendButton = page.getByRole("button", { name: "Send message" }).first();
-    if ((await sendButton.isVisible().catch(() => false)) && (await sendButton.isEnabled().catch(() => false))) {
+    if (
+      (await sendButton.isVisible().catch(() => false)) &&
+      (await sendButton.isEnabled().catch(() => false))
+    ) {
       await sendButton.click();
     } else {
       await page.keyboard.press("Enter");
     }
 
-    const approveBtn = page
-      .getByRole("button", { name: /^(Allow once|Approve)$/ })
-      .first();
+    const approveBtn = page.getByRole("button", { name: /^(Allow once|Approve)$/ }).first();
     await approveBtn.waitFor({ timeout: 20_000 });
     await approveBtn.click();
     console.log("[e2e] Approved pending permission request");
@@ -384,7 +389,9 @@ async function main() {
       useRegex: false,
     });
     if (!searchRes.matches?.some((m) => m.path === "hello.txt")) {
-      throw new Error(`Expected workspace.search_contents match in hello.txt, got: ${JSON.stringify(searchRes)}`);
+      throw new Error(
+        `Expected workspace.search_contents match in hello.txt, got: ${JSON.stringify(searchRes)}`,
+      );
     }
 
     const toggleRightPanel = page.locator('button[aria-label="Toggle right panel"]').first();
@@ -445,12 +452,16 @@ async function main() {
       await new Promise((r) => setTimeout(r, 150));
     }
     if (!sawMarker) {
-      throw new Error("Expected KINGSCODE_E2E_OK in live PTY scrollback after typing into terminal drawer");
+      throw new Error(
+        "Expected KINGSCODE_E2E_OK in live PTY scrollback after typing into terminal drawer",
+      );
     }
     console.log("[e2e] Verified live PTY terminal drawer binary WS round-trip");
 
     if (pageErrors.length > 0) {
-      throw new Error(`Uncaught pageerror(s) detected: ${pageErrors.map((e) => e.message).join("; ")}`);
+      throw new Error(
+        `Uncaught pageerror(s) detected: ${pageErrors.map((e) => e.message).join("; ")}`,
+      );
     }
 
     console.log("[e2e] ALL SMOKE ASSERTIONS PASSED!");

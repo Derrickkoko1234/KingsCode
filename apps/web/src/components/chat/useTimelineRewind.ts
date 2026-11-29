@@ -28,7 +28,8 @@ import { buildThreadRouteParams } from "../../threadRoutes";
 import { useComposerDraftStore } from "../../composerDraftStore";
 import { threadEnvironment } from "../../state/threads";
 import { waitForThreadShell } from "../../state/entities";
-import { openRevertConfirm } from "./ChatOverlayHosts";
+import { openRevertConfirm, openRollbackForceConfirm } from "./ChatOverlayHosts";
+import { type RollbackConfirmationOverrides } from "../../client/rollbackConfirmation";
 import { assetEnvironment } from "../../state/assets";
 import { readEnvironmentScope } from "../../state/session";
 import { useAtomCommand } from "../../state/use-atom-command";
@@ -97,6 +98,7 @@ export function useTimelineRewind(input: TimelineRewindInput) {
     turnCount: number,
     messageId: MessageId,
     restoreFiles?: boolean,
+    rollbackOverrides?: RollbackConfirmationOverrides,
   ) => {
     const localApi = readLocalApi();
     if (
@@ -154,6 +156,7 @@ export function useTimelineRewind(input: TimelineRewindInput) {
       threadId: activeThread.id,
       turnCount,
       restoreFiles,
+      ...(rollbackOverrides ? { rollbackOverrides } : {}),
       // Keep the live checkpoint identity when command context refetches a bounded window.
       checkpoint: findRevertCheckpoint(serverProjection, turnCount),
       draftTarget: composerDraftTarget,
@@ -166,6 +169,16 @@ export function useTimelineRewind(input: TimelineRewindInput) {
       remaining.delete(routeThreadKey);
       return { rewindingThreadKeys: remaining };
     });
+    if (rewind.needsConfirmation) {
+      openRollbackForceConfirm(routeThreadKey, {
+        turnCount,
+        messageId,
+        restoreFiles: Boolean(restoreFiles),
+        details: rewind.needsConfirmation,
+        overrides: rollbackOverrides ?? {},
+      });
+      return;
+    }
     if (rewind.error !== null) {
       setThreadError(activeThread.id, rewind.error);
       return;
@@ -184,6 +197,15 @@ export function useTimelineRewind(input: TimelineRewindInput) {
     void onRevertToTurnCount(turnCount, messageId, restoreFiles);
   };
   const onConfirmRevertStable = useStableCallback(onConfirmRevert);
+  const onConfirmForceRevert = (
+    turnCount: number,
+    messageId: MessageId,
+    restoreFiles: boolean,
+    overrides: RollbackConfirmationOverrides,
+  ) => {
+    void onRevertToTurnCount(turnCount, messageId, restoreFiles, overrides);
+  };
+  const onConfirmForceRevertStable = useStableCallback(onConfirmForceRevert);
 
   const onForkFromRun = async (input: {
     readonly sourceThreadId: ThreadId;
@@ -234,6 +256,7 @@ export function useTimelineRewind(input: TimelineRewindInput) {
   };
   const onRevertTimelineTurnStable = useStableCallback(onRevertTimelineTurn);
   return {
+    onConfirmForceRevert: onConfirmForceRevertStable,
     onConfirmRevertStable,
     onForkFromRunStable,
     onRevertTimelineTurnStable,

@@ -173,7 +173,9 @@ function steps(
   );
   switch (located.cause) {
     case "offline":
-      return [resolve(msg("Connect this device to the internet. KingsCode reconnects on its own."))];
+      return [
+        resolve(msg("Connect this device to the internet. KingsCode reconnects on its own.")),
+      ];
     case "session_pending":
       return [
         resolve(msg("Wait a moment. KingsCode retries on its own.")),
@@ -217,10 +219,14 @@ function steps(
     case "not_linked":
       return [
         resolve(
-          msg("Check that this device is signed in to the same KingsCode Connect account as the host."),
+          msg(
+            "Check that this device is signed in to the same KingsCode Connect account as the host.",
+          ),
         ),
         resolve(
-          msg("On {host}, open Settings > Sharing & access and turn KingsCode Connect on.", { host }),
+          msg("On {host}, open Settings > Sharing & access and turn KingsCode Connect on.", {
+            host,
+          }),
         ),
       ];
     case "tunnel_pending":
@@ -233,7 +239,9 @@ function steps(
     case "tunnel_not_enabled":
       return [
         resolve(
-          msg("On {host}, open Settings > Sharing & access and turn KingsCode Connect on.", { host }),
+          msg("On {host}, open Settings > Sharing & access and turn KingsCode Connect on.", {
+            host,
+          }),
         ),
       ];
     case "released":
@@ -274,7 +282,9 @@ function steps(
         ? [resolve(msg("Sign out of KingsCode Connect and sign in again."))]
         : [
             resolve(msg("Check this device's internet connection.")),
-            resolve(msg("A VPN, firewall, or ad blocker on this device can block KingsCode Connect.")),
+            resolve(
+              msg("A VPN, firewall, or ad blocker on this device can block KingsCode Connect."),
+            ),
           ];
     case "tunnel":
       return failure?.reason === "network" ||

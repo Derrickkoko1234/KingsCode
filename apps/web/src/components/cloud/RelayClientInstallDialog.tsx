@@ -73,7 +73,9 @@ export function RelayClientInstallDialog() {
           </DialogTitle>
           <DialogDescription>
             {isInstalling
-              ? gt("KingsCode is preparing this environment for secure access through KingsCode Connect.")
+              ? gt(
+                  "KingsCode is preparing this environment for secure access through KingsCode Connect.",
+                )
               : gt(
                   "KingsCode needs the relay client to make this environment available through KingsCode Connect.",
                 )}

@@ -6,11 +6,7 @@ import {
   squashAtomCommandFailure,
   type AtomCommandResult,
 } from "@t3tools/client-runtime/state/runtime";
-import type {
-  EnvironmentId,
-  ProviderInstanceId,
-  ServerProvider,
-} from "@t3tools/contracts";
+import type { EnvironmentId, ProviderInstanceId, ServerProvider } from "@t3tools/contracts";
 import { T, useGT, useMessages } from "gt-react";
 import { Trash2Icon } from "lucide-react";
 import { useRef, useState } from "react";
@@ -166,9 +162,7 @@ export function ManagedProviderInstallRow({
           {!installActive &&
           installation?.message &&
           installation.message !== installationStatusMessage ? (
-            <p className="text-muted-foreground [overflow-wrap:anywhere]">
-              {installation.message}
-            </p>
+            <p className="text-muted-foreground [overflow-wrap:anywhere]">{installation.message}</p>
           ) : null}
           <div className="grid min-h-7 grid-cols-[1.75rem_minmax(0,1fr)] gap-2">
             <div className="col-start-2 row-start-1 grid">
@@ -197,8 +191,7 @@ export function ManagedProviderInstallRow({
                   }
                 >
                   {installation?.installedVersion
-                    ? installation.version &&
-                      installation.version !== installation.installedVersion
+                    ? installation.version && installation.version !== installation.installedVersion
                       ? gt("Update")
                       : gt("Reinstall")
                     : installation?.phase === "failed" || installation?.phase === "cancelled"

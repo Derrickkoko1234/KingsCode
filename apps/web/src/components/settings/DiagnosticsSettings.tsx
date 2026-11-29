@@ -56,6 +56,8 @@ import { useAtomCommand } from "../../state/use-atom-command";
 import { useSettingsScope } from "./SettingsScopeContext";
 import { TelemetryExportSettings } from "./TelemetryExportSettings";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
+import { isKingsCodeDaemonActive } from "../../client/daemonBootstrap";
+import { KINGSCODE_SUPPORTS } from "../../kingsCodeFeatures";
 
 const NUMBER_FORMAT = new Intl.NumberFormat();
 
@@ -744,6 +746,13 @@ function DiagnosticsRefreshButton({
 
 export function DiagnosticsSettingsPanel() {
   const { environment } = useSettingsScope();
+  if (!KINGSCODE_SUPPORTS.advancedDiagnostics && isKingsCodeDaemonActive()) {
+    return (
+      <SettingsPageContainer width="expanded" className="gap-10">
+        <EnvironmentHealthPanel />
+      </SettingsPageContainer>
+    );
+  }
   // Signals and pending UI state belong to one environment, so a scope switch starts fresh.
   return <DiagnosticsSettingsBody key={environment?.environmentId ?? ""} />;
 }

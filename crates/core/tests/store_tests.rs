@@ -572,7 +572,10 @@ async fn blob_atomic_store_range_read_bind_and_delete() {
         "bind_blob_to_thread",
     );
     assert_eq!(bound.thread_id.as_deref(), Some(thread.id.as_str()));
-    assert_eq!(bound.storage_relpath, format!("{}/upload_1.blob", thread.id));
+    assert_eq!(
+        bound.storage_relpath,
+        format!("{}/upload_1.blob", thread.id)
+    );
     assert!(!unbound_path.exists());
     let bound_path = ok_or_panic(store.blob_abs_path(&bound), "bound_path");
     assert!(bound_path.exists());
@@ -646,7 +649,10 @@ async fn append_durable_event_spills_large_tool_payloads_to_blobs() {
     );
     match &started.event {
         DurableEvent::ToolCallStarted { raw_input, .. } => {
-            assert_eq!(raw_input.get("truncated").and_then(|v| v.as_bool()), Some(true));
+            assert_eq!(
+                raw_input.get("truncated").and_then(|v| v.as_bool()),
+                Some(true)
+            );
             let blob_id = match raw_input.get("blobId").and_then(|v| v.as_str()) {
                 Some(id) => id,
                 None => panic!("expected spilled input blobId"),
@@ -772,13 +778,25 @@ async fn delete_thread_and_remove_project_clean_up_blob_rows_and_files() {
 
     let rec_a = ok_or_panic(
         store
-            .store_blob_with_id("blob_a", Some(&thread_a.id), "tool_output", "text/plain", b"aaa")
+            .store_blob_with_id(
+                "blob_a",
+                Some(&thread_a.id),
+                "tool_output",
+                "text/plain",
+                b"aaa",
+            )
             .await,
         "store blob a",
     );
     let rec_b = ok_or_panic(
         store
-            .store_blob_with_id("blob_b", Some(&thread_b.id), "tool_output", "text/plain", b"bbb")
+            .store_blob_with_id(
+                "blob_b",
+                Some(&thread_b.id),
+                "tool_output",
+                "text/plain",
+                b"bbb",
+            )
             .await,
         "store blob b",
     );
@@ -786,11 +804,17 @@ async fn delete_thread_and_remove_project_clean_up_blob_rows_and_files() {
     let path_b = ok_or_panic(store.blob_abs_path(&rec_b), "path b");
     assert!(path_a.exists() && path_b.exists());
 
-    assert!(ok_or_panic(store.delete_thread(&thread_a.id).await, "delete thread a"));
+    assert!(ok_or_panic(
+        store.delete_thread(&thread_a.id).await,
+        "delete thread a"
+    ));
     assert!(!path_a.exists());
     assert!(store.get_blob("blob_a").await.is_err());
 
-    assert!(ok_or_panic(store.remove_project(&proj_b.id).await, "remove proj b"));
+    assert!(ok_or_panic(
+        store.remove_project(&proj_b.id).await,
+        "remove proj b"
+    ));
     assert!(!path_b.exists());
     assert!(store.get_blob("blob_b").await.is_err());
 
@@ -825,7 +849,8 @@ async fn reconcile_sweeps_expired_unbound_and_orphaned_blob_files() {
         "store expired",
     );
     let expired_path = ok_or_panic(store.blob_abs_path(&expired_rec), "expired_path");
-    let far_future_ms = expired_rec.created_at_ms + kingscode_core::DEFAULT_UNBOUND_BLOB_MAX_AGE_MS + 10_000;
+    let far_future_ms =
+        expired_rec.created_at_ms + kingscode_core::DEFAULT_UNBOUND_BLOB_MAX_AGE_MS + 10_000;
 
     let report = ok_or_panic(reconcile_on_startup(&store).await, "reconcile_on_startup");
     // Startup removes stray.blob and .tmp-stale while preserving unexpired recent/old uploads.
@@ -838,7 +863,11 @@ async fn reconcile_sweeps_expired_unbound_and_orphaned_blob_files() {
     // Simulate age-out GC > 24h later.
     let expired_swept = ok_or_panic(
         store
-            .gc_orphaned_blobs(far_future_ms, kingscode_core::DEFAULT_UNBOUND_BLOB_MAX_AGE_MS, true)
+            .gc_orphaned_blobs(
+                far_future_ms,
+                kingscode_core::DEFAULT_UNBOUND_BLOB_MAX_AGE_MS,
+                true,
+            )
             .await,
         "age gc",
     );
@@ -1179,7 +1208,10 @@ async fn approval_rules_crud_scopes_and_upserts() {
             .await,
         "upsert project rule",
     );
-    assert_eq!(project_rule.project_id.as_deref(), Some(project.id.as_str()));
+    assert_eq!(
+        project_rule.project_id.as_deref(),
+        Some(project.id.as_str())
+    );
     assert_eq!(project_rule.tool_kind, "execute");
     assert_eq!(project_rule.pattern, "npm test");
     assert_eq!(project_rule.decision, ApprovalRuleDecision::Allow);
@@ -1303,7 +1335,10 @@ async fn checkpoints_supersede_and_rollback_state_round_trip() {
 
     let mut turns = Vec::new();
     for _ in 0..3 {
-        turns.push(ok_or_panic(store.create_turn(&thread.id).await, "create_turn"));
+        turns.push(ok_or_panic(
+            store.create_turn(&thread.id).await,
+            "create_turn",
+        ));
     }
     let Some(first) = turns.first() else {
         panic!("expected turns");
@@ -1420,7 +1455,10 @@ async fn checkpoints_supersede_and_rollback_state_round_trip() {
         ),
         (None, false)
     );
-    match store.set_thread_rollback_state("missing", None, false).await {
+    match store
+        .set_thread_rollback_state("missing", None, false)
+        .await
+    {
         Err(CoreError::NotFound(_)) => {}
         other => panic!("expected NotFound, got {other:?}"),
     }
@@ -1474,7 +1512,9 @@ async fn queued_messages_keep_provider_text_and_context() {
                 &thread.id,
                 NewQueuedMessage {
                     text: "fix the comments".to_string(),
-                    provider_text: Some("fix the comments\n\nsrc/main.rs:4 rename this".to_string()),
+                    provider_text: Some(
+                        "fix the comments\n\nsrc/main.rs:4 rename this".to_string(),
+                    ),
                     context_json: Some(context.clone()),
                     ..NewQueuedMessage::default()
                 },
@@ -1507,7 +1547,10 @@ async fn queued_messages_keep_provider_text_and_context() {
         panic!("expected edited message");
     };
     assert_eq!(after_edit.text, "updated");
-    assert_eq!(after_edit.provider_text.as_deref(), Some("updated for agent"));
+    assert_eq!(
+        after_edit.provider_text.as_deref(),
+        Some("updated for agent")
+    );
     assert_eq!(after_edit.context_json.as_ref(), Some(&edited_context));
 
     let cleared = ok_or_panic(
@@ -1575,4 +1618,389 @@ async fn reconcile_removes_rollback_trash_older_than_seven_days() {
     assert_eq!(report.removed_trash_dirs, 1);
     assert!(!old.exists());
     assert!(fresh.join("file.txt").exists());
+}
+
+#[tokio::test]
+async fn project_trust_claude_settings_defaults_false_and_updates() {
+    use kingscode_protocol::ProjectUpdateParams;
+
+    let data_dir = ok_or_panic(tempfile::tempdir(), "tempdir");
+    let proj_dir = ok_or_panic(tempfile::tempdir(), "proj tempdir");
+    let (store, project) = store_with_project(&data_dir, &proj_dir).await;
+    assert!(!project.trust_claude_settings);
+
+    let mut global_rx = store.subscribe_global_threads();
+    let updated = ok_or_panic(
+        store
+            .update_project(ProjectUpdateParams {
+                project_id: project.id.clone(),
+                name: None,
+                setup_script: None,
+                trust_claude_settings: Some(true),
+            })
+            .await,
+        "update_project trust true",
+    );
+    assert!(updated.trust_claude_settings);
+
+    let reloaded = ok_or_panic(store.get_project(&project.id).await, "get_project");
+    assert!(reloaded.trust_claude_settings);
+
+    let event = ok_or_panic(global_rx.try_recv(), "ProjectUpdated event");
+    match event.event {
+        DurableEvent::ProjectUpdated { project: ev_proj } => {
+            assert_eq!(ev_proj.id, project.id);
+            assert!(ev_proj.trust_claude_settings);
+        }
+        other => panic!("expected ProjectUpdated, got {other:?}"),
+    }
+
+    // Omitting trust_claude_settings preserves the saved value.
+    let renamed = ok_or_panic(
+        store
+            .update_project(ProjectUpdateParams {
+                project_id: project.id.clone(),
+                name: Some("Renamed".to_string()),
+                setup_script: None,
+                trust_claude_settings: None,
+            })
+            .await,
+        "update_project name only",
+    );
+    assert_eq!(renamed.name, "Renamed");
+    assert!(renamed.trust_claude_settings);
+}
+
+#[tokio::test]
+async fn search_thread_messages_matches_snippets_filters_and_short_queries() {
+    use kingscode_protocol::ThreadSearchMessagesParams;
+
+    let data_dir = ok_or_panic(tempfile::tempdir(), "tempdir");
+    let proj_a_dir = ok_or_panic(tempfile::tempdir(), "proj a tempdir");
+    let proj_b_dir = ok_or_panic(tempfile::tempdir(), "proj b tempdir");
+    let (store, proj_a) = store_with_project(&data_dir, &proj_a_dir).await;
+    let proj_b = ok_or_panic(
+        store
+            .add_project(ProjectAddParams {
+                id: None,
+                root_path: proj_b_dir.path().to_string_lossy().into_owned(),
+                name: Some("ProjectB".to_string()),
+                setup_script: None,
+            })
+            .await,
+        "add proj b",
+    );
+
+    let thread_a1 = ok_or_panic(
+        store
+            .create_thread(
+                ThreadCreateParams {
+                    id: None,
+                    project_id: proj_a.id.clone(),
+                    title: Some("Alpha debugging".to_string()),
+                    provider: None,
+                    provider_agent_id: None,
+                    model: None,
+                    workspace_mode: None,
+                    branch: None,
+                    base_ref: None,
+                    worktree_path: None,
+                    start_from_origin: None,
+                },
+                "opencode",
+            )
+            .await,
+        "create thread_a1",
+    );
+    let thread_a2_archived = ok_or_panic(
+        store
+            .create_thread(
+                ThreadCreateParams {
+                    id: None,
+                    project_id: proj_a.id.clone(),
+                    title: Some("Archived thread".to_string()),
+                    provider: None,
+                    provider_agent_id: None,
+                    model: None,
+                    workspace_mode: None,
+                    branch: None,
+                    base_ref: None,
+                    worktree_path: None,
+                    start_from_origin: None,
+                },
+                "opencode",
+            )
+            .await,
+        "create thread_a2",
+    );
+    let thread_b1 = ok_or_panic(
+        store
+            .create_thread(
+                ThreadCreateParams {
+                    id: None,
+                    project_id: proj_b.id.clone(),
+                    title: Some("Beta title match".to_string()),
+                    provider: None,
+                    provider_agent_id: None,
+                    model: None,
+                    workspace_mode: None,
+                    branch: None,
+                    base_ref: None,
+                    worktree_path: None,
+                    start_from_origin: None,
+                },
+                "opencode",
+            )
+            .await,
+        "create thread_b1",
+    );
+
+    let turn_a1 = ok_or_panic(store.create_turn(&thread_a1.id).await, "turn_a1");
+    let turn_a2 = ok_or_panic(store.create_turn(&thread_a2_archived.id).await, "turn_a2");
+    let turn_b1 = ok_or_panic(store.create_turn(&thread_b1.id).await, "turn_b1");
+
+    // Long UTF-8 message > 240 chars to verify safe snippet windowing.
+    let prefix = "é".repeat(160);
+    let suffix = "🚀".repeat(160);
+    let long_user_text = format!("{prefix} SearchToken needle in haystack {suffix}");
+
+    ok_or_panic(
+        store
+            .append_durable_event(
+                &thread_a1.id,
+                Some(&turn_a1.id),
+                DurableEvent::UserMessage {
+                    thread_id: thread_a1.id.clone(),
+                    turn_id: turn_a1.id.clone(),
+                    message_id: "user-msg-1".to_string(),
+                    text: long_user_text,
+                    attachments: Vec::new(),
+                    context_json: None,
+                },
+            )
+            .await,
+        "append user message",
+    );
+    ok_or_panic(
+        store
+            .append_durable_event(
+                &thread_a1.id,
+                Some(&turn_a1.id),
+                DurableEvent::MessageCompleted {
+                    thread_id: thread_a1.id.clone(),
+                    turn_id: turn_a1.id.clone(),
+                    message_id: "asst-msg-1".to_string(),
+                    content_index: 0,
+                    text: "Found searchtoken twice: SEARCHTOKEN.".to_string(),
+                },
+            )
+            .await,
+        "append assistant message",
+    );
+    ok_or_panic(
+        store
+            .append_durable_event(
+                &thread_a2_archived.id,
+                Some(&turn_a2.id),
+                DurableEvent::UserMessage {
+                    thread_id: thread_a2_archived.id.clone(),
+                    turn_id: turn_a2.id.clone(),
+                    message_id: "arch-msg-1".to_string(),
+                    text: "searchtoken in archived thread".to_string(),
+                    attachments: Vec::new(),
+                    context_json: None,
+                },
+            )
+            .await,
+        "append archived message",
+    );
+    ok_or_panic(
+        store.archive_thread(&thread_a2_archived.id, true).await,
+        "archive thread_a2",
+    );
+    ok_or_panic(
+        store
+            .append_durable_event(
+                &thread_b1.id,
+                Some(&turn_b1.id),
+                DurableEvent::MessageCompleted {
+                    thread_id: thread_b1.id.clone(),
+                    turn_id: turn_b1.id.clone(),
+                    message_id: "b-msg-1".to_string(),
+                    content_index: 0,
+                    text: "Project B searchtoken match".to_string(),
+                },
+            )
+            .await,
+        "append b message",
+    );
+
+    // Queries under 2 characters return empty immediately.
+    let short = ok_or_panic(
+        store
+            .search_thread_messages(&ThreadSearchMessagesParams {
+                query: " a ".to_string(),
+                project_ids: None,
+                limit: None,
+                titles_only: None,
+            })
+            .await,
+        "short query",
+    );
+    assert!(short.matches.is_empty());
+    assert!(short.threads.is_empty());
+
+    // Case-insensitive search across user_message and message_completed, ignoring archived.
+    let all = ok_or_panic(
+        store
+            .search_thread_messages(&ThreadSearchMessagesParams {
+                query: "searchtoken".to_string(),
+                project_ids: None,
+                limit: None,
+                titles_only: None,
+            })
+            .await,
+        "search all",
+    );
+    assert_eq!(all.matches.len(), 3);
+    assert!(
+        !all.matches
+            .iter()
+            .any(|m| m.thread_id == thread_a2_archived.id)
+    );
+    let Some(top) = all.matches.first() else {
+        panic!("expected top match");
+    };
+    assert_eq!(top.source, "assistant");
+    assert_eq!(top.message_id.as_deref(), Some("asst-msg-1"));
+    assert_eq!(top.hits, 2);
+
+    let Some(user_match) = all
+        .matches
+        .iter()
+        .find(|m| m.message_id.as_deref() == Some("user-msg-1"))
+    else {
+        panic!("expected user message match");
+    };
+    assert_eq!(user_match.source, "user");
+    assert!(user_match.snippet.chars().count() <= 240);
+    assert!(user_match.snippet.contains("SearchToken"));
+    assert!(user_match.snippet.starts_with('…'));
+    assert!(user_match.snippet.ends_with('…'));
+
+    // Project filter restricts matches and threads.
+    let filtered = ok_or_panic(
+        store
+            .search_thread_messages(&ThreadSearchMessagesParams {
+                query: "searchtoken".to_string(),
+                project_ids: Some(vec![proj_b.id.clone()]),
+                limit: None,
+                titles_only: None,
+            })
+            .await,
+        "search proj_b",
+    );
+    assert_eq!(filtered.matches.len(), 1);
+    assert_eq!(filtered.threads.len(), 1);
+    assert_eq!(
+        filtered.threads.first().map(|t| t.id.as_str()),
+        Some(thread_b1.id.as_str())
+    );
+
+    // Empty project_ids returns empty.
+    let empty_filter = ok_or_panic(
+        store
+            .search_thread_messages(&ThreadSearchMessagesParams {
+                query: "searchtoken".to_string(),
+                project_ids: Some(Vec::new()),
+                limit: None,
+                titles_only: None,
+            })
+            .await,
+        "search empty filter",
+    );
+    assert!(empty_filter.matches.is_empty());
+
+    // titles_only searches only thread titles.
+    let titles = ok_or_panic(
+        store
+            .search_thread_messages(&ThreadSearchMessagesParams {
+                query: "beta title".to_string(),
+                project_ids: None,
+                limit: None,
+                titles_only: Some(true),
+            })
+            .await,
+        "search titles_only",
+    );
+    assert_eq!(titles.matches.len(), 1);
+    let Some(title_match) = titles.matches.first() else {
+        panic!("expected title match");
+    };
+    assert_eq!(title_match.thread_id, thread_b1.id);
+    assert_eq!(title_match.message_id, None);
+    assert_eq!(title_match.snippet, "Beta title match");
+}
+
+#[tokio::test]
+async fn keybindings_round_trip_in_settings() {
+    let data_dir = ok_or_panic(tempfile::tempdir(), "tempdir");
+    let db = ok_or_panic(CoreDb::open(data_dir.path()).await, "CoreDb::open");
+    let store = CoreStore::new(db.clone());
+
+    let initial = ok_or_panic(store.get_keybindings().await, "get_keybindings initial");
+    assert!(initial.is_empty());
+
+    let rules = vec![
+        serde_json::json!({ "key": "mod+k", "command": "commandPalette.toggle" }),
+        serde_json::json!({ "key": "mod+shift+f", "command": "thread.search" }),
+    ];
+    let saved = ok_or_panic(store.set_keybindings(&rules).await, "set_keybindings");
+    assert_eq!(saved, rules);
+
+    let loaded = ok_or_panic(store.get_keybindings().await, "get_keybindings");
+    assert_eq!(loaded, rules);
+
+    db.close().await;
+}
+
+#[tokio::test]
+async fn ensure_scratch_project_creates_dir_and_is_idempotent() {
+    let data_dir = ok_or_panic(tempfile::tempdir(), "tempdir");
+    let db = ok_or_panic(CoreDb::open(data_dir.path()).await, "CoreDb::open");
+    let store = CoreStore::new(db.clone());
+
+    let scratch_root = data_dir.path().join("scratch");
+    assert!(!scratch_root.exists());
+
+    let first = ok_or_panic(
+        store.ensure_scratch_project(&scratch_root).await,
+        "ensure_scratch_project first",
+    );
+    assert!(scratch_root.is_dir());
+    assert_eq!(first.name, "Scratch");
+    assert_eq!(first.default_branch, "main");
+    assert_eq!(first.setup_script, None);
+    assert!(!first.trust_claude_settings);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = ok_or_panic(std::fs::metadata(&scratch_root), "scratch meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700);
+    }
+
+    let second = ok_or_panic(
+        store.ensure_scratch_project(&scratch_root).await,
+        "ensure_scratch_project second",
+    );
+    assert_eq!(second, first);
+
+    let projects = ok_or_panic(store.list_projects().await, "list_projects");
+    assert_eq!(projects.len(), 1);
+
+    db.close().await;
 }

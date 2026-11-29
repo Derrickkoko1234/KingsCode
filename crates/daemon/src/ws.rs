@@ -24,19 +24,20 @@ use kingscode_protocol::{
     AttachmentCreateAssetUrlResult, AttachmentCreateUploadParams, AttachmentCreateUploadResult,
     AttachmentDeleteParams, AttachmentDeleteResult, AttachmentPersistInlineParams,
     AttachmentPersistInlineResult, AttachmentRef, BlobReadParams, BlobReadResult, ClientFrame,
-    DurableEvent, PROTOCOL_VERSION, ProjectAddParams, ProjectAddResult, ProjectListResult,
-    ProjectRemoveParams, ProjectRemoveResult, ProjectUpdateParams, ProjectUpdateResult,
-    ProviderKind, RpcError, ServerFrame, SystemEnvHealthParams, SystemSettingsGetResult,
-    SystemSettingsSetParams, SystemSettingsSetResult, SystemUiSettingsGetResult,
-    SystemUiSettingsSetParams, SystemUiSettingsSetResult, ThreadArchiveParams, ThreadArchiveResult,
-    ThreadCreateParams, ThreadCreateResult, ThreadDeleteParams, ThreadDeleteResult,
-    ThreadGetParams, ThreadGetResult, ThreadListParams, ThreadListResult, ThreadRenameParams,
-    ThreadRenameResult, ThreadStatus, ThreadSubscribeParams, ThreadUnsubscribeParams,
-    ThreadUnsubscribeResult, ThreadUpdateModelParams, ThreadUpdateModelResult,
-    ThreadsSubscribeResult, TurnInterruptParams, TurnInterruptResult, TurnQueueCancelParams,
-    TurnQueueCancelResult, TurnQueueEditParams, TurnQueueReorderParams, TurnQueueResult,
-    TurnQueueStartParams, TurnRollbackParams, TurnRollbackResult, TurnSendParams, TurnSendResult,
-    TurnStatus, WorkspaceMode,
+    DurableEvent, PROTOCOL_VERSION, ProjectAddParams, ProjectAddResult, ProjectEnsureScratchResult,
+    ProjectListResult, ProjectRemoveParams, ProjectRemoveResult, ProjectUpdateParams,
+    ProjectUpdateResult, ProviderKind, RpcError, ServerFrame, SystemEnvHealthParams,
+    SystemKeybindingsGetResult, SystemKeybindingsSetParams, SystemKeybindingsSetResult,
+    SystemSettingsGetResult, SystemSettingsSetParams, SystemSettingsSetResult,
+    SystemUiSettingsGetResult, SystemUiSettingsSetParams, SystemUiSettingsSetResult,
+    ThreadArchiveParams, ThreadArchiveResult, ThreadCreateParams, ThreadCreateResult,
+    ThreadDeleteParams, ThreadDeleteResult, ThreadGetParams, ThreadGetResult, ThreadListParams,
+    ThreadListResult, ThreadRenameParams, ThreadRenameResult, ThreadSearchMessagesParams,
+    ThreadStatus, ThreadSubscribeParams, ThreadUnsubscribeParams, ThreadUnsubscribeResult,
+    ThreadUpdateModelParams, ThreadUpdateModelResult, ThreadsSubscribeResult, TurnInterruptParams,
+    TurnInterruptResult, TurnQueueCancelParams, TurnQueueCancelResult, TurnQueueEditParams,
+    TurnQueueReorderParams, TurnQueueResult, TurnQueueStartParams, TurnRollbackParams,
+    TurnRollbackResult, TurnSendParams, TurnSendResult, TurnStatus, WorkspaceMode,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -93,7 +94,7 @@ pub(crate) fn map_core_error(err: CoreError) -> RpcError {
     }
 }
 
-fn map_agent_error(err: AgentError) -> RpcError {
+pub(crate) fn map_agent_error(err: AgentError) -> RpcError {
     let code = match err {
         AgentError::Core(core_err) => return map_core_error(core_err),
         AgentError::ThreadBusy => "thread_busy",
@@ -102,7 +103,8 @@ fn map_agent_error(err: AgentError) -> RpcError {
         AgentError::ActorUnavailable
         | AgentError::InvalidState(_)
         | AgentError::SignIn(_)
-        | AgentError::Install(_) => "agent_error",
+        | AgentError::Install(_)
+        | AgentError::TextGeneration(_) => "agent_error",
     };
     RpcError {
         code: code.to_string(),
@@ -551,6 +553,24 @@ async fn dispatch_rpc(
             };
             serialize_result(SystemUiSettingsSetResult { settings: saved })
         }
+        "system.keybindings_get" => {
+            let rules = match state.store.get_keybindings().await {
+                Ok(r) => r,
+                Err(err) => return Err(map_core_error(err)),
+            };
+            serialize_result(SystemKeybindingsGetResult { rules })
+        }
+        "system.keybindings_set" => {
+            let parsed: SystemKeybindingsSetParams = match parse_params(params) {
+                Ok(p) => p,
+                Err(e) => return Err(e),
+            };
+            let rules = match state.store.set_keybindings(&parsed.rules).await {
+                Ok(r) => r,
+                Err(err) => return Err(map_core_error(err)),
+            };
+            serialize_result(SystemKeybindingsSetResult { rules })
+        }
         "project.list" => {
             let projects = match state.store.list_projects().await {
                 Ok(list) => list,
@@ -574,11 +594,36 @@ async fn dispatch_rpc(
                 Ok(p) => p,
                 Err(e) => return Err(e),
             };
+            let trust_requested = parsed.trust_claude_settings;
+            let prev_trust = if trust_requested.is_some() {
+                state
+                    .store
+                    .get_project(&parsed.project_id)
+                    .await
+                    .ok()
+                    .map(|p| p.trust_claude_settings)
+            } else {
+                None
+            };
             let project = match state.store.update_project(parsed).await {
                 Ok(p) => p,
                 Err(err) => return Err(map_core_error(err)),
             };
+            if trust_requested.is_some() && prev_trust != Some(project.trust_claude_settings) {
+                state
+                    .agent_manager
+                    .evict_project_sessions(&project.id)
+                    .await;
+            }
             serialize_result(ProjectUpdateResult { project })
+        }
+        "project.ensure_scratch" => {
+            let scratch_root = state.store.data_dir().join("scratch");
+            let project = match state.store.ensure_scratch_project(&scratch_root).await {
+                Ok(p) => p,
+                Err(err) => return Err(map_core_error(err)),
+            };
+            serialize_result(ProjectEnsureScratchResult { project })
         }
         "project.remove" => {
             let parsed: ProjectRemoveParams = match parse_params(params) {
@@ -609,6 +654,17 @@ async fn dispatch_rpc(
                 Err(err) => return Err(map_core_error(err)),
             };
             serialize_result(ThreadListResult { threads })
+        }
+        "thread.search_messages" => {
+            let parsed: ThreadSearchMessagesParams = match parse_params(params) {
+                Ok(p) => p,
+                Err(e) => return Err(e),
+            };
+            let result = match state.store.search_thread_messages(&parsed).await {
+                Ok(res) => res,
+                Err(err) => return Err(map_core_error(err)),
+            };
+            serialize_result(result)
         }
         "thread.create" => {
             let mut parsed: ThreadCreateParams = match parse_params(params) {

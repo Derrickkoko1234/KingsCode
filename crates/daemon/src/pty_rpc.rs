@@ -389,14 +389,14 @@ pub(crate) async fn dispatch_pty_rpc(
             let max_history = parsed
                 .max_history_bytes
                 .and_then(|v| usize::try_from(v).ok());
-            let handle = match state.pty_manager.observe(
-                &parsed.thread_id,
-                &parsed.terminal_id,
-                max_history,
-            ) {
-                Ok(h) => h,
-                Err(err) => return Err(map_pty_error(err)),
-            };
+            let handle =
+                match state
+                    .pty_manager
+                    .observe(&parsed.thread_id, &parsed.terminal_id, max_history)
+                {
+                    Ok(h) => h,
+                    Err(err) => return Err(map_pty_error(err)),
+                };
             let result = spawn_attach_forwarders(handle, out_tx, subs);
             serialize_result(result)
         }
@@ -415,11 +415,9 @@ pub(crate) async fn dispatch_pty_rpc(
                     .pty_manager
                     .detach(&parsed.pty_id, parsed.subscriber_id, sub.is_attached);
             } else {
-                state.pty_manager.detach(
-                    &parsed.pty_id,
-                    parsed.subscriber_id,
-                    parsed.is_attached,
-                );
+                state
+                    .pty_manager
+                    .detach(&parsed.pty_id, parsed.subscriber_id, parsed.is_attached);
             }
             Ok(json!({ "detached": true }))
         }

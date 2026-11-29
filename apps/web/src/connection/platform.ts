@@ -24,10 +24,7 @@ import { bootstrapRemoteBearerSession } from "@t3tools/client-runtime/authorizat
 import { fetchRemoteEnvironmentDescriptor } from "@t3tools/client-runtime/environment";
 import { managedRelayAccountChanges, managedRelaySessionAtom } from "@t3tools/client-runtime/relay";
 import { EnvironmentRpcRequestObserver } from "@t3tools/client-runtime/rpc";
-import {
-  getKingsCodeDaemonBootstrap,
-  isKingsCodeDaemonActive,
-} from "../client/daemonBootstrap";
+import { getKingsCodeDaemonBootstrap, isKingsCodeDaemonActive } from "../client/daemonBootstrap";
 import { KINGSCODE_ENVIRONMENT_ID } from "../client/kingsCodeAdapter";
 import {
   AuthStandardClientScopes,

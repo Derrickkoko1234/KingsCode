@@ -33,9 +33,8 @@ export async function loadTestBootstrapIfConfigured(): Promise<DaemonBootstrap |
     typeof window !== "undefined" &&
     (window.location.hostname === "127.0.0.1" || window.location.hostname === "localhost")
   ) {
-    const winOverride = (
-      window as { readonly __KINGSCODE_TEST_BOOTSTRAP_URL__?: unknown }
-    ).__KINGSCODE_TEST_BOOTSTRAP_URL__;
+    const winOverride = (window as { readonly __KINGSCODE_TEST_BOOTSTRAP_URL__?: unknown })
+      .__KINGSCODE_TEST_BOOTSTRAP_URL__;
     if (typeof winOverride === "string" && winOverride.trim().length > 0) {
       testBootstrapUrl = winOverride.trim();
     }

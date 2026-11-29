@@ -174,9 +174,12 @@ export function SavedBackendListRow({
       toastManager.add({
         type: "success",
         title: gt("MCP URL copied"),
-        description: gt("Add it to an agent, e.g. claude mcp add --transport http kingscode {url}", {
-          url,
-        }),
+        description: gt(
+          "Add it to an agent, e.g. claude mcp add --transport http kingscode {url}",
+          {
+            url,
+          },
+        ),
       });
     },
     onError: (error) => {
@@ -736,10 +739,14 @@ function ConfiguredCloudLinkRow({
                     "Sign in to make this environment available to your other devices through KingsCode Connect.",
                   )
                 : linkRevoked
-                  ? gt("This environment was removed from KingsCode Connect. Turn it on to link it again.")
+                  ? gt(
+                      "This environment was removed from KingsCode Connect. Turn it on to link it again.",
+                    )
                   : managedTunnelActive
                     ? reachability?.status === "unreachable"
-                      ? gt("KingsCode Connect is on, but other devices cannot reach this environment.")
+                      ? gt(
+                          "KingsCode Connect is on, but other devices cannot reach this environment.",
+                        )
                       : reachability?.status === "reachable"
                         ? gt(
                             "This environment is available to your other devices through KingsCode Connect.",
@@ -791,7 +798,9 @@ function ConfiguredCloudLinkRow({
           description={
             signedOut
               ? gt("Sign in to send activity to mobile notifications and Live Activities.")
-              : gt("Send activity to mobile notifications and Live Activities without KingsCode Connect.")
+              : gt(
+                  "Send activity to mobile notifications and Live Activities without KingsCode Connect.",
+                )
           }
           managed={connectDenial}
           control={

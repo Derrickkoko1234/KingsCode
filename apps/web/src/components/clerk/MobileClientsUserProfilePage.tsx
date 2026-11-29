@@ -107,8 +107,8 @@ function EmptyMobileClients() {
         </EmptyTitle>
         <EmptyDescription>
           <T>
-            Install KingsCode on your phone and sign in to KingsCode Connect to get push notifications and
-            Live Activities.
+            Install KingsCode on your phone and sign in to KingsCode Connect to get push
+            notifications and Live Activities.
           </T>
         </EmptyDescription>
       </EmptyHeader>

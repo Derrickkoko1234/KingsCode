@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use kingscode_agents::text_generation::{CommitStyle, commit_message_prompt};
 use kingscode_git::diff::{self, GitStatusSummary};
 use kingscode_git::worktree::{self, SetupSnapshotUpdate};
 use kingscode_git::{GitError, workspace_fs};
@@ -36,7 +37,7 @@ use tracing::warn;
 use uuid::Uuid;
 
 use crate::DaemonState;
-use crate::ws::{ConnectionSubscriptions, WsOutbound};
+use crate::ws::{ConnectionSubscriptions, WsOutbound, map_agent_error};
 
 fn parse_params<T: DeserializeOwned>(params: Value) -> Result<T, RpcError> {
     match serde_json::from_value(params) {
@@ -148,6 +149,131 @@ pub(crate) async fn authorize_cwd(
         code: "outside_root".to_string(),
         message: format!("'{cwd}' is not inside a registered project or worktree"),
     })
+}
+
+/// Writes the commit message with the chosen text generation agent when a commit is requested
+/// without one, as T3 Code does. `Ok(None)` when a message was given, no commit was asked for,
+/// or there is nothing to commit (the action then reports that itself).
+async fn generate_missing_commit_message(
+    state: &Arc<DaemonState>,
+    params: &GitRunStackedActionParams,
+) -> Result<Option<String>, RpcError> {
+    let wants_commit = matches!(params.action.as_str(), "commit" | "commit_push");
+    let has_message = params
+        .commit_message
+        .as_deref()
+        .is_some_and(|message| !message.trim().is_empty());
+    if !wants_commit || has_message {
+        return Ok(None);
+    }
+    let cwd = Path::new(&params.cwd);
+    let context =
+        match diff::prepare_commit_context(&state.git_runner, cwd, params.file_paths.as_deref())
+            .await
+        {
+            Ok(Some(context)) => context,
+            Ok(None) => return Ok(None),
+            Err(err) => return Err(map_git_error(err)),
+        };
+    let Some(agent_id) = params
+        .text_generation_agent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    else {
+        return Err(RpcError {
+            code: "invalid_params".to_string(),
+            message: "No provider is available to write the commit message. Type a message, or choose a text generation model in Settings.".to_string(),
+        });
+    };
+    let style = commit_style_for(state, params, agent_id).await;
+    let prompt = commit_message_prompt(
+        context.branch.as_deref(),
+        &context.staged_summary,
+        &context.staged_patch,
+        &style,
+    );
+    match state
+        .agent_manager
+        .generate_commit_message(
+            agent_id,
+            params.text_generation_model.as_deref(),
+            cwd,
+            &prompt,
+            &style,
+        )
+        .await
+    {
+        Ok(message) => Ok(Some(message.to_git_message())),
+        Err(err) => Err(map_agent_error(err)),
+    }
+}
+
+/// Largest `AGENTS.md` or `CLAUDE.md` passed to the model as style examples, as in T3 Code.
+const MAX_REPOSITORY_INSTRUCTIONS_BYTES: u64 = 20_000;
+
+/// The Source Control writing style for a generated commit message. Repository conventions,
+/// the default, read recent subjects and the repository's agent instructions, with `CLAUDE.md`
+/// only when a Claude agent writes the message.
+async fn commit_style_for(
+    state: &Arc<DaemonState>,
+    params: &GitRunStackedActionParams,
+    agent_id: &str,
+) -> CommitStyle {
+    let mode = match params.commit_style.as_ref() {
+        Some(style) => style.mode.as_str(),
+        None => "repo_conventions",
+    };
+    match mode {
+        "conventional_commits" => return CommitStyle::conventional_commits(),
+        "custom" => {
+            let instructions = match params.commit_style.as_ref() {
+                Some(style) => style.custom_instructions.as_deref(),
+                None => None,
+            };
+            return CommitStyle::custom(match instructions {
+                Some(text) => text,
+                None => "",
+            });
+        }
+        _ => {}
+    }
+    let cwd = Path::new(&params.cwd);
+    let env_map = state.env_resolver.current_env();
+    // A repository without commits has no subjects to learn from; that is not an error here.
+    let subjects = match diff::recent_commit_subjects(&state.git_runner, cwd, &env_map).await {
+        Ok(subjects) => subjects,
+        Err(_) => Vec::new(),
+    };
+    let agents_md = read_repository_instructions(cwd, "AGENTS.md");
+    let claude_md = if state.agent_manager.is_claude_agent(agent_id).await {
+        read_repository_instructions(cwd, "CLAUDE.md")
+    } else {
+        String::new()
+    };
+    CommitStyle::repo_conventions(&subjects, &agents_md, &claude_md)
+}
+
+/// The trimmed text of `file_name` in `root`, or an empty string when it is missing, too large,
+/// not a regular file, or resolves (through a symlink) outside `root`.
+fn read_repository_instructions(root: &Path, file_name: &str) -> String {
+    let (Ok(root), Ok(path)) = (
+        std::fs::canonicalize(root),
+        std::fs::canonicalize(root.join(file_name)),
+    ) else {
+        return String::new();
+    };
+    if !path.starts_with(&root) || path == root {
+        return String::new();
+    }
+    match std::fs::metadata(&path) {
+        Ok(meta) if meta.is_file() && meta.len() <= MAX_REPOSITORY_INSTRUCTIONS_BYTES => {}
+        _ => return String::new(),
+    }
+    match std::fs::read_to_string(&path) {
+        Ok(text) => text.trim().to_string(),
+        Err(_) => String::new(),
+    }
 }
 
 pub(crate) fn map_git_error(err: GitError) -> RpcError {
@@ -1020,13 +1146,21 @@ pub(crate) async fn dispatch_workspace_or_git_rpc(
                 Ok(p) => p,
                 Err(e) => return Err(e),
             };
+            let generated_message = match generate_missing_commit_message(state, &parsed).await {
+                Ok(message) => message,
+                Err(err) => return Err(err),
+            };
+            let commit_message = match generated_message {
+                Some(ref message) => Some(message.as_str()),
+                None => parsed.commit_message.as_deref(),
+            };
             let env_map = state.env_resolver.current_env();
             let outcome = match diff::run_stacked_action(
                 &state.git_runner,
                 Path::new(&parsed.cwd),
                 &env_map,
                 &parsed.action,
-                parsed.commit_message.as_deref(),
+                commit_message,
                 parsed.feature_branch == Some(true),
                 parsed.file_paths.as_deref(),
             )
@@ -1268,4 +1402,44 @@ async fn turn_diff(state: &Arc<DaemonState>, params: GitTurnDiffParams) -> Resul
         truncated,
         ..empty
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repository_instructions_stay_inside_the_repository() {
+        let (Ok(repo), Ok(outside)) = (tempfile::tempdir(), tempfile::tempdir()) else {
+            panic!("temp dirs");
+        };
+        let write = |path: &Path, text: &str| {
+            if let Err(err) = std::fs::write(path, text) {
+                panic!("write {}: {err}", path.display());
+            }
+        };
+        write(&repo.path().join("AGENTS.md"), "  Use short subjects.\n");
+        assert_eq!(
+            read_repository_instructions(repo.path(), "AGENTS.md"),
+            "Use short subjects."
+        );
+        assert_eq!(read_repository_instructions(repo.path(), "CLAUDE.md"), "");
+
+        let too_large = "x".repeat(MAX_REPOSITORY_INSTRUCTIONS_BYTES as usize + 1);
+        write(&repo.path().join("CLAUDE.md"), &too_large);
+        assert_eq!(read_repository_instructions(repo.path(), "CLAUDE.md"), "");
+
+        #[cfg(unix)]
+        {
+            let secret = outside.path().join("secret.md");
+            write(&secret, "secret");
+            if let Err(err) = std::fs::remove_file(repo.path().join("CLAUDE.md")) {
+                panic!("remove: {err}");
+            }
+            if let Err(err) = std::os::unix::fs::symlink(&secret, repo.path().join("CLAUDE.md")) {
+                panic!("symlink: {err}");
+            }
+            assert_eq!(read_repository_instructions(repo.path(), "CLAUDE.md"), "");
+        }
+    }
 }

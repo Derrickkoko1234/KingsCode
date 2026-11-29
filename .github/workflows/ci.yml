@@ -1,0 +1,76 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  SQLX_OFFLINE: "true"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Verify (macOS)
+    runs-on: macos-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install JS dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Verify protocol TypeScript bindings drift
+        run: pnpm protocol:check
+
+      - name: Cargo check workspace
+        run: SQLX_OFFLINE=true cargo check --workspace
+
+      - name: Cargo clippy workspace
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Cargo test workspace
+        run: cargo test --workspace
+
+      - name: Build web frontend
+        run: pnpm build:web
+
+      - name: Run contracts unit tests
+        run: pnpm --filter @t3tools/contracts exec vp test run --dir . src/orchestrationV2.test.ts
+
+      - name: Run client-runtime unit tests
+        run: pnpm --filter @t3tools/client-runtime exec vp test run src/state/threadRequests.test.ts src/state/threadRequestsApproval.test.ts
+
+      - name: Run web unit tests
+        run: pnpm --filter @kingscode/web exec vp test run --project unit src/client/kingsCodeAdapter.test.ts src/client/kingsCodeUnsupported.test.ts src/kingsCodeFeatures.test.ts src/client/rollbackConfirmation.test.ts src/components/settings/ApprovalRulesPanel.test.tsx src/components/settings/settingsSearch.test.ts
+
+      - name: Install Playwright Chromium
+        run: pnpm --filter @kingscode/web exec playwright install chromium
+
+      - name: Run Playwright E2E smoke suite
+        run: pnpm test:e2e

@@ -8,6 +8,7 @@ mod login;
 pub mod manager;
 pub mod probe;
 pub mod process;
+pub mod text_generation;
 
 use std::future::Future;
 use std::path::PathBuf;
@@ -45,6 +46,9 @@ pub enum AgentError {
     /// A managed agent install or removal failure, worded for the user.
     #[error("{0}")]
     Install(String),
+    /// A provider could not write requested text (such as a commit message), worded for the user.
+    #[error("{0}")]
+    TextGeneration(String),
 }
 
 /// What a pre-turn checkpoint captured (or why it did not, via `status` and `warning`).

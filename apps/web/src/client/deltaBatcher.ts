@@ -131,8 +131,7 @@ export class DeltaBatcher {
       return delta;
     }
     const maxBytes = this.maxMessageBytes;
-    const raw =
-      delta.kind === "tool_output_delta" ? delta.chunk : delta.text;
+    const raw = delta.kind === "tool_output_delta" ? delta.chunk : delta.text;
     const encoded = UTF8_ENCODER.encode(raw).slice(0, maxBytes);
     const clipped = new TextDecoder().decode(encoded);
     if (delta.kind === "tool_output_delta") {

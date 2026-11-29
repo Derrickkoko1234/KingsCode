@@ -4,6 +4,7 @@ use std::fmt::Debug;
 use std::time::Duration;
 
 use kingscode_agents::AgentManager;
+use kingscode_agents::text_generation::{CommitStyle, commit_message_prompt};
 use kingscode_core::queue::NewQueuedMessage;
 use kingscode_core::{CoreDb, CoreStore, ThreadBroadcastItem};
 use kingscode_env::EnvResolver;
@@ -1354,5 +1355,45 @@ async fn queue_drains_on_completion_pauses_on_interrupt_and_steers() {
     let drained = ok_or_panic(store.list_queued_messages(&thread.id).await, "list drained");
     assert!(drained.is_empty());
 
+    manager.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn acp_agent_writes_a_commit_message_from_the_staged_changes() {
+    let (_data_dir, proj_dir, _store, manager) = setup_manager().await;
+    let message = ok_or_panic(
+        manager
+            .generate_commit_message(
+                "opencode",
+                None,
+                proj_dir.path(),
+                &commit_message_prompt(
+                    Some("main"),
+                    "A\thello.txt",
+                    "+hello",
+                    &CommitStyle::default(),
+                ),
+                &CommitStyle::default(),
+            )
+            .await,
+        "generate commit message",
+    );
+    assert_eq!(
+        message.to_git_message(),
+        "Add greeting file\n\n- adds hello.txt"
+    );
+
+    let unknown = manager
+        .generate_commit_message(
+            "missing",
+            None,
+            proj_dir.path(),
+            "",
+            &CommitStyle::default(),
+        )
+        .await;
+    assert!(unknown.is_err(), "unknown agents must fail: {unknown:?}");
+    assert!(!manager.is_claude_agent("opencode").await);
+    assert!(!manager.is_claude_agent("missing").await);
     manager.shutdown_all().await;
 }

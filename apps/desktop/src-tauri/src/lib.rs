@@ -14,8 +14,9 @@ use kingscode_daemon::{DaemonConfig, DaemonHandle};
 use kingscode_protocol::DaemonBootstrap;
 use serde::{Deserialize, Serialize};
 use tauri::webview::NewWindowResponse;
-use tauri::{Manager, RunEvent, WebviewUrl, WebviewWindowBuilder};
+use tauri::{Emitter, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_opener::OpenerExt;
+use tauri_plugin_updater::UpdaterExt;
 
 #[cfg(target_os = "macos")]
 use tauri::{
@@ -208,6 +209,453 @@ fn vcs_list_refs(
     )
 }
 
+const UPDATE_STATE_EVENT: &str = "kingscode://update-state";
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct DesktopUpdateReleaseNote {
+    version: String,
+    items: Vec<String>,
+    total_items: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DesktopUpdateState {
+    enabled: bool,
+    status: &'static str,
+    channel: &'static str,
+    current_version: String,
+    host_arch: &'static str,
+    app_arch: &'static str,
+    running_under_arm64_translation: bool,
+    available_version: Option<String>,
+    downloaded_version: Option<String>,
+    release_notes: Vec<DesktopUpdateReleaseNote>,
+    omitted_release_count: usize,
+    download_percent: Option<f64>,
+    checked_at: Option<String>,
+    message: Option<String>,
+    error_context: Option<&'static str>,
+    can_retry: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DesktopUpdateCheckResult {
+    checked: bool,
+    state: DesktopUpdateState,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DesktopUpdateActionResult {
+    accepted: bool,
+    completed: bool,
+    state: DesktopUpdateState,
+}
+
+struct DesktopUpdaterState {
+    configured: bool,
+    state: parking_lot::Mutex<DesktopUpdateState>,
+    pending_update: parking_lot::Mutex<Option<tauri_plugin_updater::Update>>,
+    operation_lock: tokio::sync::Mutex<()>,
+}
+
+fn current_runtime_arch() -> &'static str {
+    match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        "x86_64" => "x64",
+        _ => "other",
+    }
+}
+
+fn initial_update_state(configured: bool) -> DesktopUpdateState {
+    let arch = current_runtime_arch();
+    DesktopUpdateState {
+        enabled: configured,
+        status: if configured { "idle" } else { "disabled" },
+        channel: "latest",
+        current_version: env!("CARGO_PKG_VERSION").to_string(),
+        host_arch: arch,
+        app_arch: arch,
+        running_under_arm64_translation: false,
+        available_version: None,
+        downloaded_version: None,
+        release_notes: Vec::new(),
+        omitted_release_count: 0,
+        download_percent: None,
+        checked_at: None,
+        message: None,
+        error_context: None,
+        can_retry: false,
+    }
+}
+
+fn is_updater_configured(app: &tauri::AppHandle) -> bool {
+    let Some(updater_cfg) = app.config().plugins.0.get("updater") else {
+        return false;
+    };
+    let Some(pubkey) = updater_cfg.get("pubkey").and_then(Value::as_str) else {
+        return false;
+    };
+    !pubkey.trim().is_empty()
+}
+
+fn format_unix_seconds_iso8601(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3_600;
+    let minute = (rem % 3_600) / 60;
+    let second = rem % 60;
+
+    // Howard Hinnant's civil-from-days algorithm in UTC.
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+fn now_iso8601_utc() -> String {
+    let secs = match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        Ok(dur) => dur.as_secs(),
+        Err(_) => 0,
+    };
+    format_unix_seconds_iso8601(secs)
+}
+
+fn build_release_notes(version: &str, body: Option<&str>) -> Vec<DesktopUpdateReleaseNote> {
+    let Some(raw_body) = body else {
+        return Vec::new();
+    };
+    let items: Vec<String> = raw_body
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            let trimmed = line.trim_start_matches(['-', '*', '•']).trim();
+            if trimmed.is_empty() {
+                line.to_string()
+            } else {
+                trimmed.to_string()
+            }
+        })
+        .collect();
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let total_items = items.len();
+    vec![DesktopUpdateReleaseNote {
+        version: version.to_string(),
+        items,
+        total_items,
+    }]
+}
+
+fn emit_update_state(app: &tauri::AppHandle, state: &DesktopUpdateState) {
+    let _ = app.emit(UPDATE_STATE_EVENT, state);
+}
+
+#[tauri::command]
+fn get_desktop_update_state(updater: tauri::State<'_, DesktopUpdaterState>) -> DesktopUpdateState {
+    updater.state.lock().clone()
+}
+
+async fn check_desktop_update(app: tauri::AppHandle) -> DesktopUpdateCheckResult {
+    let updater_state = app.state::<DesktopUpdaterState>();
+    let _guard = updater_state.operation_lock.lock().await;
+
+    if !updater_state.configured {
+        let snapshot = {
+            let mut guard = updater_state.state.lock();
+            *guard = initial_update_state(false);
+            guard.clone()
+        };
+        return DesktopUpdateCheckResult {
+            checked: false,
+            state: snapshot,
+        };
+    }
+
+    let checking_snapshot = {
+        let mut guard = updater_state.state.lock();
+        guard.status = "checking";
+        guard.message = None;
+        guard.error_context = None;
+        guard.can_retry = false;
+        guard.clone()
+    };
+    emit_update_state(&app, &checking_snapshot);
+
+    let updater = match app.updater() {
+        Ok(instance) => instance,
+        Err(err) => {
+            let snapshot = {
+                let mut guard = updater_state.state.lock();
+                guard.status = "error";
+                guard.checked_at = Some(now_iso8601_utc());
+                guard.message = Some(err.to_string());
+                guard.error_context = Some("check");
+                guard.can_retry = true;
+                guard.clone()
+            };
+            emit_update_state(&app, &snapshot);
+            return DesktopUpdateCheckResult {
+                checked: false,
+                state: snapshot,
+            };
+        }
+    };
+
+    match updater.check().await {
+        Ok(Some(update)) => {
+            let version = update.version.clone();
+            let notes = build_release_notes(&version, update.body.as_deref());
+            *updater_state.pending_update.lock() = Some(update);
+            let snapshot = {
+                let mut guard = updater_state.state.lock();
+                guard.status = "available";
+                guard.available_version = Some(version);
+                guard.release_notes = notes;
+                guard.omitted_release_count = 0;
+                guard.download_percent = None;
+                guard.checked_at = Some(now_iso8601_utc());
+                guard.message = None;
+                guard.error_context = None;
+                guard.can_retry = false;
+                guard.clone()
+            };
+            emit_update_state(&app, &snapshot);
+            DesktopUpdateCheckResult {
+                checked: true,
+                state: snapshot,
+            }
+        }
+        Ok(None) => {
+            *updater_state.pending_update.lock() = None;
+            let snapshot = {
+                let mut guard = updater_state.state.lock();
+                guard.status = "up-to-date";
+                guard.available_version = None;
+                guard.release_notes = Vec::new();
+                guard.omitted_release_count = 0;
+                guard.download_percent = None;
+                guard.checked_at = Some(now_iso8601_utc());
+                guard.message = None;
+                guard.error_context = None;
+                guard.can_retry = false;
+                guard.clone()
+            };
+            emit_update_state(&app, &snapshot);
+            DesktopUpdateCheckResult {
+                checked: true,
+                state: snapshot,
+            }
+        }
+        Err(err) => {
+            let snapshot = {
+                let mut guard = updater_state.state.lock();
+                guard.status = "error";
+                guard.checked_at = Some(now_iso8601_utc());
+                guard.message = Some(err.to_string());
+                guard.error_context = Some("check");
+                guard.can_retry = true;
+                guard.clone()
+            };
+            emit_update_state(&app, &snapshot);
+            DesktopUpdateCheckResult {
+                checked: false,
+                state: snapshot,
+            }
+        }
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DownloadAndInstallInput {
+    expected_version: Option<String>,
+    restart: Option<bool>,
+}
+
+async fn download_and_install_desktop_update(
+    app: tauri::AppHandle,
+    expected_version: Option<String>,
+    restart: Option<bool>,
+) -> DesktopUpdateActionResult {
+    let updater_state = app.state::<DesktopUpdaterState>();
+    let _guard = updater_state.operation_lock.lock().await;
+    let should_restart = match restart {
+        Some(flag) => flag,
+        None => false,
+    };
+
+    if !updater_state.configured {
+        let snapshot = updater_state.state.lock().clone();
+        return DesktopUpdateActionResult {
+            accepted: false,
+            completed: false,
+            state: snapshot,
+        };
+    }
+
+    // If a previous call already downloaded and installed the update on disk, restart cleanly.
+    {
+        let guard = updater_state.state.lock();
+        if should_restart && guard.status == "downloaded" {
+            if let Some(ref expected) = expected_version
+                && guard.downloaded_version.as_deref() != Some(expected.as_str())
+            {
+                return DesktopUpdateActionResult {
+                    accepted: false,
+                    completed: false,
+                    state: guard.clone(),
+                };
+            }
+            let snapshot = guard.clone();
+            drop(guard);
+            let app_for_restart = app.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                app_for_restart.restart();
+            });
+            return DesktopUpdateActionResult {
+                accepted: true,
+                completed: true,
+                state: snapshot,
+            };
+        }
+    }
+
+    let pending_update = updater_state.pending_update.lock().clone();
+    let Some(update) = pending_update else {
+        let snapshot = updater_state.state.lock().clone();
+        return DesktopUpdateActionResult {
+            accepted: false,
+            completed: false,
+            state: snapshot,
+        };
+    };
+
+    if let Some(ref expected) = expected_version
+        && update.version != *expected
+    {
+        let snapshot = updater_state.state.lock().clone();
+        return DesktopUpdateActionResult {
+            accepted: false,
+            completed: false,
+            state: snapshot,
+        };
+    }
+
+    let downloading_snapshot = {
+        let mut guard = updater_state.state.lock();
+        guard.status = "downloading";
+        guard.download_percent = Some(0.0);
+        guard.message = None;
+        guard.error_context = None;
+        guard.can_retry = false;
+        guard.clone()
+    };
+    emit_update_state(&app, &downloading_snapshot);
+
+    let mut downloaded_bytes: u64 = 0;
+    let mut last_emitted_percent: Option<u32> = Some(0);
+    let app_for_progress = app.clone();
+    let app_for_finish = app.clone();
+    let update_version = update.version.clone();
+
+    let install_result = update
+        .download_and_install(
+            |chunk_len, content_length| {
+                downloaded_bytes = downloaded_bytes.saturating_add(chunk_len as u64);
+                if let Some(total) = content_length
+                    && total > 0
+                {
+                    let pct = ((downloaded_bytes as f64 / total as f64) * 100.0).min(100.0);
+                    let rounded = pct.floor() as u32;
+                    if last_emitted_percent != Some(rounded) {
+                        last_emitted_percent = Some(rounded);
+                        if let Some(state_ref) = app_for_progress.try_state::<DesktopUpdaterState>()
+                        {
+                            let snapshot = {
+                                let mut guard = state_ref.state.lock();
+                                guard.download_percent = Some(pct);
+                                guard.clone()
+                            };
+                            emit_update_state(&app_for_progress, &snapshot);
+                        }
+                    }
+                }
+            },
+            || {
+                if let Some(state_ref) = app_for_finish.try_state::<DesktopUpdaterState>() {
+                    let snapshot = {
+                        let mut guard = state_ref.state.lock();
+                        guard.download_percent = Some(100.0);
+                        guard.clone()
+                    };
+                    emit_update_state(&app_for_finish, &snapshot);
+                }
+            },
+        )
+        .await;
+
+    match install_result {
+        Ok(()) => {
+            *updater_state.pending_update.lock() = None;
+            let snapshot = {
+                let mut guard = updater_state.state.lock();
+                guard.status = "downloaded";
+                guard.downloaded_version = Some(update_version);
+                guard.download_percent = Some(100.0);
+                guard.message = None;
+                guard.error_context = None;
+                guard.can_retry = false;
+                guard.clone()
+            };
+            emit_update_state(&app, &snapshot);
+            if should_restart {
+                let app_for_restart = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    app_for_restart.restart();
+                });
+            }
+            DesktopUpdateActionResult {
+                accepted: true,
+                completed: true,
+                state: snapshot,
+            }
+        }
+        Err(err) => {
+            let snapshot = {
+                let mut guard = updater_state.state.lock();
+                guard.status = "error";
+                guard.download_percent = None;
+                guard.message = Some(err.to_string());
+                guard.error_context = Some("download");
+                guard.can_retry = true;
+                guard.clone()
+            };
+            emit_update_state(&app, &snapshot);
+            DesktopUpdateActionResult {
+                accepted: false,
+                completed: false,
+                state: snapshot,
+            }
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn build_macos_menu(app: &tauri::AppHandle) -> Result<Menu<tauri::Wry>, tauri::Error> {
     let about = match PredefinedMenuItem::about(app, Some("About KingsCode"), None) {
@@ -330,6 +778,20 @@ fn resolve_data_dir(app: &tauri::App) -> Result<PathBuf, Box<dyn std::error::Err
     )))
 }
 
+fn base_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Sync + 'static
+{
+    tauri::generate_handler![
+        get_app_info,
+        open_external_url,
+        get_daemon_bootstrap,
+        open_in_editor,
+        filesystem_browse,
+        projects_list_entries,
+        vcs_list_refs,
+        get_desktop_update_state,
+    ]
+}
+
 /// Starts the KingsCode Tauri desktop application with an embedded Tokio daemon.
 pub fn run() {
     let filter = match tracing_subscriber::EnvFilter::try_from_default_env() {
@@ -352,6 +814,7 @@ pub fn run() {
     // Register the single unified runtime BEFORE constructing Tauri so background tasks share one reactor.
     tauri::async_runtime::set(runtime_handle.clone());
 
+    let base_handler = base_invoke_handler();
     let setup_runtime = runtime_handle.clone();
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
@@ -365,15 +828,45 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
-        .invoke_handler(tauri::generate_handler![
-            get_app_info,
-            open_external_url,
-            get_daemon_bootstrap,
-            open_in_editor,
-            filesystem_browse,
-            projects_list_entries,
-            vcs_list_refs,
-        ])
+        .invoke_handler(move |invoke| match invoke.message.command() {
+            "check_desktop_update" => {
+                let app = invoke.message.webview().app_handle().clone();
+                invoke.resolver.respond_async_serialized(async move {
+                    let result = check_desktop_update(app).await;
+                    match tauri::ipc::IpcResponse::body(result) {
+                        Ok(body) => Ok(body),
+                        Err(err) => Err(tauri::ipc::InvokeError::from_error(err)),
+                    }
+                });
+                true
+            }
+            "download_and_install_desktop_update" => {
+                let app = invoke.message.webview().app_handle().clone();
+                let input = match invoke.message.payload() {
+                    tauri::ipc::InvokeBody::Json(value) => {
+                        match serde_json::from_value::<DownloadAndInstallInput>(value.clone()) {
+                            Ok(parsed) => parsed,
+                            Err(_) => DownloadAndInstallInput::default(),
+                        }
+                    }
+                    tauri::ipc::InvokeBody::Raw(_) => DownloadAndInstallInput::default(),
+                };
+                invoke.resolver.respond_async_serialized(async move {
+                    let result = download_and_install_desktop_update(
+                        app,
+                        input.expected_version,
+                        input.restart,
+                    )
+                    .await;
+                    match tauri::ipc::IpcResponse::body(result) {
+                        Ok(body) => Ok(body),
+                        Err(err) => Err(tauri::ipc::InvokeError::from_error(err)),
+                    }
+                });
+                true
+            }
+            _ => base_handler(invoke),
+        })
         .setup(move |app| {
             let data_dir = match resolve_data_dir(app) {
                 Ok(dir) => dir,
@@ -427,6 +920,27 @@ pub fn run() {
                 runtime_handle: setup_runtime.clone(),
                 shutdown_started: AtomicBool::new(false),
                 shutdown_done: AtomicBool::new(false),
+            });
+
+            let updater_configured = is_updater_configured(app.handle());
+            if updater_configured {
+                if let Err(err) = app
+                    .handle()
+                    .plugin(tauri_plugin_updater::Builder::new().build())
+                {
+                    return Err(Box::new(err));
+                }
+                tracing::info!("KingsCode desktop updater plugin enabled");
+            } else {
+                tracing::info!(
+                    "KingsCode desktop updater disabled (no plugins.updater.pubkey configured)"
+                );
+            }
+            app.manage(DesktopUpdaterState {
+                configured: updater_configured,
+                state: parking_lot::Mutex::new(initial_update_state(updater_configured)),
+                pending_update: parking_lot::Mutex::new(None),
+                operation_lock: tokio::sync::Mutex::new(()),
             });
 
             #[cfg(target_os = "macos")]
@@ -498,4 +1012,47 @@ pub fn run() {
     });
 
     drop(runtime);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn initial_update_state_reflects_configuration() {
+        let disabled = initial_update_state(false);
+        assert!(!disabled.enabled);
+        assert_eq!(disabled.status, "disabled");
+        assert_eq!(disabled.channel, "latest");
+        assert_eq!(disabled.current_version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(disabled.host_arch, current_runtime_arch());
+        assert_eq!(disabled.app_arch, current_runtime_arch());
+
+        let enabled = initial_update_state(true);
+        assert!(enabled.enabled);
+        assert_eq!(enabled.status, "idle");
+    }
+
+    #[test]
+    fn format_unix_seconds_iso8601_formats_utc_dates() {
+        assert_eq!(format_unix_seconds_iso8601(0), "1970-01-01T00:00:00Z");
+        assert_eq!(
+            format_unix_seconds_iso8601(1_735_689_600),
+            "2025-01-01T00:00:00Z"
+        );
+    }
+
+    #[test]
+    fn build_release_notes_splits_and_cleans_bullets() {
+        let notes = build_release_notes("0.2.0", Some("- First fix\n\n* Second feature\n"));
+        assert_eq!(
+            notes,
+            vec![DesktopUpdateReleaseNote {
+                version: "0.2.0".to_string(),
+                items: vec!["First fix".to_string(), "Second feature".to_string()],
+                total_items: 2,
+            }]
+        );
+        assert!(build_release_notes("0.2.0", None).is_empty());
+    }
 }

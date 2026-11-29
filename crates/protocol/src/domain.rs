@@ -77,6 +77,8 @@ pub struct Project {
     pub root_path: String,
     pub default_branch: String,
     pub setup_script: Option<String>,
+    #[serde(default)]
+    pub trust_claude_settings: bool,
     #[ts(type = "number")]
     pub created_at_ms: i64,
     #[ts(type = "number")]

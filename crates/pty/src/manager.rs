@@ -396,7 +396,10 @@ impl PtyManager {
 
     /// Opens a new PTY session for `(thread_id, terminal_id)` or returns the
     /// existing running session's snapshot.
-    pub async fn open_or_get(self: &Arc<Self>, config: PtySessionConfig) -> Result<PtySnapshot, PtyError> {
+    pub async fn open_or_get(
+        self: &Arc<Self>,
+        config: PtySessionConfig,
+    ) -> Result<PtySnapshot, PtyError> {
         if self.shutting_down.load(Ordering::SeqCst) {
             return Err(PtyError::ShuttingDown);
         }
@@ -873,7 +876,11 @@ impl PtyManager {
 
         let child = match pair.slave.spawn_command(cmd) {
             Ok(child) => child,
-            Err(err) => return Err(PtyError::SpawnFailed(format!("spawn {shell} failed: {err}"))),
+            Err(err) => {
+                return Err(PtyError::SpawnFailed(format!(
+                    "spawn {shell} failed: {err}"
+                )));
+            }
         };
         drop(pair.slave);
 

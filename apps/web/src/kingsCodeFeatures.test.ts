@@ -13,8 +13,6 @@ describe("KingsCode feature gating", () => {
       "/settings/chat",
       "/settings/diffs",
       "/settings/keybindings",
-      "/settings/voice",
-      "/settings/snap-shot",
       "/settings/providers",
       "/settings/threads",
       "/settings/projects",
@@ -32,12 +30,28 @@ describe("KingsCode feature gating", () => {
       "mobile-app",
       "guest-links",
       "workflows-beta",
+      "prompt-suggestions-beta",
+      "text-generators",
+      "text-generation-model",
+      "thread-title-instructions",
+      "response-streaming",
+      "telemetry-export",
+      "voice-microphone",
+      "snap-shot-enabled",
     ];
     const foundIds = [
       "scheduled tasks",
       "mobile app",
       "guest",
       "workflows",
+      "suggest next prompt",
+      "text generators",
+      "text generation model",
+      "thread title instructions",
+      "response streaming",
+      "opentelemetry export",
+      "microphone",
+      "snapshots",
     ]
       .flatMap((query) => searchSettings(query))
       .map((item) => item.id);

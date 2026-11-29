@@ -111,10 +111,7 @@
     },
   };
   const BUILT_IN_THEME_MODES = Object.fromEntries(
-    Object.entries(BUILT_IN_THEME_PALETTES).map(([id, palettes]) => [
-      id,
-      Object.keys(palettes),
-    ]),
+    Object.entries(BUILT_IN_THEME_PALETTES).map(([id, palettes]) => [id, Object.keys(palettes)]),
   );
   const RESERVED_THEME_IDS = [
     "system",
@@ -157,8 +154,7 @@
       /^(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color)\(/i.test(color);
     return isLiteralColor && CSS.supports("color", color);
   };
-  const isRecord = (value) =>
-    typeof value === "object" && value !== null && !Array.isArray(value);
+  const isRecord = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
   const isThemeId = (value) =>
     typeof value === "string" && /^[a-z0-9](?:[a-z0-9-]{0,47})$/.test(value);
   const isThemeLabel = (value) =>
@@ -181,17 +177,14 @@
     if (!isRecord(value.variants)) return false;
     return Object.entries(value.variants).every(
       ([appearance, colors]) =>
-        isThemeAppearance(appearance) &&
-        (appearance === value.appearance || isRecord(colors)),
+        isThemeAppearance(appearance) && (appearance === value.appearance || isRecord(colors)),
     );
   };
   const findStoredTheme = (storageKey, themeId) => {
     try {
       const parsed = JSON.parse(window.localStorage.getItem(storageKey) ?? "null");
       if (!Array.isArray(parsed)) return null;
-      return (
-        parsed.find((value) => isStoredCustomTheme(value) && value.id === themeId) ?? null
-      );
+      return parsed.find((value) => isStoredCustomTheme(value) && value.id === themeId) ?? null;
     } catch {
       return null;
     }
@@ -216,8 +209,7 @@
       "t3-iris": "iris",
     };
     const isLegacyT3ChatDark = storedTheme === "t3-chat-dark";
-    const themeId =
-      storedTheme === null ? "" : (LEGACY_THEME_IDS[storedTheme] ?? storedTheme);
+    const themeId = storedTheme === null ? "" : (LEGACY_THEME_IDS[storedTheme] ?? storedTheme);
     const legacyMode = isLegacyT3ChatDark ? "dark" : null;
     const builtInModes = BUILT_IN_THEME_MODES[themeId] ?? null;
     const customTheme = builtInModes ? null : findCustomTheme(themeId);
@@ -237,9 +229,7 @@
     const isThemed = isKnownTheme && themeModes !== null;
     const baseAppearance = customTheme ? customTheme.appearance : "light";
     const systemMode = prefersDark ? "dark" : "light";
-    const storedAppearanceMode = window.localStorage.getItem(
-      THEME_APPEARANCE_MODE_STORAGE_KEY,
-    );
+    const storedAppearanceMode = window.localStorage.getItem(THEME_APPEARANCE_MODE_STORAGE_KEY);
     const storedFollowSystem = window.localStorage.getItem(THEME_FOLLOW_SYSTEM_STORAGE_KEY);
     const preferenceMode =
       theme === "light" || theme === "dark" ? theme : (legacyMode ?? baseAppearance);
@@ -259,9 +249,7 @@
     let halfThemeId = null;
     let halfCustomTheme = null;
     try {
-      const halvesRaw = JSON.parse(
-        window.localStorage.getItem(THEME_HALVES_STORAGE_KEY) ?? "null",
-      );
+      const halvesRaw = JSON.parse(window.localStorage.getItem(THEME_HALVES_STORAGE_KEY) ?? "null");
       const candidate = isRecord(halvesRaw) ? halvesRaw[wantedMode] : null;
       if (typeof candidate === "string") {
         const halfId = LEGACY_THEME_IDS[candidate] ?? candidate;
@@ -305,8 +293,7 @@
       effectiveIsThemed && effectiveCustomTheme
         ? effectiveThemeMode === effectiveCustomTheme.appearance
           ? effectiveCustomTheme.colors
-          : (effectiveCustomTheme.variants?.[effectiveThemeMode] ??
-            effectiveCustomTheme.colors)
+          : (effectiveCustomTheme.variants?.[effectiveThemeMode] ?? effectiveCustomTheme.colors)
         : null;
     const customDefaults =
       effectiveCustomTheme && effectiveThemeMode

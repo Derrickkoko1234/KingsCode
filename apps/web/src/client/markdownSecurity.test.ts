@@ -43,7 +43,9 @@ describe("Markdown security hardening", () => {
 
     expect(elements.some((el) => el.tagName === "script")).toBe(false);
     expect(
-      elements.some((el) => "onError" in (el.properties ?? {}) || "onerror" in (el.properties ?? {})),
+      elements.some(
+        (el) => "onError" in (el.properties ?? {}) || "onerror" in (el.properties ?? {}),
+      ),
     ).toBe(false);
     expect(html).not.toContain("<script>");
     expect(html).not.toContain("onerror=");

@@ -53,6 +53,24 @@ pub struct SystemUiSettingsSetResult {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
+pub struct SystemKeybindingsGetResult {
+    pub rules: Vec<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemKeybindingsSetParams {
+    pub rules: Vec<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemKeybindingsSetResult {
+    pub rules: Vec<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
 pub struct ProjectListResult {
     pub projects: Vec<Project>,
 }
@@ -88,6 +106,9 @@ pub struct ProjectUpdateParams {
     #[serde(default)]
     #[ts(optional)]
     pub setup_script: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub trust_claude_settings: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -106,6 +127,12 @@ pub struct ProjectRemoveParams {
 #[serde(rename_all = "camelCase")]
 pub struct ProjectRemoveResult {
     pub removed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectEnsureScratchResult {
+    pub project: Project,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, Default)]
@@ -284,6 +311,42 @@ pub struct ThreadsSubscribeResult {
     pub projects: Vec<Project>,
     pub threads: Vec<Thread>,
     pub pending_approvals_count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadSearchMessagesParams {
+    pub query: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub project_ids: Option<Vec<String>>,
+    #[serde(default)]
+    #[ts(optional, type = "number | null")]
+    pub limit: Option<i64>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub titles_only: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadSearchMatch {
+    pub thread_id: String,
+    pub project_id: String,
+    pub source: String,
+    pub snippet: String,
+    #[ts(type = "number")]
+    pub created_at_ms: i64,
+    pub message_id: Option<String>,
+    #[ts(type = "number")]
+    pub hits: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadSearchMessagesResult {
+    pub matches: Vec<ThreadSearchMatch>,
+    pub threads: Vec<Thread>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -1465,6 +1528,31 @@ pub struct GitRunStackedActionParams {
     #[serde(default)]
     #[ts(optional)]
     pub file_paths: Option<Vec<String>>,
+    /// Agent that writes the commit message when `commit_message` is blank.
+    #[serde(default)]
+    #[ts(optional)]
+    pub text_generation_agent_id: Option<String>,
+    /// Model for `text_generation_agent_id`; the agent's default when absent.
+    #[serde(default)]
+    #[ts(optional)]
+    pub text_generation_model: Option<String>,
+    /// How a generated commit message is styled; repository conventions when absent.
+    #[serde(default)]
+    #[ts(optional)]
+    pub commit_style: Option<GitCommitStyle>,
+}
+
+/// The Source Control writing style setting, as it applies to generated commit messages.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct GitCommitStyle {
+    /// `repo_conventions`, `conventional_commits` or `custom`; unknown values act as
+    /// `repo_conventions`.
+    pub mode: String,
+    /// Used when `mode` is `custom`.
+    #[serde(default)]
+    #[ts(optional)]
+    pub custom_instructions: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

@@ -75,6 +75,12 @@ export const WIRED_RPC_METHODS: ReadonlySet<string> = new Set<string>([
   ORCHESTRATION_V2_WS_METHODS.getArchivedShellSnapshot,
   ORCHESTRATION_V2_WS_METHODS.getWorktreeThreadIds,
   ORCHESTRATION_V2_WS_METHODS.launchThread,
+  ORCHESTRATION_V2_WS_METHODS.searchThreads,
+  ORCHESTRATION_V2_WS_METHODS.searchThread,
+  ORCHESTRATION_V2_WS_METHODS.searchThreadStream,
+  WS_METHODS.serverUpsertKeybinding,
+  WS_METHODS.serverRemoveKeybinding,
+  WS_METHODS.projectsEnsureScratch,
   WS_METHODS.projectsListEntries,
   WS_METHODS.projectsReadFile,
   WS_METHODS.projectsWriteFile,
@@ -270,7 +276,6 @@ export const EMPTY_RPC_VALUES: ReadonlyMap<string, unknown> = new Map<string, un
  */
 export const UNAVAILABLE_RPC_FEATURES: ReadonlyMap<string, string> = new Map<string, string>([
   // Projects and files
-  [WS_METHODS.projectsEnsureScratch, "Starting without a project"],
   [WS_METHODS.projectsCreateNew, "Creating a new project"],
   [WS_METHODS.projectsCreateFromThread, "Creating a project from a thread"],
   [WS_METHODS.workspaceScanFolders, "Scanning a workspace for repositories"],
@@ -285,9 +290,6 @@ export const UNAVAILABLE_RPC_FEATURES: ReadonlyMap<string, string> = new Map<str
   [WS_METHODS.mcpAppsUpdateModelContext, "Sharing MCP app context with the agent"],
 
   // Threads
-  [ORCHESTRATION_V2_WS_METHODS.searchThreads, "Searching thread messages"],
-  [ORCHESTRATION_V2_WS_METHODS.searchThread, "Searching within a thread"],
-  [ORCHESTRATION_V2_WS_METHODS.searchThreadStream, "Searching within a thread"],
   [ORCHESTRATION_V2_WS_METHODS.getThreadFamily, "Loading related threads"],
   [ORCHESTRATION_V2_WS_METHODS.getThreadLinkMetadata, "Loading thread link details"],
   [ORCHESTRATION_V2_WS_METHODS.getWorkflowScript, "Viewing workflow scripts"],
@@ -325,8 +327,6 @@ export const UNAVAILABLE_RPC_FEATURES: ReadonlyMap<string, string> = new Map<str
   [WS_METHODS.serverUpdateServer, "Updating the server"],
   [WS_METHODS.serverUpdateServerWithProgress, "Updating the server"],
   [WS_METHODS.serverCommitDesktopUpdate, "Installing desktop updates"],
-  [WS_METHODS.serverUpsertKeybinding, "Saving keyboard shortcuts"],
-  [WS_METHODS.serverRemoveKeybinding, "Removing keyboard shortcuts"],
   [WS_METHODS.serverRunStorageCleanup, "Storage cleanup"],
   [WS_METHODS.serverReclaimDatabaseSpace, "Reclaiming database space"],
   [WS_METHODS.serverCheckSecretSource, "Checking secret sources"],

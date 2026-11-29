@@ -12,6 +12,7 @@ import {
   ProviderDriverKind,
   ProviderInstallState,
   ProviderInstanceId,
+  ProjectId,
   ServerProvider,
   ThreadId,
   WS_METHODS,
@@ -63,8 +64,15 @@ import {
   mapSystemToServerConfig,
   mapThreadToShell,
   providerInstancesFromAgents,
+  resolveCommitMessageWriter,
+  resolveTextGenerationAgent,
   subscribeKingsCodeEnvHealth,
 } from "./kingsCodeAdapter";
+import {
+  registerRollbackConfirmationOverride,
+  RollbackConfirmationRequiredError,
+  unwrapRollbackConfirmationError,
+} from "./rollbackConfirmation";
 
 function sampleSystemInfo(): SystemInfo {
   return {
@@ -281,6 +289,93 @@ function mapClaudeProvider(probe: AgentProbe): ServerProvider | undefined {
     new Map([[probe.agentId, probe]]),
   ).providers.find((provider) => provider.instanceId === "claudeAgent");
 }
+
+describe("resolveTextGenerationAgent", () => {
+  const claudeInstanceId = ProviderInstanceId.make("claudeAgent");
+  // The sample environment lacks the Claude adapter binary; treat it as installed here.
+  const providers = mapSystemToServerConfig(
+    sampleSystemInfo(),
+    sampleEnvHealth(),
+    sampleAppSettings(),
+    undefined,
+    new Map([["claude-agent-acp", sampleClaudeProbe()]]),
+  ).providers.map((provider) =>
+    provider.instanceId === claudeInstanceId
+      ? { ...provider, availability: "available" as const }
+      : provider,
+  );
+
+  it("uses the Settings model when its provider can run and offers it", () => {
+    expect(
+      resolveTextGenerationAgent({ instanceId: claudeInstanceId, model: "sonnet" }, providers),
+    ).toEqual({ agentId: agentIdForInstanceId(claudeInstanceId), model: "sonnet" });
+  });
+
+  it("falls back to the provider's default model when the chosen one is not offered", () => {
+    expect(
+      resolveTextGenerationAgent({ instanceId: claudeInstanceId, model: "retired" }, providers),
+    ).toEqual({ agentId: agentIdForInstanceId(claudeInstanceId), model: "default" });
+  });
+
+  it("falls back to the first usable provider when the chosen one is missing", () => {
+    const usable = providers.filter(
+      (provider) => provider.enabled && provider.availability !== "unavailable",
+    );
+    const first = usable[0];
+    expect(first).toBeDefined();
+    const resolved = resolveTextGenerationAgent(
+      { instanceId: ProviderInstanceId.make("not-configured"), model: "x" },
+      providers,
+    );
+    expect(resolved?.agentId).toBe(first ? agentIdForInstanceId(first.instanceId) : undefined);
+  });
+
+  it("prefers a usable Source Control writer model and sends the writing style", () => {
+    const opencodeInstanceId = ProviderInstanceId.make("opencode");
+    const settings = {
+      textGenerationModelSelection: { instanceId: opencodeInstanceId, model: "opencode-acp" },
+      sourceControlWriterModelSelection: { instanceId: claudeInstanceId, model: "sonnet" },
+      sourceControlWritingStyle: {
+        mode: "custom" as const,
+        customInstructions: "Use emoji.",
+        followChangeRequestTemplates: true,
+      },
+    };
+    expect(resolveCommitMessageWriter(settings, providers)).toEqual({
+      agentId: agentIdForInstanceId(claudeInstanceId),
+      model: "sonnet",
+      style: { mode: "custom", customInstructions: "Use emoji." },
+    });
+
+    const writerUnavailable = providers.map((provider) =>
+      provider.instanceId === claudeInstanceId ? { ...provider, enabled: false } : provider,
+    );
+    expect(
+      resolveCommitMessageWriter(
+        {
+          ...settings,
+          sourceControlWritingStyle: {
+            mode: "repo_conventions" as const,
+            customInstructions: "ignored outside custom",
+            followChangeRequestTemplates: true,
+          },
+        },
+        writerUnavailable,
+      ),
+    ).toEqual({
+      agentId: agentIdForInstanceId(opencodeInstanceId),
+      model: "opencode-acp",
+      style: { mode: "repo_conventions" },
+    });
+  });
+
+  it("returns null when no provider can run", () => {
+    const unusable = providers.map((provider) => ({ ...provider, enabled: false }));
+    expect(
+      resolveTextGenerationAgent({ instanceId: claudeInstanceId, model: "sonnet" }, unusable),
+    ).toBeNull();
+  });
+});
 
 describe("kingsCodeAdapter", () => {
   it("maps an agent probe to models, option controls, and the signed-in account", () => {
@@ -533,6 +628,9 @@ describe("kingsCodeAdapter", () => {
         if (method === "system.ui_settings_get") {
           return { settings: null } satisfies SystemUiSettingsGetResult as T;
         }
+        if (method === "system.keybindings_get") {
+          return { rules: [] } as T;
+        }
         calls.push([method, params]);
         if (method === "thread.create") {
           const p = (params ?? {}) as { id?: string };
@@ -699,6 +797,9 @@ describe("kingsCodeAdapter", () => {
         }
         if (method === "system.ui_settings_get") {
           return { settings: null } satisfies SystemUiSettingsGetResult as T;
+        }
+        if (method === "system.keybindings_get") {
+          return { rules: [] } as T;
         }
         requests.push([method, params]);
         return {} as T;
@@ -904,6 +1005,7 @@ describe("kingsCodeAdapter", () => {
       rootPath: "/tmp/kingscode",
       defaultBranch: "main",
       setupScript: "pnpm install",
+      trustClaudeSettings: false,
       createdAtMs: 1_700_000_000_000,
       updatedAtMs: 1_700_000_005_000,
     };
@@ -1307,6 +1409,7 @@ describe("kingsCodeAdapter", () => {
       rootPath: "/tmp/kingscode",
       defaultBranch: "main",
       setupScript: null,
+      trustClaudeSettings: false,
       createdAtMs: 1_700_000_000_000,
       updatedAtMs: 1_700_000_000_000,
     };
@@ -2135,6 +2238,7 @@ describe("kingsCodeAdapter", () => {
       rootPath: "/tmp/kingscode",
       defaultBranch: "main",
       setupScript: null,
+      trustClaudeSettings: false,
       createdAtMs: 1_700_000_000_000,
       updatedAtMs: 1_700_000_000_000,
     };
@@ -3468,5 +3572,478 @@ describe("kingsCodeAdapter", () => {
 
     expect(envHealthNotifications).toBeGreaterThanOrEqual(1);
     expect(getCachedKingsCodeEnvHealth()).toEqual(nativeHealth);
+  });
+
+  it("throws RollbackConfirmationRequiredError on needs_confirmation and consumes override on retry", async () => {
+    const rollbackParams: Array<unknown> = [];
+    let attempt = 0;
+    const mockClient = {
+      ensureConnected: async () => undefined,
+      request: async <T>(method: string, params?: unknown): Promise<T> => {
+        if (method === "system.info") return sampleSystemInfo() as T;
+        if (method === "system.env_health") return sampleEnvHealth() as T;
+        if (method === "system.settings_get") {
+          return { settings: sampleAppSettings() } satisfies SystemSettingsGetResult as T;
+        }
+        if (method === "system.ui_settings_get") {
+          return { settings: null } satisfies SystemUiSettingsGetResult as T;
+        }
+        if (method === "turn.rollback") {
+          attempt += 1;
+          rollbackParams.push(params);
+          if (attempt === 1) {
+            return {
+              status: "needs_confirmation",
+              rolledBackToTurnIndex: 0,
+              supersededTurnIds: [],
+              safetyCommitSha: null,
+              headDrifted: false,
+              warning: "Rolling back would delete 250 files",
+              confirmationReason: "too_many_deletions",
+              affectedPaths: ["src/a.ts", "src/b.ts"],
+            } as T;
+          }
+          return {
+            status: "completed",
+            rolledBackToTurnIndex: 1,
+            supersededTurnIds: ["turn-2"],
+            safetyCommitSha: "safe-1",
+            headDrifted: false,
+            warning: null,
+            confirmationReason: null,
+            affectedPaths: [],
+          } as T;
+        }
+        throw new Error(`Unexpected mock RPC: ${method}`);
+      },
+    } as unknown as KingsCodeDaemonClient;
+
+    registerRollbackConfirmationOverride("cmd-retry-rb", { allowLargeDelete: true });
+
+    const { failure } = await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const factory = yield* RpcSessionFactory;
+          const session = yield* factory.connect(preparedKingsCodeConnection());
+          const failure = yield* Effect.flip(
+            session.client[ORCHESTRATION_V2_WS_METHODS.dispatchCommand]({
+              type: "checkpoint.rollback",
+              commandId: "cmd-initial-rb",
+              threadId: "thread-cp",
+              scopeId: "scope:thread-cp",
+              checkpointId: "cp:thread-cp:1",
+              restoreFiles: true,
+            } as unknown as OrchestrationV2Command),
+          );
+          yield* session.client[ORCHESTRATION_V2_WS_METHODS.dispatchCommand]({
+            type: "checkpoint.rollback",
+            commandId: "cmd-retry-rb",
+            threadId: "thread-cp",
+            scopeId: "scope:thread-cp",
+            checkpointId: "cp:thread-cp:1",
+            restoreFiles: true,
+          } as unknown as OrchestrationV2Command);
+          return { failure };
+        }),
+      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+    );
+
+    const unwrapped = unwrapRollbackConfirmationError(failure);
+    expect(unwrapped).toBeInstanceOf(RollbackConfirmationRequiredError);
+    expect(unwrapped?.details).toEqual({
+      reason: "too_many_deletions",
+      warning: "Rolling back would delete 250 files",
+      affectedPaths: ["src/a.ts", "src/b.ts"],
+    });
+    expect(rollbackParams[0]).toEqual({
+      threadId: "thread-cp",
+      targetTurnIndex: 1,
+      restoreFiles: true,
+      restoreIndex: true,
+    });
+    expect(rollbackParams[1]).toEqual({
+      threadId: "thread-cp",
+      targetTurnIndex: 1,
+      restoreFiles: true,
+      restoreIndex: true,
+      allowLargeDelete: true,
+    });
+  });
+
+  it("wires orchestration.searchThreads to daemon thread.search_messages", async () => {
+    const searchCalls: Array<unknown> = [];
+    const matchedThread: Thread = {
+      id: "thread-search-1",
+      projectId: "proj-1",
+      title: "Needle investigation",
+      provider: "acp",
+      providerAgentId: "opencode",
+      model: "opencode-acp",
+      providerSessionId: null,
+      workspaceMode: "local",
+      branch: "main",
+      baseRef: null,
+      worktreePath: null,
+      status: "idle",
+      archived: false,
+      lastSeq: 2,
+      createdAtMs: 1_700_000_000_000,
+      updatedAtMs: 1_700_000_010_000,
+      latestTurnId: null,
+      latestTurnStatus: null,
+      latestTurnStartedAtMs: null,
+      latestTurnFinishedAtMs: null,
+    };
+    const mockClient = {
+      ensureConnected: async () => undefined,
+      request: async <T>(method: string, params?: unknown): Promise<T> => {
+        if (method === "system.info") return sampleSystemInfo() as T;
+        if (method === "system.env_health") return sampleEnvHealth() as T;
+        if (method === "system.settings_get") {
+          return { settings: sampleAppSettings() } satisfies SystemSettingsGetResult as T;
+        }
+        if (method === "system.ui_settings_get") {
+          return { settings: null } satisfies SystemUiSettingsGetResult as T;
+        }
+        if (method === "thread.search_messages") {
+          searchCalls.push(params);
+          return {
+            matches: [
+              {
+                threadId: "thread-search-1",
+                projectId: "proj-1",
+                source: "assistant",
+                snippet: "Found the needle in the haystack",
+                createdAtMs: 1_700_000_005_000,
+                messageId: "msg-42",
+                hits: 2,
+              },
+            ],
+            threads: [matchedThread],
+          } as T;
+        }
+        throw new Error(`Unexpected mock RPC: ${method}`);
+      },
+    } as unknown as KingsCodeDaemonClient;
+
+    const result = await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const factory = yield* RpcSessionFactory;
+          const session = yield* factory.connect(preparedKingsCodeConnection());
+          return yield* session.client[ORCHESTRATION_V2_WS_METHODS.searchThreads]({
+            query: "needle",
+            projectIds: [ProjectId.make("proj-1")],
+            limit: 10,
+            titlesOnly: false,
+          });
+        }),
+      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+    );
+
+    expect(searchCalls).toEqual([
+      {
+        query: "needle",
+        projectIds: ["proj-1"],
+        limit: 10,
+        titlesOnly: false,
+      },
+    ]);
+    expect(result.matches).toEqual([
+      {
+        threadId: ThreadId.make("thread-search-1"),
+        projectId: ProjectId.make("proj-1"),
+        source: "assistant",
+        snippet: "Found the needle in the haystack",
+        messageCreatedAt: new Date(1_700_000_005_000).toISOString(),
+        hits: 2,
+        messageId: MessageId.make("msg-42"),
+      },
+    ]);
+    expect(result.threads).toHaveLength(1);
+    expect(result.threads?.[0]?.id).toBe("thread-search-1");
+  });
+
+  it("wires orchestration.searchThread and searchThreadStream with case-insensitive matching, activeIndex, and navigation", async () => {
+    const rpcCalls: Array<string> = [];
+    const thread: Thread = {
+      id: "thread-find-1",
+      projectId: "proj-1",
+      title: "Find test",
+      provider: "acp",
+      providerAgentId: "opencode",
+      model: "opencode-acp",
+      providerSessionId: null,
+      workspaceMode: "local",
+      branch: null,
+      baseRef: null,
+      worktreePath: null,
+      status: "idle",
+      archived: false,
+      lastSeq: 2,
+      createdAtMs: 1_700_000_000_000,
+      updatedAtMs: 1_700_000_002_000,
+      latestTurnId: "turn-1",
+      latestTurnStatus: "completed",
+      latestTurnStartedAtMs: 1_700_000_000_000,
+      latestTurnFinishedAtMs: 1_700_000_002_000,
+    };
+    const events: ThreadEventRecord[] = [
+      {
+        threadId: "thread-find-1",
+        seq: 1,
+        turnId: "turn-1",
+        createdAtMs: 1_700_000_000_000,
+        event: {
+          kind: "user_message",
+          turn_id: "turn-1",
+          message_id: "msg-user-1",
+          text: "Find Alpha and alpha here",
+          attachments: [],
+        },
+      },
+      {
+        threadId: "thread-find-1",
+        seq: 2,
+        turnId: "turn-1",
+        createdAtMs: 1_700_000_001_000,
+        event: {
+          kind: "message_completed",
+          turn_id: "turn-1",
+          message_id: "msg-asst-1",
+          content_index: 0,
+          text: "ALPHA once more",
+        },
+      },
+    ];
+    const mockClient = {
+      ensureConnected: async () => undefined,
+      request: async <T>(method: string): Promise<T> => {
+        rpcCalls.push(method);
+        if (method === "system.info") return sampleSystemInfo() as T;
+        if (method === "system.env_health") return sampleEnvHealth() as T;
+        if (method === "system.settings_get") {
+          return { settings: sampleAppSettings() } satisfies SystemSettingsGetResult as T;
+        }
+        if (method === "system.ui_settings_get") {
+          return { settings: null } satisfies SystemUiSettingsGetResult as T;
+        }
+        if (method === "thread.get") {
+          return { thread, turns: [], pendingApprovals: [] } as T;
+        }
+        if (method === "thread.subscribe") {
+          return {
+            thread,
+            turns: [],
+            events,
+            inFlight: { messages: [], pendingApprovals: [] },
+            lastReplayedSeq: 2,
+          } as T;
+        }
+        if (method === "thread.unsubscribe") {
+          return { unsubscribed: true } as T;
+        }
+        throw new Error(`Unexpected mock RPC: ${method}`);
+      },
+    } as unknown as KingsCodeDaemonClient;
+
+    const { first, stepped, wrapped, streamed } = await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const factory = yield* RpcSessionFactory;
+          const session = yield* factory.connect(preparedKingsCodeConnection());
+          const first = yield* session.client[ORCHESTRATION_V2_WS_METHODS.searchThread]({
+            threadId: ThreadId.make("thread-find-1"),
+            query: "alpha",
+          });
+          const stepped = yield* session.client[ORCHESTRATION_V2_WS_METHODS.searchThread]({
+            threadId: ThreadId.make("thread-find-1"),
+            query: "alpha",
+            start: { entryId: "msg-user-1", occurrence: 1 },
+            offset: 1,
+          });
+          const wrapped = yield* session.client[ORCHESTRATION_V2_WS_METHODS.searchThread]({
+            threadId: ThreadId.make("thread-find-1"),
+            query: "alpha",
+            index: 0,
+            offset: -1,
+          });
+          const streamed = yield* session.client[ORCHESTRATION_V2_WS_METHODS.searchThreadStream]({
+            threadId: ThreadId.make("thread-find-1"),
+            query: "alpha",
+          }).pipe(Stream.runCollect);
+          return { first, stepped, wrapped, streamed };
+        }),
+      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+    );
+
+    expect(first).toEqual({
+      complete: true,
+      snapshotSequence: 2,
+      totalMatches: 3,
+      activeIndex: 0,
+      match: { entryId: "msg-user-1", runId: "turn-1", occurrence: 0 },
+      navigation: [
+        { entryId: "msg-user-1", runId: "turn-1", startIndex: 0, count: 2 },
+        { entryId: "msg-asst-1", runId: "turn-1", startIndex: 2, count: 1 },
+      ],
+    });
+    expect(stepped.activeIndex).toBe(2);
+    expect(stepped.match).toEqual({ entryId: "msg-asst-1", runId: "turn-1", occurrence: 0 });
+    expect(wrapped.activeIndex).toBe(2);
+    expect(wrapped.match).toEqual({ entryId: "msg-asst-1", runId: "turn-1", occurrence: 0 });
+    expect([...streamed]).toEqual([first]);
+    expect(rpcCalls).toContain("thread.unsubscribe");
+  });
+
+  it("persists keybindings via system.keybindings_set and emits keybindingsUpdated on subscribeServerConfig", async () => {
+    let savedRules: Array<unknown> = [{ key: "mod+shift+k", command: "chat.new" }];
+    const setCalls: Array<unknown> = [];
+    const mockClient = {
+      ensureConnected: async () => undefined,
+      request: async <T>(method: string, params?: unknown): Promise<T> => {
+        if (method === "system.info") return sampleSystemInfo() as T;
+        if (method === "system.env_health") return sampleEnvHealth() as T;
+        if (method === "system.settings_get") {
+          return { settings: sampleAppSettings() } satisfies SystemSettingsGetResult as T;
+        }
+        if (method === "system.ui_settings_get") {
+          return { settings: null } satisfies SystemUiSettingsGetResult as T;
+        }
+        if (method === "system.keybindings_get") {
+          return { rules: savedRules } as T;
+        }
+        if (method === "system.keybindings_set") {
+          setCalls.push(params);
+          savedRules = [...((params as { rules: Array<unknown> }).rules ?? [])];
+          return { rules: savedRules } as T;
+        }
+        throw new Error(`Unexpected mock RPC: ${method}`);
+      },
+    } as unknown as KingsCodeDaemonClient;
+
+    const { initial, upserted, removed, events } = await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const factory = yield* RpcSessionFactory;
+          const session = yield* factory.connect(preparedKingsCodeConnection());
+          const initial = yield* session.client[WS_METHODS.serverGetConfig]({});
+          const [events, mutations] = yield* Effect.all(
+            [
+              session.client[WS_METHODS.subscribeServerConfig]({}).pipe(
+                Stream.take(3),
+                Stream.runCollect,
+              ),
+              Effect.gen(function* () {
+                yield* Effect.sleep("10 millis");
+                const upserted = yield* session.client[WS_METHODS.serverUpsertKeybinding]({
+                  key: "mod+alt+k",
+                  command: "chat.new",
+                  replace: { key: "mod+shift+k", command: "chat.new" },
+                });
+                const removed = yield* session.client[WS_METHODS.serverRemoveKeybinding]({
+                  key: "mod+alt+k",
+                  command: "chat.new",
+                });
+                return { upserted, removed };
+              }),
+            ],
+            { concurrency: "unbounded" },
+          );
+          return { initial, upserted: mutations.upserted, removed: mutations.removed, events };
+        }),
+      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+    );
+
+    expect(initial.threadFind).toBe(true);
+    expect(initial.threadFindProgressive).toBe(true);
+    expect(initial.scratchWorkspaceRoot).toBe(`${sampleSystemInfo().dataDir}/scratch`);
+    expect(initial.keybindings).toHaveLength(1);
+    expect(initial.keybindings[0]?.command).toBe("chat.new");
+    expect(upserted.keybindings).toHaveLength(1);
+    expect(upserted.keybindings[0]?.shortcut.altKey).toBe(true);
+    expect(removed.keybindings).toEqual([]);
+    expect(setCalls).toEqual([
+      { rules: [{ key: "mod+alt+k", command: "chat.new" }] },
+      { rules: [] },
+    ]);
+    expect([...events].map((e) => e.type)).toEqual([
+      "snapshot",
+      "keybindingsUpdated",
+      "keybindingsUpdated",
+    ]);
+  });
+
+  it("wires projects.ensureScratch to project.ensure_scratch and broadcasts project.updated on subscribeShell", async () => {
+    const scratchProject: Project = {
+      id: "proj-scratch",
+      name: "Scratch",
+      rootPath: "/Users/test/Library/Application Support/KingsCode/scratch",
+      defaultBranch: "main",
+      setupScript: null,
+      trustClaudeSettings: false,
+      createdAtMs: 1_700_000_000_000,
+      updatedAtMs: 1_700_000_000_000,
+    };
+    const mockClient = {
+      ensureConnected: async () => undefined,
+      request: async <T>(method: string): Promise<T> => {
+        if (method === "system.info") return sampleSystemInfo() as T;
+        if (method === "system.env_health") return sampleEnvHealth() as T;
+        if (method === "system.settings_get") {
+          return { settings: sampleAppSettings() } satisfies SystemSettingsGetResult as T;
+        }
+        if (method === "system.ui_settings_get") {
+          return { settings: null } satisfies SystemUiSettingsGetResult as T;
+        }
+        if (method === "project.ensure_scratch") {
+          return { project: scratchProject } as T;
+        }
+        throw new Error(`Unexpected mock RPC: ${method}`);
+      },
+      subscribeGlobalThreads: (callbacks: GlobalThreadsCallbacks) => {
+        callbacks.onInitialSnapshot({
+          projects: [],
+          threads: [],
+          pendingApprovalsCount: 0,
+        });
+        return () => undefined;
+      },
+    } as unknown as KingsCodeDaemonClient;
+
+    const { shellItems, ensureResult } = await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const factory = yield* RpcSessionFactory;
+          const session = yield* factory.connect(preparedKingsCodeConnection());
+          const [shellItems, ensureResult] = yield* Effect.all(
+            [
+              session.client[ORCHESTRATION_V2_WS_METHODS.subscribeShell]({}).pipe(
+                Stream.take(3),
+                Stream.runCollect,
+              ),
+              Effect.gen(function* () {
+                yield* Effect.sleep("10 millis");
+                return yield* session.client[WS_METHODS.projectsEnsureScratch]({});
+              }),
+            ],
+            { concurrency: "unbounded" },
+          );
+          return { shellItems, ensureResult };
+        }),
+      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+    );
+
+    expect(ensureResult).toEqual({ projectId: ProjectId.make("proj-scratch") });
+    const items = [...shellItems];
+    expect(items.map((item) => item.kind)).toEqual(["snapshot", "synchronized", "project.updated"]);
+    expect(items[2]).toMatchObject({
+      kind: "project.updated",
+      project: {
+        id: "proj-scratch",
+        title: "Scratch",
+        workspaceRoot: scratchProject.rootPath,
+      },
+    });
   });
 });

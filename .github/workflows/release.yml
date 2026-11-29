@@ -1,0 +1,155 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional release tag name (defaults to branch/ref name)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+env:
+  SQLX_OFFLINE: "true"
+
+jobs:
+  release:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-latest
+            args: "--target universal-apple-darwin"
+          - platform: ubuntu-22.04
+            args: ""
+          - platform: windows-latest
+            args: ""
+
+    name: Build & Draft Release (${{ matrix.platform }})
+    runs-on: ${{ matrix.platform }}
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Linux Tauri system dependencies
+        if: matrix.platform == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libssl-dev
+
+      - name: Install JS dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Prepare optional Tauri updater config override
+        id: updater-config
+        shell: bash
+        env:
+          TAURI_UPDATER_PUBKEY: ${{ secrets.TAURI_UPDATER_PUBKEY }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          BASE_ARGS: ${{ matrix.args }}
+        run: |
+          ARGS="$BASE_ARGS"
+          if [ -n "${TAURI_UPDATER_PUBKEY:-}" ] && [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
+            OVERRIDE_PATH="$RUNNER_TEMP/tauri-updater.conf.json"
+            node -e '
+              const fs = require("node:fs");
+              const cfg = {
+                bundle: { createUpdaterArtifacts: true },
+                plugins: {
+                  updater: {
+                    pubkey: process.env.TAURI_UPDATER_PUBKEY,
+                    endpoints: [
+                      "https://github.com/Derrickkoko1234/KingsCode/releases/latest/download/latest.json",
+                    ],
+                  },
+                },
+              };
+              fs.writeFileSync(process.argv[1], JSON.stringify(cfg, null, 2));
+            ' "$OVERRIDE_PATH"
+            if [ -n "$ARGS" ]; then
+              ARGS="$ARGS --config $OVERRIDE_PATH"
+            else
+              ARGS="--config $OVERRIDE_PATH"
+            fi
+            echo "Updater public and signing keys configured; generated override at $OVERRIDE_PATH"
+          else
+            echo "::notice::TAURI_UPDATER_PUBKEY or TAURI_SIGNING_PRIVATE_KEY is not set; building without updater artifacts."
+          fi
+          echo "tauri_args=$ARGS" >> "$GITHUB_OUTPUT"
+
+      - name: Build Tauri app and upload draft release assets
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          projectPath: apps/desktop
+          tagName: ${{ inputs.tag || github.ref_name }}
+          releaseName: "KingsCode ${{ inputs.tag || github.ref_name }}"
+          releaseBody: "See the assets below to download and install this release."
+          releaseDraft: true
+          prerelease: false
+          includeUpdaterJson: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' && secrets.TAURI_UPDATER_PUBKEY != '' }}
+          args: ${{ steps.updater-config.outputs.tauri_args }}
+
+      - name: Check macOS .app bundle size
+        if: matrix.platform == 'macos-latest'
+        shell: bash
+        run: |
+          APP_BUNDLE=""
+          for candidate in \
+            target/universal-apple-darwin/release/bundle/macos/*.app \
+            target/release/bundle/macos/*.app \
+            apps/desktop/src-tauri/target/universal-apple-darwin/release/bundle/macos/*.app \
+            apps/desktop/src-tauri/target/release/bundle/macos/*.app; do
+            if [ -d "$candidate" ]; then
+              APP_BUNDLE="$candidate"
+              break
+            fi
+          done
+          if [ -z "$APP_BUNDLE" ]; then
+            echo "::error::Could not locate macOS .app bundle to measure size."
+            exit 1
+          fi
+          SIZE_KB=$(du -sk "$APP_BUNDLE" | awk '{print $1}')
+          SIZE_MB=$(awk "BEGIN {printf \"%.2f\", $SIZE_KB / 1024}")
+          echo "macOS bundle $APP_BUNDLE size: ${SIZE_KB} KB (${SIZE_MB} MB)"
+          if [ "$SIZE_KB" -gt 30720 ]; then
+            echo "::warning::macOS .app bundle size (${SIZE_MB} MB) exceeds 30 MB target (30720 KB)."
+          fi

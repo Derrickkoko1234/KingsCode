@@ -53,7 +53,7 @@ export function LabsSettingsPanel() {
             <WorkflowSkippedRunsRow />
           </>
         ) : null}
-        <PromptSuggestionsRow />
+        {KINGSCODE_SUPPORTS.promptSuggestions ? <PromptSuggestionsRow /> : null}
         {KINGSCODE_SUPPORTS.preview ? <SimlockHostsRow /> : null}
         {KINGSCODE_SUPPORTS.worktrees ? <FastWorktreeCheckoutRow /> : null}
         <AgentFeedbackRow />

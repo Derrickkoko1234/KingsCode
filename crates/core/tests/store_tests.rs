@@ -3,7 +3,9 @@
 
 use std::fmt::Debug;
 
-use kingscode_core::{CoreDb, CoreStore, reconcile_on_startup};
+use kingscode_core::queue::NewQueuedMessage;
+use kingscode_core::rules::{RuleVerdict, permission_subject, rule_candidate};
+use kingscode_core::{CoreDb, CoreError, CoreStore, reconcile_on_startup};
 use kingscode_protocol::{
     AppSettings, ApprovalDecision, ApprovalStatus, DurableEvent, EphemeralDelta, ProjectAddParams,
     ThreadCreateParams, ThreadStatus, TurnStatus,
@@ -200,6 +202,7 @@ async fn idempotent_approval_and_startup_reconciliation() {
                 "bash",
                 "Run cargo test",
                 serde_json::json!({ "command": "cargo test" }),
+                None,
             )
             .await,
         "insert approval",
@@ -232,6 +235,7 @@ async fn idempotent_approval_and_startup_reconciliation() {
                 "write",
                 "Write file",
                 serde_json::json!({}),
+                None,
             )
             .await,
         "insert stale approval",
@@ -830,3 +834,243 @@ async fn reconcile_sweeps_expired_unbound_and_orphaned_blob_files() {
     db.close().await;
 }
 
+#[tokio::test]
+async fn allow_project_stores_a_rule_scoped_to_project_and_agent() {
+    let data_dir = ok_or_panic(tempfile::tempdir(), "tempdir");
+    let db = ok_or_panic(CoreDb::open(data_dir.path()).await, "CoreDb::open");
+    let store = CoreStore::new(db);
+
+    let mut threads = Vec::new();
+    let mut project_dirs = Vec::new();
+    for (name, agent) in [("A", "opencode"), ("A", "claude"), ("B", "opencode")] {
+        let project_id = match threads.first() {
+            Some((_, project_id, _)) if name == "A" => String::clone(project_id),
+            _ => {
+                let dir = ok_or_panic(tempfile::tempdir(), "proj tempdir");
+                let project = ok_or_panic(
+                    store
+                        .add_project(ProjectAddParams {
+                            id: None,
+                            root_path: dir.path().to_string_lossy().into_owned(),
+                            name: Some(name.to_string()),
+                            setup_script: None,
+                        })
+                        .await,
+                    "add_project",
+                );
+                project_dirs.push(dir);
+                project.id
+            }
+        };
+        let thread = ok_or_panic(
+            store
+                .create_thread(
+                    ThreadCreateParams {
+                        id: None,
+                        project_id: project_id.clone(),
+                        title: None,
+                        provider: None,
+                        provider_agent_id: Some(agent.to_string()),
+                        model: None,
+                        workspace_mode: None,
+                        branch: None,
+                        base_ref: None,
+                        worktree_path: None,
+                        start_from_origin: None,
+                    },
+                    agent,
+                )
+                .await,
+            "create_thread",
+        );
+        threads.push((thread.id, project_id, agent));
+    }
+    let Some((thread_a, _, _)) = threads.first() else {
+        panic!("expected threads");
+    };
+
+    let params = serde_json::json!({
+        "toolCall": { "kind": "execute", "rawInput": { "command": "cargo test --workspace" } }
+    });
+    let subject = permission_subject(&params, std::path::Path::new("/"));
+    let candidate = rule_candidate(&subject);
+    assert_eq!(
+        candidate.as_ref().map(|c| c.pattern.as_str()),
+        Some("cargo test --workspace")
+    );
+
+    // A request with no candidate can't become a rule.
+    let unsafe_approval = ok_or_panic(
+        store
+            .insert_pending_approval(thread_a, None, "execute", "a && b", params.clone(), None)
+            .await,
+        "insert unsafe approval",
+    );
+    match store
+        .resolve_pending_approval(&unsafe_approval.id, ApprovalDecision::AllowProject)
+        .await
+    {
+        Err(CoreError::InvalidInput(_)) => {}
+        other => panic!("expected InvalidInput, got {other:?}"),
+    }
+
+    let approval = ok_or_panic(
+        store
+            .insert_pending_approval(thread_a, None, "execute", "cargo test", params, candidate)
+            .await,
+        "insert approval",
+    );
+    assert_eq!(
+        ok_or_panic(store.get_approval(&approval.id).await, "get_approval").rule_candidate,
+        approval.rule_candidate
+    );
+    let before = ok_or_panic(
+        store.evaluate_approval_rules(thread_a, &subject).await,
+        "evaluate before",
+    );
+    assert_eq!(before, RuleVerdict::Ask);
+
+    let resolved = ok_or_panic(
+        store
+            .resolve_pending_approval(&approval.id, ApprovalDecision::AllowProject)
+            .await,
+        "resolve allow_project",
+    );
+    assert_eq!(resolved.approval.status, ApprovalStatus::Approved);
+
+    let mut verdicts = Vec::new();
+    for (thread_id, _, _) in &threads {
+        verdicts.push(ok_or_panic(
+            store.evaluate_approval_rules(thread_id, &subject).await,
+            "evaluate after",
+        ));
+    }
+    // Same project and agent only: not another agent, not another project.
+    assert_eq!(
+        verdicts,
+        vec![RuleVerdict::Allow, RuleVerdict::Ask, RuleVerdict::Ask]
+    );
+}
+
+#[tokio::test]
+async fn queue_keeps_order_through_front_inserts_moves_edits_and_removals() {
+    let data_dir = ok_or_panic(tempfile::tempdir(), "tempdir");
+    let proj_dir = ok_or_panic(tempfile::tempdir(), "proj tempdir");
+    let db = ok_or_panic(CoreDb::open(data_dir.path()).await, "CoreDb::open");
+    let store = CoreStore::new(db);
+    let project = ok_or_panic(
+        store
+            .add_project(ProjectAddParams {
+                id: None,
+                root_path: proj_dir.path().to_string_lossy().into_owned(),
+                name: None,
+                setup_script: None,
+            })
+            .await,
+        "add_project",
+    );
+    let thread = ok_or_panic(
+        store
+            .create_thread(
+                ThreadCreateParams {
+                    id: None,
+                    project_id: project.id,
+                    title: None,
+                    provider: None,
+                    provider_agent_id: None,
+                    model: None,
+                    workspace_mode: None,
+                    branch: None,
+                    base_ref: None,
+                    worktree_path: None,
+                    start_from_origin: None,
+                },
+                "opencode",
+            )
+            .await,
+        "create_thread",
+    );
+    let message = |text: &str| NewQueuedMessage {
+        text: text.to_string(),
+        message_id: Some(format!("msg-{text}")),
+        ..NewQueuedMessage::default()
+    };
+    let texts = |list: &[kingscode_protocol::QueuedMessage]| {
+        list.iter()
+            .map(|item| item.text.clone())
+            .collect::<Vec<_>>()
+    };
+
+    let a = ok_or_panic(
+        store.enqueue_message(&thread.id, message("a"), false).await,
+        "a",
+    );
+    let b = ok_or_panic(
+        store.enqueue_message(&thread.id, message("b"), false).await,
+        "b",
+    );
+    ok_or_panic(
+        store
+            .enqueue_message(&thread.id, message("steer"), true)
+            .await,
+        "steer",
+    );
+    let queue = ok_or_panic(store.list_queued_messages(&thread.id).await, "list");
+    assert_eq!(texts(&queue), ["steer", "a", "b"]);
+    assert_eq!(
+        queue.get(1).and_then(|item| item.message_id.clone()),
+        Some("msg-a".to_string())
+    );
+
+    let moved = ok_or_panic(
+        store
+            .move_queued_message(&thread.id, &b.id, Some(&a.id))
+            .await,
+        "move",
+    );
+    assert_eq!(texts(&moved), ["steer", "b", "a"]);
+    let to_end = ok_or_panic(
+        store.move_queued_message(&thread.id, &b.id, None).await,
+        "to end",
+    );
+    assert_eq!(texts(&to_end), ["steer", "a", "b"]);
+
+    let edited = ok_or_panic(
+        store
+            .edit_queued_message(&thread.id, &a.id, "a2", None)
+            .await,
+        "edit",
+    );
+    assert_eq!(texts(&edited), ["steer", "a2", "b"]);
+    match store
+        .edit_queued_message(&thread.id, "missing", "x", None)
+        .await
+    {
+        Err(CoreError::NotFound(_)) => {}
+        other => panic!("expected NotFound, got {other:?}"),
+    }
+
+    assert!(ok_or_panic(
+        store.remove_queued_message(&thread.id, &a.id).await,
+        "remove"
+    ));
+    assert!(!ok_or_panic(
+        store.remove_queued_message(&thread.id, &a.id).await,
+        "remove again"
+    ));
+    let first = ok_or_panic(store.get_queued_message(&thread.id, None).await, "first");
+    assert_eq!(first.map(|item| item.text), Some("steer".to_string()));
+
+    // Every change is recorded so clients can rebuild the queue from replay.
+    let replay = ok_or_panic(store.subscribe_thread(&thread.id, 0).await, "replay");
+    let last_queue = replay
+        .initial
+        .events
+        .iter()
+        .rev()
+        .find_map(|record| match &record.event {
+            DurableEvent::QueueUpdated { queued, .. } => Some(texts(queued)),
+            _ => None,
+        });
+    assert_eq!(last_queue, Some(vec!["steer".to_string(), "b".to_string()]));
+}

@@ -654,6 +654,7 @@ describe("kingsCodeAdapter", () => {
                 { id: "thinking", value: true },
               ],
             },
+            dispatchMode: { type: "start_immediately" },
           } as unknown as OrchestrationV2Command);
         }),
       ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
@@ -667,6 +668,85 @@ describe("kingsCodeAdapter", () => {
         model: "opus",
         configValues: [{ configId: "effort", value: "high" }],
       },
+    ]);
+  });
+
+  it("routes sends during a turn to the queue or a steer, and queue commands to queue requests", async () => {
+    const requests: Array<[string, unknown]> = [];
+    const mockClient = {
+      ensureConnected: async () => undefined,
+      request: async <T>(method: string, params?: unknown): Promise<T> => {
+        if (method === "system.info") return sampleSystemInfo() as T;
+        if (method === "system.env_health") return sampleEnvHealth() as T;
+        if (method === "system.settings_get") {
+          return { settings: sampleAppSettings() } satisfies SystemSettingsGetResult as T;
+        }
+        if (method === "system.ui_settings_get") {
+          return { settings: null } satisfies SystemUiSettingsGetResult as T;
+        }
+        requests.push([method, params]);
+        return {} as T;
+      },
+    } as unknown as KingsCodeDaemonClient;
+    const message = (messageId: string, extra: Record<string, unknown>) =>
+      ({
+        type: "message.dispatch",
+        threadId: "thread-1",
+        messageId,
+        text: messageId,
+        ...extra,
+      }) as unknown as OrchestrationV2Command;
+
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const factory = yield* RpcSessionFactory;
+          const session = yield* factory.connect(preparedKingsCodeConnection());
+          const dispatch = session.client[ORCHESTRATION_V2_WS_METHODS.dispatchCommand];
+          yield* dispatch(message("queued", { dispatchMode: { type: "queue_after_active" } }));
+          yield* dispatch(
+            message("steer", {
+              dispatchMode: { type: "start_immediately" },
+              deliveryIntent: "steer",
+            }),
+          );
+          yield* dispatch(
+            message("restart", { dispatchMode: { type: "restart_active", targetRunId: "run-1" } }),
+          );
+          yield* dispatch(message("now", { dispatchMode: { type: "start_immediately" } }));
+          const command = (fields: Record<string, unknown>) =>
+            ({ threadId: "thread-1", ...fields }) as unknown as OrchestrationV2Command;
+          yield* dispatch(command({ type: "queue.resume" }));
+          yield* dispatch(command({ type: "queued-run.start", runId: "q-1" }));
+          yield* dispatch(
+            command({ type: "queued-message.promote-to-steer", queuedRunId: "q-2", targetRunId: "r" }),
+          );
+          yield* dispatch(command({ type: "queued-run.reorder", runId: "q-1", beforeRunId: null }));
+          yield* dispatch(command({ type: "queued-run.cancel", runId: "q-1" }));
+          yield* dispatch(command({ type: "queued-run.edit", runId: "q-2", text: "edited" }));
+        }),
+      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+    );
+
+    expect(requests.map(([method]) => method)).toEqual([
+      "turn.queue_add",
+      "turn.steer",
+      "turn.steer",
+      "turn.send",
+      "turn.queue_start",
+      "turn.queue_start",
+      "turn.queue_start",
+      "turn.queue_reorder",
+      "turn.queue_cancel",
+      "turn.queue_edit",
+    ]);
+    expect(requests.slice(4).map(([, params]) => params)).toEqual([
+      { threadId: "thread-1" },
+      { threadId: "thread-1", queuedMessageId: "q-1" },
+      { threadId: "thread-1", queuedMessageId: "q-2" },
+      { threadId: "thread-1", queuedMessageId: "q-1" },
+      { threadId: "thread-1", queuedMessageId: "q-1" },
+      { threadId: "thread-1", queuedMessageId: "q-2", text: "edited" },
     ]);
   });
 
@@ -922,6 +1002,79 @@ describe("kingsCodeAdapter", () => {
     expect(unsent.runtime).toBeNull();
   });
 
+  it("projects the latest queue as queued runs, held while no turn runs", () => {
+    const thread: Thread = {
+      id: "thread-q",
+      projectId: "proj-1",
+      title: "Queue Test",
+      provider: "acp",
+      providerAgentId: "opencode",
+      model: null,
+      providerSessionId: "sess-1",
+      workspaceMode: "local",
+      branch: null,
+      baseRef: null,
+      worktreePath: null,
+      status: "idle",
+      archived: false,
+      lastSeq: 3,
+      createdAtMs: 1_700_000_000_000,
+      updatedAtMs: 1_700_000_020_000,
+      latestTurnId: null,
+      latestTurnStatus: null,
+      latestTurnStartedAtMs: null,
+      latestTurnFinishedAtMs: null,
+    };
+    const queued = (id: string, text: string, position: number) => ({
+      id,
+      threadId: "thread-q",
+      position,
+      text,
+      attachments: [],
+      messageId: `msg-${id}`,
+      model: null,
+      configValues: [],
+      createdAtMs: 1_700_000_010_000 + position,
+    });
+    const events: ThreadEventRecord[] = [
+      {
+        threadId: "thread-q",
+        seq: 1,
+        turnId: null,
+        createdAtMs: 1_700_000_010_000,
+        event: {
+          kind: "queue_updated",
+          thread_id: "thread-q",
+          queued: [queued("q-stale", "stale", 1)],
+        },
+      },
+      {
+        threadId: "thread-q",
+        seq: 2,
+        turnId: null,
+        createdAtMs: 1_700_000_011_000,
+        event: {
+          kind: "queue_updated",
+          thread_id: "thread-q",
+          queued: [queued("q-steer", "steer first", 0), queued("q-next", "then this", 2)],
+        },
+      },
+    ];
+
+    const idle = buildThreadProjection({ thread, turns: [], events });
+    const queuedRuns = idle.runs.filter((run) => run.status === "queued");
+    expect(queuedRuns.map((run) => [run.id, run.queuePosition, run.queueHeld])).toEqual([
+      ["q-steer", 1, true],
+      ["q-next", 2, true],
+    ]);
+    expect(idle.messages.find((message) => message.id === "msg-q-next")?.text).toBe("then this");
+
+    const running = buildThreadProjection({ thread: { ...thread, status: "running" }, turns: [], events });
+    expect(running.runs.filter((run) => run.status === "queued").every((run) => !run.queueHeld)).toBe(
+      true,
+    );
+  });
+
   it("folds durable events, in-flight messages, live deltas, and bounded tool output into ThreadProjection", () => {
     const thread: Thread = {
       id: "thread-1",
@@ -1085,6 +1238,7 @@ describe("kingsCodeAdapter", () => {
             status: "pending",
             createdAtMs: 1_700_000_007_000,
             resolvedAtMs: null,
+            ruleCandidate: { toolKind: "execute", pattern: "rm tmp.txt" },
           },
         ],
       },
@@ -2145,6 +2299,7 @@ describe("kingsCodeAdapter", () => {
             messageId: "msg-1",
             text: "Look at this",
             attachments: persisted.attachments,
+            dispatchMode: { type: "start_immediately" },
           } as unknown as OrchestrationV2Command);
           return { uploadUrl, persisted, assetUrl };
         }),

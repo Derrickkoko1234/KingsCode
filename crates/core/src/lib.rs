@@ -3,7 +3,9 @@
 pub mod blobs;
 pub mod bus;
 pub mod db;
+pub mod queue;
 pub mod reconcile;
+pub mod rules;
 pub mod store;
 
 use thiserror::Error;

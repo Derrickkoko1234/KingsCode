@@ -4,6 +4,8 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+use crate::rpc::AgentConfigValue;
+
 /// How a thread checks out or edits its project repository.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -157,6 +159,18 @@ pub struct PendingApproval {
     pub created_at_ms: i64,
     #[ts(type = "number | null")]
     pub resolved_at_ms: Option<i64>,
+    /// The rule "Always allow in project" stores for this request; `None` when no rule may
+    /// safely cover it (compound shell commands, paths outside the workspace or in `.git`).
+    pub rule_candidate: Option<ApprovalRuleCandidate>,
+}
+
+/// An exact approval rule key: the normalized ACP tool kind plus a safe argv prefix
+/// (`execute`) or an escaped workspace-relative path glob (`read`, `edit`, `delete`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalRuleCandidate {
+    pub tool_kind: String,
+    pub pattern: String,
 }
 
 /// Reference to a user attachment sent with a prompt turn.
@@ -169,6 +183,25 @@ pub struct AttachmentRef {
     #[ts(type = "number")]
     pub size_bytes: u64,
     pub path: Option<String>,
+}
+
+/// A follow-up message waiting to start its own turn once the thread's active turn ends.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct QueuedMessage {
+    pub id: String,
+    pub thread_id: String,
+    /// Sort key only; lower runs first. Not contiguous.
+    #[ts(type = "number")]
+    pub position: i64,
+    pub text: String,
+    pub attachments: Vec<AttachmentRef>,
+    /// The client's id for the user message, kept for the turn this message starts.
+    pub message_id: Option<String>,
+    pub model: Option<String>,
+    pub config_values: Vec<AgentConfigValue>,
+    #[ts(type = "number")]
+    pub created_at_ms: i64,
 }
 
 /// Agent plan step status emitted by ACP `plan` updates.

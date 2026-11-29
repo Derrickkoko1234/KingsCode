@@ -13,6 +13,7 @@ use axum::response::Response;
 use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
 use kingscode_agents::AgentError;
+use kingscode_core::queue::NewQueuedMessage;
 use kingscode_core::{CoreError, ThreadBroadcastItem};
 use kingscode_protocol::{
     AgentInstallParams, AgentInstallResult, AgentLoginIdParams, AgentLoginInputParams,
@@ -30,7 +31,8 @@ use kingscode_protocol::{
     ThreadListResult, ThreadRenameParams, ThreadRenameResult, ThreadSubscribeParams,
     ThreadUnsubscribeParams, ThreadUnsubscribeResult, ThreadUpdateModelParams,
     ThreadUpdateModelResult, ThreadsSubscribeResult, TurnInterruptParams, TurnInterruptResult,
-    TurnSendParams, TurnSendResult, WorkspaceMode,
+    TurnQueueCancelParams, TurnQueueCancelResult, TurnQueueEditParams, TurnQueueReorderParams,
+    TurnQueueResult, TurnQueueStartParams, TurnSendParams, TurnSendResult, WorkspaceMode,
 };
 use uuid::Uuid;
 use serde::Serialize;
@@ -859,6 +861,100 @@ async fn dispatch_rpc(
                 Err(err) => return Err(map_agent_error(err)),
             };
             serialize_result(TurnSendResult { turn })
+        }
+        "turn.queue_add" | "turn.steer" => {
+            let parsed: TurnSendParams = match parse_params(params) {
+                Ok(p) => p,
+                Err(e) => return Err(e),
+            };
+            let thread_id = parsed.thread_id;
+            let message = NewQueuedMessage {
+                text: parsed.text,
+                attachments: match parsed.attachments {
+                    Some(list) => list,
+                    None => Vec::new(),
+                },
+                message_id: parsed.message_id,
+                model: parsed.model,
+                config_values: match parsed.config_values {
+                    Some(list) => list,
+                    None => Vec::new(),
+                },
+            };
+            let result = if method == "turn.steer" {
+                state.agent_manager.steer(&thread_id, message).await
+            } else {
+                state.agent_manager.queue_message(&thread_id, message).await
+            };
+            match result {
+                Ok(result) => serialize_result(result),
+                Err(err) => Err(map_agent_error(err)),
+            }
+        }
+        "turn.queue_start" => {
+            let parsed: TurnQueueStartParams = match parse_params(params) {
+                Ok(p) => p,
+                Err(e) => return Err(e),
+            };
+            match state
+                .agent_manager
+                .start_queued(&parsed.thread_id, parsed.queued_message_id.as_deref())
+                .await
+            {
+                Ok(result) => serialize_result(result),
+                Err(err) => Err(map_agent_error(err)),
+            }
+        }
+        "turn.queue_cancel" => {
+            let parsed: TurnQueueCancelParams = match parse_params(params) {
+                Ok(p) => p,
+                Err(e) => return Err(e),
+            };
+            match state
+                .store
+                .remove_queued_message(&parsed.thread_id, &parsed.queued_message_id)
+                .await
+            {
+                Ok(cancelled) => serialize_result(TurnQueueCancelResult { cancelled }),
+                Err(err) => Err(map_core_error(err)),
+            }
+        }
+        "turn.queue_reorder" => {
+            let parsed: TurnQueueReorderParams = match parse_params(params) {
+                Ok(p) => p,
+                Err(e) => return Err(e),
+            };
+            match state
+                .store
+                .move_queued_message(
+                    &parsed.thread_id,
+                    &parsed.queued_message_id,
+                    parsed.before_queued_message_id.as_deref(),
+                )
+                .await
+            {
+                Ok(queued) => serialize_result(TurnQueueResult { queued }),
+                Err(err) => Err(map_core_error(err)),
+            }
+        }
+        "turn.queue_edit" => {
+            let parsed: TurnQueueEditParams = match parse_params(params) {
+                Ok(p) => p,
+                Err(e) => return Err(e),
+            };
+            match state
+                .agent_manager
+                .edit_queued(
+                    &parsed.thread_id,
+                    &parsed.queued_message_id,
+                    &parsed.text,
+                    parsed.attachments,
+                )
+                .await
+            {
+                Ok(queued) => serialize_result(TurnQueueResult { queued }),
+                Err(err) => Err(map_agent_error(err)),
+            }
         }
         "turn.interrupt" => {
             let parsed: TurnInterruptParams = match parse_params(params) {

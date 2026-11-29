@@ -15,6 +15,13 @@ import type {
   AgentProbeResult,
   AppSettings,
   ApprovalDecision as DaemonApprovalDecision,
+  ApprovalRuleCandidate,
+  QueuedMessage as DaemonQueuedMessage,
+  TurnQueueCancelParams,
+  TurnQueueEditParams,
+  TurnQueueReorderParams,
+  TurnQueueStartParams,
+  TurnSendParams,
   AttachmentCreateAssetUrlResult as DaemonAttachmentCreateAssetUrlResult,
   AttachmentCreateUploadResult as DaemonAttachmentCreateUploadResult,
   AttachmentPersistInlineResult as DaemonAttachmentPersistInlineResult,
@@ -152,6 +159,7 @@ import {
   type ProjectWriteFileInput,
   type ProjectWriteFileResult,
   type ProviderApprovalDecision,
+  type ProviderApprovalOption,
   type ProviderAuthCancelInput,
   type ProviderAuthMethod,
   type ProviderAuthRespondInput,
@@ -343,6 +351,55 @@ function mapApprovalDecisionToDaemon(
     case "cancel":
     default:
       return "deny";
+  }
+}
+
+/**
+ * Buttons for a daemon approval card. "Always allow" is offered only when the daemon can store
+ * an exact project rule for the request, and its label names that rule, so the user sees what
+ * future requests it will approve. Without a candidate (compound shell commands, paths outside
+ * the workspace or in `.git`) only one-off answers are possible.
+ */
+function approvalOptionsFor(
+  ruleCandidate: ApprovalRuleCandidate | null | undefined,
+): ProviderApprovalOption[] {
+  const alwaysAllow: ProviderApprovalOption[] = ruleCandidate
+    ? [
+        {
+          decision: "acceptAlways",
+          label:
+            ruleCandidate.toolKind === "execute"
+              ? `Always allow commands starting with "${ruleCandidate.pattern}" in this project`
+              : `Always allow ${ruleCandidate.toolKind} on "${ruleCandidate.pattern}" in this project`,
+        },
+      ]
+    : [];
+  return [
+    { decision: "decline", label: "Decline" },
+    ...alwaysAllow,
+    { decision: "accept", label: "Approve" },
+  ];
+}
+
+/**
+ * Which daemon request delivers a composer send. While a turn runs, the composer asks either to
+ * queue the message or to steer the turn; a restart is a steer too, since ACP agents can only be
+ * steered by interrupting the turn and prompting again.
+ */
+function daemonMethodForDispatch(cmd: {
+  readonly dispatchMode: { readonly type: string };
+  readonly deliveryIntent?: string | undefined;
+}): "turn.send" | "turn.queue_add" | "turn.steer" {
+  switch (cmd.dispatchMode.type) {
+    case "queue_after_active":
+      return "turn.queue_add";
+    case "steer_active":
+    case "restart_active":
+      return "turn.steer";
+    default:
+      return cmd.deliveryIntent === "steer" || cmd.deliveryIntent === "restart"
+        ? "turn.steer"
+        : "turn.send";
   }
 }
 
@@ -1359,6 +1416,9 @@ export function buildThreadProjection(
   const toRunId = (turnId: string | null): RunId | null =>
     turnId && turnById.has(turnId) ? RunId.make(turnId) : turnId ? RunId.make(turnId) : null;
 
+  // Each queue change stores the whole queue, so the latest one is the current queue.
+  let latestQueue: ReadonlyArray<DaemonQueuedMessage> = [];
+
   for (const record of sortedEvents) {
     const evt: DurableEvent = record.event;
     const evtTimestamp = utcFromMs(record.createdAtMs);
@@ -1698,6 +1758,7 @@ export function buildThreadProjection(
           requestId,
           requestKind: "permission",
           prompt: evt.summary || `Approve ${evt.tool_name}?`,
+          options: approvalOptionsFor(evt.rule_candidate),
         });
         break;
       }
@@ -1714,7 +1775,7 @@ export function buildThreadProjection(
           evt.decision === "allow_once"
             ? "accept"
             : evt.decision === "allow_project"
-              ? "acceptForSession"
+              ? "acceptAlways"
               : evt.decision === "deny"
                 ? "decline"
                 : undefined;
@@ -1770,6 +1831,10 @@ export function buildThreadProjection(
         break;
       }
 
+      case "queue_updated":
+        latestQueue = evt.queued;
+        break;
+
       case "turn_started":
       case "mode_changed":
       case "context_usage":
@@ -1783,6 +1848,56 @@ export function buildThreadProjection(
       case "thread_deleted":
         break;
     }
+  }
+
+  // Queued follow-ups become queued runs, which the composer's queue panel lists and acts on.
+  // The queue only waits on its own while a turn runs; otherwise it is paused (held) until the
+  // user resumes it. A message whose turn already started is skipped until the queue update
+  // that removes it arrives.
+  const isTurnActive = thread.status === "running" || thread.status === "waiting_approval";
+  const startedMessageIds = new Set<string>(messages.map((message) => message.id));
+  let queuedOrdinal = runs.reduce((max, run) => Math.max(max, run.ordinal), 0);
+  let queuePosition = 0;
+  for (const queued of latestQueue) {
+    const messageId = MessageId.make(queued.messageId ?? `queued-${queued.id}`);
+    if (startedMessageIds.has(messageId)) continue;
+    const runId = RunId.make(queued.id);
+    const queuedAt = utcFromMs(queued.createdAtMs);
+    queuedOrdinal += 1;
+    queuePosition += 1;
+    runs.push({
+      id: runId,
+      threadId,
+      ordinal: queuedOrdinal,
+      providerInstanceId: instanceId,
+      modelSelection,
+      providerThreadId: appThread.activeProviderThreadId,
+      userMessageId: messageId,
+      rootNodeId: null,
+      activeAttemptId: null,
+      status: "queued",
+      queuePosition,
+      queueHeld: !isTurnActive,
+      requestedAt: queuedAt,
+      startedAt: null,
+      completedAt: null,
+      checkpointId: null,
+      contextHandoffId: null,
+    });
+    messages.push({
+      createdBy: "user",
+      creationSource: "user_ui",
+      id: messageId,
+      threadId,
+      runId,
+      nodeId: NodeId.make(`node-queued-${queued.id}`),
+      role: "user",
+      text: queued.text,
+      attachments: mapDaemonAttachmentsToChat(queued.attachments),
+      streaming: false,
+      createdAt: queuedAt,
+      updatedAt: queuedAt,
+    });
   }
 
   // Merge in-flight buffers and live deltas for unfinalized messages/thinking/tools.
@@ -1966,6 +2081,7 @@ export function buildThreadProjection(
       requestId,
       requestKind: "permission",
       prompt: pending.summary || `Approve ${pending.toolName}?`,
+      options: approvalOptionsFor(pending.ruleCandidate),
     });
   }
 
@@ -3301,7 +3417,7 @@ export function createKingsCodeRpcSessionLayer(
             case "message.dispatch": {
               const configValues = configValuesFromSelections(cmd.modelSelection?.options);
               const daemonAttachments = mapChatAttachmentsToDaemon(cmd.attachments);
-              await daemonClient.request("turn.send", {
+              await daemonClient.request(daemonMethodForDispatch(cmd), {
                 threadId: cmd.threadId,
                 text: cmd.text,
                 ...(daemonAttachments.length > 0 ? { attachments: daemonAttachments } : {}),
@@ -3309,7 +3425,7 @@ export function createKingsCodeRpcSessionLayer(
                 messageId: cmd.messageId,
                 ...(cmd.modelSelection?.model ? { model: cmd.modelSelection.model } : {}),
                 ...(configValues.length > 0 ? { configValues } : {}),
-              });
+              } satisfies TurnSendParams);
               return { sequence: 0 };
             }
             case "run.interrupt":
@@ -3352,13 +3468,53 @@ export function createKingsCodeRpcSessionLayer(
               throw new Error("Forking threads isn't available in KingsCode yet.");
             case "checkpoint.rollback":
               throw new Error("Rolling back checkpoints isn't available in KingsCode yet.");
-            case "queued-message.promote-to-steer":
-            case "queue.resume":
-            case "queued-run.start":
-            case "queued-run.reorder":
-            case "queued-run.cancel":
-            case "queued-run.edit":
-              throw new Error("Message queuing and steering isn't available in KingsCode yet.");
+            // On an idle thread these start the message; during a turn they steer it.
+            case "queue.resume": {
+              await daemonClient.request("turn.queue_start", {
+                threadId: cmd.threadId,
+              } satisfies TurnQueueStartParams);
+              return { sequence: 0 };
+            }
+            case "queued-run.start": {
+              await daemonClient.request("turn.queue_start", {
+                threadId: cmd.threadId,
+                queuedMessageId: cmd.runId,
+              } satisfies TurnQueueStartParams);
+              return { sequence: 0 };
+            }
+            case "queued-message.promote-to-steer": {
+              await daemonClient.request("turn.queue_start", {
+                threadId: cmd.threadId,
+                queuedMessageId: cmd.queuedRunId,
+              } satisfies TurnQueueStartParams);
+              return { sequence: 0 };
+            }
+            case "queued-run.reorder": {
+              await daemonClient.request("turn.queue_reorder", {
+                threadId: cmd.threadId,
+                queuedMessageId: cmd.runId,
+                ...(cmd.beforeRunId !== null ? { beforeQueuedMessageId: cmd.beforeRunId } : {}),
+              } satisfies TurnQueueReorderParams);
+              return { sequence: 0 };
+            }
+            case "queued-run.cancel": {
+              await daemonClient.request("turn.queue_cancel", {
+                threadId: cmd.threadId,
+                queuedMessageId: cmd.runId,
+              } satisfies TurnQueueCancelParams);
+              return { sequence: 0 };
+            }
+            case "queued-run.edit": {
+              await daemonClient.request("turn.queue_edit", {
+                threadId: cmd.threadId,
+                queuedMessageId: cmd.runId,
+                text: cmd.text,
+                ...(cmd.attachments !== undefined
+                  ? { attachments: mapChatAttachmentsToDaemon(cmd.attachments) }
+                  : {}),
+              } satisfies TurnQueueEditParams);
+              return { sequence: 0 };
+            }
             case "thread.pull-request.link":
             case "thread.pull-request.unlink":
             case "thread.pull-request-link.sync":

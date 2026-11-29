@@ -9,10 +9,12 @@ description = "SQLite persistence, two-tier event bus, and crash reconciliation 
 workspace = true
 
 [dependencies]
+globset.workspace = true
 kingscode-protocol = { path = "../protocol" }
 parking_lot.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+shlex.workspace = true
 sqlx.workspace = true
 sysinfo.workspace = true
 thiserror.workspace = true

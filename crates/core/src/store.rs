@@ -8,9 +8,10 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use kingscode_protocol::{
-    AppSettings, ApprovalDecision, ApprovalStatus, DurableEvent, EphemeralDelta, PendingApproval,
-    Project, ProjectAddParams, ProjectUpdateParams, ProviderKind, Thread, ThreadCreateParams,
-    ThreadEventRecord, ThreadStatus, ThreadSubscribeResult, Turn, TurnStatus, WorkspaceMode,
+    AppSettings, ApprovalDecision, ApprovalRuleCandidate, ApprovalStatus, DurableEvent,
+    EphemeralDelta, PendingApproval, Project, ProjectAddParams, ProjectUpdateParams, ProviderKind,
+    Thread, ThreadCreateParams, ThreadEventRecord, ThreadStatus, ThreadSubscribeResult, Turn,
+    TurnStatus, WorkspaceMode,
 };
 use sqlx::{Row, sqlite::SqliteRow};
 use tokio::process::Command;
@@ -20,6 +21,9 @@ use uuid::Uuid;
 use crate::CoreError;
 use crate::bus::{EventBus, GlobalBroadcastItem, ThreadBroadcastItem};
 use crate::db::CoreDb;
+use crate::rules::{
+    ApprovalRule, PermissionSubject, RuleDecision, RuleSubject, RuleVerdict, evaluate_rules,
+};
 
 /// Result of resolving a pending approval atomically.
 #[derive(Debug, Clone)]
@@ -67,7 +71,7 @@ fn utf8_preview(text: &str, max_bytes: usize) -> &str {
     }
 }
 
-fn now_epoch_ms() -> i64 {
+pub(crate) fn now_epoch_ms() -> i64 {
     match SystemTime::now().duration_since(UNIX_EPOCH) {
         Ok(dur) => match i64::try_from(dur.as_millis()) {
             Ok(ms) => ms,
@@ -77,25 +81,25 @@ fn now_epoch_ms() -> i64 {
     }
 }
 
-fn db_err(context: &str, err: sqlx::Error) -> CoreError {
+pub(crate) fn db_err(context: &str, err: sqlx::Error) -> CoreError {
     CoreError::Database(format!("{context}: {err}"))
 }
 
-fn row_str(row: &SqliteRow, col: &str) -> Result<String, CoreError> {
+pub(crate) fn row_str(row: &SqliteRow, col: &str) -> Result<String, CoreError> {
     match row.try_get::<String, _>(col) {
         Ok(val) => Ok(val),
         Err(err) => Err(db_err(col, err)),
     }
 }
 
-fn row_opt_str(row: &SqliteRow, col: &str) -> Result<Option<String>, CoreError> {
+pub(crate) fn row_opt_str(row: &SqliteRow, col: &str) -> Result<Option<String>, CoreError> {
     match row.try_get::<Option<String>, _>(col) {
         Ok(val) => Ok(val),
         Err(err) => Err(db_err(col, err)),
     }
 }
 
-fn row_i64(row: &SqliteRow, col: &str) -> Result<i64, CoreError> {
+pub(crate) fn row_i64(row: &SqliteRow, col: &str) -> Result<i64, CoreError> {
     match row.try_get::<i64, _>(col) {
         Ok(val) => Ok(val),
         Err(err) => Err(db_err(col, err)),
@@ -472,6 +476,18 @@ fn row_to_approval(row: &SqliteRow) -> Result<PendingApproval, CoreError> {
             )));
         }
     };
+    let rule_candidate = match row_opt_str(row, "rule_candidate_json") {
+        Ok(None) => None,
+        Ok(Some(json)) => match serde_json::from_str::<ApprovalRuleCandidate>(&json) {
+            Ok(candidate) => Some(candidate),
+            Err(err) => {
+                return Err(CoreError::Serialization(format!(
+                    "decode approval rule candidate: {err}"
+                )));
+            }
+        },
+        Err(e) => return Err(e),
+    };
     Ok(PendingApproval {
         id: match row_str(row, "id") {
             Ok(v) => v,
@@ -506,6 +522,7 @@ fn row_to_approval(row: &SqliteRow) -> Result<PendingApproval, CoreError> {
             Ok(v) => v,
             Err(e) => return Err(e),
         },
+        rule_candidate,
     })
 }
 
@@ -554,6 +571,7 @@ fn durable_event_kind(event: &DurableEvent) -> &'static str {
         DurableEvent::ToolCallFinished { .. } => "tool_call_finished",
         DurableEvent::PermissionRequested { .. } => "permission_requested",
         DurableEvent::PermissionResolved { .. } => "permission_resolved",
+        DurableEvent::QueueUpdated { .. } => "queue_updated",
         DurableEvent::PlanUpdated { .. } => "plan_updated",
         DurableEvent::ModeChanged { .. } => "mode_changed",
         DurableEvent::AvailableCommandsUpdated { .. } => "available_commands_updated",
@@ -1802,6 +1820,7 @@ impl CoreStore {
         tool_name: &str,
         summary: &str,
         payload: serde_json::Value,
+        rule_candidate: Option<ApprovalRuleCandidate>,
     ) -> Result<PendingApproval, CoreError> {
         let id = Uuid::new_v4().to_string();
         let now_ms = now_epoch_ms();
@@ -1809,10 +1828,21 @@ impl CoreStore {
             Ok(json) => json,
             Err(err) => return Err(CoreError::Serialization(format!("encode approval: {err}"))),
         };
+        let rule_candidate_json = match &rule_candidate {
+            Some(candidate) => match serde_json::to_string(candidate) {
+                Ok(json) => Some(json),
+                Err(err) => {
+                    return Err(CoreError::Serialization(format!(
+                        "encode approval rule candidate: {err}"
+                    )));
+                }
+            },
+            None => None,
+        };
 
         if let Err(err) = sqlx::query(
-            "INSERT INTO pending_approvals (id, thread_id, turn_id, tool_name, summary, payload_json, status, created_at_ms, resolved_at_ms) \
-             VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, NULL)",
+            "INSERT INTO pending_approvals (id, thread_id, turn_id, tool_name, summary, payload_json, status, created_at_ms, resolved_at_ms, rule_candidate_json) \
+             VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, NULL, ?)",
         )
         .bind(&id)
         .bind(thread_id)
@@ -1821,6 +1851,7 @@ impl CoreStore {
         .bind(summary)
         .bind(&payload_json)
         .bind(now_ms)
+        .bind(&rule_candidate_json)
         .execute(self.db.writer())
         .await
         {
@@ -1837,7 +1868,64 @@ impl CoreStore {
             status: ApprovalStatus::Pending,
             created_at_ms: now_ms,
             resolved_at_ms: None,
+            rule_candidate,
         })
+    }
+
+    /// Checks a permission request against the approval rules in scope for `thread_id`: rules
+    /// for the thread's provider agent and tool kind, in its project or global.
+    pub async fn evaluate_approval_rules(
+        &self,
+        thread_id: &str,
+        subject: &PermissionSubject,
+    ) -> Result<RuleVerdict, CoreError> {
+        if subject.subject == RuleSubject::Unmatchable {
+            return Ok(RuleVerdict::Ask);
+        }
+        let rows = match sqlx::query(
+            "SELECT r.tool_kind, r.pattern, r.decision FROM approval_rules r \
+             JOIN threads t ON t.id = ? \
+             WHERE r.provider_agent_id = t.provider_agent_id AND r.tool_kind = ? \
+               AND (r.project_id = t.project_id OR r.project_id IS NULL)",
+        )
+        .bind(thread_id)
+        .bind(&subject.tool_kind)
+        .fetch_all(self.db.reader())
+        .await
+        {
+            Ok(rows) => rows,
+            Err(err) => return Err(db_err("evaluate_approval_rules", err)),
+        };
+
+        let mut rules = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let decision = match row_str(row, "decision") {
+                Ok(raw) => match raw.as_str() {
+                    "allow" => RuleDecision::Allow,
+                    "deny" => RuleDecision::Deny,
+                    other => {
+                        return Err(CoreError::Serialization(format!(
+                            "unknown approval rule decision '{other}'"
+                        )));
+                    }
+                },
+                Err(err) => return Err(err),
+            };
+            let tool_kind = match row_str(row, "tool_kind") {
+                Ok(v) => v,
+                Err(err) => return Err(err),
+            };
+            let pattern = match row_str(row, "pattern") {
+                Ok(v) => v,
+                Err(err) => return Err(err),
+            };
+            rules.push(ApprovalRule {
+                tool_kind,
+                pattern,
+                decision,
+            });
+        }
+        Ok(evaluate_rules(&rules, subject))
     }
 
     pub async fn list_pending_approvals(
@@ -1847,7 +1935,7 @@ impl CoreStore {
         let rows = match thread_id {
             Some(tid) => {
                 sqlx::query(
-                    "SELECT id, thread_id, turn_id, tool_name, summary, payload_json, status, created_at_ms, resolved_at_ms \
+                    "SELECT id, thread_id, turn_id, tool_name, summary, payload_json, status, created_at_ms, resolved_at_ms, rule_candidate_json \
                      FROM pending_approvals WHERE thread_id = ? AND status = 'pending' ORDER BY created_at_ms ASC",
                 )
                 .bind(tid)
@@ -1856,7 +1944,7 @@ impl CoreStore {
             }
             None => {
                 sqlx::query(
-                    "SELECT id, thread_id, turn_id, tool_name, summary, payload_json, status, created_at_ms, resolved_at_ms \
+                    "SELECT id, thread_id, turn_id, tool_name, summary, payload_json, status, created_at_ms, resolved_at_ms, rule_candidate_json \
                      FROM pending_approvals WHERE status = 'pending' ORDER BY created_at_ms ASC",
                 )
                 .fetch_all(self.db.reader())
@@ -1881,7 +1969,7 @@ impl CoreStore {
 
     pub async fn get_approval(&self, approval_id: &str) -> Result<PendingApproval, CoreError> {
         let row_opt = match sqlx::query(
-            "SELECT id, thread_id, turn_id, tool_name, summary, payload_json, status, created_at_ms, resolved_at_ms \
+            "SELECT id, thread_id, turn_id, tool_name, summary, payload_json, status, created_at_ms, resolved_at_ms, rule_candidate_json \
              FROM pending_approvals WHERE id = ?",
         )
         .bind(approval_id)
@@ -1900,6 +1988,9 @@ impl CoreStore {
 
     /// Idempotent resolution: updates `status` ONLY IF currently `'pending'`.
     /// Duplicate calls return `already_resolved: true` without error.
+    ///
+    /// `AllowProject` also stores the approval's rule candidate as a project `allow` rule in the
+    /// same transaction, and fails with `InvalidInput` when the approval has no candidate.
     pub async fn resolve_pending_approval(
         &self,
         approval_id: &str,
@@ -1913,20 +2004,67 @@ impl CoreStore {
         };
         let now_ms = now_epoch_ms();
 
+        let rule_to_store = if decision == ApprovalDecision::AllowProject {
+            let current = match self.get_approval(approval_id).await {
+                Ok(a) => a,
+                Err(err) => return Err(err),
+            };
+            match current.rule_candidate {
+                Some(candidate) => Some(candidate),
+                // A repeat of an answered request stays idempotent below.
+                None if current.status != ApprovalStatus::Pending => None,
+                None => {
+                    return Err(CoreError::InvalidInput(
+                        "this request can't be saved as a project rule; approve it once instead"
+                            .to_string(),
+                    ));
+                }
+            }
+        } else {
+            None
+        };
+
+        let mut tx = match self.db.writer().begin().await {
+            Ok(tx) => tx,
+            Err(err) => return Err(db_err("begin resolve_pending_approval tx", err)),
+        };
         let result = match sqlx::query(
             "UPDATE pending_approvals SET status = ?, resolved_at_ms = ? WHERE id = ? AND status = 'pending'",
         )
         .bind(approval_status_str(target_status))
         .bind(now_ms)
         .bind(approval_id)
-        .execute(self.db.writer())
+        .execute(&mut *tx)
         .await
         {
             Ok(res) => res,
             Err(err) => return Err(db_err("resolve_pending_approval", err)),
         };
-
         let already_resolved = result.rows_affected() == 0;
+
+        if let (false, Some(candidate)) = (already_resolved, rule_to_store) {
+            // An existing rule with the same key (even a `deny`) is kept as is.
+            if let Err(err) = sqlx::query(
+                "INSERT OR IGNORE INTO approval_rules \
+                 (id, project_id, provider_agent_id, tool_kind, pattern, decision, created_at_ms) \
+                 SELECT ?, t.project_id, t.provider_agent_id, ?, ?, 'allow', ? \
+                 FROM pending_approvals a JOIN threads t ON t.id = a.thread_id WHERE a.id = ?",
+            )
+            .bind(Uuid::new_v4().to_string())
+            .bind(&candidate.tool_kind)
+            .bind(&candidate.pattern)
+            .bind(now_ms)
+            .bind(approval_id)
+            .execute(&mut *tx)
+            .await
+            {
+                return Err(db_err("insert approval rule", err));
+            }
+        }
+        if let Err(err) = tx.commit().await {
+            return Err(db_err("commit resolve_pending_approval tx", err));
+        }
+
         let approval = match self.get_approval(approval_id).await {
             Ok(a) => a,
             Err(err) => return Err(err),

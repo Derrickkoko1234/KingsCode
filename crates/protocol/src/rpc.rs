@@ -5,7 +5,7 @@ use ts_rs::TS;
 
 use crate::domain::{
     AppSettings, ApprovalDecision, AttachmentRef, InFlightSnapshot, PendingApproval, Project,
-    ProviderKind, Thread, Turn, WorkspaceMode,
+    ProviderKind, QueuedMessage, Thread, Turn, WorkspaceMode,
 };
 use crate::events::ThreadEventRecord;
 
@@ -310,6 +310,70 @@ pub struct TurnSendParams {
 #[serde(rename_all = "camelCase")]
 pub struct TurnSendResult {
     pub turn: Turn,
+}
+
+/// Result of `turn.queue_add`, `turn.steer` and `turn.queue_start`: the turn that started now,
+/// or the queued message that will start once the active turn ends.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnFollowUpResult {
+    pub turn: Option<Turn>,
+    pub queued: Option<QueuedMessage>,
+}
+
+/// `turn.queue_start`: sends a queued message now (the first one when no ID is given). While a
+/// turn runs, this steers: the active turn is interrupted and the message starts next.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnQueueStartParams {
+    pub thread_id: String,
+    #[serde(default)]
+    #[ts(optional)]
+    pub queued_message_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnQueueCancelParams {
+    pub thread_id: String,
+    pub queued_message_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnQueueCancelResult {
+    pub cancelled: bool,
+}
+
+/// `turn.queue_reorder`: moves a queued message before another, or to the end when
+/// `before_queued_message_id` is absent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnQueueReorderParams {
+    pub thread_id: String,
+    pub queued_message_id: String,
+    #[serde(default)]
+    #[ts(optional)]
+    pub before_queued_message_id: Option<String>,
+}
+
+/// `turn.queue_edit`: replaces a queued message's text, and its attachments when given.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnQueueEditParams {
+    pub thread_id: String,
+    pub queued_message_id: String,
+    pub text: String,
+    #[serde(default)]
+    #[ts(optional)]
+    pub attachments: Option<Vec<AttachmentRef>>,
+}
+
+/// The thread's queue, in run order, after a reorder or edit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnQueueResult {
+    pub queued: Vec<QueuedMessage>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

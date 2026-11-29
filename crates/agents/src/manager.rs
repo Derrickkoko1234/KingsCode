@@ -7,11 +7,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
+use kingscode_core::queue::NewQueuedMessage;
 use kingscode_core::{ApprovalResolution, CoreError, CoreStore};
 use kingscode_env::EnvResolver;
 use kingscode_protocol::{
     AcpAgentConfig, AgentConfigValue, AgentInstall, AgentLogin, AgentProbe, ApprovalDecision,
-    AttachmentRef, DurableEvent, ThreadStatus, Turn,
+    AttachmentRef, DurableEvent, Thread, ThreadStatus, Turn, TurnFollowUpResult,
 };
 use parking_lot::Mutex;
 use tokio::sync::{RwLock, mpsc, oneshot, watch};
@@ -19,7 +20,9 @@ use tracing::warn;
 use uuid::Uuid;
 
 use crate::AgentError;
-use crate::acp::{AcpLaunchConfig, SessionCommand, spawn_acp_session_actor};
+use crate::acp::{
+    AcpLaunchConfig, SessionCommand, TurnEndedHook, TurnOutcome, spawn_acp_session_actor,
+};
 use crate::install::{InstallEffects, InstallManager};
 use crate::login::{LoginLaunch, LoginManager};
 use crate::probe::{ProbeCache, logout_until_cancelled, probe_until_cancelled};
@@ -42,6 +45,10 @@ pub struct AgentManager {
     cancel_short_sessions: watch::Sender<bool>,
     /// Read-held by each probe or sign-out so shutdown can wait for their processes.
     short_sessions: RwLock<()>,
+    /// Actors report finished turns here; one task started in `new` drains the queue for them.
+    turn_ended_tx: mpsc::UnboundedSender<(String, TurnOutcome)>,
+    /// Per thread, the queued message a steer interrupted the active turn to start.
+    pending_steers: Mutex<HashMap<String, String>>,
 }
 
 /// An empty working directory for a probe or sign-out, removed on drop.
@@ -73,7 +80,8 @@ impl AgentManager {
         env_resolver: Arc<EnvResolver>,
         active_turns_hook: Option<Arc<dyn Fn(usize) + Send + Sync>>,
     ) -> Arc<Self> {
-        Arc::new(Self {
+        let (turn_ended_tx, mut turn_ended_rx) = mpsc::unbounded_channel();
+        let manager = Arc::new(Self {
             store,
             env_resolver,
             sessions: Mutex::new(HashMap::new()),
@@ -86,7 +94,21 @@ impl AgentManager {
             installs: InstallManager::default(),
             cancel_short_sessions: watch::Sender::new(false),
             short_sessions: RwLock::new(()),
-        })
+            turn_ended_tx,
+            pending_steers: Mutex::new(HashMap::new()),
+        });
+        // Runs apart from the actors so a finished turn can start the next one without an
+        // actor waiting on itself; holds only a weak reference so the manager can drop.
+        let weak_manager = Arc::downgrade(&manager);
+        tokio::spawn(async move {
+            while let Some((thread_id, outcome)) = turn_ended_rx.recv().await {
+                let Some(manager) = weak_manager.upgrade() else {
+                    break;
+                };
+                manager.on_turn_ended(thread_id, outcome).await;
+            }
+        });
+        manager
     }
 
     /// Registers an explicit command/args override for a `provider_agent_id` (useful for
@@ -399,8 +421,7 @@ impl AgentManager {
             Ok(t) => t,
             Err(err) => return Err(AgentError::Core(err)),
         };
-        if thread.status == ThreadStatus::Running || thread.status == ThreadStatus::WaitingApproval
-        {
+        if is_thread_busy(&thread) {
             return Err(AgentError::ThreadBusy);
         }
         if thread.workspace_mode == kingscode_protocol::WorkspaceMode::Local {
@@ -436,26 +457,10 @@ impl AgentManager {
             )));
         }
 
-        let mut resolved_attachments = Vec::with_capacity(attachments.len());
-        for mut att in attachments {
-            if !att.id.trim().is_empty() {
-                match self.store.bind_blob_to_thread(&att.id, thread_id).await {
-                    Ok(rec) => {
-                        att.mime_type = rec.mime_type.clone();
-                        att.size_bytes = match u64::try_from(rec.size_bytes.max(0)) {
-                            Ok(n) => n,
-                            Err(_) => 0,
-                        };
-                        if let Ok(abs_path) = self.store.blob_abs_path(&rec) {
-                            att.path = Some(abs_path.to_string_lossy().into_owned());
-                        }
-                    }
-                    Err(CoreError::NotFound(_)) => {}
-                    Err(err) => return Err(AgentError::Core(err)),
-                }
-            }
-            resolved_attachments.push(att);
-        }
+        let resolved_attachments = match self.resolve_attachments(thread_id, attachments).await {
+            Ok(list) => list,
+            Err(err) => return Err(err),
+        };
 
         if let Some(ref model_id) = model {
             let _ = self
@@ -542,11 +547,17 @@ impl AgentManager {
             env: self.env_resolver.current_env(),
         };
 
+        let turn_ended_tx = self.turn_ended_tx.clone();
+        let turn_ended_hook: TurnEndedHook = Arc::new(move |ended_thread_id, outcome| {
+            // Fails only once the manager is gone, when there is no queue to drain.
+            let _ = turn_ended_tx.send((ended_thread_id, outcome));
+        });
         let tx = spawn_acp_session_actor(
             launch_cfg,
             self.store.clone(),
             Arc::clone(&self.active_turns),
             self.active_turns_hook.clone(),
+            Some(turn_ended_hook),
         );
         {
             let mut guard = self.sessions.lock();
@@ -561,6 +572,283 @@ impl AgentManager {
         }
 
         Ok(turn)
+    }
+
+    /// Binds uploaded attachments to the thread and fills in their stored type, size and path.
+    async fn resolve_attachments(
+        &self,
+        thread_id: &str,
+        attachments: Vec<AttachmentRef>,
+    ) -> Result<Vec<AttachmentRef>, AgentError> {
+        let mut resolved_attachments = Vec::with_capacity(attachments.len());
+        for mut att in attachments {
+            if !att.id.trim().is_empty() {
+                match self.store.bind_blob_to_thread(&att.id, thread_id).await {
+                    Ok(rec) => {
+                        att.mime_type = rec.mime_type.clone();
+                        att.size_bytes = match u64::try_from(rec.size_bytes.max(0)) {
+                            Ok(n) => n,
+                            Err(_) => 0,
+                        };
+                        if let Ok(abs_path) = self.store.blob_abs_path(&rec) {
+                            att.path = Some(abs_path.to_string_lossy().into_owned());
+                        }
+                    }
+                    Err(CoreError::NotFound(_)) => {}
+                    Err(err) => return Err(AgentError::Core(err)),
+                }
+            }
+            resolved_attachments.push(att);
+        }
+        Ok(resolved_attachments)
+    }
+
+    /// Queues a follow-up behind the active turn. When the thread is idle and nothing is queued
+    /// (the turn ended before the message arrived), it starts right away instead.
+    pub async fn queue_message(
+        &self,
+        thread_id: &str,
+        message: NewQueuedMessage,
+    ) -> Result<TurnFollowUpResult, AgentError> {
+        let thread = match self.store.get_thread(thread_id).await {
+            Ok(t) => t,
+            Err(err) => return Err(AgentError::Core(err)),
+        };
+        if !is_thread_busy(&thread) {
+            let queue_is_empty = match self.store.list_queued_messages(thread_id).await {
+                Ok(list) => list.is_empty(),
+                Err(err) => return Err(AgentError::Core(err)),
+            };
+            if queue_is_empty {
+                return self.start_message_now(thread_id, message).await;
+            }
+        }
+        self.enqueue(thread_id, message, false).await
+    }
+
+    /// Redirects the active turn. ACP agents can't take input mid-turn, so the message goes to
+    /// the front of the queue, the active turn is interrupted, and the message starts as soon as
+    /// the interruption lands. With no active turn, the message simply starts.
+    pub async fn steer(
+        &self,
+        thread_id: &str,
+        message: NewQueuedMessage,
+    ) -> Result<TurnFollowUpResult, AgentError> {
+        let thread = match self.store.get_thread(thread_id).await {
+            Ok(t) => t,
+            Err(err) => return Err(AgentError::Core(err)),
+        };
+        if !is_thread_busy(&thread) {
+            return self.start_message_now(thread_id, message).await;
+        }
+        let result = match self.enqueue(thread_id, message, true).await {
+            Ok(result) => result,
+            Err(err) => return Err(err),
+        };
+        if let Some(ref queued) = result.queued {
+            self.interrupt_to_start(thread_id, &queued.id).await;
+        }
+        Ok(result)
+    }
+
+    /// Sends a queued message now: the first one when `queued_message_id` is `None`. On an idle
+    /// thread it starts a turn (this is how a paused queue resumes); during a turn it steers.
+    pub async fn start_queued(
+        &self,
+        thread_id: &str,
+        queued_message_id: Option<&str>,
+    ) -> Result<TurnFollowUpResult, AgentError> {
+        let queued = match self
+            .store
+            .get_queued_message(thread_id, queued_message_id)
+            .await
+        {
+            Ok(Some(item)) => item,
+            Ok(None) => {
+                return Err(AgentError::Core(CoreError::NotFound(
+                    match queued_message_id {
+                        Some(id) => format!("queued message '{id}'"),
+                        None => "queued message".to_string(),
+                    },
+                )));
+            }
+            Err(err) => return Err(AgentError::Core(err)),
+        };
+        let thread = match self.store.get_thread(thread_id).await {
+            Ok(t) => t,
+            Err(err) => return Err(AgentError::Core(err)),
+        };
+
+        if is_thread_busy(&thread) {
+            let first_id = match self.store.get_queued_message(thread_id, None).await {
+                Ok(first) => first.map(|item| item.id),
+                Err(err) => return Err(AgentError::Core(err)),
+            };
+            if let Some(first_id) = first_id.filter(|first_id| *first_id != queued.id)
+                && let Err(err) = self
+                    .store
+                    .move_queued_message(thread_id, &queued.id, Some(&first_id))
+                    .await
+            {
+                return Err(AgentError::Core(err));
+            }
+            self.interrupt_to_start(thread_id, &queued.id).await;
+            return Ok(TurnFollowUpResult {
+                turn: None,
+                queued: Some(queued),
+            });
+        }
+
+        let turn = match self
+            .send_turn(
+                thread_id,
+                queued.text.clone(),
+                queued.attachments.clone(),
+                queued.model.clone(),
+                queued.config_values.clone(),
+                queued.message_id.clone(),
+            )
+            .await
+        {
+            Ok(turn) => turn,
+            Err(err) => return Err(err),
+        };
+        // The turn already started, so a failure here only leaves a stale row; don't fail it.
+        if let Err(err) = self
+            .store
+            .remove_queued_message(thread_id, &queued.id)
+            .await
+        {
+            warn!(error = %err, "failed to remove a started queued message");
+        }
+        Ok(TurnFollowUpResult {
+            turn: Some(turn),
+            queued: None,
+        })
+    }
+
+    /// Replaces a queued message's text, and its attachments when given (binding new uploads).
+    pub async fn edit_queued(
+        &self,
+        thread_id: &str,
+        queued_message_id: &str,
+        text: &str,
+        attachments: Option<Vec<AttachmentRef>>,
+    ) -> Result<Vec<kingscode_protocol::QueuedMessage>, AgentError> {
+        let attachments = match attachments {
+            Some(list) => match self.resolve_attachments(thread_id, list).await {
+                Ok(resolved) => Some(resolved),
+                Err(err) => return Err(err),
+            },
+            None => None,
+        };
+        match self
+            .store
+            .edit_queued_message(thread_id, queued_message_id, text, attachments.as_deref())
+            .await
+        {
+            Ok(queue) => Ok(queue),
+            Err(err) => Err(AgentError::Core(err)),
+        }
+    }
+
+    /// Queue policy after a turn ends: a completed turn starts the next queued message; an
+    /// interrupted one starts only the message a steer interrupted it for; a failed turn pauses
+    /// the queue so stale follow-ups don't pile onto a broken session.
+    async fn on_turn_ended(&self, thread_id: String, outcome: TurnOutcome) {
+        let steered_id = self.pending_steers.lock().remove(&thread_id);
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return;
+        }
+        let next_id = match outcome {
+            TurnOutcome::Completed => None,
+            TurnOutcome::Interrupted => match steered_id {
+                Some(id) => Some(id),
+                None => return,
+            },
+            TurnOutcome::Failed => return,
+        };
+        match self
+            .store
+            .get_queued_message(&thread_id, next_id.as_deref())
+            .await
+        {
+            Ok(Some(_)) => {}
+            // Nothing queued, or the steered message was cancelled meanwhile.
+            Ok(None) => return,
+            Err(err) => {
+                warn!(error = %err, "failed to read the message queue");
+                return;
+            }
+        }
+        if let Err(err) = self.start_queued(&thread_id, next_id.as_deref()).await {
+            warn!(thread_id = %thread_id, error = %err, "failed to start the next queued message");
+        }
+    }
+
+    async fn start_message_now(
+        &self,
+        thread_id: &str,
+        message: NewQueuedMessage,
+    ) -> Result<TurnFollowUpResult, AgentError> {
+        match self
+            .send_turn(
+                thread_id,
+                message.text,
+                message.attachments,
+                message.model,
+                message.config_values,
+                message.message_id,
+            )
+            .await
+        {
+            Ok(turn) => Ok(TurnFollowUpResult {
+                turn: Some(turn),
+                queued: None,
+            }),
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn enqueue(
+        &self,
+        thread_id: &str,
+        mut message: NewQueuedMessage,
+        at_front: bool,
+    ) -> Result<TurnFollowUpResult, AgentError> {
+        // Bind uploads now so blob cleanup never treats a waiting attachment as abandoned.
+        message.attachments = match self
+            .resolve_attachments(thread_id, message.attachments)
+            .await
+        {
+            Ok(list) => list,
+            Err(err) => return Err(err),
+        };
+        match self
+            .store
+            .enqueue_message(thread_id, message, at_front)
+            .await
+        {
+            Ok(queued) => Ok(TurnFollowUpResult {
+                turn: None,
+                queued: Some(queued),
+            }),
+            Err(err) => Err(AgentError::Core(err)),
+        }
+    }
+
+    /// Interrupts the active turn and remembers which queued message to start once it ends.
+    async fn interrupt_to_start(&self, thread_id: &str, queued_message_id: &str) {
+        self.pending_steers
+            .lock()
+            .insert(thread_id.to_string(), queued_message_id.to_string());
+        match self.interrupt_turn(thread_id).await {
+            Ok(true) => {}
+            // No live session to interrupt: the message stays queued for the user to resume.
+            Ok(false) | Err(_) => {
+                self.pending_steers.lock().remove(thread_id);
+            }
+        }
     }
 
     /// Requests interruption of the active turn on `thread_id`.
@@ -664,6 +952,11 @@ impl From<CoreError> for AgentError {
     fn from(value: CoreError) -> Self {
         Self::Core(value)
     }
+}
+
+/// True while a turn is running or waiting on an approval.
+fn is_thread_busy(thread: &Thread) -> bool {
+    thread.status == ThreadStatus::Running || thread.status == ThreadStatus::WaitingApproval
 }
 
 /// The id to store a user message under: the client's own id when it sent a usable one, so the

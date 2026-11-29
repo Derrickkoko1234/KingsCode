@@ -2499,11 +2499,13 @@ dependencies = [
 name = "kingscode-core"
 version = "0.1.0"
 dependencies = [
+ "globset",
  "kingscode-protocol",
  "nix 0.29.0",
  "parking_lot",
  "serde",
  "serde_json",
+ "shlex",
  "sqlx",
  "sysinfo",
  "tempfile",

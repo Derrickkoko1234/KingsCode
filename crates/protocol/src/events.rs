@@ -5,7 +5,8 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::domain::{
-    ApprovalDecision, ApprovalStatus, AttachmentRef, PlanEntry, Project, Thread, ThreadStatus,
+    ApprovalDecision, ApprovalRuleCandidate, ApprovalStatus, AttachmentRef, PlanEntry, Project,
+    QueuedMessage, Thread, ThreadStatus,
 };
 use crate::rpc::AgentSlashCommand;
 
@@ -89,6 +90,9 @@ pub enum DurableEvent {
         tool_name: String,
         summary: String,
         payload: serde_json::Value,
+        /// Missing in events stored before approval rules existed.
+        #[serde(default)]
+        rule_candidate: Option<ApprovalRuleCandidate>,
     },
     PermissionResolved {
         thread_id: String,
@@ -96,6 +100,11 @@ pub enum DurableEvent {
         approval_id: String,
         status: ApprovalStatus,
         decision: Option<ApprovalDecision>,
+    },
+    /// The thread's full message queue after any change, in run order.
+    QueueUpdated {
+        thread_id: String,
+        queued: Vec<QueuedMessage>,
     },
     PlanUpdated {
         thread_id: String,

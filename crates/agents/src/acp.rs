@@ -10,6 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use base64::Engine;
 use futures_util::StreamExt;
 use kingscode_core::CoreStore;
+use kingscode_core::rules::{RuleVerdict, permission_subject, rule_candidate};
 use kingscode_protocol::{
     AgentConfigOption, AgentConfigValue, ApprovalDecision, ApprovalStatus, AttachmentRef,
     DurableEvent, EphemeralDelta, PlanEntry, ThreadStatus, TurnStatus,
@@ -407,11 +408,24 @@ pub(crate) async fn spawn_acp_process(
 }
 
 /// Spawns a non-blocking ACP Session Actor for a thread.
+/// How a turn ended, reported so the thread's message queue can drain or pause.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnOutcome {
+    Completed,
+    Interrupted,
+    Failed,
+}
+
+/// Called with `(thread_id, outcome)` after a turn's final event is stored and the thread is
+/// no longer marked running.
+pub type TurnEndedHook = Arc<dyn Fn(String, TurnOutcome) + Send + Sync>;
+
 pub fn spawn_acp_session_actor(
     config: AcpLaunchConfig,
     store: CoreStore,
     active_turns: Arc<AtomicUsize>,
     active_turns_hook: Option<Arc<dyn Fn(usize) + Send + Sync>>,
+    turn_ended_hook: Option<TurnEndedHook>,
 ) -> mpsc::Sender<SessionCommand> {
     let (cmd_tx, cmd_rx) = mpsc::channel::<SessionCommand>(64);
     tokio::spawn(async move {
@@ -420,6 +434,7 @@ pub fn spawn_acp_session_actor(
             store,
             active_turns,
             active_turns_hook,
+            turn_ended_hook,
             process: None,
             acp_session_id: None,
             supports_load: false,
@@ -458,6 +473,7 @@ struct AcpActor {
     store: CoreStore,
     active_turns: Arc<AtomicUsize>,
     active_turns_hook: Option<Arc<dyn Fn(usize) + Send + Sync>>,
+    turn_ended_hook: Option<TurnEndedHook>,
     process: Option<RunningProcess>,
     acp_session_id: Option<String>,
     supports_load: bool,
@@ -484,6 +500,12 @@ impl AcpActor {
     fn increment_active_turns(&self) {
         let next = self.active_turns.fetch_add(1, Ordering::SeqCst) + 1;
         self.notify_active_turns(next);
+    }
+
+    fn notify_turn_ended(&self, outcome: TurnOutcome) {
+        if let Some(ref hook) = self.turn_ended_hook {
+            hook(self.config.thread_id.clone(), outcome);
+        }
     }
 
     fn decrement_active_turns(&self) {
@@ -610,6 +632,7 @@ impl AcpActor {
                     },
                 )
                 .await;
+            self.notify_turn_ended(TurnOutcome::Failed);
         }
         self.interrupt_deadline = None;
     }
@@ -647,6 +670,7 @@ impl AcpActor {
                     },
                 )
                 .await;
+            self.notify_turn_ended(TurnOutcome::Interrupted);
         }
         self.interrupt_deadline = None;
     }
@@ -944,8 +968,20 @@ impl AcpActor {
             };
             let (allow_option_id, reject_option_id) = pick_permission_options(params);
             let turn_id = self.active_turn.as_ref().map(|t| t.turn_id.clone());
+            let subject = permission_subject(params, &self.config.cwd);
+            let verdict = match self
+                .store
+                .evaluate_approval_rules(&self.config.thread_id, &subject)
+                .await
+            {
+                Ok(verdict) => verdict,
+                Err(err) => {
+                    warn!(error = %err, "failed to evaluate approval rules; asking the user");
+                    RuleVerdict::Ask
+                }
+            };
 
-            match self
+            let approval = match self
                 .store
                 .insert_pending_approval(
                     &self.config.thread_id,
@@ -953,59 +989,89 @@ impl AcpActor {
                     tool_name,
                     summary,
                     params.clone(),
+                    rule_candidate(&subject),
                 )
                 .await
             {
-                Ok(approval) => {
-                    self.pending_permissions.insert(
-                        approval.id.clone(),
-                        PendingPermissionEntry {
-                            jsonrpc_id: req_id,
-                            turn_id: turn_id.clone(),
-                            allow_option_id,
-                            reject_option_id,
-                        },
-                    );
-                    let _ = self
-                        .store
-                        .update_thread_status(
-                            &self.config.thread_id,
-                            ThreadStatus::WaitingApproval,
-                            None,
-                        )
-                        .await;
-                    let _ = self
-                        .store
-                        .append_durable_event(
-                            &self.config.thread_id,
-                            turn_id.as_deref(),
-                            DurableEvent::PermissionRequested {
-                                thread_id: self.config.thread_id.clone(),
-                                turn_id: turn_id.clone(),
-                                approval_id: approval.id,
-                                tool_name: approval.tool_name,
-                                summary: approval.summary,
-                                payload: approval.payload,
-                            },
-                        )
-                        .await;
-                }
+                Ok(approval) => approval,
                 Err(err) => {
                     warn!(error = %err, "failed to persist pending approval; rejecting");
-                    let _ = self
-                        .send_json(&json!({
-                            "jsonrpc": "2.0",
-                            "id": req_id,
-                            "result": {
-                                "outcome": {
-                                    "outcome": "selected",
-                                    "optionId": reject_option_id
-                                }
-                            }
-                        }))
+                    self.reply_permission_option(req_id, &reject_option_id)
                         .await;
+                    return;
                 }
+            };
+            let approval_id = approval.id.clone();
+            let requested = DurableEvent::PermissionRequested {
+                thread_id: self.config.thread_id.clone(),
+                turn_id: turn_id.clone(),
+                approval_id: approval.id,
+                tool_name: approval.tool_name,
+                summary: approval.summary,
+                payload: approval.payload,
+                rule_candidate: approval.rule_candidate,
+            };
+
+            // A stored rule settles the request without a card; the timeline still records
+            // the request and its outcome.
+            let auto_decision = match verdict {
+                RuleVerdict::Allow => Some(ApprovalDecision::AllowOnce),
+                RuleVerdict::Deny => Some(ApprovalDecision::Deny),
+                RuleVerdict::Ask => None,
+            };
+            if let Some(decision) = auto_decision {
+                let _ = self
+                    .store
+                    .append_durable_event(&self.config.thread_id, turn_id.as_deref(), requested)
+                    .await;
+                let (option_id, status) = match decision {
+                    ApprovalDecision::Deny => (&reject_option_id, ApprovalStatus::Denied),
+                    ApprovalDecision::AllowOnce | ApprovalDecision::AllowProject => {
+                        (&allow_option_id, ApprovalStatus::Approved)
+                    }
+                };
+                if let Err(err) = self
+                    .store
+                    .resolve_pending_approval(&approval_id, decision)
+                    .await
+                {
+                    warn!(error = %err, "failed to record rule-based approval");
+                }
+                self.reply_permission_option(req_id, option_id).await;
+                let _ = self
+                    .store
+                    .append_durable_event(
+                        &self.config.thread_id,
+                        turn_id.as_deref(),
+                        DurableEvent::PermissionResolved {
+                            thread_id: self.config.thread_id.clone(),
+                            turn_id: turn_id.clone(),
+                            approval_id,
+                            status,
+                            decision: Some(decision),
+                        },
+                    )
+                    .await;
+                return;
             }
+
+            self.pending_permissions.insert(
+                approval_id,
+                PendingPermissionEntry {
+                    jsonrpc_id: req_id,
+                    turn_id: turn_id.clone(),
+                    allow_option_id,
+                    reject_option_id,
+                },
+            );
+            let _ = self
+                .store
+                .update_thread_status(&self.config.thread_id, ThreadStatus::WaitingApproval, None)
+                .await;
+            let _ = self
+                .store
+                .append_durable_event(&self.config.thread_id, turn_id.as_deref(), requested)
+                .await;
             return;
         }
 
@@ -1017,6 +1083,22 @@ impl AcpActor {
                 "error": {
                     "code": -32601,
                     "message": format!("Method '{method}' is not implemented by KingsCode")
+                }
+            }))
+            .await;
+    }
+
+    /// Answers a `session/request_permission` with one of the agent's offered option IDs.
+    async fn reply_permission_option(&mut self, jsonrpc_id: Value, option_id: &str) {
+        let _ = self
+            .send_json(&json!({
+                "jsonrpc": "2.0",
+                "id": jsonrpc_id,
+                "result": {
+                    "outcome": {
+                        "outcome": "selected",
+                        "optionId": option_id
+                    }
                 }
             }))
             .await;
@@ -1489,6 +1571,7 @@ impl AcpActor {
                                 },
                             )
                             .await;
+                        self.notify_turn_ended(TurnOutcome::Interrupted);
                     } else {
                         let _ = self
                             .store
@@ -1518,6 +1601,7 @@ impl AcpActor {
                                 },
                             )
                             .await;
+                        self.notify_turn_ended(TurnOutcome::Completed);
                     }
                 }
             }
@@ -1577,17 +1661,7 @@ impl AcpActor {
                         }
                         ApprovalDecision::Deny => entry.reject_option_id,
                     };
-                    let _ = self
-                        .send_json(&json!({
-                            "jsonrpc": "2.0",
-                            "id": entry.jsonrpc_id,
-                            "result": {
-                                "outcome": {
-                                    "outcome": "selected",
-                                    "optionId": option_id
-                                }
-                            }
-                        }))
+                    self.reply_permission_option(entry.jsonrpc_id, &option_id)
                         .await;
                     let status = match decision {
                         ApprovalDecision::AllowOnce | ApprovalDecision::AllowProject => {

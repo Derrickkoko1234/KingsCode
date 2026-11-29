@@ -4,6 +4,7 @@ use std::fmt::Debug;
 use std::time::Duration;
 
 use kingscode_agents::AgentManager;
+use kingscode_core::queue::NewQueuedMessage;
 use kingscode_core::{CoreDb, CoreStore, ThreadBroadcastItem};
 use kingscode_env::EnvResolver;
 use kingscode_protocol::{
@@ -256,6 +257,86 @@ async fn acp_happy_path_permission_interrupt_unknown_malformed_and_hang() {
         "get cancelled approval",
     );
     assert_eq!(cancelled_row.status, ApprovalStatus::Cancelled);
+
+    // 5b. "Always allow in project" stores a rule, and the next identical request is approved
+    // by that rule without waiting for the user.
+    ok_or_panic(
+        manager
+            .send_turn(
+                &thread.id,
+                "trigger_permission".to_string(),
+                Vec::new(),
+                None,
+                Vec::new(),
+                None,
+            )
+            .await,
+        "send perm turn 3",
+    );
+    let perm_ev3 = wait_for_event(&mut sub.live_rx, |ev| {
+        matches!(ev, DurableEvent::PermissionRequested { .. })
+    })
+    .await;
+    let approval_id3 = match perm_ev3 {
+        DurableEvent::PermissionRequested {
+            approval_id,
+            rule_candidate,
+            ..
+        } => {
+            assert_eq!(
+                rule_candidate.map(|candidate| (candidate.tool_kind, candidate.pattern)),
+                Some(("execute".to_string(), "echo hello".to_string()))
+            );
+            approval_id
+        }
+        _ => panic!("expected PermissionRequested"),
+    };
+    ok_or_panic(
+        manager
+            .respond_approval(&approval_id3, ApprovalDecision::AllowProject)
+            .await,
+        "respond AllowProject",
+    );
+    wait_for_event(&mut sub.live_rx, |ev| {
+        matches!(ev, DurableEvent::TurnCompleted { .. })
+    })
+    .await;
+
+    ok_or_panic(
+        manager
+            .send_turn(
+                &thread.id,
+                "trigger_permission".to_string(),
+                Vec::new(),
+                None,
+                Vec::new(),
+                None,
+            )
+            .await,
+        "send perm turn 4",
+    );
+    let resolved_ev = wait_for_event(&mut sub.live_rx, |ev| {
+        matches!(ev, DurableEvent::PermissionResolved { .. })
+    })
+    .await;
+    match resolved_ev {
+        DurableEvent::PermissionResolved {
+            status, decision, ..
+        } => {
+            assert_eq!(status, ApprovalStatus::Approved);
+            assert_eq!(decision, Some(ApprovalDecision::AllowOnce));
+        }
+        _ => panic!("expected PermissionResolved"),
+    }
+    wait_for_event(&mut sub.live_rx, |ev| {
+        matches!(ev, DurableEvent::TurnCompleted { .. })
+    })
+    .await;
+    let pending = ok_or_panic(
+        store.list_pending_approvals(Some(&thread.id)).await,
+        "list pending",
+    );
+    assert!(pending.is_empty());
 
     // 6. Hung agent ignoring session/cancel -> PGID escalation kills cleanly on shutdown_all
     ok_or_panic(
@@ -1069,5 +1150,165 @@ async fn local_mode_rejects_concurrent_turns_on_same_project_while_worktree_succ
         )
     })
     .await;
+    manager.shutdown_all().await;
+}
+
+fn follow_up(text: &str) -> NewQueuedMessage {
+    NewQueuedMessage {
+        text: text.to_string(),
+        ..NewQueuedMessage::default()
+    }
+}
+
+fn is_user_message(event: &DurableEvent, expected: &str) -> bool {
+    matches!(event, DurableEvent::UserMessage { text, .. } if text == expected)
+}
+
+#[tokio::test]
+async fn queue_drains_on_completion_pauses_on_interrupt_and_steers() {
+    let (_data_dir, proj_dir, store, manager) = setup_manager().await;
+    let project = ok_or_panic(
+        store
+            .add_project(ProjectAddParams {
+                id: None,
+                root_path: proj_dir.path().to_string_lossy().into_owned(),
+                name: Some("QueueRepo".to_string()),
+                setup_script: None,
+            })
+            .await,
+        "add_project",
+    );
+    let thread = ok_or_panic(
+        store
+            .create_thread(
+                ThreadCreateParams {
+                    id: None,
+                    project_id: project.id.clone(),
+                    title: Some("Queue Test".to_string()),
+                    provider: None,
+                    provider_agent_id: None,
+                    model: None,
+                    workspace_mode: None,
+                    branch: None,
+                    base_ref: None,
+                    worktree_path: None,
+                    start_from_origin: None,
+                },
+                "opencode",
+            )
+            .await,
+        "create_thread",
+    );
+    let mut sub = ok_or_panic(store.subscribe_thread(&thread.id, 0).await, "subscribe");
+    let send_slow = || {
+        manager.send_turn(
+            &thread.id,
+            "trigger_slow".to_string(),
+            Vec::new(),
+            None,
+            Vec::new(),
+            None,
+        )
+    };
+
+    // 1. Queued follow-ups start one after another as each turn completes.
+    ok_or_panic(send_slow().await, "send slow turn");
+    let first = ok_or_panic(
+        manager
+            .queue_message(&thread.id, follow_up("first follow-up"))
+            .await,
+        "queue first",
+    );
+    assert!(first.turn.is_none() && first.queued.is_some());
+    ok_or_panic(
+        manager
+            .queue_message(&thread.id, follow_up("second follow-up"))
+            .await,
+        "queue second",
+    );
+    wait_for_event(&mut sub.live_rx, |ev| {
+        is_user_message(ev, "first follow-up")
+    })
+    .await;
+    wait_for_event(&mut sub.live_rx, |ev| {
+        is_user_message(ev, "second follow-up")
+    })
+    .await;
+    wait_for_event(&mut sub.live_rx, |ev| {
+        matches!(ev, DurableEvent::TurnCompleted { .. })
+    })
+    .await;
+    let queue = ok_or_panic(store.list_queued_messages(&thread.id).await, "list queue");
+    assert!(queue.is_empty());
+
+    // 2. With nothing running and nothing queued, a queued message starts right away.
+    let immediate = ok_or_panic(
+        manager
+            .queue_message(&thread.id, follow_up("right away"))
+            .await,
+        "queue while idle",
+    );
+    assert!(immediate.turn.is_some() && immediate.queued.is_none());
+    wait_for_event(&mut sub.live_rx, |ev| {
+        matches!(ev, DurableEvent::TurnCompleted { .. })
+    })
+    .await;
+
+    // 3. An interrupted turn pauses the queue until the user resumes it.
+    ok_or_panic(send_slow().await, "send slow turn 2");
+    ok_or_panic(
+        manager
+            .queue_message(&thread.id, follow_up("held message"))
+            .await,
+        "queue held",
+    );
+    ok_or_panic(manager.interrupt_turn(&thread.id).await, "interrupt");
+    wait_for_event(&mut sub.live_rx, |ev| {
+        matches!(ev, DurableEvent::TurnInterrupted { .. })
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let held = ok_or_panic(store.list_queued_messages(&thread.id).await, "list held");
+    assert_eq!(held.len(), 1);
+    let idle = ok_or_panic(store.get_thread(&thread.id).await, "get thread");
+    assert_eq!(idle.status, ThreadStatus::Idle);
+    let resumed = ok_or_panic(manager.start_queued(&thread.id, None).await, "resume");
+    assert!(resumed.turn.is_some());
+    wait_for_event(&mut sub.live_rx, |ev| is_user_message(ev, "held message")).await;
+    wait_for_event(&mut sub.live_rx, |ev| {
+        matches!(ev, DurableEvent::TurnCompleted { .. })
+    })
+    .await;
+
+    // 4. Steering interrupts the active turn and starts the steer message next, ahead of
+    // anything already queued.
+    ok_or_panic(send_slow().await, "send slow turn 3");
+    ok_or_panic(
+        manager
+            .queue_message(&thread.id, follow_up("behind the steer"))
+            .await,
+        "queue behind steer",
+    );
+    let steered = ok_or_panic(
+        manager.steer(&thread.id, follow_up("steer now")).await,
+        "steer",
+    );
+    assert!(steered.queued.is_some());
+    wait_for_event(&mut sub.live_rx, |ev| {
+        matches!(ev, DurableEvent::TurnInterrupted { .. })
+    })
+    .await;
+    wait_for_event(&mut sub.live_rx, |ev| is_user_message(ev, "steer now")).await;
+    wait_for_event(&mut sub.live_rx, |ev| {
+        is_user_message(ev, "behind the steer")
+    })
+    .await;
+    wait_for_event(&mut sub.live_rx, |ev| {
+        matches!(ev, DurableEvent::TurnCompleted { .. })
+    })
+    .await;
+    let drained = ok_or_panic(store.list_queued_messages(&thread.id).await, "list drained");
+    assert!(drained.is_empty());
+
     manager.shutdown_all().await;
 }

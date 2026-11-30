@@ -8,6 +8,7 @@ mod login;
 pub mod manager;
 pub mod probe;
 pub mod process;
+pub mod skills;
 pub mod text_generation;
 
 use std::future::Future;

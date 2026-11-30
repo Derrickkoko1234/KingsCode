@@ -273,7 +273,7 @@ export function detectComposerTrigger(text: string, cursorInput: number): Compos
       rangeEnd: cursor,
     };
   }
-  // `#` and `$` stay literal text while KingsCode can back neither pull requests nor skills.
+  // `#` stays literal text while KingsCode cannot back pull requests.
   const pullRequestTrigger = KINGSCODE_SUPPORTS.pullRequests
     ? detectComposerPullRequestTrigger(token, cursor)
     : null;

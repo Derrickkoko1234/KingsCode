@@ -106,6 +106,7 @@ async fn acp_happy_path_permission_interrupt_unknown_malformed_and_hang() {
                     worktree_path: None,
                     start_from_origin: None,
                     initial_message: None,
+                    worktree_submodules: None,
                 },
                 "opencode",
             )
@@ -415,6 +416,7 @@ async fn acp_session_load_suppresses_duplicate_history_replay() {
                     worktree_path: None,
                     start_from_origin: None,
                     initial_message: None,
+                    worktree_submodules: None,
                 },
                 "opencode",
             )
@@ -509,6 +511,7 @@ async fn create_thread_in(store: &CoreStore, proj_dir: &tempfile::TempDir) -> St
                     worktree_path: None,
                     start_from_origin: None,
                     initial_message: None,
+                    worktree_submodules: None,
                 },
                 "opencode",
             )
@@ -984,6 +987,7 @@ async fn acp_binds_uploaded_attachment_and_sends_image_content_block() {
                     worktree_path: None,
                     start_from_origin: None,
                     initial_message: None,
+                    worktree_submodules: None,
                 },
                 "opencode",
             )
@@ -1092,6 +1096,7 @@ async fn local_mode_rejects_concurrent_turns_on_same_project_while_worktree_succ
                     worktree_path: None,
                     start_from_origin: None,
                     initial_message: None,
+                    worktree_submodules: None,
                 },
                 "opencode",
             )
@@ -1116,6 +1121,7 @@ async fn local_mode_rejects_concurrent_turns_on_same_project_while_worktree_succ
                     worktree_path: None,
                     start_from_origin: None,
                     initial_message: None,
+                    worktree_submodules: None,
                 },
                 "opencode",
             )
@@ -1140,6 +1146,7 @@ async fn local_mode_rejects_concurrent_turns_on_same_project_while_worktree_succ
                     worktree_path: Some(wt_dir.path().to_string_lossy().into_owned()),
                     start_from_origin: None,
                     initial_message: None,
+                    worktree_submodules: None,
                 },
                 "opencode",
             )
@@ -1261,6 +1268,7 @@ async fn queue_drains_on_completion_pauses_on_interrupt_and_steers() {
                     worktree_path: None,
                     start_from_origin: None,
                     initial_message: None,
+                    worktree_submodules: None,
                 },
                 "opencode",
             )
@@ -1391,6 +1399,7 @@ async fn acp_agent_writes_a_commit_message_from_the_staged_changes() {
             .generate_commit_message(
                 "opencode",
                 None,
+                &[],
                 proj_dir.path(),
                 &commit_message_prompt(
                     Some("main"),
@@ -1412,6 +1421,7 @@ async fn acp_agent_writes_a_commit_message_from_the_staged_changes() {
         .generate_commit_message(
             "missing",
             None,
+            &[],
             proj_dir.path(),
             "",
             &CommitStyle::default(),
@@ -1455,6 +1465,7 @@ async fn acp_plan_mode_switches_restores_captures_exit_plan_and_falls_back() {
                     worktree_path: None,
                     start_from_origin: None,
                     initial_message: None,
+                    worktree_submodules: None,
                 },
                 "opencode",
             )
@@ -1677,6 +1688,7 @@ async fn acp_plan_mode_switches_restores_captures_exit_plan_and_falls_back() {
                     worktree_path: None,
                     start_from_origin: None,
                     initial_message: None,
+                    worktree_submodules: None,
                 },
                 "opencode",
             )
@@ -1760,6 +1772,7 @@ async fn acp_elicitation_form_accept_decline_interrupt_and_initialize_capability
                     worktree_path: None,
                     start_from_origin: None,
                     initial_message: None,
+                    worktree_submodules: None,
                 },
                 "opencode",
             )
@@ -2003,6 +2016,7 @@ async fn force_stop_kills_a_hung_agent_and_interrupts_its_turn() {
                     worktree_path: None,
                     start_from_origin: None,
                     initial_message: None,
+                    worktree_submodules: None,
                 },
                 "opencode",
             )

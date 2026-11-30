@@ -12,30 +12,25 @@ import {
   type AuthAccessStreamEvent,
   type DeviceServiceState,
   type DiscoveredLocalServerList,
-  type IssueLinkedThreadsResult,
-  type IssueListResult,
   type IssueTrackerConnectionList,
   type OrchestrationV2OlderSettledThreadsPage,
   type PeerLinkName,
   type PeerLinkSummary,
   type PreviewListResult,
   type ProviderRuntimeModeLimitsResult,
-  type PullRequestFilterOptions,
-  type PullRequestLinkedThreadsResult,
-  type PullRequestListResult,
-  type PullRequestListStatsResult,
   type ScheduledTaskListResult,
   type ScheduledTaskListWebhookDeliveriesResult,
   type WorkflowCounts,
   type WorkflowRunsAbout,
   type WorkflowRunsSnapshot,
   type WorkspaceLayoutCommandsResult,
-  type WorkspaceListFoldersResult,
   type WorkspaceTaskFolderResult,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as RpcSchema from "effect/rpc/RpcSchema";
 import * as Stream from "effect/Stream";
+
+import { KINGSCODE_PULL_REQUEST_METHODS } from "./kingsCodePullRequests";
 
 /** A timestamp for "never": nothing was scanned to produce these empty answers. */
 const NEVER_SCANNED_AT = "1970-01-01T00:00:00.000Z";
@@ -45,6 +40,11 @@ const NEVER_SCANNED_AT = "1970-01-01T00:00:00.000Z";
  * this list with the adapter's source, so a new handler must be added here too.
  */
 export const WIRED_RPC_METHODS: ReadonlySet<string> = new Set<string>([
+  ...KINGSCODE_PULL_REQUEST_METHODS,
+  WS_METHODS.workspaceListFolders,
+  WS_METHODS.workspaceScanFolders,
+  WS_METHODS.serverRunStorageCleanup,
+  WS_METHODS.serverGetStorageCleanupReport,
   WS_METHODS.subscribeServerConfig,
   WS_METHODS.subscribeServerLifecycle,
   ORCHESTRATION_V2_WS_METHODS.subscribeShell,
@@ -61,6 +61,9 @@ export const WIRED_RPC_METHODS: ReadonlySet<string> = new Set<string>([
   WS_METHODS.providerAuthRespond,
   WS_METHODS.providerAuthCancel,
   WS_METHODS.providerAuthLogout,
+  WS_METHODS.serverSearchAcpRegistry,
+  WS_METHODS.serverPrepareAcpRegistryAgent,
+  WS_METHODS.serverLogoutAcpRegistry,
   WS_METHODS.providerInstallSubscribe,
   WS_METHODS.providerInstallStart,
   WS_METHODS.providerInstallCancel,
@@ -141,7 +144,6 @@ export const WIRED_RPC_METHODS: ReadonlySet<string> = new Set<string>([
  */
 export const EMPTY_RPC_VALUES: ReadonlyMap<string, unknown> = new Map<string, unknown>([
   // Projects and files
-  [WS_METHODS.workspaceListFolders, { folders: [] } satisfies WorkspaceListFoldersResult],
   [WS_METHODS.workspaceTaskFolder, { taskFolder: null } satisfies WorkspaceTaskFolderResult],
   [WS_METHODS.workspaceLayoutCommands, { commands: [] } satisfies WorkspaceLayoutCommandsResult],
   [
@@ -167,7 +169,6 @@ export const EMPTY_RPC_VALUES: ReadonlyMap<string, unknown> = new Map<string, un
   [WS_METHODS.serverGetNpmRelease, null],
   // The daemon has no activity-based scheduling, so there is nothing to do with a report.
   [WS_METHODS.serverReportClientActivity, undefined],
-  [WS_METHODS.serverGetStorageCleanupReport, null],
   [WS_METHODS.serverGetDatabaseStorage, null],
 
   // Linked environments and remote access
@@ -189,44 +190,8 @@ export const EMPTY_RPC_VALUES: ReadonlyMap<string, unknown> = new Map<string, un
     } satisfies AuthAccessStreamEvent,
   ],
 
-  // Source control, pull requests and issues
-  [
-    WS_METHODS.pullRequestsList,
-    {
-      viewers: {},
-      providers: [],
-      entries: [],
-      errors: [],
-      truncated: false,
-      nextCursors: {},
-    } satisfies PullRequestListResult,
-  ],
-  [WS_METHODS.pullRequestsListStats, { stats: [] } satisfies PullRequestListStatsResult],
-  [
-    WS_METHODS.pullRequestsFilterOptions,
-    {
-      labels: [],
-      authors: [],
-      references: [],
-      truncated: false,
-    } satisfies PullRequestFilterOptions,
-  ],
-  [WS_METHODS.pullRequestsLinkedThreads, { threads: [] } satisfies PullRequestLinkedThreadsResult],
+  // Source control, pull requests and issues (listings the GitHub CLI backs are wired instead)
   [WS_METHODS.pullRequestsStack, null],
-  [WS_METHODS.pullRequestsChecks, null],
-  // KingsCode caches no pull request data, so there is nothing left to invalidate.
-  [WS_METHODS.pullRequestsInvalidate, undefined],
-  [
-    WS_METHODS.issuesList,
-    {
-      viewers: {},
-      trackers: [],
-      entries: [],
-      errors: [],
-      nextCursors: {},
-    } satisfies IssueListResult,
-  ],
-  [WS_METHODS.issuesLinkedThreads, { threads: [] } satisfies IssueLinkedThreadsResult],
   [
     WS_METHODS.issueTrackersList,
     { trackers: [], bindings: {} } satisfies IssueTrackerConnectionList,
@@ -279,7 +244,6 @@ export const EMPTY_RPC_VALUES: ReadonlyMap<string, unknown> = new Map<string, un
 export const UNAVAILABLE_RPC_FEATURES: ReadonlyMap<string, string> = new Map<string, string>([
   // Projects and files
   [WS_METHODS.projectsCreateFromThread, "Creating a project from a thread"],
-  [WS_METHODS.workspaceScanFolders, "Scanning a workspace for repositories"],
   [WS_METHODS.workspaceAddTaskFolderRepository, "Adding a repository to a task folder"],
   [WS_METHODS.workspaceApproveLayoutCommands, "Approving worktree layout commands"],
   [WS_METHODS.agentSessionsImport, "Importing agent sessions"],
@@ -307,8 +271,6 @@ export const UNAVAILABLE_RPC_FEATURES: ReadonlyMap<string, string> = new Map<str
   [WS_METHODS.chatGptImportProfile, "Importing a ChatGPT profile"],
   [WS_METHODS.chatGptHandoffSubscribe, "ChatGPT sign-in handoff"],
   [WS_METHODS.providerAuthRemoveMethod, "Removing a sign-in method"],
-  [WS_METHODS.serverSearchAcpRegistry, "Searching the ACP registry"],
-  [WS_METHODS.serverPrepareAcpRegistryAgent, "Adding an ACP registry agent"],
   [WS_METHODS.serverUninstallAcpRegistryManagedBinary, "Uninstalling an ACP registry agent"],
   [WS_METHODS.serverAcceptAcpRegistryUrlAuth, "ACP registry sign-in"],
   [WS_METHODS.serverListAcpRegistrySessions, "Listing agent sessions"],
@@ -317,14 +279,12 @@ export const UNAVAILABLE_RPC_FEATURES: ReadonlyMap<string, string> = new Map<str
   [WS_METHODS.serverListAcpRegistryProviders, "Listing an agent's model providers"],
   [WS_METHODS.serverSetAcpRegistryProvider, "Setting an agent's model provider"],
   [WS_METHODS.serverDisableAcpRegistryProvider, "Disabling an agent's model provider"],
-  [WS_METHODS.serverLogoutAcpRegistry, "Signing out of an ACP agent"],
   [WS_METHODS.serverListTextGeneratorModels, "Custom text generation models"],
 
   // Server, settings and diagnostics
   [WS_METHODS.serverUpdateServer, "Updating the server"],
   [WS_METHODS.serverUpdateServerWithProgress, "Updating the server"],
   [WS_METHODS.serverCommitDesktopUpdate, "Installing desktop updates"],
-  [WS_METHODS.serverRunStorageCleanup, "Storage cleanup"],
   [WS_METHODS.serverReclaimDatabaseSpace, "Reclaiming database space"],
   [WS_METHODS.serverCheckSecretSource, "Checking secret sources"],
   [WS_METHODS.serverCheckOtlpEndpoint, "Telemetry export"],
@@ -359,43 +319,12 @@ export const UNAVAILABLE_RPC_FEATURES: ReadonlyMap<string, string> = new Map<str
   [WS_METHODS.sourceControlStarred, "Checking repository stars"],
   [WS_METHODS.sourceControlStar, "Starring repositories"],
 
-  // Pull requests
-  [WS_METHODS.pullRequestsSummary, "Viewing pull requests"],
-  [WS_METHODS.pullRequestsRouting, "Viewing pull requests"],
-  [WS_METHODS.pullRequestsRoutingIdentity, "Viewing pull requests"],
-  [WS_METHODS.pullRequestsDetail, "Viewing pull requests"],
-  [WS_METHODS.pullRequestsPreview, "Viewing pull requests"],
-  [WS_METHODS.pullRequestsActivity, "Viewing pull request activity"],
+  // Pull requests and issues the GitHub CLI cannot back are listed here; the rest are wired.
   [WS_METHODS.pullRequestsReviewGuide, "Pull request review guides"],
   [WS_METHODS.pullRequestsGenerateReviewGuide, "Pull request review guides"],
-  [WS_METHODS.pullRequestsThreadComments, "Viewing pull request comments"],
-  [WS_METHODS.pullRequestsDiffFileContents, "Viewing pull request diffs"],
-  [WS_METHODS.pullRequestsFilesViewed, "Tracking viewed pull request files"],
-  [WS_METHODS.pullRequestsSetFilesViewed, "Tracking viewed pull request files"],
-  [WS_METHODS.pullRequestsChangeBreakdown, "Pull request change breakdowns"],
-  [WS_METHODS.pullRequestsRunAction, "Pull request actions"],
-  [WS_METHODS.pullRequestsUpdate, "Editing pull requests"],
-  [WS_METHODS.pullRequestsComment, "Commenting on pull requests"],
-  [WS_METHODS.pullRequestsUpdateComment, "Editing pull request comments"],
-  [WS_METHODS.pullRequestsSubmitReview, "Submitting pull request reviews"],
-  [WS_METHODS.pullRequestsReplyToThread, "Replying to pull request comments"],
-  [WS_METHODS.pullRequestsSetThreadResolution, "Resolving pull request comments"],
   [WS_METHODS.pullRequestsSetReaction, "Reacting on pull requests"],
-  [WS_METHODS.pullRequestsReportState, "Syncing pull request state"],
-  [WS_METHODS.pullRequestsReviewerCandidates, "Listing pull request reviewers"],
-  [WS_METHODS.pullRequestsRequestReviewers, "Requesting pull request reviewers"],
-  [WS_METHODS.pullRequestsLabelCandidates, "Listing pull request labels"],
-  [WS_METHODS.pullRequestsSetLabels, "Editing pull request labels"],
 
   // Issues
-  [WS_METHODS.issuesDetail, "Viewing issues"],
-  [WS_METHODS.issuesComments, "Viewing issue comments"],
-  [WS_METHODS.issuesTemplates, "Loading issue templates"],
-  [WS_METHODS.issuesCandidates, "Listing issue labels and assignees"],
-  [WS_METHODS.issuesCreate, "Creating issues"],
-  [WS_METHODS.issuesComment, "Commenting on issues"],
-  [WS_METHODS.issuesUpdate, "Editing issues"],
-  [WS_METHODS.issuesSetState, "Opening and closing issues"],
   [WS_METHODS.issuesReact, "Reacting on issues"],
   [WS_METHODS.issueTrackersConnect, "Connecting issue trackers"],
   [WS_METHODS.issueTrackersBindProject, "Connecting issue trackers"],

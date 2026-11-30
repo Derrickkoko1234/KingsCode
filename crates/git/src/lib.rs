@@ -5,6 +5,8 @@
 pub mod checkpoint;
 pub mod diff;
 pub mod error;
+pub mod gh_cli;
+pub mod identity;
 pub mod pr;
 pub mod runner;
 pub mod source_control;
@@ -18,6 +20,7 @@ pub use checkpoint::{
     delete_thread_checkpoint_refs, gc_expired_trash, rollback_to_checkpoint,
 };
 pub use error::GitError;
+pub use gh_cli::{GhCliOutput, run_gh_cli, validate_gh_cli_args};
 pub use pr::{GitPullRequestInfo, PrStatusCache, fetch_pr_status, parse_gh_pr_json};
 pub use runner::{GitRunner, RawGitOutput};
 pub use source_control::{

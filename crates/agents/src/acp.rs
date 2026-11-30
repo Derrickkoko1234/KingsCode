@@ -93,6 +93,8 @@ pub struct AcpLaunchConfig {
 
 enum OutgoingRpcKind {
     Initialize,
+    /// `authenticate` with the agent's configured method, sent before any session opens.
+    Authenticate,
     SessionNew,
     SessionLoad {
         session_id: String,
@@ -352,6 +354,34 @@ pub(crate) fn initialize_params() -> Value {
     })
 }
 
+/// Agent environment variable naming the ACP auth method to `authenticate` with right after
+/// `initialize`, before any session opens. Antigravity picks its credential source (Google
+/// account, Gemini Enterprise, Gemini API key or Agent Platform) from the method, so the UI
+/// sets it from the provider's "Sign-in method".
+pub(crate) const ACP_AUTH_METHOD_ENV: &str = "KINGSCODE_ACP_AUTH_METHOD";
+
+/// The auth method `env` asks to authenticate with on every launch, if any.
+pub(crate) fn eager_auth_method(env: &BTreeMap<String, String>) -> Option<String> {
+    env.get(ACP_AUTH_METHOD_ENV)
+        .map(|method| method.trim())
+        .filter(|method| !method.is_empty())
+        .map(str::to_string)
+}
+
+/// Creates the folder `CODEX_HOME` names when it is missing. Codex refuses to start with a
+/// missing `CODEX_HOME`, and each ChatGPT account added in KingsCode starts with an empty one.
+pub(crate) fn ensure_codex_home(env: &BTreeMap<String, String>) {
+    let Some(home) = env.get("CODEX_HOME").map(|home| home.trim()) else {
+        return;
+    };
+    if home.is_empty() || !Path::new(home).is_absolute() {
+        return;
+    }
+    if let Err(err) = std::fs::create_dir_all(home) {
+        warn!(error = %err, "failed to create CODEX_HOME");
+    }
+}
+
 pub(crate) fn now_epoch_ms() -> i64 {
     match SystemTime::now().duration_since(UNIX_EPOCH) {
         Ok(dur) => match i64::try_from(dur.as_millis()) {
@@ -461,6 +491,7 @@ pub(crate) async fn spawn_acp_process(
     thread_id: Option<&str>,
     store: &CoreStore,
 ) -> Result<RunningProcess, String> {
+    ensure_codex_home(env);
     let mut cmd = Command::new(command);
     cmd.args(args)
         .current_dir(cwd)
@@ -1926,6 +1957,54 @@ impl AcpActor {
         self.active_turn = Some(turn);
     }
 
+    /// Resumes, loads or creates the ACP session once the agent is initialized (and
+    /// authenticated, when its config asks for that).
+    async fn open_session(&mut self) {
+        let existing_sid = self.config.existing_session_id.clone();
+        let cwd_str = self.config.cwd.to_string_lossy().into_owned();
+        if let Some(sid) = existing_sid {
+            if self.supports_resume {
+                if let Err(err) = self
+                    .send_request(
+                        "session/resume",
+                        json!({ "sessionId": sid, "cwd": cwd_str, "mcpServers": [] }),
+                        OutgoingRpcKind::SessionResume { session_id: sid },
+                    )
+                    .await
+                {
+                    self.fail_active_turn(err, false).await;
+                }
+                return;
+            }
+            if self.supports_load {
+                self.is_replaying_load = true;
+                if let Err(err) = self
+                    .send_request(
+                        "session/load",
+                        json!({ "sessionId": sid, "cwd": cwd_str, "mcpServers": [] }),
+                        OutgoingRpcKind::SessionLoad { session_id: sid },
+                    )
+                    .await
+                {
+                    self.is_replaying_load = false;
+                    self.fail_active_turn(err, false).await;
+                }
+                return;
+            }
+        }
+
+        if let Err(err) = self
+            .send_request(
+                "session/new",
+                json!({ "cwd": cwd_str, "mcpServers": [] }),
+                OutgoingRpcKind::SessionNew,
+            )
+            .await
+        {
+            self.fail_active_turn(err, false).await;
+        }
+    }
+
     async fn handle_agent_response(&mut self, msg: &Value) {
         let Some(id_val) = msg.get("id") else {
             return;
@@ -1973,7 +2052,8 @@ impl AcpActor {
                 Some(m) => m.to_string(),
                 None => "ACP request failed".to_string(),
             };
-            let auth_required = code == -32000;
+            // A rejected `authenticate` means the configured sign-in did not work either.
+            let auth_required = code == -32000 || matches!(kind, OutgoingRpcKind::Authenticate);
             self.fail_active_turn(message, auth_required).await;
             // A failed handshake leaves a process with no session; stop it so the
             // next turn (for example after signing in) starts fresh.
@@ -2002,49 +2082,23 @@ impl AcpActor {
                     .and_then(Value::as_bool)
                     == Some(true);
 
-                let existing_sid = self.config.existing_session_id.clone();
-                let cwd_str = self.config.cwd.to_string_lossy().into_owned();
-                if let Some(sid) = existing_sid {
-                    if self.supports_resume {
-                        if let Err(err) = self
-                            .send_request(
-                                "session/resume",
-                                json!({ "sessionId": sid, "cwd": cwd_str, "mcpServers": [] }),
-                                OutgoingRpcKind::SessionResume { session_id: sid },
-                            )
-                            .await
-                        {
-                            self.fail_active_turn(err, false).await;
-                        }
-                        return;
+                if let Some(method_id) = eager_auth_method(&self.config.env) {
+                    if let Err(err) = self
+                        .send_request(
+                            "authenticate",
+                            json!({ "methodId": method_id }),
+                            OutgoingRpcKind::Authenticate,
+                        )
+                        .await
+                    {
+                        self.fail_active_turn(err, false).await;
                     }
-                    if self.supports_load {
-                        self.is_replaying_load = true;
-                        if let Err(err) = self
-                            .send_request(
-                                "session/load",
-                                json!({ "sessionId": sid, "cwd": cwd_str, "mcpServers": [] }),
-                                OutgoingRpcKind::SessionLoad { session_id: sid },
-                            )
-                            .await
-                        {
-                            self.is_replaying_load = false;
-                            self.fail_active_turn(err, false).await;
-                        }
-                        return;
-                    }
+                    return;
                 }
-
-                if let Err(err) = self
-                    .send_request(
-                        "session/new",
-                        json!({ "cwd": cwd_str, "mcpServers": [] }),
-                        OutgoingRpcKind::SessionNew,
-                    )
-                    .await
-                {
-                    self.fail_active_turn(err, false).await;
-                }
+                self.open_session().await;
+            }
+            OutgoingRpcKind::Authenticate => {
+                self.open_session().await;
             }
             OutgoingRpcKind::SessionNew => {
                 let Some(sid) = result.get("sessionId").and_then(Value::as_str) else {

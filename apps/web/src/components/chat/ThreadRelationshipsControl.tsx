@@ -971,7 +971,7 @@ export function ThreadRelationshipsPanel(props: {
     }
     return (
       <li key={threadId} className="group relative flex h-8 items-center rounded-lg">
-        {isMergeTarget && KINGSCODE_SUPPORTS.nativeAgentExtras ? (
+        {isMergeTarget && KINGSCODE_SUPPORTS.sideChats ? (
           <div className={THREAD_DETAILS_PANEL_SPLIT_GROUP_CLASS}>
             <Tooltip>
               <TooltipTrigger

@@ -1,13 +1,19 @@
 //! Embedded Axum HTTP + WebSocket daemon coordinating `crates/core`,
 //! `crates/env`, and `crates/agents` with strict loopback/token/origin security.
 
+pub mod app_icon;
 pub mod auth;
+pub mod background;
 pub mod git_rpc;
 pub mod http;
+pub mod keybindings_file;
 pub mod lock;
 pub mod middleware;
+pub mod pr_rpc;
+pub mod project_folders;
 pub mod pty_rpc;
 mod scratch;
+pub mod storage_cleanup;
 pub mod ws;
 
 use std::collections::{HashMap, HashSet};
@@ -100,6 +106,10 @@ pub struct DaemonState {
     pub upload_tokens: Mutex<HashMap<String, http::PendingUploadToken>>,
     pub asset_tokens: Mutex<HashMap<String, http::AssetAccessToken>>,
     pub shutting_down: AtomicBool,
+    /// Keeps the computer awake while agents work (Settings → Maintenance).
+    pub sleep_inhibitor: Arc<background::SleepInhibitor>,
+    /// Power state and pause reasons for background work.
+    pub background: background::BackgroundState,
 }
 
 impl DaemonState {
@@ -227,6 +237,8 @@ impl DaemonHandle {
         };
 
         let store = CoreStore::new(db);
+        // Read before reconciliation marks crashed turns interrupted.
+        let threads_to_continue = background::threads_to_continue(&store).await;
         if let Err(err) = reconcile_on_startup(&store).await {
             warn!(error = %err, "startup crash reconciliation reported an error");
         }
@@ -244,10 +256,19 @@ impl DaemonHandle {
 
         let git_runner = Arc::new(GitRunner::new());
         let workspace_watcher = Arc::new(WorkspaceWatcher::new());
+        let sleep_inhibitor = Arc::new(background::SleepInhibitor::new());
+        let inhibitor_hook = Arc::clone(&sleep_inhibitor);
+        let desktop_hook = config.active_turns_hook;
+        let active_turns_hook: Arc<dyn Fn(usize) + Send + Sync> = Arc::new(move |active| {
+            inhibitor_hook.set_active_turns(active);
+            if let Some(hook) = desktop_hook.as_ref() {
+                hook(active);
+            }
+        });
         let agent_manager = AgentManager::new(
             store.clone(),
             Arc::clone(&env_resolver),
-            config.active_turns_hook,
+            Some(active_turns_hook),
         )
         .with_checkpoint_hook(Arc::new(DaemonCheckpointHook {
             git_runner: Arc::clone(&git_runner),
@@ -287,7 +308,14 @@ impl DaemonHandle {
             upload_tokens: Mutex::new(HashMap::new()),
             asset_tokens: Mutex::new(HashMap::new()),
             shutting_down: AtomicBool::new(false),
+            sleep_inhibitor,
+            background: background::BackgroundState::default(),
         });
+        background::apply_ui_settings(&state).await;
+        background::spawn_background_loops(Arc::clone(&state));
+        background::spawn_idle_compaction_loop(Arc::clone(&state));
+        storage_cleanup::spawn_daily_cleanup(Arc::clone(&state));
+        background::spawn_restart_continuation(Arc::clone(&state), threads_to_continue);
 
         let router = build_router(Arc::clone(&state));
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
@@ -330,8 +358,10 @@ impl DaemonHandle {
             return;
         }
 
+        background::record_threads_to_continue(&self.state.store).await;
         self.state.pty_manager.shutdown_all().await;
         self.state.agent_manager.shutdown_all().await;
+        self.state.sleep_inhibitor.set_active_turns(0);
         self.state.setup_runner.shutdown_all().await;
         self.state.clone_manager.shutdown_all().await;
         self.state.workspace_watcher.shutdown_all();
@@ -509,5 +539,16 @@ impl TurnCheckpointHook for DaemonCheckpointHook {
                 warning,
             })
         })
+    }
+}
+
+/// Milliseconds since the Unix epoch.
+pub(crate) fn now_ms() -> i64 {
+    match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        Ok(dur) => match i64::try_from(dur.as_millis()) {
+            Ok(ms) => ms,
+            Err(_) => i64::MAX,
+        },
+        Err(_) => 0,
     }
 }

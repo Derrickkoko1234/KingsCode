@@ -60,7 +60,7 @@ describe("ProviderSettingsForm helpers", () => {
     expect(keysFor("codex")).not.toContain("shadowHomePath");
     expect(keysFor("codex")).toContain("homePath");
     expect(keysFor("claudeAgent")).not.toContain("autoCompactWindow");
-    expect(keysFor("claudeAgent")).not.toContain("idleCompaction");
+    expect(keysFor("claudeAgent")).toContain("idleCompaction");
     expect(keysFor("opencode")).toEqual(["binaryPath"]);
   });
 

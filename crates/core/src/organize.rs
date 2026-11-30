@@ -256,7 +256,9 @@ mod tests {
             pending_request_kind: None,
             forked_from_thread_id: None,
             forked_from_turn_id: None,
+            side_chat: false,
             organization: None,
+            links: None,
         }
     }
 

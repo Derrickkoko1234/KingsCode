@@ -255,13 +255,7 @@ const FEATURE_SETTING_IDS: Readonly<
  * Rows that never appear in search. These belong to features whose settings are not behind a flag
  * above (their backing daemon or desktop behavior is missing), so the id list is the gate.
  */
-const ALWAYS_HIDDEN_SETTING_IDS: ReadonlySet<string> = new Set([
-  "storage-worktrees-location",
-  "update-track",
-  "privacy-policy",
-  "quit-confirmation",
-  "skills-in-slash-menu",
-]);
+const ALWAYS_HIDDEN_SETTING_IDS: ReadonlySet<string> = new Set(["privacy-policy"]);
 
 function isSettingSupported(item: SettingsSearchItem): boolean {
   return (

@@ -22,25 +22,59 @@ export async function pickThemeFilesNative(): Promise<readonly PickedThemeFile[]
   return picked && picked.length > 0 ? picked : null;
 }
 
+const basename = (path: string) => path.split(/[\\/]/).filter(Boolean).at(-1) ?? path;
+
+/**
+ * Matches dropped `File`s to candidate absolute paths by file name, each path once per drag, so
+ * two dropped files that share a name resolve to two different paths. Handles POSIX and Windows
+ * separators. A file with no candidate resolves to its bare name (the caller's "unknown" case).
+ */
+export function createDroppedPathMatcher() {
+  let candidates: readonly string[] = [];
+  const resolved = new WeakMap<object, string>();
+  const used = new Set<string>();
+  return {
+    /** Replaces the candidates with the paths of a new drag. */
+    setCandidates(paths: readonly string[]) {
+      if (paths.length === 0) return;
+      candidates = paths;
+      used.clear();
+    },
+    resolve(file: { readonly name: string }): string {
+      const known = resolved.get(file);
+      if (known !== undefined) return known;
+      const match = candidates.find((path) => !used.has(path) && basename(path) === file.name);
+      if (match === undefined) return file.name;
+      used.add(match);
+      resolved.set(file, match);
+      return match;
+    },
+  };
+}
+
 /**
  * Absolute paths for files dragged in from the OS. WKWebView gives HTML5 drop handlers `File`
  * objects without paths, so the Rust side reads the drag pasteboard while the drag is over the
  * window and `getPathForFile` matches dropped files to those paths by name.
+ *
+ * Platform support: macOS only. Windows and Linux have no equivalent "drag pasteboard" to read
+ * between drag-enter and drop, and Tauri's native drag-drop handler (the only source of dropped
+ * paths there) replaces the webview's own drop target, which disables HTML5 drag and drop
+ * entirely. KingsCode needs HTML5 drops (composer mentions, theme drops, sidebar folder drops),
+ * so the handler stays disabled and, off macOS, `getPathForFile` returns the bare file name.
+ * See docs/desktop-updates.md ("Dropped-file paths on Windows and Linux").
  */
-export function createDroppedFilePathResolver() {
-  let candidates: string[] = [];
-  const resolved = new WeakMap<File, string>();
-  const used = new Set<string>();
+export function createDroppedFilePathResolver(
+  options: { readonly fetchPaths?: () => Promise<readonly string[]> } = {},
+) {
+  const matcher = createDroppedPathMatcher();
   let lastFetch = 0;
+  const fetchPaths = options.fetchPaths ?? (() => invoke<string[]>("get_drag_pasteboard_paths"));
 
   const refresh = () => {
     lastFetch = Date.now();
-    void invoke<string[]>("get_drag_pasteboard_paths")
-      .then((paths) => {
-        if (paths.length === 0) return;
-        candidates = paths;
-        used.clear();
-      })
+    void fetchPaths()
+      .then((paths) => matcher.setCandidates(paths))
       .catch(() => undefined);
   };
   const hasFiles = (event: DragEvent) => event.dataTransfer?.types.includes("Files") === true;
@@ -54,15 +88,6 @@ export function createDroppedFilePathResolver() {
     },
     true,
   );
-  const basename = (path: string) => path.split(/[\\/]/).filter(Boolean).at(-1) ?? path;
 
-  return (file: File): string => {
-    const known = resolved.get(file);
-    if (known !== undefined) return known;
-    const match = candidates.find((path) => !used.has(path) && basename(path) === file.name);
-    if (match === undefined) return file.name;
-    used.add(match);
-    resolved.set(file, match);
-    return match;
-  };
+  return (file: File): string => matcher.resolve(file);
 }

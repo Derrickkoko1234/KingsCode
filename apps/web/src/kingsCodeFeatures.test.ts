@@ -18,6 +18,7 @@ describe("KingsCode feature gating", () => {
       "/settings/providers",
       "/settings/threads",
       "/settings/projects",
+      "/settings/source-control",
       "/settings/worktrees",
       "/settings/maintenance",
       "/settings/labs",
@@ -74,61 +75,44 @@ describe("KingsCode feature gating", () => {
     ).toBe(true);
   });
 
-  it("offers pull request checkout without un-hiding the pull request pages", () => {
+  it("offers the pull request pages, checkout and source control clone", () => {
     expect(KINGSCODE_SUPPORTS.pullRequestCheckout).toBe(true);
     expect(KINGSCODE_SUPPORTS.sourceControlClone).toBe(true);
-    expect(KINGSCODE_SUPPORTS.pullRequests).toBe(false);
+    expect(KINGSCODE_SUPPORTS.pullRequests).toBe(true);
+  });
+
+  it("offers restored settings rows in search", () => {
+    const restored: ReadonlyArray<readonly [string, string]> = [
+      ["project grouping", "project-grouping"],
+      ["side chats", "side-thread-open-target"],
+      ["branch naming", "worktree-branch-naming"],
+      ["submodules", "worktree-submodules"],
+      ["keep awake", "keep-awake-while-agents-work"],
+      ["repositories", "project-repositories"],
+      ["skills in slash menu", "skills-in-slash-menu"],
+      ["delete now", "storage-delete-now"],
+      ["keep worktrees", "storage-worktree-keep-when"],
+      ["worktree location", "storage-worktrees-location"],
+      ["continue threads", "continue-threads-after-server-update"],
+      ["background activity", "background-activity"],
+    ];
+    for (const [query, id] of restored) {
+      expect(searchSettings(query).some((item) => item.id === id)).toBe(true);
+    }
   });
 
   it("keeps settings rows that the daemon cannot back out of search", () => {
-    const hiddenIds = [
-      "project-repositories",
-      "project-grouping",
-      "worktree-branch-naming",
-      "worktree-submodules",
-      "storage-delete-now",
-      "storage-worktree-keep-when",
-      "storage-artifacts",
-      "storage-worktrees-location",
-      "keep-awake-while-agents-work",
-      "continue-threads-after-server-update",
-      "background-activity",
-      "git-fetch-interval",
-      "provider-health-check-interval",
-      "side-thread-open-target",
-      "html-preview-width",
-      "update-track",
-      "privacy-policy",
-      "quit-confirmation",
-      "skills-in-slash-menu",
-    ];
+    const hiddenIds = ["html-preview-width", "privacy-policy"];
     const foundIds = [
-      "repositories",
-      "project grouping",
-      "branch naming",
-      "submodules",
-      "delete now",
-      "keep worktrees",
-      "artifacts and logs",
-      "worktree location",
-      "keep awake",
-      "continue threads",
-      "background activity",
-      "git fetch interval",
-      "provider health",
       "auto-settle inactive",
       "days before auto-settle",
-      "side chats",
       "html preview width",
-      "update track",
       "privacy policy",
-      "quit shortcut",
-      "skills in slash menu",
     ].flatMap((query) => searchSettings(query));
     const ids = foundIds.map((item) => item.id);
 
     expect(ids.filter((id) => hiddenIds.includes(id))).toEqual([]);
-    expect(KINGSCODE_SUPPORTS.projectRepositories).toBe(false);
+    expect(KINGSCODE_SUPPORTS.projectRepositories).toBe(true);
     expect(isKeybindingCommandOffered("preview.toggle")).toBe(false);
     expect(isKeybindingCommandOffered("composer.dictation")).toBe(false);
     expect(isKeybindingCommandOffered("thread.steerQueuedMessage")).toBe(true);

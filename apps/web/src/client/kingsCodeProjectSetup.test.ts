@@ -1,9 +1,12 @@
-import { ProjectId, type ProjectScript } from "@t3tools/contracts";
+import { DEFAULT_SERVER_SETTINGS, ProjectId, type ProjectScript } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
   patchTouchesProjectScripts,
   projectSetupScriptUpdates,
+  projectWaitsForSetup,
+  settleActionsForProject,
+  settleActionTerminalId,
   setupScriptForProject,
 } from "./kingsCodeProjectSetup";
 
@@ -78,5 +81,46 @@ describe("patchTouchesProjectScripts", () => {
     expect(patchTouchesProjectScripts({ projectSettingsOverrides: {} })).toBe(true);
     expect(patchTouchesProjectScripts({ theme: "dark" })).toBe(false);
     expect(patchTouchesProjectScripts(undefined)).toBe(false);
+  });
+});
+
+describe("settle actions and setup waits", () => {
+  const project = {
+    id: ProjectId.make("p1"),
+    scripts: [
+      {
+        id: "setup",
+        name: "Setup",
+        command: "pnpm i",
+        icon: "configure" as const,
+        runOnWorktreeCreate: true,
+        async: false,
+      },
+      {
+        id: "cleanup",
+        name: "Cleanup",
+        command: "docker compose down",
+        icon: "play" as const,
+        runOnWorktreeCreate: false,
+        runOnSettle: true,
+      },
+    ],
+  };
+
+  it("waits for setup only when an action asks for it", () => {
+    expect(projectWaitsForSetup(DEFAULT_SERVER_SETTINGS, project)).toBe(true);
+    expect(
+      projectWaitsForSetup(DEFAULT_SERVER_SETTINGS, {
+        ...project,
+        scripts: project.scripts.map((script) => ({ ...script, async: undefined })),
+      }),
+    ).toBe(false);
+  });
+
+  it("lists the actions that run when a thread settles", () => {
+    expect(settleActionsForProject(DEFAULT_SERVER_SETTINGS, project).map((s) => s.id)).toEqual([
+      "cleanup",
+    ]);
+    expect(settleActionTerminalId("cleanup")).toBe("settle-cleanup");
   });
 });

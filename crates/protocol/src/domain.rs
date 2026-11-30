@@ -130,6 +130,26 @@ pub struct Project {
     pub created_at_ms: i64,
     #[ts(type = "number")]
     pub updated_at_ms: i64,
+    /// Chosen favicon file, relative to `root_path`; detected automatically when absent.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub favicon_path: Option<String>,
+    /// Icon override (`{kind: "lucide" | "emoji" | "monogram", ...}`), as the UI sent it.
+    #[serde(default)]
+    #[ts(optional, type = "unknown")]
+    pub project_icon: Option<serde_json::Value>,
+    /// Folders the project works in besides `root_path`.
+    #[serde(default)]
+    pub tracked_folders: Vec<ProjectTrackedFolder>,
+}
+
+/// A folder a project works in besides its home folder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectTrackedFolder {
+    /// Absolute path.
+    pub path: String,
+    pub name: String,
 }
 
 /// Conversation thread scoped to a project and agent provider.
@@ -179,12 +199,35 @@ pub struct Thread {
     #[serde(default)]
     #[ts(optional)]
     pub forked_from_turn_id: Option<String>,
+    /// A side chat: a fork opened beside its source, shown in the source's view rather than in
+    /// thread lists.
+    #[serde(default)]
+    pub side_chat: bool,
     /// How the user filed the thread in the sidebar; all `None` until they pin, settle or
     /// snooze it.
     /// Boxed to keep `Thread` (and every event that carries one) small.
     #[serde(default)]
     #[ts(optional)]
     pub organization: Option<Box<ThreadOrganization>>,
+    /// Pull requests and issues linked to the thread; `None` until one is linked.
+    /// Boxed for the same reason as `organization`.
+    #[serde(default)]
+    #[ts(optional)]
+    pub links: Option<Box<ThreadLinks>>,
+}
+
+/// Pull requests and issues linked to a thread. Each entry is stored as the client sent it
+/// (`ThreadPullRequestLink` / `ThreadIssueLink` in the UI's contracts); the daemon does not read
+/// them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadLinks {
+    #[serde(default)]
+    #[ts(type = "Array<unknown>")]
+    pub pull_requests: Vec<serde_json::Value>,
+    #[serde(default)]
+    #[ts(type = "Array<unknown>")]
+    pub issues: Vec<serde_json::Value>,
 }
 
 /// Sidebar filing of a thread. Timestamps are epoch milliseconds.
@@ -526,16 +569,6 @@ impl Default for AppSettings {
                     default_model: Some("default".to_string()),
                     enabled: true,
                     provider: ProviderKind::ClaudeCode,
-                    env: Vec::new(),
-                },
-                AcpAgentConfig {
-                    id: "claude-agent-acp".to_string(),
-                    display_name: "Claude Code (ACP)".to_string(),
-                    command: "claude-agent-acp".to_string(),
-                    args: Vec::new(),
-                    default_model: Some("claude-sonnet-4-5".to_string()),
-                    enabled: true,
-                    provider: ProviderKind::Acp,
                     env: Vec::new(),
                 },
                 AcpAgentConfig {

@@ -469,6 +469,7 @@ impl LoginManager {
                 None => std::env::temp_dir(),
             },
         };
+        crate::acp::ensure_codex_home(&launch.env);
         let mut command = Command::new(&launch.method.command);
         command
             .args(&launch.method.args)

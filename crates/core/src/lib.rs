@@ -9,6 +9,7 @@ pub mod queue;
 pub mod reconcile;
 pub mod rules;
 pub mod store;
+pub mod thread_links;
 
 use thiserror::Error;
 

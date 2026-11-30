@@ -51,6 +51,14 @@ import type {
   GitDiffPreviewResult as DaemonGitDiffPreviewResult,
   GitListRefsResult as DaemonGitListRefsResult,
   GitPrStatusResult as DaemonGitPrStatusResult,
+  GitProjectIdentitiesResult,
+  GitProjectIdentity,
+  WorkspaceAppIconResult,
+  ThreadRetrySetupParams,
+  ThreadMergeBackParams,
+  WorkspaceFindFaviconResult,
+  WorkspaceListFoldersResult as DaemonWorkspaceListFoldersResult,
+  WorkspaceScanFoldersResult as DaemonWorkspaceScanFoldersResult,
   GitPreparePullRequestThreadResult as DaemonGitPreparePullRequestThreadResult,
   GitPullRequestStatus as DaemonGitPullRequestStatus,
   GitPullResult as DaemonGitPullResult,
@@ -74,6 +82,9 @@ import type {
   PtyMetadataEvent,
   PtySessionSnapshot,
   PtySummary,
+  SystemBackgroundStatus,
+  AgentSkill,
+  AgentListSkillsResult,
   SystemInfo,
   SystemKeybindingsGetResult,
   SystemKeybindingsSetParams,
@@ -85,6 +96,7 @@ import type {
   Thread as DaemonThread,
   ThreadCreateResult,
   ThreadForkResult,
+  ThreadGenerateBranchNameParams,
   ThreadOrganizeAction,
   ThreadOrganizeResult,
   ThreadUpdateWorkspaceParams,
@@ -132,7 +144,9 @@ import {
   NodeId,
   ORCHESTRATION_PROTOCOL_VERSION,
   ORCHESTRATION_V2_WS_METHODS,
+  ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE,
   OrchestrationMessageContext,
+  type OrchestrationV2IdleCompaction,
   PlanId,
   PROVIDER_DISPLAY_NAMES,
   PROVIDER_SEND_TURN_MAX_FILE_BYTES,
@@ -216,6 +230,17 @@ import {
   type OrchestrationV2PlanArtifact,
   type OrchestrationV2PlanStep,
   type OrchestrationV2ProjectedTurnItem,
+  type OrchestrationV2ProviderSession,
+  type RepositoryIdentity,
+  type ServerProviderSkill,
+  type StorageCleanupReport,
+  type ServerProviderWorkspaceSnapshot,
+  type ProjectIconOverride,
+  ReceivedProjectIcon,
+  type WorkspaceListFoldersInput,
+  type WorkspaceListFoldersResult,
+  type WorkspaceScanFoldersInput,
+  type WorkspaceScanFoldersResult,
   type OrchestrationV2ProviderThread,
   type OrchestrationV2ProviderTurnTokenUsage,
   type OrchestrationV2Run,
@@ -254,6 +279,12 @@ import {
   type ProjectSearchEntriesResult,
   type ProjectWriteFileInput,
   type ProjectWriteFileResult,
+  type AcpRegistryLogoutInput,
+  type AcpRegistryLogoutResult,
+  type AcpRegistryPrepareInput,
+  type AcpRegistryPrepareResult,
+  type AcpRegistrySearchInput,
+  type AcpRegistrySearchResult,
   type ProviderApprovalDecision,
   type ProviderApprovalOption,
   type ProviderAuthCancelInput,
@@ -348,9 +379,27 @@ import {
   projectComposerContextForProvider,
 } from "@t3tools/shared/composerContextReferences";
 import { resolveComposerContextInline } from "./kingsCodeContextInline";
-import { patchTouchesProjectScripts, projectSetupScriptUpdates } from "./kingsCodeProjectSetup";
+import {
+  patchTouchesProjectScripts,
+  projectSetupScriptUpdates,
+  projectWaitsForSetup,
+  settleActionsForProject,
+  settleActionTerminalId,
+} from "./kingsCodeProjectSetup";
 import { threadsDueForAutoSettle } from "./kingsCodeAutoSettle";
+import {
+  KINGSCODE_PULL_REQUEST_METHODS,
+  PULL_REQUEST_SYNC_INTERVAL_MS,
+  createKingsCodePullRequests,
+  hasOpenPullRequestLink,
+  setActiveKingsCodePullRequests,
+  threadLinkShellFields,
+} from "./kingsCodePullRequests";
 import { tokenizeCliArgs } from "@t3tools/shared/cliArgs";
+import { projectScriptTerminalInput } from "@t3tools/shared/projectScripts";
+import { parseGitRemoteRepository } from "@t3tools/shared/git";
+import { PROJECT_FAVICON_FALLBACK_MARKER } from "@t3tools/shared/projectFavicon";
+import { resolveBackgroundActivitySettings } from "@t3tools/shared/backgroundActivitySettings";
 import { compileResolvedKeybindingRule } from "@t3tools/shared/keybindings";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { applyServerSettingsPatch } from "@t3tools/shared/serverSettings";
@@ -358,6 +407,7 @@ import { searchableMessageSegments, searchablePlanSegments } from "@t3tools/shar
 import { findThreadSearchOccurrences } from "@t3tools/shared/threadSearch";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -841,24 +891,29 @@ export function kingsCodeAuthenticatedSessionState(): AuthSessionState {
 /**
  * Provider drivers the daemon runs through a bundled ACP agent. The daemon keeps its own agent
  * ids, so each driver's default provider instance (`claudeAgent`, `opencode`, `codex`,
- * `antigravity`) maps to one. Keep in sync with `AppSettings::default` in crates/protocol.
+ * `antigravity`, ...) maps to one. Entries marked `isDaemonDefault` are in
+ * `AppSettings::default` in crates/protocol; the rest exist once added from Add provider. Keep
+ * the commands in sync with `BUILTIN_INSTALLS` in crates/agents/src/install.rs.
  */
 const DRIVER_ACP_AGENTS: ReadonlyArray<{
   readonly driver: ProviderDriverKind;
   readonly defaults: AcpAgentConfig;
+  readonly isDaemonDefault?: true;
 }> = [
   {
+    // Native Claude Code over the CLI's stream-json protocol, as T3 Code runs Claude.
     driver: ProviderDriverKind.make("claudeAgent"),
     defaults: {
-      id: "claude-agent-acp",
-      displayName: "Claude Code (ACP)",
-      command: "claude-agent-acp",
+      id: "claude-code",
+      displayName: "Claude Code",
+      command: "claude",
       args: [],
-      defaultModel: "claude-sonnet-4-5",
+      defaultModel: "default",
       enabled: true,
-      provider: "acp",
+      provider: "claude_code",
       env: [],
     },
+    isDaemonDefault: true,
   },
   {
     driver: ProviderDriverKind.make("opencode"),
@@ -872,6 +927,7 @@ const DRIVER_ACP_AGENTS: ReadonlyArray<{
       provider: "acp",
       env: [],
     },
+    isDaemonDefault: true,
   },
   {
     driver: ProviderDriverKind.make("codex"),
@@ -885,6 +941,7 @@ const DRIVER_ACP_AGENTS: ReadonlyArray<{
       provider: "acp",
       env: [],
     },
+    isDaemonDefault: true,
   },
   {
     driver: ProviderDriverKind.make("antigravity"),
@@ -892,6 +949,94 @@ const DRIVER_ACP_AGENTS: ReadonlyArray<{
       id: "antigravity-acp",
       displayName: "Antigravity (ACP)",
       command: "agy",
+      args: ["acp"],
+      defaultModel: null,
+      enabled: true,
+      provider: "acp",
+      env: [],
+    },
+    isDaemonDefault: true,
+  },
+  {
+    // `cursor-agent acp`, installed from the ACP registry's `cursor` entry.
+    driver: ProviderDriverKind.make("cursor"),
+    defaults: {
+      id: "cursor-acp",
+      displayName: "Cursor (ACP)",
+      command: "cursor-agent",
+      args: ["acp"],
+      defaultModel: null,
+      enabled: true,
+      provider: "acp",
+      env: [],
+    },
+  },
+  {
+    // `grok agent stdio`, installed from the ACP registry's `grok-build` entry.
+    driver: ProviderDriverKind.make("grok"),
+    defaults: {
+      id: "grok-acp",
+      displayName: "Grok (ACP)",
+      command: "grok",
+      args: ["agent", "stdio"],
+      defaultModel: null,
+      enabled: true,
+      provider: "acp",
+      env: [],
+    },
+  },
+  {
+    // Kiro's default engine is a v2 server; V3 speaks ACP. `--auth-method=cli` keeps tokens in
+    // Kiro (as T3 Code's Kiro driver does). Installed from the registry's `kiro` entry.
+    driver: ProviderDriverKind.make("kiro"),
+    defaults: {
+      id: "kiro-acp",
+      displayName: "Kiro (ACP)",
+      command: "kiro-cli",
+      args: ["acp", "--agent-engine=v3", "--auth-method=cli"],
+      defaultModel: null,
+      enabled: true,
+      provider: "acp",
+      env: [],
+    },
+  },
+  {
+    // Muse Code's ACP server (`muse acp`) is behind an experiment flag, set as the ACP
+    // registry's `muse-code` entry does.
+    driver: ProviderDriverKind.make("muse"),
+    defaults: {
+      id: "muse-acp",
+      displayName: "Muse Code (ACP)",
+      command: "muse",
+      args: ["acp"],
+      defaultModel: null,
+      enabled: true,
+      provider: "acp",
+      env: [{ name: "MUSE_EXPERIMENTAL_ACP", value: "on" }],
+    },
+  },
+  {
+    // Pi speaks its own `--mode rpc` protocol; the registry's `pi-acp` adapter bridges it to
+    // ACP and runs the `pi` CLI, which must be installed separately.
+    driver: ProviderDriverKind.make("pi"),
+    defaults: {
+      id: "pi-acp",
+      displayName: "Pi (ACP)",
+      command: "pi-acp",
+      args: [],
+      defaultModel: null,
+      enabled: true,
+      provider: "acp",
+      env: [],
+    },
+  },
+  {
+    // `fx acp`; fx is not in the ACP registry, so it must already be installed.
+    driver: ProviderDriverKind.make("fx"),
+    defaults: {
+      id: "fx-acp",
+      displayName: "fx (ACP)",
+      command: "fx",
       args: ["acp"],
       defaultModel: null,
       enabled: true,
@@ -919,6 +1064,31 @@ export function agentIdForInstanceId(instanceId: string): string {
 }
 
 /**
+ * Whether `instance` is the default slot of an agent the daemon always keeps (Claude, OpenCode,
+ * Codex, Antigravity) with nothing changed except, possibly, its on/off state. Settings →
+ * Providers treats such a slot as unconfigured, as T3 Code does: turned off, it leaves the list
+ * and Add provider can bring it back.
+ */
+export function isUntouchedDaemonDefaultInstance(
+  instanceId: string,
+  instance: ProviderInstanceConfig,
+): boolean {
+  const entry = DRIVER_ACP_AGENTS.find(
+    (candidate) =>
+      candidate.isDaemonDefault && defaultInstanceIdForDriver(candidate.driver) === instanceId,
+  );
+  if (!entry || instance.driver !== entry.driver) return false;
+  if (instance.displayName !== undefined && instance.displayName !== entry.defaults.displayName) {
+    return false;
+  }
+  if (instance.accentColor || (instance.environment?.length ?? 0) > 0) return false;
+  // The projection always fills `binaryPath`; any other non-empty field is a user change.
+  return Object.entries(asConfigRecord(instance.config)).every(([key, value]) =>
+    key === "binaryPath" ? value === entry.defaults.command : value === undefined || value === "",
+  );
+}
+
+/**
  * The daemon agent and model that write commit messages: the Settings text generation model
  * when its provider is enabled and installed, otherwise the first such provider with its cheap
  * generation default, as the Settings page shows. Null when no provider can run.
@@ -926,7 +1096,12 @@ export function agentIdForInstanceId(instanceId: string): string {
 export function resolveTextGenerationAgent(
   selection: ModelSelection | undefined,
   providers: ReadonlyArray<ServerProvider>,
-): { readonly agentId: string; readonly model: string | null } | null {
+): {
+  readonly agentId: string;
+  readonly model: string | null;
+  /** The selection's options (effort and other traits); kept only for the selected provider. */
+  readonly configValues: ReadonlyArray<AgentConfigValue>;
+} | null {
   const usable = providers.filter(
     (provider) => provider.enabled && provider.availability !== "unavailable",
   );
@@ -940,9 +1115,14 @@ export function resolveTextGenerationAgent(
     DEFAULT_TEXT_GENERATION_MODEL_BY_PROVIDER[provider.driver],
     provider.models.find((model) => model.isDefault)?.slug,
   ];
+  const model = preferred.find(offers) ?? null;
   return {
     agentId: agentIdForInstanceId(provider.instanceId),
-    model: preferred.find(offers) ?? null,
+    model,
+    configValues:
+      selected && model !== null && model === selection?.model
+        ? configValuesFromSelections(selection.options)
+        : [],
   };
 }
 
@@ -963,6 +1143,7 @@ export function resolveCommitMessageWriter(
 ): {
   readonly agentId: string;
   readonly model: string | null;
+  readonly configValues: ReadonlyArray<AgentConfigValue>;
   readonly style: { readonly mode: string; readonly customInstructions?: string };
 } | null {
   const writer = settings.sourceControlWriterModelSelection;
@@ -1005,8 +1186,16 @@ function isNativeClaudeCodeAgent(
 }
 
 /** Infers the provider driver from the configured agent's provider kind and launch command. */
+/**
+ * Whether `agent` runs Claude through the `claude-agent-acp` adapter, the daemon's Claude
+ * default before native Claude Code replaced it. Saved settings may still hold one.
+ */
+function isClaudeAcpAdapterAgent(agent: Pick<AcpAgentConfig, "id" | "command">): boolean {
+  return agent.id === "claude-agent-acp" || commandBaseName(agent.command) === "claude-agent-acp";
+}
+
 function driverForAgent(agent: AcpAgentConfig): ProviderDriverKind {
-  if (isNativeClaudeCodeAgent(agent)) {
+  if (isNativeClaudeCodeAgent(agent) || isClaudeAcpAdapterAgent(agent)) {
     return CLAUDE_AGENT_DRIVER;
   }
   // The id outlives a changed binary path, so a bundled id or a `<driver>_<label>` instance id
@@ -1020,6 +1209,19 @@ function driverForAgent(agent: AcpAgentConfig): ProviderDriverKind {
     (entry) => commandBaseName(entry.defaults.command) === baseName,
   );
   return bundled ? bundled.driver : ACP_REGISTRY_DRIVER;
+}
+
+/**
+ * The agent's name when the user chose it, or undefined when it is still the daemon's bundled
+ * default (`Claude Code (ACP)`, ...), so the UI shows the driver's own label ("Claude") as T3
+ * Code does.
+ */
+function customDisplayName(agent: AcpAgentConfig, driver: ProviderDriverKind): string | undefined {
+  const name = agent.displayName.trim();
+  const isBundledName = DRIVER_ACP_AGENTS.some(
+    (entry) => entry.driver === driver && entry.defaults.displayName === name,
+  );
+  return name && !isBundledName ? name : undefined;
 }
 
 function driverForAgentId(agentId: string): ProviderDriverKind {
@@ -1072,6 +1274,16 @@ function decodeStoredUiServerSettings(stored: unknown): Effect.Effect<ServerSett
 }
 
 /**
+ * Agent variable naming the ACP auth method the daemon sends `authenticate` with after
+ * `initialize`, before any session opens (`ACP_AUTH_METHOD_ENV` in crates/agents/src/acp.rs).
+ */
+const ACP_AUTH_METHOD_ENV = "KINGSCODE_ACP_AUTH_METHOD";
+
+/** Launch command prefix of agents installed from the ACP registry (`REGISTRY_COMMAND_PREFIX`). */
+const REGISTRY_COMMAND_PREFIX = "kingscode-acp-";
+const REGISTRY_AGENT_ID_PATTERN = /^[a-z0-9][a-z0-9._-]*$/;
+
+/**
  * Settings fields that only set an environment variable on the agent process. The daemon's
  * per-agent env holds their values, and the settings form shows them as these fields.
  */
@@ -1085,8 +1297,11 @@ function envBackedConfigFields(
     case "claudeAgent":
       return [{ key: "homePath", name: "CLAUDE_CONFIG_DIR" }];
     case "antigravity":
-      // Matches T3 Code's Antigravity driver: the key's variable depends on the sign-in method.
+      // Matches T3 Code's Antigravity driver: the key's variable depends on the sign-in method,
+      // and the daemon authenticates with the method before each session (agy picks its
+      // credential source from it).
       return [
+        { key: "authMethod", name: ACP_AUTH_METHOD_ENV },
         {
           key: "apiKey",
           name: config.authMethod === "agent-platform" ? "GOOGLE_API_KEY" : "GEMINI_API_KEY",
@@ -1109,6 +1324,7 @@ function defaultLaunchForAgent(
   provider: ProviderKind,
 ): { readonly command: string; readonly args: ReadonlyArray<string> } | null {
   if (provider === "claude_code") return { command: "claude", args: [] };
+  if (driver === CLAUDE_AGENT_DRIVER) return { command: "claude-agent-acp", args: [] };
   const bundled =
     DRIVER_ACP_AGENTS.find((entry) => entry.defaults.id === agentId) ??
     DRIVER_ACP_AGENTS.find((entry) => entry.driver === driver);
@@ -1138,10 +1354,20 @@ function daemonOwnedConfigKeys(
   return new Set([
     "binaryPath",
     "launchArgs",
+    "source",
+    "agentId",
     "commandPath",
     "commandArgs",
     ...envBackedConfigFields(driver, config).map((field) => field.key),
   ]);
+}
+
+/** The ACP registry id a `kingscode-acp-<id>` launch command installs, if it is one. */
+function registryAgentIdForCommand(command: string): string | null {
+  const trimmed = command.trim();
+  if (!trimmed.startsWith(REGISTRY_COMMAND_PREFIX)) return null;
+  const agentId = trimmed.slice(REGISTRY_COMMAND_PREFIX.length);
+  return REGISTRY_AGENT_ID_PATTERN.test(agentId) ? agentId : null;
 }
 
 /**
@@ -1160,7 +1386,14 @@ export function providerInstancesFromAgents(
     const instanceId = instanceIdForAgentId(agent.id);
     const overlay = overlays[instanceId];
     const usableOverlay = overlay?.driver === driver ? overlay : undefined;
-    const overlayConfig = asConfigRecord(usableOverlay?.config);
+    // The sign-in method lives in the agent's environment and decides which variable holds
+    // Antigravity's API key, so it is read back first.
+    const authMethod = agent.env?.find((variable) => variable.name === ACP_AUTH_METHOD_ENV)?.value;
+    const overlayConfig = {
+      ...asConfigRecord(usableOverlay?.config),
+      ...(authMethod ? { authMethod } : {}),
+    };
+    const bundledEnv = DRIVER_ACP_AGENTS.find((entry) => entry.driver === driver)?.defaults.env;
     const sensitiveNames = new Set(
       (usableOverlay?.environment ?? [])
         .filter((variable) => variable.sensitive)
@@ -1173,9 +1406,12 @@ export function providerInstancesFromAgents(
     const environment: Array<ProviderInstanceEnvironmentVariable> = [];
     for (const variable of agent.env ?? []) {
       const configKey = keyByEnvName.get(variable.name);
+      const isBundledDefault = bundledEnv?.some(
+        (preset) => preset.name === variable.name && preset.value === variable.value,
+      );
       if (configKey !== undefined) {
         envBackedConfig[configKey] = variable.value;
-      } else {
+      } else if (!isBundledDefault) {
         environment.push({
           name: variable.name,
           value: variable.value,
@@ -1185,7 +1421,11 @@ export function providerInstancesFromAgents(
     }
 
     let config: Record<string, unknown>;
-    if (driver === ACP_REGISTRY_DRIVER) {
+    const registryAgentId =
+      driver === ACP_REGISTRY_DRIVER ? registryAgentIdForCommand(agent.command) : null;
+    if (registryAgentId) {
+      config = { ...overlayConfig, source: "registry", agentId: registryAgentId };
+    } else if (driver === ACP_REGISTRY_DRIVER) {
       config = {
         ...overlayConfig,
         source: "local",
@@ -1209,7 +1449,9 @@ export function providerInstancesFromAgents(
 
     instances[instanceId] = {
       driver,
-      ...(agent.displayName.trim() ? { displayName: agent.displayName.trim() } : {}),
+      ...(customDisplayName(agent, driver)
+        ? { displayName: customDisplayName(agent, driver) }
+        : {}),
       ...(usableOverlay?.accentColor ? { accentColor: usableOverlay.accentColor } : {}),
       ...(environment.length > 0 ? { environment } : {}),
       enabled: agent.enabled,
@@ -1241,17 +1483,25 @@ export function providerInstanceOverlay(instance: ProviderInstanceConfig): Provi
   };
 }
 
-function readLocalAcpCommand(
+/**
+ * The launch an `acpRegistry` instance asks for: its local command, or for a registry agent
+ * (`source` "registry", the default) the `kingscode-acp-<agentId>` launcher the daemon installs,
+ * unless an executable override is set. Null when the agent or command is missing or invalid.
+ */
+export function readAcpRegistryLaunch(
   config: unknown,
 ): { readonly command: string; readonly args: Array<string> } | null {
-  const { source, commandPath, commandArgs } = asConfigRecord(config);
-  if (source !== "local" || typeof commandPath !== "string" || commandPath.trim() === "") {
-    return null;
-  }
+  const { source, agentId, commandPath, commandArgs } = asConfigRecord(config);
+  const override = typeof commandPath === "string" ? commandPath.trim() : "";
   const args = Array.isArray(commandArgs)
     ? commandArgs.filter((arg): arg is string => typeof arg === "string")
     : [];
-  return { command: commandPath.trim(), args };
+  if (source === "local") return override ? { command: override, args } : null;
+  const registryId = typeof agentId === "string" ? agentId.trim() : "";
+  if (!REGISTRY_AGENT_ID_PATTERN.test(registryId) || registryId.length > 128) return null;
+  return override
+    ? { command: override, args }
+    : { command: `${REGISTRY_COMMAND_PREFIX}${registryId}`, args: [] };
 }
 
 /**
@@ -1309,31 +1559,35 @@ export function applyProviderInstanceMutationToAgents(
 ): Array<AcpAgentConfig> {
   const agentId = agentIdForInstanceId(mutation.instanceId);
   const existing = agents.find((agent) => agent.id === agentId);
-  const bundledDefault = DRIVER_ACP_AGENTS.find((entry) => entry.defaults.id === agentId)?.defaults;
+  const bundledEntry = DRIVER_ACP_AGENTS.find((entry) => entry.defaults.id === agentId);
+  const bundledDefault = bundledEntry?.defaults;
 
   if (mutation.operation === "remove") {
-    if (bundledDefault) {
-      return agents.map((agent) => (agent.id === agentId ? { ...bundledDefault } : agent));
+    // The daemon's own defaults always exist; other drivers' agents come and go.
+    if (bundledEntry?.isDaemonDefault) {
+      return agents.map((agent) => (agent.id === agentId ? { ...bundledEntry.defaults } : agent));
     }
     return agents.filter((agent) => agent.id !== agentId);
   }
 
-  if (mutation.operation === "create" && existing) {
+  // A turned-off daemon default is hidden from Settings, so Add provider re-enables it in place.
+  const isHiddenDaemonDefault = bundledEntry?.isDaemonDefault === true && !existing?.enabled;
+  if (mutation.operation === "create" && existing && !isHiddenDaemonDefault) {
     throw new Error(`A provider named '${mutation.instanceId}' already exists.`);
   }
 
   const { instance } = mutation;
   const bundledDriver = DRIVER_ACP_AGENTS.find((entry) => entry.driver === instance.driver);
   const localCommand =
-    instance.driver === ACP_REGISTRY_DRIVER ? readLocalAcpCommand(instance.config) : null;
+    instance.driver === ACP_REGISTRY_DRIVER ? readAcpRegistryLaunch(instance.config) : null;
   if (!bundledDriver && !localCommand) {
     const driverName = PROVIDER_DISPLAY_NAMES[instance.driver] ?? instance.driver;
     throw new Error(
       instance.driver !== ACP_REGISTRY_DRIVER
-        ? `KingsCode can't run ${driverName} yet. It supports Claude Code, Codex, Antigravity, OpenCode, and local ACP commands.`
+        ? `KingsCode can't run ${driverName} yet: it has no ACP server KingsCode can launch.`
         : asConfigRecord(instance.config).source === "local"
           ? "Enter the command that starts the ACP agent."
-          : "KingsCode can't add agents from the ACP registry yet. Add a local command instead.",
+          : "Enter the ACP registry agent ID (lowercase letters, digits, '.', '_' or '-').",
     );
   }
 
@@ -1385,11 +1639,52 @@ export function applyProviderInstanceMutationToAgents(
     defaultModel: existing?.defaultModel ?? bundledDriver?.defaults.defaultModel ?? null,
     enabled: resolveProviderInstanceEnabled(instance),
     provider,
-    env: keepsExistingEnv ? (existing?.env ?? []) : agentEnvForInstance(instance, existing),
+    env: keepsExistingEnv
+      ? (existing?.env ?? bundledDriver?.defaults.env ?? [])
+      : withBundledEnv(agentEnvForInstance(instance, existing), bundledDriver?.defaults.env),
   };
   return existing
     ? agents.map((agent) => (agent.id === agentId ? next : agent))
     : [...agents, next];
+}
+
+/**
+ * Gives a Codex account added with "Continue with ChatGPT" (`setupMode: "managed"`) its own
+ * `CODEX_HOME` under KingsCode's data directory, so its sign-in never replaces another Codex
+ * account's. The daemon creates the folder before Codex starts. Other mutations are returned
+ * unchanged.
+ */
+export function withManagedCodexHome(
+  mutation: ProviderInstanceMutation,
+  dataDir: string,
+): ProviderInstanceMutation {
+  if (mutation.operation !== "create" || mutation.instance.driver !== "codex") return mutation;
+  const config = asConfigRecord(mutation.instance.config);
+  const homePath = typeof config.homePath === "string" ? config.homePath.trim() : "";
+  if (config.setupMode !== "managed" || homePath) return mutation;
+  const root = dataDir.trim().replace(/\/+$/, "");
+  if (!root.startsWith("/")) return mutation;
+  return {
+    ...mutation,
+    instance: {
+      ...mutation.instance,
+      config: { ...config, homePath: `${root}/codex-accounts/${mutation.instanceId}` },
+    },
+  };
+}
+
+/**
+ * Adds a driver's required variables (such as Muse's ACP flag) that `env` does not set. The
+ * settings form hides them, so a save would otherwise drop them.
+ */
+function withBundledEnv(
+  env: Array<AcpAgentEnvVar>,
+  bundled: ReadonlyArray<AcpAgentEnvVar> | undefined,
+): Array<AcpAgentEnvVar> {
+  const missing = (bundled ?? []).filter(
+    (preset) => !env.some((variable) => variable.name === preset.name),
+  );
+  return [...missing, ...env];
 }
 
 /** The ACP agents the UI shows: the saved list, or the daemon's defaults before any is saved. */
@@ -1538,9 +1833,34 @@ const MISSING_AGENT_INSTALL_GUIDANCE: Record<string, string> = {
   opencode: "OpenCode isn't installed yet. Install it from Settings → Providers.",
   "codex-acp": "Codex isn't installed yet. Install it from Settings → Providers.",
   agy: "Antigravity isn't installed yet. Install it from Settings → Providers.",
+  "cursor-agent": "Cursor isn't installed yet. Install it from Settings → Providers.",
+  grok: "Grok isn't installed yet. Install it from Settings → Providers.",
+  "kiro-cli": "Kiro isn't installed yet. Install it from Settings → Providers.",
+  muse: "Muse Code isn't installed yet. Install it from Settings → Providers.",
+  "pi-acp":
+    "The pi ACP adapter isn't installed yet. Install it from Settings → Providers; it also needs the pi CLI (npm install -g @earendil-works/pi-coding-agent).",
+  fx: "fx isn't installed. Install the fx CLI, then refresh.",
 };
 
-const MANAGED_INSTALL_COMMANDS = new Set(["claude-agent-acp", "codex-acp", "opencode", "agy"]);
+/** Launch commands the daemon can install (`BUILTIN_INSTALLS` in crates/agents/src/install.rs). */
+const MANAGED_INSTALL_COMMANDS = new Set([
+  "claude-agent-acp",
+  "codex-acp",
+  "opencode",
+  "agy",
+  "cursor-agent",
+  "grok",
+  "kiro-cli",
+  "muse",
+  "pi-acp",
+]);
+
+/** Whether the daemon can install `command`: a built-in driver's, or a registry agent's. */
+function hasManagedInstall(command: string): boolean {
+  return (
+    MANAGED_INSTALL_COMMANDS.has(command.trim()) || registryAgentIdForCommand(command) !== null
+  );
+}
 
 function isSupportedInstallPlatform(info: SystemInfo): boolean {
   const os = mapPlatformOs(info.os);
@@ -1695,6 +2015,67 @@ export function decodeUsageSummary(
  * `probesByAgentId` supplies each agent's models and sign-in state; an agent without a probe
  * reports unknown sign-in.
  */
+/** Skills per agent: user skills, and per project folder the user and project skills together. */
+export interface KingsCodeSkillCatalog {
+  readonly global: ReadonlyMap<string, ReadonlyArray<AgentSkill>>;
+  readonly workspaces: ReadonlyMap<
+    string,
+    { readonly checkedAt: number; readonly byAgent: ReadonlyMap<string, ReadonlyArray<AgentSkill>> }
+  >;
+}
+
+const EMPTY_SKILL_CATALOG: KingsCodeSkillCatalog = { global: new Map(), workspaces: new Map() };
+
+export function mapAgentSkill(skill: AgentSkill): ServerProviderSkill {
+  return {
+    name: skill.name,
+    path: skill.path,
+    enabled: true,
+    scope: skill.scope,
+    ...(skill.description?.trim() ? { description: skill.description.trim() } : {}),
+    ...(skill.disableModelInvocation ? { userInvocationOnly: true } : {}),
+    ...(skill.userInvocable ? {} : { userInvocable: false }),
+  };
+}
+
+function workspaceSnapshotsFor(
+  agentId: string,
+  slashCommands: ServerProvider["slashCommands"],
+  skills: KingsCodeSkillCatalog,
+): Pick<ServerProvider, "workspaceSnapshots"> {
+  const snapshots: ServerProviderWorkspaceSnapshot[] = [];
+  for (const [cwd, entry] of skills.workspaces) {
+    const agentSkills = entry.byAgent.get(agentId);
+    if (agentSkills === undefined) continue;
+    snapshots.push({
+      cwd,
+      checkedAt: isoFromMs(entry.checkedAt),
+      slashCommands,
+      skills: agentSkills.map(mapAgentSkill),
+    });
+  }
+  return snapshots.length > 0 ? { workspaceSnapshots: snapshots } : {};
+}
+
+/**
+ * Tells the agent where each `$skill` the user picked is defined, so agents that do not load
+ * skill folders themselves can read and follow it.
+ */
+export function appendSkillLocations(
+  providerText: string,
+  context: OrchestrationMessageContext | undefined,
+  skillPaths: ReadonlyMap<string, string>,
+): string {
+  const lines = (context?.records ?? []).flatMap((record) => {
+    if (record.kind !== "skill") return [];
+    const name = (record as { readonly name?: unknown }).name;
+    if (typeof name !== "string") return [];
+    const path = skillPaths.get(name);
+    return path ? [`- Skill "${name}" is defined in ${path}. Read it and follow it.`] : [];
+  });
+  return lines.length === 0 ? providerText : `${providerText}\n\n${[...new Set(lines)].join("\n")}`;
+}
+
 export function mapSystemToServerConfig(
   info: SystemInfo,
   envHealth: EnvHealth,
@@ -1705,6 +2086,7 @@ export function mapSystemToServerConfig(
   keybindings: ResolvedKeybindingsConfig = [],
   issues: ReadonlyArray<ServerConfigIssue> = [],
   latestVersionsByAgentId: ReadonlyMap<string, string> = new Map(),
+  skills: KingsCodeSkillCatalog = EMPTY_SKILL_CATALOG,
 ): ServerConfig {
   const environmentId = EnvironmentId.make(info.environmentId || KINGSCODE_ENVIRONMENT_ID);
   const dataDir = info.dataDir.trim() || "/";
@@ -1746,7 +2128,8 @@ export function mapSystemToServerConfig(
     return {
       instanceId: instanceIdForAgentId(agent.id),
       driver,
-      displayName: agent.displayName,
+      displayName:
+        customDisplayName(agent, driver) ?? PROVIDER_DISPLAY_NAMES[driver] ?? agent.displayName,
       enabled: agent.enabled,
       installed: found,
       version,
@@ -1792,7 +2175,8 @@ export function mapSystemToServerConfig(
           .customModels,
       ),
       slashCommands: slashCommandsFromProbe(probe),
-      skills: [],
+      skills: (skills.global.get(agent.id) ?? []).map(mapAgentSkill),
+      ...workspaceSnapshotsFor(agent.id, slashCommandsFromProbe(probe), skills),
       ...(probe?.usageLimits ? { usageLimits: usageLimitsFromProbe(probe.usageLimits) } : {}),
     };
   });
@@ -1808,7 +2192,13 @@ export function mapSystemToServerConfig(
     serverVersion: info.version || "0.1.0",
     orchestrationProtocolVersion: ORCHESTRATION_PROTOCOL_VERSION,
     capabilities: {
-      repositoryIdentity: false,
+      repositoryIdentity: true,
+      storageCleanup: true,
+      storageCleanupRun: true,
+      projectWorktreeCleanup: true,
+      settledWorktreeCleanup: true,
+      worktreesDirectory: true,
+      threadRestartContinuation: true,
       connectionProbe: true,
       threadStop: true,
       threadForceStop: true,
@@ -1820,6 +2210,10 @@ export function mapSystemToServerConfig(
       // Without this the composer rejects non-image files; the daemon accepts them up to
       // `MAX_FILE_ATTACHMENT_BYTES` (crates/daemon/src/http.rs), which matches this limit.
       fileAttachments: { maxUploadBytes: PROVIDER_SEND_TURN_MAX_FILE_BYTES },
+      // Served through the GitHub CLI by `kingsCodePullRequests.ts`.
+      pullRequests: true,
+      pullRequestChecks: true,
+      issues: true,
     },
   };
 
@@ -1854,9 +2248,68 @@ export function mapSystemToServerConfig(
 }
 
 /** Converts a KingsCode `Project` record into an `OrchestrationProjectShell`. */
-export function mapProjectToShell(project: DaemonProject): OrchestrationProjectShell {
-  const setupCommand = project.setupScript?.trim();
+const decodeReceivedProjectIcon = Schema.decodeUnknownOption(ReceivedProjectIcon);
+
+/** The stored icon override, or null when it is missing or one this build cannot read. */
+export function decodeProjectIcon(raw: unknown): ProjectIconOverride | null {
+  if (raw === null || raw === undefined) return null;
+  return Option.getOrNull(decodeReceivedProjectIcon(raw));
+}
+
+const REPOSITORY_PROVIDER_BY_HOST: ReadonlyArray<readonly [RegExp, string]> = [
+  [/^github\.com$/, "github"],
+  [/^gitlab\./, "gitlab"],
+  [/^bitbucket\.org$/, "bitbucket"],
+  [/^(?:dev\.azure\.com|[^.]+\.visualstudio\.com)$/, "azure-devops"],
+  [/^codeberg\.org$/, "forgejo"],
+];
+
+/**
+ * A project's `RepositoryIdentity` from its repository's primary remote (`git.project_identities`),
+ * which sidebar grouping keys on (`host/owner/name`). A repository without a remote has none.
+ */
+export function repositoryIdentityFromGit(
+  identity: Pick<GitProjectIdentity, "rootPath" | "remoteName" | "remoteUrl">,
+): RepositoryIdentity | null {
+  const remoteUrl = identity.remoteUrl?.trim();
+  const remoteName = identity.remoteName?.trim();
+  if (!remoteUrl || !remoteName) return null;
+  const parsed = parseGitRemoteRepository(remoteUrl);
+  if (parsed === null) return null;
+  const segments = parsed.path.split("/");
+  const name = segments.at(-1);
+  const owner = segments.slice(0, -1).join("/");
+  const provider = REPOSITORY_PROVIDER_BY_HOST.find(([pattern]) => pattern.test(parsed.host))?.[1];
   return {
+    canonicalKey: `${parsed.host}/${parsed.path}`,
+    locator: { source: "git-remote", remoteName, remoteUrl },
+    webUrl: `https://${parsed.host}/${parsed.path}`,
+    rootPath: identity.rootPath,
+    displayName: parsed.path,
+    ...(provider ? { provider: SourceControlProviderKind.make(provider) } : {}),
+    ...(owner ? { owner } : {}),
+    ...(name ? { name } : {}),
+  };
+}
+
+export function mapProjectToShell(
+  project: DaemonProject,
+  repositoryIdentity?: RepositoryIdentity | null,
+): OrchestrationProjectShell {
+  const setupCommand = project.setupScript?.trim();
+  const projectIcon = decodeProjectIcon(project.projectIcon);
+  return {
+    ...(repositoryIdentity ? { repositoryIdentity } : {}),
+    ...(project.faviconPath ? { faviconPath: project.faviconPath } : {}),
+    ...(projectIcon ? { projectIcon } : {}),
+    ...(project.trackedFolders && project.trackedFolders.length > 0
+      ? {
+          trackedFolders: project.trackedFolders.map((folder) => ({
+            path: folder.path,
+            name: folder.name,
+          })),
+        }
+      : {}),
     id: ProjectId.make(project.id),
     title: project.name.trim() || project.rootPath,
     workspaceRoot: project.rootPath,
@@ -1941,6 +2394,7 @@ export function mapThreadToShell(
     interactionMode: thread.interactionMode,
     branch: thread.branch?.trim() ? thread.branch : null,
     worktreePath: thread.worktreePath?.trim() ? thread.worktreePath : null,
+    ...threadLinkShellFields(thread),
     lineage: mapThreadForkLineage(thread, threadId),
     forkedFrom: mapThreadForkedFrom(thread),
     activeProviderThreadId: thread.providerSessionId
@@ -2279,20 +2733,42 @@ export interface BuildThreadProjectionInput {
 
 const decodeMessageContextOption = Schema.decodeUnknownOption(OrchestrationMessageContext);
 
+/** The synthetic run id a thread's failed worktree setup is shown under. */
+export function setupRetryRunId(threadId: string): RunId {
+  return RunId.make(`setup-${threadId}`);
+}
+
+/**
+ * The daemon marks the `/compact` its idle compaction timer sends with
+ * `{ idleCompaction: "beforeCacheExpires" }` in the message context, so the UI labels it.
+ */
+export function idleCompactionFieldOf(contextJson: unknown): {
+  readonly idleCompaction?: OrchestrationV2IdleCompaction;
+} {
+  if (typeof contextJson !== "object" || contextJson === null) return {};
+  const mode = (contextJson as { readonly idleCompaction?: unknown }).idleCompaction;
+  return mode === "beforeCacheExpires" || mode === "onReturn" ? { idleCompaction: mode } : {};
+}
+
 function buildSendContextPayload(
   text: string,
   context: OrchestrationMessageContext | undefined,
   inline?: ComposerContextInlineContent,
+  skillPaths: ReadonlyMap<string, string> = new Map(),
 ): { readonly providerText?: string; readonly contextJson?: JsonValue } {
   if (!context || context.records.length === 0) {
     return {};
   }
   return {
-    providerText: projectComposerContextForProvider({
-      text,
-      records: context.records,
-      ...(inline ? { inline } : {}),
-    }),
+    providerText: appendSkillLocations(
+      projectComposerContextForProvider({
+        text,
+        records: context.records,
+        ...(inline ? { inline } : {}),
+      }),
+      context,
+      skillPaths,
+    ),
     contextJson: context as unknown as JsonValue,
   };
 }
@@ -2348,6 +2824,8 @@ function mapThreadForkLineage(
         parentThreadId: ThreadId.make(parent),
         relationshipToParent: "fork",
         rootThreadId: ThreadId.make(parent),
+        // A side chat lives inside its source's view, not in thread lists.
+        ...(thread.sideChat === true ? { sideChat: true } : {}),
       }
     : { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId };
 }
@@ -2743,6 +3221,7 @@ function buildThreadProjectionWithClipping(
     interactionMode: thread.interactionMode,
     branch: thread.branch?.trim() ? thread.branch : null,
     worktreePath: thread.worktreePath?.trim() ? thread.worktreePath : null,
+    ...threadLinkShellFields(thread),
     activeProviderThreadId: resolvedProviderThreadId,
     lineage: mapThreadForkLineage(thread, threadId),
     forkedFrom: mapThreadForkedFrom(thread),
@@ -2898,6 +3377,8 @@ function buildThreadProjectionWithClipping(
 
   // Each queue change stores the whole queue, so the latest one is the current queue.
   let latestQueue: ReadonlyArray<DaemonQueuedMessage> = [];
+  // The latest failed worktree setup, shown as a failed run the UI offers to retry.
+  let setupFailure: { readonly message: string; readonly atMs: number } | null = null;
 
   for (const record of sortedEvents) {
     const evt: DurableEvent = record.event;
@@ -2914,9 +3395,11 @@ function buildThreadProjectionWithClipping(
             ? decodeMessageContextOption(evt.context_json)
             : Option.none();
         const contextField = Option.isSome(decodedContext) ? { context: decodedContext.value } : {};
+        const idleCompactionField = idleCompactionFieldOf(evt.context_json);
         messages.push({
           createdBy: "user",
           creationSource: "user_ui",
+          ...idleCompactionField,
           id: messageId,
           threadId,
           runId,
@@ -2947,6 +3430,7 @@ function buildThreadProjectionWithClipping(
           completedAt: evtTimestamp,
           updatedAt: evtTimestamp,
           type: "user_message",
+          ...idleCompactionField,
           messageId,
           inputIntent: "turn_start",
           text: evt.text,
@@ -3485,6 +3969,11 @@ function buildThreadProjectionWithClipping(
       case "turn_interrupted":
       case "session_exited":
       case "thread_status_changed":
+        setupFailure =
+          evt.status === "setup_failed"
+            ? { message: evt.message?.trim() || "Worktree setup failed.", atMs: record.createdAtMs }
+            : null;
+        break;
       case "project_updated":
       case "project_removed":
       case "thread_updated":
@@ -3499,6 +3988,54 @@ function buildThreadProjectionWithClipping(
     driver: driverForAgentId(thread.providerAgentId),
     providerInstanceId: appThread.providerInstanceId,
   });
+
+  // The daemon records a failed setup on the thread, not a run; the UI offers "Retry" on a
+  // failed run that prepared a workspace, which `prepared-run.retry` maps to `thread.retry_setup`.
+  if (thread.status === "setup_failed" && setupFailure !== null && thread.worktreePath) {
+    const runId = setupRetryRunId(thread.id);
+    const failedAt = utcFromMs(setupFailure.atMs);
+    runs.push({
+      id: runId,
+      threadId,
+      ordinal: runs.reduce((max, run) => Math.max(max, run.ordinal), 0) + 1,
+      providerInstanceId: instanceId,
+      modelSelection,
+      providerThreadId: appThread.activeProviderThreadId,
+      userMessageId: MessageId.make(`setup-${thread.id}`),
+      rootNodeId: null,
+      activeAttemptId: null,
+      status: "failed",
+      requestedAt: failedAt,
+      startedAt: failedAt,
+      completedAt: failedAt,
+      checkpointId: null,
+      contextHandoffId: null,
+      workspacePreparation: { type: "existing_worktree", worktreePath: thread.worktreePath },
+    });
+    rawItems.push({
+      id: TurnItemId.make(`item-setup-failed-${thread.id}-${setupFailure.atMs}`),
+      threadId,
+      runId,
+      nodeId: NodeId.make(`node-setup-${thread.id}`),
+      providerThreadId: appThread.activeProviderThreadId,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: rawItems.length,
+      status: "failed",
+      title: "Worktree setup failed",
+      startedAt: failedAt,
+      completedAt: failedAt,
+      updatedAt: failedAt,
+      type: "error",
+      failure: {
+        class: "provider_error",
+        message: setupFailure.message.slice(0, 4_096),
+        code: ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE,
+        retryable: true,
+      },
+    });
+  }
 
   // Queued follow-ups become queued runs, which the composer's queue panel lists and acts on.
   // The queue only waits on its own while a turn runs; otherwise it is paused (held) until the
@@ -3885,7 +4422,14 @@ function buildThreadProjectionWithClipping(
     attempts: [],
     nodes: [],
     subagents: [],
-    providerSessions: [],
+    providerSessions: kingsCodeProviderSessions(
+      thread,
+      instanceId,
+      thread.worktreePath?.trim() || projectRootPath?.trim() || "/",
+      modelSelection.model,
+      createdAt,
+      updatedAt,
+    ),
     providerThreads,
     providerTurns,
     runtimeRequests: Array.from(runtimeRequestsById.values()),
@@ -3899,6 +4443,150 @@ function buildThreadProjectionWithClipping(
     visibleTurnItems,
     updatedAt,
   };
+}
+
+/**
+ * What the client may assume of a daemon-run agent session. Chosen to keep the behavior the UI had
+ * when the adapter projected no session: steering interrupts and re-prompts (`turn.steer`), forking
+ * replays the transcript (`thread.fork`), and switching agents hands the history over.
+ */
+export const KINGSCODE_SESSION_CAPABILITIES: OrchestrationV2ProviderSession["capabilities"] = {
+  sessions: {
+    supportsMultipleProviderThreadsPerSession: false,
+    supportsModelSwitchInSession: true,
+    supportsProviderSwitchingViaHandoff: true,
+    supportsRuntimeModeSwitchInSession: true,
+    pendingRequestsSurviveRestart: false,
+  },
+  threads: {
+    canCreateEmptyThread: true,
+    canReadThreadSnapshot: true,
+    canRollbackThread: true,
+    canForkThread: true,
+    canForkFromTurn: true,
+    canForkFromSubagentThread: false,
+    exposesNativeThreadId: true,
+  },
+  turns: {
+    exposesNativeTurnId: false,
+    emitsTurnStarted: true,
+    emitsTurnCompleted: true,
+    supportsInterrupt: true,
+    supportsActiveSteering: false,
+    supportsSteeringByInterruptRestart: true,
+    supportsQueuedMessages: true,
+    terminalStatusQuality: "strong",
+  },
+  streaming: {
+    streamsAssistantText: true,
+    streamsReasoning: true,
+    streamsToolOutput: true,
+    streamsPlanText: true,
+    emitsMessageCompleted: true,
+  },
+  tools: {
+    exposesToolItemIds: true,
+    emitsToolStarted: true,
+    emitsToolCompleted: true,
+    emitsToolOutput: true,
+    supportsMcpTools: true,
+    supportsDynamicToolCallbacks: false,
+  },
+  approvals: {
+    supportsCommandApproval: true,
+    supportsFileReadApproval: true,
+    supportsFileChangeApproval: true,
+    supportsApplyPatchApproval: true,
+    approvalsHaveNativeRequestIds: true,
+    approvalCallbacksAreLiveOnly: true,
+    approvalsCanOriginateFromSubagents: false,
+  },
+  planning: {
+    emitsPlanUpdated: true,
+    emitsTodoList: true,
+    emitsProposedPlan: true,
+    supportsStructuredQuestions: true,
+    planDeltasHaveItemIds: false,
+  },
+  subagents: {
+    supportsSubagents: false,
+    exposesSubagentThreadIds: false,
+    emitsSubagentLifecycle: false,
+    canWaitForSubagents: false,
+    canCloseSubagents: false,
+    canForkSubagentThread: false,
+  },
+  context: {
+    acceptsSystemContext: false,
+    acceptsDeveloperContext: false,
+    acceptsSyntheticUserContext: true,
+    canGenerateSummaries: false,
+    canConsumeHandoffSummaries: true,
+    supportsDeltaHandoff: false,
+    supportsFullThreadHandoff: true,
+    maxRecommendedHandoffChars: null,
+  },
+  checkpointing: {
+    appCanCheckpointFilesystem: true,
+    supportsNestedCheckpointScopes: false,
+    providerCanRollbackConversation: false,
+    providerRollbackReturnsSnapshot: false,
+    providerCanReadConversationSnapshot: false,
+  },
+  identity: {
+    nativeThreadIds: "strong",
+    nativeTurnIds: "none",
+    nativeItemIds: "weak",
+    nativeRequestIds: "strong",
+  },
+  runtimePolicy: { enforcement: "native" },
+};
+
+/**
+ * The thread's agent session, once the daemon has one (`providerSessionId`). Restart agent session
+ * and Thread details detach it with `provider-session.detach` (`turn.force_stop`); the next message
+ * resumes the same conversation in a fresh process. `lastError` stays null: failures already show
+ * as run failures, and a session error would be presented twice.
+ */
+export function kingsCodeProviderSessions(
+  thread: Pick<DaemonThread, "providerAgentId" | "providerSessionId" | "status">,
+  instanceId: ProviderInstanceId,
+  cwd: string,
+  model: string | null,
+  createdAt: DateTime.Utc,
+  updatedAt: DateTime.Utc,
+): Array<OrchestrationV2ProviderSession> {
+  const sessionId = thread.providerSessionId?.trim();
+  if (!sessionId) return [];
+  return [
+    {
+      id: ProviderSessionId.make(sessionId),
+      driver: driverForAgentId(thread.providerAgentId),
+      providerInstanceId: instanceId,
+      status:
+        thread.status === "running"
+          ? "running"
+          : thread.status === "waiting_approval"
+            ? "waiting"
+            : "ready",
+      cwd,
+      model,
+      capabilities: KINGSCODE_SESSION_CAPABILITIES,
+      extensionStatuses: [],
+      createdAt,
+      updatedAt,
+      lastError: null,
+    },
+  ];
+}
+
+/** The provider health check interval in milliseconds; 0 turns the checks off. */
+export function providerHealthIntervalMs(
+  settings: Pick<ServerSettings, "backgroundActivity">,
+): number {
+  return Duration.toMillis(
+    resolveBackgroundActivitySettings(settings.backgroundActivity).providerHealthRefreshInterval,
+  );
 }
 
 /** ACP config values are strings, so boolean selections have no counterpart to send. */
@@ -4632,6 +5320,9 @@ export function createKingsCodeRpcSessionLayer(
         // Newest registry release per agent with a managed install, for the update advisory.
         const latestVersionsByAgentId = new Map<string, string>();
         const cachedProjectsById = new Map<string, DaemonProject>();
+        const repositoryIdentityByProjectId = new Map<string, RepositoryIdentity | null>();
+        const shellProject = (project: DaemonProject) =>
+          mapProjectToShell(project, repositoryIdentityByProjectId.get(project.id));
         const cachedThreadsById = new Map<
           string,
           {
@@ -4717,6 +5408,9 @@ export function createKingsCodeRpcSessionLayer(
             threadId,
             textGenerationAgentId: generator.agentId,
             ...(generator.model !== null ? { textGenerationModel: generator.model } : {}),
+            ...(generator.configValues.length > 0
+              ? { textGenerationConfigValues: [...generator.configValues] }
+              : {}),
             ...(generator.instructions !== undefined
               ? { instructions: generator.instructions }
               : {}),
@@ -4733,6 +5427,35 @@ export function createKingsCodeRpcSessionLayer(
           const currentTitle = cachedThreadsById.get(threadId)?.title;
           void requestThreadTitleGeneration(threadId, projectId, currentTitle).catch((err) => {
             console.warn("Background thread title generation failed:", err);
+          });
+        };
+
+        /**
+         * Names a worktree thread's temporary branch from its first message (Settings → Worktrees →
+         * Branch naming). The daemon leaves local threads and renamed or pushed branches alone.
+         */
+        const triggerBackgroundBranchNaming = (threadId: string, projectId: string | null) => {
+          const generator = resolveThreadTitleGenerator(projectId);
+          if (!generator) return;
+          const projectSettings = resolveProjectSettings(
+            cachedServerSettings,
+            projectId === null ? null : ProjectId.make(projectId),
+          ).settings;
+          const params: ThreadGenerateBranchNameParams = {
+            threadId,
+            textGenerationAgentId: generator.agentId,
+            ...(generator.model !== null ? { textGenerationModel: generator.model } : {}),
+            ...(generator.configValues.length > 0
+              ? { textGenerationConfigValues: [...generator.configValues] }
+              : {}),
+            mode: projectSettings.branchNamingMode,
+            prefix: projectSettings.branchNamePrefix,
+            ...(projectSettings.branchNameInstructions.trim()
+              ? { instructions: projectSettings.branchNameInstructions.trim() }
+              : {}),
+          };
+          void daemonClient.request("thread.generate_branch_name", params).catch((err) => {
+            console.warn("Background branch naming failed:", err);
           });
         };
 
@@ -4765,6 +5488,61 @@ export function createKingsCodeRpcSessionLayer(
         cachedKeybindingRules = compiledInitialKeybindings.rules;
         cachedKeybindings = compiledInitialKeybindings.keybindings;
         cachedKeybindingIssues = compiledInitialKeybindings.issues;
+        const skillCatalog = {
+          global: new Map<string, ReadonlyArray<AgentSkill>>(),
+          workspaces: new Map<
+            string,
+            { checkedAt: number; byAgent: Map<string, ReadonlyArray<AgentSkill>> }
+          >(),
+        };
+        /** Reads skills for the enabled agents, globally or for a project folder. */
+        const refreshSkills = (cwd?: string) =>
+          runDaemonRpc<AgentListSkillsResult>("agent.list_skills", {
+            agentIds: selectConfiguredAgents(cachedAppSettings, cachedEnvHealth)
+              .filter((agent) => agent.enabled)
+              .map((agent) => agent.id),
+            ...(cwd ? { cwd } : {}),
+          }).pipe(
+            Effect.map(({ agents }) => {
+              const byAgent = new Map(agents.map((entry) => [entry.agentId, entry.skills]));
+              const hasSkills = agents.some((entry) => entry.skills.length > 0);
+              if (cwd) {
+                const had = skillCatalog.workspaces.has(cwd);
+                skillCatalog.workspaces.delete(cwd);
+                if (!hasSkills) return had;
+                skillCatalog.workspaces.set(cwd, { checkedAt: Date.now(), byAgent });
+                // Keep the newest few folders.
+                while (skillCatalog.workspaces.size > 16) {
+                  const oldest = skillCatalog.workspaces.keys().next().value;
+                  if (oldest === undefined) break;
+                  skillCatalog.workspaces.delete(oldest);
+                }
+                return true;
+              }
+              const had = skillCatalog.global.size > 0;
+              skillCatalog.global.clear();
+              for (const [agentId, skills] of byAgent) skillCatalog.global.set(agentId, skills);
+              return had || hasSkills;
+            }),
+            Effect.catch((error) =>
+              Effect.logWarning(`Could not list agent skills: ${error.message}`).pipe(
+                Effect.as(false),
+              ),
+            ),
+          );
+        /** Every known skill's file, by name, for the agent the message goes to. */
+        const skillPathsFor = (agentId: string | null): ReadonlyMap<string, string> => {
+          const paths = new Map<string, string>();
+          const add = (byAgent: ReadonlyMap<string, ReadonlyArray<AgentSkill>>) => {
+            const lists = agentId === null ? [...byAgent.values()] : [byAgent.get(agentId) ?? []];
+            for (const skill of lists.flat()) {
+              if (!paths.has(skill.name)) paths.set(skill.name, skill.path);
+            }
+          };
+          for (const entry of skillCatalog.workspaces.values()) add(entry.byAgent);
+          add(skillCatalog.global);
+          return paths;
+        };
         const buildServerConfig = () =>
           mapSystemToServerConfig(
             cachedInfo,
@@ -4776,6 +5554,7 @@ export function createKingsCodeRpcSessionLayer(
             cachedKeybindings,
             cachedKeybindingIssues,
             latestVersionsByAgentId,
+            skillCatalog,
           );
         let latestServerConfig = buildServerConfig();
         // Every open server-config stream, so settings and provider changes reach the UI live.
@@ -4823,6 +5602,28 @@ export function createKingsCodeRpcSessionLayer(
 
         const closedDeferred = yield* Deferred.make<never, ConnectionTransientError>();
         const sessionScope = yield* Effect.scope;
+
+        // "Open keybindings.json" edits the daemon's file in an editor; reading the keybindings
+        // when the window regains focus imports those edits (`system.keybindings_get` syncs them).
+        const refreshKeybindingsFromFile = () => {
+          void daemonClient
+            .request<SystemKeybindingsGetResult>("system.keybindings_get", {})
+            .then((res) => {
+              const compiled = compileKeybindingsWithIssues(res.rules);
+              if (JSON.stringify(compiled.rules) === JSON.stringify(cachedKeybindingRules)) return;
+              cachedKeybindingRules = compiled.rules;
+              cachedKeybindings = compiled.keybindings;
+              cachedKeybindingIssues = compiled.issues;
+              emitKeybindingsUpdated();
+            })
+            .catch(() => {});
+        };
+        if (typeof window !== "undefined") {
+          window.addEventListener("focus", refreshKeybindingsFromFile);
+          yield* Effect.addFinalizer(() =>
+            Effect.sync(() => window.removeEventListener("focus", refreshKeybindingsFromFile)),
+          );
+        }
 
         /** Saves a probe unless a newer one already arrived; returns whether it was saved. */
         const storeProbe = (probe: AgentProbe): boolean => {
@@ -4918,6 +5719,33 @@ export function createKingsCodeRpcSessionLayer(
         yield* Effect.forEach(enabledAgentIds(), (agentId) =>
           probeAgentInBackground(agentId, false),
         );
+        yield* Effect.forkIn(
+          refreshSkills().pipe(
+            Effect.tap((changed) => (changed ? Effect.sync(publishServerConfig) : Effect.void)),
+          ),
+          sessionScope,
+        );
+
+        // Provider health checks (Settings → Maintenance → Background activity): re-probe the
+        // enabled agents every interval, unless the daemon reports a power policy pause.
+        yield* Effect.forkIn(
+          Effect.gen(function* () {
+            while (true) {
+              const intervalMs = providerHealthIntervalMs(cachedServerSettings);
+              yield* Effect.sleep(Duration.millis(Math.max(intervalMs, 60_000)));
+              if (intervalMs <= 0) continue;
+              const status = yield* runDaemonRpc<SystemBackgroundStatus>(
+                "system.background_status",
+              ).pipe(Effect.catch(() => Effect.succeed(null)));
+              if (status?.paused) continue;
+              const stored = yield* Effect.forEach(enabledAgentIds(), (agentId) =>
+                probeAgent(agentId, true),
+              );
+              if (stored.some(Boolean)) publishServerConfig();
+            }
+          }),
+          sessionScope,
+        );
 
         /**
          * Reads each managed install and, for installed ones, the registry's newest release, so
@@ -4965,6 +5793,43 @@ export function createKingsCodeRpcSessionLayer(
         });
         yield* Effect.forkIn(refreshManagedVersions, sessionScope);
 
+        // Pull requests and issues through the GitHub CLI; linked open pull requests are
+        // re-read on a timer so merged threads settle ("Auto-settle merged threads").
+        const pullRequests = createKingsCodePullRequests({
+          request: (method, params) => daemonClient.request(method, params),
+          projects: () => cachedProjectsById.values(),
+          repositoryIdentity: (projectId) => repositoryIdentityByProjectId.get(projectId),
+          settleOnMerge: (projectId) =>
+            resolveProjectSettings(cachedServerSettings, ProjectId.make(projectId)).settings
+              .sidebarAutoSettleOnMerge !== false,
+          settleThread: async (threadId) => {
+            const organized = await daemonClient.request<ThreadOrganizeResult>("thread.organize", {
+              threadId,
+              action: { action: "settle" },
+            });
+            if (organized.thread.organization?.settledAtMs != null) {
+              await runSettleActions(threadId);
+            }
+          },
+        });
+        setActiveKingsCodePullRequests(pullRequests);
+        yield* Effect.addFinalizer(() => Effect.sync(() => setActiveKingsCodePullRequests(null)));
+        yield* Effect.forkIn(
+          Effect.sleep(AUTO_SETTLE_FIRST_SWEEP_DELAY).pipe(
+            Effect.andThen(
+              Effect.forever(
+                Effect.tryPromise(() => pullRequests.syncLinkedPullRequests()).pipe(
+                  Effect.catch((error) =>
+                    Effect.logWarning(`Could not sync linked pull requests: ${String(error)}`),
+                  ),
+                  Effect.andThen(Effect.sleep(PULL_REQUEST_SYNC_INTERVAL_MS)),
+                ),
+              ),
+            ),
+          ),
+          sessionScope,
+        );
+
         // T3's server settles idle threads on its own timer; the daemon only applies
         // `auto_settle` (re-checking that no turn started after the snapshot), so the
         // "Auto-settle inactive threads" sweep runs here.
@@ -4977,12 +5842,19 @@ export function createKingsCodeRpcSessionLayer(
               resolveProjectSettings(cachedServerSettings, ProjectId.make(projectId)).settings
                 .sidebarAutoSettleAfterDays ?? null,
             nowMs,
+            (thread) =>
+              resolveProjectSettings(cachedServerSettings, ProjectId.make(thread.projectId))
+                .settings.sidebarAutoSettleKeepPullRequests === true &&
+              hasOpenPullRequestLink(thread),
           );
           for (const thread of due) {
-            await daemonClient.request<ThreadOrganizeResult>("thread.organize", {
+            const organized = await daemonClient.request<ThreadOrganizeResult>("thread.organize", {
               threadId: thread.id,
               action: { action: "auto_settle", snapshot_at_ms: nowMs },
             });
+            if (organized.thread.organization?.settledAtMs != null) {
+              await runSettleActions(thread.id).catch(() => undefined);
+            }
           }
         }).pipe(
           Effect.catch((error) =>
@@ -5267,6 +6139,84 @@ export function createKingsCodeRpcSessionLayer(
           );
         };
 
+        /** Terminals opened with "Stop this action when the thread settles", per thread. */
+        const stopOnSettleTerminals = new Map<string, Set<string>>();
+        const projectScriptsTarget = (project: DaemonProject) => ({
+          id: ProjectId.make(project.id),
+          scripts: mapProjectToShell(project).scripts,
+        });
+
+        /**
+         * Settle actions: stops the thread's terminals marked "stop when the thread settles" and
+         * runs the project's "run when the thread settles" actions in the thread's folder.
+         */
+        const runSettleActions = async (threadId: string): Promise<void> => {
+          const stopIds = stopOnSettleTerminals.get(threadId);
+          stopOnSettleTerminals.delete(threadId);
+          for (const terminalId of stopIds ?? []) {
+            await daemonClient
+              .request("pty.close", { threadId, terminalId })
+              .then(() => ptyIdByTerminalKey.delete(terminalKey(threadId, terminalId)))
+              .catch(() => undefined);
+          }
+          const { thread } = await daemonClient.request<ThreadGetResult>("thread.get", {
+            threadId,
+          });
+          const project = cachedProjectsById.get(thread.projectId);
+          if (!project) return;
+          const cwd = thread.worktreePath?.trim() || project.rootPath;
+          for (const script of settleActionsForProject(
+            cachedServerSettings,
+            projectScriptsTarget(project),
+          )) {
+            const terminalId = settleActionTerminalId(script.id);
+            try {
+              const snap = await daemonClient.request<PtySessionSnapshot>("pty.open", {
+                threadId,
+                terminalId,
+                cwd,
+                ...(thread.worktreePath ? { worktreePath: thread.worktreePath } : {}),
+              });
+              ptyIdByTerminalKey.set(terminalKey(threadId, terminalId), snap.ptyId);
+              const bytes = new TextEncoder().encode(projectScriptTerminalInput(script.command));
+              if (!daemonClient.sendPtyBinary(snap.ptyId, bytes)) {
+                await daemonClient.request("pty.write", {
+                  ptyId: snap.ptyId,
+                  dataBase64: encodeBytesToBase64(bytes),
+                });
+              }
+            } catch (error) {
+              console.warn(`Could not run the settle action "${script.name}".`, error);
+            }
+          }
+        };
+
+        /**
+         * Holds a new worktree thread's first message until its setup script ends, when an action
+         * asks for that. A failed setup keeps the message from being sent.
+         */
+        const waitForWorktreeSetup = async (thread: DaemonThread): Promise<void> => {
+          const project = cachedProjectsById.get(thread.projectId);
+          if (
+            !project ||
+            !projectWaitsForSetup(cachedServerSettings, projectScriptsTarget(project))
+          )
+            return;
+          const deadline = Date.now() + 30 * 60_000;
+          let current = thread;
+          while (current.status === "setup_running" && Date.now() < deadline) {
+            await new Promise((resolve) => setTimeout(resolve, 1_000));
+            current = (
+              await daemonClient.request<ThreadGetResult>("thread.get", { threadId: thread.id })
+            ).thread;
+          }
+          if (current.status === "setup_failed") {
+            throw new Error(
+              "The worktree setup script failed, so the agent was not started. Fix it and send the message again.",
+            );
+          }
+        };
+
         const handleProjectMutation = async (input: ProjectMutation): Promise<ContractProject> => {
           switch (input.type) {
             case "project.create": {
@@ -5275,14 +6225,47 @@ export function createKingsCodeRpcSessionLayer(
                 rootPath: input.workspaceRoot,
                 name: input.title,
               });
-              cachedProjectsById.set(res.project.id, res.project);
-              return mapProjectToContract(res.project);
+              let project = res.project;
+              if (input.trackedFolders !== undefined && input.trackedFolders.length > 0) {
+                project = (
+                  await daemonClient.request<ProjectUpdateResult>("project.update", {
+                    projectId: project.id,
+                    trackedFolders: input.trackedFolders.map(({ path, name }) => ({ path, name })),
+                  } satisfies ProjectUpdateParams)
+                ).project;
+              }
+              cachedProjectsById.set(project.id, project);
+              return mapProjectToContract(project);
             }
             case "project.update": {
               const res = await daemonClient.request<ProjectUpdateResult>("project.update", {
                 projectId: input.projectId,
                 ...(input.title !== undefined ? { name: input.title } : {}),
-              });
+                ...(input.faviconPath === undefined
+                  ? {}
+                  : input.faviconPath === null
+                    ? { clearFaviconPath: true }
+                    : { faviconPath: input.faviconPath }),
+                ...(input.projectIcon === undefined
+                  ? {}
+                  : input.projectIcon === null
+                    ? { clearProjectIcon: true }
+                    : { projectIcon: input.projectIcon }),
+                ...(input.trackedFolders !== undefined
+                  ? {
+                      trackedFolders: input.trackedFolders.map(({ path, name }) => ({
+                        path,
+                        name,
+                      })),
+                    }
+                  : {}),
+                ...(input.trackFolders !== undefined
+                  ? { trackFolders: input.trackFolders.map(({ path, name }) => ({ path, name })) }
+                  : {}),
+                ...(input.untrackFolders !== undefined
+                  ? { untrackFolders: [...input.untrackFolders] }
+                  : {}),
+              } satisfies ProjectUpdateParams);
               cachedProjectsById.set(res.project.id, res.project);
               return mapProjectToContract(res.project);
             }
@@ -5414,6 +6397,10 @@ export function createKingsCodeRpcSessionLayer(
               if (strategy.startFromOrigin !== undefined) {
                 createParams.startFromOrigin = strategy.startFromOrigin;
               }
+              // Unset means recursive, as in T3 Code.
+              createParams.worktreeSubmodules =
+                resolveProjectSettings(cachedServerSettings, ProjectId.make(input.projectId))
+                  .settings.worktreeSubmodules ?? "recursive";
             } else if (strategy.type === "existing_worktree") {
               createParams.worktreePath = strategy.worktreePath;
             }
@@ -5444,12 +6431,14 @@ export function createKingsCodeRpcSessionLayer(
           let shouldAutoGenerateTitle = false;
           let titleProjectId: string | null = input.projectId;
           if (input.initialMessage !== undefined) {
+            if (createdThread?.worktreePath) await waitForWorktreeSetup(createdThread);
             const configValues = configValuesFromSelections(input.modelSelection.options);
             const daemonAttachments = mapChatAttachmentsToDaemon(input.initialMessage.attachments);
             const contextPayload = buildSendContextPayload(
               input.initialMessage.text,
               input.initialMessage.context,
               await resolveInlineContext(input.initialMessage.context),
+              skillPathsFor(agentIdForInstanceId(input.modelSelection.instanceId)),
             );
             await daemonClient.request("turn.send", {
               threadId,
@@ -5490,6 +6479,9 @@ export function createKingsCodeRpcSessionLayer(
           const projection = await fetchThreadProjection(threadId);
           if (shouldAutoGenerateTitle) {
             triggerBackgroundThreadTitleGeneration(threadId, titleProjectId);
+          }
+          if (input.initialMessage !== undefined && createdThread?.worktreePath) {
+            triggerBackgroundBranchNaming(threadId, titleProjectId);
           }
           return { threadId, projection, resumed };
         };
@@ -5665,6 +6657,9 @@ export function createKingsCodeRpcSessionLayer(
                 cmd.text,
                 cmd.context,
                 await resolveInlineContext(cmd.context),
+                skillPathsFor(
+                  cmd.modelSelection ? agentIdForInstanceId(cmd.modelSelection.instanceId) : null,
+                ),
               );
               const dispatchMethod = daemonMethodForDispatch(cmd);
               await daemonClient.request(dispatchMethod, {
@@ -5680,6 +6675,7 @@ export function createKingsCodeRpcSessionLayer(
               const tracked = cachedThreadsById.get(cmd.threadId);
               if (dispatchMethod === "turn.send" && tracked !== undefined && !tracked.hasTurn) {
                 tracked.hasTurn = true;
+                triggerBackgroundBranchNaming(cmd.threadId, tracked.projectId);
                 if (
                   !tracked.userRenamed &&
                   isAutoGeneratedThreadTitle(tracked.title, {
@@ -5760,10 +6756,19 @@ export function createKingsCodeRpcSessionLayer(
             case "thread.unpin":
             case "thread.pin.reorder":
             case "thread.active.reorder": {
-              await daemonClient.request<ThreadOrganizeResult>("thread.organize", {
-                threadId: cmd.threadId,
-                action: mapThreadOrganizeAction(cmd),
-              });
+              const organized = await daemonClient.request<ThreadOrganizeResult>(
+                "thread.organize",
+                {
+                  threadId: cmd.threadId,
+                  action: mapThreadOrganizeAction(cmd),
+                },
+              );
+              if (
+                (cmd.type === "thread.settle" || cmd.type === "thread.auto-settle") &&
+                organized.thread.organization?.settledAtMs != null
+              ) {
+                void runSettleActions(cmd.threadId).catch(() => undefined);
+              }
               return { sequence: 0 };
             }
             case "thread.tag.set":
@@ -5786,11 +6791,18 @@ export function createKingsCodeRpcSessionLayer(
                 targetThreadId: cmd.targetThreadId,
                 ...forkPoint,
                 ...(cmd.title !== undefined ? { title: cmd.title } : {}),
+                ...(cmd.sideChat === true ? { sideChat: true } : {}),
               });
               return { sequence: 0 };
             }
             case "thread.merge_back":
-              throw new Error("Merging a fork back isn't available in KingsCode yet.");
+              // The daemon sends the side chat's own conversation to the target as a message,
+              // queued behind a running turn.
+              await daemonClient.request("thread.merge_back", {
+                sourceThreadId: cmd.sourceThreadId,
+                targetThreadId: cmd.targetThreadId,
+              } satisfies ThreadMergeBackParams);
+              return { sequence: 0 };
             case "checkpoint.rollback": {
               let targetTurnIndex = parseCheckpointTurnIndex(cmd.checkpointId);
               if (targetTurnIndex === null) {
@@ -5878,6 +6890,7 @@ export function createKingsCodeRpcSessionLayer(
                 cmd.text,
                 cmd.context,
                 await resolveInlineContext(cmd.context),
+                skillPathsFor(null),
               );
               await daemonClient.request("turn.queue_edit", {
                 threadId: cmd.threadId,
@@ -5895,11 +6908,28 @@ export function createKingsCodeRpcSessionLayer(
             case "thread.pull-request-link.sync":
             case "thread.pull-request.watch":
             case "thread.pull-request.sync":
-              throw new Error("Pull request linking isn't available in KingsCode yet.");
             case "thread.issue.link":
             case "thread.issue.unlink":
-              throw new Error("Issue linking isn't available in KingsCode yet.");
+              await pullRequests.dispatchThreadCommand(cmd);
+              return { sequence: 0 };
             // A thread has one agent session; dropping it makes the next message start a new one.
+            case "prepared-run.retry": {
+              await daemonClient.request("thread.retry_setup", {
+                threadId: cmd.threadId,
+                worktreeSubmodules:
+                  resolveProjectSettings(
+                    cachedServerSettings,
+                    ProjectId.make(
+                      (
+                        await daemonClient.request<ThreadGetResult>("thread.get", {
+                          threadId: cmd.threadId,
+                        })
+                      ).thread.projectId,
+                    ),
+                  ).settings.worktreeSubmodules ?? "recursive",
+              } satisfies ThreadRetrySetupParams);
+              return { sequence: 0 };
+            }
             case "provider-session.detach": {
               await daemonClient.request("turn.force_stop", { threadId: cmd.threadId });
               return { sequence: 0 };
@@ -5930,10 +6960,33 @@ export function createKingsCodeRpcSessionLayer(
         };
 
         const shellProjectListeners = new Set<(project: DaemonProject) => void>();
+        const storageReportListeners = new Set<(report: StorageCleanupReport) => void>();
         const emitShellProjectUpdated = (project: DaemonProject) => {
           for (const listener of shellProjectListeners) {
             listener(project);
           }
+        };
+        /** Reads repository identities for grouping, re-announcing projects whose identity changed. */
+        const refreshRepositoryIdentities = (projectIds?: ReadonlyArray<string>) => {
+          void daemonClient
+            .request<GitProjectIdentitiesResult>(
+              "git.project_identities",
+              projectIds ? { projectIds: [...projectIds] } : {},
+            )
+            .then(({ identities }) => {
+              const byProject = new Map(identities.map((entry) => [entry.projectId, entry]));
+              const checked = projectIds ?? [...cachedProjectsById.keys()];
+              for (const projectId of checked) {
+                const entry = byProject.get(projectId);
+                const next = entry ? repositoryIdentityFromGit(entry) : null;
+                const previous = repositoryIdentityByProjectId.get(projectId) ?? null;
+                if (JSON.stringify(previous) === JSON.stringify(next)) continue;
+                repositoryIdentityByProjectId.set(projectId, next);
+                const project = cachedProjectsById.get(projectId);
+                if (project) emitShellProjectUpdated(project);
+              }
+            })
+            .catch(() => undefined);
         };
 
         const createShellStream = (): Stream.Stream<OrchestrationV2ShellStreamItem, Error> =>
@@ -5946,7 +6999,7 @@ export function createKingsCodeRpcSessionLayer(
                   Queue.offerUnsafe(queue, {
                     kind: "project.updated",
                     sequence: shellSeq,
-                    project: mapProjectToShell(project),
+                    project: shellProject(project),
                   });
                 };
                 shellProjectListeners.add(projectListener);
@@ -5972,7 +7025,7 @@ export function createKingsCodeRpcSessionLayer(
                     const nextSnapshot: OrchestrationV2ShellSnapshot = {
                       schemaVersion: 1,
                       snapshotSequence: ++shellSeq,
-                      projects: snapshot.projects.map(mapProjectToShell),
+                      projects: snapshot.projects.map(shellProject),
                       threads: activeThreads,
                       archivedThreads,
                     };
@@ -5981,18 +7034,24 @@ export function createKingsCodeRpcSessionLayer(
                       snapshot: nextSnapshot,
                     });
                     Queue.offerUnsafe(queue, { kind: "synchronized" });
+                    refreshRepositoryIdentities();
                   },
                   onEvent: (seq: number, event: DurableEvent) => {
                     shellSeq = Math.max(shellSeq + 1, seq);
                     if (event.kind === "project_updated") {
+                      const previousRoot = cachedProjectsById.get(event.project.id)?.rootPath;
                       cachedProjectsById.set(event.project.id, event.project);
                       Queue.offerUnsafe(queue, {
                         kind: "project.updated",
                         sequence: shellSeq,
-                        project: mapProjectToShell(event.project),
+                        project: shellProject(event.project),
                       });
+                      if (previousRoot !== event.project.rootPath) {
+                        refreshRepositoryIdentities([event.project.id]);
+                      }
                     } else if (event.kind === "project_removed") {
                       cachedProjectsById.delete(event.project_id);
+                      repositoryIdentityByProjectId.delete(event.project_id);
                       Queue.offerUnsafe(queue, {
                         kind: "project.removed",
                         sequence: shellSeq,
@@ -6996,6 +8055,12 @@ export function createKingsCodeRpcSessionLayer(
           );
 
         const invokeRpcMethod = (method: string, payload: unknown): unknown => {
+          if (KINGSCODE_PULL_REQUEST_METHODS.has(method)) {
+            return Effect.tryPromise({
+              try: () => pullRequests.invoke(method, payload),
+              catch: (cause) => (cause instanceof Error ? cause : new Error(String(cause))),
+            });
+          }
           if (method === WS_METHODS.subscribeServerConfig) {
             return subscribeServerConfig();
           }
@@ -7064,8 +8129,11 @@ export function createKingsCodeRpcSessionLayer(
                     ? Effect.forEach(enabledAgentIds(), (agentId) => probeAgent(agentId, true), {
                         concurrency: "unbounded",
                         discard: true,
-                      }).pipe(Effect.andThen(refreshManagedVersions))
-                    : Effect.void;
+                      }).pipe(
+                        Effect.andThen(refreshManagedVersions),
+                        Effect.andThen(() => refreshSkills()),
+                      )
+                    : refreshSkills(cwd);
                 }),
                 Effect.map(() => {
                   publishServerConfig();
@@ -7073,6 +8141,30 @@ export function createKingsCodeRpcSessionLayer(
                 }),
               );
             }
+            case WS_METHODS.serverRunStorageCleanup:
+              return runDaemonRpc<StorageCleanupReport>("storage.cleanup_run", {}).pipe(
+                Effect.tap((report) =>
+                  Effect.sync(() => {
+                    for (const listener of storageReportListeners) listener(report);
+                  }),
+                ),
+              );
+            case WS_METHODS.serverGetStorageCleanupReport:
+              return Stream.callback<StorageCleanupReport | null, Error>((queue) =>
+                Effect.acquireRelease(
+                  Effect.sync(() => {
+                    const listener = (report: StorageCleanupReport) =>
+                      Queue.offerUnsafe(queue, report);
+                    storageReportListeners.add(listener);
+                    void daemonClient
+                      .request<StorageCleanupReport | null>("storage.cleanup_report", {})
+                      .then((report) => Queue.offerUnsafe(queue, report))
+                      .catch(() => Queue.offerUnsafe(queue, null));
+                    return listener;
+                  }),
+                  (listener) => Effect.sync(() => storageReportListeners.delete(listener)),
+                ),
+              );
             case WS_METHODS.serverGetSettings:
               return Effect.succeed(latestServerConfig.settings);
             case WS_METHODS.serverGetUsageSummary: {
@@ -7087,10 +8179,14 @@ export function createKingsCodeRpcSessionLayer(
                 Effect.map((pricing): UsagePricing => pricing as UsagePricing),
               );
             case WS_METHODS.serverUpdateSettings: {
-              const { patch, providerInstanceMutation } = (payload ?? {}) as {
+              const { patch, providerInstanceMutation: requestedMutation } = (payload ?? {}) as {
                 readonly patch?: ServerSettingsPatch;
                 readonly providerInstanceMutation?: ProviderInstanceMutation;
               };
+              // A managed ChatGPT account gets its own CODEX_HOME under the data directory.
+              const providerInstanceMutation = requestedMutation
+                ? withManagedCodexHome(requestedMutation, cachedInfo.dataDir)
+                : undefined;
               // The daemon's ACP agent list owns provider instances, apart from the UI overlay
               // kept with the other local settings.
               const { providerInstances: _providerInstances, ...otherSettings } = patch ?? {};
@@ -7152,8 +8248,28 @@ export function createKingsCodeRpcSessionLayer(
                     }),
                   )
                 : Effect.void;
+              // The daemon creates worktrees under its own `worktreesDir`; "Worktree location"
+              // in Settings → Worktrees sets it.
+              const nextWorktreesDir =
+                typeof otherSettings.worktreesDirectory === "string"
+                  ? otherSettings.worktreesDirectory.trim() || null
+                  : undefined;
+              const saveWorktreesDir =
+                nextWorktreesDir === undefined ||
+                nextWorktreesDir === (cachedAppSettings.worktreesDir ?? null)
+                  ? Effect.void
+                  : runDaemonRpc<SystemSettingsSetResult>("system.settings_set", {
+                      settings: { ...cachedAppSettings, worktreesDir: nextWorktreesDir },
+                    }).pipe(
+                      Effect.tap((saved) =>
+                        Effect.sync(() => {
+                          cachedAppSettings = saved.settings;
+                        }),
+                      ),
+                    );
               // Saved before the cache changes, so a failed save leaves the UI on the old values.
               return saveAgents.pipe(
+                Effect.andThen(() => saveWorktreesDir),
                 Effect.andThen(() => {
                   // Merged like the T3 server does, so per-project overrides, `null` removals and
                   // model favorites / hidden / order changes are applied rather than overwritten.
@@ -7269,6 +8385,40 @@ export function createKingsCodeRpcSessionLayer(
               return signIn.cancel(payload as ProviderAuthCancelInput);
             case WS_METHODS.providerAuthLogout:
               return signIn.logout(payload as ProviderSetupInput);
+            case WS_METHODS.serverSearchAcpRegistry:
+              // The daemon also returns each agent's launch `command`, which the UI never reads.
+              return runDaemonRpc<AcpRegistrySearchResult>(
+                "agent.registry.search",
+                payload as AcpRegistrySearchInput,
+              );
+            case WS_METHODS.serverPrepareAcpRegistryAgent: {
+              const { agentId } = payload as AcpRegistryPrepareInput;
+              // Preparing only confirms the agent has a release for this computer, which is
+              // what the dialog needs to show; the install itself runs from the provider card.
+              return runDaemonRpc<AcpRegistrySearchResult>("agent.registry.search", {
+                query: agentId,
+              }).pipe(
+                Effect.flatMap(({ agents }) => {
+                  const agent = agents.find((candidate) => candidate.id === agentId);
+                  return agent
+                    ? Effect.succeed<AcpRegistryPrepareResult>({
+                        agentId,
+                        version: agent.version,
+                        distribution: agent.distribution,
+                        prepared: true,
+                      })
+                    : Effect.fail(
+                        new Error(
+                          `The ACP registry has no agent '${agentId}' that KingsCode can install on this computer.`,
+                        ),
+                      );
+                }),
+              );
+            }
+            case WS_METHODS.serverLogoutAcpRegistry:
+              return signIn
+                .logout(payload as ProviderSetupInput)
+                .pipe(Effect.as<AcpRegistryLogoutResult>({ loggedOut: true }));
             case WS_METHODS.providerInstallStart:
               return installs.start(payload as ProviderSetupInput);
             case WS_METHODS.providerInstallCancel:
@@ -7562,7 +8712,7 @@ export function createKingsCodeRpcSessionLayer(
                   return {
                     schemaVersion: 1,
                     snapshotSequence: Date.now(),
-                    projects: projectList.projects.map(mapProjectToShell),
+                    projects: projectList.projects.map(shellProject),
                     threads: threadList.threads
                       .filter((thread) => thread.archived)
                       .map((thread) =>
@@ -7753,6 +8903,40 @@ export function createKingsCodeRpcSessionLayer(
                 Effect.map((res): ProjectListIgnoredFilesResult => ({
                   files: res.files.map((f) => ({ path: f.path, byteLength: f.byteLength })),
                   truncated: res.truncated,
+                })),
+              );
+            }
+            case WS_METHODS.workspaceListFolders: {
+              const input = payload as WorkspaceListFoldersInput;
+              return runDaemonRpc<DaemonWorkspaceListFoldersResult>("workspace.list_folders", {
+                projectId: input.projectId,
+              }).pipe(
+                Effect.map((res): WorkspaceListFoldersResult => ({
+                  folders: res.folders.map((folder) => ({
+                    name: folder.name,
+                    path: folder.path,
+                    state:
+                      folder.state === "git" || folder.state === "missing" ? folder.state : "plain",
+                    ...(folder.discovered ? { discovered: true } : {}),
+                  })),
+                })),
+              );
+            }
+            case WS_METHODS.workspaceScanFolders: {
+              const input = payload as WorkspaceScanFoldersInput;
+              return runDaemonRpc<DaemonWorkspaceScanFoldersResult>("workspace.scan_folders", {
+                workspaceRoot: input.workspaceRoot,
+              }).pipe(
+                Effect.map((res): WorkspaceScanFoldersResult => ({
+                  workspaceRoot: res.workspaceRoot,
+                  isGitRepository: res.isGitRepository,
+                  codeWorkspaceFile: res.codeWorkspaceFile,
+                  folders: res.folders.map((folder) => ({
+                    path: folder.path,
+                    name: folder.name,
+                    isGitRepository: folder.isGitRepository,
+                    source: folder.source === "code-workspace" ? "code-workspace" : "child",
+                  })),
                 })),
               );
             }
@@ -8160,6 +9344,9 @@ export function createKingsCodeRpcSessionLayer(
                               ...(textGenerator.model !== null
                                 ? { textGenerationModel: textGenerator.model }
                                 : {}),
+                              ...(textGenerator.configValues.length > 0
+                                ? { textGenerationConfigValues: [...textGenerator.configValues] }
+                                : {}),
                               commitStyle: textGenerator.style,
                             }
                           : {}),
@@ -8339,6 +9526,11 @@ export function createKingsCodeRpcSessionLayer(
             }
             case WS_METHODS.terminalOpen: {
               const input = payload as TerminalOpenInput;
+              if (input.stopOnSettle) {
+                const ids = stopOnSettleTerminals.get(input.threadId) ?? new Set<string>();
+                ids.add(input.terminalId);
+                stopOnSettleTerminals.set(input.threadId, ids);
+              }
               return runDaemonRpc<PtySessionSnapshot>("pty.open", {
                 threadId: input.threadId,
                 terminalId: input.terminalId,
@@ -8587,6 +9779,50 @@ export function createKingsCodeRpcSessionLayer(
                   );
                   return mapAssetUrlResult(res);
                 });
+              }
+
+              if (resource._tag === "project-favicon") {
+                return Effect.gen(function* () {
+                  const path =
+                    resource.path ??
+                    (yield* runDaemonRpc<WorkspaceFindFaviconResult>("workspace.find_favicon", {
+                      cwd: resource.cwd,
+                    }).pipe(
+                      Effect.map((res) => res.path),
+                      Effect.catch(() => Effect.succeed(null)),
+                    ));
+                  const missing: AssetCreateUrlResult = {
+                    relativeUrl:
+                      `/api/assets/kingscode/${PROJECT_FAVICON_FALLBACK_MARKER}` as AssetCreateUrlResult["relativeUrl"],
+                    expiresAt: Date.now() + 5 * 60_000,
+                  };
+                  if (!path) return missing;
+                  return yield* runDaemonRpc<DaemonAttachmentCreateAssetUrlResult>(
+                    "attachment.create_asset_url",
+                    { cwd: resource.cwd, path },
+                  ).pipe(
+                    Effect.map(mapAssetUrlResult),
+                    Effect.catch(() => Effect.succeed(missing)),
+                  );
+                });
+              }
+
+              if (resource._tag === "native-app-icon") {
+                const { app } = resource;
+                return runDaemonRpc<WorkspaceAppIconResult>("workspace.app_icon", {
+                  ...(app._tag === "app-path" ? { appPath: app.path } : {}),
+                  ...(app._tag === "app-id" ? { appId: app.appId } : {}),
+                  ...(app._tag === "display-name" ? { displayName: app.displayName } : {}),
+                }).pipe(
+                  Effect.flatMap((icon) =>
+                    icon.cwd && icon.path
+                      ? runDaemonRpc<DaemonAttachmentCreateAssetUrlResult>(
+                          "attachment.create_asset_url",
+                          { cwd: icon.cwd, path: icon.path },
+                        ).pipe(Effect.map(mapAssetUrlResult))
+                      : Effect.fail(new Error("This app's icon was not found.")),
+                  ),
+                );
               }
 
               return Effect.fail(

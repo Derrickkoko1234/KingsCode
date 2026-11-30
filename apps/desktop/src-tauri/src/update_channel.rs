@@ -1,0 +1,356 @@
+//! Stable / nightly update tracks: which one the user picked (persisted in the app config
+//! directory), which feed each one reads, and which releases a check may offer.
+//!
+//! Feeds are not hard-coded. For each track the endpoint comes from, in order:
+//! 1. the `KINGSCODE_UPDATE_ENDPOINT_STABLE` / `KINGSCODE_UPDATE_ENDPOINT_NIGHTLY` environment
+//!    variable at run time (testing and managed installs),
+//! 2. the same variable at build time (`option_env!`), which is how releases bake them in,
+//! 3. for the stable track only, `plugins.updater.endpoints` in `tauri.conf.json`.
+//!
+//! A track with no endpoint reports a clear error instead of silently reading the other feed.
+//! See `docs/desktop-updates.md` for what a release build must supply.
+
+use std::path::{Path, PathBuf};
+
+use semver::Version;
+use serde::{Deserialize, Serialize};
+use url::Url;
+
+pub const STABLE_ENDPOINT_ENV: &str = "KINGSCODE_UPDATE_ENDPOINT_STABLE";
+pub const NIGHTLY_ENDPOINT_ENV: &str = "KINGSCODE_UPDATE_ENDPOINT_NIGHTLY";
+const SETTINGS_FILE: &str = "update-channel.json";
+
+/// Baked in at build time; `None` unless the variable was set when compiling.
+const BUILD_STABLE_ENDPOINT: Option<&str> = option_env!("KINGSCODE_UPDATE_ENDPOINT_STABLE");
+const BUILD_NIGHTLY_ENDPOINT: Option<&str> = option_env!("KINGSCODE_UPDATE_ENDPOINT_NIGHTLY");
+
+/// An update track. The wire names match the web's `DesktopUpdateChannel`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum UpdateChannel {
+    #[default]
+    #[serde(rename = "latest")]
+    Latest,
+    #[serde(rename = "nightly")]
+    Nightly,
+}
+
+impl UpdateChannel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Latest => "latest",
+            Self::Nightly => "nightly",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "latest" => Some(Self::Latest),
+            "nightly" => Some(Self::Nightly),
+            _ => None,
+        }
+    }
+
+    /// The environment variable naming this track's feed.
+    pub fn endpoint_env(self) -> &'static str {
+        match self {
+            Self::Latest => STABLE_ENDPOINT_ENV,
+            Self::Nightly => NIGHTLY_ENDPOINT_ENV,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Latest => "Stable",
+            Self::Nightly => "Nightly",
+        }
+    }
+}
+
+/// What is persisted: the saved track and, after a guarded switch, the release it was checked
+/// against (nothing older is offered).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChannelSettings {
+    #[serde(default)]
+    pub channel: UpdateChannel,
+    #[serde(default)]
+    pub minimum_version: Option<String>,
+}
+
+fn settings_path(dir: &Path) -> PathBuf {
+    dir.join(SETTINGS_FILE)
+}
+
+/// Reads the saved settings; a missing or unreadable file means the stable default.
+pub fn load_settings(dir: &Path) -> ChannelSettings {
+    let raw = match std::fs::read_to_string(settings_path(dir)) {
+        Ok(raw) => raw,
+        Err(_) => return ChannelSettings::default(),
+    };
+    match serde_json::from_str(&raw) {
+        Ok(settings) => settings,
+        Err(_) => ChannelSettings::default(),
+    }
+}
+
+/// Writes the settings atomically (temp file, then rename).
+pub fn save_settings(dir: &Path, settings: &ChannelSettings) -> Result<(), String> {
+    if let Err(error) = std::fs::create_dir_all(dir) {
+        return Err(format!("Could not create the config directory: {error}"));
+    }
+    let json = match serde_json::to_string_pretty(settings) {
+        Ok(json) => json,
+        Err(error) => return Err(format!("Could not encode the update settings: {error}")),
+    };
+    let target = settings_path(dir);
+    let temp = dir.join(format!("{SETTINGS_FILE}.tmp"));
+    if let Err(error) = std::fs::write(&temp, json) {
+        return Err(format!("Could not save the update track: {error}"));
+    }
+    match std::fs::rename(&temp, &target) {
+        Ok(()) => Ok(()),
+        Err(error) => Err(format!("Could not save the update track: {error}")),
+    }
+}
+
+/// The track a build belongs to: nightly builds carry a `nightly` pre-release tag.
+pub fn build_channel_of_version(version: &str) -> UpdateChannel {
+    match Version::parse(version) {
+        Ok(parsed) if parsed.pre.as_str().to_ascii_lowercase().contains("nightly") => {
+            UpdateChannel::Nightly
+        }
+        _ => UpdateChannel::Latest,
+    }
+}
+
+/// Whether `candidate` may be offered to a build at `current`.
+///
+/// Normally only a newer release is. After a guarded switch (`minimum` set) from a build on the
+/// other track, a release at least as new as the checked one is accepted even if it sorts below
+/// the running build, since the tracks version independently.
+pub fn accepts_release(
+    current: &Version,
+    candidate: &Version,
+    selected: UpdateChannel,
+    minimum: Option<&Version>,
+) -> bool {
+    if candidate > current {
+        return true;
+    }
+    let Some(minimum) = minimum else {
+        return false;
+    };
+    build_channel_of_version(&current.to_string()) != selected
+        && candidate != current
+        && candidate >= minimum
+}
+
+fn parse_endpoint(raw: &str) -> Option<Url> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Url::parse(trimmed).ok()
+}
+
+/// Picks the feed(s) for a track from the three sources, first one that is set wins.
+pub fn resolve_endpoints(
+    channel: UpdateChannel,
+    runtime: Option<&str>,
+    build_time: Option<&str>,
+    config_endpoints: &[String],
+) -> Vec<Url> {
+    for candidate in [runtime, build_time].into_iter().flatten() {
+        if let Some(url) = parse_endpoint(candidate) {
+            return vec![url];
+        }
+    }
+    if channel == UpdateChannel::Latest {
+        return config_endpoints
+            .iter()
+            .filter_map(|raw| parse_endpoint(raw))
+            .collect();
+    }
+    Vec::new()
+}
+
+/// The feeds for `channel` in this process.
+pub fn endpoints_for(channel: UpdateChannel, config_endpoints: &[String]) -> Vec<Url> {
+    let runtime = std::env::var(channel.endpoint_env()).ok();
+    let build_time = match channel {
+        UpdateChannel::Latest => BUILD_STABLE_ENDPOINT,
+        UpdateChannel::Nightly => BUILD_NIGHTLY_ENDPOINT,
+    };
+    resolve_endpoints(channel, runtime.as_deref(), build_time, config_endpoints)
+}
+
+/// Message shown when a track has no feed.
+pub fn missing_endpoint_message(channel: UpdateChannel) -> String {
+    format!(
+        "No update feed is configured for the {} track. Build KingsCode with {} set, or see docs/desktop-updates.md.",
+        channel.label(),
+        channel.endpoint_env()
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn version(raw: &str) -> Version {
+        match Version::parse(raw) {
+            Ok(version) => version,
+            Err(error) => panic!("bad test version {raw}: {error}"),
+        }
+    }
+
+    #[test]
+    fn channel_names_round_trip() {
+        assert_eq!(UpdateChannel::parse("latest"), Some(UpdateChannel::Latest));
+        assert_eq!(
+            UpdateChannel::parse("nightly"),
+            Some(UpdateChannel::Nightly)
+        );
+        assert_eq!(UpdateChannel::parse("stable"), None);
+        assert_eq!(UpdateChannel::Nightly.as_str(), "nightly");
+    }
+
+    #[test]
+    fn settings_persist_and_default_when_missing_or_corrupt() {
+        let Ok(dir) = tempfile::tempdir() else {
+            return;
+        };
+        assert_eq!(load_settings(dir.path()), ChannelSettings::default());
+
+        let saved = ChannelSettings {
+            channel: UpdateChannel::Nightly,
+            minimum_version: Some("0.3.0-nightly.1".to_string()),
+        };
+        assert_eq!(save_settings(dir.path(), &saved), Ok(()));
+        assert_eq!(load_settings(dir.path()), saved);
+
+        assert!(std::fs::write(dir.path().join(SETTINGS_FILE), "{not json").is_ok());
+        assert_eq!(load_settings(dir.path()), ChannelSettings::default());
+    }
+
+    #[test]
+    fn saved_file_uses_web_channel_names() {
+        let Ok(dir) = tempfile::tempdir() else {
+            return;
+        };
+        let saved = ChannelSettings {
+            channel: UpdateChannel::Nightly,
+            minimum_version: None,
+        };
+        assert_eq!(save_settings(dir.path(), &saved), Ok(()));
+        let raw = match std::fs::read_to_string(dir.path().join(SETTINGS_FILE)) {
+            Ok(raw) => raw,
+            Err(_) => String::new(),
+        };
+        assert!(raw.contains("\"channel\": \"nightly\""), "{raw}");
+        assert!(!dir.path().join("update-channel.json.tmp").exists());
+    }
+
+    #[test]
+    fn build_channel_reads_the_prerelease_tag() {
+        assert_eq!(build_channel_of_version("0.1.0"), UpdateChannel::Latest);
+        assert_eq!(
+            build_channel_of_version("0.2.0-nightly.20260101"),
+            UpdateChannel::Nightly
+        );
+        assert_eq!(
+            build_channel_of_version("0.2.0-beta.1"),
+            UpdateChannel::Latest
+        );
+        assert_eq!(build_channel_of_version("garbage"), UpdateChannel::Latest);
+    }
+
+    #[test]
+    fn newer_releases_are_always_accepted_older_ones_only_after_a_guarded_switch() {
+        let current = version("0.3.0-nightly.5");
+        let stable_older = version("0.2.4");
+        let stable_min = version("0.2.4");
+
+        // No guard: an older stable build is not offered.
+        assert!(!accepts_release(
+            &current,
+            &stable_older,
+            UpdateChannel::Latest,
+            None
+        ));
+        // Guarded switch from nightly to stable accepts the checked stable release.
+        assert!(accepts_release(
+            &current,
+            &stable_older,
+            UpdateChannel::Latest,
+            Some(&stable_min)
+        ));
+        // ...but nothing older than the checked release.
+        assert!(!accepts_release(
+            &current,
+            &version("0.2.3"),
+            UpdateChannel::Latest,
+            Some(&stable_min)
+        ));
+        // A build already on the selected track never downgrades, guard or not.
+        assert!(!accepts_release(
+            &version("0.2.5"),
+            &version("0.2.4"),
+            UpdateChannel::Latest,
+            Some(&stable_min)
+        ));
+        assert!(accepts_release(
+            &version("0.2.5"),
+            &version("0.2.6"),
+            UpdateChannel::Latest,
+            None
+        ));
+    }
+
+    #[test]
+    fn endpoints_prefer_runtime_then_build_time_and_only_stable_uses_the_config() {
+        let config = vec!["https://config.example/stable.json".to_string()];
+        let urls = |channel, runtime, build| {
+            resolve_endpoints(channel, runtime, build, &config)
+                .iter()
+                .map(Url::to_string)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            urls(
+                UpdateChannel::Latest,
+                Some("https://run.example/a.json"),
+                Some("https://build.example/a.json")
+            ),
+            vec!["https://run.example/a.json"]
+        );
+        assert_eq!(
+            urls(
+                UpdateChannel::Latest,
+                None,
+                Some("https://build.example/a.json")
+            ),
+            vec!["https://build.example/a.json"]
+        );
+        assert_eq!(
+            urls(UpdateChannel::Latest, Some("  "), None),
+            vec!["https://config.example/stable.json"]
+        );
+        assert!(urls(UpdateChannel::Nightly, None, None).is_empty());
+        assert_eq!(
+            urls(
+                UpdateChannel::Nightly,
+                None,
+                Some("https://n.example/n.json")
+            ),
+            vec!["https://n.example/n.json"]
+        );
+    }
+
+    #[test]
+    fn missing_endpoint_message_names_the_variable() {
+        let message = missing_endpoint_message(UpdateChannel::Nightly);
+        assert!(message.contains("Nightly"));
+        assert!(message.contains(NIGHTLY_ENDPOINT_ENV));
+    }
+}

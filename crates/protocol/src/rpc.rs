@@ -5,8 +5,9 @@ use ts_rs::TS;
 
 use crate::domain::{
     AppSettings, ApprovalDecision, ApprovalRuleDecision, ApprovalRuleRecord, AttachmentRef,
-    InFlightSnapshot, InteractionMode, PendingApproval, PendingUserInput, Project, ProviderKind,
-    QueuedMessage, RuntimeMode, Thread, Turn, UserInputAction, WorkspaceMode,
+    InFlightSnapshot, InteractionMode, PendingApproval, PendingUserInput, Project,
+    ProjectTrackedFolder, ProviderKind, QueuedMessage, RuntimeMode, Thread, Turn, UserInputAction,
+    WorkspaceMode,
 };
 use crate::events::ThreadEventRecord;
 
@@ -96,7 +97,7 @@ pub struct ProjectAddResult {
     pub project: Project,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectUpdateParams {
     pub project_id: String,
@@ -109,6 +110,33 @@ pub struct ProjectUpdateParams {
     #[serde(default)]
     #[ts(optional)]
     pub trust_claude_settings: Option<bool>,
+    /// Favicon file relative to the project root.
+    #[serde(default)]
+    #[ts(optional)]
+    pub favicon_path: Option<String>,
+    /// Returns to the automatically detected favicon; wins over `favicon_path`.
+    #[serde(default)]
+    #[ts(optional)]
+    pub clear_favicon_path: Option<bool>,
+    #[serde(default)]
+    #[ts(optional, type = "unknown")]
+    pub project_icon: Option<serde_json::Value>,
+    /// Removes the icon override; wins over `project_icon`.
+    #[serde(default)]
+    #[ts(optional)]
+    pub clear_project_icon: Option<bool>,
+    /// Replaces the whole folder list.
+    #[serde(default)]
+    #[ts(optional)]
+    pub tracked_folders: Option<Vec<ProjectTrackedFolder>>,
+    /// Adds folders to the stored list.
+    #[serde(default)]
+    #[ts(optional)]
+    pub track_folders: Option<Vec<ProjectTrackedFolder>>,
+    /// Removes folders (by path) from the stored list.
+    #[serde(default)]
+    #[ts(optional)]
+    pub untrack_folders: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -196,6 +224,21 @@ pub struct ThreadCreateParams {
     #[serde(default)]
     #[ts(optional)]
     pub initial_message: Option<String>,
+    /// Submodules a new worktree initializes before its setup script; none when absent.
+    #[serde(default)]
+    #[ts(optional)]
+    pub worktree_submodules: Option<WorktreeSubmodulesMode>,
+}
+
+/// How a new worktree initializes submodules (Settings → Projects → Worktree submodules).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub enum WorktreeSubmodulesMode {
+    #[serde(rename = "recursive")]
+    Recursive,
+    #[serde(rename = "top-level")]
+    TopLevel,
+    #[serde(rename = "none")]
+    None,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -285,6 +328,10 @@ pub struct ThreadForkParams {
     #[serde(default)]
     #[ts(optional)]
     pub title: Option<String>,
+    /// Opens the fork as a side chat of the source.
+    #[serde(default)]
+    #[ts(optional)]
+    pub side_chat: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -293,10 +340,38 @@ pub struct ThreadForkResult {
     pub thread: Thread,
 }
 
+/// `thread.merge_back`: sends what a side chat (or fork) discussed since it was opened to the
+/// thread it came from, as a message that thread's agent reads next. Answers like
+/// `turn.queue`: the started turn, or the queued message when the target is busy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadMergeBackParams {
+    pub source_thread_id: String,
+    pub target_thread_id: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadGetParams {
     pub thread_id: String,
+}
+
+/// `thread.retry_setup`: runs a worktree thread's failed setup (submodules, then the project's
+/// setup script) again. Answers with the thread as it is when the retry starts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadRetrySetupParams {
+    pub thread_id: String,
+    /// Submodules to initialize first; none when absent.
+    #[serde(default)]
+    #[ts(optional)]
+    pub worktree_submodules: Option<WorktreeSubmodulesMode>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadRetrySetupResult {
+    pub thread: Thread,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -332,6 +407,10 @@ pub struct ThreadGenerateTitleParams {
     #[serde(default)]
     #[ts(optional)]
     pub text_generation_model: Option<String>,
+    /// Options (effort, other traits) for `text_generation_model`.
+    #[serde(default)]
+    #[ts(optional)]
+    pub text_generation_config_values: Option<Vec<AgentConfigValue>>,
     #[serde(default)]
     #[ts(optional)]
     pub instructions: Option<String>,
@@ -1792,6 +1871,10 @@ pub struct GitRunStackedActionParams {
     #[serde(default)]
     #[ts(optional)]
     pub text_generation_model: Option<String>,
+    /// Options (effort, other traits) for `text_generation_model`.
+    #[serde(default)]
+    #[ts(optional)]
+    pub text_generation_config_values: Option<Vec<AgentConfigValue>>,
     /// How a generated commit message is styled; repository conventions when absent.
     #[serde(default)]
     #[ts(optional)]
@@ -2307,4 +2390,308 @@ pub struct SystemSourceControlDiscoveryResult {
     pub gh_authenticated: bool,
     pub gh_account: Option<GhAuthAccount>,
     pub gh_auth_detail: Option<String>,
+}
+
+/// `git.project_identities`: each project's repository root and primary remote, for grouping.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct GitProjectIdentitiesParams {
+    /// Only these projects; all when absent.
+    #[serde(default)]
+    #[ts(optional)]
+    pub project_ids: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct GitProjectIdentity {
+    pub project_id: String,
+    /// Work tree root of the repository holding the project folder.
+    pub root_path: String,
+    pub remote_name: Option<String>,
+    pub remote_url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct GitProjectIdentitiesResult {
+    /// Projects outside a git repository are left out.
+    pub identities: Vec<GitProjectIdentity>,
+}
+
+/// How `thread.generate_branch_name` names the branch (Settings → Worktrees → Branch naming).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum BranchNamingModeParam {
+    Static,
+    Semantic,
+    Custom,
+}
+
+/// `thread.generate_branch_name`: renames a worktree thread's temporary branch
+/// (`kc/<thread id>/…`) to one generated from its first message. A branch the user already
+/// renamed, or one with an upstream, is left alone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadGenerateBranchNameParams {
+    pub thread_id: String,
+    pub text_generation_agent_id: String,
+    #[serde(default)]
+    #[ts(optional)]
+    pub text_generation_model: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub text_generation_config_values: Option<Vec<AgentConfigValue>>,
+    pub mode: BranchNamingModeParam,
+    /// Static mode's prefix.
+    #[serde(default)]
+    #[ts(optional)]
+    pub prefix: Option<String>,
+    /// Custom mode's instructions.
+    #[serde(default)]
+    #[ts(optional)]
+    pub instructions: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadGenerateBranchNameResult {
+    pub thread: Thread,
+    /// Whether the branch was renamed.
+    pub renamed: bool,
+}
+
+/// `system.background_status`: what the daemon's background activity is doing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemBackgroundStatus {
+    /// Background work (git fetch, provider health checks) is paused by a power policy.
+    pub paused: bool,
+    /// `on_battery`, `low_power` or `locked`.
+    pub pause_reasons: Vec<String>,
+    pub on_battery: bool,
+    pub low_power: bool,
+    pub locked: bool,
+    /// A sleep inhibitor is held because agents are working.
+    pub keeping_awake: bool,
+    #[ts(type = "number")]
+    pub git_fetch_interval_ms: i64,
+    #[ts(type = "number")]
+    pub provider_health_interval_ms: i64,
+    #[ts(type = "number | null")]
+    pub last_git_fetch_at_ms: Option<i64>,
+}
+
+/// `workspace.list_folders`: a project's folders as they are on disk.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceListFoldersParams {
+    pub project_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceFolderInfo {
+    pub name: String,
+    pub path: String,
+    /// `git`, `plain` or `missing`.
+    pub state: String,
+    /// A repository found directly inside the project folder, not one someone added.
+    pub discovered: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceListFoldersResult {
+    pub folders: Vec<WorkspaceFolderInfo>,
+}
+
+/// `workspace.scan_folders`: the folders one level under `workspace_root`, or the ones a
+/// `.code-workspace` file there lists.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceScanFoldersParams {
+    pub workspace_root: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceScannedFolderInfo {
+    pub path: String,
+    pub name: String,
+    pub is_git_repository: bool,
+    /// `child` or `code-workspace`.
+    pub source: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceScanFoldersResult {
+    pub workspace_root: String,
+    pub is_git_repository: bool,
+    pub code_workspace_file: Option<String>,
+    pub folders: Vec<WorkspaceScannedFolderInfo>,
+}
+
+/// `workspace.find_favicon`: the icon file a project folder most likely uses.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceFindFaviconParams {
+    pub cwd: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceFindFaviconResult {
+    /// Relative to `cwd`; null when none was found.
+    pub path: Option<String>,
+}
+
+/// `workspace.app_icon`: a native app's icon as a PNG. Exactly one of the fields names the app.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceAppIconParams {
+    /// A `.app` bundle path.
+    #[serde(default)]
+    #[ts(optional)]
+    pub app_path: Option<String>,
+    /// A bundle identifier, such as `com.apple.Safari`.
+    #[serde(default)]
+    #[ts(optional)]
+    pub app_id: Option<String>,
+    /// The app's name, as in `/Applications/<name>.app`.
+    #[serde(default)]
+    #[ts(optional)]
+    pub display_name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceAppIconResult {
+    /// The folder holding the converted icon, for `attachment.create_asset_url`'s `cwd`; null
+    /// when the app or its icon was not found or this platform cannot convert it.
+    pub cwd: Option<String>,
+    /// The PNG's file name inside `cwd`.
+    pub path: Option<String>,
+}
+
+/// A skill an agent can use (`SKILL.md` frontmatter).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentSkill {
+    pub name: String,
+    pub description: Option<String>,
+    /// The skill's `SKILL.md`.
+    pub path: String,
+    /// `user` or `project`.
+    pub scope: String,
+    /// Only the user can invoke it (Claude `disable-model-invocation: true`).
+    pub disable_model_invocation: bool,
+    /// The user can invoke it (Claude `user-invocable`, default true).
+    pub user_invocable: bool,
+}
+
+/// `agent.list_skills`: each agent's skills, with `cwd`'s project skills when given.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentListSkillsParams {
+    pub agent_ids: Vec<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub cwd: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentSkillList {
+    pub agent_id: String,
+    pub skills: Vec<AgentSkill>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentListSkillsResult {
+    pub agents: Vec<AgentSkillList>,
+}
+
+/// `gh.run`: one vetted GitHub CLI command run in `cwd` (a project or worktree root) for the
+/// pull request and issue pages. `args` starts with the `gh` command (`pr list`, `api ...`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct GhRunParams {
+    pub cwd: String,
+    pub args: Vec<String>,
+    /// Written to `gh`'s stdin, for `--body-file -` and `--input -`.
+    #[serde(default)]
+    #[ts(optional)]
+    pub stdin: Option<String>,
+}
+
+/// What `gh.run` printed. A non-zero exit is still a result (`success: false`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct GhRunResult {
+    pub success: bool,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// `thread.set_links`: replaces a thread's linked pull requests and/or issues. An absent list
+/// is left unchanged.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadSetLinksParams {
+    pub thread_id: String,
+    #[serde(default)]
+    #[ts(optional, type = "Array<unknown>")]
+    pub pull_requests: Option<Vec<serde_json::Value>>,
+    #[serde(default)]
+    #[ts(optional, type = "Array<unknown>")]
+    pub issues: Option<Vec<serde_json::Value>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadSetLinksResult {
+    pub thread: Thread,
+}
+
+/// `agent.registry.search`: agents in the ACP registry that KingsCode can install on this
+/// computer, matching `query` (case-insensitive, against id, name and description). An empty
+/// query lists them all.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentRegistrySearchParams {
+    #[serde(default)]
+    pub query: String,
+    #[serde(default)]
+    #[ts(optional, type = "number | null")]
+    pub limit: Option<u32>,
+}
+
+/// One ACP registry agent as listed by `agent.registry.search`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentRegistryAgent {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub description: String,
+    pub authors: Vec<String>,
+    pub license: Option<String>,
+    pub website: Option<String>,
+    pub repository: Option<String>,
+    pub icon: Option<String>,
+    /// `binary`, `npx` or `uvx`: how this computer would install it.
+    pub distribution: String,
+    /// `sha256` when the download is checked against a published checksum, else `registry`.
+    pub integrity: String,
+    /// The command a saved agent runs to start it (`kingscode-acp-<id>`).
+    pub command: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentRegistrySearchResult {
+    pub agents: Vec<AgentRegistryAgent>,
 }

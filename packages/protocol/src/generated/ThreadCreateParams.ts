@@ -3,9 +3,14 @@ import type { InteractionMode } from "./InteractionMode";
 import type { ProviderKind } from "./ProviderKind";
 import type { RuntimeMode } from "./RuntimeMode";
 import type { WorkspaceMode } from "./WorkspaceMode";
+import type { WorktreeSubmodulesMode } from "./WorktreeSubmodulesMode";
 
 export type ThreadCreateParams = { id?: string, projectId: string, title?: string, provider?: ProviderKind, providerAgentId?: string, model?: string, workspaceMode?: WorkspaceMode, runtimeMode?: RuntimeMode, interactionMode?: InteractionMode, branch?: string, baseRef?: string, worktreePath?: string, startFromOrigin?: boolean, 
 /**
  * The first message, which names the thread's own folder in the "No project" project.
  */
-initialMessage?: string, };
+initialMessage?: string, 
+/**
+ * Submodules a new worktree initializes before its setup script; none when absent.
+ */
+worktreeSubmodules?: WorktreeSubmodulesMode, };

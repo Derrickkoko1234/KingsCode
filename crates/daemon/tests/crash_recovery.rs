@@ -227,6 +227,7 @@ async fn three_parallel_worktrees_crash_recovery_reaps_orphans_and_preserves_sta
                                     worktree_path: Some(created.path.clone()),
                                     start_from_origin: None,
                                     initial_message: None,
+                                    worktree_submodules: None,
                                 },
                                 agent_id,
                             )
@@ -598,6 +599,7 @@ async fn stress_10k_line_diff_and_50k_line_blob_spill() {
                     worktree_path: None,
                     start_from_origin: None,
                     initial_message: None,
+                    worktree_submodules: None,
                 },
                 "claude-code",
             )
@@ -791,6 +793,7 @@ async fn reconcile_expires_unanswered_user_inputs_and_appends_resolved_event() {
                     worktree_path: None,
                     start_from_origin: None,
                     initial_message: None,
+                    worktree_submodules: None,
                 },
                 "opencode",
             )

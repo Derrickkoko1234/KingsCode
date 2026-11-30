@@ -1,5 +1,4 @@
 import type { ThreadStructure } from "@t3tools/client-runtime/state/shell";
-import { KINGSCODE_SUPPORTS } from "../../kingsCodeFeatures";
 import type {
   EnvironmentId,
   RunId,
@@ -111,15 +110,14 @@ export function useWorktreeSetup(input: {
       ? worktreeSetup.phase === "running" && !worktreeSetupAgentStarted(worktreeSetup)
       : isPreparingWorktree);
 
-  // The daemon prepares workspaces itself and has no `prepared-run.retry`, so offer no Retry.
-  const retryableRunIdsKey = KINGSCODE_SUPPORTS.nativeAgentExtras
-    ? [
-        ...workspacePreparationRetryRunIds(
-          serverProjection?.runs ?? [],
-          serverProjection?.turnItems ?? [],
-        ),
-      ].join("\n")
-    : "";
+  // The adapter shows a failed daemon worktree setup as a failed run; `prepared-run.retry` maps to
+  // `thread.retry_setup`.
+  const retryableRunIdsKey = [
+    ...workspacePreparationRetryRunIds(
+      serverProjection?.runs ?? [],
+      serverProjection?.turnItems ?? [],
+    ),
+  ].join("\n");
   const [retryableRunIds, setRetryableRunIds] = useState({
     key: retryableRunIdsKey,
     ids: new Set(retryableRunIdsKey === "" ? [] : (retryableRunIdsKey.split("\n") as RunId[])),

@@ -368,8 +368,8 @@ function AboutVersionSection() {
           </Tooltip>
         }
       />
-      {/* Tauri has no nightly track: setUpdateChannel is a no-op and no npm release exists. */}
-      {hasDesktopBridge && !isTauriRuntime() ? (
+      {/* Tauri has a track only when its updater is configured (pubkey + per-track feeds). */}
+      {hasDesktopBridge && (!isTauriRuntime() || updateState?.enabled === true) ? (
         <SettingsRow
           {...setting("update-track")}
           description={
@@ -1098,8 +1098,7 @@ export function GeneralSettingsPanel() {
             />
           }
         />
-        {/* Tauri's native Quit exits immediately, so the quit-shortcut modes cannot apply. */}
-        {isElectron && !isTauriRuntime() ? (
+        {isElectron ? (
           <SettingsRow
             {...setting("quit-confirmation")}
             description={<T>Hold mode also quits on two quick presses.</T>}
@@ -1931,20 +1930,17 @@ function ScopedCompactIdleThreadsRow() {
             </SelectValue>
           </SelectTrigger>
           <SelectPopup align="end" alignItemWithTrigger={false}>
-            {/* The daemon has no background scheduler for "before the cache expires", so it is not offered. */}
-            {IDLE_COMPACTION_MODES.filter((mode) => mode.value !== "beforeCacheExpires").map(
-              (mode) => (
-                <SelectItem
-                  hideIndicator
-                  key={mode.value}
-                  value={mode.value}
-                  // A server from before modes has only the on/off switch, so it cannot store "Never".
-                  disabled={mode.value === "off" && !idleCompaction.neverAvailable}
-                >
-                  {messages(IDLE_COMPACTION_MODE_LABELS[mode.value])}
-                </SelectItem>
-              ),
-            )}
+            {IDLE_COMPACTION_MODES.map((mode) => (
+              <SelectItem
+                hideIndicator
+                key={mode.value}
+                value={mode.value}
+                // A server from before modes has only the on/off switch, so it cannot store "Never".
+                disabled={mode.value === "off" && !idleCompaction.neverAvailable}
+              >
+                {messages(IDLE_COMPACTION_MODE_LABELS[mode.value])}
+              </SelectItem>
+            ))}
           </SelectPopup>
         </Select>
       }
@@ -2320,7 +2316,6 @@ export function ThreadsSettingsPanel() {
                       });
                     }}
                   />
-                  {/* The daemon's text generation takes an agent and model only, not effort or traits. */}
                   {textGenInstanceEntry && KINGSCODE_SUPPORTS.textGenerationOptions ? (
                     <TraitsPicker
                       provider={textGenProvider}

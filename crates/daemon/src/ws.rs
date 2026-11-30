@@ -13,18 +13,21 @@ use axum::response::Response;
 use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
 use kingscode_agents::AgentError;
-use kingscode_agents::text_generation::thread_title_prompt;
+use kingscode_agents::text_generation::{
+    BranchNamingMode, branch_name_prompt, thread_title_prompt,
+};
 use kingscode_core::queue::NewQueuedMessage;
 use kingscode_core::{CoreError, ThreadBroadcastItem};
 use kingscode_protocol::{
     AgentInstallParams, AgentInstallResult, AgentLoginIdParams, AgentLoginInputParams,
     AgentLoginResult, AgentLoginStartParams, AgentLogoutParams, AgentProbeParams, AgentProbeResult,
-    ApprovalRespondParams, ApprovalRespondResult, ApprovalRulesDeleteParams,
-    ApprovalRulesDeleteResult, ApprovalRulesListParams, ApprovalRulesListResult,
-    ApprovalRulesUpsertParams, ApprovalRulesUpsertResult, AttachmentCreateAssetUrlParams,
-    AttachmentCreateAssetUrlResult, AttachmentCreateUploadParams, AttachmentCreateUploadResult,
-    AttachmentDeleteParams, AttachmentDeleteResult, AttachmentPersistInlineParams,
-    AttachmentPersistInlineResult, AttachmentRef, BlobReadParams, BlobReadResult, ClientFrame,
+    AgentRegistrySearchParams, AgentRegistrySearchResult, ApprovalRespondParams,
+    ApprovalRespondResult, ApprovalRulesDeleteParams, ApprovalRulesDeleteResult,
+    ApprovalRulesListParams, ApprovalRulesListResult, ApprovalRulesUpsertParams,
+    ApprovalRulesUpsertResult, AttachmentCreateAssetUrlParams, AttachmentCreateAssetUrlResult,
+    AttachmentCreateUploadParams, AttachmentCreateUploadResult, AttachmentDeleteParams,
+    AttachmentDeleteResult, AttachmentPersistInlineParams, AttachmentPersistInlineResult,
+    AttachmentRef, BlobReadParams, BlobReadResult, BranchNamingModeParam, ClientFrame,
     DurableEvent, GhAuthAccount, PROTOCOL_VERSION, ProjectAddParams, ProjectAddResult,
     ProjectCreateNewParams, ProjectCreateNewResult, ProjectEnsureScratchResult, ProjectListResult,
     ProjectRemoveParams, ProjectRemoveResult, ProjectUpdateParams, ProjectUpdateResult,
@@ -34,18 +37,19 @@ use kingscode_protocol::{
     SystemUiSettingsGetResult, SystemUiSettingsSetParams, SystemUiSettingsSetResult,
     ThreadArchiveParams, ThreadArchiveResult, ThreadCreateParams, ThreadCreateResult,
     ThreadDeleteParams, ThreadDeleteResult, ThreadForkParams, ThreadForkResult,
-    ThreadGenerateTitleParams, ThreadGenerateTitleResult, ThreadGetParams, ThreadGetResult,
-    ThreadListParams, ThreadListResult, ThreadOrganizeParams, ThreadOrganizeResult,
-    ThreadRenameParams, ThreadRenameResult, ThreadSearchMessagesParams,
-    ThreadSetInteractionModeParams, ThreadSetInteractionModeResult, ThreadSetRuntimeModeParams,
-    ThreadSetRuntimeModeResult, ThreadStatus, ThreadSubscribeParams, ThreadToolOutputParams,
-    ThreadUnsubscribeParams, ThreadUnsubscribeResult, ThreadUpdateModelParams,
-    ThreadUpdateModelResult, ThreadUpdateWorkspaceParams, ThreadUpdateWorkspaceResult,
-    ThreadsSubscribeResult, TurnForceStopParams, TurnForceStopResult, TurnInterruptParams,
-    TurnInterruptResult, TurnQueueCancelParams, TurnQueueCancelResult, TurnQueueEditParams,
-    TurnQueueReorderParams, TurnQueueResult, TurnQueueStartParams, TurnRollbackParams,
-    TurnRollbackResult, TurnSendParams, TurnSendResult, TurnStatus, UsageSummaryParams,
-    UserInputRespondParams, UserInputRespondResult, WorkspaceMode,
+    ThreadGenerateBranchNameParams, ThreadGenerateBranchNameResult, ThreadGenerateTitleParams,
+    ThreadGenerateTitleResult, ThreadGetParams, ThreadGetResult, ThreadListParams,
+    ThreadListResult, ThreadOrganizeParams, ThreadOrganizeResult, ThreadRenameParams,
+    ThreadRenameResult, ThreadSearchMessagesParams, ThreadSetInteractionModeParams,
+    ThreadSetInteractionModeResult, ThreadSetRuntimeModeParams, ThreadSetRuntimeModeResult,
+    ThreadStatus, ThreadSubscribeParams, ThreadToolOutputParams, ThreadUnsubscribeParams,
+    ThreadUnsubscribeResult, ThreadUpdateModelParams, ThreadUpdateModelResult,
+    ThreadUpdateWorkspaceParams, ThreadUpdateWorkspaceResult, ThreadsSubscribeResult,
+    TurnForceStopParams, TurnForceStopResult, TurnInterruptParams, TurnInterruptResult,
+    TurnQueueCancelParams, TurnQueueCancelResult, TurnQueueEditParams, TurnQueueReorderParams,
+    TurnQueueResult, TurnQueueStartParams, TurnRollbackParams, TurnRollbackResult, TurnSendParams,
+    TurnSendResult, TurnStatus, UsageSummaryParams, UserInputRespondParams, UserInputRespondResult,
+    WorkspaceMode,
 };
 use kingscode_usage::{UsageDirectories, UsageError};
 use serde::Serialize;
@@ -227,7 +231,9 @@ fn runs_in_background(method: &str) -> bool {
             | "agent.install.remove"
             // Fetches the agent registry.
             | "agent.install.latest"
+            | "agent.registry.search"
             | "thread.generate_title"
+            | "thread.generate_branch_name"
             // Writing a commit message or PR description and talking to GitHub can take a while.
             | "git.run_stacked_action"
     )
@@ -486,6 +492,8 @@ async fn handle_ws_connection(socket: WebSocket, state: Arc<DaemonState>) {
                             tokio::spawn(async move {
                                 let response = if method == "thread.generate_title" {
                                     dispatch_thread_generate_title(&state, params).await
+                                } else if method == "thread.generate_branch_name" {
+                                    dispatch_thread_generate_branch_name(&state, params).await
                                 } else if method == "git.run_stacked_action" {
                                     let Some(git_tx) = reply_tx.upgrade() else {
                                         return;
@@ -657,13 +665,27 @@ async fn dispatch_rpc(
                 Ok(s) => s,
                 Err(err) => return Err(map_core_error(err)),
             };
+            crate::background::apply_ui_settings(state).await;
             serialize_result(SystemUiSettingsSetResult { settings: saved })
         }
+        "storage.cleanup_run" => {
+            serialize_result(crate::storage_cleanup::run_cleanup(state, "manual").await)
+        }
+        "storage.cleanup_report" => {
+            serialize_result(crate::storage_cleanup::last_report(state).await)
+        }
+        "system.background_status" => {
+            let policy = crate::background::UiSettingsView::load(&state.store)
+                .await
+                .background_policy();
+            serialize_result(state.background.status(&policy, &state.sleep_inhibitor))
+        }
         "system.keybindings_get" => {
-            let rules = match state.store.get_keybindings().await {
-                Ok(r) => r,
-                Err(err) => return Err(map_core_error(err)),
-            };
+            let rules =
+                match crate::keybindings_file::sync_rules(&state.store, &state.data_dir).await {
+                    Ok(r) => r,
+                    Err(err) => return Err(map_core_error(err)),
+                };
             serialize_result(SystemKeybindingsGetResult { rules })
         }
         "system.keybindings_set" => {
@@ -675,6 +697,7 @@ async fn dispatch_rpc(
                 Ok(r) => r,
                 Err(err) => return Err(map_core_error(err)),
             };
+            crate::keybindings_file::write_rules(&state.data_dir, &rules);
             serialize_result(SystemKeybindingsSetResult { rules })
         }
         "project.list" => {
@@ -808,6 +831,7 @@ async fn dispatch_rpc(
             {
                 return Err(e);
             }
+            let submodules = parsed.worktree_submodules;
             let (proj_opt, wt_tid_opt) =
                 match crate::git_rpc::prepare_worktree_for_thread(state, &mut parsed).await {
                     Ok(pair) => pair,
@@ -829,9 +853,85 @@ async fn dispatch_rpc(
                     thread.worktree_path.clone(),
                     thread.branch.clone(),
                     thread.base_ref.clone(),
+                    submodules,
                 );
             }
             serialize_result(ThreadCreateResult { thread })
+        }
+        "thread.merge_back" => {
+            let parsed: kingscode_protocol::ThreadMergeBackParams = match parse_params(params) {
+                Ok(p) => p,
+                Err(e) => return Err(e),
+            };
+            let source = match state.store.get_thread(&parsed.source_thread_id).await {
+                Ok(t) => t,
+                Err(err) => return Err(map_core_error(err)),
+            };
+            // The fork's copied turns keep their original start times, so its own turns are
+            // the ones that started after it was created.
+            let transcript = match state
+                .store
+                .conversation_transcript_since(&source.id, Some(source.created_at_ms))
+                .await
+            {
+                Ok(text) => text,
+                Err(err) => return Err(map_core_error(err)),
+            };
+            let Some(message) = merge_back_message(&source.title, &transcript) else {
+                return Err(RpcError {
+                    code: "invalid_state".to_string(),
+                    message: "This side chat has nothing to merge back yet.".to_string(),
+                });
+            };
+            match state
+                .agent_manager
+                .queue_message(&parsed.target_thread_id, message)
+                .await
+            {
+                Ok(result) => serialize_result(result),
+                Err(err) => Err(map_agent_error(err)),
+            }
+        }
+        "thread.retry_setup" => {
+            let parsed: kingscode_protocol::ThreadRetrySetupParams = match parse_params(params) {
+                Ok(p) => p,
+                Err(e) => return Err(e),
+            };
+            let thread = match state.store.get_thread(&parsed.thread_id).await {
+                Ok(t) => t,
+                Err(err) => return Err(map_core_error(err)),
+            };
+            if thread.status != ThreadStatus::SetupFailed {
+                return Err(RpcError {
+                    code: "invalid_state".to_string(),
+                    message: "This thread's setup has not failed, so there is nothing to retry."
+                        .to_string(),
+                });
+            }
+            let project = match state.store.get_project(&thread.project_id).await {
+                Ok(p) => p,
+                Err(err) => return Err(map_core_error(err)),
+            };
+            let started = crate::git_rpc::maybe_start_worktree_setup(
+                state,
+                project,
+                thread.id.clone(),
+                thread.worktree_path.clone(),
+                thread.branch.clone(),
+                thread.base_ref.clone(),
+                parsed.worktree_submodules,
+            );
+            // The script may have been removed since it failed; then there is nothing left to
+            // run and the thread is ready.
+            if !started
+                && let Err(err) = state
+                    .store
+                    .update_thread_status(&thread.id, ThreadStatus::Idle, None)
+                    .await
+            {
+                return Err(map_core_error(err));
+            }
+            serialize_result(kingscode_protocol::ThreadRetrySetupResult { thread })
         }
         "thread.get" => {
             let parsed: ThreadGetParams = match parse_params(params) {
@@ -904,6 +1004,7 @@ async fn dispatch_rpc(
                     up_to_turn_id: parsed.up_to_turn_id,
                     up_to_turn_index: parsed.up_to_turn_index,
                     title: parsed.title,
+                    side_chat: parsed.side_chat == Some(true),
                 })
                 .await
             {
@@ -998,6 +1099,7 @@ async fn dispatch_rpc(
             serialize_result(ThreadUpdateWorkspaceResult { thread })
         }
         "thread.generate_title" => dispatch_thread_generate_title(state, params).await,
+        "thread.generate_branch_name" => dispatch_thread_generate_branch_name(state, params).await,
         "thread.update_model" => {
             let parsed: ThreadUpdateModelParams = match parse_params(params) {
                 Ok(p) => p,
@@ -1777,6 +1879,9 @@ async fn dispatch_rpc(
                 source_path,
             })
         }
+        "gh.run" | "thread.set_links" => {
+            crate::pr_rpc::dispatch_pr_rpc(state, method, params).await
+        }
         other if other.starts_with("pty.") => {
             crate::pty_rpc::dispatch_pty_rpc(state, other, params, out_tx, subs).await
         }
@@ -2289,6 +2394,10 @@ async fn dispatch_thread_generate_title(
         .generate_thread_title(
             agent_id,
             parsed.text_generation_model.as_deref(),
+            match parsed.text_generation_config_values.as_deref() {
+                Some(values) => values,
+                None => &[],
+            },
             &cwd,
             &prompt,
         )
@@ -2318,6 +2427,175 @@ async fn dispatch_thread_generate_title(
     serialize_result(ThreadGenerateTitleResult { thread: updated })
 }
 
+/// The branch `create_worktree` gives a worktree thread until it is named (`kc/<thread id>/…`).
+fn is_temporary_thread_branch(branch: &str, thread_id: &str) -> bool {
+    branch
+        .strip_prefix("kc/")
+        .and_then(|rest| rest.strip_prefix(thread_id))
+        .is_some_and(|rest| rest.starts_with('/'))
+}
+
+async fn dispatch_thread_generate_branch_name(
+    state: &Arc<DaemonState>,
+    params: Value,
+) -> Result<Value, RpcError> {
+    let parsed: ThreadGenerateBranchNameParams = match parse_params(params) {
+        Ok(p) => p,
+        Err(e) => return Err(e),
+    };
+    let agent_id = parsed.text_generation_agent_id.trim();
+    if agent_id.is_empty() {
+        return Err(rpc_error(
+            "invalid_params",
+            "textGenerationAgentId is required to name a branch",
+        ));
+    }
+    let thread = match state.store.get_thread(&parsed.thread_id).await {
+        Ok(thread) => thread,
+        Err(err) => return Err(map_core_error(err)),
+    };
+    let unchanged = |thread: kingscode_protocol::Thread| {
+        serialize_result(ThreadGenerateBranchNameResult {
+            thread,
+            renamed: false,
+        })
+    };
+    let (Some(branch), Some(worktree)) = (thread.branch.clone(), thread.worktree_path.clone())
+    else {
+        return unchanged(thread);
+    };
+    let worktree = std::path::PathBuf::from(worktree);
+    if !is_temporary_thread_branch(&branch, &thread.id) || !worktree.exists() {
+        return unchanged(thread);
+    }
+    let env_map = state.env_resolver.current_env();
+    let upstream = state
+        .git_runner
+        .run(
+            &worktree,
+            &env_map,
+            &[
+                "rev-parse",
+                "--abbrev-ref",
+                "--symbolic-full-name",
+                "@{upstream}",
+            ],
+            true,
+            kingscode_git::runner::DEFAULT_GIT_READ_TIMEOUT,
+            None,
+        )
+        .await;
+    if upstream.is_ok_and(|out| out.success) {
+        return unchanged(thread);
+    }
+    let (first_user_message, _) = match state
+        .store
+        .read_thread_title_context(&parsed.thread_id)
+        .await
+    {
+        Ok(context) => context,
+        Err(err) => return Err(map_core_error(err)),
+    };
+    let Some(user_message) = first_user_message else {
+        return unchanged(thread);
+    };
+    let mode = match parsed.mode {
+        BranchNamingModeParam::Static => BranchNamingMode::Static,
+        BranchNamingModeParam::Semantic => BranchNamingMode::Semantic,
+        BranchNamingModeParam::Custom => BranchNamingMode::Custom,
+    };
+    let prompt = branch_name_prompt(&user_message, mode, parsed.instructions.as_deref());
+    let prefix = match parsed.prefix.as_deref() {
+        Some(prefix) => prefix,
+        None => "",
+    };
+    let generated = match state
+        .agent_manager
+        .generate_branch_name(
+            agent_id,
+            parsed.text_generation_model.as_deref(),
+            match parsed.text_generation_config_values.as_deref() {
+                Some(values) => values,
+                None => &[],
+            },
+            &worktree,
+            &prompt,
+            mode,
+            prefix,
+        )
+        .await
+    {
+        Ok(name) => name,
+        Err(err) => return Err(map_agent_error(err)),
+    };
+    let valid = match state
+        .git_runner
+        .validate_branch_name(&worktree, &env_map, &generated)
+        .await
+    {
+        Ok(name) => name,
+        Err(err) => return Err(crate::git_rpc::map_git_error(err)),
+    };
+    // Another branch may already hold the name; number the new one.
+    let mut candidate = valid.clone();
+    for suffix in 2..100 {
+        let exists = state
+            .git_runner
+            .run(
+                &worktree,
+                &env_map,
+                &[
+                    "show-ref",
+                    "--verify",
+                    "--quiet",
+                    &format!("refs/heads/{candidate}"),
+                ],
+                true,
+                kingscode_git::runner::DEFAULT_GIT_READ_TIMEOUT,
+                None,
+            )
+            .await
+            .is_ok_and(|out| out.success);
+        if !exists {
+            break;
+        }
+        candidate = format!("{valid}-{suffix}");
+    }
+    // The user may have switched or renamed the branch while the model was thinking.
+    let current = match state.store.get_thread(&parsed.thread_id).await {
+        Ok(current) => current,
+        Err(err) => return Err(map_core_error(err)),
+    };
+    if current.branch.as_deref() != Some(branch.as_str()) {
+        return unchanged(current);
+    }
+    if let Err(err) = state
+        .git_runner
+        .run_ok(
+            &worktree,
+            &env_map,
+            &["branch", "-m", &branch, &candidate],
+            false,
+            kingscode_git::runner::DEFAULT_GIT_WRITE_TIMEOUT,
+        )
+        .await
+    {
+        return Err(crate::git_rpc::map_git_error(err));
+    }
+    let updated = match state
+        .store
+        .update_thread_workspace(&parsed.thread_id, Some(Some(candidate)), None)
+        .await
+    {
+        Ok(thread) => thread,
+        Err(err) => return Err(map_core_error(err)),
+    };
+    serialize_result(ThreadGenerateBranchNameResult {
+        thread: updated,
+        renamed: true,
+    })
+}
+
 /// Agent probe and sign-in RPCs, which need no connection subscription state.
 async fn dispatch_agent_rpc(
     state: &Arc<DaemonState>,
@@ -2332,6 +2610,28 @@ async fn dispatch_agent_rpc(
     }
 
     match method {
+        "agent.list_skills" => {
+            let parsed: kingscode_protocol::AgentListSkillsParams = match parse_params(params) {
+                Ok(p) => p,
+                Err(e) => return Err(e),
+            };
+            let cwd = parsed
+                .cwd
+                .as_deref()
+                .map(std::path::PathBuf::from)
+                .filter(|path| path.is_dir());
+            let mut agents = Vec::new();
+            for agent_id in parsed.agent_ids {
+                if let Ok(skills) = state
+                    .agent_manager
+                    .list_skills(&agent_id, cwd.as_deref())
+                    .await
+                {
+                    agents.push(kingscode_protocol::AgentSkillList { agent_id, skills });
+                }
+            }
+            serialize_result(kingscode_protocol::AgentListSkillsResult { agents })
+        }
         "agent.probe" => {
             let parsed: AgentProbeParams = match parse_params(params) {
                 Ok(p) => p,
@@ -2406,6 +2706,28 @@ async fn dispatch_agent_rpc(
             };
             serialize_result(AgentProbeResult { probe })
         }
+        "agent.registry.search" => {
+            let parsed: AgentRegistrySearchParams = match parse_params(params) {
+                Ok(p) => p,
+                Err(e) => return Err(e),
+            };
+            // Matches the UI's own cap (`ACP_REGISTRY_MAX_AGENTS`).
+            let limit = match parsed
+                .limit
+                .map(|limit| usize::try_from(limit.clamp(1, 512)))
+            {
+                Some(Ok(limit)) => limit,
+                _ => 512,
+            };
+            match state
+                .agent_manager
+                .registry_search(&parsed.query, limit)
+                .await
+            {
+                Ok(agents) => serialize_result(AgentRegistrySearchResult { agents }),
+                Err(err) => Err(map_agent_error(err)),
+            }
+        }
         "agent.install.latest" => {
             let parsed: AgentInstallParams = match parse_params(params) {
                 Ok(p) => p,
@@ -2437,5 +2759,71 @@ async fn dispatch_agent_rpc(
             }
         }
         other => Err(unknown_method(other)),
+    }
+}
+
+#[cfg(test)]
+mod branch_naming_tests {
+    use super::is_temporary_thread_branch;
+
+    #[test]
+    fn only_the_daemon_generated_branch_is_temporary() {
+        assert!(is_temporary_thread_branch("kc/t-1/abcd1234", "t-1"));
+        assert!(!is_temporary_thread_branch("kc/t-10/abcd1234", "t-1"));
+        assert!(!is_temporary_thread_branch("feat/add-search", "t-1"));
+        assert!(!is_temporary_thread_branch("kc/t-1", "t-1"));
+    }
+}
+
+/// The message `thread.merge_back` sends the target thread: the side chat's conversation, shown
+/// to the user and handed to the agent as context. `None` when the side chat has no turns yet.
+pub(crate) fn merge_back_message(title: &str, transcript: &str) -> Option<NewQueuedMessage> {
+    let transcript = transcript.trim();
+    if transcript.is_empty() {
+        return None;
+    }
+    let title = title.trim();
+    let header = if title.is_empty() {
+        "Merged back from a side chat.".to_string()
+    } else {
+        format!("Merged back from the side chat \u{201c}{title}\u{201d}.")
+    };
+    Some(NewQueuedMessage {
+        text: format!("{header}\n\n{transcript}"),
+        attachments: Vec::new(),
+        message_id: None,
+        model: None,
+        config_values: Vec::new(),
+        provider_text: Some(format!(
+            "{header} The user discussed the following in a side conversation and wants you to \
+             take it into account from now on. Acknowledge it briefly; do not act on it unless \
+             it asks you to.\n\n{transcript}"
+        )),
+        context_json: None,
+    })
+}
+
+#[cfg(test)]
+mod merge_back_tests {
+    use super::merge_back_message;
+
+    #[test]
+    fn merge_back_carries_the_side_chat_and_skips_empty_ones() {
+        assert!(merge_back_message("Ideas", "  ").is_none());
+        let message = match merge_back_message("Ideas", "User: try X\n\nAssistant: X works") {
+            Some(message) => message,
+            None => panic!("expected a message"),
+        };
+        assert!(
+            message
+                .text
+                .starts_with("Merged back from the side chat \u{201c}Ideas\u{201d}.")
+        );
+        assert!(message.text.ends_with("Assistant: X works"));
+        assert!(
+            message
+                .provider_text
+                .is_some_and(|text| text.contains("User: try X"))
+        );
     }
 }

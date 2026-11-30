@@ -8,7 +8,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use kingscode_core::CoreStore;
 use kingscode_protocol::{
     AcpAgentConfig, AgentAccount, AgentAuthMethod, AgentAuthMethodKind, AgentAuthState,
-    AgentConfigChoice, AgentConfigOption, AgentProbe, AgentSlashCommand, AgentUsageLimits,
+    AgentConfigChoice, AgentConfigOption, AgentConfigValue, AgentProbe, AgentSlashCommand,
+    AgentUsageLimits,
 };
 use kingscode_usage::{codex_sessions_dir, read_codex_usage_limits};
 use parking_lot::Mutex;
@@ -16,7 +17,9 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 use tracing::debug;
 
-use crate::acp::{RunningProcess, extract_chunk_text, initialize_params, spawn_acp_process};
+use crate::acp::{
+    RunningProcess, eager_auth_method, extract_chunk_text, initialize_params, spawn_acp_process,
+};
 
 const SHORT_SESSION_TIMEOUT: Duration = Duration::from_secs(20);
 const SESSION_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -382,8 +385,14 @@ fn string_list(value: Option<&Value>) -> Vec<String> {
 
 /// Collects terminal sign-in methods first, falling back to interactive ACP `agent`
 /// sign-in methods (skipping API-key and gateway entries that need external secrets)
-/// when the agent advertises no terminal sign-in command.
-fn parse_auth_methods(initialize: &Value, agent: &AcpAgentConfig) -> Vec<AgentAuthMethod> {
+/// when the agent advertises no terminal sign-in command. `preferred` (the agent's
+/// configured sign-in method) is always offered as an `agent` method when advertised, so
+/// a choice such as Antigravity's Gemini Enterprise can be signed in to.
+fn parse_auth_methods(
+    initialize: &Value,
+    agent: &AcpAgentConfig,
+    preferred: Option<&str>,
+) -> Vec<AgentAuthMethod> {
     let Some(items) = initialize.get("authMethods").and_then(Value::as_array) else {
         return Vec::new();
     };
@@ -422,6 +431,28 @@ fn parse_auth_methods(initialize: &Value, agent: &AcpAgentConfig) -> Vec<AgentAu
         });
     }
     if !terminal_methods.is_empty() {
+        if let Some(preferred) = preferred
+            && !terminal_methods.iter().any(|method| method.id == preferred)
+            && let Some(item) = items.iter().find(|item| {
+                string_field(item, "id").as_deref() == Some(preferred)
+                    && matches!(
+                        item.get("type").and_then(Value::as_str),
+                        None | Some("agent")
+                    )
+            })
+        {
+            terminal_methods.push(AgentAuthMethod {
+                id: preferred.to_string(),
+                name: match string_field(item, "name") {
+                    Some(name) => name,
+                    None => preferred.to_string(),
+                },
+                description: string_field(item, "description"),
+                kind: AgentAuthMethodKind::Agent,
+                command: agent.command.clone(),
+                args: agent.args.clone(),
+            });
+        }
         return terminal_methods;
     }
 
@@ -434,9 +465,10 @@ fn parse_auth_methods(initialize: &Value, agent: &AcpAgentConfig) -> Vec<AgentAu
         if !matches!(method_type, None | Some("agent")) {
             continue;
         }
-        if id == "api-key"
-            || item.pointer("/_meta/api-key").is_some()
-            || item.pointer("/_meta/gateway").is_some()
+        if preferred != Some(id.as_str())
+            && (id == "api-key"
+                || item.pointer("/_meta/api-key").is_some()
+                || item.pointer("/_meta/gateway").is_some())
         {
             continue;
         }
@@ -495,6 +527,7 @@ async fn run_probe_steps(
     session: &mut ShortSession,
     agent: &AcpAgentConfig,
     cwd: &Path,
+    preferred_auth: Option<&str>,
     probe: &mut AgentProbe,
     closable: &mut ClosableSession,
 ) {
@@ -513,7 +546,7 @@ async fn run_probe_steps(
         .pointer("/agentInfo/version")
         .and_then(Value::as_str)
         .map(str::to_string);
-    probe.auth_methods = parse_auth_methods(&initialize, agent);
+    probe.auth_methods = parse_auth_methods(&initialize, agent, preferred_auth);
     let has_capability = |pointer: &str| {
         initialize
             .pointer(pointer)
@@ -521,6 +554,18 @@ async fn run_probe_steps(
     };
     probe.can_logout = has_capability("/agentCapabilities/auth/logout");
     closable.is_close_supported = has_capability("/agentCapabilities/sessionCapabilities/close");
+
+    // The configured method selects the credential source (Antigravity), so it is sent
+    // before anything that needs an account, as a session start does.
+    if let Some(method_id) = preferred_auth
+        && let Err(failure) = session
+            .request("authenticate", json!({ "methodId": method_id }))
+            .await
+    {
+        probe.auth_state = AgentAuthState::Unauthenticated;
+        probe.error = Some(failure.message);
+        return;
+    }
 
     if has_capability("/agentCapabilities/auth/status") {
         match session.request("auth/status", json!({})).await {
@@ -638,10 +683,18 @@ pub(crate) async fn probe_until_cancelled(
     };
 
     let mut closable = ClosableSession::default();
+    let preferred_auth = eager_auth_method(env);
     let interruption = tokio::select! {
         finished = tokio::time::timeout(
             SHORT_SESSION_TIMEOUT,
-            run_probe_steps(&mut session, agent, cwd, &mut probe, &mut closable),
+            run_probe_steps(
+                &mut session,
+                agent,
+                cwd,
+                preferred_auth.as_deref(),
+                &mut probe,
+                &mut closable,
+            ),
         ) => finished.err().map(|_| format!(
             "Timed out after {}s waiting for the agent",
             SHORT_SESSION_TIMEOUT.as_secs()
@@ -671,10 +724,13 @@ pub(crate) async fn probe_until_cancelled(
 
 /// Opens a session, picks `model` when the agent offers it, sends `prompt`, and returns the
 /// agent's reply text. Tool permission requests are refused, so the agent can only answer.
+#[allow(clippy::too_many_arguments)]
 async fn run_prompt_steps(
     session: &mut ShortSession,
     cwd: &Path,
+    preferred_auth: Option<&str>,
     model: Option<&str>,
+    config_values: &[AgentConfigValue],
     prompt: &str,
     closable: &mut ClosableSession,
 ) -> Result<String, String> {
@@ -685,6 +741,13 @@ async fn run_prompt_steps(
     closable.is_close_supported = initialize
         .pointer("/agentCapabilities/sessionCapabilities/close")
         .is_some_and(|value| value.is_object() || value == &Value::Bool(true));
+    if let Some(method_id) = preferred_auth
+        && let Err(failure) = session
+            .request("authenticate", json!({ "methodId": method_id }))
+            .await
+    {
+        return Err(failure.message);
+    }
 
     let params = json!({ "cwd": cwd.to_string_lossy(), "mcpServers": [] });
     let created = match session.request("session/new", params).await {
@@ -726,6 +789,37 @@ async fn run_prompt_steps(
         }
     }
 
+    if !config_values.is_empty() {
+        let config = parse_session_config(&created);
+        for requested in config_values {
+            let Some(option) = config
+                .options
+                .iter()
+                .find(|option| option.id == requested.config_id)
+            else {
+                continue;
+            };
+            if option.category.as_deref() == Some("model")
+                || option.current_value.as_deref() == Some(requested.value.as_str())
+                || !option
+                    .choices
+                    .iter()
+                    .any(|choice| choice.value == requested.value)
+            {
+                continue;
+            }
+            let params = json!({
+                "sessionId": session_id,
+                "configId": option.id,
+                "value": requested.value,
+            });
+            // An option the agent rejects keeps its default rather than failing the generation.
+            if let Err(failure) = session.request("session/set_config_option", params).await {
+                debug!(config_id = %option.id, error = %failure.message, "text generation option rejected");
+            }
+        }
+    }
+
     session.agent_text.clear();
     let prompt_params = json!({
         "sessionId": session_id,
@@ -743,12 +837,14 @@ async fn run_prompt_steps(
 
 /// Runs one prompt in a fresh session of `agent` and returns its reply text. Stops early,
 /// still terminating the agent, when `cancel` turns true.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn prompt_once_until_cancelled(
     agent: &AcpAgentConfig,
     env: &BTreeMap<String, String>,
     store: &CoreStore,
     cwd: &Path,
     model: Option<&str>,
+    config_values: &[AgentConfigValue],
     prompt: &str,
     cancel: watch::Receiver<bool>,
 ) -> Result<String, String> {
@@ -757,10 +853,19 @@ pub(crate) async fn prompt_once_until_cancelled(
         Err(err) => return Err(err),
     };
     let mut closable = ClosableSession::default();
+    let preferred_auth = eager_auth_method(env);
     let outcome = tokio::select! {
         finished = tokio::time::timeout(
             TEXT_GENERATION_TIMEOUT,
-            run_prompt_steps(&mut session, cwd, model, prompt, &mut closable),
+            run_prompt_steps(
+                &mut session,
+                cwd,
+                preferred_auth.as_deref(),
+                model,
+                config_values,
+                prompt,
+                &mut closable,
+            ),
         ) => match finished {
             Ok(result) => result,
             Err(_) => Err(format!(
@@ -899,7 +1004,7 @@ mod tests {
                 }
             ]
         });
-        let methods = parse_auth_methods(&initialize, &sample_agent("agy", &["acp"]));
+        let methods = parse_auth_methods(&initialize, &sample_agent("agy", &["acp"]), None);
         assert_eq!(methods.len(), 1);
         let Some(method) = methods.first() else {
             panic!("expected terminal method");
@@ -908,6 +1013,48 @@ mod tests {
         assert_eq!(method.kind, AgentAuthMethodKind::Terminal);
         assert_eq!(method.command, "agy");
         assert_eq!(method.args, vec!["acp", "--login"]);
+    }
+
+    #[test]
+    fn offers_the_configured_method_beside_terminal_methods() {
+        // Antigravity's real `initialize` answer (agy 1.5.13), trimmed.
+        let initialize = json!({
+            "authMethods": [
+                { "id": "oauth-personal", "name": "Log in with Google" },
+                { "id": "oauth-business", "name": "Log in with Gemini Enterprise" },
+                { "id": "gemini-api-key", "name": "Gemini API key" },
+                {
+                    "id": "terminal-login",
+                    "name": "Log in from the terminal",
+                    "type": "terminal",
+                    "args": ["--login"]
+                }
+            ]
+        });
+        let agy = sample_agent("agy", &["acp"]);
+        let ids = |preferred: Option<&str>| -> Vec<(String, AgentAuthMethodKind)> {
+            parse_auth_methods(&initialize, &agy, preferred)
+                .into_iter()
+                .map(|method| (method.id, method.kind))
+                .collect()
+        };
+        assert_eq!(
+            ids(Some("oauth-business")),
+            vec![
+                ("terminal-login".to_string(), AgentAuthMethodKind::Terminal),
+                ("oauth-business".to_string(), AgentAuthMethodKind::Agent),
+            ]
+        );
+        assert_eq!(
+            ids(Some("gemini-api-key")),
+            vec![
+                ("terminal-login".to_string(), AgentAuthMethodKind::Terminal),
+                ("gemini-api-key".to_string(), AgentAuthMethodKind::Agent),
+            ]
+        );
+        // Not advertised, or the terminal method itself: nothing is added.
+        assert_eq!(ids(Some("vertex")).len(), 1);
+        assert_eq!(ids(Some("terminal-login")).len(), 1);
     }
 
     #[test]
@@ -936,7 +1083,7 @@ mod tests {
                 }
             ]
         });
-        let methods = parse_auth_methods(&initialize, &sample_agent("codex-acp", &[]));
+        let methods = parse_auth_methods(&initialize, &sample_agent("codex-acp", &[]), None);
         let summary: Vec<(&str, AgentAuthMethodKind, &str)> = methods
             .iter()
             .map(|m| (m.id.as_str(), m.kind, m.command.as_str()))

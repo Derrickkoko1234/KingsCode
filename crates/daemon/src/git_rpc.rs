@@ -23,6 +23,7 @@ use kingscode_protocol::{
     GitDiffSource, GitDiscardFileParams, GitListRefsParams, GitListRefsResult,
     GitLookupRepositoryParams, GitPrStatusParams, GitPrStatusResult,
     GitPreparePullRequestThreadParams, GitPreparePullRequestThreadResult,
+    GitProjectIdentitiesParams, GitProjectIdentitiesResult, GitProjectIdentity,
     GitPublishRepositoryParams, GitPublishRepositoryResult, GitPullRequestStatus, GitPullResult,
     GitRefItem, GitRemoveWorktreeParams, GitRemoveWorktreeResult, GitRepositoryInfo,
     GitResolvePullRequestParams, GitResolvePullRequestResult, GitRunStackedActionParams,
@@ -31,13 +32,15 @@ use kingscode_protocol::{
     ProjectAddParams, RpcError, ServerFrame, ThreadCreateParams, ThreadStatus,
     ThreadWorktreeOccupantsParams, ThreadWorktreeOccupantsResult, Turn, TurnStatus,
     WorkspaceContentMatch, WorkspaceContentMatchRange, WorkspaceEntryItem,
+    WorkspaceFindFaviconParams, WorkspaceFindFaviconResult, WorkspaceFolderInfo,
     WorkspaceGetMetadataParams, WorkspaceGetMetadataResult, WorkspaceIgnoredFile,
-    WorkspaceListEntriesParams, WorkspaceListEntriesResult, WorkspaceListIgnoredParams,
-    WorkspaceListIgnoredResult, WorkspaceMode, WorkspacePathMetadata, WorkspaceReadFileParams,
-    WorkspaceReadFileResult, WorkspaceSearchContentsParams, WorkspaceSearchContentsResult,
+    WorkspaceListEntriesParams, WorkspaceListEntriesResult, WorkspaceListFoldersParams,
+    WorkspaceListFoldersResult, WorkspaceListIgnoredParams, WorkspaceListIgnoredResult,
+    WorkspaceMode, WorkspacePathMetadata, WorkspaceReadFileParams, WorkspaceReadFileResult,
+    WorkspaceScanFoldersParams, WorkspaceSearchContentsParams, WorkspaceSearchContentsResult,
     WorkspaceSearchEntriesParams, WorkspaceSearchEntriesResult, WorkspaceWriteFileParams,
     WorkspaceWriteFileResult, WorktreeSetupCancelResult, WorktreeSetupSnapshot, WorktreeSetupStage,
-    WorktreeSetupThreadParams,
+    WorktreeSetupThreadParams, WorktreeSubmodulesMode,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -47,6 +50,7 @@ use tracing::warn;
 use uuid::Uuid;
 
 use crate::DaemonState;
+use crate::project_folders;
 use crate::ws::{ConnectionSubscriptions, WsOutbound, map_agent_error};
 
 fn parse_params<T: DeserializeOwned>(params: Value) -> Result<T, RpcError> {
@@ -211,6 +215,10 @@ async fn generate_missing_commit_message(
         .generate_commit_message(
             agent_id,
             params.text_generation_model.as_deref(),
+            match params.text_generation_config_values.as_deref() {
+                Some(values) => values,
+                None => &[],
+            },
             cwd,
             &prompt,
             &style,
@@ -340,6 +348,10 @@ async fn generate_pull_request_draft(
         .generate_commit_message(
             agent_id,
             params.text_generation_model.as_deref(),
+            match params.text_generation_config_values.as_deref() {
+                Some(values) => values,
+                None => &[],
+            },
             cwd,
             &prompt,
             &CommitStyle::custom(""),
@@ -506,6 +518,7 @@ pub(crate) async fn prepare_worktree_for_thread(
 }
 
 /// Launches `project.setup_script` asynchronously for a newly created worktree thread.
+/// Returns whether there was setup to run (a worktree with a script or submodules).
 pub(crate) fn maybe_start_worktree_setup(
     state: &Arc<DaemonState>,
     project: Project,
@@ -513,27 +526,68 @@ pub(crate) fn maybe_start_worktree_setup(
     worktree_path: Option<String>,
     branch: Option<String>,
     base_ref: Option<String>,
-) {
-    let Some(script) = project
+    submodules: Option<WorktreeSubmodulesMode>,
+) -> bool {
+    let script = project
         .setup_script
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_string)
-    else {
-        return;
-    };
+        .map(str::to_string);
     let Some(wt_path) = worktree_path else {
-        return;
+        return false;
     };
+    let submodule_args: Option<&'static [&'static str]> = match submodules {
+        Some(WorktreeSubmodulesMode::Recursive) => Some(RECURSIVE_SUBMODULE_ARGS),
+        Some(WorktreeSubmodulesMode::TopLevel) => Some(TOP_LEVEL_SUBMODULE_ARGS),
+        Some(WorktreeSubmodulesMode::None) | None => None,
+    }
+    .filter(|_| Path::new(&wt_path).join(".gitmodules").is_file());
+    if script.is_none() && submodule_args.is_none() {
+        return false;
+    }
     let store = state.store.clone();
     let tid = thread_id.clone();
     let env_map = state.env_resolver.current_env();
     let runner = Arc::clone(&state.setup_runner);
+    let git_runner = Arc::clone(&state.git_runner);
     tokio::spawn(async move {
         let _ = store
             .update_thread_status(&tid, ThreadStatus::SetupRunning, None)
             .await;
+        if let Some(args) = submodule_args {
+            let outcome = git_runner
+                .run(
+                    Path::new(&wt_path),
+                    &env_map,
+                    args,
+                    false,
+                    SUBMODULE_INIT_TIMEOUT,
+                    None,
+                )
+                .await;
+            let failure = match outcome {
+                Ok(out) if out.success => None,
+                Ok(out) => Some(out.stderr_lossy().trim().to_string()),
+                Err(err) => Some(err.to_string()),
+            };
+            if let Some(detail) = failure {
+                let _ = store
+                    .update_thread_status(
+                        &tid,
+                        ThreadStatus::SetupFailed,
+                        Some(format!("Initializing submodules failed: {detail}")),
+                    )
+                    .await;
+                return;
+            }
+        }
+        let Some(script) = script else {
+            let _ = store
+                .update_thread_status(&tid, ThreadStatus::Idle, None)
+                .await;
+            return;
+        };
         let finish_store = store.clone();
         let finish_tid = tid.clone();
         let on_finish: Arc<dyn Fn(Result<(), String>) + Send + Sync> = Arc::new(move |res| {
@@ -554,7 +608,14 @@ pub(crate) fn maybe_start_worktree_setup(
         });
         runner.spawn_setup_script(tid, wt_path, branch, base_ref, script, env_map, on_finish);
     });
+    true
 }
+
+const RECURSIVE_SUBMODULE_ARGS: &[&str] = &["submodule", "update", "--init", "--recursive"];
+const TOP_LEVEL_SUBMODULE_ARGS: &[&str] = &["submodule", "update", "--init"];
+
+/// Submodule clones can be large; a worktree's setup waits this long for them.
+const SUBMODULE_INIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// Dispatches `thread.worktree_occupants`, `workspace.*`, `git.*`, and `worktree.*` RPCs.
 pub(crate) async fn dispatch_workspace_or_git_rpc(
@@ -1562,6 +1623,105 @@ pub(crate) async fn dispatch_workspace_or_git_rpc(
             };
             let cancelled = state.setup_runner.cancel(&parsed.thread_id).await;
             serialize_result(WorktreeSetupCancelResult { cancelled })
+        }
+        "workspace.list_folders" => {
+            let parsed: WorkspaceListFoldersParams = match parse_params(params) {
+                Ok(p) => p,
+                Err(e) => return Err(e),
+            };
+            let project = match state.store.get_project(&parsed.project_id).await {
+                Ok(p) => p,
+                Err(err) => return Err(crate::ws::map_core_error(err)),
+            };
+            let mut folders: Vec<WorkspaceFolderInfo> =
+                project_folders::child_folders(Path::new(&project.root_path))
+                    .into_iter()
+                    .filter(|child| child.is_git_repository)
+                    .map(|child| WorkspaceFolderInfo {
+                        name: child.name,
+                        path: child.path,
+                        state: "git".to_string(),
+                        discovered: true,
+                    })
+                    .collect();
+            for tracked in project.tracked_folders {
+                if folders.iter().any(|folder| folder.path == tracked.path) {
+                    continue;
+                }
+                folders.push(WorkspaceFolderInfo {
+                    state: project_folders::folder_state(Path::new(&tracked.path)).to_string(),
+                    name: tracked.name,
+                    path: tracked.path,
+                    discovered: false,
+                });
+            }
+            serialize_result(WorkspaceListFoldersResult { folders })
+        }
+        "workspace.scan_folders" => {
+            let parsed: WorkspaceScanFoldersParams = match parse_params(params) {
+                Ok(p) => p,
+                Err(e) => return Err(e),
+            };
+            let root = match authorize_cwd(state, &parsed.workspace_root).await {
+                Ok(path) => path,
+                Err(e) => return Err(e),
+            };
+            serialize_result(project_folders::scan(&root))
+        }
+        "workspace.app_icon" => {
+            let parsed: kingscode_protocol::WorkspaceAppIconParams = match parse_params(params) {
+                Ok(p) => p,
+                Err(e) => return Err(e),
+            };
+            serialize_result(crate::app_icon::app_icon(&state.data_dir, &parsed).await)
+        }
+        "workspace.find_favicon" => {
+            let parsed: WorkspaceFindFaviconParams = match parse_params(params) {
+                Ok(p) => p,
+                Err(e) => return Err(e),
+            };
+            let root = match authorize_cwd(state, &parsed.cwd).await {
+                Ok(path) => path,
+                Err(e) => return Err(e),
+            };
+            serialize_result(WorkspaceFindFaviconResult {
+                path: project_folders::find_favicon(&root),
+            })
+        }
+        "git.project_identities" => {
+            let parsed: GitProjectIdentitiesParams = match parse_params(params) {
+                Ok(p) => p,
+                Err(e) => return Err(e),
+            };
+            let projects = match state.store.list_projects().await {
+                Ok(list) => list,
+                Err(err) => return Err(crate::ws::map_core_error(err)),
+            };
+            let env_map = state.env_resolver.current_env();
+            let mut identities = Vec::new();
+            for project in projects {
+                if let Some(ids) = parsed.project_ids.as_ref()
+                    && !ids.contains(&project.id)
+                {
+                    continue;
+                }
+                let root = PathBuf::from(&project.root_path);
+                if !root.is_dir() {
+                    continue;
+                }
+                if let Some(info) =
+                    kingscode_git::identity::repository_identity(&state.git_runner, &env_map, &root)
+                        .await
+                {
+                    identities.push(GitProjectIdentity {
+                        project_id: project.id,
+                        root_path: info.root_path,
+                        remote_name: info.remote_name,
+                        remote_url: info.remote_url,
+                    });
+                }
+            }
+            serialize_result(GitProjectIdentitiesResult { identities })
         }
         "git.lookup_repository" => {
             let parsed: GitLookupRepositoryParams = match parse_params(params) {

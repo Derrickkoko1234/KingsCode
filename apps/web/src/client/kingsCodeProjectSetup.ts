@@ -53,3 +53,32 @@ export function projectSetupScriptUpdates(
   }
   return updates;
 }
+
+/**
+ * Whether a new worktree thread's first message waits for the setup script: some action that
+ * runs on worktree creation has "Wait for it to finish before the agent starts" (`async: false`).
+ * The daemon runs those actions as one script, so the wait covers all of them.
+ */
+export function projectWaitsForSetup(
+  settings: Parameters<typeof resolveProjectScripts>[0],
+  project: { readonly id: ProjectId; readonly scripts: readonly ProjectScript[] },
+): boolean {
+  return resolveProjectScripts(settings, project).some(
+    (script) => script.runOnWorktreeCreate && script.async === false,
+  );
+}
+
+/** The actions to run in a thread's folder when it settles. */
+export function settleActionsForProject(
+  settings: Parameters<typeof resolveProjectScripts>[0],
+  project: { readonly id: ProjectId; readonly scripts: readonly ProjectScript[] },
+): ReadonlyArray<ProjectScript> {
+  return resolveProjectScripts(settings, project).filter(
+    (script) => script.runOnSettle === true && script.command.trim().length > 0,
+  );
+}
+
+/** The terminal a settle action runs in, one per action so a re-settle reuses it. */
+export function settleActionTerminalId(scriptId: string): string {
+  return `settle-${scriptId}`;
+}

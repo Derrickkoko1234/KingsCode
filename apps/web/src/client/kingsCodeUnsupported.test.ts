@@ -13,6 +13,7 @@ import {
   UNAVAILABLE_RPC_FEATURES,
   WIRED_RPC_METHODS,
 } from "./kingsCodeUnsupported";
+import { KINGSCODE_PULL_REQUEST_METHODS } from "./kingsCodePullRequests";
 
 const METHOD_NAMESPACES = { WS_METHODS, ORCHESTRATION_V2_WS_METHODS };
 const ALL_METHODS: ReadonlyArray<string> = Object.values(METHOD_NAMESPACES).flatMap((methods) =>
@@ -54,7 +55,11 @@ describe("KingsCode RPC classification", () => {
       ([, namespace, key]) =>
         (METHOD_NAMESPACES as Record<string, Record<string, string>>)[namespace!]![key!]!,
     );
-    expect(handled.toSorted()).toEqual([...WIRED_RPC_METHODS].toSorted());
+    // Pull request and issue methods share one dispatch table instead of a `case` each.
+    expect(body).toContain("KINGSCODE_PULL_REQUEST_METHODS.has(method)");
+    expect([...handled, ...KINGSCODE_PULL_REQUEST_METHODS].toSorted()).toEqual(
+      [...WIRED_RPC_METHODS].toSorted(),
+    );
   });
 
   it("only leaves streaming methods idle", () => {

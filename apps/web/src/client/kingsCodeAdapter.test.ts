@@ -75,6 +75,7 @@ import {
   decodeUsageSummary,
   formatLaunchArgs,
   getCachedKingsCodeEnvHealth,
+  isUntouchedDaemonDefaultInstance,
   KINGSCODE_ENVIRONMENT_ID,
   kingsCodeAuthenticatedSessionState,
   mapProjectToShell,
@@ -87,6 +88,7 @@ import {
   resolveTextGenerationAgent,
   subscribeKingsCodeEnvHealth,
   usageLimitsFromProbe,
+  idleCompactionFieldOf,
 } from "./kingsCodeAdapter";
 import {
   registerRollbackConfirmationOverride,
@@ -187,6 +189,17 @@ function sampleEnvHealth(): EnvHealth {
         provider: "acp",
         env: [],
       },
+      {
+        id: "claude-code",
+        displayName: "Claude Code",
+        command: "claude",
+        args: [],
+        defaultModel: "default",
+        enabled: true,
+        provider: "claude_code",
+        env: [],
+      },
+      // The daemon's Claude default before native Claude Code; saved settings may still hold it.
       {
         id: "claude-agent-acp",
         displayName: "Claude Code (ACP)",
@@ -311,7 +324,7 @@ function mapClaudeProvider(probe: AgentProbe): ServerProvider | undefined {
     sampleAppSettings(),
     undefined,
     new Map([[probe.agentId, probe]]),
-  ).providers.find((provider) => provider.instanceId === "claudeAgent");
+  ).providers.find((provider) => provider.instanceId === "claude-agent-acp");
 }
 
 describe("modelsForAgent", () => {
@@ -340,7 +353,7 @@ describe("modelsForAgent", () => {
 });
 
 describe("resolveTextGenerationAgent", () => {
-  const claudeInstanceId = ProviderInstanceId.make("claudeAgent");
+  const claudeInstanceId = ProviderInstanceId.make("claude-agent-acp");
   // The sample environment lacks the Claude adapter binary; treat it as installed here.
   const providers = mapSystemToServerConfig(
     sampleSystemInfo(),
@@ -357,13 +370,40 @@ describe("resolveTextGenerationAgent", () => {
   it("uses the Settings model when its provider can run and offers it", () => {
     expect(
       resolveTextGenerationAgent({ instanceId: claudeInstanceId, model: "sonnet" }, providers),
-    ).toEqual({ agentId: agentIdForInstanceId(claudeInstanceId), model: "sonnet" });
+    ).toEqual({
+      agentId: agentIdForInstanceId(claudeInstanceId),
+      model: "sonnet",
+      configValues: [],
+    });
+  });
+
+  it("passes the selection's effort and traits for the chosen model only", () => {
+    const options = [
+      { id: "effort", value: "high" },
+      { id: "fast", value: true },
+    ];
+    expect(
+      resolveTextGenerationAgent(
+        { instanceId: claudeInstanceId, model: "sonnet", options },
+        providers,
+      )?.configValues,
+    ).toEqual([{ configId: "effort", value: "high" }]);
+    expect(
+      resolveTextGenerationAgent(
+        { instanceId: claudeInstanceId, model: "retired", options },
+        providers,
+      )?.configValues,
+    ).toEqual([]);
   });
 
   it("falls back to the provider's default model when the chosen one is not offered", () => {
     expect(
       resolveTextGenerationAgent({ instanceId: claudeInstanceId, model: "retired" }, providers),
-    ).toEqual({ agentId: agentIdForInstanceId(claudeInstanceId), model: "default" });
+    ).toEqual({
+      agentId: agentIdForInstanceId(claudeInstanceId),
+      model: "default",
+      configValues: [],
+    });
   });
 
   it("falls back to the first usable provider when the chosen one is missing", () => {
@@ -393,6 +433,7 @@ describe("resolveTextGenerationAgent", () => {
     expect(resolveCommitMessageWriter(settings, providers)).toEqual({
       agentId: agentIdForInstanceId(claudeInstanceId),
       model: "sonnet",
+      configValues: [],
       style: { mode: "custom", customInstructions: "Use emoji." },
     });
 
@@ -414,6 +455,7 @@ describe("resolveTextGenerationAgent", () => {
     ).toEqual({
       agentId: agentIdForInstanceId(opencodeInstanceId),
       model: "opencode-acp",
+      configValues: [],
       style: { mode: "repo_conventions" },
     });
   });
@@ -544,7 +586,7 @@ describe("kingsCodeAdapter", () => {
         throw new Error(`Unexpected mock RPC method: ${method}`);
       },
     } as unknown as KingsCodeDaemonClient;
-    const instanceId = ProviderInstanceId.make("claudeAgent");
+    const instanceId = ProviderInstanceId.make("claude-agent-acp");
     const probeCalls = () => calls.filter((call) => call.method === "agent.probe").length;
 
     const result = await Effect.runPromise(
@@ -849,7 +891,7 @@ describe("kingsCodeAdapter", () => {
     expect(calls[0]?.[1]).toMatchObject({
       id: "thread-new",
       projectId: "proj-1",
-      providerAgentId: "claude-agent-acp",
+      providerAgentId: "claude-code",
       model: "opus",
       workspaceMode: "local",
       runtimeMode: "full-access",
@@ -1064,10 +1106,16 @@ describe("kingsCodeAdapter", () => {
     expect(opencode?.installed).toBe(true);
     expect(opencode?.driver).toBe("opencode");
 
-    // The bundled Claude ACP agent fills the Claude driver's default slot.
-    const claudeAcp = config.providers.find((p) => p.instanceId === "claudeAgent");
+    // Native Claude Code fills the Claude driver's default slot, as in T3 Code; a saved
+    // claude-agent-acp agent stays a separate Claude instance under its own id.
+    const claude = config.providers.find((p) => p.instanceId === "claudeAgent");
+    expect(claude?.driver).toBe("claudeAgent");
+    expect(claude?.displayName).toBe("Claude");
+    expect(agentIdForInstanceId("claudeAgent")).toBe("claude-code");
+    const claudeAcp = config.providers.find((p) => p.instanceId === "claude-agent-acp");
     expect(claudeAcp?.status).toBe("warning");
     expect(claudeAcp?.driver).toBe("claudeAgent");
+    expect(claudeAcp?.displayName).toBe("Claude Code (ACP)");
 
     // Codex runs through its ACP adapter; when that is missing the status points to in-app install.
     const codex = config.providers.find((p) => p.instanceId === "codex");
@@ -1084,10 +1132,14 @@ describe("kingsCodeAdapter", () => {
 
     expect(Object.keys(config.settings.providerInstances).sort()).toEqual([
       "antigravity",
+      "claude-agent-acp",
       "claudeAgent",
       "codex",
       "opencode",
     ]);
+    // The daemon's bundled names ("Codex (ACP)") give way to the driver labels T3 Code shows.
+    expect(codex?.displayName).toBe("Codex");
+    expect(config.settings.providerInstances.codex?.displayName).toBeUndefined();
     expect(agentIdForInstanceId("codex")).toBe("codex-acp");
     expect(agentIdForInstanceId("antigravity")).toBe("antigravity-acp");
 
@@ -1108,11 +1160,11 @@ describe("kingsCodeAdapter", () => {
     expect(added.at(-1)).toEqual({
       id: "claudeAgent_2",
       displayName: "Work Claude",
-      command: "claude-agent-acp",
+      command: "claude",
       args: [],
-      defaultModel: "claude-sonnet-4-5",
+      defaultModel: "default",
       enabled: true,
-      provider: "acp",
+      provider: "claude_code",
       env: [],
     });
     expect(providerInstancesFromAgents(added)["claudeAgent_2" as ProviderInstanceId]?.driver).toBe(
@@ -1139,7 +1191,7 @@ describe("kingsCodeAdapter", () => {
       instance: { driver: claudeDriver, enabled: false },
     });
     const claudeAgentId = agentIdForInstanceId("claudeAgent");
-    expect(claudeAgentId).toBe("claude-agent-acp");
+    expect(claudeAgentId).toBe("claude-code");
     expect(disabled.find((agent) => agent.id === claudeAgentId)?.enabled).toBe(false);
 
     // Removing a bundled default resets it rather than deleting the agent threads rely on.
@@ -1155,6 +1207,39 @@ describe("kingsCodeAdapter", () => {
       }),
     ).toEqual(agents);
 
+    // A turned-off, untouched daemon default is hidden from Settings; Add provider re-enables it.
+    const opencodeId = ProviderInstanceId.make("opencode");
+    const opencodeOff = applyProviderInstanceMutationToAgents(agents, {
+      operation: "upsert",
+      instanceId: opencodeId,
+      instance: { driver: ProviderDriverKind.make("opencode"), enabled: false },
+    });
+    const hiddenOpencode = providerInstancesFromAgents(opencodeOff)[opencodeId];
+    expect(hiddenOpencode && isUntouchedDaemonDefaultInstance(opencodeId, hiddenOpencode)).toBe(
+      true,
+    );
+    expect(
+      isUntouchedDaemonDefaultInstance(opencodeId, {
+        ...hiddenOpencode!,
+        displayName: "My OpenCode",
+      }),
+    ).toBe(false);
+    const readded = applyProviderInstanceMutationToAgents(opencodeOff, {
+      operation: "create",
+      instanceId: opencodeId,
+      instance: { driver: ProviderDriverKind.make("opencode"), enabled: true },
+    });
+    expect(readded.filter((agent) => agent.id === "opencode")).toEqual([
+      expect.objectContaining({ enabled: true, command: "opencode", args: ["acp"] }),
+    ]);
+    expect(() =>
+      applyProviderInstanceMutationToAgents(agents, {
+        operation: "create",
+        instanceId: opencodeId,
+        instance: { driver: ProviderDriverKind.make("opencode") },
+      }),
+    ).toThrow("already exists");
+
     const secondAntigravity = applyProviderInstanceMutationToAgents(agents, {
       operation: "create",
       instanceId: ProviderInstanceId.make("antigravity_2"),
@@ -1162,13 +1247,29 @@ describe("kingsCodeAdapter", () => {
     });
     expect(secondAntigravity.at(-1)).toMatchObject({ command: "agy", args: ["acp"] });
 
+    const cursor = applyProviderInstanceMutationToAgents(agents, {
+      operation: "create",
+      instanceId: ProviderInstanceId.make("cursor"),
+      instance: { driver: ProviderDriverKind.make("cursor") },
+    });
+    expect(cursor.at(-1)).toMatchObject({ command: "cursor-agent", args: ["acp"] });
+    const muse = applyProviderInstanceMutationToAgents(agents, {
+      operation: "create",
+      instanceId: ProviderInstanceId.make("muse"),
+      instance: { driver: ProviderDriverKind.make("muse") },
+    });
+    expect(muse.at(-1)).toMatchObject({
+      command: "muse",
+      args: ["acp"],
+      env: [{ name: "MUSE_EXPERIMENTAL_ACP", value: "on" }],
+    });
     expect(() =>
       applyProviderInstanceMutationToAgents(agents, {
         operation: "create",
-        instanceId: ProviderInstanceId.make("cursor"),
-        instance: { driver: ProviderDriverKind.make("cursor") },
+        instanceId: ProviderInstanceId.make("amp"),
+        instance: { driver: ProviderDriverKind.make("amp") },
       }),
-    ).toThrow("can't run Cursor");
+    ).toThrow();
   });
 
   it("round-trips provider settings through the daemon agent and the UI overlay", () => {
@@ -1970,7 +2071,7 @@ describe("kingsCodeAdapter", () => {
     expect(messageFor("Claude Code (ACP)")).toBe(
       "Claude Code isn't installed yet. Install it from Settings → Providers.",
     );
-    expect(messageFor("OpenCode (ACP)")).toBe(
+    expect(messageFor("OpenCode")).toBe(
       "OpenCode isn't installed yet. Install it from Settings → Providers.",
     );
     expect(messageFor("My Agent")).toBe("'my-agent' was not found on PATH");
@@ -2016,6 +2117,7 @@ describe("kingsCodeAdapter", () => {
     expect(Duration.toMillis(settings.providerHealthRefreshInterval)).toBe(120_000);
     expect(Object.keys(settings.providerInstances).sort()).toEqual([
       "antigravity",
+      "claude-agent-acp",
       "claudeAgent",
       "codex",
       "opencode",
@@ -2753,7 +2855,7 @@ describe("kingsCodeAdapter", () => {
     );
 
     const claude = config.providers.find(
-      (provider) => provider.instanceId === ProviderInstanceId.make("claudeAgent"),
+      (provider) => provider.instanceId === ProviderInstanceId.make("claude-agent-acp"),
     );
     expect(claude?.slashCommands).toEqual([
       { name: "help", description: "Show help" },
@@ -4061,19 +4163,6 @@ describe("kingsCodeAdapter", () => {
         version: "1.0.0",
         error: "Claude Code CLI 1.0.0 is below minimum 2.0.0",
       },
-      configuredAgents: [
-        {
-          id: "claude-code",
-          displayName: "Claude Code",
-          command: "claude",
-          args: [],
-          defaultModel: "claude-sonnet-4-5",
-          enabled: true,
-          provider: "claude_code",
-          env: [],
-        },
-        ...baseHealth.configuredAgents,
-      ],
     };
 
     const config = mapSystemToServerConfig(sampleSystemInfo(), nativeHealth, {
@@ -4081,21 +4170,22 @@ describe("kingsCodeAdapter", () => {
       worktreesDir: null,
       acpAgents: nativeHealth.configuredAgents,
     });
-    const nativeProvider = config.providers.find((p) => p.instanceId === "claude-code");
-    const acpProvider = config.providers.find((p) => p.instanceId === "claudeAgent");
+    // Native Claude Code is the default Claude slot, shown as "Claude" like T3 Code.
+    const nativeProvider = config.providers.find((p) => p.instanceId === "claudeAgent");
+    const acpProvider = config.providers.find((p) => p.instanceId === "claude-agent-acp");
     expect(nativeProvider).toMatchObject({
-      instanceId: "claude-code",
+      instanceId: "claudeAgent",
       driver: "claudeAgent",
-      displayName: "Claude Code",
+      displayName: "Claude",
       installed: true,
       status: "warning",
       message: "Claude Code CLI 1.0.0 is below minimum 2.0.0",
     });
-    expect(acpProvider?.instanceId).toBe("claudeAgent");
+    expect(acpProvider?.driver).toBe("claudeAgent");
 
     const updatedAgents = applyProviderInstanceMutationToAgents(nativeHealth.configuredAgents, {
       operation: "upsert",
-      instanceId: ProviderInstanceId.make("claude-code"),
+      instanceId: ProviderInstanceId.make("claudeAgent"),
       instance: {
         driver: ProviderDriverKind.make("claudeAgent"),
         displayName: "Claude Code Native",
@@ -6891,5 +6981,17 @@ describe("usage mapping", () => {
 
     const unavailableCalls = await runScenario({ hasUsableProvider: false });
     expect(unavailableCalls).toEqual([]);
+  });
+});
+
+describe("idleCompactionFieldOf", () => {
+  it("reads the daemon's idle compaction marker and ignores anything else", () => {
+    expect(idleCompactionFieldOf({ idleCompaction: "beforeCacheExpires" })).toEqual({
+      idleCompaction: "beforeCacheExpires",
+    });
+    expect(idleCompactionFieldOf({ idleCompaction: "later" })).toEqual({});
+    expect(idleCompactionFieldOf({ records: [] })).toEqual({});
+    expect(idleCompactionFieldOf(null)).toEqual({});
+    expect(idleCompactionFieldOf(undefined)).toEqual({});
   });
 });

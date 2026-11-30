@@ -72,6 +72,7 @@ async fn durable_events_keep_monotonic_seq_and_after_seq_replay() {
                     worktree_path: None,
                     start_from_origin: None,
                     initial_message: None,
+                    worktree_submodules: None,
                 },
                 "opencode",
             )
@@ -188,6 +189,7 @@ async fn idempotent_approval_and_startup_reconciliation() {
                     worktree_path: None,
                     start_from_origin: None,
                     initial_message: None,
+                    worktree_submodules: None,
                 },
                 "opencode",
             )
@@ -308,6 +310,7 @@ async fn thread_records_follow_the_latest_turn() {
                     worktree_path: None,
                     start_from_origin: None,
                     initial_message: None,
+                    worktree_submodules: None,
                 },
                 "opencode",
             )
@@ -464,13 +467,7 @@ async fn saved_settings_gain_missing_default_agents() {
         .collect();
     assert_eq!(
         ids,
-        vec![
-            "opencode",
-            "claude-code",
-            "claude-agent-acp",
-            "codex-acp",
-            "antigravity-acp"
-        ]
+        vec!["opencode", "claude-code", "codex-acp", "antigravity-acp"]
     );
     assert!(
         loaded
@@ -528,6 +525,7 @@ async fn update_thread_model_selection_updates_model_and_clears_session_on_agent
                     worktree_path: None,
                     start_from_origin: None,
                     initial_message: None,
+                    worktree_submodules: None,
                 },
                 "opencode",
             )
@@ -600,6 +598,7 @@ async fn blob_atomic_store_range_read_bind_and_delete() {
                     worktree_path: None,
                     start_from_origin: None,
                     initial_message: None,
+                    worktree_submodules: None,
                 },
                 "opencode",
             )
@@ -705,6 +704,7 @@ async fn append_durable_event_spills_large_tool_payloads_to_blobs() {
                     worktree_path: None,
                     start_from_origin: None,
                     initial_message: None,
+                    worktree_submodules: None,
                 },
                 "opencode",
             )
@@ -836,6 +836,7 @@ async fn delete_thread_and_remove_project_clean_up_blob_rows_and_files() {
                     worktree_path: None,
                     start_from_origin: None,
                     initial_message: None,
+                    worktree_submodules: None,
                 },
                 "opencode",
             )
@@ -860,6 +861,7 @@ async fn delete_thread_and_remove_project_clean_up_blob_rows_and_files() {
                     worktree_path: None,
                     start_from_origin: None,
                     initial_message: None,
+                    worktree_submodules: None,
                 },
                 "opencode",
             )
@@ -1015,6 +1017,7 @@ async fn allow_project_stores_a_rule_scoped_to_project_and_agent() {
                         worktree_path: None,
                         start_from_origin: None,
                         initial_message: None,
+                        worktree_submodules: None,
                     },
                     agent,
                 )
@@ -1125,6 +1128,7 @@ async fn queue_keeps_order_through_front_inserts_moves_edits_and_removals() {
                     worktree_path: None,
                     start_from_origin: None,
                     initial_message: None,
+                    worktree_submodules: None,
                 },
                 "opencode",
             )
@@ -1256,6 +1260,7 @@ async fn new_thread(store: &CoreStore, project_id: &str, agent_id: Option<&str>)
                     worktree_path: None,
                     start_from_origin: None,
                     initial_message: None,
+                    worktree_submodules: None,
                 },
                 "opencode",
             )
@@ -1738,6 +1743,7 @@ async fn project_trust_claude_settings_defaults_false_and_updates() {
                 name: None,
                 setup_script: None,
                 trust_claude_settings: Some(true),
+                ..Default::default()
             })
             .await,
         "update_project trust true",
@@ -1764,11 +1770,51 @@ async fn project_trust_claude_settings_defaults_false_and_updates() {
                 name: Some("Renamed".to_string()),
                 setup_script: None,
                 trust_claude_settings: None,
+                ..Default::default()
             })
             .await,
         "update_project name only",
     );
     assert_eq!(renamed.name, "Renamed");
+
+    // Icon, favicon and folders persist; folder edits merge into the stored list.
+    let decorated = ok_or_panic(
+        store
+            .update_project(ProjectUpdateParams {
+                project_id: project.id.clone(),
+                favicon_path: Some("public/favicon.svg".to_string()),
+                project_icon: Some(serde_json::json!({"kind": "emoji", "emoji": "🚀"})),
+                track_folders: Some(vec![kingscode_protocol::ProjectTrackedFolder {
+                    path: "/tmp/other".to_string(),
+                    name: "other".to_string(),
+                }]),
+                ..Default::default()
+            })
+            .await,
+        "update_project extras",
+    );
+    assert_eq!(
+        decorated.favicon_path.as_deref(),
+        Some("public/favicon.svg")
+    );
+    let reloaded = ok_or_panic(store.get_project(&project.id).await, "get_project extras");
+    assert_eq!(reloaded.tracked_folders.len(), 1);
+    assert_eq!(reloaded.project_icon, decorated.project_icon);
+    let cleared = ok_or_panic(
+        store
+            .update_project(ProjectUpdateParams {
+                project_id: project.id.clone(),
+                clear_favicon_path: Some(true),
+                clear_project_icon: Some(true),
+                untrack_folders: Some(vec!["/tmp/other".to_string()]),
+                ..Default::default()
+            })
+            .await,
+        "update_project clear extras",
+    );
+    assert_eq!(cleared.favicon_path, None);
+    assert_eq!(cleared.project_icon, None);
+    assert!(cleared.tracked_folders.is_empty());
     assert!(renamed.trust_claude_settings);
 }
 
@@ -1810,6 +1856,7 @@ async fn search_thread_messages_matches_snippets_filters_and_short_queries() {
                     worktree_path: None,
                     start_from_origin: None,
                     initial_message: None,
+                    worktree_submodules: None,
                 },
                 "opencode",
             )
@@ -1834,6 +1881,7 @@ async fn search_thread_messages_matches_snippets_filters_and_short_queries() {
                     worktree_path: None,
                     start_from_origin: None,
                     initial_message: None,
+                    worktree_submodules: None,
                 },
                 "opencode",
             )
@@ -1858,6 +1906,7 @@ async fn search_thread_messages_matches_snippets_filters_and_short_queries() {
                     worktree_path: None,
                     start_from_origin: None,
                     initial_message: None,
+                    worktree_submodules: None,
                 },
                 "opencode",
             )
@@ -2151,6 +2200,7 @@ async fn thread_runtime_mode_persists_through_create_set_and_reads() {
                     worktree_path: None,
                     start_from_origin: None,
                     initial_message: None,
+                    worktree_submodules: None,
                 },
                 "opencode",
             )
@@ -2177,6 +2227,7 @@ async fn thread_runtime_mode_persists_through_create_set_and_reads() {
                     worktree_path: None,
                     start_from_origin: None,
                     initial_message: None,
+                    worktree_submodules: None,
                 },
                 "opencode",
             )
@@ -2257,6 +2308,7 @@ async fn thread_interaction_mode_persists_through_create_set_and_reads() {
                     worktree_path: None,
                     start_from_origin: None,
                     initial_message: None,
+                    worktree_submodules: None,
                 },
                 "opencode",
             )
@@ -2283,6 +2335,7 @@ async fn thread_interaction_mode_persists_through_create_set_and_reads() {
                     worktree_path: None,
                     start_from_origin: None,
                     initial_message: None,
+                    worktree_submodules: None,
                 },
                 "opencode",
             )
@@ -2377,6 +2430,7 @@ async fn evaluate_approval_rules_enforces_runtime_mode_precedence() {
                     worktree_path: None,
                     start_from_origin: None,
                     initial_message: None,
+                    worktree_submodules: None,
                 },
                 "opencode",
             )
@@ -2661,6 +2715,7 @@ async fn fork_thread_copies_history_through_a_turn_with_its_blobs() {
                     worktree_path: None,
                     start_from_origin: None,
                     initial_message: None,
+                    worktree_submodules: None,
                 },
                 "opencode",
             )
@@ -2734,11 +2789,13 @@ async fn fork_thread_copies_history_through_a_turn_with_its_blobs() {
                 up_to_turn_id: Some(first_turn_id.clone()),
                 up_to_turn_index: None,
                 title: None,
+                side_chat: true,
             })
             .await,
         "fork_thread",
     );
     assert_eq!(forked.thread.id, "fork-1");
+    assert!(forked.thread.side_chat);
     assert_eq!(forked.thread.title, "Original (fork)");
     assert_eq!(forked.thread.model.as_deref(), Some("opus"));
     assert_eq!(forked.thread.runtime_mode, RuntimeMode::FullAccess);
@@ -2822,6 +2879,7 @@ async fn conversation_transcript_lists_user_and_assistant_messages_in_order() {
                     worktree_path: None,
                     start_from_origin: None,
                     initial_message: None,
+                    worktree_submodules: None,
                 },
                 "opencode",
             )
@@ -2909,6 +2967,7 @@ async fn update_thread_workspace_persists_branch_and_worktree() {
                     worktree_path: None,
                     start_from_origin: None,
                     initial_message: None,
+                    worktree_submodules: None,
                 },
                 "opencode",
             )

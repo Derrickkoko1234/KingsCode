@@ -12,8 +12,9 @@ use kingscode_core::{ApprovalResolution, CoreError, CoreStore, UserInputResoluti
 use kingscode_env::EnvResolver;
 use kingscode_protocol::{
     AcpAgentConfig, AcpAgentEnvVar, AgentConfigValue, AgentInstall, AgentInstallLatest, AgentLogin,
-    AgentProbe, ApprovalDecision, ApprovalStatus, AttachmentRef, DurableEvent, ProviderKind,
-    Thread, ThreadStatus, Turn, TurnFollowUpResult, TurnStatus, UserInputAction, UserInputStatus,
+    AgentProbe, AgentRegistryAgent, ApprovalDecision, ApprovalStatus, AttachmentRef, DurableEvent,
+    ProviderKind, Thread, ThreadStatus, Turn, TurnFollowUpResult, TurnStatus, UserInputAction,
+    UserInputStatus,
 };
 use parking_lot::Mutex;
 use tokio::sync::{RwLock, mpsc, oneshot, watch};
@@ -226,6 +227,30 @@ impl AgentManager {
         self.active_turns.load(Ordering::SeqCst)
     }
 
+    /// The skills `agent_id` can use: its user skill folders, plus `cwd`'s project folders.
+    ///
+    /// # Errors
+    /// Fails for an unknown or disabled agent.
+    pub async fn list_skills(
+        &self,
+        agent_id: &str,
+        cwd: Option<&std::path::Path>,
+    ) -> Result<Vec<kingscode_protocol::AgentSkill>, AgentError> {
+        let agent = match self.resolve_acp_agent(agent_id).await {
+            Ok(agent) => agent,
+            Err(err) => return Err(err),
+        };
+        let home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from);
+        let dirs =
+            crate::skills::skill_dirs(crate::skills::skill_family(&agent), home.as_deref(), cwd);
+        match tokio::task::spawn_blocking(move || crate::skills::scan_skills(&dirs)).await {
+            Ok(skills) => Ok(skills),
+            Err(_) => Ok(Vec::new()),
+        }
+    }
+
     async fn resolve_acp_agent(&self, agent_id: &str) -> Result<AcpAgentConfig, AgentError> {
         let settings = match self.store.get_settings().await {
             Ok(s) => s,
@@ -338,13 +363,14 @@ impl AgentManager {
         &self,
         agent_id: &str,
         model: Option<&str>,
+        config_values: &[AgentConfigValue],
         cwd: &std::path::Path,
         prompt: &str,
         style: &CommitStyle,
     ) -> Result<CommitMessage, AgentError> {
         let schema = commit_message_schema();
         let (display_name, reply) = match self
-            .run_text_generation(agent_id, model, cwd, prompt, &schema)
+            .run_text_generation(agent_id, model, config_values, cwd, prompt, &schema)
             .await
         {
             Ok(outcome) => outcome,
@@ -374,12 +400,13 @@ impl AgentManager {
         &self,
         agent_id: &str,
         model: Option<&str>,
+        config_values: &[AgentConfigValue],
         cwd: &std::path::Path,
         prompt: &str,
     ) -> Result<String, AgentError> {
         let schema = thread_title_schema();
         let (display_name, reply) = match self
-            .run_text_generation(agent_id, model, cwd, prompt, &schema)
+            .run_text_generation(agent_id, model, config_values, cwd, prompt, &schema)
             .await
         {
             Ok(outcome) => outcome,
@@ -398,10 +425,56 @@ impl AgentManager {
         }
     }
 
+    /// Asks `agent_id` for a worktree branch name (see
+    /// [`branch_name_prompt`](crate::text_generation::branch_name_prompt)), formatted for `mode`
+    /// with the static `prefix`.
+    ///
+    /// # Errors
+    /// Fails like [`Self::generate_thread_title`].
+    #[allow(clippy::too_many_arguments)]
+    pub async fn generate_branch_name(
+        &self,
+        agent_id: &str,
+        model: Option<&str>,
+        config_values: &[AgentConfigValue],
+        cwd: &std::path::Path,
+        prompt: &str,
+        mode: crate::text_generation::BranchNamingMode,
+        prefix: &str,
+    ) -> Result<String, AgentError> {
+        let schema = crate::text_generation::branch_name_schema();
+        let (display_name, reply) = match self
+            .run_text_generation(agent_id, model, config_values, cwd, prompt, &schema)
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(err) => return Err(err),
+        };
+        let generated = match reply {
+            Ok(TextGenerationReply::Json(value)) => {
+                crate::text_generation::branch_name_from_json(&value, mode, prefix)
+            }
+            Ok(TextGenerationReply::Text(text)) => {
+                crate::text_generation::branch_name_from_text(&text, mode, prefix)
+            }
+            Err(detail) => Err(detail),
+        };
+        match generated {
+            Ok(branch) => Ok(branch),
+            Err(detail) => Err(AgentError::TextGeneration(format!(
+                "{display_name} couldn't name the branch: {detail}"
+            ))),
+        }
+    }
+
+    /// `config_values` are the text generation model's options (effort and other traits): launch
+    /// flags for Claude Code, `session/set_config_option` for ACP agents. Values the agent does
+    /// not offer are skipped.
     async fn run_text_generation(
         &self,
         agent_id: &str,
         model: Option<&str>,
+        config_values: &[AgentConfigValue],
         cwd: &std::path::Path,
         prompt: &str,
         schema: &serde_json::Value,
@@ -418,8 +491,12 @@ impl AgentManager {
         let cancel = self.cancel_short_sessions.subscribe();
         let reply = match agent.provider {
             ProviderKind::ClaudeCode => {
+                let effort = config_values
+                    .iter()
+                    .find(|value| value.config_id == "effort")
+                    .map(|value| value.value.as_str());
                 match run_claude_json_until_cancelled(
-                    &agent, &env, cwd, model, prompt, schema, cancel,
+                    &agent, &env, cwd, model, effort, prompt, schema, cancel,
                 )
                 .await
                 {
@@ -434,6 +511,7 @@ impl AgentManager {
                     &self.store,
                     cwd,
                     model,
+                    config_values,
                     prompt,
                     cancel,
                 )
@@ -686,6 +764,32 @@ impl AgentManager {
         }
     }
 
+    /// Lists ACP registry agents KingsCode can install on this computer that match `query`
+    /// (at most `limit`). The registry is fetched at most once an hour.
+    ///
+    /// # Errors
+    /// Fails during shutdown or when the registry can't be fetched.
+    pub async fn registry_search(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<AgentRegistryAgent>, AgentError> {
+        // Held like a probe's, so shutdown stops the download and waits for it.
+        let _running = self.short_sessions.read().await;
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err(AgentError::ShuttingDown);
+        }
+        self.installs
+            .search(
+                query,
+                limit,
+                self.env_resolver.data_dir(),
+                self.env_resolver.current_env(),
+                self.cancel_short_sessions.subscribe(),
+            )
+            .await
+    }
+
     /// Stops a running install of `agent_id`'s command.
     pub async fn install_cancel(&self, agent_id: &str) -> Result<AgentInstall, AgentError> {
         match self.configured_agent(agent_id).await {
@@ -898,53 +1002,63 @@ impl AgentManager {
         });
         let checkpoint_hook = self.checkpoint_hook.get().cloned();
         let env = self.agent_env(&agent);
-        let handle = if is_claude {
-            let tx = spawn_claude_session_actor(
-                ClaudeLaunchConfig {
-                    thread_id: thread_id.to_string(),
-                    provider_agent_id: thread.provider_agent_id,
-                    existing_session_id: thread.provider_session_id,
-                    fork_session,
-                    model: thread.model,
-                    effort: None,
-                    cwd,
-                    command: agent.command,
-                    extra_args: agent.args,
-                    env,
-                    trust_claude_settings: project.trust_claude_settings,
-                },
-                self.store.clone(),
-                Arc::clone(&self.active_turns),
-                self.active_turns_hook.clone(),
-                Some(turn_ended_hook),
-                checkpoint_hook,
-            );
-            SessionHandle {
-                tx,
-                supports_mid_turn_input: true,
-            }
-        } else {
-            let tx = spawn_acp_session_actor(
-                AcpLaunchConfig {
-                    thread_id: thread_id.to_string(),
-                    provider_agent_id: thread.provider_agent_id,
-                    existing_session_id: thread.provider_session_id,
-                    cwd,
-                    command: agent.command,
-                    args: agent.args,
-                    env,
-                },
-                self.store.clone(),
-                Arc::clone(&self.active_turns),
-                self.active_turns_hook.clone(),
-                Some(turn_ended_hook),
-                checkpoint_hook,
-            );
-            SessionHandle {
-                tx,
-                supports_mid_turn_input: false,
-            }
-        };
+        let handle =
+            if is_claude {
+                let tx =
+                    spawn_claude_session_actor(
+                        ClaudeLaunchConfig {
+                            thread_id: thread_id.to_string(),
+                            provider_agent_id: thread.provider_agent_id,
+                            existing_session_id: thread.provider_session_id,
+                            fork_session,
+                            model: thread.model,
+                            effort: None,
+                            cwd,
+                            command: agent.command,
+                            // A project's tracked folders (Settings → Projects → Repositories) are
+                            // readable and writable for the session, like its own folder.
+                            extra_args: agent
+                                .args
+                                .into_iter()
+                                .chain(project.tracked_folders.iter().flat_map(|folder| {
+                                    ["--add-dir".to_string(), folder.path.clone()]
+                                }))
+                                .collect(),
+                            env,
+                            trust_claude_settings: project.trust_claude_settings,
+                        },
+                        self.store.clone(),
+                        Arc::clone(&self.active_turns),
+                        self.active_turns_hook.clone(),
+                        Some(turn_ended_hook),
+                        checkpoint_hook,
+                    );
+                SessionHandle {
+                    tx,
+                    supports_mid_turn_input: true,
+                }
+            } else {
+                let tx = spawn_acp_session_actor(
+                    AcpLaunchConfig {
+                        thread_id: thread_id.to_string(),
+                        provider_agent_id: thread.provider_agent_id,
+                        existing_session_id: thread.provider_session_id,
+                        cwd,
+                        command: agent.command,
+                        args: agent.args,
+                        env,
+                    },
+                    self.store.clone(),
+                    Arc::clone(&self.active_turns),
+                    self.active_turns_hook.clone(),
+                    Some(turn_ended_hook),
+                    checkpoint_hook,
+                );
+                SessionHandle {
+                    tx,
+                    supports_mid_turn_input: false,
+                }
+            };
         let tx = handle.tx.clone();
         {
             let mut guard = self.sessions.lock();

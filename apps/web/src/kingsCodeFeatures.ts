@@ -49,8 +49,11 @@ export const KINGSCODE_SUPPORTS: Readonly<
   git: true,
   /** Worktree threads, worktree settings, and the storage cleanup that removes them. */
   worktrees: true,
-  /** Pull requests, issues and their trackers, and source control hosts (publish, clone). */
-  pullRequests: false,
+  /**
+   * Pull requests and issues through the GitHub CLI (`gh`), for GitHub projects. Other hosts and
+   * issue trackers such as Linear stay unavailable, as do pull request review guides.
+   */
+  pullRequests: true,
   /**
    * Checking out a pull request into a thread (the branch picker's "Checkout PR" and its dialog),
    * backed by `git.resolve_pull_request` and `git.prepare_pull_request_thread`. Independent of
@@ -85,7 +88,7 @@ export const KINGSCODE_SUPPORTS: Readonly<
   /** Text generation model picker, automatic thread titles, and thread title instructions. */
   textGeneration: true,
   /** Effort/traits for the text generation model; the daemon's one-shot generation takes only agent + model. */
-  textGenerationOptions: false,
+  textGenerationOptions: true,
   /** Custom OpenAI/Anthropic text generator endpoints in Settings → Providers (needs `server.listTextGeneratorModels`). */
   customTextGenerators: false,
   /** Turn vs paragraph response streaming mode (not implemented in daemon). */
@@ -93,33 +96,33 @@ export const KINGSCODE_SUPPORTS: Readonly<
   /** T3 Server trace diagnostics, host resource telemetry, and OTLP export; EnvironmentHealthPanel remains visible. */
   advancedDiagnostics: false,
   /** ACP Registry search, manual registry entries, and the registry "ACP source" in Add provider (the daemon only runs local ACP commands). */
-  acpRegistry: false,
+  acpRegistry: true,
   /** "Continue with ChatGPT" managed Codex sign-in in Add provider (needs managed setup RPCs and `providerInstanceMutation`). */
-  managedChatGpt: false,
-  /** Composer `$` and `/skill:` skills and "Skills in slash menu" (the daemon reports no skills). */
-  skills: false,
+  managedChatGpt: true,
+  /** Composer `$` and `/skill:` skills and "Skills in slash menu", from `agent.list_skills` (SKILL.md folders). */
+  skills: true,
   /** Antigravity "Subagent work", MCP sign-in and app frames, merge back and stop subagent, failed workspace-prep Retry, and secret, feedback and link request cards (the daemon emits nothing for them and rejects their commands). */
   nativeAgentExtras: false,
   /** Project actions that run or stop when a thread settles (nothing in the client or daemon runs them). */
-  settleActions: false,
+  settleActions: true,
   /** The project icon row and automatic project favicons in Settings → Projects. */
-  projectIcons: false,
+  projectIcons: true,
   /** The Repositories section in Settings → Projects (tracked folders and scanned checkouts). */
-  projectRepositories: false,
+  projectRepositories: true,
   /** Sidebar project grouping in Settings → General. */
-  projectGrouping: false,
+  projectGrouping: true,
   /** Branch naming mode, prefix and instructions in Settings → Worktrees (the daemon names branches itself). */
-  branchNaming: false,
+  branchNaming: true,
   /** Worktree submodule handling in Settings → Worktrees (the daemon never initializes submodules). */
-  worktreeSubmodules: false,
+  worktreeSubmodules: true,
   /** Worktree cleanup rules, storage cleanup and artifact retention in Settings → Maintenance and Worktrees. */
-  worktreeCleanup: false,
+  worktreeCleanup: true,
   /** Keep awake, continue threads after restarts, background activity intervals and policies in Maintenance, plus the provider health interval. */
-  backgroundActivity: false,
+  backgroundActivity: true,
   /** Settling sidebar threads after a number of idle days (the adapter's hourly sweep sends `auto_settle`). */
   autoSettleInactiveThreads: true,
   /** Opening subagents and side chats in the side panel or main view (the daemon has no side chats). */
-  sideChats: false,
+  sideChats: true,
   /** HTML preview width in Settings → Appearance (nothing produces HTML previews). */
   htmlPreviewWidth: false,
 };
@@ -133,6 +136,14 @@ export const KINGSCODE_SUPPORTED_PROVIDER_DRIVERS: ReadonlySet<string> = new Set
   "codex",
   "opencode",
   "antigravity",
+  // ACP entrypoints from the ACP registry (`cursor-agent acp`, `grok agent stdio`, `kiro-cli acp`,
+  // `muse acp` with MUSE_EXPERIMENTAL_ACP, `pi-acp`) and T3 Code's fx driver (`fx acp`).
+  "cursor",
+  "grok",
+  "kiro",
+  "muse",
+  "pi",
+  "fx",
 ]);
 
 /**
@@ -143,9 +154,8 @@ export const KINGSCODE_SUPPORTED_PROVIDER_DRIVERS: ReadonlySet<string> = new Set
 export const KINGSCODE_UNSUPPORTED_PROVIDER_SETTINGS: ReadonlySet<string> = new Set([
   // Separate auth.json per account on a shared CODEX_HOME.
   "codex.shadowHomePath",
-  // T3 Code's own compaction scheduling.
+  // Claude Code's auto-compact window is set by T3 Code's server when it launches Claude.
   "claudeAgent.autoCompactWindow",
-  "claudeAgent.idleCompaction",
   // KingsCode runs `opencode acp`, not an OpenCode server.
   "opencode.serverUrl",
   "opencode.serverPassword",

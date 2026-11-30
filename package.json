@@ -10,6 +10,7 @@
     "tauri:dev": "pnpm --dir apps/desktop exec tauri dev",
     "tauri:build": "pnpm --dir apps/desktop exec tauri build",
     "protocol:generate": "cargo run -p kingscode-protocol --bin export_ts",
+    "licenses:rust": "node scripts/generate-rust-licenses.mjs",
     "protocol:check": "cargo test -p kingscode-protocol --test ts_drift",
     "check:rust": "cargo clippy --workspace --all-targets -- -D warnings",
     "test:rust": "cargo test --workspace",

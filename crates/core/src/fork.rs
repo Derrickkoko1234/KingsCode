@@ -28,6 +28,8 @@ pub struct ForkThreadRequest {
     /// Copy every turn at or before this index (a checkpoint position).
     pub up_to_turn_index: Option<i64>,
     pub title: Option<String>,
+    /// Marks the fork as a side chat of the source.
+    pub side_chat: bool,
 }
 
 /// A thread `fork_thread` created, with what its agent needs to continue the conversation.
@@ -102,6 +104,7 @@ impl CoreStore {
                     worktree_path: source.worktree_path.clone(),
                     start_from_origin: None,
                     initial_message: None,
+                    worktree_submodules: None,
                 },
                 &source.provider_agent_id,
             )
@@ -132,10 +135,12 @@ impl CoreStore {
         };
 
         if let Err(err) = sqlx::query(
-            "UPDATE threads SET forked_from_thread_id = ?, forked_from_turn_id = ? WHERE id = ?",
+            "UPDATE threads SET forked_from_thread_id = ?, forked_from_turn_id = ?, side_chat = ? \
+             WHERE id = ?",
         )
         .bind(&source.id)
         .bind(&last_copied_turn_id)
+        .bind(i64::from(request.side_chat))
         .bind(&created.id)
         .execute(self.db().writer())
         .await
@@ -163,6 +168,19 @@ impl CoreStore {
     /// # Errors
     /// Database errors.
     pub async fn conversation_transcript(&self, thread_id: &str) -> Result<String, CoreError> {
+        self.conversation_transcript_since(thread_id, None).await
+    }
+
+    /// [`Self::conversation_transcript`] limited to turns that started at or after `since_ms`,
+    /// such as a side chat's own turns (its copied turns keep their original start times).
+    ///
+    /// # Errors
+    /// Database errors.
+    pub async fn conversation_transcript_since(
+        &self,
+        thread_id: &str,
+        since_ms: Option<i64>,
+    ) -> Result<String, CoreError> {
         let turns = match self.list_turns(thread_id).await {
             Ok(turns) => turns,
             Err(err) => return Err(err),
@@ -170,6 +188,7 @@ impl CoreStore {
         let kept: std::collections::HashSet<String> = turns
             .into_iter()
             .filter(|turn| turn.status != TurnStatus::Superseded)
+            .filter(|turn| since_ms.is_none_or(|since| turn.started_at_ms >= since))
             .map(|turn| turn.id)
             .collect();
         let rows = match sqlx::query(

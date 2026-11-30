@@ -3,6 +3,7 @@ import type { InteractionMode } from "./InteractionMode";
 import type { PendingRequestKind } from "./PendingRequestKind";
 import type { ProviderKind } from "./ProviderKind";
 import type { RuntimeMode } from "./RuntimeMode";
+import type { ThreadLinks } from "./ThreadLinks";
 import type { ThreadOrganization } from "./ThreadOrganization";
 import type { ThreadStatus } from "./ThreadStatus";
 import type { TurnStatus } from "./TurnStatus";
@@ -30,8 +31,18 @@ forkedFromThreadId?: string,
  */
 forkedFromTurnId?: string, 
 /**
+ * A side chat: a fork opened beside its source, shown in the source's view rather than in
+ * thread lists.
+ */
+sideChat: boolean, 
+/**
  * How the user filed the thread in the sidebar; all `None` until they pin, settle or
  * snooze it.
  * Boxed to keep `Thread` (and every event that carries one) small.
  */
-organization?: ThreadOrganization, };
+organization?: ThreadOrganization, 
+/**
+ * Pull requests and issues linked to the thread; `None` until one is linked.
+ * Boxed for the same reason as `organization`.
+ */
+links?: ThreadLinks, };

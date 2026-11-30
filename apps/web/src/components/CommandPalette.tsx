@@ -302,10 +302,6 @@ import { threadRecentUse } from "@t3tools/shared/paletteSearch";
 import { SharedTooltipTrigger } from "./ui/shared-tooltip";
 import { KINGSCODE_SUPPORTS } from "../kingsCodeFeatures";
 
-// KingsCode projects no provider sessions into threads, so "stop session" has nothing to stop and
-// the command would only claim success. Turn this on once the adapter reports sessions.
-const AGENT_SESSION_RESTART_SUPPORTED = false;
-
 const EMPTY_BROWSE_ENTRIES: FilesystemBrowseResult["entries"] = [];
 const ADD_PROJECT_ENTRY_GROUP = "add-project";
 const NEW_THREAD_IN_GROUP = "projects";
@@ -1597,7 +1593,7 @@ function OpenCommandPaletteDialog(props: {
     });
   }
 
-  if (AGENT_SESSION_RESTART_SUPPORTED && activeThread !== null) {
+  if (activeThread !== null) {
     const thread = activeThread;
     actionItems.push({
       kind: "action",

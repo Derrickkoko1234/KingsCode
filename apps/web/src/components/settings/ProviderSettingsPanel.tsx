@@ -137,6 +137,7 @@ import {
 } from "./ProviderSettingsPanel.logic";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import { KINGSCODE_SUPPORTS } from "../../kingsCodeFeatures";
+import { isUntouchedDaemonDefaultInstance } from "../../client/kingsCodeAdapter";
 
 function providerInstanceName(instance: ProviderInstanceConfig): string {
   return (
@@ -772,7 +773,10 @@ export function EnvironmentProviderSettings({
     const driver = providerSettings.provider;
     const defaultInstanceId = defaultInstanceIdForDriver(driver);
     const explicitInstance = settings.providerInstances?.[defaultInstanceId];
-    const isDirty = explicitInstance !== undefined;
+    // The daemon always keeps its default agents, so an untouched one counts as unconfigured.
+    const isDirty =
+      explicitInstance !== undefined &&
+      !isUntouchedDaemonDefaultInstance(defaultInstanceId, explicitInstance);
     const hasDefaultSlot = providerSettings.hasDefaultInstance || explicitInstance !== undefined;
     if (
       hasDefaultSlot &&

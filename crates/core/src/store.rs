@@ -12,10 +12,10 @@ use kingscode_protocol::{
     AcpAgentConfig, AppSettings, ApprovalDecision, ApprovalRuleCandidate, ApprovalRuleDecision,
     ApprovalRuleRecord, ApprovalRulesUpsertParams, ApprovalStatus, CheckpointFileSummary,
     DurableEvent, EphemeralDelta, InteractionMode, PendingApproval, PendingRequestKind,
-    PendingUserInput, Project, ProjectAddParams, ProjectUpdateParams, ProviderKind, RuntimeMode,
-    Thread, ThreadCreateParams, ThreadEventRecord, ThreadSearchMatch, ThreadSearchMessagesParams,
-    ThreadSearchMessagesResult, ThreadStatus, ThreadSubscribeResult, ThreadToolOutputResult, Turn,
-    TurnStatus, UserInputAction, UserInputStatus, WorkspaceMode,
+    PendingUserInput, Project, ProjectAddParams, ProjectTrackedFolder, ProjectUpdateParams,
+    ProviderKind, RuntimeMode, Thread, ThreadCreateParams, ThreadEventRecord, ThreadSearchMatch,
+    ThreadSearchMessagesParams, ThreadSearchMessagesResult, ThreadStatus, ThreadSubscribeResult,
+    ThreadToolOutputResult, Turn, TurnStatus, UserInputAction, UserInputStatus, WorkspaceMode,
 };
 use sqlx::{Row, sqlite::SqliteRow};
 use tokio::process::Command;
@@ -32,7 +32,8 @@ use crate::rules::{
 
 /// Columns `row_to_project` reads, in `SELECT` order.
 const PROJECT_COLUMNS: &str = "id, name, root_path, default_branch, setup_script, \
-                               trust_claude_settings, created_at_ms, updated_at_ms";
+                               trust_claude_settings, created_at_ms, updated_at_ms, \
+                               favicon_path, project_icon_json, tracked_folders_json";
 
 /// Columns `row_to_turn` reads, in `SELECT` order.
 const TURN_COLUMNS: &str = "id, thread_id, turn_index, status, head_sha, pre_turn_commit_sha, \
@@ -373,6 +374,31 @@ fn parse_pending_request_kind(
     }
 }
 
+/// Applies a project's folder edits: `track` adds or renames by path, `untrack` removes by path.
+/// Applied to the stored list so two clients' edits do not undo each other. Capped at 128.
+pub fn apply_tracked_folder_changes(
+    mut folders: Vec<ProjectTrackedFolder>,
+    track: Option<Vec<ProjectTrackedFolder>>,
+    untrack: Option<Vec<String>>,
+) -> Vec<ProjectTrackedFolder> {
+    if let Some(paths) = untrack {
+        folders.retain(|folder| !paths.iter().any(|path| path == &folder.path));
+    }
+    for added in track.into_iter().flatten() {
+        let path = added.path.trim().to_string();
+        let name = added.name.trim().to_string();
+        if path.is_empty() || name.is_empty() {
+            continue;
+        }
+        match folders.iter_mut().find(|folder| folder.path == path) {
+            Some(existing) => existing.name = name,
+            None => folders.push(ProjectTrackedFolder { path, name }),
+        }
+    }
+    folders.truncate(128);
+    folders
+}
+
 fn row_to_project(row: &SqliteRow) -> Result<Project, CoreError> {
     let trust_claude_settings = match row_i64(row, "trust_claude_settings") {
         Ok(v) => v != 0,
@@ -408,6 +434,23 @@ fn row_to_project(row: &SqliteRow) -> Result<Project, CoreError> {
             Ok(v) => v,
             Err(e) => return Err(e),
         },
+        favicon_path: match row_opt_str(row, "favicon_path") {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        },
+        project_icon: match row_opt_str(row, "project_icon_json") {
+            Ok(Some(raw)) => serde_json::from_str(&raw).ok(),
+            Ok(None) => None,
+            Err(e) => return Err(e),
+        },
+        tracked_folders: match row_opt_str(row, "tracked_folders_json") {
+            Ok(Some(raw)) => match serde_json::from_str(&raw) {
+                Ok(folders) => folders,
+                Err(_) => Vec::new(),
+            },
+            Ok(None) => Vec::new(),
+            Err(e) => return Err(e),
+        },
     })
 }
 
@@ -418,9 +461,10 @@ macro_rules! select_threads {
         concat!(
             "SELECT t.id, t.project_id, t.title, t.provider, t.provider_agent_id, t.model, \
              t.provider_session_id, t.workspace_mode, t.runtime_mode, t.interaction_mode, t.branch, t.base_ref, t.worktree_path, \
-             t.forked_from_thread_id, t.forked_from_turn_id, \
+             t.forked_from_thread_id, t.forked_from_turn_id, t.side_chat, \
              t.pinned_at_ms, t.pin_order_key, t.active_order_key, t.settled_override, t.settled_at_ms, \
-             t.unsettled_at_ms, t.snoozed_until_ms, t.snoozed_at_ms, t.auto_settle_disabled_at_ms, t.status, t.archived, t.last_seq, t.created_at_ms, t.updated_at_ms, \
+             t.unsettled_at_ms, t.snoozed_until_ms, t.snoozed_at_ms, t.auto_settle_disabled_at_ms, \
+             t.pull_requests_json, t.issues_json, t.status, t.archived, t.last_seq, t.created_at_ms, t.updated_at_ms, \
              turn.id AS latest_turn_id, turn.status AS latest_turn_status, \
              turn.started_at_ms AS latest_turn_started_at_ms, \
              turn.finished_at_ms AS latest_turn_finished_at_ms, \
@@ -572,7 +616,15 @@ fn row_to_thread(row: &SqliteRow) -> Result<Thread, CoreError> {
             Ok(v) => v,
             Err(e) => return Err(e),
         },
+        side_chat: match row_i64(row, "side_chat") {
+            Ok(v) => v != 0,
+            Err(e) => return Err(e),
+        },
         organization: match crate::organize::row_to_thread_organization(row) {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        },
+        links: match crate::thread_links::row_to_thread_links(row) {
             Ok(v) => v,
             Err(e) => return Err(e),
         },
@@ -1114,6 +1166,9 @@ impl CoreStore {
             trust_claude_settings: false,
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
+            favicon_path: None,
+            project_icon: None,
+            tracked_folders: Vec::new(),
         };
         self.bus.publish_global(DurableEvent::ProjectUpdated {
             project: project.clone(),
@@ -1144,14 +1199,51 @@ impl CoreStore {
             Some(v) => v,
             None => existing.trust_claude_settings,
         };
+        let next_favicon_path = if params.clear_favicon_path == Some(true) {
+            None
+        } else {
+            match params.favicon_path.map(|path| path.trim().to_string()) {
+                Some(path) if !path.is_empty() => Some(path),
+                _ => existing.favicon_path,
+            }
+        };
+        let next_project_icon = if params.clear_project_icon == Some(true) {
+            None
+        } else {
+            match params.project_icon {
+                Some(icon) => Some(icon),
+                None => existing.project_icon,
+            }
+        };
+        let next_tracked_folders = apply_tracked_folder_changes(
+            match params.tracked_folders {
+                Some(folders) => folders,
+                None => existing.tracked_folders,
+            },
+            params.track_folders,
+            params.untrack_folders,
+        );
+        let project_icon_json = next_project_icon.as_ref().map(|icon| icon.to_string());
+        let tracked_folders_json = if next_tracked_folders.is_empty() {
+            None
+        } else {
+            match serde_json::to_string(&next_tracked_folders) {
+                Ok(json) => Some(json),
+                Err(err) => return Err(CoreError::Serialization(err.to_string())),
+            }
+        };
         let now_ms = now_epoch_ms();
 
         if let Err(err) = sqlx::query(
-            "UPDATE projects SET name = ?, setup_script = ?, trust_claude_settings = ?, updated_at_ms = ? WHERE id = ?",
+            "UPDATE projects SET name = ?, setup_script = ?, trust_claude_settings = ?, favicon_path = ?, \
+             project_icon_json = ?, tracked_folders_json = ?, updated_at_ms = ? WHERE id = ?",
         )
         .bind(&next_name)
         .bind(&next_setup_script)
         .bind(i64::from(next_trust_claude_settings))
+        .bind(&next_favicon_path)
+        .bind(&project_icon_json)
+        .bind(&tracked_folders_json)
         .bind(now_ms)
         .bind(&existing.id)
         .execute(self.db.writer())
@@ -1169,6 +1261,9 @@ impl CoreStore {
             trust_claude_settings: next_trust_claude_settings,
             created_at_ms: existing.created_at_ms,
             updated_at_ms: now_ms,
+            favicon_path: next_favicon_path,
+            project_icon: next_project_icon,
+            tracked_folders: next_tracked_folders,
         };
         self.bus.publish_global(DurableEvent::ProjectUpdated {
             project: updated.clone(),
@@ -1274,6 +1369,9 @@ impl CoreStore {
             trust_claude_settings: false,
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
+            favicon_path: None,
+            project_icon: None,
+            tracked_folders: Vec::new(),
         };
         self.bus.publish_global(DurableEvent::ProjectUpdated {
             project: project.clone(),
@@ -1828,7 +1926,9 @@ impl CoreStore {
             pending_request_kind: None,
             forked_from_thread_id: None,
             forked_from_turn_id: None,
+            side_chat: false,
             organization: None,
+            links: None,
         };
 
         self.bus.publish_global(DurableEvent::ThreadUpdated {
@@ -4008,6 +4108,63 @@ impl CoreStore {
             return Err(db_err("set_settings", err));
         }
         Ok(settings.clone())
+    }
+
+    /// Reads a daemon-internal JSON value from the settings table, `None` when unset.
+    pub async fn get_setting_value(
+        &self,
+        key: &str,
+    ) -> Result<Option<serde_json::Value>, CoreError> {
+        let row_opt = match sqlx::query("SELECT value_json FROM settings WHERE key = ?")
+            .bind(key)
+            .fetch_optional(self.db.reader())
+            .await
+        {
+            Ok(row) => row,
+            Err(err) => return Err(db_err("get_setting_value", err)),
+        };
+        let Some(row) = row_opt else {
+            return Ok(None);
+        };
+        let raw = match row_str(&row, "value_json") {
+            Ok(val) => val,
+            Err(err) => return Err(err),
+        };
+        match serde_json::from_str::<serde_json::Value>(&raw) {
+            Ok(value) => Ok(Some(value)),
+            Err(err) => Err(CoreError::Serialization(format!("decode {key}: {err}"))),
+        }
+    }
+
+    /// Writes (or with `None`, removes) a daemon-internal JSON value in the settings table.
+    pub async fn set_setting_value(
+        &self,
+        key: &str,
+        value: Option<&serde_json::Value>,
+    ) -> Result<(), CoreError> {
+        let result = match value {
+            Some(value) => {
+                sqlx::query(
+                    "INSERT INTO settings (key, value_json, updated_at_ms) VALUES (?, ?, ?) \
+                     ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at_ms = excluded.updated_at_ms",
+                )
+                .bind(key)
+                .bind(value.to_string())
+                .bind(now_epoch_ms())
+                .execute(self.db.writer())
+                .await
+            }
+            None => {
+                sqlx::query("DELETE FROM settings WHERE key = ?")
+                    .bind(key)
+                    .execute(self.db.writer())
+                    .await
+            }
+        };
+        match result {
+            Ok(_) => Ok(()),
+            Err(err) => Err(db_err("set_setting_value", err)),
+        }
     }
 
     /// Loads the UI's non-provider server settings blob, or `None` before the first save.

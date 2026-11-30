@@ -1,7 +1,10 @@
 mod app_nap;
 mod editor;
 mod local_fs;
+mod native_io;
 mod navigation;
+mod notifications;
+mod update_channel;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -21,8 +24,43 @@ use tauri_plugin_updater::UpdaterExt;
 #[cfg(target_os = "macos")]
 use tauri::{
     TitleBarStyle,
-    menu::{Menu, MenuBuilder, PredefinedMenuItem, SubmenuBuilder},
+    menu::{Menu, MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder},
 };
+
+/// Menu item id for Quit. The webview decides (Settings → General → Quit shortcut behavior)
+/// whether a press quits, and calls `quit_app` when it does.
+#[cfg(target_os = "macos")]
+const QUIT_MENU_ID: &str = "kingscode.quit";
+/// Menu items whose id starts with this are forwarded to the webview's `onMenuAction`.
+#[cfg(target_os = "macos")]
+const MENU_ACTION_PREFIX: &str = "menu-action:";
+#[cfg(target_os = "macos")]
+/// Event the webview listens to for Quit presses.
+const QUIT_REQUESTED_EVENT: &str = "kingscode://quit-requested";
+#[cfg(target_os = "macos")]
+/// Event carrying a menu action id to the webview.
+const MENU_ACTION_EVENT: &str = "kingscode://menu-action";
+#[cfg(target_os = "macos")]
+/// Presses within this window that the webview ignored (it hung) quit directly.
+const QUIT_FALLBACK_WINDOW: Duration = Duration::from_secs(3);
+#[cfg(target_os = "macos")]
+const QUIT_FALLBACK_PRESSES: usize = 3;
+
+#[cfg(target_os = "macos")]
+/// Recent Quit presses, for the hung-webview fallback.
+#[derive(Default)]
+struct QuitPresses(parking_lot::Mutex<Vec<std::time::Instant>>);
+
+#[cfg(target_os = "macos")]
+impl QuitPresses {
+    /// Records a press; true when enough recent presses went unanswered to quit natively.
+    fn record(&self, now: std::time::Instant) -> bool {
+        let mut presses = self.0.lock();
+        presses.retain(|at| now.duration_since(*at) <= QUIT_FALLBACK_WINDOW);
+        presses.push(now);
+        presses.len() >= QUIT_FALLBACK_PRESSES
+    }
+}
 
 struct DesktopDaemonState {
     daemon: Arc<DaemonHandle>,
@@ -40,6 +78,12 @@ pub struct AppInfo {
     pub version: &'static str,
     pub platform: &'static str,
     pub debug: bool,
+}
+
+/// Quits through `RunEvent::ExitRequested`, which shuts the daemon down first.
+#[tauri::command]
+fn quit_app(app: tauri::AppHandle) {
+    app.exit(0);
 }
 
 #[tauri::command]
@@ -230,6 +274,11 @@ fn open_in_editor(
             roots.push(PathBuf::from(worktree_path));
         }
     }
+    // Settings → Keybindings opens the daemon's keybindings.json, outside any workspace. Only
+    // that one file is allowed, not the rest of the data folder.
+    roots.push(kingscode_daemon::keybindings_file::keybindings_path(
+        &state.daemon.state().data_dir,
+    ));
 
     editor::open_in_editor(editor_id, Path::new(&path), &roots)
 }
@@ -385,6 +434,10 @@ struct DesktopUpdateActionResult {
 
 struct DesktopUpdaterState {
     configured: bool,
+    /// Directory holding the saved update track.
+    config_dir: PathBuf,
+    /// The saved track and its guarded-switch minimum version.
+    settings: parking_lot::Mutex<update_channel::ChannelSettings>,
     state: parking_lot::Mutex<DesktopUpdateState>,
     pending_update: parking_lot::Mutex<Option<tauri_plugin_updater::Update>>,
     operation_lock: tokio::sync::Mutex<()>,
@@ -497,6 +550,119 @@ fn get_desktop_update_state(updater: tauri::State<'_, DesktopUpdaterState>) -> D
     updater.state.lock().clone()
 }
 
+/// Builds an updater reading the saved track's feed and applying its version rule. The error
+/// carries a message and whether retrying could help (a missing feed cannot be fixed by retrying).
+fn build_channel_updater(
+    app: &tauri::AppHandle,
+    updater_state: &DesktopUpdaterState,
+) -> Result<tauri_plugin_updater::Updater, (String, bool)> {
+    let settings = updater_state.settings.lock().clone();
+    let config_endpoints: Vec<String> = match app
+        .config()
+        .plugins
+        .0
+        .get("updater")
+        .and_then(|cfg| cfg.get("endpoints"))
+        .and_then(Value::as_array)
+    {
+        Some(list) => list
+            .iter()
+            .filter_map(|value| value.as_str().map(str::to_string))
+            .collect(),
+        None => Vec::new(),
+    };
+    let endpoints = update_channel::endpoints_for(settings.channel, &config_endpoints);
+    if endpoints.is_empty() {
+        return Err((
+            update_channel::missing_endpoint_message(settings.channel),
+            false,
+        ));
+    }
+    let minimum = match settings
+        .minimum_version
+        .as_deref()
+        .map(semver::Version::parse)
+    {
+        Some(Ok(version)) => Some(version),
+        _ => None,
+    };
+    let selected = settings.channel;
+    let builder = match app.updater_builder().endpoints(endpoints) {
+        Ok(builder) => builder,
+        Err(err) => return Err((err.to_string(), false)),
+    };
+    match builder
+        .version_comparator(move |current, release| {
+            update_channel::accepts_release(&current, &release.version, selected, minimum.as_ref())
+        })
+        .build()
+    {
+        Ok(updater) => Ok(updater),
+        Err(err) => Err((err.to_string(), true)),
+    }
+}
+
+/// Saves the update track and, when a guarded switch gives a minimum version, re-checks that
+/// track's feed so the web can offer the matching build right away.
+#[tauri::command]
+async fn set_desktop_update_channel(
+    app: tauri::AppHandle,
+    channel: String,
+    minimum_version: Option<String>,
+) -> Result<DesktopUpdateState, String> {
+    let Some(channel) = update_channel::UpdateChannel::parse(&channel) else {
+        return Err(format!("Unknown update track: {channel}"));
+    };
+    let minimum_version = minimum_version.filter(|version| !version.trim().is_empty());
+    if let Some(version) = &minimum_version
+        && semver::Version::parse(version).is_err()
+    {
+        return Err(format!("Invalid minimum version: {version}"));
+    }
+    let wanted = update_channel::ChannelSettings {
+        channel,
+        minimum_version,
+    };
+    let updater_state = app.state::<DesktopUpdaterState>();
+    {
+        let _guard = updater_state.operation_lock.lock().await;
+        let changed = *updater_state.settings.lock() != wanted;
+        if changed {
+            if let Err(error) = update_channel::save_settings(&updater_state.config_dir, &wanted) {
+                return Err(error);
+            }
+            *updater_state.settings.lock() = wanted.clone();
+            *updater_state.pending_update.lock() = None;
+            let snapshot = {
+                let mut guard = updater_state.state.lock();
+                guard.channel = channel.as_str();
+                // An installed-and-waiting build stays; everything else belonged to the old feed.
+                if guard.status != "downloaded" && guard.status != "downloading" {
+                    guard.status = if updater_state.configured {
+                        "idle"
+                    } else {
+                        "disabled"
+                    };
+                    guard.available_version = None;
+                    guard.release_notes = Vec::new();
+                    guard.omitted_release_count = 0;
+                    guard.download_percent = None;
+                    guard.message = None;
+                    guard.error_context = None;
+                    guard.can_retry = false;
+                }
+                guard.clone()
+            };
+            emit_update_state(&app, &snapshot);
+        }
+    }
+    if updater_state.configured && wanted.minimum_version.is_some() {
+        return Ok(check_desktop_update(app.clone()).await.state);
+    }
+    let snapshot = updater_state.state.lock().clone();
+    Ok(snapshot)
+}
+
 async fn check_desktop_update(app: tauri::AppHandle) -> DesktopUpdateCheckResult {
     let updater_state = app.state::<DesktopUpdaterState>();
     let _guard = updater_state.operation_lock.lock().await;
@@ -523,16 +689,16 @@ async fn check_desktop_update(app: tauri::AppHandle) -> DesktopUpdateCheckResult
     };
     emit_update_state(&app, &checking_snapshot);
 
-    let updater = match app.updater() {
+    let updater = match build_channel_updater(&app, &updater_state) {
         Ok(instance) => instance,
-        Err(err) => {
+        Err((message, can_retry)) => {
             let snapshot = {
                 let mut guard = updater_state.state.lock();
                 guard.status = "error";
                 guard.checked_at = Some(now_iso8601_utc());
-                guard.message = Some(err.to_string());
+                guard.message = Some(message);
                 guard.error_context = Some("check");
-                guard.can_retry = true;
+                guard.can_retry = can_retry;
                 guard.clone()
             };
             emit_update_state(&app, &snapshot);
@@ -806,13 +972,27 @@ fn build_macos_menu(app: &tauri::AppHandle) -> Result<Menu<tauri::Wry>, tauri::E
         Ok(item) => item,
         Err(err) => return Err(err),
     };
-    let quit = match PredefinedMenuItem::quit(app, None) {
+    // A custom item instead of the predefined Quit, which terminates without asking the webview.
+    let quit = match MenuItemBuilder::with_id(QUIT_MENU_ID, "Quit KingsCode")
+        .accelerator("CmdOrCtrl+Q")
+        .build(app)
+    {
         Ok(item) => item,
         Err(err) => return Err(err),
     };
+    // No accelerators: the webview owns its (user-configurable) keybindings.
+    let settings =
+        match MenuItemBuilder::with_id(format!("{MENU_ACTION_PREFIX}open-settings"), "Settings…")
+            .build(app)
+        {
+            Ok(item) => item,
+            Err(err) => return Err(err),
+        };
 
     let app_submenu = match SubmenuBuilder::new(app, "KingsCode")
         .item(&about)
+        .separator()
+        .item(&settings)
         .separator()
         .item(&services)
         .separator()
@@ -851,6 +1031,53 @@ fn build_macos_menu(app: &tauri::AppHandle) -> Result<Menu<tauri::Wry>, tauri::E
         Ok(item) => item,
         Err(err) => return Err(err),
     };
+    let paste_as_text = match MenuItemBuilder::with_id(
+        format!("{MENU_ACTION_PREFIX}paste-as-text"),
+        "Paste as Plain Text",
+    )
+    .accelerator("CmdOrCtrl+Alt+Shift+V")
+    .build(app)
+    {
+        Ok(item) => item,
+        Err(err) => return Err(err),
+    };
+    let toggle_sidebar = match MenuItemBuilder::with_id(
+        format!("{MENU_ACTION_PREFIX}sidebar.toggle"),
+        "Toggle Sidebar",
+    )
+    .build(app)
+    {
+        Ok(item) => item,
+        Err(err) => return Err(err),
+    };
+    let toggle_right_panel = match MenuItemBuilder::with_id(
+        format!("{MENU_ACTION_PREFIX}rightPanel.toggle"),
+        "Toggle Side Panel",
+    )
+    .build(app)
+    {
+        Ok(item) => item,
+        Err(err) => return Err(err),
+    };
+    let reopen_closed = match MenuItemBuilder::with_id(
+        format!("{MENU_ACTION_PREFIX}view.reopenClosed"),
+        "Reopen Closed View",
+    )
+    .build(app)
+    {
+        Ok(item) => item,
+        Err(err) => return Err(err),
+    };
+    let view_submenu = match SubmenuBuilder::new(app, "View")
+        .item(&toggle_sidebar)
+        .item(&toggle_right_panel)
+        .separator()
+        .item(&reopen_closed)
+        .build()
+    {
+        Ok(submenu) => submenu,
+        Err(err) => return Err(err),
+    };
 
     // Predefined Edit items are required on macOS so WKWebView text inputs retain Cmd+C/V/X/A/Z.
     let edit_submenu = match SubmenuBuilder::new(app, "Edit")
@@ -860,6 +1087,7 @@ fn build_macos_menu(app: &tauri::AppHandle) -> Result<Menu<tauri::Wry>, tauri::E
         .item(&cut)
         .item(&copy)
         .item(&paste)
+        .item(&paste_as_text)
         .item(&select_all)
         .build()
     {
@@ -889,6 +1117,7 @@ fn build_macos_menu(app: &tauri::AppHandle) -> Result<Menu<tauri::Wry>, tauri::E
     MenuBuilder::new(app)
         .item(&app_submenu)
         .item(&edit_submenu)
+        .item(&view_submenu)
         .item(&window_submenu)
         .build()
 }
@@ -912,6 +1141,7 @@ fn base_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Se
 {
     tauri::generate_handler![
         get_app_info,
+        quit_app,
         open_external_url,
         pick_theme_files,
         save_text_file,
@@ -922,6 +1152,11 @@ fn base_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Se
         projects_list_entries,
         vcs_list_refs,
         get_desktop_update_state,
+        set_desktop_update_channel,
+        notifications::show_thread_notification,
+        notifications::close_thread_notification,
+        native_io::start_file_drag,
+        native_io::read_clipboard_text,
     ]
 }
 
@@ -1005,6 +1240,7 @@ pub fn run() {
                 Ok(dir) => dir,
                 Err(err) => return Err(err),
             };
+            let data_dir_fallback = data_dir.clone();
 
             // Zero-race bootstrap: bind loopback synchronously BEFORE creating the WebView window.
             let std_listener = match std::net::TcpListener::bind("127.0.0.1:0") {
@@ -1069,12 +1305,23 @@ pub fn run() {
                     "KingsCode desktop updater disabled (no plugins.updater.pubkey configured)"
                 );
             }
+            let update_config_dir = match app.path().app_config_dir() {
+                Ok(dir) => dir,
+                Err(_) => data_dir_fallback.clone(),
+            };
+            let channel_settings = update_channel::load_settings(&update_config_dir);
+            let mut initial_state = initial_update_state(updater_configured);
+            initial_state.channel = channel_settings.channel.as_str();
             app.manage(DesktopUpdaterState {
                 configured: updater_configured,
-                state: parking_lot::Mutex::new(initial_update_state(updater_configured)),
+                config_dir: update_config_dir,
+                settings: parking_lot::Mutex::new(channel_settings),
+                state: parking_lot::Mutex::new(initial_state),
                 pending_update: parking_lot::Mutex::new(None),
                 operation_lock: tokio::sync::Mutex::new(()),
             });
+
+            notifications::install(app.handle());
 
             #[cfg(target_os = "macos")]
             {
@@ -1085,6 +1332,20 @@ pub fn run() {
                 if let Err(err) = app.set_menu(menu) {
                     return Err(Box::new(err));
                 }
+                app.manage(QuitPresses::default());
+                app.on_menu_event(|app, event| {
+                    let id = event.id().as_ref();
+                    if id == QUIT_MENU_ID {
+                        let hung = app
+                            .try_state::<QuitPresses>()
+                            .is_some_and(|presses| presses.record(std::time::Instant::now()));
+                        if hung || app.emit(QUIT_REQUESTED_EVENT, ()).is_err() {
+                            app.exit(0);
+                        }
+                    } else if let Some(action) = id.strip_prefix(MENU_ACTION_PREFIX) {
+                        let _ = app.emit(MENU_ACTION_EVENT, action);
+                    }
+                });
             }
 
             let mut window_builder = WebviewWindowBuilder::new(
@@ -1154,6 +1415,18 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn quit_presses_fall_back_after_unanswered_presses() {
+        let presses = QuitPresses::default();
+        let start = std::time::Instant::now();
+        assert!(!presses.record(start));
+        assert!(!presses.record(start + Duration::from_millis(500)));
+        assert!(presses.record(start + Duration::from_millis(900)));
+        let later = start + Duration::from_secs(10);
+        assert!(!presses.record(later));
+    }
 
     #[test]
     fn initial_update_state_reflects_configuration() {

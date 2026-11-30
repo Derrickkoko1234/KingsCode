@@ -156,6 +156,7 @@ async fn setup(hook: Option<Arc<dyn TurnCheckpointHook>>) -> Fixture {
                     worktree_path: None,
                     start_from_origin: None,
                     initial_message: None,
+                    worktree_submodules: None,
                 },
                 AGENT_ID,
             )
@@ -1073,6 +1074,7 @@ async fn claude_trust_claude_settings_controls_setting_sources_and_eviction() {
                 name: None,
                 setup_script: None,
                 trust_claude_settings: Some(true),
+                ..Default::default()
             })
             .await,
         "enable trust_claude_settings",
@@ -1093,6 +1095,7 @@ async fn claude_trust_claude_settings_controls_setting_sources_and_eviction() {
                 name: None,
                 setup_script: None,
                 trust_claude_settings: Some(false),
+                ..Default::default()
             })
             .await,
         "disable trust_claude_settings",

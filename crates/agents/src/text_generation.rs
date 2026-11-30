@@ -660,3 +660,209 @@ mod tests {
         assert!(thread_title_from_text("{\"title\": \"\"}").is_err());
     }
 }
+
+/// How a worktree branch is named from the first message (Settings → Worktrees → Branch naming).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BranchNamingMode {
+    /// A fixed prefix, then the model's short description: `<prefix>/add-search`.
+    Static,
+    /// The model picks a type prefix as well: `feat/add-search`.
+    Semantic,
+    /// The model returns the whole name, following the user's instructions.
+    Custom,
+}
+
+const MAX_BRANCH_FRAGMENT_CHARS: usize = 64;
+
+/// The prompt asking for a branch name for the work the first user message describes.
+pub fn branch_name_prompt(
+    user_message: &str,
+    mode: BranchNamingMode,
+    instructions: Option<&str>,
+) -> String {
+    let mut lines: Vec<String> = vec![
+        "You name git branches for coding assistant tasks.".to_string(),
+        "Return a JSON object with key: branch.".to_string(),
+        "Rules:".to_string(),
+    ];
+    match mode {
+        BranchNamingMode::Static => {
+            lines.push("- branch is 2 to 6 lowercase words joined by hyphens".to_string());
+            lines.push("- no slashes, no prefix such as feat/".to_string());
+        }
+        BranchNamingMode::Semantic => {
+            lines.push(
+                "- branch is <type>/<description>: type is one of feat, fix, refactor, docs, test, chore, perf"
+                    .to_string(),
+            );
+            lines.push("- description is 2 to 6 lowercase words joined by hyphens".to_string());
+        }
+        BranchNamingMode::Custom => {
+            lines.push("- branch is the complete branch name; nothing is added to it".to_string());
+            lines.push("- it must be a valid git branch name without spaces".to_string());
+        }
+    }
+    lines.push("- describe the work, not the tools; at most 60 characters".to_string());
+    if let Some(instructions) = instructions.map(str::trim).filter(|text| !text.is_empty()) {
+        lines.push(String::new());
+        lines.push("Additional instructions:".to_string());
+        lines.push(limit_section(instructions, MAX_STYLE_INSTRUCTIONS_CHARS));
+    }
+    lines.push(String::new());
+    lines.push("First user message:".to_string());
+    lines.push(limit_section(
+        user_message.trim(),
+        MAX_THREAD_TITLE_USER_MESSAGE_CHARS,
+    ));
+    lines.join("\n")
+}
+
+/// JSON Schema of the branch name reply.
+pub fn branch_name_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": { "branch": { "type": "string" } },
+        "required": ["branch"],
+        "additionalProperties": false
+    })
+}
+
+/// A branch name fragment in one lowercase, hyphenated spelling (T3's `sanitizeBranchFragment`).
+pub fn sanitize_branch_fragment(raw: &str) -> String {
+    let lowered: String = raw
+        .trim()
+        .to_lowercase()
+        .chars()
+        .filter(|ch| !matches!(ch, '\'' | '"' | '`'))
+        .collect();
+    let mut out = String::new();
+    for ch in lowered.chars() {
+        let mapped = if ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_' || ch == '/' {
+            ch
+        } else {
+            '-'
+        };
+        let last = out.chars().last();
+        if (mapped == '-' && last == Some('-')) || (mapped == '/' && last == Some('/')) {
+            continue;
+        }
+        out.push(mapped);
+    }
+    let is_edge = |ch: char| matches!(ch, '.' | '/' | '_' | '-');
+    let trimmed: String = out
+        .trim_matches(is_edge)
+        .chars()
+        .take(MAX_BRANCH_FRAGMENT_CHARS)
+        .collect();
+    let trimmed = trimmed.trim_end_matches(is_edge).to_string();
+    if trimmed.is_empty() {
+        "update".to_string()
+    } else {
+        trimmed
+    }
+}
+
+/// The branch name for `mode` from the model's `{branch}` reply.
+///
+/// # Errors
+/// Fails when `branch` is missing or empty.
+pub fn branch_name_from_json(
+    value: &Value,
+    mode: BranchNamingMode,
+    prefix: &str,
+) -> Result<String, String> {
+    let Some(raw) = value.get("branch").and_then(Value::as_str) else {
+        return Err("the reply has no branch".to_string());
+    };
+    if raw.trim().is_empty() {
+        return Err("the reply's branch is empty".to_string());
+    }
+    Ok(match mode {
+        BranchNamingMode::Custom => raw.split_whitespace().collect::<Vec<_>>().join("-"),
+        BranchNamingMode::Semantic => sanitize_branch_fragment(raw),
+        BranchNamingMode::Static => {
+            let fragment = sanitize_branch_fragment(&raw.replace('/', "-"));
+            let prefix: Vec<String> = prefix
+                .split('/')
+                .map(|part| {
+                    let cleaned: String = part
+                        .chars()
+                        .map(|ch| {
+                            if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+                                ch
+                            } else {
+                                '-'
+                            }
+                        })
+                        .collect();
+                    cleaned.trim_matches('-').to_string()
+                })
+                .filter(|part| !part.is_empty())
+                .collect();
+            if prefix.is_empty() {
+                fragment
+            } else {
+                format!("{}/{fragment}", prefix.join("/"))
+            }
+        }
+    })
+}
+
+/// Reads a `{branch}` reply object out of free text.
+///
+/// # Errors
+/// Fails when the text holds no JSON object with a non-empty string `branch`.
+pub fn branch_name_from_text(
+    text: &str,
+    mode: BranchNamingMode,
+    prefix: &str,
+) -> Result<String, String> {
+    match extract_json_object(text) {
+        Some(value) => branch_name_from_json(&value, mode, prefix),
+        None => Err("the reply was not a JSON object".to_string()),
+    }
+}
+
+#[cfg(test)]
+mod branch_name_tests {
+    use super::*;
+
+    #[test]
+    fn formats_branch_names_per_mode() {
+        let reply = json!({ "branch": "Add Search Box!" });
+        assert_eq!(
+            branch_name_from_json(&reply, BranchNamingMode::Static, "kc"),
+            Ok("kc/add-search-box".to_string())
+        );
+        assert_eq!(
+            branch_name_from_json(&reply, BranchNamingMode::Static, " team / me "),
+            Ok("team/me/add-search-box".to_string())
+        );
+        assert_eq!(
+            branch_name_from_json(
+                &json!({ "branch": "feat/Add search" }),
+                BranchNamingMode::Semantic,
+                ""
+            ),
+            Ok("feat/add-search".to_string())
+        );
+        assert_eq!(
+            branch_name_from_json(
+                &json!({ "branch": "julius/ABC-12 fix" }),
+                BranchNamingMode::Custom,
+                ""
+            ),
+            Ok("julius/ABC-12-fix".to_string())
+        );
+        assert!(branch_name_from_json(&json!({}), BranchNamingMode::Static, "kc").is_err());
+        assert_eq!(sanitize_branch_fragment("..."), "update");
+    }
+
+    #[test]
+    fn prompt_mentions_mode_rules_and_instructions() {
+        let prompt = branch_name_prompt("Fix login", BranchNamingMode::Custom, Some("Use ABC-"));
+        assert!(prompt.contains("complete branch name"));
+        assert!(prompt.contains("Use ABC-"));
+        assert!(prompt.contains("Fix login"));
+    }
+}

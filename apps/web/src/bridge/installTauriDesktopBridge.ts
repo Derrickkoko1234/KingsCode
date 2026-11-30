@@ -10,6 +10,7 @@ import {
   type DesktopUpdateActionResult,
   type DesktopUpdateCheckResult,
   type DesktopUpdateState,
+  type QuitShortcutHintEvent,
 } from "@t3tools/contracts";
 
 import {
@@ -20,6 +21,15 @@ import { getKingsCodeDaemonClient } from "../client/daemonClient";
 import { readBrowserClientSettings, writeBrowserClientSettings } from "../clientPersistenceStorage";
 import { showContextMenuFallback } from "../contextMenuFallback";
 import { createDroppedFilePathResolver, isTauriRuntime, pickThemeFilesNative } from "./tauriNative";
+import { createQuitShortcutController, isNonMacQuitShortcut } from "./quitShortcut";
+import {
+  NOTIFICATION_CLICKED_EVENT,
+  createNotificationRegistry,
+  isNotificationClickPayload,
+  resolveNotificationRequest,
+  routeNotificationClick,
+} from "./nativeNotifications";
+import { createDocumentPasteTarget, pastePlainText, readClipboardText } from "./pasteAsText";
 
 const KINGSCODE_LOCAL_ENVIRONMENT_ID = "kingscode-local";
 
@@ -33,6 +43,64 @@ function detectElectronStylePlatform(): "darwin" | "win32" | "linux" {
   if (hint.includes("mac")) return "darwin";
   if (hint.includes("win")) return "win32";
   return "linux";
+}
+
+type Listener<T> = (value: T) => void;
+
+/** A listener set, also fed by a Tauri event (subscribed on first use) when `eventName` is set. */
+function createTauriEventChannel<T>(eventName: string | null) {
+  const listeners = new Set<Listener<T>>();
+  let started = false;
+  return {
+    emit(value: T) {
+      for (const listener of listeners) listener(value);
+    },
+    subscribe(listener: Listener<T>): () => void {
+      listeners.add(listener);
+      if (eventName !== null && !started && isTauriRuntime()) {
+        started = true;
+        void listen<T>(eventName, (event) => {
+          for (const current of listeners) current(event.payload);
+        }).catch(() => {
+          started = false;
+        });
+      }
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+  };
+}
+
+const menuActions = createTauriEventChannel<string>("kingscode://menu-action");
+const quitHints = createTauriEventChannel<QuitShortcutHintEvent>(null);
+
+/**
+ * Quit presses: the macOS menu's Quit item (Cmd+Q) sends `kingscode://quit-requested`; Windows and
+ * Linux have no app menu, so Ctrl+Q is caught here. The quit-shortcut setting decides whether a
+ * press quits, and `quit_app` exits through the daemon shutdown path.
+ */
+function installQuitShortcut(): void {
+  if (!isTauriRuntime()) return;
+  const controller = createQuitShortcutController({
+    readMode: () => readBrowserClientSettings()?.confirmQuit ?? "hold",
+    quit: () => {
+      void invoke<void>("quit_app").catch(() => undefined);
+    },
+    emitHint: (hint) => quitHints.emit(hint),
+  });
+  void listen("kingscode://quit-requested", () => controller.press()).catch(() => undefined);
+  if (detectElectronStylePlatform() !== "darwin") {
+    window.addEventListener(
+      "keydown",
+      (event) => {
+        if (!isNonMacQuitShortcut(event)) return;
+        event.preventDefault();
+        controller.press();
+      },
+      true,
+    );
+  }
 }
 
 function noopUnsubscribe(): () => void {
@@ -266,28 +334,68 @@ function installTitlebarDragSupport(platform: "darwin" | "win32" | "linux"): voi
  * instance has no `tag`, `close()` or event listeners, so `ThreadNotificationCoordinator`
  * (which owns thread notifications and honours the Settings mode) would throw when it tracks
  * or clears them. This wraps the shim into the subset of the Notification API the coordinator
- * uses. Desktop notification plugins cannot report clicks, so `click` listeners are accepted
- * but never fire; clicking a banner only activates the app.
+ * uses.
+ *
+ * On macOS the notification is first posted natively (`show_thread_notification`, through
+ * `UNUserNotificationCenter`) because that path reports clicks: the shell emits
+ * `kingscode://notification-clicked` and the matching instance receives a real `click` event.
+ * The native path only exists inside a packaged `.app`; when it declines (dev builds, permission
+ * denied) or on Windows and Linux, the plugin shim shows the notification instead. Desktop
+ * notification plugins cannot report clicks there, so `click` listeners are accepted but never
+ * fire and clicking a banner only activates the app.
  */
-function installNotificationApiAdapter(): void {
+function installNotificationApiAdapter(platform: "darwin" | "win32" | "linux"): void {
   const Shim = window.Notification as unknown as
     | (typeof Notification & { new (title: string, options?: NotificationOptions): object })
     | undefined;
   if (Shim === undefined) return;
 
+  const nativeClicks = platform === "darwin";
+  const registry = createNotificationRegistry<EventTarget>();
+
   class TauriNotification extends EventTarget {
     readonly title: string;
     readonly body: string;
     readonly tag: string;
+    private readonly request: ReturnType<typeof resolveNotificationRequest>;
+    private native = false;
     constructor(title: string, options: NotificationOptions = {}) {
       super();
       this.title = title;
       this.body = options.body ?? "";
       this.tag = options.tag ?? "";
-      // The plugin takes `title`/`body` and ignores web-only options; keep the call minimal.
-      void new Shim(title, { body: options.body });
+      this.request = nativeClicks ? resolveNotificationRequest(title, options) : null;
+      const showWithPlugin = () => {
+        // The plugin takes `title`/`body` and ignores web-only options; keep the call minimal.
+        void new Shim(title, { body: options.body });
+      };
+      const request = this.request;
+      if (request === null) {
+        showWithPlugin();
+        return;
+      }
+      registry.register(this.tag, {
+        notification: this,
+        threadId: request.threadId,
+        environmentId: request.environmentId ?? null,
+      });
+      void invoke<boolean>("show_thread_notification", { input: request })
+        .then((posted) => {
+          this.native = posted;
+          if (!posted) showWithPlugin();
+        })
+        .catch(showWithPlugin);
     }
-    close(): void {}
+    close(): void {
+      const request = this.request;
+      if (request === null) return;
+      registry.release(this.tag, this);
+      if (!this.native) return;
+      void invoke<void>("close_thread_notification", {
+        threadId: request.threadId,
+        environmentId: request.environmentId ?? null,
+      }).catch(() => undefined);
+    }
     static get permission(): NotificationPermission {
       return Shim.permission;
     }
@@ -300,6 +408,18 @@ function installNotificationApiAdapter(): void {
     writable: true,
     configurable: true,
   });
+
+  if (nativeClicks) {
+    void listen<unknown>(NOTIFICATION_CLICKED_EVENT, (event) => {
+      if (!isNotificationClickPayload(event.payload)) return;
+      routeNotificationClick(event.payload, registry, {
+        dispatchClick: (notification) => notification.dispatchEvent(new Event("click")),
+        navigate: (hash) => {
+          window.location.hash = hash;
+        },
+      });
+    }).catch(() => undefined);
+  }
 }
 
 /**
@@ -389,7 +509,7 @@ export async function installTauriDesktopBridge(): Promise<void> {
   const platform = detectElectronStylePlatform();
   installTitlebarDragSupport(platform);
   installWindowCloseShortcutGuard();
-  installNotificationApiAdapter();
+  installNotificationApiAdapter(platform);
   installExternalLinkInterceptor();
   installWindowTitleSync();
   const getDroppedFilePath = createDroppedFilePathResolver();
@@ -577,9 +697,15 @@ export async function installTauriDesktopBridge(): Promise<void> {
       throw new Error("Provider OAuth loopback callback is not configured.");
     },
     cancelProviderAuthCallback: noopAsync,
-    // Outgoing native file drags are not implemented; `startFileDrag` is removed below so the UI
-    // keeps its normal HTML5 drag instead of offering a drag that always fails.
-    startFileDrag: async () => false,
+    // Native outgoing file drags exist on macOS only (NSView drag session); `startFileDrag` is
+    // removed below elsewhere so the UI keeps its normal HTML5 drag.
+    startFileDrag: async ({ path }) => {
+      try {
+        return await invoke<boolean>("start_file_drag", { path });
+      } catch (error) {
+        throw new Error(typeof error === "string" ? error : "Native file drag failed.");
+      }
+    },
     openExternal: async (url) => {
       try {
         await invoke<void>("open_external_url", { url });
@@ -592,10 +718,16 @@ export async function installTauriDesktopBridge(): Promise<void> {
     openSystemSettings: async () => false,
     checkSystemPermission: async () => false,
     probeRemoteEditors: async () => [],
-    pasteAsText: noopAsync,
-    onMenuAction: noopUnsubscribe,
+    pasteAsText: async () => {
+      const text = await readClipboardText({
+        readNative: () => invoke<string | null>("read_clipboard_text"),
+        readWeb: () => navigator.clipboard.readText(),
+      });
+      pastePlainText(text, createDocumentPasteTarget());
+    },
+    onMenuAction: (listener) => menuActions.subscribe(listener),
     onSnapShotEvent: noopUnsubscribe,
-    onQuitShortcut: noopUnsubscribe,
+    onQuitShortcut: (listener) => quitHints.subscribe(listener),
     getWindowFullscreenState: fullscreenTracker.get,
     onWindowFullscreenStateChange: fullscreenTracker.subscribe,
     getWindowZoomFactor: () => 1,
@@ -609,15 +741,15 @@ export async function installTauriDesktopBridge(): Promise<void> {
         return createDisabledUpdateState();
       }
     },
-    setUpdateChannel: async () => {
+    setUpdateChannel: async (channel, minimumVersion) => {
       if (!isTauriRuntime()) {
         return createDisabledUpdateState();
       }
-      try {
-        return await invoke<DesktopUpdateState>("get_desktop_update_state");
-      } catch {
-        return createDisabledUpdateState();
-      }
+      // Errors propagate: the track switch dialog shows them instead of pretending it saved.
+      return await invoke<DesktopUpdateState>("set_desktop_update_channel", {
+        channel,
+        minimumVersion: minimumVersion ?? null,
+      });
     },
     checkForUpdate: async (): Promise<DesktopUpdateCheckResult> => {
       if (!isTauriRuntime()) {
@@ -733,7 +865,10 @@ export async function installTauriDesktopBridge(): Promise<void> {
     preview: createDisabledPreviewBridge(),
   };
 
-  delete (bridge as Partial<DesktopBridge>).startFileDrag;
+  if (platform !== "darwin") {
+    delete (bridge as Partial<DesktopBridge>).startFileDrag;
+  }
 
   window.desktopBridge = bridge;
+  installQuitShortcut();
 }

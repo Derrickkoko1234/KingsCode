@@ -9,7 +9,7 @@ It pairs a Rust daemon with a Tauri v2 desktop shell, and its interface is forke
 ## What works today
 
 - Projects and threads stored locally in SQLite (with >64 KiB payload spilling & message attachments in an atomic blob store), live streaming replies, archived threads list, and reconnect replay
-- ACP agents: **Claude Code** (through `claude-agent-acp`), **Codex** (through `codex-acp`), **Antigravity** (through `agy acp`) and **OpenCode**, plus any local ACP command you add
+- Agents: **Claude Code** (run natively over the `claude` CLI's stream-json protocol, as T3 Code does), and over ACP **Codex** (through `codex-acp`), **Antigravity** (through `agy acp`) and **OpenCode**, plus any local ACP command you add
 - Real model lists, slash commands (`available_commands_update`), effort and mode options read from each agent, and persisted/applied to your turns
 - Sign-in status and in-app sign-in through each agent's own login command
 - Tool-call timeline (with full and live command output), approve/deny cards, and "always allow" rules
@@ -31,11 +31,8 @@ Not yet available: the pull request review page and issue trackers, workflows, s
 - macOS 13.3 or later (Linux and Windows are not supported yet)
 - [Rust](https://rustup.rs) stable (edition 2024, Rust 1.85 or later) and Xcode Command Line Tools
 - [Node.js](https://nodejs.org) 22 or later and [pnpm](https://pnpm.io) 12 (`corepack enable`)
-- At least one ACP agent on your `PATH`:
-  - **Claude Code:** install the [Claude Code CLI](https://docs.anthropic.com/en/docs/claude-code), sign in, then install the ACP adapter:
-    ```sh
-    npm install -g @agentclientprotocol/claude-agent-acp
-    ```
+- At least one agent on your `PATH`:
+  - **Claude Code:** install the [Claude Code CLI](https://docs.anthropic.com/en/docs/claude-code) and sign in. KingsCode runs `claude` directly; no ACP adapter is needed.
   - **Codex:** install the [Codex CLI](https://github.com/openai/codex), sign in, then install the ACP adapter:
     ```sh
     npm install -g @agentclientprotocol/codex-acp

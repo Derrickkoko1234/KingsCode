@@ -2491,11 +2491,13 @@ const TEXT_GENERATION_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// Runs one prompt through `claude -p` with no tools, hooks, MCP servers or saved session, and
 /// returns the JSON object matching `schema`. Stops early when `cancel` turns true.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_claude_json_until_cancelled(
     agent: &AcpAgentConfig,
     env: &BTreeMap<String, String>,
     cwd: &Path,
     model: Option<&str>,
+    effort: Option<&str>,
     prompt: &str,
     schema: &Value,
     cancel: watch::Receiver<bool>,
@@ -2524,6 +2526,9 @@ pub(crate) async fn run_claude_json_until_cancelled(
         .filter(|model| !model.is_empty() && *model != "default")
     {
         args.extend(["--model", model]);
+    }
+    if let Some(effort) = effort.map(str::trim).filter(|effort| !effort.is_empty()) {
+        args.extend(["--effort", effort]);
     }
     let mut cmd = Command::new(&agent.command);
     cmd.args(&agent.args)

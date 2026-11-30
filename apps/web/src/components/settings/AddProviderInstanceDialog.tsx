@@ -22,6 +22,7 @@ import {
   type ProviderInstanceConfig,
   type ProviderInstanceEnvironmentVariable,
   isManagedDriverAllowed,
+  resolveProviderInstanceEnabled,
 } from "@t3tools/contracts";
 
 import {
@@ -66,6 +67,7 @@ import { AddManagedCodexAccountDialog } from "./CodexSetupSection";
 import { MultipleAccountsNote } from "./MultipleAccountsNote";
 import { ProviderEnvironmentSection } from "./ProviderInstanceCard";
 import { useSecretSources } from "./SecretSourceInput";
+import { isUntouchedDaemonDefaultInstance } from "../../client/kingsCodeAdapter";
 
 const INSTANCE_ID_PATTERN = /^[a-zA-Z][a-zA-Z0-9_-]*$/;
 const DEFAULT_DRIVER_KIND = ProviderDriverKind.make("codex");
@@ -204,11 +206,17 @@ export function AddProviderInstanceDialog({
   const [createdInstanceId, setCreatedInstanceId] = useState<ProviderInstanceId | null>(null);
 
   // Reserve Codex/Claude default ids because they run before configuration; other unconfigured slots are
-  // available.
+  // available, including a turned-off daemon default the provider list hides.
   const existingIds = new Set([
     "codex",
     "claudeAgent",
-    ...Object.keys(settings.providerInstances ?? {}),
+    ...Object.entries(settings.providerInstances ?? {})
+      .filter(
+        ([id, instance]) =>
+          resolveProviderInstanceEnabled(instance) ||
+          !isUntouchedDaemonDefaultInstance(id, instance),
+      )
+      .map(([id]) => id),
   ]);
 
   const driverOption = providerClients.get(driver) ?? DEFAULT_DRIVER_OPTION;

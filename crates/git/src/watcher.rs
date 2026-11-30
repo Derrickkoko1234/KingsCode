@@ -111,6 +111,11 @@ impl WorkspaceWatcher {
         self.tx.subscribe()
     }
 
+    /// The folders currently watched (normalized `cwd` keys).
+    pub fn watched_keys(&self) -> Vec<String> {
+        self.watched.lock().keys().cloned().collect()
+    }
+
     /// Starts (or increments ref-count for) watching `cwd` plus its gitdir & `refs`.
     pub async fn watch(
         &self,

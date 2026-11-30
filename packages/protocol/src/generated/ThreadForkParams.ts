@@ -15,4 +15,8 @@ upToTurnId?: string,
 /**
  * Copy every turn at or before this index (a checkpoint position).
  */
-upToTurnIndex?: number, title?: string, };
+upToTurnIndex?: number, title?: string, 
+/**
+ * Opens the fork as a side chat of the source.
+ */
+sideChat?: boolean, };

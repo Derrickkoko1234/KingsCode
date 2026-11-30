@@ -293,7 +293,6 @@ export function useComposerMenuItems({
             ] as const)
           : []),
       ] satisfies ReadonlyArray<Extract<ComposerCommandItem, { type: "slash-command" }>>;
-      // KingsCode agents report no skills, so there is nothing to list as `/skill:`.
       const slashMenuSkills = KINGSCODE_SUPPORTS.skills
         ? getProviderSkillsForSlashMenu(selectedProviderSkills, showSkillsInSlashMenu)
         : [];

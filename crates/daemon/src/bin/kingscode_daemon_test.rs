@@ -76,6 +76,7 @@ async fn main() {
                 default_model: Some("opus".to_string()),
                 enabled: true,
                 provider: kingscode_protocol::ProviderKind::Acp,
+                env: Vec::new(),
             }],
         };
         if let Err(err) = state.store.set_settings(&settings).await {
@@ -108,6 +109,21 @@ async fn main() {
     } else {
         None
     };
+
+    // UI settings to start with (JSON), e.g. a default runtime mode a scenario depends on.
+    if let Some(raw_settings) = env_trimmed("KINGSCODE_TEST_UI_SETTINGS") {
+        let settings: serde_json::Value = match serde_json::from_str(&raw_settings) {
+            Ok(value) => value,
+            Err(err) => {
+                eprintln!("kingscode-daemon-test: KINGSCODE_TEST_UI_SETTINGS is not JSON: {err}");
+                std::process::exit(1);
+            }
+        };
+        if let Err(err) = state.store.set_ui_settings(&settings).await {
+            eprintln!("kingscode-daemon-test: seed UI settings failed: {err}");
+            std::process::exit(1);
+        }
+    }
 
     let bootstrap = daemon.bootstrap();
     let ready_json = json!({

@@ -78,8 +78,8 @@ describe("answerUnsupportedRpc", () => {
   };
 
   it("fails actions with the feature's name, as an Effect or a Stream", async () => {
-    await expect(failureMessage(WS_METHODS.projectsCreateNew)).resolves.toBe(
-      "Creating a new project isn't available in KingsCode yet.",
+    await expect(failureMessage(WS_METHODS.projectsCreateFromThread)).resolves.toBe(
+      "Creating a project from a thread isn't available in KingsCode yet.",
     );
     expect(Effect.isEffect(answerUnsupportedRpc(WS_METHODS.subscribeResourceTelemetry))).toBe(
       false,

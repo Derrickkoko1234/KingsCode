@@ -3,4 +3,4 @@
 /**
  * Agents whose local transcripts KingsCode reads for usage.
  */
-export type UsageProviderKind = "claude" | "codex";
+export type UsageProviderKind = "claude" | "codex" | "opencode" | "antigravity";

@@ -25,8 +25,8 @@ use kingscode_agents::{
 use kingscode_core::{CoreDb, CoreError, CoreStore, reconcile_on_startup};
 use kingscode_env::EnvResolver;
 use kingscode_git::{
-    CheckpointCaptureResult, GitRunner, PrStatusCache, SetupScriptRunner, WorkspaceWatcher,
-    capture_checkpoint, compute_checkpoint_files,
+    CheckpointCaptureResult, CloneJobManager, GitRunner, PrStatusCache, SetupScriptRunner,
+    WorkspaceWatcher, capture_checkpoint, compute_checkpoint_files,
 };
 use kingscode_protocol::{CheckpointFileSummary, DaemonBootstrap, PROTOCOL_VERSION, SystemInfo};
 use kingscode_pty::PtyManager;
@@ -91,6 +91,7 @@ pub struct DaemonState {
     pub agent_manager: Arc<AgentManager>,
     pub git_runner: Arc<GitRunner>,
     pub setup_runner: Arc<SetupScriptRunner>,
+    pub clone_manager: Arc<CloneJobManager>,
     pub workspace_watcher: Arc<WorkspaceWatcher>,
     pub pr_status_cache: Arc<PrStatusCache>,
     pub pty_manager: Arc<PtyManager>,
@@ -119,8 +120,15 @@ impl DaemonState {
             arch: std::env::consts::ARCH.to_string(),
             protocol_version: PROTOCOL_VERSION,
             data_dir: self.data_dir.to_string_lossy().into_owned(),
+            new_projects_root: Some(new_projects_root().to_string_lossy().into_owned()),
         }
     }
+}
+
+/// Where "New project" creates projects when no folder is given: a visible folder in the
+/// user's home, so new projects are easy to find outside KingsCode.
+pub(crate) fn new_projects_root() -> std::path::PathBuf {
+    kingscode_git::workspace_fs::expand_tilde("~/KingsCode Projects")
 }
 
 /// Builds the full Axum router with Host/Origin/Bearer security middleware.
@@ -271,6 +279,7 @@ impl DaemonHandle {
             agent_manager,
             git_runner,
             setup_runner: Arc::new(SetupScriptRunner::new()),
+            clone_manager: Arc::new(CloneJobManager::new()),
             workspace_watcher,
             pr_status_cache: Arc::new(PrStatusCache::new()),
             pty_manager,
@@ -324,6 +333,7 @@ impl DaemonHandle {
         self.state.pty_manager.shutdown_all().await;
         self.state.agent_manager.shutdown_all().await;
         self.state.setup_runner.shutdown_all().await;
+        self.state.clone_manager.shutdown_all().await;
         self.state.workspace_watcher.shutdown_all();
 
         let tx_opt = self.shutdown_tx.lock().take();

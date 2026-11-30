@@ -5,6 +5,8 @@
  */
 import type {
   AcpAgentConfig,
+  AcpAgentEnvVar,
+  AgentInstallLatest,
   AgentUsageLimits,
   UsageSummary as DaemonUsageSummary,
   UsagePricing as DaemonUsagePricing,
@@ -35,14 +37,24 @@ import type {
   EnvHealth,
   EphemeralDelta,
   GitBranchCommitsResult as DaemonGitBranchCommitsResult,
+  GitCloneActionResult as DaemonGitCloneActionResult,
+  GitCloneJobSnapshot as DaemonGitCloneJobSnapshot,
+  GitCloneListResult as DaemonGitCloneListResult,
+  GitCloneResult as DaemonGitCloneResult,
+  GitPublishRepositoryResult as DaemonGitPublishRepositoryResult,
+  GitRepositoryInfo as DaemonGitRepositoryInfo,
+  ProjectCreateNewResult as DaemonProjectCreateNewResult,
+  SystemSourceControlDiscoveryResult as DaemonSourceControlDiscoveryResult,
   GitCreateRefResult as DaemonGitCreateRefResult,
   GitCreateWorktreeResult as DaemonGitCreateWorktreeResult,
   GitDiffFileContentsResult as DaemonGitDiffFileContentsResult,
   GitDiffPreviewResult as DaemonGitDiffPreviewResult,
   GitListRefsResult as DaemonGitListRefsResult,
   GitPrStatusResult as DaemonGitPrStatusResult,
+  GitPreparePullRequestThreadResult as DaemonGitPreparePullRequestThreadResult,
   GitPullRequestStatus as DaemonGitPullRequestStatus,
   GitPullResult as DaemonGitPullResult,
+  GitResolvePullRequestResult as DaemonGitResolvePullRequestResult,
   GitRunStackedActionResult as DaemonGitRunStackedActionResult,
   GitStatusResult as DaemonGitStatusResult,
   GitSwitchRefResult as DaemonGitSwitchRefResult,
@@ -71,15 +83,21 @@ import type {
   SystemUiSettingsSetResult,
   Thread as DaemonThread,
   ThreadCreateResult,
+  ThreadForkResult,
+  ThreadOrganizeAction,
+  ThreadOrganizeResult,
+  TurnForceStopResult,
   ThreadEventRecord,
   ThreadGetResult,
   ThreadListResult,
   ThreadSearchMessagesParams,
   ThreadSearchMessagesResult,
   ThreadSubscribeResult,
+  ThreadToolOutputResult,
   ThreadWorktreeOccupantsResult,
   ThreadsSubscribeResult,
   Turn as DaemonTurn,
+  UserInputRespondParams,
   WorkspaceGetMetadataResult as DaemonWorkspaceGetMetadataResult,
   WorkspaceListEntriesResult as DaemonWorkspaceListEntriesResult,
   WorkspaceListIgnoredResult as DaemonWorkspaceListIgnoredResult,
@@ -102,6 +120,8 @@ import {
   DEFAULT_SERVER_SETTINGS,
   DEFAULT_TEXT_GENERATION_MODEL_BY_PROVIDER,
   defaultInstanceIdForDriver,
+  ServerProviderUpdateError,
+  type ServerProviderUpdateInput,
   EnvironmentId,
   KeybindingRule,
   MAX_KEYBINDINGS_COUNT,
@@ -112,6 +132,7 @@ import {
   OrchestrationMessageContext,
   PlanId,
   PROVIDER_DISPLAY_NAMES,
+  PROVIDER_SEND_TURN_MAX_FILE_BYTES,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -142,7 +163,29 @@ import {
   type FilesystemGetMetadataInput,
   type FilesystemGetMetadataResult,
   type GitActionProgressEvent,
+  PROJECT_CLONE_DETAIL_MAX_LENGTH,
+  PROJECT_CLONE_ERROR_MAX_LENGTH,
+  SourceControlProviderKind,
+  type ProjectCloneActionInput,
+  type ProjectCloneActionResult,
+  type ProjectCloneListEvent,
+  type ProjectCloneSnapshot,
+  type ProjectCloneStartInput,
+  type ProjectCloneStartResult,
+  type ProjectCreateNewInput,
+  type ProjectCreateNewResult,
+  type SourceControlCloneRepositoryInput,
+  type SourceControlCloneRepositoryResult,
+  type SourceControlDiscoveryResult,
+  type SourceControlPublishRepositoryInput,
+  type SourceControlPublishRepositoryResult,
+  type SourceControlRepositoryInfo,
+  type SourceControlRepositoryLookupInput,
   type GitActionProgressPhase,
+  type GitPreparePullRequestThreadInput,
+  type GitPreparePullRequestThreadResult,
+  type GitPullRequestRefInput,
+  type GitResolvePullRequestResult,
   type GitRunStackedActionInput,
   type GitRunStackedActionResult,
   type IsoDateTime,
@@ -155,16 +198,22 @@ import {
   type OrchestrationThreadSearchMatch,
   type OrchestrationV2AppThread,
   type OrchestrationV2ArchivedShellSnapshot,
+  type OrchestrationV2ForceStopThreadInput,
+  type OrchestrationV2ForceStopThreadResult,
   type OrchestrationV2Checkpoint,
   type OrchestrationV2CheckpointFileSummary,
   type OrchestrationV2CheckpointScope,
   type OrchestrationV2Command,
+  type OrchestrationV2CommandOutputFrame,
   type OrchestrationV2ConversationMessage,
+  type OrchestrationV2GetTurnItemInput,
+  type OrchestrationV2GetTurnItemResult,
   type OrchestrationV2GetWorktreeThreadIdsInput,
   type OrchestrationV2PlanArtifact,
   type OrchestrationV2PlanStep,
   type OrchestrationV2ProjectedTurnItem,
   type OrchestrationV2ProviderThread,
+  type OrchestrationV2ProviderTurnTokenUsage,
   type OrchestrationV2Run,
   type OrchestrationV2RuntimeRequest,
   type OrchestrationV2SearchThreadInput,
@@ -174,6 +223,7 @@ import {
   type OrchestrationV2ShellSnapshot,
   type OrchestrationV2ShellStreamItem,
   type OrchestrationV2ShellThreadStatus,
+  type OrchestrationV2SubscribeCommandOutputInput,
   type OrchestrationV2ThreadLaunchInput,
   type OrchestrationV2ThreadLaunchResult,
   type OrchestrationV2ThreadProjection,
@@ -181,6 +231,7 @@ import {
   type OrchestrationV2ThreadStreamItem,
   type OrchestrationV2TurnItem,
   type OrchestrationV2TurnItemStatus,
+  type OrchestrationV2UserInputQuestion,
   type OrchestrationV2WorktreeThreadIds,
   type PersistChatAttachmentsInput,
   type PersistChatAttachmentsResult,
@@ -208,11 +259,13 @@ import {
   type ProviderAuthState,
   type ProviderInstallCancelInput,
   type ProviderInstallState,
-  type ProviderInstanceConfig,
+  ProviderInstanceConfig,
+  type ProviderInstanceEnvironmentVariable,
   type ProviderInstanceMutation,
   type ProviderOptionDescriptor,
   type ProviderOptionSelection,
   type ProviderSetupInput,
+  type ProviderUserInputAnswers,
   type ResolvedKeybindingRule,
   type ResolvedKeybindingsConfig,
   type ReviewBranchCommitsInput,
@@ -285,7 +338,9 @@ import {
   type RpcSession,
   type WsRpcProtocolClient,
 } from "@t3tools/client-runtime/rpc";
+import { deriveThreadTitleSeed } from "@t3tools/client-runtime/operations";
 import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
+import { tokenizeCliArgs } from "@t3tools/shared/cliArgs";
 import { compileResolvedKeybindingRule } from "@t3tools/shared/keybindings";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { searchableMessageSegments, searchablePlanSegments } from "@t3tools/shared/threadFindText";
@@ -303,7 +358,16 @@ import * as Stream from "effect/Stream";
 import { invoke } from "@tauri-apps/api/core";
 
 import { notifyIfUnfocused } from "../bridge/installTauriDesktopBridge";
-import { getKingsCodeDaemonClient, type KingsCodeDaemonClient } from "./daemonClient";
+import {
+  DaemonRpcError,
+  getKingsCodeDaemonClient,
+  type KingsCodeDaemonClient,
+} from "./daemonClient";
+import {
+  answersFromElicitationContent,
+  parseElicitationForm,
+  type ElicitationForm,
+} from "./elicitationForm";
 import { answerUnsupportedRpc } from "./kingsCodeUnsupported";
 import {
   RollbackConfirmationRequiredError,
@@ -417,6 +481,52 @@ function mapTurnStatusToRunStatus(status: DaemonTurn["status"]): OrchestrationV2
     case "superseded":
       return "rolled_back";
   }
+}
+
+const FALLBACK_USER_INPUT_QUESTION_ID = "response";
+
+interface UserInputPromptSpec {
+  readonly questions: ReadonlyArray<OrchestrationV2UserInputQuestion>;
+  readonly toContent: (answers: ProviderUserInputAnswers) => Record<string, unknown> | undefined;
+  readonly toAnswers: (content: unknown) => ProviderUserInputAnswers | undefined;
+}
+
+/**
+ * Parses a daemon user-input prompt schema into UI questions and round-trip answer mappers.
+ * Falls back to a single free-text `response` question when the schema cannot be parsed.
+ */
+function buildUserInputPromptSpec(requestedSchema: unknown, message: string): UserInputPromptSpec {
+  const form: ElicitationForm | undefined = parseElicitationForm(requestedSchema, message);
+  if (form !== undefined && form.questions.length > 0) {
+    return {
+      questions: form.questions,
+      toContent: (answers) => form.content(answers),
+      toAnswers: (content) => answersFromElicitationContent(requestedSchema, message, content),
+    };
+  }
+  const promptText = message.trim() || "Input requested";
+  return {
+    questions: [
+      {
+        id: FALLBACK_USER_INPUT_QUESTION_ID,
+        header: "Question",
+        question: promptText,
+        options: [],
+      },
+    ],
+    toContent: (answers) => {
+      const raw = Object.hasOwn(answers, FALLBACK_USER_INPUT_QUESTION_ID)
+        ? answers[FALLBACK_USER_INPUT_QUESTION_ID]
+        : undefined;
+      return typeof raw === "string" ? { [FALLBACK_USER_INPUT_QUESTION_ID]: raw } : undefined;
+    },
+    toAnswers: (content) => {
+      if (typeof content !== "object" || content === null || Array.isArray(content)) {
+        return undefined;
+      }
+      return content as ProviderUserInputAnswers;
+    },
+  };
 }
 
 function mapApprovalDecisionToDaemon(
@@ -539,6 +649,122 @@ function formatRawInputSummary(title: string, rawInput: unknown): string {
   return title || "tool_call";
 }
 
+const SPILLED_TEXT_MARKER = "\n...[truncated; full output in blob ";
+const MAX_FULL_TURN_ITEM_OUTPUT_BYTES = 4 * 1024 * 1024;
+const COMMAND_OUTPUT_TAIL_MAX_BYTES = 1024 * 1024;
+const TOOL_OUTPUT_UTF8_ENCODER = new TextEncoder();
+const TOOL_OUTPUT_UTF8_DECODER = new TextDecoder("utf-8", { fatal: false });
+
+function isSpilledBlobPayload(output: string | null, rawOutput: unknown): boolean {
+  if (output !== null && output.includes(SPILLED_TEXT_MARKER)) {
+    return true;
+  }
+  if (output === null && rawOutput !== null && typeof rawOutput === "object") {
+    const obj = rawOutput as Record<string, unknown>;
+    return obj.truncated === true && typeof obj.blobId === "string";
+  }
+  return false;
+}
+
+function capFullTurnItemOutput(text: string): string {
+  const bytes = TOOL_OUTPUT_UTF8_ENCODER.encode(text);
+  if (bytes.byteLength <= MAX_FULL_TURN_ITEM_OUTPUT_BYTES) {
+    return text;
+  }
+  let end = MAX_FULL_TURN_ITEM_OUTPUT_BYTES;
+  // Back off from any split multi-byte UTF-8 character so slicing never emits U+FFFD.
+  while (end > 0 && ((bytes[end] ?? 0) & 0xc0) === 0x80) {
+    end -= 1;
+  }
+  const clipped = TOOL_OUTPUT_UTF8_DECODER.decode(bytes.subarray(0, end));
+  return `${clipped}\n\n… [output capped at 4 MiB]`;
+}
+
+function boundCommandOutputTail(
+  text: string,
+  maxBytes: number = COMMAND_OUTPUT_TAIL_MAX_BYTES,
+): { readonly text: string; readonly truncated: boolean } {
+  const bytes = TOOL_OUTPUT_UTF8_ENCODER.encode(text);
+  if (bytes.byteLength <= maxBytes) {
+    return { text, truncated: false };
+  }
+  let start = bytes.byteLength - maxBytes;
+  while (start < bytes.byteLength && ((bytes[start] ?? 0) & 0xc0) === 0x80) {
+    start += 1;
+  }
+  return {
+    text: TOOL_OUTPUT_UTF8_DECODER.decode(bytes.subarray(start)),
+    truncated: true,
+  };
+}
+
+function formatToolItemOutput(
+  rawOutput: string,
+  spilledToBlob: boolean,
+  clipToolOutputs: boolean,
+): { readonly output?: string; readonly outputOmitted?: boolean } {
+  if (rawOutput.length === 0) {
+    return spilledToBlob && clipToolOutputs ? { outputOmitted: true } : {};
+  }
+  if (!clipToolOutputs) {
+    return { output: capFullTurnItemOutput(rawOutput) };
+  }
+  const truncated = truncateToolOutput(rawOutput);
+  return {
+    output: truncated.text,
+    ...(truncated.truncated || spilledToBlob ? { outputOmitted: true } : {}),
+  };
+}
+
+function nonNegativeIntOrUndefined(value: number | null | undefined): number | undefined {
+  if (value === null || value === undefined || !Number.isFinite(value)) {
+    return undefined;
+  }
+  return Math.max(0, Math.trunc(value));
+}
+
+function buildProviderTurnTokenUsage(
+  usageEvt:
+    | { readonly used: number; readonly size: number; readonly updatedAt: DateTime.Utc }
+    | undefined,
+  turn: DaemonTurn | undefined,
+): OrchestrationV2ProviderTurnTokenUsage | undefined {
+  const inputTokens = nonNegativeIntOrUndefined(turn?.inputTokens);
+  const outputTokens = nonNegativeIntOrUndefined(turn?.outputTokens);
+  if (usageEvt !== undefined) {
+    const usedTokens = Math.max(0, Math.trunc(usageEvt.used));
+    const maxTokens =
+      Number.isFinite(usageEvt.size) && usageEvt.size > 0 ? Math.trunc(usageEvt.size) : null;
+    return {
+      usedTokens,
+      maxTokens,
+      ...(inputTokens !== undefined ? { inputTokens } : {}),
+      ...(outputTokens !== undefined ? { outputTokens } : {}),
+      updatedAt: DateTime.formatIso(usageEvt.updatedAt),
+    };
+  }
+  if (!turn) {
+    return undefined;
+  }
+  const usedTokens = nonNegativeIntOrUndefined(turn.contextUsedTokens) ?? inputTokens;
+  if (usedTokens === undefined) {
+    return undefined;
+  }
+  const maxTokens =
+    turn.contextWindowTokens !== null &&
+    Number.isFinite(turn.contextWindowTokens) &&
+    turn.contextWindowTokens > 0
+      ? Math.trunc(turn.contextWindowTokens)
+      : null;
+  return {
+    usedTokens,
+    maxTokens,
+    ...(inputTokens !== undefined ? { inputTokens } : {}),
+    ...(outputTokens !== undefined ? { outputTokens } : {}),
+    updatedAt: isoFromMs(turn.finishedAtMs ?? turn.startedAtMs),
+  };
+}
+
 function extractRawOutputText(output: string | null, rawOutput: unknown): string {
   if (output !== null && output.length > 0) {
     return output;
@@ -621,6 +847,7 @@ const DRIVER_ACP_AGENTS: ReadonlyArray<{
       defaultModel: "claude-sonnet-4-5",
       enabled: true,
       provider: "acp",
+      env: [],
     },
   },
   {
@@ -633,6 +860,7 @@ const DRIVER_ACP_AGENTS: ReadonlyArray<{
       defaultModel: "opencode-acp",
       enabled: true,
       provider: "acp",
+      env: [],
     },
   },
   {
@@ -645,6 +873,7 @@ const DRIVER_ACP_AGENTS: ReadonlyArray<{
       defaultModel: null,
       enabled: true,
       provider: "acp",
+      env: [],
     },
   },
   {
@@ -657,6 +886,7 @@ const DRIVER_ACP_AGENTS: ReadonlyArray<{
       defaultModel: null,
       enabled: true,
       provider: "acp",
+      env: [],
     },
   },
 ];
@@ -769,6 +999,12 @@ function driverForAgent(agent: AcpAgentConfig): ProviderDriverKind {
   if (isNativeClaudeCodeAgent(agent)) {
     return CLAUDE_AGENT_DRIVER;
   }
+  // The id outlives a changed binary path, so a bundled id or a `<driver>_<label>` instance id
+  // decides before the command does.
+  const byId = DRIVER_ACP_AGENTS.find(
+    (entry) => entry.defaults.id === agent.id || agent.id.startsWith(`${entry.driver}_`),
+  );
+  if (byId) return byId.driver;
   const baseName = commandBaseName(agent.command);
   const bundled = DRIVER_ACP_AGENTS.find(
     (entry) => commandBaseName(entry.defaults.command) === baseName,
@@ -786,14 +1022,15 @@ function driverForAgentId(agentId: string): ProviderDriverKind {
 
 /**
  * Encodes the UI-owned server settings into the JSON blob the daemon stores. Durations become
- * milliseconds, which is why the schema encoder is needed. Provider instances are left out
- * because the daemon's ACP agent list owns them. Throws if a value fails the schema.
+ * milliseconds, which is why the schema encoder is needed. `providerInstances` holds only each
+ * instance's UI overlay (see `providerInstanceOverlay`); the daemon's ACP agent list owns the
+ * rest. Throws if a value fails the schema.
  */
 function encodeUiServerSettings(settings: ServerSettings) {
-  const { providerInstances: _providerInstances, ...uiSettings } =
-    Schema.encodeSync(ServerSettings)(settings);
-  return uiSettings;
+  return Schema.encodeSync(ServerSettings)(settings);
 }
+
+const decodeProviderInstanceOverlay = Schema.decodeUnknownOption(ProviderInstanceConfig);
 
 /**
  * Decodes the stored UI settings blob, filling missing fields with defaults. A blob that no
@@ -802,10 +1039,20 @@ function encodeUiServerSettings(settings: ServerSettings) {
 function decodeStoredUiServerSettings(stored: unknown): Effect.Effect<ServerSettings> {
   // Null until the first save, so there is nothing to decode and nothing to log.
   if (stored === null || stored === undefined) return Effect.succeed(DEFAULT_SERVER_SETTINGS);
-  // A stale providerInstances entry in the blob is dropped so it cannot fail the whole decode.
+  // Provider overlays decode one by one, so a stale entry is dropped instead of failing the
+  // whole decode.
   const storedRecord = stored as Record<string, unknown>;
-  const { providerInstances: _providerInstances, ...uiSettings } = storedRecord;
+  const { providerInstances: storedOverlays, ...uiSettings } = storedRecord;
+  const overlays: Record<string, ProviderInstanceConfig> = {};
+  for (const [instanceId, overlay] of Object.entries(asConfigRecord(storedOverlays))) {
+    const decoded = decodeProviderInstanceOverlay(overlay);
+    if (decoded._tag === "Some") overlays[instanceId] = decoded.value;
+  }
   return Schema.decodeUnknownEffect(ServerSettings)(uiSettings).pipe(
+    Effect.map((settings): ServerSettings => ({
+      ...settings,
+      providerInstances: overlays as ServerSettings["providerInstances"],
+    })),
     Effect.catch((cause) =>
       Effect.logWarning(
         `Ignoring stored UI server settings that no longer decode: ${String(cause)}`,
@@ -814,46 +1061,237 @@ function decodeStoredUiServerSettings(stored: unknown): Effect.Effect<ServerSett
   );
 }
 
-/** Projects the daemon's ACP agents into the `providerInstances` settings map the UI edits. */
+/**
+ * Settings fields that only set an environment variable on the agent process. The daemon's
+ * per-agent env holds their values, and the settings form shows them as these fields.
+ */
+function envBackedConfigFields(
+  driver: ProviderDriverKind,
+  config: Readonly<Record<string, unknown>>,
+): ReadonlyArray<{ readonly key: string; readonly name: string }> {
+  switch (driver) {
+    case "codex":
+      return [{ key: "homePath", name: "CODEX_HOME" }];
+    case "claudeAgent":
+      return [{ key: "homePath", name: "CLAUDE_CONFIG_DIR" }];
+    case "antigravity":
+      // Matches T3 Code's Antigravity driver: the key's variable depends on the sign-in method.
+      return [
+        {
+          key: "apiKey",
+          name: config.authMethod === "agent-platform" ? "GOOGLE_API_KEY" : "GEMINI_API_KEY",
+        },
+        { key: "gcpProject", name: "GOOGLE_CLOUD_PROJECT" },
+        { key: "gcpLocation", name: "GOOGLE_CLOUD_LOCATION" },
+      ];
+    default:
+      return [];
+  }
+}
+
+/** Drivers whose settings form has a "Launch arguments" field. */
+const LAUNCH_ARGS_DRIVERS: ReadonlySet<string> = new Set(["codex", "claudeAgent"]);
+
+/** The command and arguments an agent of this kind runs before the user changes anything. */
+function defaultLaunchForAgent(
+  agentId: string,
+  driver: ProviderDriverKind,
+  provider: ProviderKind,
+): { readonly command: string; readonly args: ReadonlyArray<string> } | null {
+  if (provider === "claude_code") return { command: "claude", args: [] };
+  const bundled =
+    DRIVER_ACP_AGENTS.find((entry) => entry.defaults.id === agentId) ??
+    DRIVER_ACP_AGENTS.find((entry) => entry.driver === driver);
+  return bundled ? { command: bundled.defaults.command, args: bundled.defaults.args } : null;
+}
+
+/** Joins arguments so `tokenizeCliArgs` reads them back unchanged. */
+export function formatLaunchArgs(args: ReadonlyArray<string>): string {
+  return args
+    .map((arg) =>
+      /^[A-Za-z0-9_@%+=:,./-]+$/.test(arg) ? arg : `'${arg.replaceAll("'", `'\\''`)}'`,
+    )
+    .join(" ");
+}
+
+function asConfigRecord(config: unknown): Record<string, unknown> {
+  return config !== null && typeof config === "object" && !Array.isArray(config)
+    ? (config as Record<string, unknown>)
+    : {};
+}
+
+/** Config keys the daemon's agent record owns, so the stored UI overlay leaves them out. */
+function daemonOwnedConfigKeys(
+  driver: ProviderDriverKind,
+  config: Readonly<Record<string, unknown>>,
+): ReadonlySet<string> {
+  return new Set([
+    "binaryPath",
+    "launchArgs",
+    "commandPath",
+    "commandArgs",
+    ...envBackedConfigFields(driver, config).map((field) => field.key),
+  ]);
+}
+
+/**
+ * Projects the daemon's ACP agents into the `providerInstances` settings map the UI edits.
+ * The daemon supplies the name, on/off state, command, arguments and environment; `overlays`
+ * (the UI settings blob's `providerInstances`) supplies the accent color, which variables are
+ * sensitive, and every other config field.
+ */
 export function providerInstancesFromAgents(
   agents: ReadonlyArray<AcpAgentConfig>,
+  overlays: ServerSettings["providerInstances"] = {},
 ): ServerSettings["providerInstances"] {
   const instances: Record<string, ProviderInstanceConfig> = {};
   for (const agent of agents) {
     const driver = driverForAgent(agent);
-    instances[instanceIdForAgentId(agent.id)] = {
+    const instanceId = instanceIdForAgentId(agent.id);
+    const overlay = overlays[instanceId];
+    const usableOverlay = overlay?.driver === driver ? overlay : undefined;
+    const overlayConfig = asConfigRecord(usableOverlay?.config);
+    const sensitiveNames = new Set(
+      (usableOverlay?.environment ?? [])
+        .filter((variable) => variable.sensitive)
+        .map((variable) => variable.name),
+    );
+    const keyByEnvName = new Map(
+      envBackedConfigFields(driver, overlayConfig).map((field) => [field.name, field.key]),
+    );
+    const envBackedConfig: Record<string, string> = {};
+    const environment: Array<ProviderInstanceEnvironmentVariable> = [];
+    for (const variable of agent.env ?? []) {
+      const configKey = keyByEnvName.get(variable.name);
+      if (configKey !== undefined) {
+        envBackedConfig[configKey] = variable.value;
+      } else {
+        environment.push({
+          name: variable.name,
+          value: variable.value,
+          sensitive: sensitiveNames.has(variable.name),
+        });
+      }
+    }
+
+    let config: Record<string, unknown>;
+    if (driver === ACP_REGISTRY_DRIVER) {
+      config = {
+        ...overlayConfig,
+        source: "local",
+        commandPath: agent.command,
+        commandArgs: agent.args,
+      };
+    } else {
+      const defaults = defaultLaunchForAgent(agent.id, driver, agent.provider);
+      const defaultArgs = defaults?.args ?? [];
+      const hasDefaultPrefix = defaultArgs.every((arg, index) => agent.args[index] === arg);
+      const extraArgs = hasDefaultPrefix ? agent.args.slice(defaultArgs.length) : agent.args;
+      config = {
+        ...overlayConfig,
+        ...envBackedConfig,
+        binaryPath: agent.command,
+        ...(LAUNCH_ARGS_DRIVERS.has(driver) && extraArgs.length > 0
+          ? { launchArgs: formatLaunchArgs(extraArgs) }
+          : {}),
+      };
+    }
+
+    instances[instanceId] = {
       driver,
       ...(agent.displayName.trim() ? { displayName: agent.displayName.trim() } : {}),
+      ...(usableOverlay?.accentColor ? { accentColor: usableOverlay.accentColor } : {}),
+      ...(environment.length > 0 ? { environment } : {}),
       enabled: agent.enabled,
-      ...(driver === ACP_REGISTRY_DRIVER
-        ? { config: { source: "local", command: agent.command, commandArgs: agent.args } }
-        : {}),
+      config,
     };
   }
   return instances as ServerSettings["providerInstances"];
 }
 
+/**
+ * The part of a provider instance the daemon's agent record cannot hold, kept in the UI
+ * settings blob: accent color, sensitive variable names (never their values), and config
+ * fields other than the command, arguments and environment-backed ones.
+ */
+export function providerInstanceOverlay(instance: ProviderInstanceConfig): ProviderInstanceConfig {
+  const config = asConfigRecord(instance.config);
+  const ownedKeys = daemonOwnedConfigKeys(instance.driver, config);
+  const overlayConfig = Object.fromEntries(
+    Object.entries(config).filter(([key]) => !ownedKeys.has(key)),
+  );
+  const sensitive = (instance.environment ?? [])
+    .filter((variable) => variable.sensitive)
+    .map((variable) => ({ name: variable.name, value: "", sensitive: true }));
+  return {
+    driver: instance.driver,
+    ...(instance.accentColor ? { accentColor: instance.accentColor } : {}),
+    ...(sensitive.length > 0 ? { environment: sensitive } : {}),
+    ...(Object.keys(overlayConfig).length > 0 ? { config: overlayConfig } : {}),
+  };
+}
+
 function readLocalAcpCommand(
   config: unknown,
 ): { readonly command: string; readonly args: Array<string> } | null {
-  if (config === null || typeof config !== "object") return null;
-  const { source, command, commandArgs } = config as {
-    readonly source?: unknown;
-    readonly command?: unknown;
-    readonly commandArgs?: unknown;
-  };
-  if (source !== "local" || typeof command !== "string" || command.trim() === "") return null;
+  const { source, commandPath, commandArgs } = asConfigRecord(config);
+  if (source !== "local" || typeof commandPath !== "string" || commandPath.trim() === "") {
+    return null;
+  }
   const args = Array.isArray(commandArgs)
     ? commandArgs.filter((arg): arg is string => typeof arg === "string")
     : [];
-  return { command: command.trim(), args };
+  return { command: commandPath.trim(), args };
+}
+
+/**
+ * The agent environment an instance asks for: its variables plus the environment-backed
+ * config fields, which win over a variable of the same name. A redacted value keeps what the
+ * daemon already stores.
+ *
+ * @throws Error for a secret reference, which KingsCode cannot resolve.
+ */
+function agentEnvForInstance(
+  instance: ProviderInstanceConfig,
+  existing: AcpAgentConfig | undefined,
+): Array<AcpAgentEnvVar> {
+  const storedValues = new Map(
+    (existing?.env ?? []).map((variable) => [variable.name, variable.value]),
+  );
+  const valuesByName = new Map<string, string>();
+  for (const variable of instance.environment ?? []) {
+    if (typeof variable.value !== "string") {
+      throw new Error(
+        `KingsCode can't read secret references yet. Paste the value of ${variable.name} instead.`,
+      );
+    }
+    const keepsStored = variable.valueRedacted === true && variable.value === "";
+    valuesByName.set(
+      variable.name,
+      keepsStored ? (storedValues.get(variable.name) ?? "") : variable.value,
+    );
+  }
+  const config = asConfigRecord(instance.config);
+  for (const field of envBackedConfigFields(instance.driver, config)) {
+    const value = config[field.key];
+    if (value === undefined || value === "") continue;
+    if (typeof value !== "string") {
+      throw new Error(
+        "KingsCode can't read secret references yet. Paste the value into the field instead.",
+      );
+    }
+    if (value.trim()) valuesByName.set(field.name, value.trim());
+  }
+  return [...valuesByName].map(([name, value]) => ({ name, value }));
 }
 
 /**
  * Applies a settings-panel provider instance change to the daemon's ACP agent list.
- * Removing a bundled driver's default instance resets it to its defaults instead.
+ * Removing a bundled driver's default instance resets it to its defaults instead. An instance
+ * sent without `config` and `environment` keeps the agent's stored launch and environment.
  *
- * @throws Error when the driver cannot run on the daemon, or `create` reuses an existing id.
+ * @throws Error when the driver cannot run on the daemon, `create` reuses an existing id, or a
+ *   variable is a secret reference.
  */
 export function applyProviderInstanceMutationToAgents(
   agents: ReadonlyArray<AcpAgentConfig>,
@@ -881,36 +1319,63 @@ export function applyProviderInstanceMutationToAgents(
   if (!bundledDriver && !localCommand) {
     const driverName = PROVIDER_DISPLAY_NAMES[instance.driver] ?? instance.driver;
     throw new Error(
-      `KingsCode can't run ${driverName} yet. It supports Claude Code, Codex, Antigravity, OpenCode, and local ACP commands.`,
+      instance.driver !== ACP_REGISTRY_DRIVER
+        ? `KingsCode can't run ${driverName} yet. It supports Claude Code, Codex, Antigravity, OpenCode, and local ACP commands.`
+        : asConfigRecord(instance.config).source === "local"
+          ? "Enter the command that starts the ACP agent."
+          : "KingsCode can't add agents from the ACP registry yet. Add a local command instead.",
     );
   }
 
-  // Keep the stored launch command unless this instance changes driver or gives a local command.
-  const keepsExistingLaunch =
-    existing !== undefined && !localCommand && driverForAgent(existing) === instance.driver;
-  const launch =
-    localCommand ??
-    (keepsExistingLaunch
-      ? { command: existing.command, args: existing.args }
-      : { command: bundledDriver!.defaults.command, args: bundledDriver!.defaults.args });
   const provider: ProviderKind = localCommand
     ? "acp"
     : (existing?.provider ??
       (mutation.instanceId === "claude-code"
         ? "claude_code"
         : (bundledDriver?.defaults.provider ?? "acp")));
+  const defaults = localCommand ?? defaultLaunchForAgent(agentId, instance.driver, provider);
+  const keepsExistingLaunch =
+    existing !== undefined &&
+    !localCommand &&
+    instance.config === undefined &&
+    driverForAgent(existing) === instance.driver;
+  let launch: { readonly command: string; readonly args: ReadonlyArray<string> };
+  if (localCommand) {
+    launch = localCommand;
+  } else if (keepsExistingLaunch) {
+    launch = { command: existing.command, args: existing.args };
+  } else {
+    // An emptied field is omitted from config, which means "use the default".
+    const config = asConfigRecord(instance.config);
+    const binaryPath = typeof config.binaryPath === "string" ? config.binaryPath.trim() : "";
+    const defaultArgs = defaults?.args ?? [];
+    const launchArgs = typeof config.launchArgs === "string" ? config.launchArgs : "";
+    launch = {
+      command: binaryPath || defaults?.command || mutation.instanceId,
+      args: LAUNCH_ARGS_DRIVERS.has(instance.driver)
+        ? [...defaultArgs, ...tokenizeCliArgs(launchArgs)]
+        : existing && driverForAgent(existing) === instance.driver
+          ? existing.args
+          : defaultArgs,
+    };
+  }
+  const keepsExistingEnv = instance.config === undefined && instance.environment === undefined;
   const next: AcpAgentConfig = {
     id: agentId,
+    // The form omits a cleared name, which means "use the default".
     displayName:
       instance.displayName ??
-      existing?.displayName ??
+      bundledDefault?.displayName ??
+      (provider === "claude_code" ? "Claude Code" : undefined) ??
       bundledDriver?.defaults.displayName ??
+      existing?.displayName ??
       mutation.instanceId,
     command: launch.command,
     args: [...launch.args],
     defaultModel: existing?.defaultModel ?? bundledDriver?.defaults.defaultModel ?? null,
     enabled: resolveProviderInstanceEnabled(instance),
     provider,
+    env: keepsExistingEnv ? (existing?.env ?? []) : agentEnvForInstance(instance, existing),
   };
   return existing
     ? agents.map((agent) => (agent.id === agentId ? next : agent))
@@ -977,6 +1442,7 @@ function optionDescriptorsFromProbe(probe: AgentProbe): Array<ProviderOptionDesc
 function modelsForAgent(
   agent: AcpAgentConfig,
   probe: AgentProbe | undefined,
+  customModels: unknown = [],
 ): Array<ServerProviderModel> {
   const optionDescriptors = probe ? optionDescriptorsFromProbe(probe) : [];
   const capabilities = optionDescriptors.length > 0 ? { optionDescriptors } : null;
@@ -988,11 +1454,35 @@ function modelsForAgent(
     isDefault: choice.value === modelOption?.currentValue?.trim(),
     capabilities,
   }));
-  if (models.length > 0) return models;
-  const fallbackSlug = agent.defaultModel?.trim() || agent.id;
-  return [
-    { slug: fallbackSlug, name: fallbackSlug, isCustom: false, isDefault: true, capabilities },
-  ];
+  const listedModels: Array<ServerProviderModel> =
+    models.length > 0
+      ? models
+      : [
+          {
+            slug: agent.defaultModel?.trim() || agent.id,
+            name: agent.defaultModel?.trim() || agent.id,
+            isCustom: false,
+            isDefault: true,
+            capabilities,
+          },
+        ];
+  // Models added under Settings → Providers, after the agent's own, without repeats.
+  const seenSlugs = new Set(listedModels.map((model) => model.slug));
+  const customEntries = Array.isArray(customModels) ? customModels : [];
+  for (const entry of customEntries) {
+    const slug = (typeof entry === "string" ? entry : asConfigRecord(entry).slug) ?? "";
+    if (typeof slug !== "string" || !slug.trim() || seenSlugs.has(slug.trim())) continue;
+    const name = typeof entry === "string" ? undefined : asConfigRecord(entry).name;
+    seenSlugs.add(slug.trim());
+    listedModels.push({
+      slug: slug.trim(),
+      name: typeof name === "string" && name.trim() ? name.trim() : slug.trim(),
+      isCustom: true,
+      isDefault: false,
+      capabilities,
+    });
+  }
+  return listedModels;
 }
 
 function slashCommandsFromProbe(probe: AgentProbe | undefined): Array<ServerProviderSlashCommand> {
@@ -1202,6 +1692,7 @@ export function mapSystemToServerConfig(
   installsByAgentId: ReadonlyMap<string, AgentInstall> = new Map(),
   keybindings: ResolvedKeybindingsConfig = [],
   issues: ReadonlyArray<ServerConfigIssue> = [],
+  latestVersionsByAgentId: ReadonlyMap<string, string> = new Map(),
 ): ServerConfig {
   const environmentId = EnvironmentId.make(info.environmentId || KINGSCODE_ENVIRONMENT_ID);
   const dataDir = info.dataDir.trim() || "/";
@@ -1238,6 +1729,8 @@ export function mapSystemToServerConfig(
       `${agent.command} not found on PATH`;
     const probeError = probe?.error?.trim() || toolError;
 
+    const managedVersion = trimInstallString(install?.installedVersion);
+    const latestVersion = latestVersionsByAgentId.get(agent.id) ?? null;
     return {
       instanceId: instanceIdForAgentId(agent.id),
       driver,
@@ -1245,6 +1738,26 @@ export function mapSystemToServerConfig(
       enabled: agent.enabled,
       installed: found,
       version,
+      // Only KingsCode's own installs can be updated from here; a copy the user installed
+      // is theirs to update.
+      ...(managedVersion
+        ? {
+            versionAdvisory: {
+              status:
+                latestVersion === null
+                  ? ("unknown" as const)
+                  : latestVersion === managedVersion
+                    ? ("current" as const)
+                    : ("behind_latest" as const),
+              currentVersion: managedVersion,
+              latestVersion,
+              updateCommand: null,
+              canUpdate: true,
+              checkedAt,
+              message: null,
+            },
+          }
+        : {}),
       status: found && !probeError ? "ready" : "warning",
       availability: found ? "available" : "unavailable",
       ...(found
@@ -1260,7 +1773,12 @@ export function mapSystemToServerConfig(
           ? { setup: { canAuthenticate: true, canInstall: true } }
           : {}),
       checkedAt,
-      models: modelsForAgent(agent, probe),
+      models: modelsForAgent(
+        agent,
+        probe,
+        asConfigRecord(serverSettings.providerInstances[instanceIdForAgentId(agent.id)]?.config)
+          .customModels,
+      ),
       slashCommands: slashCommandsFromProbe(probe),
       skills: [],
       ...(probe?.usageLimits ? { usageLimits: usageLimitsFromProbe(probe.usageLimits) } : {}),
@@ -1281,6 +1799,15 @@ export function mapSystemToServerConfig(
       repositoryIdentity: false,
       connectionProbe: true,
       threadStop: true,
+      threadForceStop: true,
+      threadSettlement: true,
+      threadSnooze: true,
+      threadPinning: true,
+      threadPinReorder: true,
+      commandOutputStreaming: true,
+      // Without this the composer rejects non-image files; the daemon accepts them up to
+      // `MAX_FILE_ATTACHMENT_BYTES` (crates/daemon/src/http.rs), which matches this limit.
+      fileAttachments: { maxUploadBytes: PROVIDER_SEND_TURN_MAX_FILE_BYTES },
     },
   };
 
@@ -1296,6 +1823,7 @@ export function mapSystemToServerConfig(
     threadFind: true,
     threadFindProgressive: true,
     scratchWorkspaceRoot: `${dataDir}/scratch`,
+    ...(info.newProjectsRoot ? { newProjectsRoot: info.newProjectsRoot } : {}),
     observability: {
       logsDirectoryPath: `${dataDir}/logs`,
       localTracingEnabled: false,
@@ -1305,7 +1833,10 @@ export function mapSystemToServerConfig(
     },
     settings: {
       ...serverSettings,
-      providerInstances: providerInstancesFromAgents(configuredAgents),
+      providerInstances: providerInstancesFromAgents(
+        configuredAgents,
+        serverSettings.providerInstances,
+      ),
     },
   };
 }
@@ -1380,7 +1911,7 @@ export function mapThreadToShell(
     pendingApprovalsCount > 0 || thread.status === "waiting_approval"
       ? {
           id: RuntimeRequestId.make(`pending-${thread.id}`),
-          kind: "permission",
+          kind: thread.pendingRequestKind === "user_input" ? "user_input" : "permission",
           createdAt: updatedAt,
           blocking: true,
         }
@@ -1394,16 +1925,12 @@ export function mapThreadToShell(
     title: thread.title.trim() || "New Thread",
     providerInstanceId: instanceId,
     modelSelection,
-    runtimeMode: "approval-required",
-    interactionMode: "default",
+    runtimeMode: thread.runtimeMode,
+    interactionMode: thread.interactionMode,
     branch: thread.branch?.trim() ? thread.branch : null,
     worktreePath: thread.worktreePath?.trim() ? thread.worktreePath : null,
-    lineage: {
-      parentThreadId: null,
-      relationshipToParent: null,
-      rootThreadId: threadId,
-    },
-    forkedFrom: null,
+    lineage: mapThreadForkLineage(thread, threadId),
+    forkedFrom: mapThreadForkedFrom(thread),
     activeProviderThreadId: thread.providerSessionId
       ? ProviderThreadId.make(thread.providerSessionId)
       : null,
@@ -1429,8 +1956,7 @@ export function mapThreadToShell(
     createdAt,
     updatedAt,
     archivedAt: thread.archived ? updatedAt : null,
-    settledOverride: null,
-    settledAt: null,
+    ...mapThreadOrganization(thread),
     deletedAt: null,
   };
 }
@@ -1569,10 +2095,68 @@ function mapDaemonWorktreeSetupSnapshot(snap: DaemonWorktreeSetupSnapshot): Work
   };
 }
 
+/**
+ * A daemon pull request as T3's resolved pull request. Throws when gh reported a state T3 has
+ * no name for, which `parse_gh_pr_json` already rules out.
+ */
+function mapDaemonResolvedPullRequest(
+  pullRequest: DaemonGitPullRequestStatus,
+): GitResolvePullRequestResult["pullRequest"] {
+  const state = pullRequest.state;
+  if (state !== "open" && state !== "closed" && state !== "merged") {
+    throw new Error(`Unknown pull request state '${state}'.`);
+  }
+  return {
+    number: pullRequest.number,
+    title: pullRequest.title.trim() || `#${pullRequest.number}`,
+    url: pullRequest.url,
+    baseBranch: pullRequest.baseRef,
+    headBranch: pullRequest.headRef,
+    state,
+  };
+}
+
 function mapDaemonGitRunStackedResult(
   res: DaemonGitRunStackedActionResult,
 ): GitRunStackedActionResult {
   const action = res.action as GitRunStackedActionInput["action"];
+  const pullRequest = res.pullRequest ?? null;
+  if (pullRequest !== null && res.prStatus !== "skipped_not_requested") {
+    return {
+      action,
+      branch: {
+        status: res.branchCreated ? "created" : "skipped_not_requested",
+        ...(res.branchCreated ? { name: res.branchCreated } : {}),
+      },
+      commit: {
+        status: res.commitStatus as GitRunStackedActionResult["commit"]["status"],
+        ...(res.commitSha ? { commitSha: res.commitSha } : {}),
+        ...(res.commitSubject ? { subject: res.commitSubject } : {}),
+      },
+      push: {
+        status: res.pushStatus as GitRunStackedActionResult["push"]["status"],
+        ...(res.pushedBranch ? { branch: res.pushedBranch } : {}),
+        ...(res.upstreamBranch ? { upstreamBranch: res.upstreamBranch } : {}),
+        ...(res.setUpstream ? { setUpstream: true } : {}),
+      },
+      pr: {
+        status: res.prStatus as GitRunStackedActionResult["pr"]["status"],
+        url: pullRequest.url,
+        number: pullRequest.number,
+        baseBranch: pullRequest.baseRef,
+        headBranch: pullRequest.headRef,
+        ...(pullRequest.title.trim() ? { title: pullRequest.title.trim() } : {}),
+      },
+      toast: {
+        title:
+          res.prStatus === "created"
+            ? `Opened pull request #${pullRequest.number}`
+            : `Pull request #${pullRequest.number} is already open`,
+        ...(pullRequest.title.trim() ? { description: pullRequest.title.trim() } : {}),
+        cta: { kind: "open_pr", label: "View pull request", url: pullRequest.url },
+      },
+    };
+  }
   const title =
     res.commitStatus === "created" && res.pushStatus === "pushed"
       ? "Committed and pushed changes"
@@ -1736,6 +2320,320 @@ function mapCheckpointFiles(
     }));
 }
 
+/**
+ * A forked thread's lineage: its source as the parent. The source may since have been deleted,
+ * and the daemon does not track deeper ancestry, so the parent also stands in as the root.
+ */
+function mapThreadForkLineage(
+  thread: DaemonThread,
+  threadId: ThreadId,
+): OrchestrationV2AppThread["lineage"] {
+  const parent = thread.forkedFromThreadId?.trim();
+  return parent
+    ? {
+        parentThreadId: ThreadId.make(parent),
+        relationshipToParent: "fork",
+        rootThreadId: ThreadId.make(parent),
+      }
+    : { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId };
+}
+
+/** Where a forked thread branched off, when the fork copied at least one turn. */
+function mapThreadForkedFrom(thread: DaemonThread): OrchestrationV2AppThread["forkedFrom"] {
+  const parent = thread.forkedFromThreadId?.trim();
+  const turnId = thread.forkedFromTurnId?.trim();
+  return parent && turnId
+    ? { type: "run", threadId: ThreadId.make(parent), runId: RunId.make(turnId) }
+    : null;
+}
+
+/**
+ * The thread's sidebar filing (pin, settle, Active order, snooze, auto-settle) in T3's shape.
+ * Unset values are null, matching a thread the user never filed.
+ */
+function mapThreadOrganization(thread: DaemonThread): {
+  readonly settledOverride: "settled" | "active" | null;
+  readonly settledAt: DateTime.Utc | null;
+  readonly unsettledAt: DateTime.Utc | null;
+  readonly snoozedUntil: DateTime.Utc | null;
+  readonly snoozedAt: DateTime.Utc | null;
+  readonly pinnedAt: DateTime.Utc | null;
+  readonly pinOrderKey: string | null;
+  readonly activeOrderKey: string | null;
+  readonly autoSettleDisabledAt: DateTime.Utc | null;
+} {
+  const organization = thread.organization ?? null;
+  const timeOf = (ms: number | null | undefined) =>
+    ms === null || ms === undefined ? null : utcFromMs(ms);
+  const override = organization?.settledOverride;
+  return {
+    settledOverride: override === "settled" || override === "active" ? override : null,
+    settledAt: timeOf(organization?.settledAtMs),
+    unsettledAt: timeOf(organization?.unsettledAtMs),
+    snoozedUntil: timeOf(organization?.snoozedUntilMs),
+    snoozedAt: timeOf(organization?.snoozedAtMs),
+    pinnedAt: timeOf(organization?.pinnedAtMs),
+    pinOrderKey: organization?.pinOrderKey?.trim() || null,
+    activeOrderKey: organization?.activeOrderKey?.trim() || null,
+    autoSettleDisabledAt: timeOf(organization?.autoSettleDisabledAtMs),
+  };
+}
+
+/** Epoch milliseconds of an ISO timestamp or a DateTime value from a T3 command. */
+function epochMsOf(value: DateTime.Utc | string): number {
+  return typeof value === "string" ? Date.parse(value) : DateTime.toEpochMillis(value);
+}
+
+/** The daemon's `thread.organize` action for one of T3's sidebar filing commands. */
+function mapThreadOrganizeAction(
+  cmd: Extract<
+    OrchestrationV2Command,
+    {
+      type:
+        | "thread.settle"
+        | "thread.auto-settle"
+        | "thread.unsettle"
+        | "thread.auto-settle.set"
+        | "thread.snooze"
+        | "thread.unsnooze"
+        | "thread.pin"
+        | "thread.unpin"
+        | "thread.pin.reorder"
+        | "thread.active.reorder";
+    }
+  >,
+): ThreadOrganizeAction {
+  switch (cmd.type) {
+    case "thread.pin":
+      return { action: "pin", ...(cmd.orderKey !== undefined ? { orderKey: cmd.orderKey } : {}) };
+    case "thread.unpin":
+      return { action: "unpin" };
+    case "thread.pin.reorder":
+      return { action: "pin_reorder", orderKey: cmd.orderKey };
+    case "thread.active.reorder":
+      return { action: "active_reorder", orderKey: cmd.orderKey };
+    case "thread.settle":
+      return {
+        action: "settle",
+        ...(cmd.expectedLatestRunId !== undefined
+          ? { expectedLatestTurnId: cmd.expectedLatestRunId }
+          : {}),
+        ...(cmd.settledAt !== undefined ? { settledAtMs: epochMsOf(cmd.settledAt) } : {}),
+      };
+    case "thread.auto-settle":
+      return {
+        action: "auto_settle",
+        snapshotAtMs: epochMsOf(cmd.snapshotAt),
+        ...(cmd.settledAt !== undefined ? { settledAtMs: epochMsOf(cmd.settledAt) } : {}),
+      };
+    case "thread.unsettle":
+      return {
+        action: "unsettle",
+        ...(cmd.restoreUnsettledAt !== undefined && cmd.restoreUnsettledAt !== null
+          ? { restoreUnsettledAtMs: epochMsOf(cmd.restoreUnsettledAt) }
+          : {}),
+      };
+    case "thread.auto-settle.set":
+      return { action: "set_auto_settle", enabled: cmd.enabled };
+    case "thread.snooze":
+      return { action: "snooze", snoozedUntilMs: epochMsOf(cmd.snoozedUntil) };
+    case "thread.unsnooze":
+      return { action: "unsnooze" };
+  }
+}
+
+const GITHUB_PROVIDER = SourceControlProviderKind.make("github");
+
+/** The only source control host KingsCode drives (through the GitHub CLI). */
+function requireGithubProvider(provider: string | undefined): void {
+  if (provider !== undefined && provider !== "github") {
+    throw new Error(`${provider} repositories aren't available in KingsCode yet.`);
+  }
+}
+
+/** Git and the GitHub CLI as T3's source control discovery result. */
+function mapDaemonSourceControlDiscovery(
+  discovery: DaemonSourceControlDiscoveryResult,
+): SourceControlDiscoveryResult {
+  const optionOf = (value: string | null) =>
+    value !== null && value.trim() ? Option.some(value.trim()) : Option.none();
+  return {
+    versionControlSystems: [
+      {
+        kind: "git",
+        implemented: true,
+        label: "Git",
+        executable: "git",
+        status: discovery.gitAvailable ? "available" : "missing",
+        version: optionOf(discovery.gitVersion),
+        installHint: "Install Git (xcode-select --install on macOS).",
+        detail: optionOf(discovery.gitDetail),
+      },
+    ],
+    sourceControlProviders: [
+      {
+        kind: GITHUB_PROVIDER,
+        label: "GitHub",
+        executable: "gh",
+        status: discovery.ghAvailable ? "available" : "missing",
+        version: optionOf(discovery.ghVersion),
+        installHint: "Install the GitHub CLI (brew install gh), then run `gh auth login`.",
+        detail: optionOf(discovery.ghDetail),
+        auth: {
+          status: discovery.ghAuthenticated ? "authenticated" : "unauthenticated",
+          account: optionOf(discovery.ghAccount?.login ?? null),
+          host: optionOf(discovery.ghAccount?.host ?? null),
+          detail: optionOf(discovery.ghAuthDetail),
+        },
+      },
+    ],
+  };
+}
+
+function mapDaemonRepositoryInfo(repository: DaemonGitRepositoryInfo): SourceControlRepositoryInfo {
+  return {
+    provider: GITHUB_PROVIDER,
+    nameWithOwner: repository.fullName,
+    url: repository.htmlUrl,
+    sshUrl: repository.sshCloneUrl,
+  };
+}
+
+const PROJECT_CLONE_STAGES = [
+  "connecting",
+  "counting",
+  "receiving",
+  "resolving",
+  "checkout",
+] as const;
+
+/**
+ * A daemon clone job as T3's clone snapshot. The daemon's `stage` is the job's lifecycle
+ * (`completed`, `failed`, `cancelled`, or still working) and its `phase` is git's progress step.
+ */
+function mapDaemonCloneSnapshot(snapshot: DaemonGitCloneJobSnapshot): ProjectCloneSnapshot {
+  const phase: ProjectCloneSnapshot["phase"] =
+    snapshot.stage === "completed"
+      ? "done"
+      : snapshot.stage === "failed"
+        ? "failed"
+        : snapshot.stage === "cancelled"
+          ? "cancelled"
+          : "running";
+  const stage =
+    PROJECT_CLONE_STAGES.find((candidate) => candidate === snapshot.phase) ?? "connecting";
+  return {
+    projectId: ProjectId.make(snapshot.projectId),
+    remoteUrl: snapshot.url,
+    destinationPath: snapshot.workspaceRoot,
+    repository: null,
+    phase,
+    stage,
+    percent: snapshot.percent,
+    detail: snapshot.detail?.slice(0, PROJECT_CLONE_DETAIL_MAX_LENGTH) ?? null,
+    error: snapshot.error?.slice(0, PROJECT_CLONE_ERROR_MAX_LENGTH) ?? null,
+    startedAt: isoFromMs(snapshot.startedAtMs),
+    endedAt: snapshot.endedAtMs === null ? null : isoFromMs(snapshot.endedAtMs),
+    sequence: snapshot.sequence,
+  };
+}
+
+/**
+ * Splits a clone destination into the folder to clone into and the new directory's name, as
+ * the daemon takes them. Throws for a destination without a parent folder.
+ */
+function splitCloneDestination(destinationPath: string): {
+  parentPath: string;
+  directoryName: string;
+} {
+  const trimmed = destinationPath.trim().replace(/\/+$/, "");
+  const slash = trimmed.lastIndexOf("/");
+  if (slash <= 0 || slash === trimmed.length - 1) {
+    throw new Error(`Choose a folder to clone into, not '${destinationPath}'.`);
+  }
+  return { parentPath: trimmed.slice(0, slash), directoryName: trimmed.slice(slash + 1) };
+}
+
+/** What `git.clone` clones: the remote URL, else the `owner/repo` reference. */
+function resolveCloneSource(input: { remoteUrl?: string; repository?: string }): string {
+  const source = input.remoteUrl?.trim() || input.repository?.trim();
+  if (!source) throw new Error("Enter a repository or URL to clone.");
+  return source;
+}
+
+/**
+ * The task a Claude Task/Agent tool call hands its subagent (`rawInput.prompt`, else its
+ * `description`), or null for any other tool call. Spilled inputs are not subagent calls.
+ */
+function readSubagentPrompt(rawInput: JsonValue): string | null {
+  if (rawInput === null || typeof rawInput !== "object" || Array.isArray(rawInput)) return null;
+  const subagentType = rawInput["subagent_type"];
+  if (typeof subagentType !== "string" || !subagentType.trim()) return null;
+  const prompt = rawInput["prompt"];
+  const description = rawInput["description"];
+  if (typeof prompt === "string" && prompt.trim()) return prompt;
+  if (typeof description === "string" && description.trim()) return description;
+  return subagentType;
+}
+
+/**
+ * Shows Claude subagents as T3 subagent cards: each Task/Agent tool call becomes a `subagent`
+ * item (its prompt, the latest step its subagent took while running, and its result), and every
+ * call the subagent made points at that card through `parentItemId`.
+ */
+function presentSubagentWork(
+  items: Array<OrchestrationV2TurnItem>,
+  subagentPromptsByCallId: ReadonlyMap<string, string>,
+  parentCallIdByCallId: ReadonlyMap<string, string>,
+  provider: {
+    readonly driver: ProviderDriverKind;
+    readonly providerInstanceId: OrchestrationV2AppThread["providerInstanceId"];
+  },
+): void {
+  if (subagentPromptsByCallId.size === 0 && parentCallIdByCallId.size === 0) return;
+  const toolItemId = (callId: string) => TurnItemId.make(`item-tool-${callId}`);
+  const latestStepByParent = new Map<string, string>();
+  for (const [callId, parentCallId] of parentCallIdByCallId) {
+    const index = items.findIndex((item) => item.id === toolItemId(callId));
+    const child = items[index];
+    if (child === undefined) continue;
+    items[index] = { ...child, parentItemId: toolItemId(parentCallId) };
+    if (child.title) latestStepByParent.set(parentCallId, child.title);
+  }
+  for (const [callId, prompt] of subagentPromptsByCallId) {
+    const index = items.findIndex((item) => item.id === toolItemId(callId));
+    const call = items[index];
+    if (call === undefined || call.type !== "command_execution") continue;
+    const latestStep = latestStepByParent.get(callId);
+    const isRunning = call.status === "running" || call.status === "waiting";
+    items[index] = {
+      id: call.id,
+      threadId: call.threadId,
+      runId: call.runId,
+      nodeId: call.nodeId,
+      providerThreadId: call.providerThreadId,
+      providerTurnId: call.providerTurnId,
+      nativeItemRef: call.nativeItemRef,
+      parentItemId: call.parentItemId,
+      ordinal: call.ordinal,
+      status: call.status,
+      title: call.title,
+      startedAt: call.startedAt,
+      completedAt: call.completedAt,
+      updatedAt: call.updatedAt,
+      type: "subagent",
+      subagentId: call.nodeId,
+      origin: "provider_native",
+      driver: provider.driver,
+      providerInstanceId: provider.providerInstanceId,
+      childThreadId: null,
+      prompt,
+      ...(isRunning && latestStep !== undefined ? { progress: latestStep } : {}),
+      result: call.output?.trim() ? call.output : null,
+    };
+  }
+}
+
 function parseCheckpointTurnIndex(checkpointId: string): number | null {
   const match = /^cp:.+:(\d+)$/.exec(checkpointId);
   if (!match) return null;
@@ -1780,6 +2678,7 @@ interface ToolAccumulator {
    */
   inputIsTitle: boolean;
   rawOutput: string;
+  spilledToBlob: boolean;
   status: OrchestrationV2TurnItemStatus;
   outputIndicatesFailure: boolean;
   startedAt: DateTime.Utc;
@@ -1795,6 +2694,13 @@ interface ToolAccumulator {
  */
 export function buildThreadProjection(
   input: BuildThreadProjectionInput,
+): OrchestrationV2ThreadProjection {
+  return buildThreadProjectionWithClipping(input, true);
+}
+
+function buildThreadProjectionWithClipping(
+  input: BuildThreadProjectionInput,
+  clipToolOutputs: boolean,
 ): OrchestrationV2ThreadProjection {
   const { thread, turns, events, inFlight, liveDeltas = [], projectRootPath } = input;
   const threadId = ThreadId.make(thread.id);
@@ -1818,22 +2724,17 @@ export function buildThreadProjection(
     title: thread.title.trim() || "New Thread",
     providerInstanceId: instanceId,
     modelSelection,
-    runtimeMode: "approval-required",
-    interactionMode: "default",
+    runtimeMode: thread.runtimeMode,
+    interactionMode: thread.interactionMode,
     branch: thread.branch?.trim() ? thread.branch : null,
     worktreePath: thread.worktreePath?.trim() ? thread.worktreePath : null,
     activeProviderThreadId: resolvedProviderThreadId,
-    lineage: {
-      parentThreadId: null,
-      relationshipToParent: null,
-      rootThreadId: threadId,
-    },
-    forkedFrom: null,
+    lineage: mapThreadForkLineage(thread, threadId),
+    forkedFrom: mapThreadForkedFrom(thread),
     createdAt,
     updatedAt,
     archivedAt: thread.archived ? updatedAt : null,
-    settledOverride: null,
-    settledAt: null,
+    ...mapThreadOrganization(thread),
     lastVisitedAt: null,
     deletedAt: null,
   };
@@ -1965,8 +2866,17 @@ export function buildThreadProjection(
   const rawItems: Array<OrchestrationV2TurnItem> = [];
   const plansById = new Map<string, OrchestrationV2PlanArtifact>();
   const toolAccumulators = new Map<string, ToolAccumulator>();
+  // Claude Task/Agent calls (by call id) and, for calls a subagent made, the Task call that ran it.
+  const subagentPromptsByCallId = new Map<string, string>();
+  const parentCallIdByCallId = new Map<string, string>();
   const runtimeRequestsById = new Map<string, OrchestrationV2RuntimeRequest>();
   const approvalItemIndexById = new Map<string, number>();
+  const userInputItemIndexById = new Map<string, number>();
+  const userInputSpecsById = new Map<string, UserInputPromptSpec>();
+  const contextUsageByTurnId = new Map<
+    string,
+    { readonly used: number; readonly size: number; readonly updatedAt: DateTime.Utc }
+  >();
 
   const toRunId = (turnId: string | null): RunId | null =>
     turnId && turnById.has(turnId) ? RunId.make(turnId) : turnId ? RunId.make(turnId) : null;
@@ -2104,6 +3014,9 @@ export function buildThreadProjection(
         const runId = toRunId(evt.turn_id);
         const nodeId = NodeId.make(`node-tool-${evt.call_id}`);
         const input = formatRawInputSummary(evt.title, evt.raw_input);
+        const subagentPrompt = readSubagentPrompt(evt.raw_input);
+        if (subagentPrompt !== null) subagentPromptsByCallId.set(evt.call_id, subagentPrompt);
+        if (evt.parent_call_id) parentCallIdByCallId.set(evt.call_id, evt.parent_call_id);
         const acc: ToolAccumulator = {
           callId: evt.call_id,
           turnId: evt.turn_id,
@@ -2113,6 +3026,7 @@ export function buildThreadProjection(
           input,
           inputIsTitle: input === (evt.title || "tool_call"),
           rawOutput: "",
+          spilledToBlob: false,
           status: "running",
           outputIndicatesFailure: false,
           startedAt: evtTimestamp,
@@ -2158,6 +3072,7 @@ export function buildThreadProjection(
           }
           if (nextOutput.length > 0) {
             existing.rawOutput = nextOutput;
+            existing.spilledToBlob = isSpilledBlobPayload(evt.output, evt.raw_output);
           }
           existing.status = mappedStatus;
           existing.outputIndicatesFailure = failed;
@@ -2167,9 +3082,11 @@ export function buildThreadProjection(
           }
           const idx = rawItems.findIndex((item) => item.id === itemId);
           if (idx !== -1) {
-            const clipped = existing.rawOutput
-              ? truncateToolOutput(existing.rawOutput).text
-              : undefined;
+            const outputFields = formatToolItemOutput(
+              existing.rawOutput,
+              existing.spilledToBlob,
+              clipToolOutputs,
+            );
             rawItems[idx] = {
               id: itemId,
               threadId,
@@ -2187,12 +3104,13 @@ export function buildThreadProjection(
               updatedAt: evtTimestamp,
               type: "command_execution",
               input: existing.input,
-              ...(clipped !== undefined ? { output: clipped } : {}),
+              ...outputFields,
               outputIndicatesFailure: existing.outputIndicatesFailure,
             };
           }
         } else {
-          const clipped = nextOutput.length > 0 ? truncateToolOutput(nextOutput).text : undefined;
+          const spilledToBlob = isSpilledBlobPayload(evt.output, evt.raw_output);
+          const outputFields = formatToolItemOutput(nextOutput, spilledToBlob, clipToolOutputs);
           const runId = toRunId(evt.turn_id);
           const nodeId = NodeId.make(`node-tool-${evt.call_id}`);
           const acc: ToolAccumulator = {
@@ -2204,6 +3122,7 @@ export function buildThreadProjection(
             input: evt.kind === "tool_call_updated" && evt.title ? evt.title : evt.call_id,
             inputIsTitle: true,
             rawOutput: nextOutput,
+            spilledToBlob,
             status: mappedStatus,
             outputIndicatesFailure: failed,
             startedAt: evtTimestamp,
@@ -2228,7 +3147,7 @@ export function buildThreadProjection(
             updatedAt: evtTimestamp,
             type: "command_execution",
             input: acc.input,
-            ...(clipped !== undefined ? { output: clipped } : {}),
+            ...outputFields,
             outputIndicatesFailure: acc.outputIndicatesFailure,
           });
         }
@@ -2280,6 +3199,47 @@ export function buildThreadProjection(
         } else {
           rawItems[existingIdx] = planItem;
         }
+        break;
+      }
+
+      case "proposed_plan": {
+        const planId = PlanId.make(evt.plan_id);
+        const runId = toRunId(evt.turn_id);
+        const nodeId = NodeId.make(`node-proposed-plan-${evt.plan_id}`);
+        for (const [existingId, existingPlan] of plansById.entries()) {
+          if (existingPlan.kind === "proposed_plan" && existingPlan.status !== "superseded") {
+            plansById.set(existingId, { ...existingPlan, status: "superseded" });
+          }
+        }
+        plansById.set(planId, {
+          id: planId,
+          threadId,
+          runId,
+          nodeId,
+          status: "active",
+          kind: "proposed_plan",
+          markdown: evt.markdown,
+        });
+        rawItems.push({
+          id: TurnItemId.make(`item-proposed-plan-${evt.plan_id}`),
+          threadId,
+          runId,
+          nodeId,
+          providerThreadId: appThread.activeProviderThreadId,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: rawItems.length,
+          status: "completed",
+          title: "Plan",
+          startedAt: evtTimestamp,
+          completedAt: evtTimestamp,
+          updatedAt: evtTimestamp,
+          type: "proposed_plan",
+          planId,
+          markdown: evt.markdown,
+          streaming: false,
+        });
         break;
       }
 
@@ -2379,6 +3339,90 @@ export function buildThreadProjection(
         break;
       }
 
+      case "user_input_requested": {
+        const requestId = RuntimeRequestId.make(evt.request_id);
+        const runId = toRunId(evt.turn_id);
+        const nodeId = NodeId.make(`node-user-input-${evt.request_id}`);
+        const spec = buildUserInputPromptSpec(evt.requested_schema, evt.message);
+        userInputSpecsById.set(evt.request_id, spec);
+        runtimeRequestsById.set(evt.request_id, {
+          id: requestId,
+          nodeId,
+          providerTurnId: null,
+          nativeRequestRef: null,
+          kind: "user_input",
+          status: "pending",
+          responseCapability: {
+            type: "live",
+            providerSessionId: ProviderSessionId.make(
+              thread.providerSessionId || `session-${thread.id}`,
+            ),
+          },
+          createdAt: evtTimestamp,
+          resolvedAt: null,
+        });
+        const idx = rawItems.length;
+        userInputItemIndexById.set(evt.request_id, idx);
+        rawItems.push({
+          id: TurnItemId.make(`item-user-input-${evt.request_id}`),
+          threadId,
+          runId,
+          nodeId,
+          providerThreadId: appThread.activeProviderThreadId,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: idx,
+          status: "running",
+          title: null,
+          startedAt: evtTimestamp,
+          completedAt: null,
+          updatedAt: evtTimestamp,
+          type: "user_input_request",
+          requestId,
+          questions: [...spec.questions],
+        });
+        break;
+      }
+
+      case "user_input_resolved": {
+        const existingReq = runtimeRequestsById.get(evt.request_id);
+        const nextReqStatus: OrchestrationV2RuntimeRequest["status"] =
+          evt.status === "expired"
+            ? "expired"
+            : evt.status === "cancelled"
+              ? "cancelled"
+              : "resolved";
+        const resolvedAnswers =
+          evt.status === "answered" && evt.content !== null && evt.content !== undefined
+            ? (userInputSpecsById.get(evt.request_id)?.toAnswers(evt.content) ??
+              (typeof evt.content === "object" && !Array.isArray(evt.content)
+                ? (evt.content as ProviderUserInputAnswers)
+                : undefined))
+            : undefined;
+        if (existingReq) {
+          runtimeRequestsById.set(evt.request_id, {
+            ...existingReq,
+            status: nextReqStatus,
+            resolvedAt: evtTimestamp,
+            ...(resolvedAnswers !== undefined ? { answers: resolvedAnswers } : {}),
+          });
+        }
+        const itemIdx = userInputItemIndexById.get(evt.request_id);
+        if (itemIdx !== undefined) {
+          const prevItem = rawItems[itemIdx];
+          if (prevItem && prevItem.type === "user_input_request") {
+            rawItems[itemIdx] = {
+              ...prevItem,
+              status: evt.status === "answered" ? "completed" : "cancelled",
+              completedAt: evtTimestamp,
+              updatedAt: evtTimestamp,
+            };
+          }
+        }
+        break;
+      }
+
       case "turn_failed": {
         const runId = toRunId(evt.turn_id);
         rawItems.push({
@@ -2411,9 +3455,17 @@ export function buildThreadProjection(
         latestQueue = evt.queued;
         break;
 
+      case "context_usage": {
+        contextUsageByTurnId.set(evt.turn_id, {
+          used: evt.used,
+          size: evt.size,
+          updatedAt: evtTimestamp,
+        });
+        break;
+      }
+
       case "turn_started":
       case "mode_changed":
-      case "context_usage":
       case "turn_completed":
       case "turn_interrupted":
       case "session_exited":
@@ -2427,6 +3479,11 @@ export function buildThreadProjection(
         break;
     }
   }
+
+  presentSubagentWork(rawItems, subagentPromptsByCallId, parentCallIdByCallId, {
+    driver: driverForAgentId(thread.providerAgentId),
+    providerInstanceId: appThread.providerInstanceId,
+  });
 
   // Queued follow-ups become queued runs, which the composer's queue panel lists and acts on.
   // The queue only waits on its own while a turn runs; otherwise it is paused (held) until the
@@ -2535,14 +3592,16 @@ export function buildThreadProjection(
       const acc = toolAccumulators.get(delta.call_id);
       if (acc && acc.status === "running") {
         acc.rawOutput += delta.chunk;
+        acc.spilledToBlob = false;
         const itemId = TurnItemId.make(`item-tool-${delta.call_id}`);
         const idx = rawItems.findIndex((item) => item.id === itemId);
         if (idx !== -1) {
           const prev = rawItems[idx];
           if (prev && prev.type === "command_execution") {
+            const outputFields = formatToolItemOutput(acc.rawOutput, false, clipToolOutputs);
             rawItems[idx] = {
               ...prev,
-              output: truncateToolOutput(acc.rawOutput).text,
+              ...outputFields,
             };
           }
         }
@@ -2673,6 +3732,52 @@ export function buildThreadProjection(
     });
   }
 
+  for (const pending of inFlight?.pendingUserInputs ?? []) {
+    if (pending.status !== "pending" || runtimeRequestsById.has(pending.id)) {
+      continue;
+    }
+    const requestId = RuntimeRequestId.make(pending.id);
+    const runId = toRunId(pending.turnId);
+    const nodeId = NodeId.make(`node-user-input-${pending.id}`);
+    const reqTs = utcFromMs(pending.createdAtMs);
+    const spec = buildUserInputPromptSpec(pending.requestedSchema, pending.message);
+    runtimeRequestsById.set(pending.id, {
+      id: requestId,
+      nodeId,
+      providerTurnId: null,
+      nativeRequestRef: null,
+      kind: "user_input",
+      status: "pending",
+      responseCapability: {
+        type: "live",
+        providerSessionId: ProviderSessionId.make(
+          thread.providerSessionId || `session-${thread.id}`,
+        ),
+      },
+      createdAt: reqTs,
+      resolvedAt: null,
+    });
+    rawItems.push({
+      id: TurnItemId.make(`item-user-input-${pending.id}`),
+      threadId,
+      runId,
+      nodeId,
+      providerThreadId: appThread.activeProviderThreadId,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: rawItems.length,
+      status: "running",
+      title: null,
+      startedAt: reqTs,
+      completedAt: null,
+      updatedAt: reqTs,
+      type: "user_input_request",
+      requestId,
+      questions: [...spec.questions],
+    });
+  }
+
   const normalizedItems: OrchestrationV2TurnItem[] = rawItems.map((item, ordinal) => ({
     ...item,
     ordinal,
@@ -2701,11 +3806,16 @@ export function buildThreadProjection(
   const providerThreadIdForTurns =
     resolvedProviderThreadId ?? ProviderThreadId.make(`session-${thread.id}`);
   const presentedRuns = runs.map((run) => {
-    const isAnsweredRunning = run.status === "running" && answeringRunIds.has(run.id);
+    const isAnsweredRunning =
+      run.status === "running" && (answeringRunIds.has(run.id) || contextUsageByTurnId.has(run.id));
     const isSettled =
       run.status === "completed" || run.status === "interrupted" || run.status === "failed";
     if (!isAnsweredRunning && !isSettled) return run;
     const activeAttemptId = RunAttemptId.make(`attempt-${run.id}`);
+    const tokenUsage = buildProviderTurnTokenUsage(
+      contextUsageByTurnId.get(run.id),
+      turnById.get(run.id),
+    );
     providerTurns.push({
       id: ProviderTurnId.make(`provider-turn-${run.id}`),
       providerThreadId: providerThreadIdForTurns,
@@ -2716,6 +3826,7 @@ export function buildThreadProjection(
       status: run.status,
       startedAt: run.startedAt,
       completedAt: run.completedAt,
+      ...(tokenUsage !== undefined ? { tokenUsage } : {}),
     });
     return { ...run, activeAttemptId };
   });
@@ -3409,6 +4520,42 @@ function createProviderInstallController({
         Effect.mapError((error) => toSetupError(instanceId, "cancel", error.message)),
       ),
 
+    /**
+     * Installs the latest release over KingsCode's managed install and waits for it to finish,
+     * so the caller's progress state lasts as long as the download.
+     */
+    update: ({ instanceId }: ProviderSetupInput) =>
+      Effect.gen(function* () {
+        const agentId = agentIdForInstanceId(instanceId);
+        // Claims the poll so an opened Setup section does not start a second one.
+        pollingInstances.add(instanceId);
+        let { install } = yield* runDaemonRpc<AgentInstallResult>("agent.install.start", {
+          agentId,
+        });
+        recordInstall(instanceId, install);
+        while (isInstallPhaseRunning(install.phase)) {
+          yield* Effect.sleep(INSTALL_POLL_INTERVAL);
+          ({ install } = yield* runDaemonRpc<AgentInstallResult>("agent.install.status", {
+            agentId,
+          }));
+          recordInstall(instanceId, install);
+        }
+        if (install.phase !== "succeeded") {
+          return yield* Effect.fail(
+            new Error(trimInstallString(install.message) ?? "The update did not finish."),
+          );
+        }
+        yield* onInstallChanged(agentId, false);
+        notifyListeners(instanceId, install);
+        return install;
+      }).pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            pollingInstances.delete(instanceId);
+          }),
+        ),
+      ),
+
     remove: ({ instanceId }: ProviderSetupInput) =>
       Effect.gen(function* () {
         const agentId = agentIdForInstanceId(instanceId);
@@ -3464,7 +4611,112 @@ export function createKingsCodeRpcSessionLayer(
         let cachedKeybindingIssues: ServerConfigIssue[] = [];
         const probesByAgentId = new Map<string, AgentProbe>();
         const installsByAgentId = new Map<string, AgentInstall>();
+        // Newest registry release per agent with a managed install, for the update advisory.
+        const latestVersionsByAgentId = new Map<string, string>();
         const cachedProjectsById = new Map<string, DaemonProject>();
+        const cachedThreadsById = new Map<
+          string,
+          {
+            projectId: string;
+            title: string;
+            hasTurn: boolean;
+            userRenamed: boolean;
+          }
+        >();
+
+        const recordCachedThread = (
+          thread: Pick<DaemonThread, "id" | "projectId" | "title" | "latestTurnId">,
+          options?: { readonly hasTurn?: boolean; readonly userRenamed?: boolean },
+        ) => {
+          const existing = cachedThreadsById.get(thread.id);
+          cachedThreadsById.set(thread.id, {
+            projectId: thread.projectId,
+            title: thread.title,
+            hasTurn:
+              (options?.hasTurn ?? false) ||
+              (existing?.hasTurn ?? false) ||
+              thread.latestTurnId !== null,
+            userRenamed: options?.userRenamed ?? existing?.userRenamed ?? false,
+          });
+        };
+
+        const isAutoGeneratedThreadTitle = (
+          currentTitle: string,
+          firstMessage: {
+            readonly text: string;
+            readonly attachments?: ReadonlyArray<Pick<ChatAttachment, "type" | "name">>;
+            readonly titleSeed?: string;
+          },
+        ): boolean => {
+          const trimmed = currentTitle.trim();
+          if (trimmed === "" || trimmed === "New thread" || trimmed === "New Thread") {
+            return true;
+          }
+          const derived = deriveThreadTitleSeed({
+            text: firstMessage.text,
+            attachments: firstMessage.attachments ?? [],
+          });
+          if (trimmed === derived) {
+            return true;
+          }
+          if (firstMessage.titleSeed !== undefined && trimmed === firstMessage.titleSeed.trim()) {
+            return true;
+          }
+          return false;
+        };
+
+        const resolveThreadTitleGenerator = (projectId: string | null) => {
+          const projectSettings = resolveProjectSettings(
+            cachedServerSettings,
+            projectId === null ? null : ProjectId.make(projectId),
+          ).settings;
+          const agent = resolveTextGenerationAgent(
+            projectSettings.textGenerationModelSelection,
+            latestServerConfig.providers,
+          );
+          if (!agent) return null;
+          const instructions = projectSettings.threadTitleInstructions.trim();
+          return {
+            ...agent,
+            ...(instructions ? { instructions } : {}),
+          };
+        };
+
+        const requestThreadTitleGeneration = (
+          threadId: string,
+          projectId: string | null,
+          onlyIfTitleIs?: string,
+        ): Promise<unknown> => {
+          const generator = resolveThreadTitleGenerator(projectId);
+          if (!generator) {
+            return Promise.reject(
+              new Error(
+                "No provider is available to generate a thread title. Configure a provider in Settings.",
+              ),
+            );
+          }
+          return daemonClient.request("thread.generate_title", {
+            threadId,
+            textGenerationAgentId: generator.agentId,
+            ...(generator.model !== null ? { textGenerationModel: generator.model } : {}),
+            ...(generator.instructions !== undefined
+              ? { instructions: generator.instructions }
+              : {}),
+            ...(onlyIfTitleIs !== undefined ? { onlyIfTitleIs } : {}),
+          });
+        };
+
+        const triggerBackgroundThreadTitleGeneration = (
+          threadId: string,
+          projectId: string | null,
+        ) => {
+          if (!resolveThreadTitleGenerator(projectId)) return;
+          // The daemon renames only if the title is unchanged when generation finishes.
+          const currentTitle = cachedThreadsById.get(threadId)?.title;
+          void requestThreadTitleGeneration(threadId, projectId, currentTitle).catch((err) => {
+            console.warn("Background thread title generation failed:", err);
+          });
+        };
 
         const [info, envHealth, settingsRes, uiSettingsRes, keybindingsRes] = yield* Effect.all([
           runDaemonRpc<SystemInfo>("system.info"),
@@ -3505,6 +4757,7 @@ export function createKingsCodeRpcSessionLayer(
             installsByAgentId,
             cachedKeybindings,
             cachedKeybindingIssues,
+            latestVersionsByAgentId,
           );
         let latestServerConfig = buildServerConfig();
         // Every open server-config stream, so settings and provider changes reach the UI live.
@@ -3647,6 +4900,50 @@ export function createKingsCodeRpcSessionLayer(
         yield* Effect.forEach(enabledAgentIds(), (agentId) =>
           probeAgentInBackground(agentId, false),
         );
+
+        /**
+         * Reads each managed install and, for installed ones, the registry's newest release, so
+         * Settings → Providers can offer an update. The daemon caches the registry for an hour.
+         */
+        const managedVersionsSnapshot = () =>
+          JSON.stringify([[...installsByAgentId], [...latestVersionsByAgentId]]);
+        const refreshManagedVersions = Effect.suspend(() => {
+          const before = managedVersionsSnapshot();
+          return Effect.forEach(
+            selectConfiguredAgents(cachedAppSettings, cachedEnvHealth).filter((agent) =>
+              MANAGED_INSTALL_COMMANDS.has(agent.command.trim()),
+            ),
+            (agent) =>
+              runDaemonRpc<AgentInstallResult>("agent.install.status", { agentId: agent.id }).pipe(
+                Effect.flatMap(({ install }) => {
+                  installsByAgentId.set(agent.id, install);
+                  if (!trimInstallString(install.installedVersion)) return Effect.void;
+                  return runDaemonRpc<AgentInstallLatest>("agent.install.latest", {
+                    agentId: agent.id,
+                  }).pipe(
+                    Effect.map(({ latestVersion }) => {
+                      const latest = trimInstallString(latestVersion);
+                      if (latest) latestVersionsByAgentId.set(agent.id, latest);
+                      else latestVersionsByAgentId.delete(agent.id);
+                    }),
+                  );
+                }),
+                Effect.catch((error) =>
+                  Effect.logWarning(
+                    `Could not check for a newer ${agent.displayName}: ${error.message}`,
+                  ),
+                ),
+              ),
+            { concurrency: "unbounded", discard: true },
+          ).pipe(
+            Effect.tap(() =>
+              Effect.sync(() => {
+                if (managedVersionsSnapshot() !== before) publishServerConfig();
+              }),
+            ),
+          );
+        });
+        yield* Effect.forkIn(refreshManagedVersions, sessionScope);
 
         // Ref-counts active git watcher subscriptions per workspace directory so
         // `subscribeVcsStatus` and `subscribeVcsBranch` can share one daemon watcher.
@@ -3962,11 +5259,18 @@ export function createKingsCodeRpcSessionLayer(
           threadId: string,
         ): Promise<OrchestrationV2ThreadProjection> => {
           const res = await daemonClient.request<ThreadGetResult>("thread.get", { threadId });
+          recordCachedThread(res.thread, { hasTurn: res.turns.length > 0 });
           return buildThreadProjection({
             thread: res.thread,
             turns: res.turns,
             events: [],
-            inFlight: { messages: [], pendingApprovals: res.pendingApprovals },
+            inFlight: {
+              messages: [],
+              pendingApprovals: res.pendingApprovals,
+              ...(res.pendingUserInputs !== undefined
+                ? { pendingUserInputs: res.pendingUserInputs }
+                : {}),
+            },
             projectRootPath: cachedProjectsById.get(res.thread.projectId)?.rootPath,
           });
         };
@@ -3980,11 +5284,20 @@ export function createKingsCodeRpcSessionLayer(
         ): Promise<OrchestrationV2ThreadLaunchResult> => {
           let threadId = input.threadId;
           let resumed = false;
+          let existingThreadRes: ThreadGetResult | null = null;
+          let existingThread: DaemonThread | null = null;
+          let createdThread: DaemonThread | null = null;
           if (threadId !== undefined && input.reuseExistingThread === true) {
-            resumed = await daemonClient.request("thread.get", { threadId }).then(
-              () => true,
-              () => false,
-            );
+            existingThreadRes = await daemonClient
+              .request<ThreadGetResult>("thread.get", { threadId })
+              .catch(() => null);
+            existingThread = existingThreadRes?.thread ?? null;
+            if (existingThread !== null && existingThreadRes !== null) {
+              recordCachedThread(existingThread, {
+                hasTurn: existingThreadRes.turns.length > 0,
+              });
+            }
+            resumed = existingThread !== null;
           }
           if (!resumed) {
             const strategy = input.workspaceStrategy;
@@ -3995,6 +5308,8 @@ export function createKingsCodeRpcSessionLayer(
               providerAgentId: agentIdForInstanceId(input.modelSelection.instanceId),
               model: input.modelSelection.model,
               workspaceMode: strategy.type === "root" ? "local" : "worktree",
+              runtimeMode: input.runtimeMode,
+              interactionMode: input.interactionMode,
               ...(strategy.branch ? { branch: strategy.branch } : {}),
               // Names the thread's own folder when it starts in "No project".
               ...(input.initialMessage?.text ? { initialMessage: input.initialMessage.text } : {}),
@@ -4011,11 +5326,28 @@ export function createKingsCodeRpcSessionLayer(
               "thread.create",
               createParams,
             );
+            createdThread = created.thread;
+            recordCachedThread(created.thread);
             threadId = ThreadId.make(created.thread.id);
+          } else if (threadId !== undefined && existingThread !== null) {
+            if (existingThread.runtimeMode !== input.runtimeMode) {
+              await daemonClient.request("thread.set_runtime_mode", {
+                threadId,
+                runtimeMode: input.runtimeMode,
+              });
+            }
+            if (existingThread.interactionMode !== input.interactionMode) {
+              await daemonClient.request("thread.set_interaction_mode", {
+                threadId,
+                interactionMode: input.interactionMode,
+              });
+            }
           }
           if (threadId === undefined) {
             throw new Error("The KingsCode daemon did not return a thread id.");
           }
+          let shouldAutoGenerateTitle = false;
+          let titleProjectId: string | null = input.projectId;
           if (input.initialMessage !== undefined) {
             const configValues = configValuesFromSelections(input.modelSelection.options);
             const daemonAttachments = mapChatAttachmentsToDaemon(input.initialMessage.attachments);
@@ -4034,8 +5366,102 @@ export function createKingsCodeRpcSessionLayer(
               ...(configValues.length > 0 ? { configValues } : {}),
               ...contextPayload,
             } satisfies TurnSendParams);
+            const tracked = cachedThreadsById.get(threadId);
+            const wasFirstTurn =
+              createdThread !== null ||
+              (existingThread !== null &&
+                existingThreadRes !== null &&
+                existingThreadRes.turns.length === 0 &&
+                existingThread.latestTurnId === null);
+            const currentTitle =
+              createdThread?.title ?? existingThread?.title ?? tracked?.title ?? "";
+            titleProjectId =
+              createdThread?.projectId ??
+              existingThread?.projectId ??
+              tracked?.projectId ??
+              input.projectId;
+            if (
+              wasFirstTurn &&
+              tracked?.userRenamed !== true &&
+              isAutoGeneratedThreadTitle(currentTitle, input.initialMessage)
+            ) {
+              shouldAutoGenerateTitle = true;
+            }
+            if (tracked) {
+              tracked.hasTurn = true;
+            }
           }
-          return { threadId, projection: await fetchThreadProjection(threadId), resumed };
+          const projection = await fetchThreadProjection(threadId);
+          if (shouldAutoGenerateTitle) {
+            triggerBackgroundThreadTitleGeneration(threadId, titleProjectId);
+          }
+          return { threadId, projection, resumed };
+        };
+
+        const liveThreadStreamCounts = new Map<string, number>();
+        const liveUserInputPrompts = new Map<
+          string,
+          Map<string, { readonly message: string; readonly requestedSchema: JsonValue }>
+        >();
+
+        const recordUserInputPrompt = (
+          threadId: string,
+          requestId: string,
+          message: string,
+          requestedSchema: JsonValue,
+        ) => {
+          let threadMap = liveUserInputPrompts.get(threadId);
+          if (!threadMap) {
+            threadMap = new Map();
+            liveUserInputPrompts.set(threadId, threadMap);
+          }
+          threadMap.set(requestId, { message, requestedSchema });
+        };
+
+        const resolveUserInputPrompt = async (
+          threadId: string,
+          requestId: string,
+        ): Promise<{ readonly message: string; readonly requestedSchema: JsonValue } | null> => {
+          const cached = liveUserInputPrompts.get(threadId)?.get(requestId);
+          if (cached) {
+            return cached;
+          }
+          const threadRes = await daemonClient
+            .request<ThreadGetResult>("thread.get", { threadId })
+            .catch(() => null);
+          const pendingMatch = threadRes?.pendingUserInputs?.find((item) => item.id === requestId);
+          if (pendingMatch) {
+            return {
+              message: pendingMatch.message,
+              requestedSchema: pendingMatch.requestedSchema,
+            };
+          }
+          let subRes: ThreadSubscribeResult | null = null;
+          try {
+            subRes = await daemonClient.request<ThreadSubscribeResult>("thread.subscribe", {
+              threadId,
+              afterSeq: 0,
+            });
+          } catch {
+            subRes = null;
+          } finally {
+            if (
+              subRes !== null &&
+              !liveThreadStreamCounts.has(threadId) &&
+              !liveCommandOutputCounts.has(threadId)
+            ) {
+              await daemonClient.request("thread.unsubscribe", { threadId }).catch(() => undefined);
+            }
+          }
+          for (const rec of subRes?.events ?? []) {
+            if (rec.event.kind === "user_input_requested" && rec.event.request_id === requestId) {
+              return {
+                message: rec.event.message,
+                requestedSchema: rec.event.requested_schema,
+              };
+            }
+          }
+          return null;
         };
 
         const dispatchCommand = async (
@@ -4050,8 +5476,13 @@ export function createKingsCodeRpcSessionLayer(
                 providerAgentId: agentIdForInstanceId(cmd.modelSelection.instanceId),
                 model: cmd.modelSelection.model,
                 workspaceMode: cmd.worktreePath ? "worktree" : "local",
+                runtimeMode: cmd.runtimeMode,
+                interactionMode: cmd.interactionMode,
                 ...(cmd.branch ? { branch: cmd.branch } : {}),
                 ...(cmd.worktreePath ? { worktreePath: cmd.worktreePath } : {}),
+              });
+              recordCachedThread(created.thread, {
+                userRenamed: cmd.titleRenamed === true,
               });
               return { sequence: created.thread.lastSeq };
             }
@@ -4061,6 +5492,18 @@ export function createKingsCodeRpcSessionLayer(
                   threadId: cmd.threadId,
                   title: cmd.title,
                 });
+                const tracked = cachedThreadsById.get(cmd.threadId);
+                if (tracked) {
+                  tracked.title = cmd.title;
+                  tracked.userRenamed = true;
+                }
+                if (cmd.regenerateTitle !== true) {
+                  return { sequence: 0 };
+                }
+              }
+              if (cmd.regenerateTitle === true) {
+                const tracked = cachedThreadsById.get(cmd.threadId);
+                await requestThreadTitleGeneration(cmd.threadId, tracked?.projectId ?? null);
                 return { sequence: 0 };
               }
               if (
@@ -4074,6 +5517,9 @@ export function createKingsCodeRpcSessionLayer(
               }
               return { sequence: 0 };
             }
+            // Picking another provider's model hands the thread to that agent: the daemon stops
+            // the old session and gives the new agent the conversation so far.
+            case "provider.switch":
             case "thread.model-selection.set": {
               await daemonClient.request("thread.update_model", {
                 threadId: cmd.threadId,
@@ -4100,7 +5546,8 @@ export function createKingsCodeRpcSessionLayer(
               const configValues = configValuesFromSelections(cmd.modelSelection?.options);
               const daemonAttachments = mapChatAttachmentsToDaemon(cmd.attachments);
               const contextPayload = buildSendContextPayload(cmd.text, cmd.context);
-              await daemonClient.request(daemonMethodForDispatch(cmd), {
+              const dispatchMethod = daemonMethodForDispatch(cmd);
+              await daemonClient.request(dispatchMethod, {
                 threadId: cmd.threadId,
                 text: cmd.text,
                 ...(daemonAttachments.length > 0 ? { attachments: daemonAttachments } : {}),
@@ -4110,6 +5557,20 @@ export function createKingsCodeRpcSessionLayer(
                 ...(configValues.length > 0 ? { configValues } : {}),
                 ...contextPayload,
               } satisfies TurnSendParams);
+              const tracked = cachedThreadsById.get(cmd.threadId);
+              if (dispatchMethod === "turn.send" && tracked !== undefined && !tracked.hasTurn) {
+                tracked.hasTurn = true;
+                if (
+                  !tracked.userRenamed &&
+                  isAutoGeneratedThreadTitle(tracked.title, {
+                    text: cmd.text,
+                    attachments: cmd.attachments,
+                    ...(cmd.titleSeed !== undefined ? { titleSeed: cmd.titleSeed } : {}),
+                  })
+                ) {
+                  triggerBackgroundThreadTitleGeneration(cmd.threadId, tracked.projectId);
+                }
+              }
               return { sequence: 0 };
             }
             case "run.interrupt":
@@ -4120,36 +5581,96 @@ export function createKingsCodeRpcSessionLayer(
               return { sequence: 0 };
             }
             case "runtime-request.respond": {
+              if (cmd.decision !== undefined) {
+                await daemonClient.request("approval.respond", {
+                  approvalId: cmd.requestId,
+                  decision: mapApprovalDecisionToDaemon(cmd.decision),
+                });
+                return { sequence: 0 };
+              }
+              const prompt = await resolveUserInputPrompt(cmd.threadId, cmd.requestId);
+              if (prompt !== null || cmd.answers !== undefined) {
+                if (prompt === null) {
+                  throw new Error(`User input request ${cmd.requestId} was not found.`);
+                }
+                const spec = buildUserInputPromptSpec(prompt.requestedSchema, prompt.message);
+                const content = spec.toContent(cmd.answers ?? {});
+                if (content === undefined) {
+                  throw new Error("Missing or invalid answer for required user input question.");
+                }
+                await daemonClient.request("user_input.respond", {
+                  threadId: cmd.threadId,
+                  requestId: cmd.requestId,
+                  action: "accept",
+                  content: content as JsonValue,
+                } satisfies UserInputRespondParams);
+                return { sequence: 0 };
+              }
               await daemonClient.request("approval.respond", {
                 approvalId: cmd.requestId,
                 decision: mapApprovalDecisionToDaemon(cmd.decision),
               });
               return { sequence: 0 };
             }
-            // UI-local read watermarks and mode toggles have no server store yet; keep quiet.
+            case "thread.runtime-mode.set": {
+              await daemonClient.request("thread.set_runtime_mode", {
+                threadId: cmd.threadId,
+                runtimeMode: cmd.runtimeMode,
+              });
+              return { sequence: 0 };
+            }
+            case "thread.interaction-mode.set": {
+              await daemonClient.request("thread.set_interaction_mode", {
+                threadId: cmd.threadId,
+                interactionMode: cmd.interactionMode,
+              });
+              return { sequence: 0 };
+            }
+            // UI-local read watermarks have no server store yet; keep quiet.
             case "thread.visit":
             case "thread.mark-unread":
-            case "thread.runtime-mode.set":
-            case "thread.interaction-mode.set":
               return { sequence: 0 };
             case "thread.settle":
             case "thread.auto-settle":
             case "thread.unsettle":
             case "thread.auto-settle.set":
-              throw new Error("Settling threads isn't available in KingsCode yet.");
             case "thread.snooze":
             case "thread.unsnooze":
-              throw new Error("Snoozing threads isn't available in KingsCode yet.");
             case "thread.pin":
             case "thread.unpin":
             case "thread.pin.reorder":
-            case "thread.active.reorder":
-              throw new Error("Pinning and reordering threads isn't available in KingsCode yet.");
+            case "thread.active.reorder": {
+              await daemonClient.request<ThreadOrganizeResult>("thread.organize", {
+                threadId: cmd.threadId,
+                action: mapThreadOrganizeAction(cmd),
+              });
+              return { sequence: 0 };
+            }
             case "thread.tag.set":
               throw new Error("Thread tags aren't available in KingsCode yet.");
-            case "thread.fork":
+            case "thread.fork": {
+              // Run ids are daemon turn ids; checkpoint ids carry the turn index they follow.
+              const sourcePoint = cmd.sourcePoint;
+              let forkPoint: { upToTurnId?: string; upToTurnIndex?: number } = {};
+              if (sourcePoint.type === "run") {
+                forkPoint = { upToTurnId: sourcePoint.runId };
+              } else if (sourcePoint.type === "checkpoint") {
+                const turnIndex = parseCheckpointTurnIndex(sourcePoint.checkpointId);
+                if (turnIndex === null) {
+                  throw new Error(`Checkpoint ${sourcePoint.checkpointId} can't be forked.`);
+                }
+                forkPoint = { upToTurnIndex: turnIndex };
+              }
+              await daemonClient.request<ThreadForkResult>("thread.fork", {
+                sourceThreadId: cmd.sourceThreadId,
+                targetThreadId: cmd.targetThreadId,
+                ...forkPoint,
+                ...(cmd.title !== undefined ? { title: cmd.title } : {}),
+              });
+              return { sequence: 0 };
+            }
             case "thread.merge_back":
-              throw new Error("Forking threads isn't available in KingsCode yet.");
+              throw new Error("Merging a fork back isn't available in KingsCode yet.");
             case "checkpoint.rollback": {
               let targetTurnIndex = parseCheckpointTurnIndex(cmd.checkpointId);
               if (targetTurnIndex === null) {
@@ -4254,11 +5775,16 @@ export function createKingsCodeRpcSessionLayer(
             case "thread.issue.link":
             case "thread.issue.unlink":
               throw new Error("Issue linking isn't available in KingsCode yet.");
-            case "provider.switch":
             case "provider-session.detach":
-              throw new Error("Switching provider sessions isn't available in KingsCode yet.");
-            case "thread.user-input.dismiss":
-              throw new Error("Dismissing user input prompts isn't available in KingsCode yet.");
+              throw new Error("Detaching provider sessions isn't available in KingsCode yet.");
+            case "thread.user-input.dismiss": {
+              await daemonClient.request("user_input.respond", {
+                threadId: cmd.threadId,
+                requestId: cmd.requestId,
+                action: "decline",
+              } satisfies UserInputRespondParams);
+              return { sequence: 0 };
+            }
             case "subagent.stop":
             case "delegated_task.request":
             case "delegated_task.wake-policy":
@@ -4305,6 +5831,7 @@ export function createKingsCodeRpcSessionLayer(
                     const activeThreads: OrchestrationV2ThreadShell[] = [];
                     const archivedThreads: OrchestrationV2ThreadShell[] = [];
                     for (const t of snapshot.threads) {
+                      recordCachedThread(t);
                       const mapped = mapThreadToShell(
                         t,
                         t.status === "waiting_approval" ? snapshot.pendingApprovalsCount : 0,
@@ -4345,6 +5872,7 @@ export function createKingsCodeRpcSessionLayer(
                         projectId: ProjectId.make(event.project_id),
                       });
                     } else if (event.kind === "thread_updated") {
+                      recordCachedThread(event.thread);
                       Queue.offerUnsafe(queue, {
                         kind: "thread.updated",
                         sequence: shellSeq,
@@ -4352,6 +5880,7 @@ export function createKingsCodeRpcSessionLayer(
                         thread: mapThreadToShell(event.thread),
                       });
                     } else if (event.kind === "thread_deleted") {
+                      cachedThreadsById.delete(event.thread_id);
                       Queue.offerUnsafe(queue, {
                         kind: "thread.removed",
                         sequence: shellSeq,
@@ -4362,6 +5891,11 @@ export function createKingsCodeRpcSessionLayer(
                       void notifyIfUnfocused(
                         "Approval Requested",
                         event.summary || `Approve tool ${event.tool_name}`,
+                      );
+                    } else if (event.kind === "user_input_requested") {
+                      void notifyIfUnfocused(
+                        "Question Asked",
+                        event.message || "Agent is waiting for your answer.",
                       );
                     } else if (event.kind === "turn_failed") {
                       void notifyIfUnfocused("Turn Failed", event.message);
@@ -4389,7 +5923,17 @@ export function createKingsCodeRpcSessionLayer(
             readonly snapshotSequence: number;
           }
         >();
-        const liveThreadStreamCounts = new Map<string, number>();
+
+        interface LiveThreadState {
+          thread: DaemonThread;
+          turns: DaemonTurn[];
+          events: ThreadEventRecord[];
+          inFlight: InFlightSnapshot;
+          liveDeltas: EphemeralDelta[];
+          lastSeq: number;
+        }
+        const liveThreadStates = new Map<string, LiveThreadState>();
+        const liveCommandOutputCounts = new Map<string, number>();
 
         const createThreadStream = (
           threadId: string,
@@ -4402,6 +5946,7 @@ export function createKingsCodeRpcSessionLayer(
                 let currentEvents: ThreadEventRecord[] = [];
                 let currentInFlight: InFlightSnapshot = { messages: [], pendingApprovals: [] };
                 let currentLiveDeltas: EphemeralDelta[] = [];
+                let currentLastSeq = 0;
                 let streamSeq = 0;
                 liveThreadStreamCounts.set(
                   threadId,
@@ -4412,6 +5957,14 @@ export function createKingsCodeRpcSessionLayer(
                   if (!currentThread) {
                     return;
                   }
+                  liveThreadStates.set(threadId, {
+                    thread: currentThread,
+                    turns: currentTurns,
+                    events: currentEvents,
+                    inFlight: currentInFlight,
+                    liveDeltas: currentLiveDeltas,
+                    lastSeq: currentLastSeq,
+                  });
                   const projection = buildThreadProjection({
                     thread: currentThread,
                     turns: currentTurns,
@@ -4451,12 +6004,42 @@ export function createKingsCodeRpcSessionLayer(
                       bySeq.set(incoming.seq, incoming);
                     }
                     currentEvents = Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
+                    for (const rec of currentEvents) {
+                      if (rec.event.kind === "user_input_requested") {
+                        recordUserInputPrompt(
+                          threadId,
+                          rec.event.request_id,
+                          rec.event.message,
+                          rec.event.requested_schema,
+                        );
+                      }
+                    }
+                    for (const pending of snapshot.inFlight.pendingUserInputs ?? []) {
+                      recordUserInputPrompt(
+                        threadId,
+                        pending.id,
+                        pending.message,
+                        pending.requestedSchema,
+                      );
+                    }
                     currentInFlight = snapshot.inFlight;
                     currentLiveDeltas = [];
+                    currentLastSeq = Math.max(currentLastSeq, snapshot.lastReplayedSeq);
                     emitProjectionSnapshot(true);
                   },
                   onEvent: (seq: number, event: DurableEvent) => {
+                    if (seq > currentLastSeq) {
+                      currentLastSeq = seq;
+                    }
                     const turnId = "turn_id" in event ? event.turn_id : null;
+                    if (event.kind === "user_input_requested") {
+                      recordUserInputPrompt(
+                        threadId,
+                        event.request_id,
+                        event.message,
+                        event.requested_schema,
+                      );
+                    }
                     currentEvents.push({
                       threadId,
                       seq,
@@ -4547,8 +6130,23 @@ export function createKingsCodeRpcSessionLayer(
                       currentInFlight = {
                         messages: [],
                         pendingApprovals: currentInFlight.pendingApprovals,
+                        ...(currentInFlight.pendingUserInputs !== undefined
+                          ? { pendingUserInputs: currentInFlight.pendingUserInputs }
+                          : {}),
                       };
                       currentLiveDeltas = [];
+                    } else if (event.kind === "context_usage") {
+                      currentTurns = currentTurns.map((t) =>
+                        t.id === event.turn_id
+                          ? {
+                              ...t,
+                              contextUsedTokens: event.used,
+                              contextWindowTokens:
+                                event.size > 0 ? event.size : t.contextWindowTokens,
+                              costUsd: event.cost_usd ?? t.costUsd,
+                            }
+                          : t,
+                      );
                     } else if (
                       event.kind === "message_completed" ||
                       event.kind === "thinking_completed"
@@ -4579,8 +6177,504 @@ export function createKingsCodeRpcSessionLayer(
                   if (remaining <= 0) {
                     liveThreadStreamCounts.delete(threadId);
                     liveThreadProjections.delete(threadId);
+                    liveThreadStates.delete(threadId);
+                    liveUserInputPrompts.delete(threadId);
                   } else {
                     liveThreadStreamCounts.set(threadId, remaining);
+                  }
+                  unsubscribeThread();
+                };
+              }),
+              (cleanup) => Effect.sync(cleanup),
+            ),
+          );
+
+        const loadThreadDataForItem = async (threadId: string): Promise<LiveThreadState | null> => {
+          const live = liveThreadStates.get(threadId);
+          if (live) {
+            return live;
+          }
+          let threadRes: ThreadGetResult;
+          try {
+            threadRes = await daemonClient.request<ThreadGetResult>("thread.get", {
+              threadId,
+            });
+          } catch (error) {
+            if (error instanceof DaemonRpcError && error.code === "not_found") {
+              return null;
+            }
+            throw error;
+          }
+          let subRes: ThreadSubscribeResult | null = null;
+          try {
+            subRes = await daemonClient.request<ThreadSubscribeResult>("thread.subscribe", {
+              threadId,
+              afterSeq: 0,
+            });
+          } catch {
+            subRes = null;
+          } finally {
+            if (
+              subRes !== null &&
+              !liveThreadStreamCounts.has(threadId) &&
+              !liveCommandOutputCounts.has(threadId)
+            ) {
+              await daemonClient.request("thread.unsubscribe", { threadId }).catch(() => undefined);
+            }
+          }
+          const sourceThread = subRes?.thread ?? threadRes.thread;
+          return {
+            thread: sourceThread,
+            turns: subRes?.turns ?? threadRes.turns,
+            events: subRes?.events ?? [],
+            inFlight: subRes?.inFlight ?? {
+              messages: [],
+              pendingApprovals: threadRes.pendingApprovals,
+              ...(threadRes.pendingUserInputs !== undefined
+                ? { pendingUserInputs: threadRes.pendingUserInputs }
+                : {}),
+            },
+            liveDeltas: [],
+            lastSeq: subRes?.lastReplayedSeq ?? sourceThread.lastSeq,
+          };
+        };
+
+        const getTurnItem = async (
+          input: OrchestrationV2GetTurnItemInput,
+        ): Promise<OrchestrationV2GetTurnItemResult> => {
+          const state = await loadThreadDataForItem(input.threadId);
+          if (!state) {
+            return { item: null };
+          }
+          const projection = buildThreadProjectionWithClipping(
+            {
+              thread: state.thread,
+              turns: state.turns,
+              events: state.events,
+              inFlight: state.inFlight,
+              liveDeltas: state.liveDeltas,
+              projectRootPath: cachedProjectsById.get(state.thread.projectId)?.rootPath,
+            },
+            false,
+          );
+          const item = projection.turnItems.find((entry) => entry.id === input.itemId) ?? null;
+          if (!item) {
+            return { item: null };
+          }
+          if (item.type === "command_execution" && input.itemId.startsWith("item-tool-")) {
+            const callId = input.itemId.slice("item-tool-".length);
+            const hasSpilled = state.events.some(
+              (record) =>
+                (record.event.kind === "tool_call_updated" ||
+                  record.event.kind === "tool_call_finished") &&
+                record.event.call_id === callId &&
+                isSpilledBlobPayload(record.event.output, record.event.raw_output),
+            );
+            if (hasSpilled) {
+              const resolved = await daemonClient.request<ThreadToolOutputResult>(
+                "thread.tool_output",
+                { threadId: input.threadId, callId },
+              );
+              if (resolved.found) {
+                const fullText = extractRawOutputText(resolved.output, resolved.rawOutput);
+                if (fullText.length > 0) {
+                  return {
+                    item: {
+                      ...item,
+                      output: capFullTurnItemOutput(fullText),
+                    },
+                  };
+                }
+              }
+            }
+          }
+          return { item };
+        };
+
+        const createCommandOutputStream = (
+          input: OrchestrationV2SubscribeCommandOutputInput,
+        ): Stream.Stream<OrchestrationV2CommandOutputFrame, Error> =>
+          Stream.callback<OrchestrationV2CommandOutputFrame, Error>((queue) =>
+            Effect.acquireRelease(
+              Effect.sync(() => {
+                const { threadId, itemId } = input;
+                const callId = itemId.startsWith("item-tool-")
+                  ? itemId.slice("item-tool-".length)
+                  : itemId;
+                liveCommandOutputCounts.set(
+                  threadId,
+                  (liveCommandOutputCounts.get(threadId) ?? 0) + 1,
+                );
+
+                let closed = false;
+                let initialized = false;
+                let settled = false;
+                let lastSeenSeq = 0;
+                let currentFullOutput = "";
+                let currentBoundedOutput = "";
+                let currentTruncated = false;
+                let toolFound = false;
+                let toolTurnId: string | null = null;
+                let lastSpilled = false;
+                let resolvingGeneration = 0;
+
+                const finishStream = () => {
+                  if (closed) {
+                    return;
+                  }
+                  closed = true;
+                  Queue.endUnsafe(queue);
+                };
+
+                const emitFrame = (frame: OrchestrationV2CommandOutputFrame) => {
+                  if (closed) {
+                    return;
+                  }
+                  Queue.offerUnsafe(queue, frame);
+                  if (!frame.running) {
+                    finishStream();
+                  }
+                };
+
+                const applyDurableRecord = (rec: ThreadEventRecord): boolean | null => {
+                  if (rec.seq <= lastSeenSeq) {
+                    return null;
+                  }
+                  lastSeenSeq = rec.seq;
+                  const evt = rec.event;
+                  if (evt.kind === "tool_call_started" && evt.call_id === callId) {
+                    toolFound = true;
+                    toolTurnId = evt.turn_id;
+                    return true;
+                  }
+                  if (
+                    (evt.kind === "tool_call_updated" || evt.kind === "tool_call_finished") &&
+                    evt.call_id === callId
+                  ) {
+                    toolFound = true;
+                    toolTurnId = evt.turn_id;
+                    const nextText = extractRawOutputText(evt.output, evt.raw_output);
+                    if (nextText.length > 0) {
+                      currentFullOutput = nextText;
+                      lastSpilled = isSpilledBlobPayload(evt.output, evt.raw_output);
+                    }
+                    return evt.kind !== "tool_call_finished";
+                  }
+                  if (
+                    toolTurnId !== null &&
+                    (evt.kind === "turn_completed" ||
+                      evt.kind === "turn_interrupted" ||
+                      evt.kind === "turn_failed") &&
+                    evt.turn_id === toolTurnId
+                  ) {
+                    return false;
+                  }
+                  return null;
+                };
+
+                const foldInitialState = (
+                  events: ReadonlyArray<ThreadEventRecord>,
+                  liveDeltas: ReadonlyArray<EphemeralDelta>,
+                  threadStatus: DaemonThread["status"] | undefined,
+                ): boolean => {
+                  let isRunning = true;
+                  const sorted = [...events].sort((a, b) => a.seq - b.seq);
+                  for (const rec of sorted) {
+                    const nextRunning = applyDurableRecord(rec);
+                    if (nextRunning !== null) {
+                      isRunning = nextRunning;
+                    }
+                  }
+                  if (isRunning) {
+                    for (const delta of liveDeltas) {
+                      if (delta.kind === "tool_output_delta" && delta.call_id === callId) {
+                        currentFullOutput += delta.chunk;
+                        lastSpilled = false;
+                      }
+                    }
+                  }
+                  if (
+                    !toolFound &&
+                    threadStatus !== "running" &&
+                    threadStatus !== "waiting_approval"
+                  ) {
+                    isRunning = false;
+                  }
+                  return isRunning;
+                };
+
+                const emitInitial = async (initialRunning: boolean) => {
+                  let pendingRunning = initialRunning;
+                  if (lastSpilled) {
+                    const gen = ++resolvingGeneration;
+                    try {
+                      const resolved = await daemonClient.request<ThreadToolOutputResult>(
+                        "thread.tool_output",
+                        { threadId, callId },
+                      );
+                      if (closed || gen !== resolvingGeneration) {
+                        return;
+                      }
+                      if (resolved.found) {
+                        const resolvedText = extractRawOutputText(
+                          resolved.output,
+                          resolved.rawOutput,
+                        );
+                        if (resolvedText.length > 0 && !settled) {
+                          currentFullOutput = resolvedText;
+                          lastSpilled = false;
+                        }
+                      }
+                    } catch {
+                      if (closed || gen !== resolvingGeneration) {
+                        return;
+                      }
+                    }
+                    pendingRunning = !settled;
+                  }
+                  if (closed || initialized) {
+                    return;
+                  }
+                  initialized = true;
+                  settled = !pendingRunning;
+                  const bounded = boundCommandOutputTail(currentFullOutput);
+                  currentBoundedOutput = bounded.text;
+                  currentTruncated = bounded.truncated;
+                  if (bounded.truncated) {
+                    currentFullOutput = bounded.text;
+                  }
+                  emitFrame({
+                    kind: "replace",
+                    text: bounded.text,
+                    truncated: bounded.truncated,
+                    running: pendingRunning,
+                  });
+                };
+
+                const applyTextUpdate = (nextText: string, nextRunning: boolean) => {
+                  if (closed || settled) {
+                    return;
+                  }
+                  const canAppend =
+                    !currentTruncated &&
+                    nextText.length >= currentFullOutput.length &&
+                    nextText.startsWith(currentFullOutput);
+                  const deltaText = canAppend ? nextText.slice(currentFullOutput.length) : "";
+                  const bounded = boundCommandOutputTail(nextText);
+                  const becameSettled = !nextRunning;
+                  if (becameSettled) {
+                    settled = true;
+                  }
+                  if (canAppend && !bounded.truncated && deltaText.length > 0) {
+                    currentFullOutput = nextText;
+                    currentBoundedOutput = bounded.text;
+                    emitFrame({
+                      kind: "append",
+                      text: deltaText,
+                      truncated: false,
+                      running: nextRunning,
+                    });
+                    return;
+                  }
+                  if (
+                    nextText === currentFullOutput &&
+                    bounded.text === currentBoundedOutput &&
+                    !becameSettled
+                  ) {
+                    return;
+                  }
+                  currentFullOutput = bounded.truncated ? bounded.text : nextText;
+                  currentBoundedOutput = bounded.text;
+                  currentTruncated = currentTruncated || bounded.truncated;
+                  if (deltaText.length === 0 && canAppend && !bounded.truncated && becameSettled) {
+                    emitFrame({
+                      kind: "append",
+                      text: "",
+                      truncated: false,
+                      running: false,
+                    });
+                    return;
+                  }
+                  emitFrame({
+                    kind: "replace",
+                    text: bounded.text,
+                    truncated: currentTruncated,
+                    running: nextRunning,
+                  });
+                };
+
+                // Seed from live thread state if already subscribed so recent events/deltas aren't missed.
+                const existingLiveState = liveThreadStates.get(threadId);
+                let seededFromLiveState = false;
+                if (existingLiveState) {
+                  seededFromLiveState = true;
+                  const initialRunning = foldInitialState(
+                    existingLiveState.events,
+                    existingLiveState.liveDeltas,
+                    existingLiveState.thread.status,
+                  );
+                  if (!initialRunning) {
+                    settled = true;
+                  }
+                  void emitInitial(initialRunning);
+                }
+
+                const unsubscribeThread = daemonClient.subscribeThread(threadId, {
+                  onInitialSnapshot: (snapshot: ThreadSubscribeResult) => {
+                    if (closed) {
+                      return;
+                    }
+                    if (!seededFromLiveState && !initialized) {
+                      const initialRunning = foldInitialState(
+                        snapshot.events,
+                        [],
+                        snapshot.thread.status,
+                      );
+                      if (!initialRunning) {
+                        settled = true;
+                      }
+                      void emitInitial(initialRunning);
+                      return;
+                    }
+                    const sorted = [...snapshot.events].sort((a, b) => a.seq - b.seq);
+                    let nextRunning = !settled;
+                    let sawRelevant = false;
+                    const prevText = currentFullOutput;
+                    for (const rec of sorted) {
+                      const res = applyDurableRecord(rec);
+                      if (res !== null) {
+                        sawRelevant = true;
+                        nextRunning = res;
+                      }
+                    }
+                    if (sawRelevant || currentFullOutput !== prevText || !nextRunning !== settled) {
+                      if (initialized) {
+                        applyTextUpdate(currentFullOutput, nextRunning);
+                      } else if (!nextRunning) {
+                        settled = true;
+                      }
+                    }
+                  },
+                  onEvent: (seq: number, event: DurableEvent) => {
+                    if (closed || seq <= lastSeenSeq) {
+                      return;
+                    }
+                    lastSeenSeq = seq;
+                    if (
+                      (event.kind === "tool_call_updated" || event.kind === "tool_call_finished") &&
+                      event.call_id === callId
+                    ) {
+                      toolFound = true;
+                      toolTurnId = event.turn_id;
+                      const nextRunning = event.kind !== "tool_call_finished";
+                      if (isSpilledBlobPayload(event.output, event.raw_output)) {
+                        lastSpilled = true;
+                        const gen = ++resolvingGeneration;
+                        void daemonClient
+                          .request<ThreadToolOutputResult>("thread.tool_output", {
+                            threadId,
+                            callId,
+                          })
+                          .then((resolved) => {
+                            if (closed || gen !== resolvingGeneration) {
+                              return;
+                            }
+                            const resolvedText = resolved.found
+                              ? extractRawOutputText(resolved.output, resolved.rawOutput)
+                              : "";
+                            const finalText =
+                              resolvedText.length > 0
+                                ? resolvedText
+                                : extractRawOutputText(event.output, event.raw_output) ||
+                                  currentFullOutput;
+                            lastSpilled = false;
+                            if (initialized) {
+                              applyTextUpdate(finalText, nextRunning);
+                            } else {
+                              currentFullOutput = finalText;
+                              if (!nextRunning) {
+                                settled = true;
+                              }
+                            }
+                          })
+                          .catch(() => {
+                            if (closed || gen !== resolvingGeneration) {
+                              return;
+                            }
+                            const fallback =
+                              extractRawOutputText(event.output, event.raw_output) ||
+                              currentFullOutput;
+                            if (initialized) {
+                              applyTextUpdate(fallback, nextRunning);
+                            } else if (!nextRunning) {
+                              settled = true;
+                            }
+                          });
+                        return;
+                      }
+                      const nextText = extractRawOutputText(event.output, event.raw_output);
+                      const targetText = nextText.length > 0 ? nextText : currentFullOutput;
+                      lastSpilled = false;
+                      if (initialized) {
+                        applyTextUpdate(targetText, nextRunning);
+                      } else {
+                        currentFullOutput = targetText;
+                        if (!nextRunning) {
+                          settled = true;
+                        }
+                      }
+                    } else if (event.kind === "tool_call_started" && event.call_id === callId) {
+                      toolFound = true;
+                      toolTurnId = event.turn_id;
+                    } else if (
+                      toolTurnId !== null &&
+                      (event.kind === "turn_completed" ||
+                        event.kind === "turn_interrupted" ||
+                        event.kind === "turn_failed") &&
+                      event.turn_id === toolTurnId
+                    ) {
+                      if (initialized && !settled) {
+                        applyTextUpdate(currentFullOutput, false);
+                      } else {
+                        settled = true;
+                      }
+                    }
+                  },
+                  onDeltas: (deltas: ReadonlyArray<EphemeralDelta>) => {
+                    if (closed || settled) {
+                      return;
+                    }
+                    for (const delta of deltas) {
+                      if (
+                        delta.kind === "tool_output_delta" &&
+                        delta.call_id === callId &&
+                        delta.chunk.length > 0
+                      ) {
+                        lastSpilled = false;
+                        const nextText = currentFullOutput + delta.chunk;
+                        if (initialized) {
+                          applyTextUpdate(nextText, true);
+                        } else {
+                          currentFullOutput = nextText;
+                        }
+                      }
+                    }
+                  },
+                  onError: (err) => {
+                    if (!closed) {
+                      closed = true;
+                      Queue.failCauseUnsafe(queue, Cause.fail(err));
+                    }
+                  },
+                });
+
+                return () => {
+                  closed = true;
+                  const remaining = (liveCommandOutputCounts.get(threadId) ?? 1) - 1;
+                  if (remaining <= 0) {
+                    liveCommandOutputCounts.delete(threadId);
+                  } else {
+                    liveCommandOutputCounts.set(threadId, remaining);
                   }
                   unsubscribeThread();
                 };
@@ -4611,7 +6705,11 @@ export function createKingsCodeRpcSessionLayer(
           } catch {
             subRes = null;
           } finally {
-            if (subRes !== null && !liveThreadStreamCounts.has(threadId)) {
+            if (
+              subRes !== null &&
+              !liveThreadStreamCounts.has(threadId) &&
+              !liveCommandOutputCounts.has(threadId)
+            ) {
               await daemonClient.request("thread.unsubscribe", { threadId }).catch(() => undefined);
             }
           }
@@ -4820,6 +6918,9 @@ export function createKingsCodeRpcSessionLayer(
             const { threadId } = payload as { readonly threadId: string };
             return createThreadStream(threadId);
           }
+          if (method === ORCHESTRATION_V2_WS_METHODS.subscribeCommandOutput) {
+            return createCommandOutputStream(payload as OrchestrationV2SubscribeCommandOutputInput);
+          }
           if (method === WS_METHODS.providerAuthSubscribe) {
             return signIn.subscribe(payload as ProviderSetupInput);
           }
@@ -4848,7 +6949,7 @@ export function createKingsCodeRpcSessionLayer(
                     ? Effect.forEach(enabledAgentIds(), (agentId) => probeAgent(agentId, true), {
                         concurrency: "unbounded",
                         discard: true,
-                      })
+                      }).pipe(Effect.andThen(refreshManagedVersions))
                     : Effect.void;
                 }),
                 Effect.map(() => {
@@ -4875,13 +6976,29 @@ export function createKingsCodeRpcSessionLayer(
                 readonly patch?: Partial<ServerSettings>;
                 readonly providerInstanceMutation?: ProviderInstanceMutation;
               };
-              // The daemon's ACP agent list owns provider instances; other settings stay local.
+              // The daemon's ACP agent list owns provider instances, apart from the UI overlay
+              // kept with the other local settings.
               const { providerInstances: _providerInstances, ...otherSettings } = patch ?? {};
+              const providerOverlays = (() => {
+                if (!providerInstanceMutation) return cachedServerSettings.providerInstances;
+                const { [providerInstanceMutation.instanceId]: _replaced, ...others } =
+                  cachedServerSettings.providerInstances;
+                return (
+                  providerInstanceMutation.operation === "remove"
+                    ? others
+                    : {
+                        ...others,
+                        [providerInstanceMutation.instanceId]: providerInstanceOverlay(
+                          providerInstanceMutation.instance,
+                        ),
+                      }
+                ) as ServerSettings["providerInstances"];
+              })();
               const saveAgents = providerInstanceMutation
                 ? Effect.try({
                     try: () =>
                       applyProviderInstanceMutationToAgents(
-                        cachedAppSettings.acpAgents,
+                        selectConfiguredAgents(cachedAppSettings, cachedEnvHealth),
                         providerInstanceMutation,
                       ),
                     catch: (cause) => (cause instanceof Error ? cause : new Error(String(cause))),
@@ -4895,9 +7012,12 @@ export function createKingsCodeRpcSessionLayer(
                       const agentId = agentIdForInstanceId(providerInstanceMutation.instanceId);
                       const launchKey = (settings: AppSettings) => {
                         const agent = settings.acpAgents.find((entry) => entry.id === agentId);
-                        return agent ? JSON.stringify([agent.command, agent.args]) : null;
+                        return agent
+                          ? JSON.stringify([agent.command, agent.args, agent.env])
+                          : null;
                       };
-                      // A probe of a removed or replaced command describes a different agent.
+                      // A probe of a removed or replaced command, or one run with other
+                      // variables (such as another CODEX_HOME), describes a different agent.
                       const isLaunchChanged =
                         launchKey(cachedAppSettings) !== launchKey(saved.settings);
                       if (isLaunchChanged) probesByAgentId.delete(agentId);
@@ -4923,6 +7043,7 @@ export function createKingsCodeRpcSessionLayer(
                   const nextServerSettings: ServerSettings = {
                     ...cachedServerSettings,
                     ...otherSettings,
+                    providerInstances: providerOverlays,
                   };
                   return Effect.try({
                     try: () => encodeUiServerSettings(nextServerSettings),
@@ -5020,11 +7141,189 @@ export function createKingsCodeRpcSessionLayer(
               return installs.cancel(payload as ProviderInstallCancelInput);
             case WS_METHODS.providerInstallRemove:
               return installs.remove(payload as ProviderSetupInput);
+            case WS_METHODS.serverUpdateProvider: {
+              const input = payload as ServerProviderUpdateInput;
+              const instanceId = input.instanceId ?? defaultInstanceIdForDriver(input.provider);
+              const agentId = agentIdForInstanceId(instanceId);
+              const updateFailure = (reason: string) =>
+                new ServerProviderUpdateError({ provider: input.provider, reason });
+              if (input.targetVersion !== undefined) {
+                return Effect.fail(
+                  updateFailure("KingsCode installs the newest release; it can't pick a version."),
+                );
+              }
+              if (!trimInstallString(installsByAgentId.get(agentId)?.installedVersion)) {
+                return Effect.fail(
+                  updateFailure(
+                    "KingsCode didn't install this provider, so update it the way you installed it.",
+                  ),
+                );
+              }
+              return installs.update({ instanceId } as ProviderSetupInput).pipe(
+                Effect.tap(({ installedVersion }) =>
+                  Effect.sync(() => {
+                    const installed = trimInstallString(installedVersion);
+                    if (installed) latestVersionsByAgentId.set(agentId, installed);
+                    publishServerConfig();
+                  }),
+                ),
+                Effect.map(() => ({ providers: latestServerConfig.providers })),
+                Effect.mapError((error) => updateFailure(error.message)),
+              );
+            }
             case WS_METHODS.projectsMutate:
               return Effect.tryPromise({
                 try: () => handleProjectMutation(payload as ProjectMutation),
                 catch: (cause) => (cause instanceof Error ? cause : new Error(String(cause))),
               });
+            case WS_METHODS.serverDiscoverSourceControl:
+              return runDaemonRpc<DaemonSourceControlDiscoveryResult>(
+                "server.discover_source_control",
+                {},
+              ).pipe(Effect.map(mapDaemonSourceControlDiscovery));
+            case WS_METHODS.sourceControlLookupRepository: {
+              const input = payload as SourceControlRepositoryLookupInput;
+              return Effect.try({
+                try: () => requireGithubProvider(input.provider),
+                catch: (error) => (error instanceof Error ? error : new Error(String(error))),
+              }).pipe(
+                Effect.flatMap(() =>
+                  runDaemonRpc<DaemonGitRepositoryInfo>("git.lookup_repository", {
+                    reference: input.repository,
+                  }),
+                ),
+                Effect.map(mapDaemonRepositoryInfo),
+              );
+            }
+            case WS_METHODS.sourceControlCloneRepository: {
+              const input = payload as SourceControlCloneRepositoryInput;
+              return Effect.tryPromise({
+                try: async (): Promise<SourceControlCloneRepositoryResult> => {
+                  requireGithubProvider(input.provider);
+                  const destination = splitCloneDestination(input.destinationPath);
+                  const res = await daemonClient.request<DaemonGitCloneResult>("git.clone", {
+                    url: resolveCloneSource(input),
+                    ...destination,
+                    ...(input.protocol !== undefined ? { protocol: input.protocol } : {}),
+                    wait: true,
+                    registerProject: false,
+                  });
+                  return { cwd: res.workspaceRoot, remoteUrl: res.snapshot.url, repository: null };
+                },
+                catch: (error) => (error instanceof Error ? error : new Error(String(error))),
+              });
+            }
+            case WS_METHODS.projectCloneStart: {
+              const input = payload as ProjectCloneStartInput;
+              return Effect.tryPromise({
+                try: async (): Promise<ProjectCloneStartResult> => {
+                  requireGithubProvider(input.provider);
+                  const destination = splitCloneDestination(input.destinationPath);
+                  // The project appears at once and the clone continues in the background.
+                  const res = await daemonClient.request<DaemonGitCloneResult>("git.clone", {
+                    url: resolveCloneSource(input),
+                    ...destination,
+                    projectId: input.projectId,
+                    title: input.title,
+                    ...(input.protocol !== undefined ? { protocol: input.protocol } : {}),
+                    wait: false,
+                    registerProject: true,
+                  });
+                  return {
+                    projectId: input.projectId,
+                    cwd: res.workspaceRoot,
+                    remoteUrl: res.snapshot.url,
+                    repository: null,
+                  };
+                },
+                catch: (error) => (error instanceof Error ? error : new Error(String(error))),
+              });
+            }
+            case WS_METHODS.projectCloneCancel: {
+              const input = payload as ProjectCloneActionInput;
+              return runDaemonRpc<DaemonGitCloneActionResult>("git.clone_cancel", {
+                projectId: input.projectId,
+              }).pipe(Effect.map((res): ProjectCloneActionResult => ({ applied: res.accepted })));
+            }
+            case WS_METHODS.projectCloneRetry: {
+              const input = payload as ProjectCloneActionInput;
+              return runDaemonRpc<DaemonGitCloneActionResult>("git.clone_retry", {
+                projectId: input.projectId,
+              }).pipe(Effect.map((res): ProjectCloneActionResult => ({ applied: res.accepted })));
+            }
+            case WS_METHODS.subscribeProjectClones: {
+              return Stream.callback<ProjectCloneListEvent, Error>((queue) =>
+                Effect.acquireRelease(
+                  Effect.sync(() => {
+                    let active = true;
+                    const unlisten = daemonClient.subscribeTopic("git:clones", (raw) => {
+                      if (!active) return;
+                      const list = raw as DaemonGitCloneListResult;
+                      Queue.offerUnsafe(queue, list.clones.map(mapDaemonCloneSnapshot));
+                    });
+                    void daemonClient
+                      .request<DaemonGitCloneListResult>("git.clone_subscribe", {})
+                      .then((res) => {
+                        if (active)
+                          Queue.offerUnsafe(queue, res.clones.map(mapDaemonCloneSnapshot));
+                      })
+                      .catch((err) => {
+                        if (!active) return;
+                        Queue.failCauseUnsafe(
+                          queue,
+                          Cause.fail(err instanceof Error ? err : new Error(String(err))),
+                        );
+                      });
+                    return () => {
+                      active = false;
+                      unlisten();
+                    };
+                  }),
+                  (cleanup) => Effect.sync(cleanup),
+                ),
+              );
+            }
+            case WS_METHODS.sourceControlPublishRepository: {
+              const input = payload as SourceControlPublishRepositoryInput;
+              return Effect.tryPromise({
+                try: async (): Promise<SourceControlPublishRepositoryResult> => {
+                  requireGithubProvider(input.provider);
+                  const res = await daemonClient.request<DaemonGitPublishRepositoryResult>(
+                    "git.publish_repository",
+                    {
+                      cwd: input.cwd,
+                      name: input.repository,
+                      visibility: input.visibility,
+                      ...(input.remoteName !== undefined ? { remoteName: input.remoteName } : {}),
+                      ...(input.protocol !== undefined ? { protocol: input.protocol } : {}),
+                    },
+                  );
+                  if (res.branch === null || !res.branch.trim()) {
+                    throw new Error("The repository was published, but no branch was pushed.");
+                  }
+                  return {
+                    repository: mapDaemonRepositoryInfo(res.repository),
+                    remoteName: res.remoteName,
+                    remoteUrl: res.remoteUrl,
+                    branch: res.branch,
+                    status: res.status === "pushed" ? "pushed" : "remote_added",
+                  };
+                },
+                catch: (error) => (error instanceof Error ? error : new Error(String(error))),
+              });
+            }
+            case WS_METHODS.projectsCreateNew: {
+              const input = payload as ProjectCreateNewInput;
+              return runDaemonRpc<DaemonProjectCreateNewResult>("project.create_new", {
+                name: input.name,
+                initGit: true,
+              }).pipe(
+                Effect.map((res): ProjectCreateNewResult => ({
+                  projectId: ProjectId.make(res.project.id),
+                  workspaceRoot: res.project.rootPath,
+                })),
+              );
+            }
             case WS_METHODS.projectsEnsureScratch:
               return runDaemonRpc<DaemonProjectEnsureScratchResult>(
                 "project.ensure_scratch",
@@ -5059,6 +7358,25 @@ export function createKingsCodeRpcSessionLayer(
               const { threadId } = payload as { readonly threadId: string };
               return Effect.tryPromise({
                 try: () => fetchThreadProjection(threadId),
+                catch: (cause) => (cause instanceof Error ? cause : new Error(String(cause))),
+              });
+            }
+            case ORCHESTRATION_V2_WS_METHODS.forceStopThread: {
+              const input = payload as OrchestrationV2ForceStopThreadInput;
+              return runDaemonRpc<TurnForceStopResult>("turn.force_stop", {
+                threadId: input.threadId,
+                ...(input.runId !== undefined ? { turnId: input.runId } : {}),
+              }).pipe(
+                Effect.map((res): OrchestrationV2ForceStopThreadResult => ({
+                  // Without a live process to kill, only the session was torn down.
+                  outcome: res.killed ? "killed" : "released",
+                  sharedWithThreadIds: [],
+                })),
+              );
+            }
+            case ORCHESTRATION_V2_WS_METHODS.getTurnItem: {
+              return Effect.tryPromise({
+                try: () => getTurnItem(payload as OrchestrationV2GetTurnItemInput),
                 catch: (cause) => (cause instanceof Error ? cause : new Error(String(cause))),
               });
             }
@@ -5446,6 +7764,36 @@ export function createKingsCodeRpcSessionLayer(
                 })),
               );
             }
+            case WS_METHODS.gitResolvePullRequest: {
+              const input = payload as GitPullRequestRefInput;
+              return runDaemonRpc<DaemonGitResolvePullRequestResult>("git.resolve_pull_request", {
+                cwd: input.cwd,
+                reference: input.reference,
+              }).pipe(
+                Effect.map((res): GitResolvePullRequestResult => ({
+                  pullRequest: mapDaemonResolvedPullRequest(res.pullRequest),
+                })),
+              );
+            }
+            case WS_METHODS.gitPreparePullRequestThread: {
+              const input = payload as GitPreparePullRequestThreadInput;
+              return runDaemonRpc<DaemonGitPreparePullRequestThreadResult>(
+                "git.prepare_pull_request_thread",
+                {
+                  cwd: input.cwd,
+                  reference: input.reference,
+                  mode: input.mode,
+                  ...(input.threadId !== undefined ? { threadId: input.threadId } : {}),
+                },
+              ).pipe(
+                Effect.map((res): GitPreparePullRequestThreadResult => ({
+                  pullRequest: mapDaemonResolvedPullRequest(res.pullRequest),
+                  branch: res.branch,
+                  worktreePath: res.worktreePath,
+                  isOnPullRequestHead: res.isOnPullRequestHead,
+                })),
+              );
+            }
             case WS_METHODS.vcsCreateRef: {
               const input = payload as VcsCreateRefInput;
               return runDaemonRpc<DaemonGitCreateRefResult>("git.create_ref", {
@@ -5593,29 +7941,16 @@ export function createKingsCodeRpcSessionLayer(
                       phases,
                     });
 
-                    if (input.action === "create_pr" || input.action === "commit_push_pr") {
-                      Queue.offerUnsafe(queue, {
-                        kind: "action_failed",
-                        actionId: input.actionId,
-                        cwd: input.cwd,
-                        action: input.action,
-                        phase: "pr",
-                        message: "Opening pull requests isn't available in KingsCode yet.",
-                      });
-                      Queue.endUnsafe(queue);
-                      return () => {
-                        cancelled = true;
-                      };
-                    }
-
                     // A blank message is written with the project's Source Control settings.
                     const projectId =
                       input.projectId ??
                       [...cachedProjectsById.values()].find(
                         (project) => project.rootPath === input.cwd,
                       )?.id;
+                    // The same writer drafts the pull request title and description.
                     const textGenerator =
-                      phases.includes("commit") && input.commitMessage === undefined
+                      (phases.includes("commit") && input.commitMessage === undefined) ||
+                      phases.includes("pr")
                         ? resolveCommitMessageWriter(
                             resolveProjectSettings(
                               cachedServerSettings,
@@ -5639,7 +7974,9 @@ export function createKingsCodeRpcSessionLayer(
                               ? textGenerator
                                 ? "Generating commit message..."
                                 : "Committing changes"
-                              : "Pushing changes",
+                              : firstPhase === "pr"
+                                ? "Opening pull request"
+                                : "Pushing changes",
                       });
                     }
 

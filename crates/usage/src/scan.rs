@@ -11,8 +11,10 @@ use kingscode_protocol::UsageProviderKind;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
+use crate::antigravity;
 use crate::claude;
 use crate::codex::{self, CodexScanState, contains};
+use crate::opencode;
 use crate::records::UsageRecord;
 
 /// Bump when parsing changes, so cached records from older parsers are read again.
@@ -44,6 +46,43 @@ fn modified_ms(metadata: &fs::Metadata) -> Option<f64> {
 /// Every `.jsonl` file under `root` modified at or after `since_ms`, sorted by path so the
 /// first copy of a duplicated record is always the same one. Symlinked directories are not followed, so a link cycle cannot loop.
 pub(crate) fn list_transcript_files(root: &Path, since_ms: f64) -> TranscriptListing {
+    list_files_matching(root, since_ms, |path| {
+        path.extension().and_then(|extension| extension.to_str()) == Some("jsonl")
+    })
+}
+
+/// Lists transcript files for `provider` under `root` modified at or after `since_ms`.
+pub(crate) fn list_files_for_provider(
+    root: &Path,
+    provider: UsageProviderKind,
+    since_ms: f64,
+) -> TranscriptListing {
+    match provider {
+        UsageProviderKind::Claude | UsageProviderKind::Codex => {
+            list_transcript_files(root, since_ms)
+        }
+        UsageProviderKind::OpenCode => {
+            let messages_dir = root.join("storage").join("message");
+            if !messages_dir.is_dir() {
+                return TranscriptListing {
+                    files: Vec::new(),
+                    failed_paths: 0,
+                };
+            }
+            list_files_matching(&messages_dir, since_ms, |path| {
+                path.extension().and_then(|extension| extension.to_str()) == Some("json")
+            })
+        }
+        UsageProviderKind::Antigravity => list_files_matching(root, since_ms, |path| {
+            path.file_name().and_then(|name| name.to_str()) == Some("transcript.jsonl")
+        }),
+    }
+}
+
+fn list_files_matching<F>(root: &Path, since_ms: f64, matches_file: F) -> TranscriptListing
+where
+    F: Fn(&Path) -> bool,
+{
     let mut listing = TranscriptListing {
         files: Vec::new(),
         failed_paths: 0,
@@ -67,7 +106,7 @@ pub(crate) fn list_transcript_files(root: &Path, since_ms: f64) -> TranscriptLis
                 pending.push(path);
                 continue;
             }
-            if path.extension().and_then(|extension| extension.to_str()) != Some("jsonl") {
+            if !matches_file(&path) {
                 continue;
             }
             match fs::metadata(&path) {
@@ -189,6 +228,9 @@ pub(crate) fn read_transcript(
     path: &Path,
     provider: UsageProviderKind,
 ) -> Option<(Vec<UsageRecord>, Vec<i64>)> {
+    if provider == UsageProviderKind::OpenCode {
+        return opencode::read_message_json(path);
+    }
     let Ok(file) = File::open(path) else {
         return None;
     };
@@ -196,6 +238,11 @@ pub(crate) fn read_transcript(
     let mut line: Vec<u8> = Vec::new();
     let mut records: Vec<UsageRecord> = Vec::new();
     let mut codex_state = CodexScanState::default();
+    let antigravity_session_id = if provider == UsageProviderKind::Antigravity {
+        antigravity::session_id_from_path(path)
+    } else {
+        String::new()
+    };
     loop {
         line.clear();
         match reader.read_until(b'\n', &mut line) {
@@ -217,6 +264,12 @@ pub(crate) fn read_transcript(
                     records.extend(codex::parse_line(&line, &mut codex_state));
                 }
             }
+            UsageProviderKind::Antigravity => {
+                if contains(&line, antigravity::USAGE_MARKER) {
+                    records.extend(antigravity::parse_line(&line, &antigravity_session_id));
+                }
+            }
+            UsageProviderKind::OpenCode => {}
         }
     }
     Some((records, codex_state.malformed_timestamps))

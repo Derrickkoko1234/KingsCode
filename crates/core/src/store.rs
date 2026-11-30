@@ -9,12 +9,13 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use kingscode_protocol::{
-    AppSettings, ApprovalDecision, ApprovalRuleCandidate, ApprovalRuleDecision, ApprovalRuleRecord,
-    ApprovalRulesUpsertParams, ApprovalStatus, CheckpointFileSummary, DurableEvent, EphemeralDelta,
-    PendingApproval, Project, ProjectAddParams, ProjectUpdateParams, ProviderKind, Thread,
-    ThreadCreateParams, ThreadEventRecord, ThreadSearchMatch, ThreadSearchMessagesParams,
-    ThreadSearchMessagesResult, ThreadStatus, ThreadSubscribeResult, Turn, TurnStatus,
-    WorkspaceMode,
+    AcpAgentConfig, AppSettings, ApprovalDecision, ApprovalRuleCandidate, ApprovalRuleDecision,
+    ApprovalRuleRecord, ApprovalRulesUpsertParams, ApprovalStatus, CheckpointFileSummary,
+    DurableEvent, EphemeralDelta, InteractionMode, PendingApproval, PendingRequestKind,
+    PendingUserInput, Project, ProjectAddParams, ProjectUpdateParams, ProviderKind, RuntimeMode,
+    Thread, ThreadCreateParams, ThreadEventRecord, ThreadSearchMatch, ThreadSearchMessagesParams,
+    ThreadSearchMessagesResult, ThreadStatus, ThreadSubscribeResult, ThreadToolOutputResult, Turn,
+    TurnStatus, UserInputAction, UserInputStatus, WorkspaceMode,
 };
 use sqlx::{Row, sqlite::SqliteRow};
 use tokio::process::Command;
@@ -51,6 +52,13 @@ pub struct ApprovalResolution {
     pub already_resolved: bool,
 }
 
+/// Result of resolving a pending user-input prompt atomically.
+#[derive(Debug, Clone)]
+pub struct UserInputResolution {
+    pub user_input: PendingUserInput,
+    pub already_resolved: bool,
+}
+
 /// Live subscription bundle returned by `CoreStore::subscribe_thread`.
 pub struct ThreadSubscription {
     pub initial: ThreadSubscribeResult,
@@ -74,6 +82,51 @@ pub struct TrackedProcess {
 pub struct CoreStore {
     db: CoreDb,
     bus: Arc<EventBus>,
+}
+
+const MAX_AGENT_ENV_VARS: usize = 64;
+const MAX_AGENT_ENV_NAME_LEN: usize = 128;
+const MAX_AGENT_ENV_VALUE_BYTES: usize = 32 * 1024;
+
+/// Rejects agent environment variables a process could not be started with, or that are
+/// unreasonably large. Messages never repeat names or values, which may hold secrets.
+fn validate_agent_env(agents: &[AcpAgentConfig]) -> Result<(), String> {
+    for agent in agents {
+        if agent.env.len() > MAX_AGENT_ENV_VARS {
+            return Err(format!(
+                "agent '{}' has more than {MAX_AGENT_ENV_VARS} environment variables",
+                agent.id
+            ));
+        }
+        let mut names = HashSet::new();
+        for (index, var) in agent.env.iter().enumerate() {
+            let problem = if var.name.is_empty()
+                || var.name.len() > MAX_AGENT_ENV_NAME_LEN
+                || var.name.starts_with(|ch: char| ch.is_ascii_digit())
+                || !var
+                    .name
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+            {
+                "needs a name of letters, digits and '_', not starting with a digit, \
+                 of at most 128 characters"
+            } else if !names.insert(var.name.as_str()) {
+                "repeats an earlier name"
+            } else if var.value.len() > MAX_AGENT_ENV_VALUE_BYTES {
+                "has a value over 32 KiB"
+            } else if var.value.contains('\0') {
+                "has a value containing a NUL byte"
+            } else {
+                continue;
+            };
+            return Err(format!(
+                "agent '{}' environment variable {} {problem}",
+                agent.id,
+                index + 1
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn utf8_preview(text: &str, max_bytes: usize) -> &str {
@@ -125,7 +178,7 @@ pub(crate) fn row_i64(row: &SqliteRow, col: &str) -> Result<i64, CoreError> {
     }
 }
 
-fn row_opt_i64(row: &SqliteRow, col: &str) -> Result<Option<i64>, CoreError> {
+pub(crate) fn row_opt_i64(row: &SqliteRow, col: &str) -> Result<Option<i64>, CoreError> {
     match row.try_get::<Option<i64>, _>(col) {
         Ok(val) => Ok(val),
         Err(err) => Err(db_err(col, err)),
@@ -170,6 +223,44 @@ fn workspace_mode_str(mode: WorkspaceMode) -> &'static str {
     match mode {
         WorkspaceMode::Local => "local",
         WorkspaceMode::Worktree => "worktree",
+    }
+}
+
+fn parse_runtime_mode(raw: &str) -> Result<RuntimeMode, CoreError> {
+    match raw {
+        "approval-required" => Ok(RuntimeMode::ApprovalRequired),
+        "auto-accept-edits" => Ok(RuntimeMode::AutoAcceptEdits),
+        "auto" => Ok(RuntimeMode::Auto),
+        "full-access" => Ok(RuntimeMode::FullAccess),
+        other => Err(CoreError::InvalidState(format!(
+            "unknown runtime_mode '{other}'"
+        ))),
+    }
+}
+
+fn runtime_mode_str(mode: RuntimeMode) -> &'static str {
+    match mode {
+        RuntimeMode::ApprovalRequired => "approval-required",
+        RuntimeMode::AutoAcceptEdits => "auto-accept-edits",
+        RuntimeMode::Auto => "auto",
+        RuntimeMode::FullAccess => "full-access",
+    }
+}
+
+fn parse_interaction_mode(raw: &str) -> Result<InteractionMode, CoreError> {
+    match raw {
+        "default" => Ok(InteractionMode::Default),
+        "plan" => Ok(InteractionMode::Plan),
+        other => Err(CoreError::InvalidState(format!(
+            "unknown interaction_mode '{other}'"
+        ))),
+    }
+}
+
+fn interaction_mode_str(mode: InteractionMode) -> &'static str {
+    match mode {
+        InteractionMode::Default => "default",
+        InteractionMode::Plan => "plan",
     }
 }
 
@@ -246,6 +337,42 @@ pub fn approval_status_str(status: ApprovalStatus) -> &'static str {
     }
 }
 
+fn parse_user_input_status(raw: &str) -> Result<UserInputStatus, CoreError> {
+    match raw {
+        "pending" => Ok(UserInputStatus::Pending),
+        "answered" => Ok(UserInputStatus::Answered),
+        "declined" => Ok(UserInputStatus::Declined),
+        "cancelled" => Ok(UserInputStatus::Cancelled),
+        "expired" => Ok(UserInputStatus::Expired),
+        other => Err(CoreError::InvalidState(format!(
+            "unknown user input status '{other}'"
+        ))),
+    }
+}
+
+fn user_input_status_str(status: UserInputStatus) -> &'static str {
+    match status {
+        UserInputStatus::Pending => "pending",
+        UserInputStatus::Answered => "answered",
+        UserInputStatus::Declined => "declined",
+        UserInputStatus::Cancelled => "cancelled",
+        UserInputStatus::Expired => "expired",
+    }
+}
+
+fn parse_pending_request_kind(
+    raw: Option<String>,
+) -> Result<Option<PendingRequestKind>, CoreError> {
+    match raw.as_deref() {
+        None => Ok(None),
+        Some("permission") => Ok(Some(PendingRequestKind::Permission)),
+        Some("user_input") => Ok(Some(PendingRequestKind::UserInput)),
+        Some(other) => Err(CoreError::InvalidState(format!(
+            "unknown pending request kind '{other}'"
+        ))),
+    }
+}
+
 fn row_to_project(row: &SqliteRow) -> Result<Project, CoreError> {
     let trust_claude_settings = match row_i64(row, "trust_claude_settings") {
         Ok(v) => v != 0,
@@ -290,11 +417,21 @@ macro_rules! select_threads {
     ($tail:literal) => {
         concat!(
             "SELECT t.id, t.project_id, t.title, t.provider, t.provider_agent_id, t.model, \
-             t.provider_session_id, t.workspace_mode, t.branch, t.base_ref, t.worktree_path, \
-             t.status, t.archived, t.last_seq, t.created_at_ms, t.updated_at_ms, \
+             t.provider_session_id, t.workspace_mode, t.runtime_mode, t.interaction_mode, t.branch, t.base_ref, t.worktree_path, \
+             t.forked_from_thread_id, t.forked_from_turn_id, \
+             t.pinned_at_ms, t.pin_order_key, t.active_order_key, t.settled_override, t.settled_at_ms, \
+             t.unsettled_at_ms, t.snoozed_until_ms, t.snoozed_at_ms, t.auto_settle_disabled_at_ms, t.status, t.archived, t.last_seq, t.created_at_ms, t.updated_at_ms, \
              turn.id AS latest_turn_id, turn.status AS latest_turn_status, \
              turn.started_at_ms AS latest_turn_started_at_ms, \
-             turn.finished_at_ms AS latest_turn_finished_at_ms \
+             turn.finished_at_ms AS latest_turn_finished_at_ms, \
+             CASE \
+               WHEN EXISTS (SELECT 1 FROM pending_user_inputs ui WHERE ui.thread_id = t.id AND ui.status = 'pending') \
+                AND NOT EXISTS (SELECT 1 FROM pending_approvals pa WHERE pa.thread_id = t.id AND pa.status = 'pending') \
+               THEN 'user_input' \
+               WHEN EXISTS (SELECT 1 FROM pending_approvals pa WHERE pa.thread_id = t.id AND pa.status = 'pending') \
+               THEN 'permission' \
+               ELSE NULL \
+             END AS pending_request_kind \
              FROM threads AS t LEFT JOIN turns AS turn ON turn.thread_id = t.id \
              AND turn.turn_index = (SELECT MAX(turn_index) FROM turns WHERE thread_id = t.id) ",
             $tail
@@ -308,6 +445,14 @@ fn row_to_thread(row: &SqliteRow) -> Result<Thread, CoreError> {
         Err(e) => return Err(e),
     };
     let mode_raw = match row_str(row, "workspace_mode") {
+        Ok(v) => v,
+        Err(e) => return Err(e),
+    };
+    let runtime_mode_raw = match row_str(row, "runtime_mode") {
+        Ok(v) => v,
+        Err(e) => return Err(e),
+    };
+    let interaction_mode_raw = match row_str(row, "interaction_mode") {
         Ok(v) => v,
         Err(e) => return Err(e),
     };
@@ -325,6 +470,13 @@ fn row_to_thread(row: &SqliteRow) -> Result<Thread, CoreError> {
             Err(e) => return Err(e),
         },
         Ok(None) => None,
+        Err(e) => return Err(e),
+    };
+    let pending_request_kind = match row_opt_str(row, "pending_request_kind") {
+        Ok(raw) => match parse_pending_request_kind(raw) {
+            Ok(kind) => kind,
+            Err(e) => return Err(e),
+        },
         Err(e) => return Err(e),
     };
 
@@ -358,6 +510,14 @@ fn row_to_thread(row: &SqliteRow) -> Result<Thread, CoreError> {
             Err(e) => return Err(e),
         },
         workspace_mode: match parse_workspace_mode(&mode_raw) {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        },
+        runtime_mode: match parse_runtime_mode(&runtime_mode_raw) {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        },
+        interaction_mode: match parse_interaction_mode(&interaction_mode_raw) {
             Ok(v) => v,
             Err(e) => return Err(e),
         },
@@ -400,6 +560,19 @@ fn row_to_thread(row: &SqliteRow) -> Result<Thread, CoreError> {
             Err(e) => return Err(e),
         },
         latest_turn_finished_at_ms: match row_opt_i64(row, "latest_turn_finished_at_ms") {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        },
+        pending_request_kind,
+        forked_from_thread_id: match row_opt_str(row, "forked_from_thread_id") {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        },
+        forked_from_turn_id: match row_opt_str(row, "forked_from_turn_id") {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        },
+        organization: match crate::organize::row_to_thread_organization(row) {
             Ok(v) => v,
             Err(e) => return Err(e),
         },
@@ -620,7 +793,70 @@ fn row_to_approval(row: &SqliteRow) -> Result<PendingApproval, CoreError> {
     })
 }
 
-fn row_to_event_record(row: &SqliteRow) -> Result<ThreadEventRecord, CoreError> {
+fn row_to_user_input(row: &SqliteRow) -> Result<PendingUserInput, CoreError> {
+    let status_raw = match row_str(row, "status") {
+        Ok(v) => v,
+        Err(e) => return Err(e),
+    };
+    let requested_schema_json = match row_str(row, "requested_schema_json") {
+        Ok(v) => v,
+        Err(e) => return Err(e),
+    };
+    let requested_schema = match serde_json::from_str::<serde_json::Value>(&requested_schema_json) {
+        Ok(val) => val,
+        Err(err) => {
+            return Err(CoreError::Serialization(format!(
+                "decode user input schema: {err}"
+            )));
+        }
+    };
+    let content = match row_opt_str(row, "content_json") {
+        Ok(None) => None,
+        Ok(Some(json)) => match serde_json::from_str::<serde_json::Value>(&json) {
+            Ok(val) => Some(val),
+            Err(err) => {
+                return Err(CoreError::Serialization(format!(
+                    "decode user input content: {err}"
+                )));
+            }
+        },
+        Err(e) => return Err(e),
+    };
+    Ok(PendingUserInput {
+        id: match row_str(row, "id") {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        },
+        thread_id: match row_str(row, "thread_id") {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        },
+        turn_id: match row_opt_str(row, "turn_id") {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        },
+        message: match row_str(row, "message") {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        },
+        requested_schema,
+        status: match parse_user_input_status(&status_raw) {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        },
+        content,
+        created_at_ms: match row_i64(row, "created_at_ms") {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        },
+        resolved_at_ms: match row_opt_i64(row, "resolved_at_ms") {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        },
+    })
+}
+
+pub(crate) fn row_to_event_record(row: &SqliteRow) -> Result<ThreadEventRecord, CoreError> {
     let payload_json = match row_str(row, "payload_json") {
         Ok(v) => v,
         Err(e) => return Err(e),
@@ -665,8 +901,11 @@ fn durable_event_kind(event: &DurableEvent) -> &'static str {
         DurableEvent::ToolCallFinished { .. } => "tool_call_finished",
         DurableEvent::PermissionRequested { .. } => "permission_requested",
         DurableEvent::PermissionResolved { .. } => "permission_resolved",
+        DurableEvent::UserInputRequested { .. } => "user_input_requested",
+        DurableEvent::UserInputResolved { .. } => "user_input_resolved",
         DurableEvent::QueueUpdated { .. } => "queue_updated",
         DurableEvent::PlanUpdated { .. } => "plan_updated",
+        DurableEvent::ProposedPlan { .. } => "proposed_plan",
         DurableEvent::ModeChanged { .. } => "mode_changed",
         DurableEvent::AvailableCommandsUpdated { .. } => "available_commands_updated",
         DurableEvent::ContextUsage { .. } => "context_usage",
@@ -1515,6 +1754,14 @@ impl CoreStore {
             Some(mode) => mode,
             None => WorkspaceMode::Local,
         };
+        let runtime_mode = match params.runtime_mode {
+            Some(mode) => mode,
+            None => RuntimeMode::ApprovalRequired,
+        };
+        let interaction_mode = match params.interaction_mode {
+            Some(mode) => mode,
+            None => InteractionMode::Default,
+        };
         let worktree_path = match params.worktree_path {
             Some(path) if !path.trim().is_empty() => Some(path.trim().to_string()),
             _ => Some(project.root_path.clone()),
@@ -1531,8 +1778,8 @@ impl CoreStore {
 
         if let Err(err) = sqlx::query(
             "INSERT INTO threads (id, project_id, title, provider, provider_agent_id, model, provider_session_id, \
-             workspace_mode, branch, base_ref, worktree_path, status, archived, last_seq, created_at_ms, updated_at_ms) \
-             VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, 0, 0, ?, ?)",
+             workspace_mode, runtime_mode, interaction_mode, branch, base_ref, worktree_path, status, archived, last_seq, created_at_ms, updated_at_ms) \
+             VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)",
         )
         .bind(&id)
         .bind(&project.id)
@@ -1541,6 +1788,8 @@ impl CoreStore {
         .bind(&provider_agent_id)
         .bind(&params.model)
         .bind(workspace_mode_str(workspace_mode))
+        .bind(runtime_mode_str(runtime_mode))
+        .bind(interaction_mode_str(interaction_mode))
         .bind(&branch)
         .bind(&base_ref)
         .bind(&worktree_path)
@@ -1562,6 +1811,8 @@ impl CoreStore {
             model: params.model,
             provider_session_id: None,
             workspace_mode,
+            runtime_mode,
+            interaction_mode,
             branch,
             base_ref,
             worktree_path,
@@ -1574,6 +1825,10 @@ impl CoreStore {
             latest_turn_status: None,
             latest_turn_started_at_ms: None,
             latest_turn_finished_at_ms: None,
+            pending_request_kind: None,
+            forked_from_thread_id: None,
+            forked_from_turn_id: None,
+            organization: None,
         };
 
         self.bus.publish_global(DurableEvent::ThreadUpdated {
@@ -1673,6 +1928,128 @@ impl CoreStore {
         {
             Ok(res) => res,
             Err(err) => return Err(db_err("rename_thread", err)),
+        };
+        if res.rows_affected() == 0 {
+            return Err(CoreError::NotFound(format!("thread '{thread_id}'")));
+        }
+
+        let thread = match self.get_thread(thread_id).await {
+            Ok(t) => t,
+            Err(err) => return Err(err),
+        };
+        self.bus.publish_global(DurableEvent::ThreadUpdated {
+            thread: thread.clone(),
+        });
+        Ok(thread)
+    }
+
+    /// Reads the thread's first non-empty user message and first non-empty assistant reply
+    /// (excluding superseded turns) to seed title generation.
+    pub async fn read_thread_title_context(
+        &self,
+        thread_id: &str,
+    ) -> Result<(Option<String>, Option<String>), CoreError> {
+        if let Err(err) = self.get_thread(thread_id).await {
+            return Err(err);
+        }
+
+        let rows = match sqlx::query(
+            "SELECT te.thread_id, te.seq, te.turn_id, te.payload_json, te.created_at_ms \
+             FROM thread_events te \
+             LEFT JOIN turns t ON te.turn_id = t.id \
+             WHERE te.thread_id = ? \
+               AND te.kind IN ('user_message', 'message_completed') \
+               AND (t.status IS NULL OR t.status != 'superseded') \
+             ORDER BY te.seq ASC",
+        )
+        .bind(thread_id)
+        .fetch_all(self.db.reader())
+        .await
+        {
+            Ok(rows) => rows,
+            Err(err) => return Err(db_err("read_thread_title_context", err)),
+        };
+
+        let mut first_user_message: Option<String> = None;
+        let mut first_assistant_reply: Option<String> = None;
+
+        for row in &rows {
+            let record = match row_to_event_record(row) {
+                Ok(record) => record,
+                Err(err) => return Err(err),
+            };
+            match record.event {
+                DurableEvent::UserMessage { text, .. }
+                    if first_user_message.is_none() && !text.trim().is_empty() =>
+                {
+                    first_user_message = Some(text);
+                }
+                DurableEvent::MessageCompleted { text, .. }
+                    if first_assistant_reply.is_none() && !text.trim().is_empty() =>
+                {
+                    first_assistant_reply = Some(text);
+                }
+                _ => {}
+            }
+            if first_user_message.is_some() && first_assistant_reply.is_some() {
+                break;
+            }
+        }
+
+        Ok((first_user_message, first_assistant_reply))
+    }
+
+    /// Updates a thread's runtime approval mode and broadcasts `ThreadUpdated`.
+    pub async fn set_thread_runtime_mode(
+        &self,
+        thread_id: &str,
+        runtime_mode: RuntimeMode,
+    ) -> Result<Thread, CoreError> {
+        let now_ms = now_epoch_ms();
+        let res = match sqlx::query(
+            "UPDATE threads SET runtime_mode = ?, updated_at_ms = ? WHERE id = ?",
+        )
+        .bind(runtime_mode_str(runtime_mode))
+        .bind(now_ms)
+        .bind(thread_id)
+        .execute(self.db.writer())
+        .await
+        {
+            Ok(res) => res,
+            Err(err) => return Err(db_err("set_thread_runtime_mode", err)),
+        };
+        if res.rows_affected() == 0 {
+            return Err(CoreError::NotFound(format!("thread '{thread_id}'")));
+        }
+
+        let thread = match self.get_thread(thread_id).await {
+            Ok(t) => t,
+            Err(err) => return Err(err),
+        };
+        self.bus.publish_global(DurableEvent::ThreadUpdated {
+            thread: thread.clone(),
+        });
+        Ok(thread)
+    }
+
+    /// Updates a thread's interaction mode and broadcasts `ThreadUpdated`.
+    pub async fn set_thread_interaction_mode(
+        &self,
+        thread_id: &str,
+        interaction_mode: InteractionMode,
+    ) -> Result<Thread, CoreError> {
+        let now_ms = now_epoch_ms();
+        let res = match sqlx::query(
+            "UPDATE threads SET interaction_mode = ?, updated_at_ms = ? WHERE id = ?",
+        )
+        .bind(interaction_mode_str(interaction_mode))
+        .bind(now_ms)
+        .bind(thread_id)
+        .execute(self.db.writer())
+        .await
+        {
+            Ok(res) => res,
+            Err(err) => return Err(db_err("set_thread_interaction_mode", err)),
         };
         if res.rows_affected() == 0 {
             return Err(CoreError::NotFound(format!("thread '{thread_id}'")));
@@ -1988,6 +2365,20 @@ impl CoreStore {
         .await
         {
             return Err(db_err("insert turn", err));
+        }
+
+        // New work brings a settled or snoozed thread back to Active, as in T3 Code. A user's
+        // explicit "keep active" choice stays.
+        if let Err(err) = sqlx::query(
+            "UPDATE threads SET settled_at_ms = NULL, snoozed_until_ms = NULL, snoozed_at_ms = NULL, \
+             settled_override = CASE WHEN settled_override = 'settled' THEN NULL ELSE settled_override END \
+             WHERE id = ?",
+        )
+        .bind(thread_id)
+        .execute(&mut *tx)
+        .await
+        {
+            return Err(db_err("wake thread for new turn", err));
         }
 
         if let Err(err) = tx.commit().await {
@@ -2347,6 +2738,7 @@ impl CoreStore {
                 title,
                 tool_kind,
                 raw_input,
+                parent_call_id,
             } => {
                 let raw_input = match self
                     .spill_json_value(thread_id, "tool_input", raw_input)
@@ -2362,6 +2754,7 @@ impl CoreStore {
                     title,
                     tool_kind,
                     raw_input,
+                    parent_call_id,
                 })
             }
             DurableEvent::ToolCallUpdated {
@@ -2508,6 +2901,38 @@ impl CoreStore {
             return Err(db_err("insert thread_event", err));
         }
 
+        if let DurableEvent::ContextUsage {
+            turn_id: ref usage_turn_id,
+            used,
+            size,
+            cost_usd,
+            ..
+        } = event
+        {
+            let used_i64 = i64::try_from(used).ok();
+            let window_i64 = if size > 0 {
+                i64::try_from(size).ok()
+            } else {
+                None
+            };
+            if let Err(err) = sqlx::query(
+                "UPDATE turns SET \
+                 context_used_tokens = COALESCE(?, context_used_tokens), \
+                 context_window_tokens = COALESCE(?, context_window_tokens), \
+                 cost_usd = COALESCE(?, cost_usd) \
+                 WHERE id = ?",
+            )
+            .bind(used_i64)
+            .bind(window_i64)
+            .bind(cost_usd)
+            .bind(usage_turn_id)
+            .execute(&mut *tx)
+            .await
+            {
+                return Err(db_err("update turn context usage", err));
+            }
+        }
+
         if let Err(err) = tx.commit().await {
             return Err(db_err("commit append_durable_event tx", err));
         }
@@ -2582,7 +3007,13 @@ impl CoreStore {
             Ok(list) => list,
             Err(err) => return Err(err),
         };
-        let in_flight = self.bus.snapshot_in_flight(thread_id, pending_approvals);
+        let pending_user_inputs = match self.list_pending_user_inputs(Some(thread_id)).await {
+            Ok(list) => list,
+            Err(err) => return Err(err),
+        };
+        let in_flight =
+            self.bus
+                .snapshot_in_flight(thread_id, pending_approvals, pending_user_inputs);
 
         Ok(ThreadSubscription {
             initial: ThreadSubscribeResult {
@@ -2593,6 +3024,163 @@ impl CoreStore {
                 last_replayed_seq,
             },
             live_rx,
+        })
+    }
+
+    /// Reads the latest full output and raw output for a tool call on `thread_id`, resolving any
+    /// spilled blob references and capping oversized payloads at 4 MiB.
+    pub async fn read_tool_output(
+        &self,
+        thread_id: &str,
+        call_id: &str,
+    ) -> Result<ThreadToolOutputResult, CoreError> {
+        if call_id.trim().is_empty() {
+            return Err(CoreError::InvalidInput(
+                "call_id must not be empty".to_string(),
+            ));
+        }
+        if let Err(err) = self.get_thread(thread_id).await {
+            return Err(err);
+        }
+
+        let rows = match sqlx::query(
+            "SELECT thread_id, seq, turn_id, payload_json, created_at_ms \
+             FROM thread_events \
+             WHERE thread_id = ? \
+               AND kind IN ('tool_call_started', 'tool_call_updated', 'tool_call_finished') \
+             ORDER BY seq ASC",
+        )
+        .bind(thread_id)
+        .fetch_all(self.db.reader())
+        .await
+        {
+            Ok(rows) => rows,
+            Err(err) => return Err(db_err("query tool_output events", err)),
+        };
+
+        let mut found = false;
+        let mut latest_output: Option<String> = None;
+        let mut latest_raw_output: Option<serde_json::Value> = None;
+
+        for row in &rows {
+            let record = match row_to_event_record(row) {
+                Ok(rec) => rec,
+                Err(err) => return Err(err),
+            };
+            match record.event {
+                DurableEvent::ToolCallStarted {
+                    call_id: ev_call_id,
+                    ..
+                } if ev_call_id == call_id => {
+                    found = true;
+                }
+                DurableEvent::ToolCallUpdated {
+                    call_id: ev_call_id,
+                    output,
+                    raw_output,
+                    ..
+                }
+                | DurableEvent::ToolCallFinished {
+                    call_id: ev_call_id,
+                    output,
+                    raw_output,
+                    ..
+                } if ev_call_id == call_id => {
+                    found = true;
+                    if output.as_ref().is_some_and(|text| !text.is_empty()) {
+                        latest_output = output;
+                        latest_raw_output = raw_output;
+                    } else if raw_output.as_ref().is_some_and(|val| !val.is_null()) {
+                        latest_output = None;
+                        latest_raw_output = raw_output;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if !found {
+            return Ok(ThreadToolOutputResult {
+                found: false,
+                output: None,
+                raw_output: None,
+                truncated: false,
+            });
+        }
+
+        let mut truncated = false;
+        let resolved_output = match latest_output {
+            Some(text) => {
+                if let Some(blob_id) = extract_spilled_text_blob_id(&text) {
+                    match self
+                        .read_blob_range(blob_id, 0, MAX_TOOL_OUTPUT_READ_BYTES + 1)
+                        .await
+                    {
+                        Ok((_, bytes)) => {
+                            let (decoded, was_capped) = decode_capped_utf8_bytes(&bytes);
+                            if was_capped {
+                                truncated = true;
+                            }
+                            Some(decoded)
+                        }
+                        Err(CoreError::NotFound(_)) => {
+                            truncated = true;
+                            Some(text)
+                        }
+                        Err(err) => return Err(err),
+                    }
+                } else {
+                    let (capped, was_capped) = cap_utf8_tool_output(text);
+                    if was_capped {
+                        truncated = true;
+                    }
+                    Some(capped)
+                }
+            }
+            None => None,
+        };
+
+        // Avoid sending a second multi-megabyte payload when `output` already holds resolved text.
+        let resolved_raw_output = match latest_raw_output {
+            Some(val) if resolved_output.is_none() => {
+                if let Some(blob_id) = extract_spilled_json_blob_id(&val) {
+                    match self
+                        .read_blob_range(blob_id, 0, MAX_TOOL_OUTPUT_READ_BYTES + 1)
+                        .await
+                    {
+                        Ok((_, bytes)) => {
+                            if bytes.len() > MAX_TOOL_OUTPUT_READ_BYTES {
+                                truncated = true;
+                                let (capped, _) = decode_capped_utf8_bytes(&bytes);
+                                Some(serde_json::Value::String(capped))
+                            } else {
+                                match serde_json::from_slice::<serde_json::Value>(&bytes) {
+                                    Ok(parsed) => Some(parsed),
+                                    Err(_) => Some(serde_json::Value::String(
+                                        String::from_utf8_lossy(&bytes).into_owned(),
+                                    )),
+                                }
+                            }
+                        }
+                        Err(CoreError::NotFound(_)) => {
+                            truncated = true;
+                            Some(val)
+                        }
+                        Err(err) => return Err(err),
+                    }
+                } else {
+                    Some(val)
+                }
+            }
+            Some(val) if extract_spilled_json_blob_id(&val).is_none() => Some(val),
+            _ => None,
+        };
+
+        Ok(ThreadToolOutputResult {
+            found: true,
+            output: resolved_output,
+            raw_output: resolved_raw_output,
+            truncated,
         })
     }
 
@@ -2655,60 +3243,157 @@ impl CoreStore {
         })
     }
 
-    /// Checks a permission request against the approval rules in scope for `thread_id`: rules
-    /// for the thread's provider agent and tool kind, in its project or global.
+    /// Inserts a pending user-input (form elicitation) request for `thread_id`.
+    pub async fn insert_pending_user_input(
+        &self,
+        thread_id: &str,
+        turn_id: Option<&str>,
+        message: &str,
+        requested_schema: serde_json::Value,
+    ) -> Result<PendingUserInput, CoreError> {
+        let id = Uuid::new_v4().to_string();
+        let now_ms = now_epoch_ms();
+        let requested_schema_json = match serde_json::to_string(&requested_schema) {
+            Ok(json) => json,
+            Err(err) => {
+                return Err(CoreError::Serialization(format!(
+                    "encode user input schema: {err}"
+                )));
+            }
+        };
+
+        if let Err(err) = sqlx::query(
+            "INSERT INTO pending_user_inputs (id, thread_id, turn_id, message, requested_schema_json, status, content_json, created_at_ms, resolved_at_ms) \
+             VALUES (?, ?, ?, ?, ?, 'pending', NULL, ?, NULL)",
+        )
+        .bind(&id)
+        .bind(thread_id)
+        .bind(turn_id)
+        .bind(message)
+        .bind(&requested_schema_json)
+        .bind(now_ms)
+        .execute(self.db.writer())
+        .await
+        {
+            return Err(db_err("insert pending_user_input", err));
+        }
+
+        Ok(PendingUserInput {
+            id,
+            thread_id: thread_id.to_string(),
+            turn_id: turn_id.map(str::to_string),
+            message: message.to_string(),
+            requested_schema,
+            status: UserInputStatus::Pending,
+            content: None,
+            created_at_ms: now_ms,
+            resolved_at_ms: None,
+        })
+    }
+
+    /// Checks a permission request against explicit approval rules and the thread's runtime mode.
     pub async fn evaluate_approval_rules(
         &self,
         thread_id: &str,
         subject: &PermissionSubject,
     ) -> Result<RuleVerdict, CoreError> {
-        if subject.subject == RuleSubject::Unmatchable {
-            return Ok(RuleVerdict::Ask);
-        }
-        let rows = match sqlx::query(
-            "SELECT r.tool_kind, r.pattern, r.decision FROM approval_rules r \
-             JOIN threads t ON t.id = ? \
-             WHERE r.provider_agent_id = t.provider_agent_id AND r.tool_kind = ? \
-               AND (r.project_id = t.project_id OR r.project_id IS NULL)",
+        let thread_row = match sqlx::query(
+            "SELECT runtime_mode, provider_agent_id, project_id FROM threads WHERE id = ?",
         )
         .bind(thread_id)
-        .bind(&subject.tool_kind)
-        .fetch_all(self.db.reader())
+        .fetch_optional(self.db.reader())
         .await
         {
-            Ok(rows) => rows,
-            Err(err) => return Err(db_err("evaluate_approval_rules", err)),
+            Ok(row) => row,
+            Err(err) => return Err(db_err("evaluate_approval_rules thread", err)),
         };
 
-        let mut rules = Vec::with_capacity(rows.len());
-        for row in &rows {
-            let decision = match row_str(row, "decision") {
-                Ok(raw) => match raw.as_str() {
-                    "allow" => RuleDecision::Allow,
-                    "deny" => RuleDecision::Deny,
-                    other => {
-                        return Err(CoreError::Serialization(format!(
-                            "unknown approval rule decision '{other}'"
-                        )));
-                    }
-                },
-                Err(err) => return Err(err),
-            };
-            let tool_kind = match row_str(row, "tool_kind") {
+        let Some(thread_row) = thread_row else {
+            return Ok(RuleVerdict::Ask);
+        };
+        let runtime_mode_raw = match row_str(&thread_row, "runtime_mode") {
+            Ok(v) => v,
+            Err(err) => return Err(err),
+        };
+        let runtime_mode = match parse_runtime_mode(&runtime_mode_raw) {
+            Ok(mode) => mode,
+            Err(err) => return Err(err),
+        };
+
+        let base_verdict = if subject.subject == RuleSubject::Unmatchable {
+            RuleVerdict::Ask
+        } else {
+            let provider_agent_id = match row_str(&thread_row, "provider_agent_id") {
                 Ok(v) => v,
                 Err(err) => return Err(err),
             };
-            let pattern = match row_str(row, "pattern") {
+            let project_id = match row_str(&thread_row, "project_id") {
                 Ok(v) => v,
                 Err(err) => return Err(err),
             };
-            rules.push(ApprovalRule {
-                tool_kind,
-                pattern,
-                decision,
-            });
+            let rows = match sqlx::query(
+                "SELECT tool_kind, pattern, decision FROM approval_rules \
+                 WHERE provider_agent_id = ? AND tool_kind = ? \
+                   AND (project_id = ? OR project_id IS NULL)",
+            )
+            .bind(&provider_agent_id)
+            .bind(&subject.tool_kind)
+            .bind(&project_id)
+            .fetch_all(self.db.reader())
+            .await
+            {
+                Ok(rows) => rows,
+                Err(err) => return Err(db_err("evaluate_approval_rules", err)),
+            };
+
+            let mut rules = Vec::with_capacity(rows.len());
+            for row in &rows {
+                let decision = match row_str(row, "decision") {
+                    Ok(raw) => match raw.as_str() {
+                        "allow" => RuleDecision::Allow,
+                        "deny" => RuleDecision::Deny,
+                        other => {
+                            return Err(CoreError::Serialization(format!(
+                                "unknown approval rule decision '{other}'"
+                            )));
+                        }
+                    },
+                    Err(err) => return Err(err),
+                };
+                let tool_kind = match row_str(row, "tool_kind") {
+                    Ok(v) => v,
+                    Err(err) => return Err(err),
+                };
+                let pattern = match row_str(row, "pattern") {
+                    Ok(v) => v,
+                    Err(err) => return Err(err),
+                };
+                rules.push(ApprovalRule {
+                    tool_kind,
+                    pattern,
+                    decision,
+                });
+            }
+            evaluate_rules(&rules, subject)
+        };
+
+        if base_verdict == RuleVerdict::Deny {
+            return Ok(RuleVerdict::Deny);
         }
-        Ok(evaluate_rules(&rules, subject))
+        if subject.touches_git {
+            return Ok(RuleVerdict::Ask);
+        }
+        match runtime_mode {
+            RuntimeMode::FullAccess | RuntimeMode::Auto => Ok(RuleVerdict::Allow),
+            RuntimeMode::AutoAcceptEdits => {
+                if is_auto_accept_edits_allowed(subject) {
+                    Ok(RuleVerdict::Allow)
+                } else {
+                    Ok(base_verdict)
+                }
+            }
+            RuntimeMode::ApprovalRequired => Ok(base_verdict),
+        }
     }
 
     /// Saved approval rules newest first: one project's rules plus global rules, or every rule
@@ -3050,6 +3735,165 @@ impl CoreStore {
         Ok(res.rows_affected() > 0)
     }
 
+    /// Lists pending user-input prompts, optionally scoped to `thread_id`.
+    pub async fn list_pending_user_inputs(
+        &self,
+        thread_id: Option<&str>,
+    ) -> Result<Vec<PendingUserInput>, CoreError> {
+        let rows = match thread_id {
+            Some(tid) => {
+                sqlx::query(
+                    "SELECT id, thread_id, turn_id, message, requested_schema_json, status, content_json, created_at_ms, resolved_at_ms \
+                     FROM pending_user_inputs WHERE thread_id = ? AND status = 'pending' ORDER BY created_at_ms ASC",
+                )
+                .bind(tid)
+                .fetch_all(self.db.reader())
+                .await
+            }
+            None => {
+                sqlx::query(
+                    "SELECT id, thread_id, turn_id, message, requested_schema_json, status, content_json, created_at_ms, resolved_at_ms \
+                     FROM pending_user_inputs WHERE status = 'pending' ORDER BY created_at_ms ASC",
+                )
+                .fetch_all(self.db.reader())
+                .await
+            }
+        };
+
+        let rows = match rows {
+            Ok(rows) => rows,
+            Err(err) => return Err(db_err("list_pending_user_inputs", err)),
+        };
+
+        let mut list = Vec::with_capacity(rows.len());
+        for row in &rows {
+            match row_to_user_input(row) {
+                Ok(item) => list.push(item),
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(list)
+    }
+
+    /// Fetches a single user-input prompt by `request_id`.
+    pub async fn get_user_input(&self, request_id: &str) -> Result<PendingUserInput, CoreError> {
+        let row_opt = match sqlx::query(
+            "SELECT id, thread_id, turn_id, message, requested_schema_json, status, content_json, created_at_ms, resolved_at_ms \
+             FROM pending_user_inputs WHERE id = ?",
+        )
+        .bind(request_id)
+        .fetch_optional(self.db.reader())
+        .await
+        {
+            Ok(row) => row,
+            Err(err) => return Err(db_err("get_user_input", err)),
+        };
+
+        match row_opt {
+            Some(row) => row_to_user_input(&row),
+            None => Err(CoreError::NotFound(format!("user input '{request_id}'"))),
+        }
+    }
+
+    /// Idempotently resolves a pending user-input prompt in SQLite: updates `status` and
+    /// `content_json` only if currently `'pending'`. Duplicate calls return `already_resolved: true`
+    /// with the existing persisted outcome.
+    pub async fn resolve_pending_user_input(
+        &self,
+        thread_id: &str,
+        request_id: &str,
+        action: UserInputAction,
+        content: Option<serde_json::Value>,
+    ) -> Result<UserInputResolution, CoreError> {
+        let existing = match self.get_user_input(request_id).await {
+            Ok(row) => row,
+            Err(err) => return Err(err),
+        };
+        if existing.thread_id != thread_id {
+            return Err(CoreError::NotFound(format!(
+                "user input '{request_id}' on thread '{thread_id}'"
+            )));
+        }
+        if existing.status != UserInputStatus::Pending {
+            return Ok(UserInputResolution {
+                user_input: existing,
+                already_resolved: true,
+            });
+        }
+
+        let (target_status, normalized_content) = match action {
+            UserInputAction::Accept => {
+                let obj = match content {
+                    None | Some(serde_json::Value::Null) => serde_json::json!({}),
+                    Some(val) if val.is_object() => val,
+                    Some(_) => {
+                        return Err(CoreError::InvalidInput(
+                            "user_input.respond accept content must be a JSON object".to_string(),
+                        ));
+                    }
+                };
+                (UserInputStatus::Answered, Some(obj))
+            }
+            UserInputAction::Decline => (UserInputStatus::Declined, None),
+        };
+        let content_json = match &normalized_content {
+            Some(val) => match serde_json::to_string(val) {
+                Ok(json) => Some(json),
+                Err(err) => {
+                    return Err(CoreError::Serialization(format!(
+                        "encode user input content: {err}"
+                    )));
+                }
+            },
+            None => None,
+        };
+        let now_ms = now_epoch_ms();
+
+        let result = match sqlx::query(
+            "UPDATE pending_user_inputs SET status = ?, content_json = ?, resolved_at_ms = ? \
+             WHERE id = ? AND thread_id = ? AND status = 'pending'",
+        )
+        .bind(user_input_status_str(target_status))
+        .bind(&content_json)
+        .bind(now_ms)
+        .bind(request_id)
+        .bind(thread_id)
+        .execute(self.db.writer())
+        .await
+        {
+            Ok(res) => res,
+            Err(err) => return Err(db_err("resolve_pending_user_input", err)),
+        };
+        let already_resolved = result.rows_affected() == 0;
+        let user_input = match self.get_user_input(request_id).await {
+            Ok(row) => row,
+            Err(err) => return Err(err),
+        };
+
+        Ok(UserInputResolution {
+            user_input,
+            already_resolved,
+        })
+    }
+
+    /// Marks any `'pending'` user-input row for `request_id` as `'cancelled'`.
+    pub async fn cancel_pending_user_input(&self, request_id: &str) -> Result<bool, CoreError> {
+        let now_ms = now_epoch_ms();
+        let res = match sqlx::query(
+            "UPDATE pending_user_inputs SET status = 'cancelled', resolved_at_ms = ? \
+             WHERE id = ? AND status = 'pending'",
+        )
+        .bind(now_ms)
+        .bind(request_id)
+        .execute(self.db.writer())
+        .await
+        {
+            Ok(res) => res,
+            Err(err) => return Err(db_err("cancel_pending_user_input", err)),
+        };
+        Ok(res.rows_affected() > 0)
+    }
+
     pub async fn get_settings(&self) -> Result<AppSettings, CoreError> {
         let row_opt =
             match sqlx::query("SELECT value_json FROM settings WHERE key = 'app_settings'")
@@ -3078,7 +3922,15 @@ impl CoreStore {
         }
     }
 
+    /// Saves the application settings.
+    ///
+    /// # Errors
+    /// `InvalidInput` when an agent's environment variables break the limits checked by
+    /// `validate_agent_env`.
     pub async fn set_settings(&self, settings: &AppSettings) -> Result<AppSettings, CoreError> {
+        if let Err(message) = validate_agent_env(&settings.acp_agents) {
+            return Err(CoreError::InvalidInput(message));
+        }
         let now_ms = now_epoch_ms();
         let value_json = match serde_json::to_string(settings) {
             Ok(json) => json,
@@ -3244,7 +4096,7 @@ impl CoreStore {
         Ok(())
     }
 
-    pub(crate) async fn list_processes(&self) -> Result<Vec<TrackedProcess>, CoreError> {
+    pub async fn list_processes(&self) -> Result<Vec<TrackedProcess>, CoreError> {
         let rows = match sqlx::query(
             "SELECT id, thread_id, kind, pgid, leader_pid, leader_start_time, started_at_ms FROM processes",
         )
@@ -3330,6 +4182,65 @@ impl CoreStore {
         }
     }
 
+    pub(crate) async fn expire_pending_user_inputs(&self, now_ms: i64) -> Result<u64, CoreError> {
+        let pending_rows = match sqlx::query(
+            "SELECT id, thread_id, turn_id FROM pending_user_inputs WHERE status = 'pending' ORDER BY created_at_ms ASC",
+        )
+        .fetch_all(self.db.reader())
+        .await
+        {
+            Ok(rows) => rows,
+            Err(err) => return Err(db_err("list pending_user_inputs for expiry", err)),
+        };
+        if pending_rows.is_empty() {
+            return Ok(0);
+        }
+
+        let res = match sqlx::query(
+            "UPDATE pending_user_inputs SET status = 'expired', resolved_at_ms = ? WHERE status = 'pending'",
+        )
+        .bind(now_ms)
+        .execute(self.db.writer())
+        .await
+        {
+            Ok(res) => res,
+            Err(err) => return Err(db_err("expire_pending_user_inputs", err)),
+        };
+
+        for row in &pending_rows {
+            let request_id = match row_str(row, "id") {
+                Ok(v) => v,
+                Err(err) => return Err(err),
+            };
+            let thread_id = match row_str(row, "thread_id") {
+                Ok(v) => v,
+                Err(err) => return Err(err),
+            };
+            let turn_id = match row_opt_str(row, "turn_id") {
+                Ok(v) => v,
+                Err(err) => return Err(err),
+            };
+            if let Err(err) = self
+                .append_durable_event(
+                    &thread_id,
+                    turn_id.as_deref(),
+                    DurableEvent::UserInputResolved {
+                        thread_id: thread_id.clone(),
+                        turn_id: turn_id.clone(),
+                        request_id,
+                        status: UserInputStatus::Expired,
+                        content: None,
+                    },
+                )
+                .await
+            {
+                return Err(err);
+            }
+        }
+
+        Ok(res.rows_affected())
+    }
+
     pub(crate) async fn reset_crashed_thread_statuses(
         &self,
         now_ms: i64,
@@ -3357,5 +4268,69 @@ impl CoreStore {
         };
 
         Ok(r1 + r2)
+    }
+}
+
+const MAX_TOOL_OUTPUT_READ_BYTES: usize = 4 * 1024 * 1024;
+const SPILLED_TEXT_MARKER: &str = "\n...[truncated; full output in blob ";
+const TOOL_OUTPUT_CAPPED_NOTE: &str = "\n\n… [output capped at 4 MiB]";
+
+pub(crate) fn extract_spilled_text_blob_id(text: &str) -> Option<&str> {
+    let Some(idx) = text.rfind(SPILLED_TEXT_MARKER) else {
+        return None;
+    };
+    let Some(rest) = text.get(idx + SPILLED_TEXT_MARKER.len()..) else {
+        return None;
+    };
+    let Some(blob_id) = rest.strip_suffix(']') else {
+        return None;
+    };
+    if crate::blobs::validate_blob_segment(blob_id, "blob id").is_err() {
+        return None;
+    }
+    Some(blob_id)
+}
+
+pub(crate) fn extract_spilled_json_blob_id(value: &serde_json::Value) -> Option<&str> {
+    if value.get("truncated").and_then(serde_json::Value::as_bool) != Some(true) {
+        return None;
+    }
+    let Some(blob_id) = value.get("blobId").and_then(serde_json::Value::as_str) else {
+        return None;
+    };
+    if crate::blobs::validate_blob_segment(blob_id, "blob id").is_err() {
+        return None;
+    }
+    Some(blob_id)
+}
+
+fn cap_utf8_tool_output(text: String) -> (String, bool) {
+    if text.len() <= MAX_TOOL_OUTPUT_READ_BYTES {
+        return (text, false);
+    }
+    let preview = utf8_preview(&text, MAX_TOOL_OUTPUT_READ_BYTES);
+    (format!("{preview}{TOOL_OUTPUT_CAPPED_NOTE}"), true)
+}
+
+fn decode_capped_utf8_bytes(bytes: &[u8]) -> (String, bool) {
+    if bytes.len() <= MAX_TOOL_OUTPUT_READ_BYTES {
+        return (String::from_utf8_lossy(bytes).into_owned(), false);
+    }
+    let slice = match bytes.get(..MAX_TOOL_OUTPUT_READ_BYTES) {
+        Some(s) => s,
+        None => bytes,
+    };
+    let lossy = String::from_utf8_lossy(slice);
+    let preview = utf8_preview(&lossy, MAX_TOOL_OUTPUT_READ_BYTES);
+    (format!("{preview}{TOOL_OUTPUT_CAPPED_NOTE}"), true)
+}
+
+fn is_auto_accept_edits_allowed(subject: &PermissionSubject) -> bool {
+    match subject.tool_kind.as_str() {
+        "read" | "search" | "think" => true,
+        "edit" | "delete" | "move" => {
+            matches!(&subject.subject, RuleSubject::Paths(paths) if !paths.is_empty())
+        }
+        _ => false,
     }
 }

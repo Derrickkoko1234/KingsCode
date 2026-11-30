@@ -108,7 +108,8 @@ fn wait_for_response_or_cancel(rx: &Receiver<Value>, target_id: &str) -> (Option
                     let is_cancelled = msg
                         .pointer("/result/outcome/outcome")
                         .and_then(Value::as_str)
-                        == Some("cancelled");
+                        == Some("cancelled")
+                        || msg.pointer("/result/action").and_then(Value::as_str) == Some("cancel");
                     return (Some(msg), is_cancelled);
                 }
             }
@@ -124,10 +125,23 @@ const LOGIN_SCRIPT: &str =
 struct FakeSettings {
     model: String,
     effort: String,
+    mode: String,
+    no_plan_mode: bool,
+    has_elicitation_form: bool,
     received: Vec<String>,
 }
 
 impl FakeSettings {
+    fn modes_payload(&self) -> Value {
+        json!({
+            "currentModeId": self.mode,
+            "availableModes": [
+                { "id": "code", "name": "Code" },
+                { "id": "plan", "name": "Plan" }
+            ]
+        })
+    }
+
     fn config_options(&self) -> Value {
         json!([
             {
@@ -235,6 +249,106 @@ fn handle_prompt(
         return;
     }
 
+    if prompt_text.contains("report_mode") {
+        let report = format!(
+            "mode={};received={}",
+            settings.mode,
+            settings.received.join(",")
+        );
+        settings.received.clear();
+        send_session_update(
+            session_id,
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": report }
+            }),
+        );
+        send_result(req_id, json!({ "stopReason": "end_turn" }));
+        return;
+    }
+
+    if prompt_text.contains("report_prompt_text") {
+        send_session_update(
+            session_id,
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": prompt_text }
+            }),
+        );
+        send_result(req_id, json!({ "stopReason": "end_turn" }));
+        return;
+    }
+
+    if prompt_text.contains("trigger_exit_plan_mode")
+        || prompt_text.contains("trigger_exit_plan_file:")
+    {
+        let raw_input = if let Some((_, tail)) = prompt_text.split_once("trigger_exit_plan_file:") {
+            let path = match tail.split_whitespace().next() {
+                Some(tok) => tok,
+                None => "",
+            };
+            json!({
+                "planFilePath": path,
+                "plan": "Fallback raw plan"
+            })
+        } else {
+            json!({
+                "plan": "# ACP ExitPlanMode Plan\n1. Inspect\n2. Propose"
+            })
+        };
+        send_session_update(
+            session_id,
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call-exit-plan-1",
+                "title": "Approve Plan",
+                "kind": "switch_mode",
+                "status": "pending",
+                "rawInput": raw_input
+            }),
+        );
+        *next_agent_req_id += 1;
+        let agent_req_id = format!("exit-plan-req-{}", *next_agent_req_id);
+        write_frame(&json!({
+            "jsonrpc": "2.0",
+            "id": agent_req_id,
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": session_id,
+                "title": "Ready to code?",
+                "toolCall": {
+                    "toolCallId": "call-exit-plan-1",
+                    "title": "Approve Plan",
+                    "kind": "switch_mode",
+                    "_meta": { "claudeCode": { "toolName": "ExitPlanMode" } },
+                    "rawInput": raw_input
+                },
+                "options": [
+                    { "optionId": "exit-plan-auto", "name": "Yes, auto-accept edits", "kind": "allow_once" },
+                    { "optionId": "reject", "name": "No, keep planning", "kind": "reject_once" }
+                ]
+            }
+        }));
+        let (resp_opt, _) = wait_for_response_or_cancel(rx, &agent_req_id);
+        let chosen = match resp_opt
+            .as_ref()
+            .and_then(|resp| resp.pointer("/result/outcome/optionId"))
+            .and_then(Value::as_str)
+        {
+            Some(id) => id.to_string(),
+            None => "none".to_string(),
+        };
+        send_session_update(
+            session_id,
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": format!("exit_plan_outcome:{chosen}") }
+            }),
+        );
+        send_result(req_id, json!({ "stopReason": "end_turn" }));
+        return;
+    }
+
     if prompt_text.contains("trigger_malformed") {
         write_raw_line("<<< NOT VALID JSON >>>");
         send_session_update(
@@ -269,6 +383,82 @@ fn handle_prompt(
             json!({
                 "sessionUpdate": "agent_message_chunk",
                 "content": { "type": "text", "text": ack }
+            }),
+        );
+        send_result(req_id, json!({ "stopReason": "end_turn" }));
+        return;
+    }
+
+    if prompt_text.contains("trigger_elicitation_form") {
+        *next_agent_req_id += 1;
+        let agent_req_id = format!("elicit-form-req-{}", *next_agent_req_id);
+        write_frame(&json!({
+            "jsonrpc": "2.0",
+            "id": agent_req_id,
+            "method": "elicitation/create",
+            "params": {
+                "mode": "form",
+                "sessionId": session_id,
+                "message": "Choose deployment target",
+                "requestedSchema": {
+                    "type": "object",
+                    "properties": {
+                        "target": {
+                            "type": "string",
+                            "title": "Target",
+                            "description": "Where should we deploy?",
+                            "oneOf": [
+                                { "const": "staging", "title": "Staging" },
+                                { "const": "production", "title": "Production" }
+                            ]
+                        },
+                        "target_custom": {
+                            "type": "string",
+                            "title": "Other",
+                            "description": "Or enter a custom target."
+                        }
+                    }
+                }
+            }
+        }));
+        let (resp_opt, is_cancelled) = wait_for_response_or_cancel(rx, &agent_req_id);
+        if is_cancelled {
+            send_session_update(
+                session_id,
+                json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": format!("elicitation_cancelled:formCap={}", settings.has_elicitation_form) }
+                }),
+            );
+            send_result(req_id, json!({ "stopReason": "cancelled" }));
+            return;
+        }
+        let action = match resp_opt
+            .as_ref()
+            .and_then(|resp| resp.pointer("/result/action"))
+            .and_then(Value::as_str)
+        {
+            Some(action) => action.to_string(),
+            None => "unknown".to_string(),
+        };
+        let content = match resp_opt
+            .as_ref()
+            .and_then(|resp| resp.pointer("/result/content"))
+            .cloned()
+        {
+            Some(value) => value,
+            None => Value::Null,
+        };
+        let summary = json!({
+            "action": action,
+            "content": content,
+            "formCap": settings.has_elicitation_form,
+        });
+        send_session_update(
+            session_id,
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": format!("elicitation_reply:{summary}") }
             }),
         );
         send_result(req_id, json!({ "stopReason": "end_turn" }));
@@ -491,9 +681,13 @@ fn main() {
     let reports_auth_late = has_flag("--late-auth-status");
     let agent_auth_only = has_flag("--agent-auth-only");
     let stall_auth = has_flag("--stall-auth");
+    let no_plan_mode = has_flag("--no-plan-mode");
     let mut settings = FakeSettings {
         model: "default".to_string(),
         effort: "medium".to_string(),
+        mode: "code".to_string(),
+        no_plan_mode,
+        has_elicitation_form: false,
         received: Vec::new(),
     };
     let mut next_agent_req_id: u64 = 0;
@@ -517,6 +711,9 @@ fn main() {
                     send_error(&req_id, -32000, "Authentication required");
                     continue;
                 }
+                settings.has_elicitation_form = params
+                    .pointer("/clientCapabilities/elicitation/form")
+                    .is_some_and(Value::is_object);
                 let mut auth_capabilities = json!({ "logout": {} });
                 if !is_signed_out && let Some(map) = auth_capabilities.as_object_mut() {
                     map.insert("status".to_string(), json!({}));
@@ -638,13 +835,16 @@ fn main() {
                         }),
                     );
                 } else {
-                    send_result(
-                        &req_id,
-                        json!({
-                            "sessionId": "fake-session-1",
-                            "configOptions": settings.config_options()
-                        }),
-                    );
+                    let mut payload = json!({
+                        "sessionId": "fake-session-1",
+                        "configOptions": settings.config_options()
+                    });
+                    if !settings.no_plan_mode
+                        && let Some(map) = payload.as_object_mut()
+                    {
+                        map.insert("modes".to_string(), settings.modes_payload());
+                    }
+                    send_result(&req_id, payload);
                     send_session_update(
                         "fake-session-1",
                         json!({
@@ -689,6 +889,20 @@ fn main() {
                 record_early_messages(&rx, &mut settings);
                 let model = string_param(&params, "modelId");
                 settings.received.push(format!("set_model={model}"));
+                send_result(&req_id, json!({}));
+            }
+            "session/set_mode" => {
+                record_early_messages(&rx, &mut settings);
+                let mode_id = string_param(&params, "modeId");
+                settings.mode = mode_id.to_string();
+                settings.received.push(format!("set_mode={mode_id}"));
+                send_session_update(
+                    "fake-session-1",
+                    json!({
+                        "sessionUpdate": "current_mode_update",
+                        "currentModeId": mode_id,
+                    }),
+                );
                 send_result(&req_id, json!({}));
             }
             "session/close" | "auth/logout" => {
@@ -741,7 +955,13 @@ fn main() {
                         "content": { "type": "text", "text": "Historical message replayed on load" }
                     }),
                 );
-                send_result(&req_id, json!({ "sessionId": session_id }));
+                let mut payload = json!({ "sessionId": session_id });
+                if !settings.no_plan_mode
+                    && let Some(map) = payload.as_object_mut()
+                {
+                    map.insert("modes".to_string(), settings.modes_payload());
+                }
+                send_result(&req_id, payload);
             }
             "session/prompt" => {
                 handle_prompt(&req_id, &params, &rx, &mut next_agent_req_id, &mut settings);

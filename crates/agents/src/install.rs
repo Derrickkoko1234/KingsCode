@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use kingscode_env::EnvResolver;
 use kingscode_env::shell::resolve_command_in_env;
@@ -42,6 +42,10 @@ const MIN_SYSTEM_NODE_MAJOR: u32 = 22;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
 const ERROR_TAIL_BYTES: usize = 2 * 1024;
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(4);
+/// How long a looked-up latest version is reused before asking the registry again.
+const LATEST_VERSION_TTL: Duration = Duration::from_secs(60 * 60);
+/// Bounds a latest-version lookup, which nobody can cancel the way an install can be.
+const LATEST_LOOKUP_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Node used for npm-distributed agents when the user has no Node 22+. Checksums are from
 /// <https://nodejs.org/dist/v26.13.1/SHASUMS256.txt>.
@@ -577,6 +581,29 @@ impl InstallContext {
         }
     }
 
+    /// Downloads the ACP registry into `staging`, which must exist, and parses it.
+    async fn fetch_registry(&mut self, staging: &Path) -> Result<Value, StepError> {
+        let registry_file = staging.join("registry.json");
+        if let Err(err) = self.download(REGISTRY_URL, &registry_file).await {
+            return Err(err);
+        }
+        let registry = match tokio::fs::metadata(&registry_file).await {
+            Ok(metadata) if metadata.len() <= REGISTRY_MAX_BYTES => {
+                match tokio::fs::read(&registry_file).await {
+                    Ok(bytes) => serde_json::from_slice::<Value>(&bytes).ok(),
+                    Err(_) => None,
+                }
+            }
+            _ => None,
+        };
+        match registry {
+            Some(registry) => Ok(registry),
+            None => Err(StepError::Failed(
+                "The agent registry could not be read.".to_string(),
+            )),
+        }
+    }
+
     /// Node 22+ from the user's login `PATH`, or else the pinned Node, downloading it once.
     /// Returns the `node` binary and the directory holding its `npm`.
     async fn node_runtime(&mut self) -> Result<(PathBuf, PathBuf), StepError> {
@@ -867,23 +894,9 @@ async fn run_install(ctx: &mut InstallContext, spec: &InstallSpec) -> Result<Str
             AgentInstallPhase::Downloading,
             Some("Looking up the latest release.".to_string()),
         );
-        let registry_file = staging.join("registry.json");
-        if let Err(err) = ctx.download(REGISTRY_URL, &registry_file).await {
-            return Err(err);
-        }
-        let registry = match tokio::fs::metadata(&registry_file).await {
-            Ok(metadata) if metadata.len() <= REGISTRY_MAX_BYTES => {
-                match tokio::fs::read(&registry_file).await {
-                    Ok(bytes) => serde_json::from_slice::<Value>(&bytes).ok(),
-                    Err(_) => None,
-                }
-            }
-            _ => None,
-        };
-        let Some(registry) = registry else {
-            return Err(StepError::Failed(
-                "The agent registry could not be read.".to_string(),
-            ));
+        let registry = match ctx.fetch_registry(&staging).await {
+            Ok(registry) => registry,
+            Err(err) => return Err(err),
         };
         let release = match parse_registry_release(&registry, spec.registry_id, platform) {
             Ok(release) => release,
@@ -979,6 +992,33 @@ fn installed_version(data_dir: &Path, spec: &InstallSpec) -> Option<String> {
         .map(str::to_string)
 }
 
+/// Fetches the registry and returns the version of `spec`'s release for this computer.
+async fn lookup_latest_version(
+    ctx: &mut InstallContext,
+    spec: &InstallSpec,
+) -> Result<String, StepError> {
+    let Some(platform) = registry_platform() else {
+        return Err(StepError::Failed(
+            "KingsCode can't install agents on this computer yet.".to_string(),
+        ));
+    };
+    let staging = ctx
+        .agents_dir()
+        .join(format!(".staging-latest-{}", Uuid::new_v4()));
+    if let Err(err) = tokio::fs::create_dir_all(&staging).await {
+        return Err(io_failure("create the install folder", &err));
+    }
+    let registry = ctx.fetch_registry(&staging).await;
+    let _ = tokio::fs::remove_dir_all(&staging).await;
+    match registry {
+        Ok(registry) => match parse_registry_release(&registry, spec.registry_id, platform) {
+            Ok(release) => Ok(release.version),
+            Err(message) => Err(StepError::Failed(message)),
+        },
+        Err(err) => Err(err),
+    }
+}
+
 fn idle_install(agent_id: &str, data_dir: &Path, spec: Option<&InstallSpec>) -> AgentInstall {
     let installed = spec.and_then(|spec| installed_version(data_dir, spec));
     AgentInstall {
@@ -1056,6 +1096,8 @@ pub(crate) struct InstallManager {
     installs: Mutex<HashMap<&'static str, InstallHandle>>,
     /// Serializes starts and shutdown, and stays true once shutdown begins.
     is_closed: tokio::sync::Mutex<bool>,
+    /// Per registry id, when its latest version was fetched and what it was.
+    latest_versions: Mutex<HashMap<&'static str, (Instant, String)>>,
 }
 
 impl InstallManager {
@@ -1071,6 +1113,53 @@ impl InstallManager {
             return snapshot;
         }
         idle_install(&agent.id, data_dir, spec)
+    }
+
+    /// The newest released version of `agent`'s managed install, or `None` when KingsCode
+    /// has none for it. Answers are cached for [`LATEST_VERSION_TTL`]; failures are not.
+    ///
+    /// # Errors
+    /// [`AgentError::Install`] when the registry can't be fetched or lists no usable
+    /// release, and [`AgentError::ShuttingDown`] when `cancel` turns true.
+    pub(crate) async fn latest_version(
+        &self,
+        agent: &AcpAgentConfig,
+        data_dir: &Path,
+        env: BTreeMap<String, String>,
+        cancel: watch::Receiver<bool>,
+    ) -> Result<Option<String>, AgentError> {
+        let Some(spec) = install_spec_for(agent) else {
+            return Ok(None);
+        };
+        if let Some((fetched_at, version)) = self.latest_versions.lock().get(spec.registry_id)
+            && fetched_at.elapsed() < LATEST_VERSION_TTL
+        {
+            return Ok(Some(version.clone()));
+        }
+        let mut ctx = InstallContext {
+            data_dir: data_dir.to_path_buf(),
+            env,
+            // Download progress has no one to show it to.
+            state: Arc::new(Mutex::new(idle_install(&agent.id, data_dir, Some(spec)))),
+            cancel,
+        };
+        // Timing out drops the download, which kills `curl`.
+        let lookup =
+            tokio::time::timeout(LATEST_LOOKUP_TIMEOUT, lookup_latest_version(&mut ctx, spec))
+                .await;
+        match lookup {
+            Ok(Ok(version)) => {
+                self.latest_versions
+                    .lock()
+                    .insert(spec.registry_id, (Instant::now(), version.clone()));
+                Ok(Some(version))
+            }
+            Ok(Err(StepError::Failed(message))) => Err(AgentError::Install(message)),
+            Ok(Err(StepError::Cancelled)) => Err(AgentError::ShuttingDown),
+            Err(_) => Err(AgentError::Install(
+                "Timed out looking up the latest release.".to_string(),
+            )),
+        }
     }
 
     /// Starts installing `agent`'s command, or returns the install already running.

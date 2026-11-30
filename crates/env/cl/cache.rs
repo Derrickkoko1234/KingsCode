@@ -62,10 +62,16 @@ pub fn save_cached_env(
         return Err(err);
     }
 
+    let mut cached_health = health.clone();
+    // Per-agent variables often hold API keys; settings storage already keeps them.
+    for agent in &mut cached_health.configured_agents {
+        agent.env.clear();
+    }
+
     let payload = CachedEnvPayload {
         login_shell: login_shell.to_string(),
         env: redact_secrets_for_cache(env_map),
-        health: health.clone(),
+        health: cached_health,
     };
 
     let serialized = match serde_json::to_string_pretty(&payload) {
@@ -122,7 +128,9 @@ pub fn ensure_secure_dir(dir: &Path) -> Result<(), String> {
 mod tests {
     use std::collections::BTreeMap;
 
-    use kingscode_protocol::{AppSettings, ClaudeSettingsSource, EnvHealth, ToolProbeStatus};
+    use kingscode_protocol::{
+        AcpAgentEnvVar, AppSettings, ClaudeSettingsSource, EnvHealth, ToolProbeStatus,
+    };
 
     use super::{is_secret_env_key, load_cached_env, redact_secrets_for_cache, save_cached_env};
 
@@ -172,7 +180,16 @@ mod tests {
             gh: dummy_probe("gh"),
             node: dummy_probe("node"),
             acp_agents: Vec::new(),
-            configured_agents: AppSettings::default().acp_agents,
+            configured_agents: {
+                let mut agents = AppSettings::default().acp_agents;
+                for agent in &mut agents {
+                    agent.env.push(AcpAgentEnvVar {
+                        name: "OPENAI_API_KEY".to_string(),
+                        value: "sk-agent-secret".to_string(),
+                    });
+                }
+                agents
+            },
             anthropic_api_key_set: true,
             warnings: Vec::new(),
             claude_settings_sources: vec![ClaudeSettingsSource {
@@ -196,6 +213,7 @@ mod tests {
         assert!(!disk_raw.contains("sk-ant-secret"));
         assert!(!disk_raw.contains("ghp_secret"));
         assert!(!disk_raw.contains("hunter2"));
+        assert!(!disk_raw.contains("sk-agent-secret"));
 
         let Some(loaded) = load_cached_env(temp.path()) else {
             panic!("expected cached env payload to load");

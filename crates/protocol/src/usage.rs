@@ -17,6 +17,9 @@ pub const USAGE_CONTRACT_VERSION: u32 = 6;
 pub enum UsageProviderKind {
     Claude,
     Codex,
+    #[serde(rename = "opencode")]
+    OpenCode,
+    Antigravity,
 }
 
 impl UsageProviderKind {
@@ -24,6 +27,8 @@ impl UsageProviderKind {
         match self {
             Self::Claude => "claude",
             Self::Codex => "codex",
+            Self::OpenCode => "opencode",
+            Self::Antigravity => "antigravity",
         }
     }
 }

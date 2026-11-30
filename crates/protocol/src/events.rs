@@ -6,7 +6,7 @@ use ts_rs::TS;
 
 use crate::domain::{
     ApprovalDecision, ApprovalRuleCandidate, ApprovalStatus, AttachmentRef, CheckpointFileSummary,
-    PlanEntry, Project, QueuedMessage, Thread, ThreadStatus,
+    PlanEntry, Project, QueuedMessage, Thread, ThreadStatus, UserInputStatus,
 };
 use crate::rpc::AgentSlashCommand;
 
@@ -70,6 +70,11 @@ pub enum DurableEvent {
         title: String,
         tool_kind: String,
         raw_input: serde_json::Value,
+        /// The tool call (a Claude Task/Agent call) whose subagent made this call; `None` for
+        /// the main agent's own calls.
+        #[serde(default)]
+        #[ts(optional = nullable)]
+        parent_call_id: Option<String>,
     },
     ToolCallUpdated {
         thread_id: String,
@@ -106,6 +111,20 @@ pub enum DurableEvent {
         status: ApprovalStatus,
         decision: Option<ApprovalDecision>,
     },
+    UserInputRequested {
+        thread_id: String,
+        turn_id: Option<String>,
+        request_id: String,
+        message: String,
+        requested_schema: serde_json::Value,
+    },
+    UserInputResolved {
+        thread_id: String,
+        turn_id: Option<String>,
+        request_id: String,
+        status: UserInputStatus,
+        content: Option<serde_json::Value>,
+    },
     /// The thread's full message queue after any change, in run order.
     QueueUpdated {
         thread_id: String,
@@ -115,6 +134,13 @@ pub enum DurableEvent {
         thread_id: String,
         turn_id: String,
         entries: Vec<PlanEntry>,
+    },
+    /// Plan proposal captured from a plan-mode turn for user review.
+    ProposedPlan {
+        thread_id: String,
+        turn_id: String,
+        plan_id: String,
+        markdown: String,
     },
     ModeChanged {
         thread_id: String,

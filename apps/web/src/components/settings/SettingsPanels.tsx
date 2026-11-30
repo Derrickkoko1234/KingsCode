@@ -2331,64 +2331,69 @@ export function ThreadsSettingsPanel() {
             }
           />
           <AdvancedSettings
-            targetIds={[setting("thread-title-instructions").id, setting("response-streaming").id]}
+            targetIds={[
+              setting("thread-title-instructions").id,
+              ...(KINGSCODE_SUPPORTS.responseStreaming ? [setting("response-streaming").id] : []),
+            ]}
           >
             <ThreadTitleInstructionsSettings />
-            <SettingsRow
-              serverScoped
-              settingKeys={["responseStreamingMode"]}
-              {...setting("response-streaming")}
-              description={
-                mixedResponseStreamingMode
-                  ? gt("The selected targets use different streaming modes.")
-                  : messages(RESPONSE_STREAMING_MODE_DESCRIPTIONS[settings.responseStreamingMode])
-              }
-              resetAction={
-                settings.responseStreamingMode !==
-                DEFAULT_UNIFIED_SETTINGS.responseStreamingMode ? (
-                  <SettingResetButton
-                    ariaLabel={gt("Reset response streaming to default")}
-                    onClick={() =>
-                      updateSettings({
-                        responseStreamingMode: DEFAULT_UNIFIED_SETTINGS.responseStreamingMode,
-                      })
-                    }
-                  />
-                ) : null
-              }
-              control={
-                <Select
-                  value={mixedResponseStreamingMode ? null : settings.responseStreamingMode}
-                  onValueChange={(value) => {
-                    if (value === "turn" || value === "paragraph") {
-                      updateSettings({ responseStreamingMode: value });
-                    }
-                  }}
-                >
-                  <SelectTrigger
-                    size="sm"
-                    className="w-full sm:w-56"
-                    aria-label={gt("Response streaming")}
-                  >
-                    <SelectValue>
-                      {(value: ResponseStreamingMode | null) =>
-                        value === null
-                          ? gt("Mixed")
-                          : messages(RESPONSE_STREAMING_MODE_LABELS[value])
+            {KINGSCODE_SUPPORTS.responseStreaming ? (
+              <SettingsRow
+                serverScoped
+                settingKeys={["responseStreamingMode"]}
+                {...setting("response-streaming")}
+                description={
+                  mixedResponseStreamingMode
+                    ? gt("The selected targets use different streaming modes.")
+                    : messages(RESPONSE_STREAMING_MODE_DESCRIPTIONS[settings.responseStreamingMode])
+                }
+                resetAction={
+                  settings.responseStreamingMode !==
+                  DEFAULT_UNIFIED_SETTINGS.responseStreamingMode ? (
+                    <SettingResetButton
+                      ariaLabel={gt("Reset response streaming to default")}
+                      onClick={() =>
+                        updateSettings({
+                          responseStreamingMode: DEFAULT_UNIFIED_SETTINGS.responseStreamingMode,
+                        })
                       }
-                    </SelectValue>
-                  </SelectTrigger>
-                  <SelectPopup align="end" alignItemWithTrigger={false}>
-                    <SelectItem hideIndicator value="turn">
-                      {messages(RESPONSE_STREAMING_MODE_LABELS.turn)}
-                    </SelectItem>
-                    <SelectItem hideIndicator value="paragraph">
-                      {messages(RESPONSE_STREAMING_MODE_LABELS.paragraph)}
-                    </SelectItem>
-                  </SelectPopup>
-                </Select>
-              }
-            />
+                    />
+                  ) : null
+                }
+                control={
+                  <Select
+                    value={mixedResponseStreamingMode ? null : settings.responseStreamingMode}
+                    onValueChange={(value) => {
+                      if (value === "turn" || value === "paragraph") {
+                        updateSettings({ responseStreamingMode: value });
+                      }
+                    }}
+                  >
+                    <SelectTrigger
+                      size="sm"
+                      className="w-full sm:w-56"
+                      aria-label={gt("Response streaming")}
+                    >
+                      <SelectValue>
+                        {(value: ResponseStreamingMode | null) =>
+                          value === null
+                            ? gt("Mixed")
+                            : messages(RESPONSE_STREAMING_MODE_LABELS[value])
+                        }
+                      </SelectValue>
+                    </SelectTrigger>
+                    <SelectPopup align="end" alignItemWithTrigger={false}>
+                      <SelectItem hideIndicator value="turn">
+                        {messages(RESPONSE_STREAMING_MODE_LABELS.turn)}
+                      </SelectItem>
+                      <SelectItem hideIndicator value="paragraph">
+                        {messages(RESPONSE_STREAMING_MODE_LABELS.paragraph)}
+                      </SelectItem>
+                    </SelectPopup>
+                  </Select>
+                }
+              />
+            ) : null}
           </AdvancedSettings>
         </SettingsSection>
       ) : null}
@@ -2591,7 +2596,7 @@ export function AboutSettingsPanel() {
         {!KINGSCODE_SUPPORTS.welcomeSetup || primaryEnvironmentId === null ? null : (
           <SettingsRow
             {...setting("welcome-page")}
-            description={gt("See your agents, import projects, and set up your phone.")}
+            description={gt("See your agents, open a project folder, and get started.")}
             control={
               <Button size="sm" variant="outline" render={<Link to="/welcome" />}>
                 <T context="verb, opens a page">Open</T>

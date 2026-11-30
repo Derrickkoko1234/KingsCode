@@ -232,12 +232,9 @@ const FEATURE_SETTING_IDS: Readonly<
   preview: ["simlock-hosts"],
   welcomeSetup: ["welcome-page"],
   promptSuggestions: ["prompt-suggestions-beta"],
-  textGeneration: [
-    "text-generators",
-    "text-generation-model",
-    "thread-title-instructions",
-    "response-streaming",
-  ],
+  textGeneration: ["text-generation-model", "thread-title-instructions"],
+  customTextGenerators: ["text-generators"],
+  responseStreaming: ["response-streaming"],
   advancedDiagnostics: ["telemetry-export"],
 };
 

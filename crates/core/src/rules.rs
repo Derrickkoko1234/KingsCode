@@ -8,7 +8,7 @@
 //! the user.
 
 use std::fs;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 use globset::GlobBuilder;
 use kingscode_protocol::ApprovalRuleCandidate;
@@ -48,6 +48,8 @@ pub enum RuleSubject {
 pub struct PermissionSubject {
     pub tool_kind: String,
     pub subject: RuleSubject,
+    /// `true` when the request names a path inside `.git` or a linked worktree gitdir.
+    pub touches_git: bool,
 }
 
 /// Whether a stored rule allows or denies what it matches.
@@ -87,18 +89,29 @@ pub fn permission_subject(params: &Value, workspace_root: &Path) -> PermissionSu
     };
     let raw_input = tool_call.and_then(|tc| tc.get("rawInput"));
 
-    let subject = if tool_kind == TOOL_KIND_EXECUTE {
-        match raw_input.and_then(|input| input.get("command")) {
+    let (subject, touches_git) = if tool_kind == TOOL_KIND_EXECUTE {
+        let cmd_subject = match raw_input.and_then(|input| input.get("command")) {
             Some(command) => command_subject(command),
             None => RuleSubject::Unmatchable,
-        }
-    } else if PATH_TOOL_KINDS.contains(&tool_kind.as_str()) {
-        paths_subject(tool_call, raw_input, workspace_root)
+        };
+        let names_git = raw_input
+            .and_then(|input| input.get("command"))
+            .is_some_and(command_names_git);
+        (cmd_subject, names_git)
+    } else if PATH_TOOL_KINDS.contains(&tool_kind.as_str()) || tool_kind == "move" {
+        paths_subject_with_git(tool_call, raw_input, workspace_root)
     } else {
-        RuleSubject::Unmatchable
+        (
+            RuleSubject::Unmatchable,
+            raw_paths_touch_git(tool_call, raw_input, workspace_root),
+        )
     };
 
-    PermissionSubject { tool_kind, subject }
+    PermissionSubject {
+        tool_kind,
+        subject,
+        touches_git,
+    }
 }
 
 /// Reads a native Claude Code tool call (`tool_name` plus its `input` object) into a
@@ -120,35 +133,54 @@ pub fn permission_subject_from_claude_tool(
                 Some(command) => command_subject(command),
                 None => RuleSubject::Unmatchable,
             },
+            touches_git: tool_input.get("command").is_some_and(command_names_git),
         },
-        "Glob" => PermissionSubject {
-            tool_kind: "read".to_string(),
-            subject: match tool_input.get("pattern").and_then(Value::as_str) {
-                Some(pattern) if is_contained_glob_pattern(pattern) => {
-                    claude_paths_subject(tool_input, workspace_root)
-                }
+        "Glob" => {
+            let pattern = tool_input.get("pattern").and_then(Value::as_str);
+            let pattern_touches_git = pattern.is_some_and(glob_pattern_names_git);
+            let (path_subject, path_touches_git) =
+                paths_subject_with_git(None, Some(tool_input), workspace_root);
+            let subject = match pattern {
+                Some(pat) if is_contained_glob_pattern(pat) => path_subject,
                 _ => RuleSubject::Unmatchable,
-            },
-        },
-        "Read" | "Grep" => PermissionSubject {
-            tool_kind: "read".to_string(),
-            subject: claude_paths_subject(tool_input, workspace_root),
-        },
-        "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => PermissionSubject {
-            tool_kind: "edit".to_string(),
-            subject: claude_paths_subject(tool_input, workspace_root),
-        },
+            };
+            PermissionSubject {
+                tool_kind: "read".to_string(),
+                subject,
+                touches_git: pattern_touches_git || path_touches_git,
+            }
+        }
+        "Read" | "Grep" => {
+            let (subject, touches_git) =
+                paths_subject_with_git(None, Some(tool_input), workspace_root);
+            PermissionSubject {
+                tool_kind: "read".to_string(),
+                subject,
+                touches_git,
+            }
+        }
+        "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => {
+            let (subject, touches_git) =
+                paths_subject_with_git(None, Some(tool_input), workspace_root);
+            PermissionSubject {
+                tool_kind: "edit".to_string(),
+                subject,
+                touches_git,
+            }
+        }
         _ => PermissionSubject {
             tool_kind: name.to_ascii_lowercase(),
             subject: RuleSubject::Unmatchable,
+            touches_git: raw_paths_touch_git(None, Some(tool_input), workspace_root),
         },
     }
 }
 
-/// The paths a Claude Code file tool names in `file_path`, `path` or `notebook_path`.
-/// A tool with no path (for example `Glob` in the current directory) is unmatchable.
-fn claude_paths_subject(tool_input: &Value, workspace_root: &Path) -> RuleSubject {
-    paths_subject(None, Some(tool_input), workspace_root)
+/// Returns `true` when any segment of a glob pattern names `.git` (case-insensitively).
+fn glob_pattern_names_git(pattern: &str) -> bool {
+    pattern
+        .split(['/', '\\'])
+        .any(|segment| segment.eq_ignore_ascii_case(".git"))
 }
 
 /// Returns `true` for a path component no rule may cover: `.git` (repository internals),
@@ -230,6 +262,11 @@ pub fn validate_rule_pattern(tool_kind: &str, pattern: &str) -> Result<String, S
 ///
 /// Requests touching several paths get no candidate: one rule cannot name them all exactly.
 pub fn rule_candidate(subject: &PermissionSubject) -> Option<ApprovalRuleCandidate> {
+    if subject.tool_kind != TOOL_KIND_EXECUTE
+        && !PATH_TOOL_KINDS.contains(&subject.tool_kind.as_str())
+    {
+        return None;
+    }
     let pattern = match &subject.subject {
         RuleSubject::Command(argv) => match shlex::try_join(argv.iter().map(String::as_str)) {
             Ok(joined) => joined,
@@ -290,6 +327,28 @@ pub fn evaluate_rules(rules: &[ApprovalRule], subject: &PermissionSubject) -> Ru
 }
 
 /// A command given as a string, or as an argv array (unwrapping `sh -c '<script>'` forms).
+/// Whether a shell command (a string or an argv array) names a `.git` path segment, such as
+/// `rm -rf .git` or `cat .git/config`. Such commands always go to the user, whatever the
+/// runtime mode, because they can rewrite or destroy repository history directly.
+fn command_names_git(command: &Value) -> bool {
+    let names_git_segment = |text: &str| {
+        text.split(|c: char| {
+            c.is_whitespace() || matches!(c, '/' | '\\' | '"' | '\'' | '=' | ';' | '&' | '|')
+        })
+        .any(|segment| segment.eq_ignore_ascii_case(".git"))
+    };
+    if let Some(text) = command.as_str() {
+        return names_git_segment(text);
+    }
+    match command.as_array() {
+        Some(items) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .any(names_git_segment),
+        None => false,
+    }
+}
+
 fn command_subject(command: &Value) -> RuleSubject {
     if let Some(text) = command.as_str() {
         return match parse_plain_command(text) {
@@ -360,13 +419,11 @@ fn is_env_assignment(argv: &[String]) -> bool {
     }
 }
 
-/// Collects every path a path tool names; one unsafe path makes the whole request unmatchable.
-fn paths_subject(
-    tool_call: Option<&Value>,
-    raw_input: Option<&Value>,
-    workspace_root: &Path,
-) -> RuleSubject {
-    let mut raw_paths: Vec<&str> = Vec::new();
+fn collect_raw_paths<'a>(
+    tool_call: Option<&'a Value>,
+    raw_input: Option<&'a Value>,
+) -> Vec<&'a str> {
+    let mut raw_paths: Vec<&'a str> = Vec::new();
     if let Some(locations) = tool_call
         .and_then(|tc| tc.get("locations"))
         .and_then(Value::as_array)
@@ -384,13 +441,144 @@ fn paths_subject(
             }
         }
     }
+    raw_paths
+}
+
+fn has_git_component(path: &Path) -> bool {
+    path.components().any(|component| match component {
+        Component::Normal(name) => name
+            .to_str()
+            .is_some_and(|part| part.eq_ignore_ascii_case(".git")),
+        _ => false,
+    })
+}
+
+fn resolve_with_missing_tail(path: &Path) -> Option<PathBuf> {
+    let mut existing = path;
+    let mut missing_tail: Vec<&std::ffi::OsStr> = Vec::new();
+    while fs::symlink_metadata(existing).is_err() {
+        let (Some(name), Some(parent)) = (existing.file_name(), existing.parent()) else {
+            return None;
+        };
+        missing_tail.push(name);
+        existing = parent;
+    }
+    let Ok(mut resolved) = fs::canonicalize(existing) else {
+        return None;
+    };
+    for name in missing_tail.iter().rev() {
+        resolved.push(name);
+    }
+    Some(resolved)
+}
+
+fn resolve_linked_gitdir(workspace_root: &Path) -> Option<PathBuf> {
+    let dot_git = workspace_root.join(".git");
+    let Ok(meta) = fs::symlink_metadata(&dot_git) else {
+        return None;
+    };
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let Ok(contents) = fs::read_to_string(&dot_git) else {
+        return None;
+    };
+    let Some(first_line) = contents.lines().next() else {
+        return None;
+    };
+    let Some(raw_target) = first_line.trim().strip_prefix("gitdir:") else {
+        return None;
+    };
+    let trimmed = raw_target.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let target_path = Path::new(trimmed);
+    let joined = if target_path.is_absolute() {
+        target_path.to_path_buf()
+    } else {
+        workspace_root.join(target_path)
+    };
+    resolve_with_missing_tail(&joined)
+}
+
+fn path_touches_git(
+    raw: &str,
+    workspace_root: &Path,
+    canonical_root: Option<&Path>,
+    linked_gitdir: Option<&Path>,
+) -> bool {
+    let raw_path = Path::new(raw);
+    if has_git_component(raw_path) {
+        return true;
+    }
+    let base = match canonical_root {
+        Some(root) => root,
+        None => workspace_root,
+    };
+    let joined = if raw_path.is_absolute() {
+        raw_path.to_path_buf()
+    } else {
+        base.join(raw_path)
+    };
+    let Some(resolved) = resolve_with_missing_tail(&joined) else {
+        return false;
+    };
+    if has_git_component(&resolved) {
+        return true;
+    }
+    match linked_gitdir {
+        Some(gitdir) => resolved.starts_with(gitdir),
+        None => false,
+    }
+}
+
+fn raw_paths_touch_git(
+    tool_call: Option<&Value>,
+    raw_input: Option<&Value>,
+    workspace_root: &Path,
+) -> bool {
+    let raw_paths = collect_raw_paths(tool_call, raw_input);
     if raw_paths.is_empty() {
-        return RuleSubject::Unmatchable;
+        return false;
+    }
+    let canonical_root = fs::canonicalize(workspace_root).ok();
+    let linked_gitdir = resolve_linked_gitdir(workspace_root);
+    raw_paths.iter().any(|raw| {
+        path_touches_git(
+            raw,
+            workspace_root,
+            canonical_root.as_deref(),
+            linked_gitdir.as_deref(),
+        )
+    })
+}
+
+/// Collects every path a path tool names; one unsafe path makes the whole request unmatchable,
+/// while `.git` / linked-gitdir hits are tracked separately so full-access still prompts.
+fn paths_subject_with_git(
+    tool_call: Option<&Value>,
+    raw_input: Option<&Value>,
+    workspace_root: &Path,
+) -> (RuleSubject, bool) {
+    let raw_paths = collect_raw_paths(tool_call, raw_input);
+    if raw_paths.is_empty() {
+        return (RuleSubject::Unmatchable, false);
     }
 
-    let canonical_root = match fs::canonicalize(workspace_root) {
-        Ok(root) => root,
-        Err(_) => return RuleSubject::Unmatchable,
+    let canonical_root = fs::canonicalize(workspace_root).ok();
+    let linked_gitdir = resolve_linked_gitdir(workspace_root);
+    let touches_git = raw_paths.iter().any(|raw| {
+        path_touches_git(
+            raw,
+            workspace_root,
+            canonical_root.as_deref(),
+            linked_gitdir.as_deref(),
+        )
+    });
+
+    let Some(canonical_root) = canonical_root else {
+        return (RuleSubject::Unmatchable, touches_git);
     };
     let mut paths: Vec<String> = Vec::new();
     for raw in raw_paths {
@@ -400,10 +588,10 @@ fn paths_subject(
                     paths.push(path);
                 }
             }
-            None => return RuleSubject::Unmatchable,
+            None => return (RuleSubject::Unmatchable, touches_git),
         }
     }
-    RuleSubject::Paths(paths)
+    (RuleSubject::Paths(paths), touches_git)
 }
 
 /// Resolves `raw` (absolute, or relative to the root) to a `/`-separated path relative to
@@ -427,23 +615,9 @@ pub fn canonical_workspace_path(canonical_root: &Path, raw: &str) -> Option<Stri
         return None;
     }
 
-    // Walk up to the nearest existing ancestor; the missing tail is plain names only.
-    let mut existing = joined.as_path();
-    let mut missing_tail: Vec<&std::ffi::OsStr> = Vec::new();
-    while fs::symlink_metadata(existing).is_err() {
-        let (Some(name), Some(parent)) = (existing.file_name(), existing.parent()) else {
-            return None;
-        };
-        missing_tail.push(name);
-        existing = parent;
-    }
-    let Ok(mut resolved) = fs::canonicalize(existing) else {
+    let Some(resolved) = resolve_with_missing_tail(&joined) else {
         return None;
     };
-    for name in missing_tail.iter().rev() {
-        resolved.push(name);
-    }
-
     let Ok(relative) = resolved.strip_prefix(canonical_root) else {
         return None;
     };
@@ -559,6 +733,7 @@ mod tests {
         let subject = PermissionSubject {
             tool_kind: "execute".to_string(),
             subject: argv(&["npm", "test", "--watch"]),
+            touches_git: false,
         };
         let allow = [rule("execute", "npm test", RuleDecision::Allow)];
         assert_eq!(evaluate_rules(&allow, &subject), RuleVerdict::Allow);
@@ -590,6 +765,7 @@ mod tests {
         let subject = PermissionSubject {
             tool_kind: "edit".to_string(),
             subject: RuleSubject::Paths(vec!["src/a.rs".to_string(), "src/deep/b.rs".to_string()]),
+            touches_git: false,
         };
         let shallow = [rule("edit", "src/*", RuleDecision::Allow)];
         assert_eq!(evaluate_rules(&shallow, &subject), RuleVerdict::Ask);
@@ -609,6 +785,7 @@ mod tests {
         let command = PermissionSubject {
             tool_kind: "execute".to_string(),
             subject: argv(&["git", "commit", "-m", "fix bug"]),
+            touches_git: false,
         };
         let Some(candidate) = rule_candidate(&command) else {
             panic!("expected a command candidate");
@@ -625,6 +802,7 @@ mod tests {
         let path = PermissionSubject {
             tool_kind: "edit".to_string(),
             subject: RuleSubject::Paths(vec!["src/[id].ts".to_string()]),
+            touches_git: false,
         };
         let Some(candidate) = rule_candidate(&path) else {
             panic!("expected a path candidate");
@@ -640,6 +818,7 @@ mod tests {
         let sibling = PermissionSubject {
             tool_kind: "edit".to_string(),
             subject: RuleSubject::Paths(vec!["src/i.ts".to_string()]),
+            touches_git: false,
         };
         assert_eq!(
             evaluate_rules(
@@ -652,6 +831,7 @@ mod tests {
         let unmatchable = PermissionSubject {
             tool_kind: "fetch".to_string(),
             subject: RuleSubject::Unmatchable,
+            touches_git: false,
         };
         assert_eq!(rule_candidate(&unmatchable), None);
     }
@@ -977,5 +1157,93 @@ mod tests {
             permission_subject(&params, root).subject,
             RuleSubject::Paths(vec!["src/main.rs".to_string()])
         );
+    }
+
+    #[test]
+    fn touches_git_distinguishes_git_and_worktree_gitdir_from_external_paths() {
+        let main_repo = tempdir();
+        let worktree = tempdir();
+        let outside = tempdir();
+        let root = worktree.path();
+        let gitdir = main_repo.path().join(".git/worktrees/feature");
+        if let Err(err) = fs::create_dir_all(&gitdir) {
+            panic!("mkdir gitdir: {err}");
+        }
+        if let Err(err) = fs::write(root.join(".git"), format!("gitdir: {}\n", gitdir.display())) {
+            panic!("write .git file: {err}");
+        }
+        if let Err(err) = fs::create_dir_all(root.join("src")) {
+            panic!("mkdir src: {err}");
+        }
+
+        let git_edit =
+            json!({ "toolCall": { "kind": "edit", "rawInput": { "file_path": ".git/config" } } });
+        let git_subject = permission_subject(&git_edit, root);
+        assert_eq!(git_subject.subject, RuleSubject::Unmatchable);
+        assert!(git_subject.touches_git);
+
+        let linked_gitdir_config = gitdir.join("config").to_string_lossy().into_owned();
+        let linked_subject = permission_subject_from_claude_tool(
+            "Edit",
+            &json!({ "file_path": linked_gitdir_config }),
+            root,
+        );
+        assert_eq!(linked_subject.subject, RuleSubject::Unmatchable);
+        assert!(linked_subject.touches_git);
+
+        let outside_file = outside
+            .path()
+            .join("notes.txt")
+            .to_string_lossy()
+            .into_owned();
+        let outside_subject = permission_subject_from_claude_tool(
+            "Edit",
+            &json!({ "file_path": outside_file }),
+            root,
+        );
+        assert_eq!(outside_subject.subject, RuleSubject::Unmatchable);
+        assert!(!outside_subject.touches_git);
+
+        let move_in_workspace = json!({
+            "toolCall": {
+                "kind": "move",
+                "locations": [{ "path": "src/a.rs" }, { "path": "src/b.rs" }]
+            }
+        });
+        let move_subject = permission_subject(&move_in_workspace, root);
+        assert_eq!(
+            move_subject.subject,
+            RuleSubject::Paths(vec!["src/a.rs".to_string(), "src/b.rs".to_string()])
+        );
+        assert!(!move_subject.touches_git);
+        assert_eq!(rule_candidate(&move_subject), None);
+    }
+
+    #[test]
+    fn shell_commands_naming_dot_git_are_protected() {
+        let root = Path::new("/");
+        for command in [
+            "rm -rf .git",
+            "cat .git/config",
+            "cp x ./.git/hooks/pre-commit",
+        ] {
+            let subject =
+                permission_subject_from_claude_tool("Bash", &json!({ "command": command }), root);
+            assert!(subject.touches_git, "{command:?}");
+        }
+        for command in [
+            "git commit -m wip",
+            "git clone https://example.com/repo.git",
+            "cat .gitignore",
+        ] {
+            let subject =
+                permission_subject_from_claude_tool("Bash", &json!({ "command": command }), root);
+            assert!(!subject.touches_git, "{command:?}");
+        }
+        let acp = permission_subject(
+            &json!({ "toolCall": { "kind": "execute", "rawInput": { "command": ["rm", "-rf", ".git"] } } }),
+            root,
+        );
+        assert!(acp.touches_git);
     }
 }

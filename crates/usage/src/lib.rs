@@ -1,10 +1,13 @@
-//! Usage tracking for the Usage page: scans Claude Code and Codex transcripts on this machine,
-//! prices each model call with LiteLLM's published rates (or the user's overrides), and
-//! buckets tokens and cost by day or hour. Also reads the account limits Codex last reported.
+//! Usage tracking for the Usage page: scans Claude Code, Codex, OpenCode, and Antigravity
+//! CLI transcripts on this machine, prices each model call with LiteLLM's published rates (or the
+//! user's overrides), and buckets tokens and cost by day or hour. Also reads the account limits
+//! Codex last reported.
 
 mod aggregate;
+mod antigravity;
 mod claude;
 mod codex;
+mod opencode;
 mod pricing;
 mod records;
 mod scan;
@@ -27,7 +30,7 @@ use crate::aggregate::{AggregatorOptions, DayFormatter, UsageAggregator};
 use crate::pricing::{RateTable, is_unlisted_model, override_rates, parse_rate_table};
 use crate::records::UsageRecord;
 use crate::scan::{
-    CachedFile, directory_volume_id, list_transcript_files, load_scan_cache, read_transcript,
+    CachedFile, directory_volume_id, list_files_for_provider, load_scan_cache, read_transcript,
     save_scan_cache, write_atomically,
 };
 
@@ -61,10 +64,12 @@ pub enum UsageError {
 pub struct UsageDirectories {
     pub claude_projects: PathBuf,
     pub codex_sessions: PathBuf,
+    pub opencode_data: PathBuf,
+    pub antigravity_brain: PathBuf,
 }
 
 impl UsageDirectories {
-    /// Honors `CLAUDE_CONFIG_DIR` and `CODEX_HOME`, defaulting under `HOME`.
+    /// Honors `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, and `XDG_DATA_HOME`, defaulting under `HOME`.
     pub fn from_env(env: &BTreeMap<String, String>) -> Self {
         let home = match env.get("HOME").filter(|home| !home.trim().is_empty()) {
             Some(home) => PathBuf::from(home),
@@ -82,6 +87,8 @@ impl UsageDirectories {
         Self {
             claude_projects: configured("CLAUDE_CONFIG_DIR", ".claude").join("projects"),
             codex_sessions: configured("CODEX_HOME", ".codex").join("sessions"),
+            opencode_data: configured("XDG_DATA_HOME", ".local/share").join("opencode"),
+            antigravity_brain: home.join(".gemini").join("antigravity-cli").join("brain"),
         }
     }
 }
@@ -193,6 +200,34 @@ fn sessions_shared_across_files(scans: &[DirectoryScan]) -> HashSet<String> {
     shared
 }
 
+struct PendingOpenCodeDb {
+    scan_index: usize,
+    db_path: PathBuf,
+    size: u64,
+    mtime_ms: f64,
+}
+
+fn filter_for_window(
+    records: Vec<UsageRecord>,
+    malformed: Vec<i64>,
+    in_window: &mut dyn FnMut(i64) -> bool,
+) -> Option<FileRecords> {
+    // Keyed records outside the window still decide which copy of a message counts.
+    let records: Vec<UsageRecord> = records
+        .into_iter()
+        .filter(|record| record.dedupe_key.is_some() || in_window(record.timestamp_ms))
+        .collect();
+    let malformed = malformed
+        .into_iter()
+        .filter(|timestamp| in_window(*timestamp))
+        .count() as u64;
+    if records.is_empty() && malformed == 0 {
+        None
+    } else {
+        Some(FileRecords { records, malformed })
+    }
+}
+
 /// Scans every directory, reusing cached files whose size and mtime are unchanged and keeping
 /// cached files that no longer exist when they are newer than `retained_since_ms`.
 fn scan_directories(
@@ -201,9 +236,10 @@ fn scan_directories(
     window_start_ms: i64,
     retained_since_ms: i64,
     in_window: &mut dyn FnMut(i64) -> bool,
-) -> (Vec<DirectoryScan>, bool) {
+) -> (Vec<DirectoryScan>, bool, Option<PendingOpenCodeDb>) {
     let mut dirty = false;
     let mut scans = Vec::new();
+    let mut pending_opencode_db = None;
     for (provider, directory) in directories {
         let provider = *provider;
         let dir = match std::fs::canonicalize(directory) {
@@ -221,7 +257,7 @@ fn scan_directories(
         let mut live: HashSet<PathBuf> = HashSet::new();
         let mut all_records: Vec<(Vec<UsageRecord>, Vec<i64>)> = Vec::new();
         if scan.exists {
-            let listing = list_transcript_files(&dir, window_start_ms as f64);
+            let listing = list_files_for_provider(&dir, provider, window_start_ms as f64);
             scan.unread += listing.failed_paths;
             for file in listing.files {
                 live.insert(file.path.clone());
@@ -258,6 +294,28 @@ fn scan_directories(
                     }
                 }
             }
+            if provider == UsageProviderKind::OpenCode {
+                let db_path = dir.join("opencode.db");
+                if let Some((size, mtime_ms)) = opencode::sqlite_fingerprint(&db_path) {
+                    live.insert(db_path.clone());
+                    let cached = cache
+                        .get(&db_path)
+                        .filter(|cached| cached.provider == UsageProviderKind::OpenCode);
+                    if let Some(cached) = cached
+                        && cached.size == size
+                        && cached.mtime_ms == mtime_ms
+                    {
+                        all_records.push((cached.records.clone(), cached.malformed.clone()));
+                    } else {
+                        pending_opencode_db = Some(PendingOpenCodeDb {
+                            scan_index: scans.len(),
+                            db_path,
+                            size,
+                            mtime_ms,
+                        });
+                    }
+                }
+            }
         }
         for (path, cached) in cache.iter() {
             if cached.provider == provider
@@ -269,23 +327,13 @@ fn scan_directories(
             }
         }
         for (records, malformed) in all_records {
-            // Keyed records outside the window still decide which copy of a message counts.
-            let records: Vec<UsageRecord> = records
-                .into_iter()
-                .filter(|record| record.dedupe_key.is_some() || in_window(record.timestamp_ms))
-                .collect();
-            let malformed = malformed
-                .into_iter()
-                .filter(|timestamp| in_window(*timestamp))
-                .count() as u64;
-            if records.is_empty() && malformed == 0 {
-                continue;
+            if let Some(filtered) = filter_for_window(records, malformed, in_window) {
+                scan.files.push(filtered);
             }
-            scan.files.push(FileRecords { records, malformed });
         }
         scans.push(scan);
     }
-    (scans, dirty)
+    (scans, dirty, pending_opencode_db)
 }
 
 impl UsageService {
@@ -530,6 +578,11 @@ impl UsageService {
         let provider_dirs = vec![
             (UsageProviderKind::Claude, directories.claude_projects),
             (UsageProviderKind::Codex, directories.codex_sessions),
+            (UsageProviderKind::OpenCode, directories.opencode_data),
+            (
+                UsageProviderKind::Antigravity,
+                directories.antigravity_brain,
+            ),
         ];
 
         let mut files_guard = self.files.lock().await;
@@ -554,25 +607,17 @@ impl UsageService {
                     day >= since_day && day <= until_day
                 }
             };
-            let (scans, mut dirty) = scan_directories(
+            let (scans, dirty, pending_opencode_db) = scan_directories(
                 &mut cache,
                 &provider_dirs,
                 window_start_ms,
                 retained_since_ms,
                 &mut in_window,
             );
-            if retention_cutoff_ms > 0 {
-                let before = cache.len();
-                cache.retain(|_, cached| cached.mtime_ms >= retention_cutoff_ms as f64);
-                dirty |= cache.len() != before;
-            }
-            if dirty {
-                save_scan_cache(&data_dir, &cache);
-            }
-            (cache, scans)
+            (cache, scans, dirty, pending_opencode_db)
         })
         .await;
-        let (cache, scans) = match scanned {
+        let (mut cache, mut scans, mut dirty, pending_opencode_db) = match scanned {
             Ok(result) => result,
             Err(error) => {
                 return Err(UsageError::ScanFailed(format!(
@@ -580,6 +625,79 @@ impl UsageService {
                 )));
             }
         };
+        if let Some(pending) = pending_opencode_db {
+            match opencode::read_database(&pending.db_path).await {
+                Ok((records, malformed)) => {
+                    cache.insert(
+                        pending.db_path,
+                        CachedFile {
+                            provider: UsageProviderKind::OpenCode,
+                            size: pending.size,
+                            mtime_ms: pending.mtime_ms,
+                            records: records.clone(),
+                            malformed: malformed.clone(),
+                        },
+                    );
+                    dirty = true;
+                    let mut days = DayFormatter::new(&params.time_zone);
+                    let mut in_window = |timestamp_ms: i64| match hourly_window {
+                        Some((since_ms, until_ms)) => {
+                            timestamp_ms >= since_ms && timestamp_ms < until_ms
+                        }
+                        None => {
+                            let day = days.day(timestamp_ms);
+                            day >= params.since_day && day <= params.until_day
+                        }
+                    };
+                    if let Some(filtered) = filter_for_window(records, malformed, &mut in_window)
+                        && let Some(scan) = scans.get_mut(pending.scan_index)
+                    {
+                        scan.files.push(filtered);
+                    }
+                }
+                Err(error) => {
+                    warn!(%error, "could not read OpenCode SQLite database; skipping");
+                    if let Some(scan) = scans.get_mut(pending.scan_index) {
+                        scan.unread += 1;
+                        if let Some(cached) = cache
+                            .get(&pending.db_path)
+                            .filter(|cached| cached.provider == UsageProviderKind::OpenCode)
+                        {
+                            let mut days = DayFormatter::new(&params.time_zone);
+                            let mut in_window = |timestamp_ms: i64| match hourly_window {
+                                Some((since_ms, until_ms)) => {
+                                    timestamp_ms >= since_ms && timestamp_ms < until_ms
+                                }
+                                None => {
+                                    let day = days.day(timestamp_ms);
+                                    day >= params.since_day && day <= params.until_day
+                                }
+                            };
+                            if let Some(filtered) = filter_for_window(
+                                cached.records.clone(),
+                                cached.malformed.clone(),
+                                &mut in_window,
+                            ) {
+                                scan.files.push(filtered);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if retention_cutoff_ms > 0 {
+            let before = cache.len();
+            cache.retain(|_, cached| cached.mtime_ms >= retention_cutoff_ms as f64);
+            dirty |= cache.len() != before;
+        }
+        if dirty {
+            let data_dir = self.data_dir.clone();
+            let cache_snapshot = cache.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                save_scan_cache(&data_dir, &cache_snapshot);
+            })
+            .await;
+        }
         *files_guard = Some(cache);
         drop(files_guard);
 
@@ -683,6 +801,8 @@ impl UsageService {
                 }
                 let status = if !scan.exists && scanned_files == 0 {
                     UsageSourceStatus::Missing
+                } else if scan.unread > 0 && scanned_files == 0 && skipped_files == 0 {
+                    UsageSourceStatus::Failed
                 } else if scan.unread > 0 || malformed_records > 0 {
                     UsageSourceStatus::Partial
                 } else {
@@ -737,4 +857,256 @@ impl UsageService {
 /// Where the newest Codex limits are read from.
 pub fn codex_sessions_dir(env: &BTreeMap<String, String>) -> PathBuf {
     UsageDirectories::from_env(env).codex_sessions
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RATES_CACHE_FILE_NAME, UsageDirectories, UsageService, now_ms};
+    use kingscode_protocol::{
+        UsageCostSource, UsageProviderKind, UsageSourceStatus, UsageSummaryParams,
+    };
+    use serde_json::json;
+    use sqlx::ConnectOptions;
+    use sqlx::sqlite::SqliteConnectOptions;
+    use std::collections::BTreeMap;
+    use std::fs;
+    use tempfile::tempdir;
+
+    fn write_cached_rates(data_dir: &std::path::Path) {
+        let doc = json!({
+            "fetchedAtMs": now_ms(),
+            "document": {
+                "claude-opus-4-5": {
+                    "input_cost_per_token": 0.000015,
+                    "output_cost_per_token": 0.000075,
+                    "cache_read_input_token_cost": 0.0000015
+                },
+                "gemini/gemini-2.5-pro": {
+                    "input_cost_per_token": 0.00000125,
+                    "output_cost_per_token": 0.00001
+                }
+            }
+        });
+        if let Err(error) = fs::write(data_dir.join(RATES_CACHE_FILE_NAME), doc.to_string()) {
+            panic!("failed to write cached rates: {error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn summary_scans_opencode_sqlite_and_antigravity_transcripts() {
+        let root = match tempdir() {
+            Ok(dir) => dir,
+            Err(error) => panic!("tempdir failed: {error}"),
+        };
+        let data_dir = root.path().join("data");
+        let opencode_dir = root.path().join("opencode");
+        let antigravity_dir = root.path().join("antigravity_brain");
+        for dir in [&data_dir, &opencode_dir, &antigravity_dir] {
+            if let Err(error) = fs::create_dir_all(dir) {
+                panic!("create_dir_all failed: {error}");
+            }
+        }
+        write_cached_rates(&data_dir);
+
+        let db_path = opencode_dir.join("opencode.db");
+        let options = SqliteConnectOptions::new()
+            .filename(&db_path)
+            .create_if_missing(true);
+        let mut conn = match options.connect().await {
+            Ok(conn) => conn,
+            Err(error) => panic!("sqlite create failed: {error}"),
+        };
+        if let Err(error) = sqlx::query(
+            "CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, type TEXT NOT NULL, seq INTEGER NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL)",
+        )
+        .execute(&mut conn)
+        .await
+        {
+            panic!("create table failed: {error}");
+        }
+        // 2026-11-28T12:00:00Z = 1795867200000
+        let msg_data = r#"{"model":{"id":"gemini-2.5-pro","providerID":"google"},"cost":0,"tokens":{"input":1000,"output":200,"reasoning":0,"cache":{"read":0,"write":0}},"time":{"created":1795867200000}}"#;
+        if let Err(error) = sqlx::query(
+            "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES ('m1', 'ses_oc', 'assistant', 1, 1795867200000, 1795867200000, ?)",
+        )
+        .bind(msg_data)
+        .execute(&mut conn)
+        .await
+        {
+            panic!("insert failed: {error}");
+        }
+        drop(conn);
+
+        let agy_logs = antigravity_dir
+            .join("conv-abc")
+            .join(".system_generated")
+            .join("logs");
+        if let Err(error) = fs::create_dir_all(&agy_logs) {
+            panic!("create_dir_all agy failed: {error}");
+        }
+        let agy_line = r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-28T14:00:00Z","model":"claude-opus-4-5-high","input_tokens":1000,"output_tokens":100,"cache_read_tokens":2000}"#;
+        if let Err(error) = fs::write(agy_logs.join("transcript.jsonl"), format!("{agy_line}\n")) {
+            panic!("write transcript.jsonl failed: {error}");
+        }
+        // Duplicate transcript_full.jsonl must be ignored so steps are never double-counted.
+        if let Err(error) = fs::write(
+            agy_logs.join("transcript_full.jsonl"),
+            format!("{agy_line}\n"),
+        ) {
+            panic!("write transcript_full.jsonl failed: {error}");
+        }
+
+        let service = UsageService::new(data_dir);
+        let summary = match service
+            .summary(
+                UsageSummaryParams {
+                    since_day: "2026-11-28".to_string(),
+                    until_day: "2026-11-28".to_string(),
+                    time_zone: "UTC".to_string(),
+                    resolution: None,
+                    since_time: None,
+                    until_time: None,
+                    model_filter: None,
+                    price_overrides: BTreeMap::new(),
+                    model_aliases: BTreeMap::new(),
+                    retention_days: None,
+                },
+                UsageDirectories {
+                    claude_projects: root.path().join("missing_claude"),
+                    codex_sessions: root.path().join("missing_codex"),
+                    opencode_data: opencode_dir,
+                    antigravity_brain: antigravity_dir,
+                },
+            )
+            .await
+        {
+            Ok(summary) => summary,
+            Err(error) => panic!("summary failed: {error}"),
+        };
+
+        assert_eq!(summary.buckets.len(), 2);
+        let oc_bucket = summary
+            .buckets
+            .iter()
+            .find(|bucket| bucket.provider == UsageProviderKind::OpenCode);
+        let Some(oc_bucket) = oc_bucket else {
+            panic!("expected OpenCode bucket");
+        };
+        assert_eq!(oc_bucket.model, "gemini-2.5-pro");
+        assert_eq!(oc_bucket.records, 1);
+        assert_eq!(oc_bucket.cost_source, UsageCostSource::ModelPriced);
+
+        let agy_bucket = summary
+            .buckets
+            .iter()
+            .find(|bucket| bucket.provider == UsageProviderKind::Antigravity);
+        let Some(agy_bucket) = agy_bucket else {
+            panic!("expected Antigravity bucket");
+        };
+        assert_eq!(agy_bucket.model, "claude-opus-4-5");
+        assert_eq!(agy_bucket.records, 1);
+        assert_eq!(agy_bucket.totals.uncached_input_tokens, 1000);
+        assert_eq!(agy_bucket.totals.cached_input_tokens, 2000);
+        assert_eq!(agy_bucket.totals.output_tokens, 100);
+        assert_eq!(agy_bucket.cost_source, UsageCostSource::ModelPriced);
+
+        let oc_source = summary
+            .sources
+            .iter()
+            .find(|source| source.fingerprint.provider == UsageProviderKind::OpenCode);
+        assert_eq!(
+            oc_source.map(|source| source.status),
+            Some(UsageSourceStatus::Ok)
+        );
+        let agy_source = summary
+            .sources
+            .iter()
+            .find(|source| source.fingerprint.provider == UsageProviderKind::Antigravity);
+        assert_eq!(
+            agy_source.map(|source| source.status),
+            Some(UsageSourceStatus::Ok)
+        );
+    }
+
+    #[tokio::test]
+    async fn summary_reports_opencode_source_unavailable_when_db_is_locked() {
+        let root = match tempdir() {
+            Ok(dir) => dir,
+            Err(error) => panic!("tempdir failed: {error}"),
+        };
+        let data_dir = root.path().join("data");
+        let opencode_dir = root.path().join("opencode");
+        for dir in [&data_dir, &opencode_dir] {
+            if let Err(error) = fs::create_dir_all(dir) {
+                panic!("create_dir_all failed: {error}");
+            }
+        }
+        write_cached_rates(&data_dir);
+
+        let db_path = opencode_dir.join("opencode.db");
+        let options = SqliteConnectOptions::new()
+            .filename(&db_path)
+            .create_if_missing(true);
+        let mut writer = match options.connect().await {
+            Ok(conn) => conn,
+            Err(error) => panic!("sqlite create failed: {error}"),
+        };
+        if let Err(error) = sqlx::query(
+            "CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, type TEXT NOT NULL, seq INTEGER NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL)",
+        )
+        .execute(&mut writer)
+        .await
+        {
+            panic!("create table failed: {error}");
+        }
+        if let Err(error) = sqlx::query("BEGIN EXCLUSIVE").execute(&mut writer).await {
+            panic!("begin exclusive failed: {error}");
+        }
+        if let Err(error) = sqlx::query(
+            "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES ('m1', 's1', 'assistant', 1, 1795867200000, 1795867200000, '{}')",
+        )
+        .execute(&mut writer)
+        .await
+        {
+            panic!("insert failed: {error}");
+        }
+
+        let service = UsageService::new(data_dir);
+        let summary = match service
+            .summary(
+                UsageSummaryParams {
+                    since_day: "2026-11-28".to_string(),
+                    until_day: "2026-11-28".to_string(),
+                    time_zone: "UTC".to_string(),
+                    resolution: None,
+                    since_time: None,
+                    until_time: None,
+                    model_filter: None,
+                    price_overrides: BTreeMap::new(),
+                    model_aliases: BTreeMap::new(),
+                    retention_days: None,
+                },
+                UsageDirectories {
+                    claude_projects: root.path().join("missing_claude"),
+                    codex_sessions: root.path().join("missing_codex"),
+                    opencode_data: opencode_dir,
+                    antigravity_brain: root.path().join("missing_agy"),
+                },
+            )
+            .await
+        {
+            Ok(summary) => summary,
+            Err(error) => panic!("summary should not fail when db is locked: {error}"),
+        };
+
+        let oc_source = summary
+            .sources
+            .iter()
+            .find(|source| source.fingerprint.provider == UsageProviderKind::OpenCode);
+        assert_eq!(
+            oc_source.map(|source| source.status),
+            Some(UsageSourceStatus::Failed)
+        );
+        let _ = sqlx::query("ROLLBACK").execute(&mut writer).await;
+    }
 }

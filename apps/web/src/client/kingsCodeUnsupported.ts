@@ -20,7 +20,6 @@ import {
   type PeerLinkName,
   type PeerLinkSummary,
   type PreviewListResult,
-  type ProjectCloneListEvent,
   type ProviderRuntimeModeLimitsResult,
   type PullRequestFilterOptions,
   type PullRequestLinkedThreadsResult,
@@ -28,7 +27,6 @@ import {
   type PullRequestListStatsResult,
   type ScheduledTaskListResult,
   type ScheduledTaskListWebhookDeliveriesResult,
-  type SourceControlDiscoveryResult,
   type WorkflowCounts,
   type WorkflowRunsAbout,
   type WorkflowRunsSnapshot,
@@ -68,6 +66,7 @@ export const WIRED_RPC_METHODS: ReadonlySet<string> = new Set<string>([
   WS_METHODS.providerInstallStart,
   WS_METHODS.providerInstallCancel,
   WS_METHODS.providerInstallRemove,
+  WS_METHODS.serverUpdateProvider,
   WS_METHODS.projectsMutate,
   WS_METHODS.shellOpenInEditor,
   ORCHESTRATION_V2_WS_METHODS.dispatchCommand,
@@ -76,6 +75,9 @@ export const WIRED_RPC_METHODS: ReadonlySet<string> = new Set<string>([
   ORCHESTRATION_V2_WS_METHODS.getFullThreadDiff,
   ORCHESTRATION_V2_WS_METHODS.getArchivedShellSnapshot,
   ORCHESTRATION_V2_WS_METHODS.getWorktreeThreadIds,
+  ORCHESTRATION_V2_WS_METHODS.getTurnItem,
+  ORCHESTRATION_V2_WS_METHODS.forceStopThread,
+  ORCHESTRATION_V2_WS_METHODS.subscribeCommandOutput,
   ORCHESTRATION_V2_WS_METHODS.launchThread,
   ORCHESTRATION_V2_WS_METHODS.searchThreads,
   ORCHESTRATION_V2_WS_METHODS.searchThread,
@@ -105,6 +107,17 @@ export const WIRED_RPC_METHODS: ReadonlySet<string> = new Set<string>([
   WS_METHODS.worktreeSetupCancel,
   WS_METHODS.subscribeWorktreeSetup,
   WS_METHODS.gitRunStackedAction,
+  WS_METHODS.gitResolvePullRequest,
+  WS_METHODS.gitPreparePullRequestThread,
+  WS_METHODS.serverDiscoverSourceControl,
+  WS_METHODS.subscribeProjectClones,
+  WS_METHODS.projectsCreateNew,
+  WS_METHODS.sourceControlLookupRepository,
+  WS_METHODS.sourceControlCloneRepository,
+  WS_METHODS.sourceControlPublishRepository,
+  WS_METHODS.projectCloneStart,
+  WS_METHODS.projectCloneCancel,
+  WS_METHODS.projectCloneRetry,
   WS_METHODS.reviewGetDiffPreview,
   WS_METHODS.reviewGetDiffFileContents,
   WS_METHODS.reviewGetBranchCommits,
@@ -181,15 +194,6 @@ export const EMPTY_RPC_VALUES: ReadonlyMap<string, unknown> = new Map<string, un
   ],
 
   // Source control, pull requests and issues
-  [
-    WS_METHODS.serverDiscoverSourceControl,
-    // An empty result keeps publish and clone disabled.
-    {
-      versionControlSystems: [],
-      sourceControlProviders: [],
-    } satisfies SourceControlDiscoveryResult,
-  ],
-  [WS_METHODS.subscribeProjectClones, [] satisfies ProjectCloneListEvent],
   [
     WS_METHODS.pullRequestsList,
     {
@@ -278,7 +282,6 @@ export const EMPTY_RPC_VALUES: ReadonlyMap<string, unknown> = new Map<string, un
  */
 export const UNAVAILABLE_RPC_FEATURES: ReadonlyMap<string, string> = new Map<string, string>([
   // Projects and files
-  [WS_METHODS.projectsCreateNew, "Creating a new project"],
   [WS_METHODS.projectsCreateFromThread, "Creating a project from a thread"],
   [WS_METHODS.workspaceScanFolders, "Scanning a workspace for repositories"],
   [WS_METHODS.workspaceAddTaskFolderRepository, "Adding a repository to a task folder"],
@@ -297,9 +300,6 @@ export const UNAVAILABLE_RPC_FEATURES: ReadonlyMap<string, string> = new Map<str
   [ORCHESTRATION_V2_WS_METHODS.getWorkflowScript, "Viewing workflow scripts"],
   [ORCHESTRATION_V2_WS_METHODS.getNativeChildWork, "Viewing subagent activity"],
   [ORCHESTRATION_V2_WS_METHODS.stopWorkflow, "Stopping workflows"],
-  [ORCHESTRATION_V2_WS_METHODS.forceStopThread, "Force-stopping a thread"],
-  [ORCHESTRATION_V2_WS_METHODS.getTurnItem, "Loading the full timeline entry"],
-  [ORCHESTRATION_V2_WS_METHODS.subscribeCommandOutput, "Viewing live command output"],
 
   // Providers
   [WS_METHODS.providerUploadFeedback, "Sending feedback to the provider"],
@@ -311,7 +311,6 @@ export const UNAVAILABLE_RPC_FEATURES: ReadonlyMap<string, string> = new Map<str
   [WS_METHODS.chatGptImportProfile, "Importing a ChatGPT profile"],
   [WS_METHODS.chatGptHandoffSubscribe, "ChatGPT sign-in handoff"],
   [WS_METHODS.providerAuthRemoveMethod, "Removing a sign-in method"],
-  [WS_METHODS.serverUpdateProvider, "Updating providers"],
   [WS_METHODS.serverSearchAcpRegistry, "Searching the ACP registry"],
   [WS_METHODS.serverPrepareAcpRegistryAgent, "Adding an ACP registry agent"],
   [WS_METHODS.serverUninstallAcpRegistryManagedBinary, "Uninstalling an ACP registry agent"],
@@ -357,20 +356,12 @@ export const UNAVAILABLE_RPC_FEATURES: ReadonlyMap<string, string> = new Map<str
   [WS_METHODS.cloudInstallRelayClient, "Installing the cloud relay client"],
 
   // Source control
-  [WS_METHODS.gitResolvePullRequest, "Looking up pull requests"],
-  [WS_METHODS.gitPreparePullRequestThread, "Starting a thread from a pull request"],
-  [WS_METHODS.sourceControlLookupRepository, "Looking up repositories"],
-  [WS_METHODS.sourceControlCloneRepository, "Cloning repositories"],
-  [WS_METHODS.sourceControlPublishRepository, "Publishing repositories"],
   [WS_METHODS.sourceControlSignInStart, "Source control sign-in"],
   [WS_METHODS.sourceControlSignInWait, "Source control sign-in"],
   [WS_METHODS.sourceControlSignInCancel, "Source control sign-in"],
   [WS_METHODS.sourceControlAppAccess, "Checking source control app access"],
   [WS_METHODS.sourceControlStarred, "Checking repository stars"],
   [WS_METHODS.sourceControlStar, "Starring repositories"],
-  [WS_METHODS.projectCloneStart, "Cloning repositories"],
-  [WS_METHODS.projectCloneCancel, "Cancelling a clone"],
-  [WS_METHODS.projectCloneRetry, "Retrying a clone"],
 
   // Pull requests
   [WS_METHODS.pullRequestsSummary, "Viewing pull requests"],

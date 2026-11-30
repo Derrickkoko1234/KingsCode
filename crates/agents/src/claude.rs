@@ -20,8 +20,8 @@ use kingscode_protocol::{
     AcpAgentConfig, AgentAccount, AgentAuthMethod, AgentAuthMethodKind, AgentAuthState,
     AgentConfigChoice, AgentConfigOption, AgentConfigValue, AgentProbe, AgentSlashCommand,
     AgentUsageLimits, AgentUsageLimitsUnavailableReason, AgentUsageWindow, AgentUsageWindowKind,
-    ApprovalDecision, ApprovalStatus, AttachmentRef, DurableEvent, EphemeralDelta, ThreadStatus,
-    TurnStatus,
+    ApprovalDecision, ApprovalStatus, AttachmentRef, DurableEvent, EphemeralDelta, InteractionMode,
+    ThreadStatus, TurnStatus, UserInputAction, UserInputStatus,
 };
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
@@ -118,6 +118,10 @@ pub fn claude_session_args(
         "--verbose".into(),
         "--include-partial-messages".into(),
         "--replay-user-messages".into(),
+        // Current CLIs stream thinking blocks with empty text unless a display mode is set,
+        // which leaves the work log with no reasoning. Extra args can still pass `omitted`.
+        "--thinking-display".into(),
+        "summarized".into(),
         "--permission-mode".into(),
         "default".into(),
         "--permission-prompt-tool".into(),
@@ -158,9 +162,22 @@ struct StreamBlock {
     offset: u64,
 }
 
+struct ClaudePromptRequest {
+    turn_id: String,
+    text: String,
+    attachments: Vec<AttachmentRef>,
+    model: Option<String>,
+    config_values: Vec<AgentConfigValue>,
+    interaction_mode: InteractionMode,
+    pre_commit_sha: Option<String>,
+}
+
 struct ClaudeTurn {
     turn_id: String,
     pre_commit_sha: Option<String>,
+    interaction_mode: InteractionMode,
+    produced_proposed_plan: bool,
+    last_assistant_message: Option<String>,
     is_interrupting: bool,
     next_content_index: u32,
     text_block: Option<StreamBlock>,
@@ -174,10 +191,17 @@ struct ClaudeTurn {
 }
 
 impl ClaudeTurn {
-    fn new(turn_id: String, pre_commit_sha: Option<String>) -> Self {
+    fn new(
+        turn_id: String,
+        pre_commit_sha: Option<String>,
+        interaction_mode: InteractionMode,
+    ) -> Self {
         Self {
             turn_id,
             pre_commit_sha,
+            interaction_mode,
+            produced_proposed_plan: false,
+            last_assistant_message: None,
             is_interrupting: false,
             next_content_index: 0,
             text_block: None,
@@ -206,6 +230,268 @@ struct PendingClaudeApproval {
     request_id: String,
     original_input: Value,
     turn_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AskUserOption {
+    label: String,
+    description: Option<String>,
+    preview: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AskUserQuestion {
+    question: String,
+    header: Option<String>,
+    options: Vec<AskUserOption>,
+    multi_select: bool,
+}
+
+/// An inbound `can_use_tool` (`AskUserQuestion`) waiting for the user's answers.
+struct PendingClaudeUserInput {
+    request_id: String,
+    original_input: Value,
+    questions: Vec<AskUserQuestion>,
+    turn_id: Option<String>,
+}
+
+fn extract_ask_user_questions(input: &Value) -> Option<Vec<AskUserQuestion>> {
+    let Some(items) = input.get("questions").and_then(Value::as_array) else {
+        return None;
+    };
+    let mut valid = Vec::new();
+    for item in items {
+        let Some(question) = item.get("question").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(raw_options) = item.get("options").and_then(Value::as_array) else {
+            continue;
+        };
+        let mut options = Vec::new();
+        for opt in raw_options {
+            let Some(label) = opt.get("label").and_then(Value::as_str) else {
+                continue;
+            };
+            let description = opt
+                .get("description")
+                .and_then(Value::as_str)
+                .filter(|text| !text.is_empty())
+                .map(str::to_string);
+            let preview = opt
+                .get("preview")
+                .and_then(Value::as_str)
+                .filter(|text| !text.is_empty())
+                .map(str::to_string);
+            options.push(AskUserOption {
+                label: label.to_string(),
+                description,
+                preview,
+            });
+        }
+        if options.is_empty() {
+            continue;
+        }
+        let header = item
+            .get("header")
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty())
+            .map(str::to_string);
+        let multi_select = item.get("multiSelect").and_then(Value::as_bool) == Some(true);
+        valid.push(AskUserQuestion {
+            question: question.to_string(),
+            header,
+            options,
+            multi_select,
+        });
+    }
+    if valid.is_empty() { None } else { Some(valid) }
+}
+
+/// Converts `AskUserQuestion` input into the ACP form elicitation schema used by `claude-agent-acp`.
+fn ask_user_questions_to_schema(questions: &[AskUserQuestion]) -> (String, Value) {
+    let single = questions.len() == 1;
+    let mut properties = serde_json::Map::new();
+    for (index, question) in questions.iter().enumerate() {
+        let enum_options: Vec<Value> = question
+            .options
+            .iter()
+            .map(|option| {
+                let mut obj = serde_json::Map::new();
+                obj.insert("const".to_string(), Value::String(option.label.clone()));
+                obj.insert("title".to_string(), Value::String(option.label.clone()));
+                if let Some(ref description) = option.description {
+                    obj.insert(
+                        "description".to_string(),
+                        Value::String(description.clone()),
+                    );
+                }
+                if let Some(ref preview) = option.preview {
+                    obj.insert(
+                        "_meta".to_string(),
+                        json!({
+                            "_claude/askUserQuestionOption": {
+                                "preview": preview,
+                            }
+                        }),
+                    );
+                }
+                Value::Object(obj)
+            })
+            .collect();
+
+        let field_key = format!("question_{index}");
+        let mut field_obj = serde_json::Map::new();
+        if question.multi_select {
+            field_obj.insert("type".to_string(), Value::String("array".to_string()));
+            field_obj.insert("items".to_string(), json!({ "anyOf": enum_options }));
+        } else {
+            field_obj.insert("type".to_string(), Value::String("string".to_string()));
+            field_obj.insert("oneOf".to_string(), Value::Array(enum_options));
+        }
+        if let Some(ref header) = question.header {
+            field_obj.insert("title".to_string(), Value::String(header.clone()));
+        }
+        if !single {
+            field_obj.insert(
+                "description".to_string(),
+                Value::String(question.question.clone()),
+            );
+        }
+        properties.insert(field_key, Value::Object(field_obj));
+
+        let custom_key = format!("question_{index}_custom");
+        let custom_description = if question.multi_select {
+            "Type your own answer to add to your selection above (optional)."
+        } else {
+            "Type your own answer, or add a note to the option you chose above (optional)."
+        };
+        properties.insert(
+            custom_key,
+            json!({
+                "type": "string",
+                "title": "Other",
+                "description": custom_description,
+            }),
+        );
+    }
+
+    let message = match questions.first() {
+        Some(first) if single => first.question.clone(),
+        _ => "Please answer the following questions.".to_string(),
+    };
+    (
+        message,
+        json!({
+            "type": "object",
+            "properties": properties,
+        }),
+    )
+}
+
+fn scalar_to_string(value: &Value) -> Option<String> {
+    match value {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::Bool(b) => Some(b.to_string()),
+        Value::Null | Value::Array(_) | Value::Object(_) => None,
+    }
+}
+
+fn join_multi_select_answer(items: &[String]) -> String {
+    items
+        .iter()
+        .map(|item| {
+            if item.contains(", ") || item.contains('"') {
+                match serde_json::to_string(item) {
+                    Ok(quoted) => quoted,
+                    Err(_) => item.clone(),
+                }
+            } else {
+                item.clone()
+            }
+        })
+        .collect::<Vec<String>>()
+        .join(", ")
+}
+
+fn with_empty_answers(original_input: &Value) -> Value {
+    let mut updated = match original_input.as_object() {
+        Some(obj) => obj.clone(),
+        None => serde_json::Map::new(),
+    };
+    updated.insert("answers".to_string(), json!({}));
+    Value::Object(updated)
+}
+
+/// Folds accepted form-elicitation `content` back into `AskUserQuestion` `updatedInput`,
+/// matching `claude-agent-acp`'s `applyAskElicitationResponse`.
+fn apply_ask_elicitation_response(
+    original_input: &Value,
+    questions: &[AskUserQuestion],
+    content: &Value,
+) -> Value {
+    let mut answers = serde_json::Map::new();
+    let mut annotations = serde_json::Map::new();
+
+    for (index, question) in questions.iter().enumerate() {
+        let custom_key = format!("question_{index}_custom");
+        let custom_text = match content.get(&custom_key).and_then(Value::as_str) {
+            Some(text) => text.trim(),
+            None => "",
+        };
+
+        let field_key = format!("question_{index}");
+        let picks: Vec<String> = match content.get(&field_key) {
+            Some(Value::Array(arr)) => arr
+                .iter()
+                .filter_map(scalar_to_string)
+                .filter(|item| !item.is_empty())
+                .collect(),
+            Some(val) => scalar_to_string(val)
+                .into_iter()
+                .filter(|item| !item.is_empty())
+                .collect(),
+            None => Vec::new(),
+        };
+
+        if question.multi_select {
+            let mut combined = picks;
+            if !custom_text.is_empty() {
+                combined.push(custom_text.to_string());
+            }
+            let joined = join_multi_select_answer(&combined);
+            if !joined.is_empty() {
+                answers.insert(question.question.clone(), Value::String(joined));
+            }
+            continue;
+        }
+
+        let picked = picks.join(", ");
+        if picked.is_empty() {
+            if !custom_text.is_empty() {
+                answers.insert(
+                    question.question.clone(),
+                    Value::String(custom_text.to_string()),
+                );
+            }
+            continue;
+        }
+
+        answers.insert(question.question.clone(), Value::String(picked));
+        if !custom_text.is_empty() {
+            annotations.insert(question.question.clone(), json!({ "notes": custom_text }));
+        }
+    }
+
+    let mut updated = match original_input.as_object() {
+        Some(obj) => obj.clone(),
+        None => serde_json::Map::new(),
+    };
+    updated.insert("answers".to_string(), Value::Object(answers));
+    if !annotations.is_empty() {
+        updated.insert("annotations".to_string(), Value::Object(annotations));
+    }
+    Value::Object(updated)
 }
 
 /// How a turn ends.
@@ -253,11 +539,13 @@ pub fn spawn_claude_session_actor(
             checkpoint_hook,
             process: None,
             launched_settings: None,
+            current_permission_mode: "default".to_string(),
             initialized: false,
             pending_frames: Vec::new(),
             next_request_seq: 0,
             active_turn: None,
             pending_approvals: HashMap::new(),
+            pending_user_inputs: HashMap::new(),
             interrupt_stage: None,
         };
         actor.run(cmd_rx).await;
@@ -282,12 +570,15 @@ struct ClaudeActor {
     effort: Option<String>,
     /// Model and effort the running process was started with.
     launched_settings: Option<(Option<String>, Option<String>)>,
+    /// Last permission mode applied to the running CLI subprocess (`"default"` or `"plan"`).
+    current_permission_mode: String,
     /// True once the CLI answered `initialize`; user frames wait until then.
     initialized: bool,
     pending_frames: Vec<Value>,
     next_request_seq: u64,
     active_turn: Option<ClaudeTurn>,
     pending_approvals: HashMap<String, PendingClaudeApproval>,
+    pending_user_inputs: HashMap<String, PendingClaudeUserInput>,
     interrupt_stage: Option<(Instant, InterruptStage)>,
 }
 
@@ -443,6 +734,7 @@ impl ClaudeActor {
         self.fork_next_spawn = false;
         self.initialized = false;
         self.pending_frames.clear();
+        self.current_permission_mode = "default".to_string();
         self.launched_settings = Some((self.model.clone(), self.effort.clone()));
         self.send_json(&json!({
             "type": "control_request",
@@ -466,6 +758,7 @@ impl ClaudeActor {
         self.initialized = false;
         self.pending_frames.clear();
         self.launched_settings = None;
+        self.current_permission_mode = "default".to_string();
         if emit_exit_event {
             let stderr_tail = proc_state.stderr_tail.lock().clone();
             self.append_event(
@@ -510,6 +803,9 @@ impl ClaudeActor {
         if let Some(block) = turn.text_block.take()
             && !block.text.is_empty()
         {
+            if !block.text.trim().is_empty() {
+                turn.last_assistant_message = Some(block.text.clone());
+            }
             self.append_event(
                 Some(&turn.turn_id),
                 DurableEvent::MessageCompleted {
@@ -530,10 +826,28 @@ impl ClaudeActor {
     async fn end_turn(&mut self, end: TurnEnd) {
         self.interrupt_stage = None;
         self.cancel_all_pending_approvals(false).await;
+        self.cancel_all_pending_user_inputs(false).await;
         let Some(mut turn) = self.active_turn.take() else {
             return;
         };
         self.flush_open_buffers(&mut turn).await;
+        if matches!(end, TurnEnd::Completed { .. })
+            && turn.interaction_mode == InteractionMode::Plan
+            && !turn.produced_proposed_plan
+            && let Some(markdown) = turn.last_assistant_message.take()
+            && !markdown.trim().is_empty()
+        {
+            self.append_event(
+                Some(&turn.turn_id),
+                DurableEvent::ProposedPlan {
+                    thread_id: self.config.thread_id.clone(),
+                    turn_id: turn.turn_id.clone(),
+                    plan_id: Uuid::new_v4().to_string(),
+                    markdown,
+                },
+            )
+            .await;
+        }
         record_post_checkpoint(
             &self.store,
             self.checkpoint_hook.as_ref(),
@@ -648,6 +962,60 @@ impl ClaudeActor {
         }
     }
 
+    /// Answers every pending `AskUserQuestion` with a deny (`interrupt: true` when the turn is
+    /// being interrupted) and marks the user-input prompts cancelled.
+    async fn cancel_all_pending_user_inputs(&mut self, interrupt: bool) {
+        let entries: Vec<(String, PendingClaudeUserInput)> =
+            self.pending_user_inputs.drain().collect();
+        for (request_id, entry) in entries {
+            self.send_control_success(
+                &entry.request_id,
+                json!({
+                    "behavior": "deny",
+                    "message": "Turn interrupted by user",
+                    "interrupt": interrupt,
+                }),
+            )
+            .await;
+            if let Err(err) = self.store.cancel_pending_user_input(&request_id).await {
+                warn!(error = %err, "failed to cancel pending user input");
+            }
+            self.append_event(
+                entry.turn_id.as_deref(),
+                DurableEvent::UserInputResolved {
+                    thread_id: self.config.thread_id.clone(),
+                    turn_id: entry.turn_id.clone(),
+                    request_id,
+                    status: UserInputStatus::Cancelled,
+                    content: None,
+                },
+            )
+            .await;
+        }
+    }
+
+    /// Marks every pending user-input prompt cancelled after the CLI died.
+    async fn cancel_orphaned_user_inputs(&mut self) {
+        let entries: Vec<(String, PendingClaudeUserInput)> =
+            self.pending_user_inputs.drain().collect();
+        for (request_id, entry) in entries {
+            if let Err(err) = self.store.cancel_pending_user_input(&request_id).await {
+                warn!(error = %err, "failed to cancel orphaned user input");
+            }
+            self.append_event(
+                entry.turn_id.as_deref(),
+                DurableEvent::UserInputResolved {
+                    thread_id: self.config.thread_id.clone(),
+                    turn_id: entry.turn_id.clone(),
+                    request_id,
+                    status: UserInputStatus::Cancelled,
+                    content: None,
+                },
+            )
+            .await;
+        }
+    }
+
     /// Marks every pending approval cancelled after the CLI died. Unlike
     /// `cancel_all_pending_approvals`, nothing is written to the (closed) stdin.
     async fn cancel_orphaned_approvals(&mut self) {
@@ -673,15 +1041,16 @@ impl ClaudeActor {
 
     // ----- commands ----------------------------------------------------------------------
 
-    async fn start_turn(
-        &mut self,
-        turn_id: String,
-        text: String,
-        attachments: Vec<AttachmentRef>,
-        model: Option<String>,
-        config_values: Vec<AgentConfigValue>,
-        pre_commit_sha: Option<String>,
-    ) {
+    async fn start_turn(&mut self, req: ClaudePromptRequest) {
+        let ClaudePromptRequest {
+            turn_id,
+            text,
+            attachments,
+            model,
+            config_values,
+            interaction_mode,
+            pre_commit_sha,
+        } = req;
         if self.active_turn.is_some() {
             warn!(thread_id = %self.config.thread_id, "Claude Code turn already active; rejecting new prompt");
             let _ = self
@@ -713,7 +1082,7 @@ impl ClaudeActor {
         }
 
         self.increment_active_turns();
-        self.active_turn = Some(ClaudeTurn::new(turn_id, pre_commit_sha));
+        self.active_turn = Some(ClaudeTurn::new(turn_id, pre_commit_sha, interaction_mode));
         let frame = user_frame(&text, &attachments).await;
 
         // Model and effort are launch flags; changing them restarts the CLI on the same session.
@@ -732,6 +1101,32 @@ impl ClaudeActor {
             self.stop_process(false, true).await;
             return;
         }
+        let desired_permission_mode = match interaction_mode {
+            InteractionMode::Plan => "plan",
+            InteractionMode::Default => "default",
+        };
+        if self.current_permission_mode != desired_permission_mode {
+            self.next_request_seq += 1;
+            let mode_frame = json!({
+                "type": "control_request",
+                "request_id": format!("kingscode_mode_{}", self.next_request_seq),
+                "request": {
+                    "subtype": "set_permission_mode",
+                    "mode": desired_permission_mode,
+                },
+            });
+            if !self.initialized {
+                self.pending_frames.push(mode_frame);
+            } else if let Err(err) = self.send_json(&mode_frame).await {
+                self.end_turn(TurnEnd::Failed {
+                    message: err,
+                    auth_required: false,
+                })
+                .await;
+                return;
+            }
+            self.current_permission_mode = desired_permission_mode.to_string();
+        }
         if let Err(err) = self.send_user_frame(frame).await {
             self.end_turn(TurnEnd::Failed {
                 message: err,
@@ -749,16 +1144,18 @@ impl ClaudeActor {
                 attachments,
                 model,
                 config_values,
+                interaction_mode,
                 pre_commit_sha,
             } => {
-                self.start_turn(
+                self.start_turn(ClaudePromptRequest {
                     turn_id,
                     text,
                     attachments,
                     model,
                     config_values,
+                    interaction_mode,
                     pre_commit_sha,
-                )
+                })
                 .await;
                 None
             }
@@ -802,6 +1199,14 @@ impl ClaudeActor {
                 self.respond_permission(approval_id, decision).await;
                 None
             }
+            SessionCommand::RespondUserInput {
+                request_id,
+                action,
+                content,
+            } => {
+                self.respond_user_input(request_id, action, content).await;
+                None
+            }
             SessionCommand::Interrupt => {
                 self.interrupt().await;
                 None
@@ -825,7 +1230,10 @@ impl ClaudeActor {
             ),
         };
         self.send_control_success(&entry.request_id, response).await;
-        if self.pending_approvals.is_empty() && self.active_turn.is_some() {
+        if self.pending_approvals.is_empty()
+            && self.pending_user_inputs.is_empty()
+            && self.active_turn.is_some()
+        {
             let _ = self
                 .store
                 .update_thread_status(&self.config.thread_id, ThreadStatus::Running, None)
@@ -844,8 +1252,67 @@ impl ClaudeActor {
         .await;
     }
 
+    async fn respond_user_input(
+        &mut self,
+        request_id: String,
+        action: UserInputAction,
+        content: Option<Value>,
+    ) {
+        let Some(entry) = self.pending_user_inputs.remove(&request_id) else {
+            return;
+        };
+        let (updated_input, status, resolved_content) = match action {
+            UserInputAction::Accept => {
+                let reply_content = match content {
+                    Some(val) if val.is_object() => val,
+                    _ => json!({}),
+                };
+                let updated = apply_ask_elicitation_response(
+                    &entry.original_input,
+                    &entry.questions,
+                    &reply_content,
+                );
+                (updated, UserInputStatus::Answered, Some(reply_content))
+            }
+            UserInputAction::Decline => (
+                with_empty_answers(&entry.original_input),
+                UserInputStatus::Declined,
+                None,
+            ),
+        };
+        self.send_control_success(
+            &entry.request_id,
+            json!({
+                "behavior": "allow",
+                "updatedInput": updated_input,
+            }),
+        )
+        .await;
+        if self.pending_approvals.is_empty()
+            && self.pending_user_inputs.is_empty()
+            && self.active_turn.is_some()
+        {
+            let _ = self
+                .store
+                .update_thread_status(&self.config.thread_id, ThreadStatus::Running, None)
+                .await;
+        }
+        self.append_event(
+            entry.turn_id.as_deref(),
+            DurableEvent::UserInputResolved {
+                thread_id: self.config.thread_id.clone(),
+                turn_id: entry.turn_id.clone(),
+                request_id,
+                status,
+                content: resolved_content,
+            },
+        )
+        .await;
+    }
+
     async fn interrupt(&mut self) {
         self.cancel_all_pending_approvals(true).await;
+        self.cancel_all_pending_user_inputs(true).await;
         let Some(turn) = self.active_turn.as_mut() else {
             return;
         };
@@ -1008,6 +1475,50 @@ impl ClaudeActor {
             Some(input) if input.is_object() => input.clone(),
             _ => json!({}),
         };
+        if tool_name == "ExitPlanMode"
+            && let Some(turn_id) = self
+                .active_turn
+                .as_ref()
+                .filter(|turn| turn.interaction_mode == InteractionMode::Plan)
+                .map(|turn| turn.turn_id.clone())
+        {
+            // Intercept ExitPlanMode before approval rules so FullAccess never auto-approves
+            // exiting plan mode before the user reviews the plan in KingsCode.
+            if let Some(markdown) = input
+                .get("plan")
+                .and_then(Value::as_str)
+                .filter(|text| !text.trim().is_empty())
+                .map(str::to_string)
+            {
+                if let Some(turn) = self.active_turn.as_mut() {
+                    turn.produced_proposed_plan = true;
+                }
+                self.append_event(
+                    Some(&turn_id),
+                    DurableEvent::ProposedPlan {
+                        thread_id: self.config.thread_id.clone(),
+                        turn_id: turn_id.clone(),
+                        plan_id: Uuid::new_v4().to_string(),
+                        markdown,
+                    },
+                )
+                .await;
+            }
+            self.send_control_success(
+                &request_id,
+                json!({
+                    "behavior": "deny",
+                    "message": "The user will review this plan in KingsCode before implementation.",
+                    "interrupt": false,
+                }),
+            )
+            .await;
+            return;
+        }
+        if tool_name == "AskUserQuestion" {
+            self.handle_ask_user_question(request_id, input).await;
+            return;
+        }
         let subject = permission_subject_from_claude_tool(&tool_name, &input, &self.config.cwd);
         let verdict = match self
             .store
@@ -1020,29 +1531,6 @@ impl ClaudeActor {
                 RuleVerdict::Ask
             }
         };
-        match verdict {
-            RuleVerdict::Allow => {
-                self.send_control_success(
-                    &request_id,
-                    json!({ "behavior": "allow", "updatedInput": input }),
-                )
-                .await;
-                return;
-            }
-            RuleVerdict::Deny => {
-                self.send_control_success(
-                    &request_id,
-                    json!({
-                        "behavior": "deny",
-                        "message": "Denied by KingsCode approval rule",
-                        "interrupt": false,
-                    }),
-                )
-                .await;
-                return;
-            }
-            RuleVerdict::Ask => {}
-        }
 
         let turn_id = self.active_turn.as_ref().map(|turn| turn.turn_id.clone());
         let payload = json!({
@@ -1080,8 +1568,64 @@ impl ClaudeActor {
                 return;
             }
         };
+        let approval_id = approval.id.clone();
+        let requested = DurableEvent::PermissionRequested {
+            thread_id: self.config.thread_id.clone(),
+            turn_id: turn_id.clone(),
+            approval_id: approval.id,
+            tool_name: approval.tool_name,
+            summary: approval.summary,
+            payload: approval.payload,
+            rule_candidate: approval.rule_candidate,
+        };
+
+        // Stored rules and thread runtime modes settle the request without pausing on a prompt,
+        // while keeping the request + resolution recorded in the thread timeline.
+        let auto_decision = match verdict {
+            RuleVerdict::Allow => Some(ApprovalDecision::AllowOnce),
+            RuleVerdict::Deny => Some(ApprovalDecision::Deny),
+            RuleVerdict::Ask => None,
+        };
+        if let Some(decision) = auto_decision {
+            self.append_event(turn_id.as_deref(), requested).await;
+            if let Err(err) = self
+                .store
+                .resolve_pending_approval(&approval_id, decision)
+                .await
+            {
+                warn!(error = %err, "failed to record rule-based approval");
+            }
+            let (response, status) = match decision {
+                ApprovalDecision::AllowOnce | ApprovalDecision::AllowProject => (
+                    json!({ "behavior": "allow", "updatedInput": input }),
+                    ApprovalStatus::Approved,
+                ),
+                ApprovalDecision::Deny => (
+                    json!({
+                        "behavior": "deny",
+                        "message": "Denied by KingsCode approval rule",
+                        "interrupt": false,
+                    }),
+                    ApprovalStatus::Denied,
+                ),
+            };
+            self.send_control_success(&request_id, response).await;
+            self.append_event(
+                turn_id.as_deref(),
+                DurableEvent::PermissionResolved {
+                    thread_id: self.config.thread_id.clone(),
+                    turn_id: turn_id.clone(),
+                    approval_id,
+                    status,
+                    decision: Some(decision),
+                },
+            )
+            .await;
+            return;
+        }
+
         self.pending_approvals.insert(
-            approval.id.clone(),
+            approval_id,
             PendingClaudeApproval {
                 request_id,
                 original_input: input,
@@ -1092,16 +1636,75 @@ impl ClaudeActor {
             .store
             .update_thread_status(&self.config.thread_id, ThreadStatus::WaitingApproval, None)
             .await;
+        self.append_event(turn_id.as_deref(), requested).await;
+    }
+
+    /// Converts an `AskUserQuestion` `can_use_tool` into a durable user-input prompt before any
+    /// runtime-mode or approval-rule evaluation so `full-access` never auto-approves empty answers.
+    async fn handle_ask_user_question(&mut self, control_request_id: String, input: Value) {
+        let Some(questions) = extract_ask_user_questions(&input) else {
+            self.send_control_success(
+                &control_request_id,
+                json!({
+                    "behavior": "deny",
+                    "message": "AskUserQuestion had no valid questions",
+                    "interrupt": false,
+                }),
+            )
+            .await;
+            return;
+        };
+
+        let (message, requested_schema) = ask_user_questions_to_schema(&questions);
+        let turn_id = self.active_turn.as_ref().map(|turn| turn.turn_id.clone());
+        let pending = match self
+            .store
+            .insert_pending_user_input(
+                &self.config.thread_id,
+                turn_id.as_deref(),
+                &message,
+                requested_schema,
+            )
+            .await
+        {
+            Ok(pending) => pending,
+            Err(err) => {
+                warn!(error = %err, "failed to persist pending user input; denying");
+                self.send_control_success(
+                    &control_request_id,
+                    json!({
+                        "behavior": "deny",
+                        "message": "KingsCode could not record the user input request",
+                        "interrupt": false,
+                    }),
+                )
+                .await;
+                return;
+            }
+        };
+
+        let user_input_id = pending.id.clone();
+        self.pending_user_inputs.insert(
+            user_input_id.clone(),
+            PendingClaudeUserInput {
+                request_id: control_request_id,
+                original_input: input,
+                questions,
+                turn_id: turn_id.clone(),
+            },
+        );
+        let _ = self
+            .store
+            .update_thread_status(&self.config.thread_id, ThreadStatus::WaitingApproval, None)
+            .await;
         self.append_event(
             turn_id.as_deref(),
-            DurableEvent::PermissionRequested {
+            DurableEvent::UserInputRequested {
                 thread_id: self.config.thread_id.clone(),
                 turn_id: turn_id.clone(),
-                approval_id: approval.id,
-                tool_name: approval.tool_name,
-                summary: approval.summary,
-                payload: approval.payload,
-                rule_candidate: approval.rule_candidate,
+                request_id: user_input_id,
+                message: pending.message,
+                requested_schema: pending.requested_schema,
             },
         )
         .await;
@@ -1228,6 +1831,12 @@ impl ClaudeActor {
         let Some(mut turn) = self.active_turn.take() else {
             return;
         };
+        // Set on messages a subagent (Task/Agent tool) produced, naming that tool call.
+        let parent_call_id = frame
+            .get("parent_tool_use_id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string);
         for item in items {
             match item.get("type").and_then(Value::as_str) {
                 Some("thinking") => {
@@ -1250,6 +1859,9 @@ impl ClaudeActor {
                     };
                     if text.is_empty() {
                         continue;
+                    }
+                    if !text.trim().is_empty() {
+                        turn.last_assistant_message = Some(text.to_string());
                     }
                     self.append_event(
                         Some(&turn.turn_id),
@@ -1274,6 +1886,9 @@ impl ClaudeActor {
                     };
                     if text.is_empty() {
                         continue;
+                    }
+                    if !text.trim().is_empty() {
+                        turn.last_assistant_message = Some(text.to_string());
                     }
                     self.append_event(
                         Some(&turn.turn_id),
@@ -1310,6 +1925,7 @@ impl ClaudeActor {
                             title: tool_title(name, &raw_input),
                             tool_kind: claude_tool_kind(name).to_string(),
                             raw_input,
+                            parent_call_id: parent_call_id.clone(),
                         },
                     )
                     .await;
@@ -1417,6 +2033,7 @@ impl ClaudeActor {
     /// Stdout closed: the CLI exited (or crashed).
     async fn on_process_exited(&mut self) {
         self.cancel_orphaned_approvals().await;
+        self.cancel_orphaned_user_inputs().await;
         if let Some(turn) = self.active_turn.as_ref() {
             let end = if turn.is_interrupting {
                 TurnEnd::Interrupted {
@@ -1443,6 +2060,7 @@ impl ClaudeActor {
     async fn shutdown(&mut self) {
         if self.active_turn.is_some() {
             self.cancel_all_pending_approvals(true).await;
+            self.cancel_all_pending_user_inputs(true).await;
             if let Err(err) = self
                 .send_control_request("int", json!({ "subtype": "interrupt" }))
                 .await
@@ -2382,7 +3000,9 @@ pub(crate) async fn logout_claude_until_cancelled(
 #[cfg(test)]
 mod tests {
     use super::{
-        claude_session_args, parse_claude_models, parse_result_usage, usage_limits_from_response,
+        apply_ask_elicitation_response, ask_user_questions_to_schema, claude_session_args,
+        extract_ask_user_questions, parse_claude_models, parse_result_usage,
+        usage_limits_from_response,
     };
     use kingscode_protocol::AgentUsageLimitsUnavailableReason;
     use serde_json::json;
@@ -2397,7 +3017,7 @@ mod tests {
             &[],
             false,
         );
-        let tail: Vec<&str> = args.iter().skip(14).map(String::as_str).collect();
+        let tail: Vec<&str> = args.iter().skip(16).map(String::as_str).collect();
         assert_eq!(
             tail,
             vec![
@@ -2426,6 +3046,11 @@ mod tests {
         assert!(!args.iter().any(|arg| arg == "--model"));
         assert_eq!(args.last().map(String::as_str), Some("--x"));
         assert!(args.iter().any(|arg| arg == "--replay-user-messages"));
+        let display = args
+            .iter()
+            .position(|arg| arg == "--thinking-display")
+            .and_then(|index| args.get(index + 1));
+        assert_eq!(display.map(String::as_str), Some("summarized"));
     }
 
     #[test]
@@ -2511,6 +3136,82 @@ mod tests {
         assert_eq!(
             api_key.unavailable,
             Some(AgentUsageLimitsUnavailableReason::Unsupported)
+        );
+    }
+
+    #[test]
+    fn ask_user_question_schema_and_response_folding() {
+        let input = json!({
+            "questions": [
+                {
+                    "question": "Which database should we use?",
+                    "header": "Database",
+                    "multiSelect": false,
+                    "options": [
+                        { "label": "Postgres", "description": "Relational DB" },
+                        { "label": "SQLite", "description": "Embedded DB" }
+                    ]
+                },
+                {
+                    "question": "Which environments need setup?",
+                    "header": "Targets",
+                    "multiSelect": true,
+                    "options": [
+                        { "label": "Staging", "description": "Staging env" },
+                        { "label": "Prod, EU", "description": "European prod" }
+                    ]
+                }
+            ]
+        });
+        let Some(questions) = extract_ask_user_questions(&input) else {
+            panic!("expected valid questions");
+        };
+        let (message, schema) = ask_user_questions_to_schema(&questions);
+        assert_eq!(message, "Please answer the following questions.");
+        assert_eq!(
+            schema.pointer("/properties/question_0/oneOf/0/const"),
+            Some(&json!("Postgres"))
+        );
+        assert_eq!(
+            schema.pointer("/properties/question_1/items/anyOf/1/const"),
+            Some(&json!("Prod, EU"))
+        );
+        assert_eq!(
+            schema.pointer("/properties/question_0_custom/type"),
+            Some(&json!("string"))
+        );
+
+        let updated = apply_ask_elicitation_response(
+            &input,
+            &questions,
+            &json!({
+                "question_0": "Postgres",
+                "question_0_custom": "Use pooling",
+                "question_1": ["Prod, EU"],
+                "question_1_custom": "Local, too"
+            }),
+        );
+        assert_eq!(
+            updated.pointer("/answers/Which database should we use?"),
+            Some(&json!("Postgres"))
+        );
+        assert_eq!(
+            updated.pointer("/annotations/Which database should we use?/notes"),
+            Some(&json!("Use pooling"))
+        );
+        assert_eq!(
+            updated.pointer("/answers/Which environments need setup?"),
+            Some(&json!("\"Prod, EU\", \"Local, too\""))
+        );
+
+        let custom_only = apply_ask_elicitation_response(
+            &input,
+            &questions,
+            &json!({ "question_0_custom": "DuckDB" }),
+        );
+        assert_eq!(
+            custom_only.pointer("/answers/Which database should we use?"),
+            Some(&json!("DuckDB"))
         );
     }
 }

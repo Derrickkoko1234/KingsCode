@@ -14,6 +14,26 @@ pub enum WorkspaceMode {
     Worktree,
 }
 
+/// Approval policy governing which tool permission requests are auto-approved on a thread.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "kebab-case")]
+pub enum RuntimeMode {
+    #[default]
+    ApprovalRequired,
+    AutoAcceptEdits,
+    Auto,
+    FullAccess,
+}
+
+/// Interaction mode governing whether a thread runs in normal execution or plan-only mode.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum InteractionMode {
+    #[default]
+    Default,
+    Plan,
+}
+
 /// Backing agent adapter implementation. Defaults to `Acp` so agent configs saved before
 /// native Claude Code support deserialize unchanged.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -68,6 +88,33 @@ pub enum ApprovalDecision {
     Deny,
 }
 
+/// Lifecycle state of an interactive user-input (form elicitation) request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum UserInputStatus {
+    Pending,
+    Answered,
+    Declined,
+    Cancelled,
+    Expired,
+}
+
+/// User action submitted for a pending user-input prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum UserInputAction {
+    Accept,
+    Decline,
+}
+
+/// Kind of interactive blocker a thread in `WaitingApproval` status is paused on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum PendingRequestKind {
+    Permission,
+    UserInput,
+}
+
 /// Registered workspace project.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -97,6 +144,10 @@ pub struct Thread {
     pub model: Option<String>,
     pub provider_session_id: Option<String>,
     pub workspace_mode: WorkspaceMode,
+    #[serde(default)]
+    pub runtime_mode: RuntimeMode,
+    #[serde(default)]
+    pub interaction_mode: InteractionMode,
     pub branch: Option<String>,
     pub base_ref: Option<String>,
     pub worktree_path: Option<String>,
@@ -116,6 +167,46 @@ pub struct Thread {
     pub latest_turn_started_at_ms: Option<i64>,
     #[ts(type = "number | null")]
     pub latest_turn_finished_at_ms: Option<i64>,
+    /// Derived kind of the active pending request when the thread is waiting on the user.
+    #[serde(default)]
+    #[ts(optional)]
+    pub pending_request_kind: Option<PendingRequestKind>,
+    /// The thread this one was forked from, if any. Kept after the source is deleted.
+    #[serde(default)]
+    #[ts(optional)]
+    pub forked_from_thread_id: Option<String>,
+    /// The last turn of the source thread the fork copied; `None` for a fork of an empty thread.
+    #[serde(default)]
+    #[ts(optional)]
+    pub forked_from_turn_id: Option<String>,
+    /// How the user filed the thread in the sidebar; all `None` until they pin, settle or
+    /// snooze it.
+    /// Boxed to keep `Thread` (and every event that carries one) small.
+    #[serde(default)]
+    #[ts(optional)]
+    pub organization: Option<Box<ThreadOrganization>>,
+}
+
+/// Sidebar filing of a thread. Timestamps are epoch milliseconds.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadOrganization {
+    #[ts(type = "number | null")]
+    pub pinned_at_ms: Option<i64>,
+    pub pin_order_key: Option<String>,
+    pub active_order_key: Option<String>,
+    /// `settled` or `active` when the user chose; `None` lets the thread settle on its own.
+    pub settled_override: Option<String>,
+    #[ts(type = "number | null")]
+    pub settled_at_ms: Option<i64>,
+    #[ts(type = "number | null")]
+    pub unsettled_at_ms: Option<i64>,
+    #[ts(type = "number | null")]
+    pub snoozed_until_ms: Option<i64>,
+    #[ts(type = "number | null")]
+    pub snoozed_at_ms: Option<i64>,
+    #[ts(type = "number | null")]
+    pub auto_settle_disabled_at_ms: Option<i64>,
 }
 
 /// Individual prompt turn executed within a thread.
@@ -188,6 +279,23 @@ pub struct PendingApproval {
     /// The rule "Always allow in project" stores for this request; `None` when no rule may
     /// safely cover it (compound shell commands, paths outside the workspace or in `.git`).
     pub rule_candidate: Option<ApprovalRuleCandidate>,
+}
+
+/// Persisted interactive user-input (form elicitation) request.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingUserInput {
+    pub id: String,
+    pub thread_id: String,
+    pub turn_id: Option<String>,
+    pub message: String,
+    pub requested_schema: serde_json::Value,
+    pub status: UserInputStatus,
+    pub content: Option<serde_json::Value>,
+    #[ts(type = "number")]
+    pub created_at_ms: i64,
+    #[ts(type = "number | null")]
+    pub resolved_at_ms: Option<i64>,
 }
 
 /// An exact approval rule key: the normalized ACP tool kind plus a safe argv prefix
@@ -288,6 +396,9 @@ pub struct InFlightMessage {
 pub struct InFlightSnapshot {
     pub messages: Vec<InFlightMessage>,
     pub pending_approvals: Vec<PendingApproval>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub pending_user_inputs: Option<Vec<PendingUserInput>>,
 }
 
 /// Daemon metadata returned by `system.info`.
@@ -301,6 +412,10 @@ pub struct SystemInfo {
     pub arch: String,
     pub protocol_version: u32,
     pub data_dir: String,
+    /// Folder that "New project" creates projects in (`~/KingsCode Projects`).
+    #[serde(default)]
+    #[ts(optional)]
+    pub new_projects_root: Option<String>,
 }
 
 /// Discovery status of an individual CLI binary probed by `crates/env`.
@@ -316,6 +431,14 @@ pub struct ToolProbeStatus {
     pub error: Option<String>,
 }
 
+/// One extra environment variable set on a configured agent's processes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpAgentEnvVar {
+    pub name: String,
+    pub value: String,
+}
+
 /// Configured agent definition and availability probe.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -329,6 +452,10 @@ pub struct AcpAgentConfig {
     /// Adapter that runs this agent; missing in settings saved before native Claude Code.
     #[serde(default)]
     pub provider: ProviderKind,
+    /// Extra environment variables for this agent's processes; they override the resolved
+    /// login-shell environment.
+    #[serde(default)]
+    pub env: Vec<AcpAgentEnvVar>,
 }
 
 /// Read-only summary of one Claude Code settings file: its permission rules and hook event
@@ -389,6 +516,7 @@ impl Default for AppSettings {
                     default_model: Some("opencode-acp".to_string()),
                     enabled: true,
                     provider: ProviderKind::Acp,
+                    env: Vec::new(),
                 },
                 AcpAgentConfig {
                     id: "claude-code".to_string(),
@@ -398,6 +526,7 @@ impl Default for AppSettings {
                     default_model: Some("default".to_string()),
                     enabled: true,
                     provider: ProviderKind::ClaudeCode,
+                    env: Vec::new(),
                 },
                 AcpAgentConfig {
                     id: "claude-agent-acp".to_string(),
@@ -407,6 +536,7 @@ impl Default for AppSettings {
                     default_model: Some("claude-sonnet-4-5".to_string()),
                     enabled: true,
                     provider: ProviderKind::Acp,
+                    env: Vec::new(),
                 },
                 AcpAgentConfig {
                     id: "codex-acp".to_string(),
@@ -416,6 +546,7 @@ impl Default for AppSettings {
                     default_model: None,
                     enabled: true,
                     provider: ProviderKind::Acp,
+                    env: Vec::new(),
                 },
                 AcpAgentConfig {
                     id: "antigravity-acp".to_string(),
@@ -425,6 +556,7 @@ impl Default for AppSettings {
                     default_model: None,
                     enabled: true,
                     provider: ProviderKind::Acp,
+                    env: Vec::new(),
                 },
             ],
         }
@@ -447,6 +579,21 @@ impl AppSettings {
                 Some(saved) => saved.provider = default_agent.provider,
                 None => self.acp_agents.push(default_agent),
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AcpAgentConfig;
+
+    #[test]
+    fn agents_saved_without_env_still_deserialize() {
+        let saved = r#"{"id":"opencode","displayName":"OpenCode","command":"opencode",
+            "args":["acp"],"defaultModel":null,"enabled":true,"provider":"acp"}"#;
+        match serde_json::from_str::<AcpAgentConfig>(saved) {
+            Ok(agent) => assert!(agent.env.is_empty()),
+            Err(err) => panic!("old agent settings failed to load: {err}"),
         }
     }
 }

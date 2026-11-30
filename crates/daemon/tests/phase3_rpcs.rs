@@ -735,3 +735,190 @@ async fn usage_summary_rejects_invalid_windows() {
     .await;
     assert!(matches!(long_hourly, Err((code, _)) if code == "invalid_params"));
 }
+
+#[tokio::test]
+async fn thread_tool_output_resolves_spilled_blobs_and_context_usage_updates_turn_row() {
+    let (_data_dir, proj_dir, handle) = start_daemon().await;
+    let mut ws = connect(&handle).await;
+    let (_project_id, thread_id) = create_claude_thread(&mut ws, proj_dir.path()).await;
+
+    let turn = ok_or_panic(
+        handle.state().store.create_turn(&thread_id).await,
+        "create turn",
+    );
+    let big_output = (0..2500)
+        .map(|i| format!("line-{i:04}: {}", "x".repeat(32)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(big_output.len() > kingscode_core::BLOB_SPILL_THRESHOLD_BYTES);
+
+    ok_or_panic(
+        handle
+            .state()
+            .store
+            .append_durable_event(
+                &thread_id,
+                Some(&turn.id),
+                DurableEvent::ToolCallStarted {
+                    thread_id: thread_id.clone(),
+                    turn_id: turn.id.clone(),
+                    call_id: "call-spilled-text".to_string(),
+                    title: "cargo test".to_string(),
+                    tool_kind: "execute".to_string(),
+                    raw_input: json!({ "command": "cargo test" }),
+                    parent_call_id: None,
+                },
+            )
+            .await,
+        "append ToolCallStarted text",
+    );
+    let finished_text = ok_or_panic(
+        handle
+            .state()
+            .store
+            .append_durable_event(
+                &thread_id,
+                Some(&turn.id),
+                DurableEvent::ToolCallFinished {
+                    thread_id: thread_id.clone(),
+                    turn_id: turn.id.clone(),
+                    call_id: "call-spilled-text".to_string(),
+                    status: "completed".to_string(),
+                    output: Some(big_output.clone()),
+                    raw_output: None,
+                },
+            )
+            .await,
+        "append ToolCallFinished text",
+    );
+    assert!(matches!(
+        finished_text.event,
+        DurableEvent::ToolCallFinished { output: Some(ref s), .. } if s.contains("full output in blob ")
+    ));
+
+    let resolved_text = call_ok(
+        &mut ws,
+        "thread.tool_output",
+        json!({ "threadId": thread_id, "callId": "call-spilled-text" }),
+    )
+    .await;
+    assert_eq!(resolved_text.get("found"), Some(&json!(true)));
+    assert_eq!(resolved_text.get("truncated"), Some(&json!(false)));
+    assert_eq!(
+        resolved_text.get("output").and_then(Value::as_str),
+        Some(big_output.as_str())
+    );
+
+    let big_raw_payload = "R".repeat(80 * 1024);
+    ok_or_panic(
+        handle
+            .state()
+            .store
+            .append_durable_event(
+                &thread_id,
+                Some(&turn.id),
+                DurableEvent::ToolCallFinished {
+                    thread_id: thread_id.clone(),
+                    turn_id: turn.id.clone(),
+                    call_id: "call-spilled-raw".to_string(),
+                    status: "completed".to_string(),
+                    output: None,
+                    raw_output: Some(json!({ "payload": big_raw_payload })),
+                },
+            )
+            .await,
+        "append ToolCallFinished raw",
+    );
+    let resolved_raw = call_ok(
+        &mut ws,
+        "thread.tool_output",
+        json!({ "threadId": thread_id, "callId": "call-spilled-raw" }),
+    )
+    .await;
+    assert_eq!(resolved_raw.get("found"), Some(&json!(true)));
+    assert_eq!(resolved_raw.get("truncated"), Some(&json!(false)));
+    assert_eq!(
+        resolved_raw
+            .pointer("/rawOutput/payload")
+            .and_then(Value::as_str),
+        Some(big_raw_payload.as_str())
+    );
+
+    let missing = call_ok(
+        &mut ws,
+        "thread.tool_output",
+        json!({ "threadId": thread_id, "callId": "does-not-exist" }),
+    )
+    .await;
+    assert_eq!(missing.get("found"), Some(&json!(false)));
+
+    ok_or_panic(
+        handle
+            .state()
+            .store
+            .append_durable_event(
+                &thread_id,
+                Some(&turn.id),
+                DurableEvent::ContextUsage {
+                    thread_id: thread_id.clone(),
+                    turn_id: turn.id.clone(),
+                    used: 12_345,
+                    size: 200_000,
+                    cost_usd: Some(0.0125),
+                },
+            )
+            .await,
+        "append ContextUsage",
+    );
+    let got = call_ok(&mut ws, "thread.get", json!({ "threadId": thread_id })).await;
+    assert_eq!(
+        got.pointer("/turns/0/contextUsedTokens")
+            .and_then(Value::as_i64),
+        Some(12_345)
+    );
+    assert_eq!(
+        got.pointer("/turns/0/contextWindowTokens")
+            .and_then(Value::as_i64),
+        Some(200_000)
+    );
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn install_latest_and_agent_env_settings_rpcs() {
+    let (_data_dir, _proj_dir, handle) = start_daemon().await;
+    let mut ws = connect(&handle).await;
+
+    // Native Claude Code has no managed install, so this answers without any network use.
+    let latest = call_ok(
+        &mut ws,
+        "agent.install.latest",
+        json!({ "agentId": "claude-code" }),
+    )
+    .await;
+    assert_eq!(
+        latest,
+        json!({ "agentId": "claude-code", "latestVersion": null })
+    );
+
+    let mut settings = some_or_panic(
+        call_ok(&mut ws, "system.settings_get", Value::Null)
+            .await
+            .get("settings")
+            .cloned(),
+        "settings",
+    );
+    let env = some_or_panic(settings.pointer_mut("/acpAgents/0/env"), "agent env");
+    *env = json!([{ "name": "BAD NAME", "value": "x" }]);
+    match call(
+        &mut ws,
+        "system.settings_set",
+        json!({ "settings": settings }),
+    )
+    .await
+    {
+        Err((code, _)) => assert_eq!(code, "invalid_params"),
+        Ok(saved) => panic!("expected invalid_params, got {saved}"),
+    }
+}

@@ -35,21 +35,33 @@ describe("ProviderSettingsForm helpers", () => {
   });
 
   it("preserves unknown config keys while omitting empty configurable fields", () => {
-    const opencode = providerClients.get(ProviderDriverKind.make("opencode"));
-    expect(opencode).toBeDefined();
+    const claude = providerClients.get(ProviderDriverKind.make("claudeAgent"));
+    expect(claude).toBeDefined();
 
-    const serverUrl = deriveProviderSettingsFields(opencode!).find(
-      (field) => field.key === "serverUrl",
+    const homePath = deriveProviderSettingsFields(claude!).find(
+      (field) => field.key === "homePath",
     );
-    expect(serverUrl).toBeDefined();
+    expect(homePath).toBeDefined();
 
     const next = nextProviderConfigWithFieldValue(
-      { forkOwned: 1, serverUrl: "http://127.0.0.1:4096" },
-      serverUrl!,
+      { forkOwned: 1, homePath: "~/.claude-work" },
+      homePath!,
       "",
     );
 
     expect(next).toEqual({ forkOwned: 1 });
+  });
+
+  it("leaves out fields only T3 Code's server applies", () => {
+    const keysFor = (driver: string) =>
+      deriveProviderSettingsFields(providerClients.get(ProviderDriverKind.make(driver))!).map(
+        (field) => field.key,
+      );
+    expect(keysFor("codex")).not.toContain("shadowHomePath");
+    expect(keysFor("codex")).toContain("homePath");
+    expect(keysFor("claudeAgent")).not.toContain("autoCompactWindow");
+    expect(keysFor("claudeAgent")).not.toContain("idleCompaction");
+    expect(keysFor("opencode")).toEqual(["binaryPath"]);
   });
 
   it("shows Antigravity credential fields only for the sign-in methods that read them, or while set", () => {
@@ -90,7 +102,13 @@ describe("ProviderSettingsForm helpers", () => {
   it("does not store a text value its field's schema rejects", () => {
     const claude = providerClients.get(ProviderDriverKind.make("claudeAgent"));
     expect(claude).toBeDefined();
-    const autoCompactWindow = deriveProviderSettingsFields(claude!).find(
+    // KingsCode hides this field for Claude, so read it through a renamed driver to test the
+    // schema check itself.
+    const unfilteredClaude = {
+      ...claude!,
+      driverKind: ProviderDriverKind.make("claudeSchemaOnly"),
+    };
+    const autoCompactWindow = deriveProviderSettingsFields(unfilteredClaude).find(
       (field) => field.key === "autoCompactWindow",
     );
     expect(autoCompactWindow).toBeDefined();

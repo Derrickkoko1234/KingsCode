@@ -305,6 +305,8 @@ async function main() {
       KINGSCODE_TEST_ORIGINS: staticSrv.origin,
       KINGSCODE_FAKE_ACP_AGENT_BIN: fakeAgentBin,
       KINGSCODE_TEST_SEED_PROJECT: seedRepo,
+      // New threads default to Full access; this scenario exercises the approval card.
+      KINGSCODE_TEST_UI_SETTINGS: JSON.stringify({ defaultRuntimeMode: "approval-required" }),
     });
     daemonProc = daemon.child;
     const ready = daemon.ready;

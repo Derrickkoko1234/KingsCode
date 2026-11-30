@@ -236,11 +236,7 @@ function RootRouteBranch() {
         </>
       ) : (
         <FirstRunGate
-          enabled={
-            KINGSCODE_SUPPORTS.welcomeSetup &&
-            primaryEnvironmentAuthenticated &&
-            !isKingsCodeDaemonActive()
-          }
+          enabled={KINGSCODE_SUPPORTS.welcomeSetup && primaryEnvironmentAuthenticated}
           hostedStatic={authGateState.status === "hosted-static"}
         >
           {appHosts}

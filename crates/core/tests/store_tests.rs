@@ -7,9 +7,10 @@ use kingscode_core::queue::NewQueuedMessage;
 use kingscode_core::rules::{RuleVerdict, permission_subject, rule_candidate};
 use kingscode_core::{CoreDb, CoreError, CoreStore, reconcile_on_startup};
 use kingscode_protocol::{
-    AcpAgentConfig, AppSettings, ApprovalDecision, ApprovalRuleDecision, ApprovalRulesUpsertParams,
-    ApprovalStatus, CheckpointFileSummary, DurableEvent, EphemeralDelta, Project, ProjectAddParams,
-    ProviderKind, Thread, ThreadCreateParams, ThreadStatus, TurnStatus,
+    AcpAgentConfig, AcpAgentEnvVar, AppSettings, ApprovalDecision, ApprovalRuleDecision,
+    ApprovalRulesUpsertParams, ApprovalStatus, CheckpointFileSummary, DurableEvent, EphemeralDelta,
+    InteractionMode, Project, ProjectAddParams, ProviderKind, RuntimeMode, Thread,
+    ThreadCreateParams, ThreadStatus, TurnStatus,
 };
 
 fn ok_or_panic<T, E: Debug>(res: Result<T, E>, ctx: &str) -> T {
@@ -64,6 +65,8 @@ async fn durable_events_keep_monotonic_seq_and_after_seq_replay() {
                     provider_agent_id: None,
                     model: None,
                     workspace_mode: None,
+                    runtime_mode: None,
+                    interaction_mode: None,
                     branch: None,
                     base_ref: None,
                     worktree_path: None,
@@ -178,6 +181,8 @@ async fn idempotent_approval_and_startup_reconciliation() {
                     provider_agent_id: None,
                     model: None,
                     workspace_mode: None,
+                    runtime_mode: None,
+                    interaction_mode: None,
                     branch: None,
                     base_ref: None,
                     worktree_path: None,
@@ -296,6 +301,8 @@ async fn thread_records_follow_the_latest_turn() {
                     provider_agent_id: None,
                     model: None,
                     workspace_mode: None,
+                    runtime_mode: None,
+                    interaction_mode: None,
                     branch: None,
                     base_ref: None,
                     worktree_path: None,
@@ -384,6 +391,54 @@ async fn ui_settings_blob_round_trips_and_overwrites() {
 }
 
 #[tokio::test]
+async fn set_settings_rejects_invalid_agent_env() {
+    let data_dir = ok_or_panic(tempfile::tempdir(), "tempdir");
+    let db = ok_or_panic(CoreDb::open(data_dir.path()).await, "CoreDb::open");
+    let store = CoreStore::new(db.clone());
+    let var = |name: &str, value: &str| AcpAgentEnvVar {
+        name: name.to_string(),
+        value: value.to_string(),
+    };
+    let with_env = |env: Vec<AcpAgentEnvVar>| {
+        let mut settings = AppSettings::default();
+        for agent in &mut settings.acp_agents {
+            agent.env = env.clone();
+        }
+        settings
+    };
+
+    let too_many = (0..65).map(|n| var(&format!("V{n}"), "")).collect();
+    let rejected = [
+        vec![var("", "x")],
+        vec![var("1ST", "x")],
+        vec![var("HAS-DASH", "x")],
+        vec![var("KEY=value", "x")],
+        vec![var(&"N".repeat(129), "x")],
+        vec![var("TWICE", "a"), var("TWICE", "b")],
+        vec![var("BIG", &"v".repeat(32 * 1024 + 1))],
+        vec![var("NUL", "a\0b")],
+        too_many,
+    ];
+    for env in rejected {
+        let outcome = store.set_settings(&with_env(env)).await;
+        assert!(
+            matches!(outcome, Err(CoreError::InvalidInput(_))),
+            "expected InvalidInput, got {outcome:?}"
+        );
+    }
+
+    let valid = with_env(vec![
+        var("_UNDER", ""),
+        var(&"N".repeat(128), &"v".repeat(32 * 1024)),
+    ]);
+    ok_or_panic(store.set_settings(&valid).await, "set_settings");
+    let loaded = ok_or_panic(store.get_settings().await, "get_settings");
+    assert_eq!(loaded, valid);
+
+    db.close().await;
+}
+
+#[tokio::test]
 async fn saved_settings_gain_missing_default_agents() {
     let data_dir = ok_or_panic(tempfile::tempdir(), "tempdir");
     let db = ok_or_panic(CoreDb::open(data_dir.path()).await, "CoreDb::open");
@@ -466,6 +521,8 @@ async fn update_thread_model_selection_updates_model_and_clears_session_on_agent
                     provider_agent_id: None,
                     model: Some("default".to_string()),
                     workspace_mode: None,
+                    runtime_mode: None,
+                    interaction_mode: None,
                     branch: None,
                     base_ref: None,
                     worktree_path: None,
@@ -536,6 +593,8 @@ async fn blob_atomic_store_range_read_bind_and_delete() {
                     provider_agent_id: None,
                     model: None,
                     workspace_mode: None,
+                    runtime_mode: None,
+                    interaction_mode: None,
                     branch: None,
                     base_ref: None,
                     worktree_path: None,
@@ -585,10 +644,27 @@ async fn blob_atomic_store_range_read_bind_and_delete() {
     let bound_path = ok_or_panic(store.blob_abs_path(&bound), "bound_path");
     assert!(bound_path.exists());
 
-    let deleted = ok_or_panic(store.delete_blob("upload_1").await, "delete_blob");
+    // A bound blob belongs to its message, so releasing the composer upload must not delete it.
+    let deleted = ok_or_panic(
+        store.delete_unbound_blob("upload_1").await,
+        "delete_unbound_blob bound",
+    );
+    assert!(!deleted);
+    assert!(bound_path.exists());
+    assert!(store.get_blob("upload_1").await.is_ok());
+
+    ok_or_panic(
+        store
+            .store_blob_with_id("upload_2", None, "attachment", "text/plain", payload)
+            .await,
+        "store_blob_with_id upload_2",
+    );
+    let deleted = ok_or_panic(
+        store.delete_unbound_blob("upload_2").await,
+        "delete_unbound_blob pending",
+    );
     assert!(deleted);
-    assert!(!bound_path.exists());
-    assert!(store.get_blob("upload_1").await.is_err());
+    assert!(store.get_blob("upload_2").await.is_err());
 
     db.close().await;
 }
@@ -622,6 +698,8 @@ async fn append_durable_event_spills_large_tool_payloads_to_blobs() {
                     provider_agent_id: None,
                     model: None,
                     workspace_mode: None,
+                    runtime_mode: None,
+                    interaction_mode: None,
                     branch: None,
                     base_ref: None,
                     worktree_path: None,
@@ -648,6 +726,7 @@ async fn append_durable_event_spills_large_tool_payloads_to_blobs() {
                     title: "Read".to_string(),
                     tool_kind: "read".to_string(),
                     raw_input: serde_json::json!({ "data": big_input }),
+                    parent_call_id: None,
                 },
             )
             .await,
@@ -750,6 +829,8 @@ async fn delete_thread_and_remove_project_clean_up_blob_rows_and_files() {
                     provider_agent_id: None,
                     model: None,
                     workspace_mode: None,
+                    runtime_mode: None,
+                    interaction_mode: None,
                     branch: None,
                     base_ref: None,
                     worktree_path: None,
@@ -772,6 +853,8 @@ async fn delete_thread_and_remove_project_clean_up_blob_rows_and_files() {
                     provider_agent_id: None,
                     model: None,
                     workspace_mode: None,
+                    runtime_mode: None,
+                    interaction_mode: None,
                     branch: None,
                     base_ref: None,
                     worktree_path: None,
@@ -925,6 +1008,8 @@ async fn allow_project_stores_a_rule_scoped_to_project_and_agent() {
                         provider_agent_id: Some(agent.to_string()),
                         model: None,
                         workspace_mode: None,
+                        runtime_mode: None,
+                        interaction_mode: None,
                         branch: None,
                         base_ref: None,
                         worktree_path: None,
@@ -1033,6 +1118,8 @@ async fn queue_keeps_order_through_front_inserts_moves_edits_and_removals() {
                     provider_agent_id: None,
                     model: None,
                     workspace_mode: None,
+                    runtime_mode: None,
+                    interaction_mode: None,
                     branch: None,
                     base_ref: None,
                     worktree_path: None,
@@ -1162,6 +1249,8 @@ async fn new_thread(store: &CoreStore, project_id: &str, agent_id: Option<&str>)
                     provider_agent_id: agent_id.map(str::to_string),
                     model: None,
                     workspace_mode: None,
+                    runtime_mode: None,
+                    interaction_mode: None,
                     branch: None,
                     base_ref: None,
                     worktree_path: None,
@@ -1501,6 +1590,7 @@ async fn create_thread_picks_native_claude_code_provider() {
         default_model: None,
         enabled: true,
         provider: ProviderKind::ClaudeCode,
+        env: Vec::new(),
     });
     ok_or_panic(store.set_settings(&settings).await, "set_settings");
     let custom = new_thread(&store, &project.id, Some("claude-work")).await;
@@ -1713,6 +1803,8 @@ async fn search_thread_messages_matches_snippets_filters_and_short_queries() {
                     provider_agent_id: None,
                     model: None,
                     workspace_mode: None,
+                    runtime_mode: None,
+                    interaction_mode: None,
                     branch: None,
                     base_ref: None,
                     worktree_path: None,
@@ -1735,6 +1827,8 @@ async fn search_thread_messages_matches_snippets_filters_and_short_queries() {
                     provider_agent_id: None,
                     model: None,
                     workspace_mode: None,
+                    runtime_mode: None,
+                    interaction_mode: None,
                     branch: None,
                     base_ref: None,
                     worktree_path: None,
@@ -1757,6 +1851,8 @@ async fn search_thread_messages_matches_snippets_filters_and_short_queries() {
                     provider_agent_id: None,
                     model: None,
                     workspace_mode: None,
+                    runtime_mode: None,
+                    interaction_mode: None,
                     branch: None,
                     base_ref: None,
                     worktree_path: None,
@@ -2016,5 +2112,764 @@ async fn ensure_scratch_project_creates_dir_and_is_idempotent() {
     let projects = ok_or_panic(store.list_projects().await, "list_projects");
     assert_eq!(projects.len(), 1);
 
+    db.close().await;
+}
+
+#[tokio::test]
+async fn thread_runtime_mode_persists_through_create_set_and_reads() {
+    let data_dir = ok_or_panic(tempfile::tempdir(), "tempdir");
+    let proj_dir = ok_or_panic(tempfile::tempdir(), "proj tempdir");
+    let db = ok_or_panic(CoreDb::open(data_dir.path()).await, "CoreDb::open");
+    let store = CoreStore::new(db.clone());
+    let project = ok_or_panic(
+        store
+            .add_project(ProjectAddParams {
+                id: None,
+                root_path: proj_dir.path().to_string_lossy().into_owned(),
+                name: Some("RuntimeModeRepo".to_string()),
+                setup_script: None,
+            })
+            .await,
+        "add_project",
+    );
+
+    let default_thread = ok_or_panic(
+        store
+            .create_thread(
+                ThreadCreateParams {
+                    id: None,
+                    project_id: project.id.clone(),
+                    title: Some("Default mode".to_string()),
+                    provider: None,
+                    provider_agent_id: None,
+                    model: None,
+                    workspace_mode: None,
+                    runtime_mode: None,
+                    interaction_mode: None,
+                    branch: None,
+                    base_ref: None,
+                    worktree_path: None,
+                    start_from_origin: None,
+                    initial_message: None,
+                },
+                "opencode",
+            )
+            .await,
+        "create default thread",
+    );
+    assert_eq!(default_thread.runtime_mode, RuntimeMode::ApprovalRequired);
+
+    let full_thread = ok_or_panic(
+        store
+            .create_thread(
+                ThreadCreateParams {
+                    id: None,
+                    project_id: project.id.clone(),
+                    title: Some("Full mode".to_string()),
+                    provider: None,
+                    provider_agent_id: None,
+                    model: None,
+                    workspace_mode: None,
+                    runtime_mode: Some(RuntimeMode::FullAccess),
+                    interaction_mode: None,
+                    branch: None,
+                    base_ref: None,
+                    worktree_path: None,
+                    start_from_origin: None,
+                    initial_message: None,
+                },
+                "opencode",
+            )
+            .await,
+        "create full thread",
+    );
+    assert_eq!(full_thread.runtime_mode, RuntimeMode::FullAccess);
+
+    let mut global_rx = store.subscribe_global_threads();
+    let updated = ok_or_panic(
+        store
+            .set_thread_runtime_mode(&default_thread.id, RuntimeMode::AutoAcceptEdits)
+            .await,
+        "set_thread_runtime_mode",
+    );
+    assert_eq!(updated.runtime_mode, RuntimeMode::AutoAcceptEdits);
+
+    let fetched = ok_or_panic(store.get_thread(&default_thread.id).await, "get_thread");
+    assert_eq!(fetched.runtime_mode, RuntimeMode::AutoAcceptEdits);
+
+    let listed = ok_or_panic(
+        store.list_threads(Some(&project.id), false).await,
+        "list_threads",
+    );
+    let listed_default = listed.iter().find(|t| t.id == default_thread.id);
+    assert_eq!(
+        listed_default.map(|t| t.runtime_mode),
+        Some(RuntimeMode::AutoAcceptEdits)
+    );
+
+    let mut saw_update = false;
+    while let Ok(item) = global_rx.try_recv() {
+        if let DurableEvent::ThreadUpdated { thread } = item.event
+            && thread.id == default_thread.id
+        {
+            assert_eq!(thread.runtime_mode, RuntimeMode::AutoAcceptEdits);
+            saw_update = true;
+        }
+    }
+    assert!(saw_update, "expected ThreadUpdated event on global bus");
+
+    db.close().await;
+}
+
+#[tokio::test]
+async fn thread_interaction_mode_persists_through_create_set_and_reads() {
+    let data_dir = ok_or_panic(tempfile::tempdir(), "tempdir");
+    let proj_dir = ok_or_panic(tempfile::tempdir(), "proj tempdir");
+    let db = ok_or_panic(CoreDb::open(data_dir.path()).await, "CoreDb::open");
+    let store = CoreStore::new(db.clone());
+    let project = ok_or_panic(
+        store
+            .add_project(ProjectAddParams {
+                id: None,
+                root_path: proj_dir.path().to_string_lossy().into_owned(),
+                name: Some("InteractionModeRepo".to_string()),
+                setup_script: None,
+            })
+            .await,
+        "add_project",
+    );
+
+    let default_thread = ok_or_panic(
+        store
+            .create_thread(
+                ThreadCreateParams {
+                    id: None,
+                    project_id: project.id.clone(),
+                    title: Some("Default mode".to_string()),
+                    provider: None,
+                    provider_agent_id: None,
+                    model: None,
+                    workspace_mode: None,
+                    runtime_mode: None,
+                    interaction_mode: None,
+                    branch: None,
+                    base_ref: None,
+                    worktree_path: None,
+                    start_from_origin: None,
+                    initial_message: None,
+                },
+                "opencode",
+            )
+            .await,
+        "create default thread",
+    );
+    assert_eq!(default_thread.interaction_mode, InteractionMode::Default);
+
+    let plan_thread = ok_or_panic(
+        store
+            .create_thread(
+                ThreadCreateParams {
+                    id: None,
+                    project_id: project.id.clone(),
+                    title: Some("Plan mode".to_string()),
+                    provider: None,
+                    provider_agent_id: None,
+                    model: None,
+                    workspace_mode: None,
+                    runtime_mode: None,
+                    interaction_mode: Some(InteractionMode::Plan),
+                    branch: None,
+                    base_ref: None,
+                    worktree_path: None,
+                    start_from_origin: None,
+                    initial_message: None,
+                },
+                "opencode",
+            )
+            .await,
+        "create plan thread",
+    );
+    assert_eq!(plan_thread.interaction_mode, InteractionMode::Plan);
+
+    let mut global_rx = store.subscribe_global_threads();
+    let updated = ok_or_panic(
+        store
+            .set_thread_interaction_mode(&default_thread.id, InteractionMode::Plan)
+            .await,
+        "set_thread_interaction_mode",
+    );
+    assert_eq!(updated.interaction_mode, InteractionMode::Plan);
+
+    let fetched = ok_or_panic(store.get_thread(&default_thread.id).await, "get_thread");
+    assert_eq!(fetched.interaction_mode, InteractionMode::Plan);
+
+    let listed = ok_or_panic(
+        store.list_threads(Some(&project.id), false).await,
+        "list_threads",
+    );
+    let listed_default = listed.iter().find(|t| t.id == default_thread.id);
+    assert_eq!(
+        listed_default.map(|t| t.interaction_mode),
+        Some(InteractionMode::Plan)
+    );
+
+    let mut saw_update = false;
+    while let Ok(item) = global_rx.try_recv() {
+        if let DurableEvent::ThreadUpdated { thread } = item.event
+            && thread.id == default_thread.id
+        {
+            assert_eq!(thread.interaction_mode, InteractionMode::Plan);
+            saw_update = true;
+        }
+    }
+    assert!(saw_update, "expected ThreadUpdated event on global bus");
+
+    db.close().await;
+}
+
+#[tokio::test]
+async fn evaluate_approval_rules_enforces_runtime_mode_precedence() {
+    let data_dir = ok_or_panic(tempfile::tempdir(), "tempdir");
+    let main_repo = ok_or_panic(tempfile::tempdir(), "main repo tempdir");
+    let proj_dir = ok_or_panic(tempfile::tempdir(), "proj tempdir");
+    let outside_dir = ok_or_panic(tempfile::tempdir(), "outside tempdir");
+    let root = proj_dir.path();
+    let linked_gitdir = main_repo.path().join(".git/worktrees/wt");
+    ok_or_panic(std::fs::create_dir_all(&linked_gitdir), "mkdir gitdir");
+    ok_or_panic(
+        std::fs::write(
+            root.join(".git"),
+            format!("gitdir: {}\n", linked_gitdir.display()),
+        ),
+        "write .git file",
+    );
+    ok_or_panic(std::fs::create_dir_all(root.join("src")), "mkdir src");
+    ok_or_panic(std::fs::write(root.join("src/lib.rs"), ""), "write lib.rs");
+
+    let db = ok_or_panic(CoreDb::open(data_dir.path()).await, "CoreDb::open");
+    let store = CoreStore::new(db.clone());
+    let project = ok_or_panic(
+        store
+            .add_project(ProjectAddParams {
+                id: None,
+                root_path: root.to_string_lossy().into_owned(),
+                name: Some("PrecedenceRepo".to_string()),
+                setup_script: None,
+            })
+            .await,
+        "add_project",
+    );
+    let thread = ok_or_panic(
+        store
+            .create_thread(
+                ThreadCreateParams {
+                    id: None,
+                    project_id: project.id.clone(),
+                    title: Some("Precedence".to_string()),
+                    provider: None,
+                    provider_agent_id: Some("opencode".to_string()),
+                    model: None,
+                    workspace_mode: None,
+                    runtime_mode: Some(RuntimeMode::ApprovalRequired),
+                    interaction_mode: None,
+                    branch: None,
+                    base_ref: None,
+                    worktree_path: None,
+                    start_from_origin: None,
+                    initial_message: None,
+                },
+                "opencode",
+            )
+            .await,
+        "create_thread",
+    );
+
+    // Explicit rules: deny `rm -rf` and deny editing `src/secret.rs`, allow `cargo test`.
+    for (tool_kind, pattern, decision) in [
+        ("execute", "rm -rf", ApprovalRuleDecision::Deny),
+        ("edit", "src/secret.rs", ApprovalRuleDecision::Deny),
+        ("execute", "cargo test", ApprovalRuleDecision::Allow),
+    ] {
+        ok_or_panic(
+            store
+                .upsert_approval_rule(&ApprovalRulesUpsertParams {
+                    project_id: Some(project.id.clone()),
+                    provider_agent_id: "opencode".to_string(),
+                    tool_kind: tool_kind.to_string(),
+                    pattern: pattern.to_string(),
+                    decision,
+                })
+                .await,
+            "upsert rule",
+        );
+    }
+
+    let compound_cmd = permission_subject(
+        &serde_json::json!({ "toolCall": { "kind": "execute", "rawInput": { "command": "echo hi && uname" } } }),
+        root,
+    );
+    let plain_allowed_cmd = permission_subject(
+        &serde_json::json!({ "toolCall": { "kind": "execute", "rawInput": { "command": "cargo test --all" } } }),
+        root,
+    );
+    let plain_other_cmd = permission_subject(
+        &serde_json::json!({ "toolCall": { "kind": "execute", "rawInput": { "command": "ls -la" } } }),
+        root,
+    );
+    let denied_cmd = permission_subject(
+        &serde_json::json!({ "toolCall": { "kind": "execute", "rawInput": { "command": "rm -rf /tmp/x" } } }),
+        root,
+    );
+    let workspace_edit = permission_subject(
+        &serde_json::json!({ "toolCall": { "kind": "edit", "rawInput": { "file_path": "src/lib.rs" } } }),
+        root,
+    );
+    let workspace_move = permission_subject(
+        &serde_json::json!({ "toolCall": { "kind": "move", "locations": [{ "path": "src/lib.rs" }, { "path": "src/new.rs" }] } }),
+        root,
+    );
+    let denied_edit = permission_subject(
+        &serde_json::json!({ "toolCall": { "kind": "edit", "rawInput": { "file_path": "src/secret.rs" } } }),
+        root,
+    );
+    let outside_edit = permission_subject(
+        &serde_json::json!({
+            "toolCall": {
+                "kind": "edit",
+                "rawInput": { "file_path": outside_dir.path().join("ext.txt").to_string_lossy() }
+            }
+        }),
+        root,
+    );
+    let git_edit = permission_subject(
+        &serde_json::json!({ "toolCall": { "kind": "edit", "rawInput": { "file_path": ".git/config" } } }),
+        root,
+    );
+    let linked_git_edit = permission_subject(
+        &serde_json::json!({
+            "toolCall": {
+                "kind": "edit",
+                "rawInput": { "file_path": linked_gitdir.join("config").to_string_lossy() }
+            }
+        }),
+        root,
+    );
+    let read_outside = permission_subject(
+        &serde_json::json!({ "toolCall": { "kind": "read", "rawInput": { "file_path": "/etc/hosts" } } }),
+        root,
+    );
+
+    // 1. approval-required: unchanged behavior.
+    assert_eq!(
+        ok_or_panic(
+            store
+                .evaluate_approval_rules(&thread.id, &plain_allowed_cmd)
+                .await,
+            "eval"
+        ),
+        RuleVerdict::Allow
+    );
+    assert_eq!(
+        ok_or_panic(
+            store
+                .evaluate_approval_rules(&thread.id, &workspace_edit)
+                .await,
+            "eval"
+        ),
+        RuleVerdict::Ask
+    );
+    assert_eq!(
+        ok_or_panic(
+            store
+                .evaluate_approval_rules(&thread.id, &compound_cmd)
+                .await,
+            "eval"
+        ),
+        RuleVerdict::Ask
+    );
+
+    // 2. auto-accept-edits: allows read/search/think and in-workspace edit/delete/move;
+    //    asks for execute (unless rule) and outside-workspace edit; deny and .git still hold.
+    ok_or_panic(
+        store
+            .set_thread_runtime_mode(&thread.id, RuntimeMode::AutoAcceptEdits)
+            .await,
+        "set auto-accept-edits",
+    );
+    assert_eq!(
+        ok_or_panic(
+            store
+                .evaluate_approval_rules(&thread.id, &workspace_edit)
+                .await,
+            "eval"
+        ),
+        RuleVerdict::Allow
+    );
+    assert_eq!(
+        ok_or_panic(
+            store
+                .evaluate_approval_rules(&thread.id, &workspace_move)
+                .await,
+            "eval"
+        ),
+        RuleVerdict::Allow
+    );
+    assert_eq!(
+        ok_or_panic(
+            store
+                .evaluate_approval_rules(&thread.id, &read_outside)
+                .await,
+            "eval"
+        ),
+        RuleVerdict::Allow
+    );
+    assert_eq!(
+        ok_or_panic(
+            store
+                .evaluate_approval_rules(&thread.id, &plain_other_cmd)
+                .await,
+            "eval"
+        ),
+        RuleVerdict::Ask
+    );
+    assert_eq!(
+        ok_or_panic(
+            store
+                .evaluate_approval_rules(&thread.id, &outside_edit)
+                .await,
+            "eval"
+        ),
+        RuleVerdict::Ask
+    );
+    assert_eq!(
+        ok_or_panic(
+            store
+                .evaluate_approval_rules(&thread.id, &denied_edit)
+                .await,
+            "eval"
+        ),
+        RuleVerdict::Deny
+    );
+    assert_eq!(
+        ok_or_panic(
+            store.evaluate_approval_rules(&thread.id, &git_edit).await,
+            "eval"
+        ),
+        RuleVerdict::Ask
+    );
+
+    // 3. auto and full-access: allow compound commands and outside paths,
+    //    while explicit deny still denies and .git / linked gitdir still ask.
+    for mode in [RuntimeMode::Auto, RuntimeMode::FullAccess] {
+        ok_or_panic(
+            store.set_thread_runtime_mode(&thread.id, mode).await,
+            "set mode",
+        );
+        assert_eq!(
+            ok_or_panic(
+                store
+                    .evaluate_approval_rules(&thread.id, &compound_cmd)
+                    .await,
+                "eval compound"
+            ),
+            RuleVerdict::Allow,
+            "{mode:?}"
+        );
+        assert_eq!(
+            ok_or_panic(
+                store
+                    .evaluate_approval_rules(&thread.id, &outside_edit)
+                    .await,
+                "eval outside"
+            ),
+            RuleVerdict::Allow,
+            "{mode:?}"
+        );
+        assert_eq!(
+            ok_or_panic(
+                store.evaluate_approval_rules(&thread.id, &denied_cmd).await,
+                "eval denied cmd"
+            ),
+            RuleVerdict::Deny,
+            "{mode:?}"
+        );
+        assert_eq!(
+            ok_or_panic(
+                store
+                    .evaluate_approval_rules(&thread.id, &denied_edit)
+                    .await,
+                "eval denied edit"
+            ),
+            RuleVerdict::Deny,
+            "{mode:?}"
+        );
+        assert_eq!(
+            ok_or_panic(
+                store.evaluate_approval_rules(&thread.id, &git_edit).await,
+                "eval git"
+            ),
+            RuleVerdict::Ask,
+            "{mode:?}"
+        );
+        assert_eq!(
+            ok_or_panic(
+                store
+                    .evaluate_approval_rules(&thread.id, &linked_git_edit)
+                    .await,
+                "eval linked git"
+            ),
+            RuleVerdict::Ask,
+            "{mode:?}"
+        );
+    }
+
+    db.close().await;
+}
+
+#[tokio::test]
+async fn fork_thread_copies_history_through_a_turn_with_its_blobs() {
+    let data_dir = ok_or_panic(tempfile::tempdir(), "tempdir");
+    let proj_dir = ok_or_panic(tempfile::tempdir(), "proj tempdir");
+    let db = ok_or_panic(CoreDb::open(data_dir.path()).await, "CoreDb::open");
+    let store = CoreStore::new(db.clone());
+    let project = ok_or_panic(
+        store
+            .add_project(ProjectAddParams {
+                id: None,
+                root_path: proj_dir.path().to_string_lossy().into_owned(),
+                name: None,
+                setup_script: None,
+            })
+            .await,
+        "add_project",
+    );
+    let source = ok_or_panic(
+        store
+            .create_thread(
+                ThreadCreateParams {
+                    id: None,
+                    project_id: project.id.clone(),
+                    title: Some("Original".to_string()),
+                    provider: None,
+                    provider_agent_id: None,
+                    model: Some("opus".to_string()),
+                    workspace_mode: None,
+                    runtime_mode: Some(RuntimeMode::FullAccess),
+                    interaction_mode: None,
+                    branch: None,
+                    base_ref: None,
+                    worktree_path: None,
+                    start_from_origin: None,
+                    initial_message: None,
+                },
+                "opencode",
+            )
+            .await,
+        "create_thread",
+    );
+
+    // Two finished turns; the first one has a tool output large enough to spill to a blob.
+    let mut turn_ids = Vec::new();
+    for (index, prompt) in ["first question", "second question"].iter().enumerate() {
+        let turn = ok_or_panic(store.create_turn(&source.id).await, "create_turn");
+        let events = vec![
+            DurableEvent::UserMessage {
+                thread_id: source.id.clone(),
+                turn_id: turn.id.clone(),
+                message_id: format!("user-{index}"),
+                text: (*prompt).to_string(),
+                attachments: Vec::new(),
+                context_json: None,
+            },
+            DurableEvent::ToolCallFinished {
+                thread_id: source.id.clone(),
+                turn_id: turn.id.clone(),
+                call_id: format!("call-{index}"),
+                status: "completed".to_string(),
+                output: Some("x".repeat(70 * 1024)),
+                raw_output: None,
+            },
+            DurableEvent::MessageCompleted {
+                thread_id: source.id.clone(),
+                turn_id: turn.id.clone(),
+                message_id: format!("assistant-{index}"),
+                content_index: 0,
+                text: format!("answer {index}"),
+            },
+            DurableEvent::PermissionRequested {
+                thread_id: source.id.clone(),
+                turn_id: Some(turn.id.clone()),
+                approval_id: format!("approval-{index}"),
+                tool_name: "execute".to_string(),
+                summary: "run".to_string(),
+                payload: serde_json::json!({}),
+                rule_candidate: None,
+            },
+        ];
+        for event in events {
+            ok_or_panic(
+                store
+                    .append_durable_event(&source.id, Some(&turn.id), event)
+                    .await,
+                "append",
+            );
+        }
+        ok_or_panic(
+            store
+                .finish_turn(&turn.id, TurnStatus::Completed, None, None, None)
+                .await,
+            "finish_turn",
+        );
+        turn_ids.push(turn.id);
+    }
+    let Some(first_turn_id) = turn_ids.first().cloned() else {
+        panic!("expected a first turn");
+    };
+
+    let forked = ok_or_panic(
+        store
+            .fork_thread(kingscode_core::ForkThreadRequest {
+                source_thread_id: source.id.clone(),
+                target_thread_id: Some("fork-1".to_string()),
+                up_to_turn_id: Some(first_turn_id.clone()),
+                up_to_turn_index: None,
+                title: None,
+            })
+            .await,
+        "fork_thread",
+    );
+    assert_eq!(forked.thread.id, "fork-1");
+    assert_eq!(forked.thread.title, "Original (fork)");
+    assert_eq!(forked.thread.model.as_deref(), Some("opus"));
+    assert_eq!(forked.thread.runtime_mode, RuntimeMode::FullAccess);
+    assert_eq!(
+        forked.thread.forked_from_thread_id.as_deref(),
+        Some(source.id.as_str())
+    );
+    assert_eq!(
+        forked.thread.forked_from_turn_id.as_deref(),
+        Some(first_turn_id.as_str())
+    );
+    assert!(!forked.is_at_latest_turn);
+    assert_eq!(
+        forked.transcript,
+        "User: first question\n\nAssistant: answer 0"
+    );
+
+    let fork_turns = ok_or_panic(store.list_turns("fork-1").await, "fork turns");
+    assert_eq!(fork_turns.len(), 1);
+    let fork_sub = ok_or_panic(store.subscribe_thread("fork-1", 0).await, "subscribe fork");
+    let kinds: Vec<&str> = fork_sub
+        .initial
+        .events
+        .iter()
+        .map(|record| match &record.event {
+            DurableEvent::UserMessage { .. } => "user",
+            DurableEvent::ToolCallFinished { .. } => "tool",
+            DurableEvent::MessageCompleted { .. } => "assistant",
+            _ => "other",
+        })
+        .collect();
+    // The approval stays with the source; the second turn is not copied.
+    assert_eq!(kinds, vec!["user", "tool", "assistant"]);
+    for record in &fork_sub.initial.events {
+        assert_eq!(record.thread_id, "fork-1");
+    }
+
+    // The fork reads the full spilled output from its own blob, even after the source is gone.
+    ok_or_panic(store.delete_thread(&source.id).await, "delete source");
+    let output = ok_or_panic(
+        store.read_tool_output("fork-1", "call-0").await,
+        "read output",
+    );
+    assert_eq!(output.output.map(|text| text.len()), Some(70 * 1024));
+
+    db.close().await;
+}
+
+#[tokio::test]
+async fn conversation_transcript_lists_user_and_assistant_messages_in_order() {
+    let data_dir = ok_or_panic(tempfile::tempdir(), "tempdir");
+    let proj_dir = ok_or_panic(tempfile::tempdir(), "proj tempdir");
+    let db = ok_or_panic(CoreDb::open(data_dir.path()).await, "CoreDb::open");
+    let store = CoreStore::new(db.clone());
+    let project = ok_or_panic(
+        store
+            .add_project(ProjectAddParams {
+                id: None,
+                root_path: proj_dir.path().to_string_lossy().into_owned(),
+                name: None,
+                setup_script: None,
+            })
+            .await,
+        "add_project",
+    );
+    let thread = ok_or_panic(
+        store
+            .create_thread(
+                ThreadCreateParams {
+                    id: None,
+                    project_id: project.id.clone(),
+                    title: None,
+                    provider: None,
+                    provider_agent_id: None,
+                    model: None,
+                    workspace_mode: None,
+                    runtime_mode: None,
+                    interaction_mode: None,
+                    branch: None,
+                    base_ref: None,
+                    worktree_path: None,
+                    start_from_origin: None,
+                    initial_message: None,
+                },
+                "opencode",
+            )
+            .await,
+        "create_thread",
+    );
+    assert_eq!(
+        ok_or_panic(store.conversation_transcript(&thread.id).await, "empty"),
+        ""
+    );
+    let turn = ok_or_panic(store.create_turn(&thread.id).await, "create_turn");
+    for event in [
+        DurableEvent::UserMessage {
+            thread_id: thread.id.clone(),
+            turn_id: turn.id.clone(),
+            message_id: "u1".to_string(),
+            text: "Add a login page".to_string(),
+            attachments: Vec::new(),
+            context_json: None,
+        },
+        DurableEvent::ThinkingCompleted {
+            thread_id: thread.id.clone(),
+            turn_id: turn.id.clone(),
+            message_id: "a1".to_string(),
+            content_index: 0,
+            text: "private reasoning".to_string(),
+        },
+        DurableEvent::MessageCompleted {
+            thread_id: thread.id.clone(),
+            turn_id: turn.id.clone(),
+            message_id: "a1".to_string(),
+            content_index: 1,
+            text: "Added it.".to_string(),
+        },
+    ] {
+        ok_or_panic(
+            store
+                .append_durable_event(&thread.id, Some(&turn.id), event)
+                .await,
+            "append",
+        );
+    }
+    assert_eq!(
+        ok_or_panic(
+            store.conversation_transcript(&thread.id).await,
+            "transcript"
+        ),
+        "User: Add a login page\n\nAssistant: Added it."
+    );
     db.close().await;
 }

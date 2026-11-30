@@ -57,7 +57,8 @@ pub enum ServerFrame {
         topic: String,
         #[ts(type = "number")]
         seq: i64,
-        event: DurableEvent,
+        /// Boxed so the frame enum stays small; the wire format is unchanged.
+        event: Box<DurableEvent>,
     },
     Delta {
         topic: String,

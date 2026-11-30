@@ -1160,12 +1160,13 @@ function OpenCommandPaletteDialog(props: {
     }
 
     // Every remote source clones through source control support.
-    const orderedSources: ReadonlyArray<AddProjectRemoteSource> = KINGSCODE_SUPPORTS.pullRequests
-      ? [
-          "url",
-          ...sortAddProjectProviderSources(readinessBySource, offeredProvidersFor(environmentId)),
-        ]
-      : [];
+    const orderedSources: ReadonlyArray<AddProjectRemoteSource> =
+      KINGSCODE_SUPPORTS.sourceControlClone
+        ? [
+            "url",
+            ...sortAddProjectProviderSources(readinessBySource, offeredProvidersFor(environmentId)),
+          ]
+        : [];
 
     for (const source of orderedSources) {
       const label = addProjectRemoteSourceLabel(source, messages);

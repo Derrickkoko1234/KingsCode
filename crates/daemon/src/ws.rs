@@ -13,6 +13,7 @@ use axum::response::Response;
 use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
 use kingscode_agents::AgentError;
+use kingscode_agents::text_generation::thread_title_prompt;
 use kingscode_core::queue::NewQueuedMessage;
 use kingscode_core::{CoreError, ThreadBroadcastItem};
 use kingscode_protocol::{
@@ -24,21 +25,26 @@ use kingscode_protocol::{
     AttachmentCreateAssetUrlResult, AttachmentCreateUploadParams, AttachmentCreateUploadResult,
     AttachmentDeleteParams, AttachmentDeleteResult, AttachmentPersistInlineParams,
     AttachmentPersistInlineResult, AttachmentRef, BlobReadParams, BlobReadResult, ClientFrame,
-    DurableEvent, PROTOCOL_VERSION, ProjectAddParams, ProjectAddResult, ProjectEnsureScratchResult,
-    ProjectListResult, ProjectRemoveParams, ProjectRemoveResult, ProjectUpdateParams,
-    ProjectUpdateResult, ProviderKind, RpcError, ServerFrame, SystemEnvHealthParams,
-    SystemKeybindingsGetResult, SystemKeybindingsSetParams, SystemKeybindingsSetResult,
-    SystemSettingsGetResult, SystemSettingsSetParams, SystemSettingsSetResult,
+    DurableEvent, GhAuthAccount, PROTOCOL_VERSION, ProjectAddParams, ProjectAddResult,
+    ProjectCreateNewParams, ProjectCreateNewResult, ProjectEnsureScratchResult, ProjectListResult,
+    ProjectRemoveParams, ProjectRemoveResult, ProjectUpdateParams, ProjectUpdateResult,
+    ProviderKind, RpcError, ServerFrame, SystemEnvHealthParams, SystemKeybindingsGetResult,
+    SystemKeybindingsSetParams, SystemKeybindingsSetResult, SystemSettingsGetResult,
+    SystemSettingsSetParams, SystemSettingsSetResult, SystemSourceControlDiscoveryResult,
     SystemUiSettingsGetResult, SystemUiSettingsSetParams, SystemUiSettingsSetResult,
     ThreadArchiveParams, ThreadArchiveResult, ThreadCreateParams, ThreadCreateResult,
-    ThreadDeleteParams, ThreadDeleteResult, ThreadGetParams, ThreadGetResult, ThreadListParams,
-    ThreadListResult, ThreadRenameParams, ThreadRenameResult, ThreadSearchMessagesParams,
-    ThreadStatus, ThreadSubscribeParams, ThreadUnsubscribeParams, ThreadUnsubscribeResult,
-    ThreadUpdateModelParams, ThreadUpdateModelResult, ThreadsSubscribeResult, TurnInterruptParams,
-    TurnInterruptResult, TurnQueueCancelParams, TurnQueueCancelResult, TurnQueueEditParams,
-    TurnQueueReorderParams, TurnQueueResult, TurnQueueStartParams, TurnRollbackParams,
-    TurnRollbackResult, TurnSendParams, TurnSendResult, TurnStatus, UsageSummaryParams,
-    WorkspaceMode,
+    ThreadDeleteParams, ThreadDeleteResult, ThreadForkParams, ThreadForkResult,
+    ThreadGenerateTitleParams, ThreadGenerateTitleResult, ThreadGetParams, ThreadGetResult,
+    ThreadListParams, ThreadListResult, ThreadOrganizeParams, ThreadOrganizeResult,
+    ThreadRenameParams, ThreadRenameResult, ThreadSearchMessagesParams,
+    ThreadSetInteractionModeParams, ThreadSetInteractionModeResult, ThreadSetRuntimeModeParams,
+    ThreadSetRuntimeModeResult, ThreadStatus, ThreadSubscribeParams, ThreadToolOutputParams,
+    ThreadUnsubscribeParams, ThreadUnsubscribeResult, ThreadUpdateModelParams,
+    ThreadUpdateModelResult, ThreadsSubscribeResult, TurnForceStopParams, TurnForceStopResult,
+    TurnInterruptParams, TurnInterruptResult, TurnQueueCancelParams, TurnQueueCancelResult,
+    TurnQueueEditParams, TurnQueueReorderParams, TurnQueueResult, TurnQueueStartParams,
+    TurnRollbackParams, TurnRollbackResult, TurnSendParams, TurnSendResult, TurnStatus,
+    UsageSummaryParams, UserInputRespondParams, UserInputRespondResult, WorkspaceMode,
 };
 use kingscode_usage::{UsageDirectories, UsageError};
 use serde::Serialize;
@@ -93,6 +99,34 @@ pub(crate) fn map_core_error(err: CoreError) -> RpcError {
     RpcError {
         code: code.to_string(),
         message: err.to_string(),
+    }
+}
+
+/// After a thread switches to another agent: stops the previous agent's live session so the
+/// next turn starts the new one, and hands the new agent the conversation so far with that
+/// turn (agents cannot read each other's sessions).
+async fn hand_thread_to_new_agent(
+    state: &Arc<DaemonState>,
+    thread: &kingscode_protocol::Thread,
+) -> Result<(), RpcError> {
+    state.agent_manager.evict_session(&thread.id).await;
+    let transcript = match state.store.conversation_transcript(&thread.id).await {
+        Ok(text) => text,
+        Err(err) => return Err(map_core_error(err)),
+    };
+    if transcript.is_empty() {
+        return Ok(());
+    }
+    let note = format!(
+        "This conversation was moved to you from another coding agent. The conversation so far was:\n\n{transcript}\n\nContinue from there."
+    );
+    match state
+        .store
+        .set_thread_rollback_state(&thread.id, Some(&note), false)
+        .await
+    {
+        Ok(()) => Ok(()),
+        Err(err) => Err(map_core_error(err)),
     }
 }
 
@@ -190,6 +224,11 @@ fn runs_in_background(method: &str) -> bool {
             | "agent.logout"
             | "agent.install.cancel"
             | "agent.install.remove"
+            // Fetches the agent registry.
+            | "agent.install.latest"
+            | "thread.generate_title"
+            // Writing a commit message or PR description and talking to GitHub can take a while.
+            | "git.run_stacked_action"
     )
 }
 
@@ -212,7 +251,7 @@ fn spawn_thread_forwarder(
                         .send(WsOutbound::text(ServerFrame::Event {
                             topic: topic.clone(),
                             seq: record.seq,
-                            event: record.event,
+                            event: Box::new(record.event),
                         }))
                         .await
                         .is_err()
@@ -266,7 +305,7 @@ fn spawn_global_forwarder(
                         .send(WsOutbound::text(ServerFrame::Event {
                             topic: "threads".to_string(),
                             seq: item.seq,
-                            event: item.event,
+                            event: Box::new(item.event),
                         }))
                         .await
                         .is_err()
@@ -292,6 +331,7 @@ pub(crate) struct ConnectionSubscriptions {
     pub(crate) global_task: Option<JoinHandle<()>>,
     pub(crate) git_tasks: HashMap<String, (String, JoinHandle<()>)>,
     pub(crate) setup_tasks: HashMap<String, JoinHandle<()>>,
+    pub(crate) clone_task: Option<JoinHandle<()>>,
     pub(crate) pty_subs: HashMap<(String, u64), PtySubHandles>,
     pub(crate) pty_metadata_task: Option<JoinHandle<()>>,
 }
@@ -303,6 +343,7 @@ impl ConnectionSubscriptions {
             global_task: None,
             git_tasks: HashMap::new(),
             setup_tasks: HashMap::new(),
+            clone_task: None,
             pty_subs: HashMap::new(),
             pty_metadata_task: None,
         }
@@ -320,6 +361,9 @@ impl ConnectionSubscriptions {
             state.workspace_watcher.unwatch(&watch_key);
         }
         for (_, handle) in self.setup_tasks.drain() {
+            handle.abort();
+        }
+        if let Some(handle) = self.clone_task.take() {
             handle.abort();
         }
         for ((pty_id, subscriber_id), sub) in self.pty_subs.drain() {
@@ -439,7 +483,26 @@ async fn handle_ws_connection(socket: WebSocket, state: Arc<DaemonState>) {
                             // Weak so a pending probe does not keep a closed socket open.
                             let reply_tx = out_tx.downgrade();
                             tokio::spawn(async move {
-                                let response = dispatch_agent_rpc(&state, &method, params).await;
+                                let response = if method == "thread.generate_title" {
+                                    dispatch_thread_generate_title(&state, params).await
+                                } else if method == "git.run_stacked_action" {
+                                    let Some(git_tx) = reply_tx.upgrade() else {
+                                        return;
+                                    };
+                                    // The stacked action subscribes to nothing, so it gets an
+                                    // empty subscription set of its own.
+                                    let mut no_subscriptions = ConnectionSubscriptions::new();
+                                    crate::git_rpc::dispatch_workspace_or_git_rpc(
+                                        &state,
+                                        &method,
+                                        params,
+                                        &git_tx,
+                                        &mut no_subscriptions,
+                                    )
+                                    .await
+                                } else {
+                                    dispatch_agent_rpc(&state, &method, params).await
+                                };
                                 if let Some(reply_tx) = reply_tx.upgrade() {
                                     send_frame(&reply_tx, response_frame(id, response)).await;
                                 }
@@ -528,6 +591,27 @@ async fn dispatch_rpc(
                 );
             }
             serialize_result(health)
+        }
+        "server.discover_source_control" => {
+            let env_map = state.env_resolver.current_env();
+            let discovery = kingscode_git::discover_source_control(&env_map).await;
+            let gh_account = discovery.gh_account.map(|acc| GhAuthAccount {
+                host: acc.host,
+                login: acc.login,
+                active: acc.active,
+                protocol: acc.protocol,
+            });
+            serialize_result(SystemSourceControlDiscoveryResult {
+                git_available: discovery.git_available,
+                git_version: discovery.git_version,
+                git_detail: discovery.git_detail,
+                gh_available: discovery.gh_available,
+                gh_version: discovery.gh_version,
+                gh_detail: discovery.gh_detail,
+                gh_authenticated: discovery.gh_authenticated,
+                gh_account,
+                gh_auth_detail: discovery.gh_auth_detail,
+            })
         }
         "system.settings_get" => {
             let settings = match state.store.get_settings().await {
@@ -646,6 +730,13 @@ async fn dispatch_rpc(
             };
             serialize_result(ProjectEnsureScratchResult { project })
         }
+        "project.create_new" => {
+            let parsed: ProjectCreateNewParams = match parse_params(params) {
+                Ok(p) => p,
+                Err(e) => return Err(e),
+            };
+            create_new_project(state, parsed).await
+        }
         "project.remove" => {
             let parsed: ProjectRemoveParams = match parse_params(params) {
                 Ok(p) => p,
@@ -682,6 +773,21 @@ async fn dispatch_rpc(
                 Err(e) => return Err(e),
             };
             let result = match state.store.search_thread_messages(&parsed).await {
+                Ok(res) => res,
+                Err(err) => return Err(map_core_error(err)),
+            };
+            serialize_result(result)
+        }
+        "thread.tool_output" => {
+            let parsed: ThreadToolOutputParams = match parse_params(params) {
+                Ok(p) => p,
+                Err(e) => return Err(e),
+            };
+            let result = match state
+                .store
+                .read_tool_output(&parsed.thread_id, &parsed.call_id)
+                .await
+            {
                 Ok(res) => res,
                 Err(err) => return Err(map_core_error(err)),
             };
@@ -747,10 +853,107 @@ async fn dispatch_rpc(
                 Ok(a) => a,
                 Err(err) => return Err(map_core_error(err)),
             };
+            let pending_user_inputs = match state
+                .store
+                .list_pending_user_inputs(Some(&parsed.thread_id))
+                .await
+            {
+                Ok(u) => u,
+                Err(err) => return Err(map_core_error(err)),
+            };
             serialize_result(ThreadGetResult {
                 thread,
                 turns,
                 pending_approvals,
+                pending_user_inputs: if pending_user_inputs.is_empty() {
+                    None
+                } else {
+                    Some(pending_user_inputs)
+                },
+            })
+        }
+        "thread.organize" => {
+            let parsed: ThreadOrganizeParams = match parse_params(params) {
+                Ok(p) => p,
+                Err(e) => return Err(e),
+            };
+            match state
+                .store
+                .organize_thread(&parsed.thread_id, parsed.action)
+                .await
+            {
+                Ok(thread) => serialize_result(ThreadOrganizeResult { thread }),
+                Err(err) => Err(map_core_error(err)),
+            }
+        }
+        "thread.fork" => {
+            let parsed: ThreadForkParams = match parse_params(params) {
+                Ok(p) => p,
+                Err(e) => return Err(e),
+            };
+            let source = match state.store.get_thread(&parsed.source_thread_id).await {
+                Ok(t) => t,
+                Err(err) => return Err(map_core_error(err)),
+            };
+            let forked = match state
+                .store
+                .fork_thread(kingscode_core::ForkThreadRequest {
+                    source_thread_id: parsed.source_thread_id,
+                    target_thread_id: parsed.target_thread_id,
+                    up_to_turn_id: parsed.up_to_turn_id,
+                    up_to_turn_index: parsed.up_to_turn_index,
+                    title: parsed.title,
+                })
+                .await
+            {
+                Ok(forked) => forked,
+                Err(err) => return Err(map_core_error(err)),
+            };
+            // Native Claude Code can branch the source session itself (`--resume --fork-session`)
+            // when the fork holds the whole conversation; every other agent starts a fresh
+            // session and gets the copied conversation with its first prompt.
+            let native_session = match source.provider_session_id.as_deref() {
+                Some(session_id)
+                    if source.provider == ProviderKind::ClaudeCode && forked.is_at_latest_turn =>
+                {
+                    Some(session_id.to_string())
+                }
+                _ => None,
+            };
+            let context_result = match native_session {
+                Some(session_id) => {
+                    match state
+                        .store
+                        .update_thread_provider_session_id(&forked.thread.id, &session_id)
+                        .await
+                    {
+                        Ok(()) => {
+                            state
+                                .store
+                                .set_thread_rollback_state(&forked.thread.id, None, true)
+                                .await
+                        }
+                        Err(err) => Err(err),
+                    }
+                }
+                None if forked.transcript.is_empty() => Ok(()),
+                None => {
+                    let note = format!(
+                        "This thread was forked from the thread \"{}\". The conversation so far was:\n\n{}\n\nContinue from there.",
+                        source.title.trim(),
+                        forked.transcript
+                    );
+                    state
+                        .store
+                        .set_thread_rollback_state(&forked.thread.id, Some(&note), false)
+                        .await
+                }
+            };
+            if let Err(err) = context_result {
+                return Err(map_core_error(err));
+            }
+            serialize_result(ThreadForkResult {
+                thread: forked.thread,
             })
         }
         "thread.rename" => {
@@ -768,10 +971,15 @@ async fn dispatch_rpc(
             };
             serialize_result(ThreadRenameResult { thread })
         }
+        "thread.generate_title" => dispatch_thread_generate_title(state, params).await,
         "thread.update_model" => {
             let parsed: ThreadUpdateModelParams = match parse_params(params) {
                 Ok(p) => p,
                 Err(e) => return Err(e),
+            };
+            let previous_agent_id = match state.store.get_thread(&parsed.thread_id).await {
+                Ok(t) => t.provider_agent_id,
+                Err(err) => return Err(map_core_error(err)),
             };
             let thread = match state
                 .store
@@ -785,7 +993,42 @@ async fn dispatch_rpc(
                 Ok(t) => t,
                 Err(err) => return Err(map_core_error(err)),
             };
+            if thread.provider_agent_id != previous_agent_id
+                && let Err(err) = hand_thread_to_new_agent(state, &thread).await
+            {
+                return Err(err);
+            }
             serialize_result(ThreadUpdateModelResult { thread })
+        }
+        "thread.set_runtime_mode" => {
+            let parsed: ThreadSetRuntimeModeParams = match parse_params(params) {
+                Ok(p) => p,
+                Err(e) => return Err(e),
+            };
+            let thread = match state
+                .store
+                .set_thread_runtime_mode(&parsed.thread_id, parsed.runtime_mode)
+                .await
+            {
+                Ok(t) => t,
+                Err(err) => return Err(map_core_error(err)),
+            };
+            serialize_result(ThreadSetRuntimeModeResult { thread })
+        }
+        "thread.set_interaction_mode" => {
+            let parsed: ThreadSetInteractionModeParams = match parse_params(params) {
+                Ok(p) => p,
+                Err(e) => return Err(e),
+            };
+            let thread = match state
+                .store
+                .set_thread_interaction_mode(&parsed.thread_id, parsed.interaction_mode)
+                .await
+            {
+                Ok(t) => t,
+                Err(err) => return Err(map_core_error(err)),
+            };
+            serialize_result(ThreadSetInteractionModeResult { thread })
         }
         "thread.archive" => {
             let parsed: ThreadArchiveParams = match parse_params(params) {
@@ -1096,6 +1339,20 @@ async fn dispatch_rpc(
             };
             serialize_result(TurnInterruptResult { interrupted })
         }
+        "turn.force_stop" => {
+            let parsed: TurnForceStopParams = match parse_params(params) {
+                Ok(p) => p,
+                Err(e) => return Err(e),
+            };
+            match state
+                .agent_manager
+                .force_stop_thread(&parsed.thread_id, parsed.turn_id.as_deref())
+                .await
+            {
+                Ok(killed) => serialize_result(TurnForceStopResult { killed }),
+                Err(err) => Err(map_agent_error(err)),
+            }
+        }
         "approval.respond" => {
             let parsed: ApprovalRespondParams = match parse_params(params) {
                 Ok(p) => p,
@@ -1111,6 +1368,29 @@ async fn dispatch_rpc(
             };
             serialize_result(ApprovalRespondResult {
                 approval: res.approval,
+                already_resolved: res.already_resolved,
+            })
+        }
+        "user_input.respond" => {
+            let parsed: UserInputRespondParams = match parse_params(params) {
+                Ok(p) => p,
+                Err(e) => return Err(e),
+            };
+            let res = match state
+                .agent_manager
+                .respond_user_input(
+                    &parsed.thread_id,
+                    &parsed.request_id,
+                    parsed.action,
+                    parsed.content,
+                )
+                .await
+            {
+                Ok(r) => r,
+                Err(err) => return Err(map_agent_error(err)),
+            };
+            serialize_result(UserInputRespondResult {
+                user_input: res.user_input,
                 already_resolved: res.already_resolved,
             })
         }
@@ -1274,7 +1554,7 @@ async fn dispatch_rpc(
                 Ok(p) => p,
                 Err(e) => return Err(e),
             };
-            let deleted = match state.store.delete_blob(&parsed.attachment_id).await {
+            let deleted = match state.store.delete_unbound_blob(&parsed.attachment_id).await {
                 Ok(d) => d,
                 Err(err) => return Err(map_core_error(err)),
             };
@@ -1484,6 +1764,156 @@ async fn dispatch_rpc(
         }
         other => Err(unknown_method(other)),
     }
+}
+
+async fn create_new_project(
+    state: &Arc<DaemonState>,
+    params: ProjectCreateNewParams,
+) -> Result<Value, RpcError> {
+    let folder_name = match kingscode_git::validate_single_folder_segment(&params.name) {
+        Ok(name) => name,
+        Err(err) => {
+            return Err(RpcError {
+                code: "invalid_params".to_string(),
+                message: err.to_string(),
+            });
+        }
+    };
+    let parent_raw = match params
+        .parent_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => {
+            let expanded = kingscode_git::workspace_fs::expand_tilde(raw);
+            if !expanded.is_absolute() {
+                return Err(rpc_error(
+                    "invalid_params",
+                    "parentPath must resolve to an absolute directory path",
+                ));
+            }
+            expanded
+        }
+        None => crate::new_projects_root(),
+    };
+    if let Err(err) = tokio::fs::create_dir_all(&parent_raw).await {
+        return Err(RpcError {
+            code: "internal_error".to_string(),
+            message: format!(
+                "Failed to create projects parent directory {}: {err}",
+                parent_raw.display()
+            ),
+        });
+    }
+    let parent_canon = match tokio::fs::canonicalize(&parent_raw).await {
+        Ok(path) => path,
+        Err(err) => {
+            return Err(RpcError {
+                code: "internal_error".to_string(),
+                message: format!(
+                    "Failed to resolve projects parent directory {}: {err}",
+                    parent_raw.display()
+                ),
+            });
+        }
+    };
+    let target_dir = parent_canon.join(&folder_name);
+    let existed = target_dir.exists();
+    if existed {
+        if !target_dir.is_dir() {
+            return Err(RpcError {
+                code: "invalid_params".to_string(),
+                message: format!(
+                    "Destination '{}' already exists and is not a directory",
+                    target_dir.display()
+                ),
+            });
+        }
+        let mut entries = match tokio::fs::read_dir(&target_dir).await {
+            Ok(entries) => entries,
+            Err(err) => {
+                return Err(RpcError {
+                    code: "internal_error".to_string(),
+                    message: format!(
+                        "Failed to inspect destination directory {}: {err}",
+                        target_dir.display()
+                    ),
+                });
+            }
+        };
+        match entries.next_entry().await {
+            Ok(Some(_)) => {
+                return Err(RpcError {
+                    code: "invalid_params".to_string(),
+                    message: format!(
+                        "Destination '{}' already exists and is not empty",
+                        target_dir.display()
+                    ),
+                });
+            }
+            Ok(None) => {}
+            Err(err) => {
+                return Err(RpcError {
+                    code: "internal_error".to_string(),
+                    message: format!(
+                        "Failed to inspect destination directory {}: {err}",
+                        target_dir.display()
+                    ),
+                });
+            }
+        }
+    } else if let Err(err) = tokio::fs::create_dir_all(&target_dir).await {
+        return Err(RpcError {
+            code: "internal_error".to_string(),
+            message: format!(
+                "Failed to create project directory {}: {err}",
+                target_dir.display()
+            ),
+        });
+    }
+
+    if params.init_git {
+        let env_map = state.env_resolver.current_env();
+        if let Err(err) =
+            kingscode_git::diff::init_repo(&state.git_runner, &target_dir, &env_map).await
+        {
+            if !existed {
+                let _ = tokio::fs::remove_dir_all(&target_dir).await;
+            }
+            return Err(crate::git_rpc::map_git_error(err));
+        }
+    }
+
+    let project_name = match params
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(title) => title.to_string(),
+        None => folder_name,
+    };
+    let project = match state
+        .store
+        .add_project(ProjectAddParams {
+            id: None,
+            root_path: target_dir.to_string_lossy().into_owned(),
+            name: Some(project_name),
+            setup_script: None,
+        })
+        .await
+    {
+        Ok(project) => project,
+        Err(err) => {
+            if !existed {
+                let _ = tokio::fs::remove_dir_all(&target_dir).await;
+            }
+            return Err(map_core_error(err));
+        }
+    };
+
+    serialize_result(ProjectCreateNewResult { project })
 }
 
 fn rpc_error(code: &str, message: impl Into<String>) -> RpcError {
@@ -1768,6 +2198,100 @@ fn unknown_method(method: &str) -> RpcError {
     }
 }
 
+async fn dispatch_thread_generate_title(
+    state: &Arc<DaemonState>,
+    params: Value,
+) -> Result<Value, RpcError> {
+    let parsed: ThreadGenerateTitleParams = match parse_params(params) {
+        Ok(p) => p,
+        Err(e) => return Err(e),
+    };
+    let agent_id = parsed.text_generation_agent_id.trim();
+    if agent_id.is_empty() {
+        return Err(rpc_error(
+            "invalid_params",
+            "textGenerationAgentId is required to generate a thread title",
+        ));
+    }
+    let thread = match state.store.get_thread(&parsed.thread_id).await {
+        Ok(thread) => thread,
+        Err(err) => return Err(map_core_error(err)),
+    };
+    let project = match state.store.get_project(&thread.project_id).await {
+        Ok(project) => project,
+        Err(err) => return Err(map_core_error(err)),
+    };
+    let (first_user_message, first_assistant_reply) = match state
+        .store
+        .read_thread_title_context(&parsed.thread_id)
+        .await
+    {
+        Ok(context) => context,
+        Err(err) => return Err(map_core_error(err)),
+    };
+    let Some(user_message) = first_user_message else {
+        return Err(rpc_error(
+            "invalid_state",
+            "Thread has no user message to generate a title from",
+        ));
+    };
+
+    let cwd = match thread
+        .worktree_path
+        .as_deref()
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.exists())
+    {
+        Some(path) => path,
+        None => {
+            let root = std::path::PathBuf::from(&project.root_path);
+            if root.exists() {
+                root
+            } else {
+                state.store.data_dir().to_path_buf()
+            }
+        }
+    };
+
+    let prompt = thread_title_prompt(
+        &user_message,
+        first_assistant_reply.as_deref(),
+        parsed.instructions.as_deref(),
+    );
+    let generated_title = match state
+        .agent_manager
+        .generate_thread_title(
+            agent_id,
+            parsed.text_generation_model.as_deref(),
+            &cwd,
+            &prompt,
+        )
+        .await
+    {
+        Ok(title) => title,
+        Err(err) => return Err(map_agent_error(err)),
+    };
+
+    if let Some(expected_title) = parsed.only_if_title_is.as_deref() {
+        match state.store.get_thread(&parsed.thread_id).await {
+            Ok(current) if current.title.trim() != expected_title.trim() => {
+                return serialize_result(ThreadGenerateTitleResult { thread: current });
+            }
+            Ok(_) => {}
+            Err(err) => return Err(map_core_error(err)),
+        }
+    }
+    let updated = match state
+        .store
+        .rename_thread(&parsed.thread_id, &generated_title)
+        .await
+    {
+        Ok(thread) => thread,
+        Err(err) => return Err(map_core_error(err)),
+    };
+    serialize_result(ThreadGenerateTitleResult { thread: updated })
+}
+
 /// Agent probe and sign-in RPCs, which need no connection subscription state.
 async fn dispatch_agent_rpc(
     state: &Arc<DaemonState>,
@@ -1855,6 +2379,16 @@ async fn dispatch_agent_rpc(
                 Err(err) => return Err(map_agent_error(err)),
             };
             serialize_result(AgentProbeResult { probe })
+        }
+        "agent.install.latest" => {
+            let parsed: AgentInstallParams = match parse_params(params) {
+                Ok(p) => p,
+                Err(e) => return Err(e),
+            };
+            match state.agent_manager.install_latest(&parsed.agent_id).await {
+                Ok(latest) => serialize_result(latest),
+                Err(err) => Err(map_agent_error(err)),
+            }
         }
         "agent.install.status"
         | "agent.install.start"

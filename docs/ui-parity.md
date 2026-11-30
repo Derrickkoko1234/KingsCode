@@ -6,9 +6,9 @@ KingsCode runs the T3 Code web UI against its own Rust daemon. `apps/web/src/cli
 
 | Status | Meaning | Count |
 | --- | --- | --- |
-| **wired** | The adapter does the work, through the daemon or Tauri. It may cover only part of what T3's server does. | 70 |
-| **empty** | Returns a schema-correct empty value because "there is nothing" is true. A subscription sends it once and stays open. Three background reports with no result (`server.reportClientActivity`, `preview.reportProfiles`, `pullRequests.invalidate`) are accepted, since KingsCode has nothing to do for them. | 35 |
-| **unavailable** | Fails with "&lt;Feature&gt; isn't available in KingsCode yet." Used for actions, and for reads where an empty answer would be false (a diff, a search, a usage total). | 152 |
+| **wired** | The adapter does the work, through the daemon or Tauri. It may cover only part of what T3's server does. | 84 |
+| **empty** | Returns a schema-correct empty value because "there is nothing" is true. A subscription sends it once and stays open. Three background reports with no result (`server.reportClientActivity`, `preview.reportProfiles`, `pullRequests.invalidate`) are accepted, since KingsCode has nothing to do for them. | 33 |
+| **unavailable** | Fails with "&lt;Feature&gt; isn't available in KingsCode yet." Used for actions, and for reads where an empty answer would be false (a diff, a search, a usage total). | 140 |
 | **stream-idle** | An event feed with nothing to report: it stays open and never emits. | 4 |
 
 Total: 261 methods (`WS_METHODS` and `ORCHESTRATION_V2_WS_METHODS`).
@@ -21,15 +21,17 @@ To wire a method: add its case to `invokeRpcMethod`, move it to `WIRED_RPC_METHO
 
 This table is per method, so it doesn't show these:
 
-- `orchestration.dispatchCommand`: unsupported command types fail loudly (`isn't available in KingsCode yet.`), while UI-local read/mode updates (`thread.visit`, `thread.mark-unread`, `thread.runtime-mode.set`, `thread.interaction-mode.set`) stay quiet until a server store exists, and `thread.metadata.update` applies only `title` (rejecting other fields).
-- `git.runStackedAction`: `commit`, `push`, and `commit_push` are wired (with optional `featureBranch`); `create_pr` and `commit_push_pr` fail because pull requests aren't available in KingsCode yet. A blank commit message is written like T3 does it: by the Source Control writer model (or the text generation model), in the Source Control writing style. The feature branch is still named `feat/<id>` rather than generated.
+- `orchestration.dispatchCommand`: unsupported command types fail loudly (`isn't available in KingsCode yet.`), while UI-local read watermarks (`thread.visit`, `thread.mark-unread`) stay quiet until a server store exists, `runtime-request.respond` and `thread.user-input.dismiss` support both approvals (`approval.respond`) and interactive question prompts (`user_input.respond`), `thread.runtime-mode.set` updates the thread's persisted approval mode (`thread.set_runtime_mode`), `thread.interaction-mode.set` updates the thread's persisted interaction mode (`thread.set_interaction_mode`, switching ACP/Claude into plan mode for turns and emitting `proposed_plan` items/artifacts), and `thread.metadata.update` applies `title` (`thread.rename`) and `regenerateTitle` (`thread.generate_title`), rejecting other fields.
+- `thread.fork` (`thread.fork` daemon RPC): copies the source thread's finished turns up to the chosen run or checkpoint (with their spilled outputs and attachments) into a new thread in the same workspace. Native Claude Code resumes the source session with `--fork-session` when the fork holds the whole conversation; other agents start a fresh session and receive the copied conversation with the first prompt. Side chats (`sideChat`) are created as ordinary visible forks, and `thread.merge_back` is not available.
+- Sidebar filing commands (`thread.pin`, `thread.unpin`, `thread.pin.reorder`, `thread.active.reorder`, `thread.settle`, `thread.auto-settle`, `thread.unsettle`, `thread.auto-settle.set`, `thread.snooze`, `thread.unsnooze`) go to the `thread.organize` daemon RPC and persist on the thread row. Starting a new turn clears a settle or snooze. Snoozes expire on the client clock (no server wake-up event). Thread tags (`thread.tag.set`) are still unavailable.
+- `git.runStackedAction`: `commit`, `push`, `commit_push`, `create_pr` and `commit_push_pr` are wired (with optional `featureBranch`). The PR actions push the branch, then run `gh pr create` against the default branch with a title and description written by the Source Control writer model (falling back to `gh pr create --fill`), or return the PR the branch already has. A blank commit message is written like T3 does it: by the Source Control writer model (or the text generation model), in the Source Control writing style. The feature branch is still named `feat/<id>` rather than generated.
 - `shell.openInEditor`: outside the Tauri app it succeeds without opening anything.
 
 ## Threads and orchestration
 
 | Method | Kind | Status | UI use |
 | --- | --- | --- | --- |
-| `orchestration.dispatchCommand` | mutation | **wired** | Thread and message commands (create, rename, model-selection, archive, delete, send, stop, approvals) |
+| `orchestration.dispatchCommand` | mutation | **wired** | Thread and message commands (create, rename, model-selection, archive, delete, send, stop, approvals, user input) |
 | `orchestration.launchThread` | mutation | **wired** | First message and optional attachments of a new thread (including managed worktrees) |
 | `orchestration.getThreadProjection` | query | **wired** | Loading a thread before sending |
 | `orchestration.subscribeShell` | stream | **wired** | Sidebar projects and threads |
@@ -45,12 +47,12 @@ This table is per method, so it doesn't show these:
 | `orchestration.getThreadLinkMetadata` | query | **unavailable** | Thread link details (only if the server advertises it). Fails as "Loading thread link details" |
 | `orchestration.getWorktreeThreadIds` | query | **wired** | Checking a worktree is unused before deleting it |
 | `orchestration.getOlderSettledThreads` | query | **empty** | Older settled threads in the sidebar |
-| `orchestration.getTurnItem` | query | **unavailable** | Full content of a shortened timeline entry. Fails as "Loading the full timeline entry" |
+| `orchestration.getTurnItem` | query | **wired** | Full content of a shortened timeline entry (`thread.tool_output` when spilled to blob) |
 | `orchestration.getWorkflowScript` | query | **unavailable** | Workflow script viewer. Fails as "Viewing workflow scripts" |
 | `orchestration.getNativeChildWork` | query | **unavailable** | Subagent inspector. Fails as "Viewing subagent activity" |
 | `orchestration.stopWorkflow` | mutation | **unavailable** | Stop a thread's workflow. Fails as "Stopping workflows" |
-| `orchestration.forceStopThread` | mutation | **unavailable** | Force stop a stuck thread. Fails as "Force-stopping a thread" |
-| `orchestration.subscribeCommandOutput` | stream | **unavailable** | Expanded command row output. Fails as "Viewing live command output" |
+| `orchestration.forceStopThread` | mutation | **wired** | Force stop a stuck thread (`turn.force_stop`: SIGKILLs the thread's agent process groups and ends the turn as interrupted) |
+| `orchestration.subscribeCommandOutput` | stream | **wired** | Expanded command row output (live deltas + durable updates + final `running: false` frame) |
 | `orchestration.subscribePromptSuggestion` | stream | **stream-idle** | Predicted next prompt in the composer |
 
 ## Providers
@@ -143,7 +145,7 @@ This table is per method, so it doesn't show these:
 | `projects.searchEntries` | query | **wired** | File search and composer mentions |
 | `projects.writeFile` | mutation | **wired** | Saving a file or plan |
 | `projects.ensureScratch` | mutation | **wired** | Starting without a project (`project.ensure_scratch`) |
-| `projects.createNew` | mutation | **unavailable** | New empty project. Fails as "Creating a new project" |
+| `projects.createNew` | mutation | **wired** | New empty project |
 | `projects.createFromThread` | mutation | **unavailable** | Project from a thread. Fails as "Creating a project from a thread" |
 | `shell.openInEditor` | mutation | **wired** | Open in editor |
 | `filesystem.browse` | query | **wired** | Folder picker |
@@ -169,7 +171,7 @@ This table is per method, so it doesn't show these:
 
 | Method | Kind | Status | UI use |
 | --- | --- | --- | --- |
-| `server.discoverSourceControl` | query | **empty** | Source control settings, publish and clone options |
+| `server.discoverSourceControl` | query | **wired** | Source control settings, publish and clone options |
 | `subscribeVcsStatus` | stream | **wired** | Branch and changes in the thread view and diff panel |
 | `subscribeVcsBranch` | stream | **wired** | Branch on sidebar rows |
 | `vcs.refreshStatus` | mutation | **wired** | Re-reading Git status |
@@ -184,24 +186,24 @@ This table is per method, so it doesn't show these:
 | `subscribeWorktreeSetup` | stream | **wired** | Worktree setup progress |
 | `worktreeSetup.cancel` | mutation | **wired** | Cancel worktree setup |
 | `git.runStackedAction` | stream | **wired** | Commit and push (PR creation remains unavailable) |
-| `git.resolvePullRequest` | query | **unavailable** | Thread from a pull request: lookup. Fails as "Looking up pull requests" |
-| `git.preparePullRequestThread` | mutation | **unavailable** | Thread from a pull request: setup. Fails as "Starting a thread from a pull request" |
+| `git.resolvePullRequest` | query | **wired** | Thread from a pull request: lookup |
+| `git.preparePullRequestThread` | mutation | **wired** | Thread from a pull request: setup |
 | `review.getBranchCommits` | query | **wired** | Diff panel commit list |
 | `review.getDiffPreview` | query | **wired** | Diff panel and change totals |
 | `review.getDiffFileContents` | query | **wired** | Diff panel file contents |
-| `sourceControl.lookupRepository` | query | **unavailable** | Clone dialog lookup. Fails as "Looking up repositories" |
-| `sourceControl.cloneRepository` | mutation | **unavailable** | Clone. Fails as "Cloning repositories" |
-| `sourceControl.publishRepository` | mutation | **unavailable** | Publish a repository. Fails as "Publishing repositories" |
+| `sourceControl.lookupRepository` | query | **wired** | Clone dialog lookup |
+| `sourceControl.cloneRepository` | mutation | **wired** | Clone |
+| `sourceControl.publishRepository` | mutation | **wired** | Publish a repository |
 | `sourceControl.signInStart` | mutation | **unavailable** | Host sign-in. Fails as "Source control sign-in" |
 | `sourceControl.signInWait` | mutation | **unavailable** | Host sign-in. Fails as "Source control sign-in" |
 | `sourceControl.signInCancel` | mutation | **unavailable** | Host sign-in. Fails as "Source control sign-in" |
 | `sourceControl.appAccess` | query | **unavailable** | App access notice. Fails as "Checking source control app access" |
 | `sourceControl.starred` | query | **unavailable** | Star prompt. Fails as "Checking repository stars" |
 | `sourceControl.star` | mutation | **unavailable** | Star prompt. Fails as "Starring repositories" |
-| `projectClone.start` | mutation | **unavailable** | Clone into a new project. Fails as "Cloning repositories" |
-| `projectClone.cancel` | mutation | **unavailable** | Cancel a clone. Fails as "Cancelling a clone" |
-| `projectClone.retry` | mutation | **unavailable** | Retry a clone. Fails as "Retrying a clone" |
-| `subscribeProjectClones` | stream | **empty** | Clones in progress |
+| `projectClone.start` | mutation | **wired** | Clone into a new project |
+| `projectClone.cancel` | mutation | **wired** | Cancel a clone |
+| `projectClone.retry` | mutation | **wired** | Retry a clone |
+| `subscribeProjectClones` | stream | **wired** | Clones in progress |
 
 ## Pull requests
 

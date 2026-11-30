@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use kingscode_protocol::{
     DurableEvent, EphemeralDelta, InFlightMessage, InFlightSnapshot, PendingApproval,
-    ThreadEventRecord,
+    PendingUserInput, ThreadEventRecord,
 };
 use parking_lot::Mutex;
 use tokio::sync::broadcast;
@@ -87,11 +87,12 @@ impl EventBus {
         self.global_sender.subscribe()
     }
 
-    /// Captures currently buffered ephemeral messages alongside pending approvals.
+    /// Captures currently buffered ephemeral messages alongside pending approvals and user inputs.
     pub fn snapshot_in_flight(
         &self,
         thread_id: &str,
         pending_approvals: Vec<PendingApproval>,
+        pending_user_inputs: Vec<PendingUserInput>,
     ) -> InFlightSnapshot {
         let guard = self.threads.lock();
         let messages = match guard.get(thread_id) {
@@ -101,6 +102,11 @@ impl EventBus {
         InFlightSnapshot {
             messages,
             pending_approvals,
+            pending_user_inputs: if pending_user_inputs.is_empty() {
+                None
+            } else {
+                Some(pending_user_inputs)
+            },
         }
     }
 

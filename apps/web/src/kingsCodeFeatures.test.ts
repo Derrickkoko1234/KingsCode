@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import { searchSettings, settingsNavGroups } from "./components/settings/settingsSearch";
+import { KINGSCODE_SUPPORTS } from "./kingsCodeFeatures";
 
 describe("KingsCode feature gating", () => {
   it("leaves unsupported settings pages out of the sidebar, with no empty groups", () => {
@@ -32,8 +33,6 @@ describe("KingsCode feature gating", () => {
       "workflows-beta",
       "prompt-suggestions-beta",
       "text-generators",
-      "text-generation-model",
-      "thread-title-instructions",
       "response-streaming",
       "telemetry-export",
       "voice-microphone",
@@ -46,8 +45,6 @@ describe("KingsCode feature gating", () => {
       "workflows",
       "suggest next prompt",
       "text generators",
-      "text generation model",
-      "thread title instructions",
       "response streaming",
       "opentelemetry export",
       "microphone",
@@ -60,5 +57,30 @@ describe("KingsCode feature gating", () => {
     expect(searchSettings("providers").some((item) => item.id === "providers")).toBe(true);
     expect(searchSettings("workspace").some((item) => item.id === "new-threads")).toBe(true);
     expect(searchSettings("worktree").some((item) => item.id === "storage-worktrees")).toBe(true);
+  });
+
+  it("enables text generation model and thread title instructions while keeping custom generators hidden", () => {
+    expect(KINGSCODE_SUPPORTS.textGeneration).toBe(true);
+    expect(KINGSCODE_SUPPORTS.customTextGenerators).toBe(false);
+    expect(KINGSCODE_SUPPORTS.responseStreaming).toBe(false);
+    expect(
+      searchSettings("text generation model").some((item) => item.id === "text-generation-model"),
+    ).toBe(true);
+    expect(
+      searchSettings("thread title instructions").some(
+        (item) => item.id === "thread-title-instructions",
+      ),
+    ).toBe(true);
+  });
+
+  it("offers pull request checkout without un-hiding the pull request pages", () => {
+    expect(KINGSCODE_SUPPORTS.pullRequestCheckout).toBe(true);
+    expect(KINGSCODE_SUPPORTS.sourceControlClone).toBe(true);
+    expect(KINGSCODE_SUPPORTS.pullRequests).toBe(false);
+  });
+
+  it("enables the welcome setup page and keeps its About settings search entry", () => {
+    expect(KINGSCODE_SUPPORTS.welcomeSetup).toBe(true);
+    expect(searchSettings("welcome page").some((item) => item.id === "welcome-page")).toBe(true);
   });
 });

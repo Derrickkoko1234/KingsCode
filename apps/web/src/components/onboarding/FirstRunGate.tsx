@@ -5,6 +5,7 @@ import { Atom } from "effect/reactivity";
 import { useGT } from "gt-react";
 import { useEffect, useState } from "react";
 
+import { isKingsCodeDaemonActive } from "../../client/daemonBootstrap";
 import {
   ensureClientSettingsHydrated,
   useClientSettings,
@@ -14,11 +15,11 @@ import { completeOnboarding } from "../../onboarding/firstRun";
 import {
   isFirstRunWorkspaceProvenanceAuthoritative,
   isFreshFirstRunWorkspace,
-  resolveFirstRunDecision,
   resolveHostedFirstRunDecision,
   transitionFirstRunGateState,
   type FirstRunGateState,
 } from "../../onboarding/firstRun.logic";
+import { resolveWelcomeOnboardingDecision } from "./welcomeSetup.logic";
 import { useAllEnvironmentShellsBootstrapped, useProjects } from "../../state/entities";
 import { useEnvironments } from "../../state/environments";
 import { environmentProjects } from "../../state/projects";
@@ -115,7 +116,7 @@ export function FirstRunGate({
 
   const { decision: nextDecision, persistCompletion } = hostedStatic
     ? resolveHostedFirstRunDecision(hydrated)
-    : resolveFirstRunDecision({
+    : resolveWelcomeOnboardingDecision({
         enabled,
         hydrated,
         completed: onboardingCompletedAt !== null,
@@ -131,6 +132,7 @@ export function FirstRunGate({
         workspaceFresh,
         projectCount: projects.length,
         threadCount,
+        hasDaemonWorkspace: isKingsCodeDaemonActive(),
       });
 
   if (hydrated) {

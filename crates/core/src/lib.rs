@@ -3,6 +3,8 @@
 pub mod blobs;
 pub mod bus;
 pub mod db;
+pub mod fork;
+pub mod organize;
 pub mod queue;
 pub mod reconcile;
 pub mod rules;
@@ -13,8 +15,11 @@ use thiserror::Error;
 pub use blobs::{BLOB_SPILL_THRESHOLD_BYTES, BlobRecord, DEFAULT_UNBOUND_BLOB_MAX_AGE_MS};
 pub use bus::{EventBus, GlobalBroadcastItem, ThreadBroadcastItem};
 pub use db::CoreDb;
+pub use fork::{ForkThreadRequest, ForkedThread};
 pub use reconcile::{ReconcileReport, reconcile_on_startup};
-pub use store::{ApprovalResolution, CoreStore, ThreadSubscription, TrackedProcess};
+pub use store::{
+    ApprovalResolution, CoreStore, ThreadSubscription, TrackedProcess, UserInputResolution,
+};
 
 /// Errors returned by `kingscode-core` persistence and event-bus operations.
 #[derive(Debug, Error)]

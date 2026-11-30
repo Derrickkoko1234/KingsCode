@@ -1074,7 +1074,7 @@ export default function ChatView(props: ChatViewProps) {
     defaultRuntimeMode;
   const isLocalDraftThread = !isServerThread && localDraftThread !== undefined;
   const canCheckoutPullRequestIntoThread =
-    KINGSCODE_SUPPORTS.pullRequests && canWriteSourceControl && isLocalDraftThread;
+    KINGSCODE_SUPPORTS.pullRequestCheckout && canWriteSourceControl && isLocalDraftThread;
   const activeThreadId = activeThread?.id ?? null;
   // Turn items can lag projection hydration; keep the environment locked through that gap.
   const activeMessageCount = isServerThread

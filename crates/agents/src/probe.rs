@@ -881,6 +881,7 @@ mod tests {
             default_model: None,
             enabled: true,
             provider: kingscode_protocol::ProviderKind::Acp,
+            env: Vec::new(),
         }
     }
 

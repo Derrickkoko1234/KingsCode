@@ -105,7 +105,7 @@ fn canonical_root(cwd: &str) -> Result<PathBuf, GitError> {
     Ok(canonical)
 }
 
-pub(crate) fn expand_tilde(raw: &str) -> PathBuf {
+pub fn expand_tilde(raw: &str) -> PathBuf {
     if raw == "~"
         && let Some(home) = std::env::var_os("HOME")
     {

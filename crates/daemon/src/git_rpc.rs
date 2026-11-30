@@ -5,21 +5,31 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use kingscode_agents::text_generation::{CommitStyle, commit_message_prompt};
+use kingscode_agents::text_generation::{CommitStyle, commit_message_prompt, pull_request_prompt};
 use kingscode_git::diff::{self, GitStatusSummary};
+use kingscode_git::pr::{self as pull_requests, PullRequestBranches, PullRequestDraft};
+use kingscode_git::source_control::{
+    self, CloneJobSnapshot, GitRepositoryMetadata, PublishRepositoryRequest, StartCloneParams,
+    derive_clone_directory_name, validate_clone_url, validate_single_folder_segment,
+};
 use kingscode_git::worktree::{self, SetupSnapshotUpdate};
-use kingscode_git::{GitError, workspace_fs};
+use kingscode_git::{GitError, GitPullRequestInfo, workspace_fs};
 use kingscode_protocol::{
     GitBranchCommit, GitBranchCommitsParams, GitBranchCommitsResult, GitBranchMergedParams,
-    GitBranchMergedResult, GitCreateRefParams, GitCreateRefResult, GitCreateWorktreeParams,
-    GitCreateWorktreeResult, GitCwdParams, GitDiffFileContentsParams, GitDiffFileContentsResult,
-    GitDiffFileStat, GitDiffPreviewParams, GitDiffPreviewResult, GitDiffSource,
-    GitDiscardFileParams, GitListRefsParams, GitListRefsResult, GitPrStatusParams,
-    GitPrStatusResult, GitPullRequestStatus, GitPullResult, GitRefItem, GitRemoveWorktreeParams,
-    GitRemoveWorktreeResult, GitRunStackedActionParams, GitRunStackedActionResult,
-    GitStageHunkParams, GitStatusFileStat, GitStatusResult, GitSwitchRefParams, GitSwitchRefResult,
-    GitTurnDiffParams, GitTurnDiffResult, Project, RpcError, ServerFrame, ThreadCreateParams,
-    ThreadStatus, ThreadWorktreeOccupantsParams, ThreadWorktreeOccupantsResult, Turn, TurnStatus,
+    GitBranchMergedResult, GitCloneActionParams, GitCloneActionResult, GitCloneJobSnapshot,
+    GitCloneListResult, GitCloneParams, GitCloneResult, GitCreateRefParams, GitCreateRefResult,
+    GitCreateWorktreeParams, GitCreateWorktreeResult, GitCwdParams, GitDiffFileContentsParams,
+    GitDiffFileContentsResult, GitDiffFileStat, GitDiffPreviewParams, GitDiffPreviewResult,
+    GitDiffSource, GitDiscardFileParams, GitListRefsParams, GitListRefsResult,
+    GitLookupRepositoryParams, GitPrStatusParams, GitPrStatusResult,
+    GitPreparePullRequestThreadParams, GitPreparePullRequestThreadResult,
+    GitPublishRepositoryParams, GitPublishRepositoryResult, GitPullRequestStatus, GitPullResult,
+    GitRefItem, GitRemoveWorktreeParams, GitRemoveWorktreeResult, GitRepositoryInfo,
+    GitResolvePullRequestParams, GitResolvePullRequestResult, GitRunStackedActionParams,
+    GitRunStackedActionResult, GitStageHunkParams, GitStatusFileStat, GitStatusResult,
+    GitSwitchRefParams, GitSwitchRefResult, GitTurnDiffParams, GitTurnDiffResult, Project,
+    ProjectAddParams, RpcError, ServerFrame, ThreadCreateParams, ThreadStatus,
+    ThreadWorktreeOccupantsParams, ThreadWorktreeOccupantsResult, Turn, TurnStatus,
     WorkspaceContentMatch, WorkspaceContentMatchRange, WorkspaceEntryItem,
     WorkspaceGetMetadataParams, WorkspaceGetMetadataResult, WorkspaceIgnoredFile,
     WorkspaceListEntriesParams, WorkspaceListEntriesResult, WorkspaceListIgnoredParams,
@@ -158,7 +168,10 @@ async fn generate_missing_commit_message(
     state: &Arc<DaemonState>,
     params: &GitRunStackedActionParams,
 ) -> Result<Option<String>, RpcError> {
-    let wants_commit = matches!(params.action.as_str(), "commit" | "commit_push");
+    let wants_commit = matches!(
+        params.action.as_str(),
+        "commit" | "commit_push" | "commit_push_pr"
+    );
     let has_message = params
         .commit_message
         .as_deref()
@@ -273,6 +286,75 @@ fn read_repository_instructions(root: &Path, file_name: &str) -> String {
     match std::fs::read_to_string(&path) {
         Ok(text) => text.trim().to_string(),
         Err(_) => String::new(),
+    }
+}
+
+fn pull_request_status(info: GitPullRequestInfo) -> GitPullRequestStatus {
+    GitPullRequestStatus {
+        number: info.number,
+        title: info.title,
+        url: info.url,
+        base_ref: info.base_ref,
+        head_ref: info.head_ref,
+        state: info.state,
+        is_draft: info.is_draft,
+        updated_at: info.updated_at,
+    }
+}
+
+/// Writes a pull request title and description with the chosen text generation agent, as the
+/// commit message writer does. `None` (so `gh pr create --fill` names it from the commits) when
+/// no agent is chosen or the agent fails: a missing description must not block the PR.
+async fn generate_pull_request_draft(
+    state: &Arc<DaemonState>,
+    params: &GitRunStackedActionParams,
+    cwd: &Path,
+    branches: &PullRequestBranches,
+) -> PullRequestDraft {
+    let fill_from_commits = PullRequestDraft {
+        base_branch: Some(branches.base_branch.clone()),
+        title: None,
+        body: None,
+    };
+    let Some(agent_id) = params
+        .text_generation_agent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    else {
+        return fill_from_commits;
+    };
+    let (commit_log, diff_stat) =
+        pull_requests::pull_request_change_summary(&state.git_runner, cwd, branches).await;
+    if commit_log.trim().is_empty() {
+        return fill_from_commits;
+    }
+    let prompt = pull_request_prompt(
+        &branches.head_branch,
+        &branches.base_branch,
+        &commit_log,
+        &diff_stat,
+    );
+    match state
+        .agent_manager
+        .generate_commit_message(
+            agent_id,
+            params.text_generation_model.as_deref(),
+            cwd,
+            &prompt,
+            &CommitStyle::custom(""),
+        )
+        .await
+    {
+        Ok(message) => PullRequestDraft {
+            base_branch: Some(branches.base_branch.clone()),
+            title: Some(message.subject),
+            body: Some(message.body),
+        },
+        Err(err) => {
+            warn!(error = %err, "pull request description generation failed; using gh --fill");
+            fill_from_commits
+        }
     }
 }
 
@@ -762,16 +844,7 @@ pub(crate) async fn dispatch_workspace_or_git_rpc(
                 Err(err) => return Err(map_git_error(err)),
             };
             serialize_result(GitPrStatusResult {
-                pr: info.map(|pr| GitPullRequestStatus {
-                    number: pr.number,
-                    title: pr.title,
-                    url: pr.url,
-                    base_ref: pr.base_ref,
-                    head_ref: pr.head_ref,
-                    state: pr.state,
-                    is_draft: pr.is_draft,
-                    updated_at: pr.updated_at,
-                }),
+                pr: info.map(pull_request_status),
             })
         }
         "git.status" => {
@@ -1146,6 +1219,31 @@ pub(crate) async fn dispatch_workspace_or_git_rpc(
                 Ok(p) => p,
                 Err(e) => return Err(e),
             };
+            let wants_pull_request =
+                matches!(parsed.action.as_str(), "create_pr" | "commit_push_pr");
+            let env_map = state.env_resolver.current_env();
+            let pr_cwd = if wants_pull_request {
+                let cwd = match authorize_cwd(state, &parsed.cwd).await {
+                    Ok(path) => path,
+                    Err(e) => return Err(e),
+                };
+                // Refuse before committing or pushing anything when the PR could never be
+                // opened (detached HEAD, or on the base branch without a new feature branch).
+                if parsed.feature_branch != Some(true)
+                    && let Err(err) = pull_requests::pull_request_branches(
+                        &state.git_runner,
+                        &cwd,
+                        &env_map,
+                        None,
+                    )
+                    .await
+                {
+                    return Err(map_git_error(err));
+                }
+                Some(cwd)
+            } else {
+                None
+            };
             let generated_message = match generate_missing_commit_message(state, &parsed).await {
                 Ok(message) => message,
                 Err(err) => return Err(err),
@@ -1154,7 +1252,6 @@ pub(crate) async fn dispatch_workspace_or_git_rpc(
                 Some(ref message) => Some(message.as_str()),
                 None => parsed.commit_message.as_deref(),
             };
-            let env_map = state.env_resolver.current_env();
             let outcome = match diff::run_stacked_action(
                 &state.git_runner,
                 Path::new(&parsed.cwd),
@@ -1169,6 +1266,42 @@ pub(crate) async fn dispatch_workspace_or_git_rpc(
                 Ok(o) => o,
                 Err(err) => return Err(map_git_error(err)),
             };
+            let (pr_status, pull_request) = match pr_cwd {
+                Some(cwd) => {
+                    let branches = match pull_requests::pull_request_branches(
+                        &state.git_runner,
+                        &cwd,
+                        &env_map,
+                        None,
+                    )
+                    .await
+                    {
+                        Ok(branches) => branches,
+                        Err(err) => return Err(map_git_error(err)),
+                    };
+                    let draft = generate_pull_request_draft(state, &parsed, &cwd, &branches).await;
+                    match pull_requests::create_pull_request(
+                        &state.pr_status_cache,
+                        &cwd,
+                        &env_map,
+                        &branches,
+                        &draft,
+                    )
+                    .await
+                    {
+                        Ok(created) => (
+                            if created.already_existed {
+                                "opened_existing"
+                            } else {
+                                "created"
+                            },
+                            Some(pull_request_status(created.info)),
+                        ),
+                        Err(err) => return Err(map_git_error(err)),
+                    }
+                }
+                None => ("skipped_not_requested", None),
+            };
             serialize_result(GitRunStackedActionResult {
                 action: parsed.action,
                 branch_created: outcome.branch_created,
@@ -1179,6 +1312,117 @@ pub(crate) async fn dispatch_workspace_or_git_rpc(
                 pushed_branch: outcome.pushed_branch,
                 upstream_branch: outcome.upstream_branch,
                 set_upstream: outcome.set_upstream,
+                pr_status: pr_status.to_string(),
+                pull_request,
+            })
+        }
+        "git.resolve_pull_request" => {
+            let parsed: GitResolvePullRequestParams = match parse_params(params) {
+                Ok(p) => p,
+                Err(e) => return Err(e),
+            };
+            let cwd = match authorize_cwd(state, &parsed.cwd).await {
+                Ok(path) => path,
+                Err(e) => return Err(e),
+            };
+            let env_map = state.env_resolver.current_env();
+            match pull_requests::resolve_pull_request(&cwd, &env_map, &parsed.reference).await {
+                Ok(info) => serialize_result(GitResolvePullRequestResult {
+                    pull_request: pull_request_status(info),
+                }),
+                Err(err) => Err(map_git_error(err)),
+            }
+        }
+        "git.prepare_pull_request_thread" => {
+            let parsed: GitPreparePullRequestThreadParams = match parse_params(params) {
+                Ok(p) => p,
+                Err(e) => return Err(e),
+            };
+            let is_worktree = match parsed.mode.as_str() {
+                "worktree" => true,
+                "local" => false,
+                other => {
+                    return Err(RpcError {
+                        code: "invalid_params".to_string(),
+                        message: format!("unknown checkout mode '{other}'"),
+                    });
+                }
+            };
+            let cwd = match authorize_cwd(state, &parsed.cwd).await {
+                Ok(path) => path,
+                Err(e) => return Err(e),
+            };
+            let env_map = state.env_resolver.current_env();
+            let info = match pull_requests::resolve_pull_request(&cwd, &env_map, &parsed.reference)
+                .await
+            {
+                Ok(info) => info,
+                Err(err) => return Err(map_git_error(err)),
+            };
+            let fetched = match pull_requests::fetch_pull_request_branch(
+                &state.git_runner,
+                &cwd,
+                &env_map,
+                info.number,
+            )
+            .await
+            {
+                Ok(fetched) => fetched,
+                Err(err) => return Err(map_git_error(err)),
+            };
+            let (branch, worktree_path) = if is_worktree {
+                let settings = match state.store.get_settings().await {
+                    Ok(s) => s,
+                    Err(err) => return Err(crate::ws::map_core_error(err)),
+                };
+                let base_dir =
+                    worktree::default_worktrees_base_dir(settings.worktrees_dir.as_deref());
+                let worktree_owner = match parsed
+                    .thread_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                {
+                    Some(id) => id.to_string(),
+                    None => Uuid::new_v4().to_string(),
+                };
+                match worktree::create_worktree(
+                    &state.git_runner,
+                    &cwd,
+                    &env_map,
+                    &base_dir,
+                    &worktree_owner,
+                    &fetched.branch,
+                    None,
+                    None,
+                    None,
+                    false,
+                )
+                .await
+                {
+                    // `create_worktree` makes its own branch at the PR head when `pr/<n>` is
+                    // already checked out elsewhere.
+                    Ok(created) => (created.branch, Some(created.path)),
+                    Err(err) => return Err(map_git_error(err)),
+                }
+            } else {
+                if let Err(err) = pull_requests::switch_to_clean_branch(
+                    &state.git_runner,
+                    &cwd,
+                    &env_map,
+                    &fetched.branch,
+                )
+                .await
+                {
+                    return Err(map_git_error(err));
+                }
+                (fetched.branch, None)
+            };
+            serialize_result(GitPreparePullRequestThreadResult {
+                pull_request: pull_request_status(info),
+                branch,
+                worktree_path,
+                is_on_pull_request_head: fetched.is_on_pull_request_head,
             })
         }
         "git.subscribe_status" => {
@@ -1319,11 +1563,323 @@ pub(crate) async fn dispatch_workspace_or_git_rpc(
             let cancelled = state.setup_runner.cancel(&parsed.thread_id).await;
             serialize_result(WorktreeSetupCancelResult { cancelled })
         }
+        "git.lookup_repository" => {
+            let parsed: GitLookupRepositoryParams = match parse_params(params) {
+                Ok(p) => p,
+                Err(e) => return Err(e),
+            };
+            let env_map = state.env_resolver.current_env();
+            let info = match source_control::lookup_repository(&env_map, &parsed.reference).await {
+                Ok(info) => info,
+                Err(err) => return Err(map_git_error(err)),
+            };
+            serialize_result(repository_metadata_to_protocol(info))
+        }
+        "git.publish_repository" => {
+            let parsed: GitPublishRepositoryParams = match parse_params(params) {
+                Ok(p) => p,
+                Err(e) => return Err(e),
+            };
+            let cwd = match authorize_cwd(state, &parsed.cwd).await {
+                Ok(path) => path,
+                Err(e) => return Err(e),
+            };
+            let env_map = state.env_resolver.current_env();
+            let result = match source_control::publish_repository(
+                &state.git_runner,
+                &env_map,
+                PublishRepositoryRequest {
+                    cwd,
+                    name: parsed.name,
+                    visibility: parsed.visibility,
+                    description: parsed.description,
+                    remote_name: parsed.remote_name,
+                    protocol: parsed.protocol,
+                },
+            )
+            .await
+            {
+                Ok(res) => res,
+                Err(err) => return Err(map_git_error(err)),
+            };
+            serialize_result(GitPublishRepositoryResult {
+                provider: result.provider,
+                remote_name: result.remote_name,
+                remote_url: result.remote_url,
+                status: result.status,
+                branch: result.branch,
+                repository: repository_metadata_to_protocol(result.repository),
+            })
+        }
+        "git.clone" => {
+            let parsed: GitCloneParams = match parse_params(params) {
+                Ok(p) => p,
+                Err(e) => return Err(e),
+            };
+            clone_repository(state, parsed).await
+        }
+        "git.clone_cancel" => {
+            let parsed: GitCloneActionParams = match parse_params(params) {
+                Ok(p) => p,
+                Err(e) => return Err(e),
+            };
+            let (accepted, snapshot) = state.clone_manager.cancel(&parsed.project_id).await;
+            serialize_result(GitCloneActionResult {
+                accepted,
+                snapshot: snapshot.map(clone_snapshot_to_protocol),
+            })
+        }
+        "git.clone_retry" => {
+            let parsed: GitCloneActionParams = match parse_params(params) {
+                Ok(p) => p,
+                Err(e) => return Err(e),
+            };
+            let env_map = state.env_resolver.current_env();
+            let snapshot = match state
+                .clone_manager
+                .retry(&env_map, &parsed.project_id)
+                .await
+            {
+                Ok(snap) => snap,
+                Err(err) => return Err(map_git_error(err)),
+            };
+            serialize_result(GitCloneActionResult {
+                accepted: true,
+                snapshot: Some(clone_snapshot_to_protocol(snapshot)),
+            })
+        }
+        "git.clone_subscribe" => {
+            if let Some(old_handle) = subs.clone_task.take() {
+                old_handle.abort();
+            }
+            let mut rx = state.clone_manager.subscribe();
+            let initial: Vec<GitCloneJobSnapshot> = state
+                .clone_manager
+                .list_snapshots()
+                .into_iter()
+                .map(clone_snapshot_to_protocol)
+                .collect();
+            let tx_clone = out_tx.clone();
+            let handle = tokio::spawn(async move {
+                loop {
+                    match rx.recv().await {
+                        Ok(snapshots) => {
+                            let dto = GitCloneListResult {
+                                clones: snapshots
+                                    .into_iter()
+                                    .map(clone_snapshot_to_protocol)
+                                    .collect(),
+                            };
+                            if let Ok(payload) = serde_json::to_value(dto)
+                                && tx_clone
+                                    .send(WsOutbound::text(ServerFrame::TopicEvent {
+                                        topic: "git:clones".to_string(),
+                                        payload,
+                                    }))
+                                    .await
+                                    .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            });
+            subs.clone_task = Some(handle);
+            serialize_result(GitCloneListResult { clones: initial })
+        }
         other => Err(RpcError {
             code: "method_not_found".to_string(),
             message: format!("Unknown RPC method '{other}'"),
         }),
     }
+}
+
+fn clone_snapshot_to_protocol(snapshot: CloneJobSnapshot) -> GitCloneJobSnapshot {
+    GitCloneJobSnapshot {
+        project_id: snapshot.project_id,
+        workspace_root: snapshot.workspace_root,
+        title: snapshot.title,
+        url: snapshot.url,
+        parent_path: snapshot.parent_path,
+        directory_name: snapshot.directory_name,
+        stage: snapshot.stage,
+        phase: snapshot.phase,
+        percent: snapshot.percent,
+        detail: snapshot.detail,
+        started_at_ms: snapshot.started_at_ms,
+        ended_at_ms: snapshot.ended_at_ms,
+        error: snapshot.error,
+        sequence: snapshot.sequence,
+    }
+}
+
+fn repository_metadata_to_protocol(info: GitRepositoryMetadata) -> GitRepositoryInfo {
+    GitRepositoryInfo {
+        provider: info.provider,
+        host: info.host,
+        owner: info.owner,
+        name: info.name,
+        full_name: info.full_name,
+        description: info.description,
+        default_branch: info.default_branch,
+        is_private: info.is_private,
+        html_url: info.html_url,
+        https_clone_url: info.https_clone_url,
+        ssh_clone_url: info.ssh_clone_url,
+    }
+}
+
+async fn clone_repository(
+    state: &Arc<DaemonState>,
+    params: GitCloneParams,
+) -> Result<Value, RpcError> {
+    let validated_source = match validate_clone_url(&params.url) {
+        Ok(source) => source,
+        Err(err) => return Err(map_git_error(err)),
+    };
+    let directory_name = match params
+        .directory_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => match validate_single_folder_segment(raw) {
+            Ok(seg) => seg,
+            Err(err) => return Err(map_git_error(err)),
+        },
+        None => match derive_clone_directory_name(&validated_source) {
+            Ok(seg) => seg,
+            Err(err) => return Err(map_git_error(err)),
+        },
+    };
+    let title = match params
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(t) => t.to_string(),
+        None => directory_name.clone(),
+    };
+    let project_id = match params
+        .project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(id) => id.to_string(),
+        None => Uuid::new_v4().to_string(),
+    };
+    let wait_for_finish = params.wait == Some(true);
+    let register_project = params.register_project != Some(false);
+    let env_map = state.env_resolver.current_env();
+
+    let initial = match state
+        .clone_manager
+        .start_clone(
+            &env_map,
+            StartCloneParams {
+                project_id: project_id.clone(),
+                title: title.clone(),
+                url: params.url,
+                parent_path: params.parent_path,
+                directory_name,
+                protocol: params.protocol,
+            },
+        )
+        .await
+    {
+        Ok(snap) => snap,
+        Err(err) => return Err(map_git_error(err)),
+    };
+
+    if wait_for_finish {
+        let Some(final_snap) = state.clone_manager.wait_for_completion(&project_id).await else {
+            return Err(RpcError {
+                code: "internal_error".to_string(),
+                message: "Clone job finished without a final snapshot".to_string(),
+            });
+        };
+        if final_snap.stage != "completed" {
+            let code = if final_snap.stage == "cancelled" {
+                "cancelled"
+            } else {
+                "git_error"
+            };
+            let message = match final_snap.error.clone() {
+                Some(err) if !err.trim().is_empty() => err,
+                _ => "git clone failed".to_string(),
+            };
+            return Err(RpcError {
+                code: code.to_string(),
+                message,
+            });
+        }
+        let project = if register_project {
+            match state
+                .store
+                .add_project(ProjectAddParams {
+                    id: Some(project_id.clone()),
+                    root_path: final_snap.workspace_root.clone(),
+                    name: Some(title.clone()),
+                    setup_script: None,
+                })
+                .await
+            {
+                Ok(p) => Some(p),
+                Err(err) => return Err(crate::ws::map_core_error(err)),
+            }
+        } else {
+            None
+        };
+        let workspace_root = match project.as_ref() {
+            Some(p) => p.root_path.clone(),
+            None => final_snap.workspace_root.clone(),
+        };
+        return serialize_result(GitCloneResult {
+            snapshot: clone_snapshot_to_protocol(final_snap),
+            project,
+            workspace_root,
+            title,
+            already_cloned: false,
+        });
+    }
+
+    let project = if register_project {
+        match state
+            .store
+            .add_project(ProjectAddParams {
+                id: Some(project_id.clone()),
+                root_path: initial.workspace_root.clone(),
+                name: Some(title.clone()),
+                setup_script: None,
+            })
+            .await
+        {
+            Ok(p) => Some(p),
+            Err(err) => {
+                let _ = state.clone_manager.cancel(&project_id).await;
+                return Err(crate::ws::map_core_error(err));
+            }
+        }
+    } else {
+        None
+    };
+
+    let workspace_root = match project.as_ref() {
+        Some(p) => p.root_path.clone(),
+        None => initial.workspace_root.clone(),
+    };
+    serialize_result(GitCloneResult {
+        snapshot: clone_snapshot_to_protocol(initial),
+        project,
+        workspace_root,
+        title,
+        already_cloned: false,
+    })
 }
 
 /// `git.turn_diff`: unified diff between the checkpoints after `from_turn_index` and after

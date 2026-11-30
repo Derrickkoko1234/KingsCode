@@ -14,8 +14,9 @@ use kingscode_env::EnvResolver;
 use kingscode_protocol::{
     AgentAuthMethodKind, AgentAuthState, AgentConfigValue, AppSettings, ApprovalDecision,
     ApprovalRuleDecision, ApprovalRulesUpsertParams, ApprovalStatus, CheckpointFileSummary,
-    DurableEvent, EphemeralDelta, ProjectAddParams, ProjectUpdateParams, ProviderKind,
-    ThreadCreateParams, ThreadStatus, TurnStatus,
+    DurableEvent, EphemeralDelta, InteractionMode, PendingRequestKind, ProjectAddParams,
+    ProjectUpdateParams, ProviderKind, RuntimeMode, ThreadCreateParams, ThreadStatus, TurnStatus,
+    UserInputAction, UserInputStatus,
 };
 use kingscode_test_fixtures::fake_claude_cli_bin_path;
 use parking_lot::Mutex;
@@ -148,6 +149,8 @@ async fn setup(hook: Option<Arc<dyn TurnCheckpointHook>>) -> Fixture {
                     provider_agent_id: Some(AGENT_ID.to_string()),
                     model: None,
                     workspace_mode: None,
+                    runtime_mode: None,
+                    interaction_mode: None,
                     branch: None,
                     base_ref: None,
                     worktree_path: None,
@@ -443,11 +446,27 @@ async fn claude_permissions_allow_deny_project_rule_and_git_always_asks() {
     let items = collect_until(&mut sub.live_rx, is_turn_end).await;
     let events = durable_events(&items);
     assert!(
-        !events
+        events
             .iter()
             .any(|ev| matches!(ev, DurableEvent::PermissionRequested { .. })),
-        "project rule should auto-allow: {events:#?}"
+        "rule-approved request should still record PermissionRequested: {events:#?}"
     );
+    assert!(
+        events.iter().any(|ev| matches!(
+            ev,
+            DurableEvent::PermissionResolved {
+                status: ApprovalStatus::Approved,
+                decision: Some(ApprovalDecision::AllowOnce),
+                ..
+            }
+        )),
+        "rule-approved request should record PermissionResolved(AllowOnce): {events:#?}"
+    );
+    let pending = ok_or_panic(
+        fx.store.list_pending_approvals(Some(&fx.thread_id)).await,
+        "list pending",
+    );
+    assert!(pending.is_empty());
     assert!(
         events
             .iter()
@@ -1082,6 +1101,194 @@ async fn claude_trust_claude_settings_controls_setting_sources_and_eviction() {
     fx.send("third").await;
     collect_until(&mut sub.live_rx, is_turn_end).await;
     assert_eq!(read_setting_sources().as_deref(), Some("user"));
+
+    fx.manager.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn claude_plan_mode_switches_permission_mode_and_intercepts_exit_plan_even_under_full_access()
+{
+    let fx = setup(None).await;
+    ok_or_panic(
+        fx.store
+            .set_thread_runtime_mode(&fx.thread_id, RuntimeMode::FullAccess)
+            .await,
+        "set_thread_runtime_mode",
+    );
+    ok_or_panic(
+        fx.store
+            .set_thread_interaction_mode(&fx.thread_id, InteractionMode::Plan)
+            .await,
+        "set_thread_interaction_mode plan",
+    );
+    let mut sub = ok_or_panic(
+        fx.store.subscribe_thread(&fx.thread_id, 0).await,
+        "subscribe",
+    );
+
+    // 1. Fresh Claude process enters plan permission mode and falls back to assistant text.
+    fx.send("report_permission_mode").await;
+    let items1 = collect_until(&mut sub.live_rx, is_turn_end).await;
+    let events1 = durable_events(&items1);
+    assert!(events1.iter().any(|ev| matches!(
+        ev,
+        DurableEvent::MessageCompleted { text, .. } if text == "permission_mode=plan"
+    )));
+    assert!(events1.iter().any(|ev| matches!(
+        ev,
+        DurableEvent::ProposedPlan { markdown, .. } if markdown == "permission_mode=plan"
+    )));
+
+    // 2. ExitPlanMode in Plan mode under FullAccess captures ProposedPlan and denies without
+    // interrupting the turn or creating a pending approval.
+    fx.send("trigger_permission_exit_plan").await;
+    let items2 = collect_until(&mut sub.live_rx, is_turn_end).await;
+    let events2 = durable_events(&items2);
+    assert!(matches!(
+        events2.last(),
+        Some(DurableEvent::TurnCompleted { .. })
+    ));
+    assert!(events2.iter().any(|ev| matches!(
+        ev,
+        DurableEvent::ProposedPlan { markdown, .. }
+            if markdown == "# Claude ExitPlanMode Plan\n1. Inspect\n2. Verify"
+    )));
+    assert!(events2.iter().any(|ev| matches!(
+        ev,
+        DurableEvent::MessageCompleted { text, .. } if text == "permission_denied"
+    )));
+    assert!(
+        !events2
+            .iter()
+            .any(|ev| matches!(ev, DurableEvent::PermissionRequested { .. }))
+    );
+
+    // 3. Switching back to Default sends set_permission_mode("default") and emits no ProposedPlan.
+    ok_or_panic(
+        fx.store
+            .set_thread_interaction_mode(&fx.thread_id, InteractionMode::Default)
+            .await,
+        "set_thread_interaction_mode default",
+    );
+    fx.send("report_permission_mode").await;
+    let items3 = collect_until(&mut sub.live_rx, is_turn_end).await;
+    let events3 = durable_events(&items3);
+    assert!(events3.iter().any(|ev| matches!(
+        ev,
+        DurableEvent::MessageCompleted { text, .. } if text == "permission_mode=default"
+    )));
+    assert!(
+        !events3
+            .iter()
+            .any(|ev| matches!(ev, DurableEvent::ProposedPlan { .. }))
+    );
+
+    fx.manager.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn claude_ask_user_question_prompts_even_under_full_access_and_populates_answers() {
+    let fx = setup(None).await;
+    ok_or_panic(
+        fx.store
+            .set_thread_runtime_mode(&fx.thread_id, RuntimeMode::FullAccess)
+            .await,
+        "set_thread_runtime_mode",
+    );
+    let mut sub = ok_or_panic(
+        fx.store.subscribe_thread(&fx.thread_id, 0).await,
+        "subscribe",
+    );
+
+    // 1. Accept AskUserQuestion -> updatedInput.answers maps question text -> chosen label.
+    fx.send("trigger_ask_user_question").await;
+    let request_id = match wait_for_event(&mut sub.live_rx, |ev| {
+        matches!(ev, DurableEvent::UserInputRequested { .. })
+    })
+    .await
+    {
+        DurableEvent::UserInputRequested {
+            request_id,
+            message,
+            requested_schema,
+            ..
+        } => {
+            assert_eq!(message, "Which database should we use?");
+            assert_eq!(
+                requested_schema.pointer("/properties/question_0/oneOf/0/const"),
+                Some(&json!("Postgres"))
+            );
+            assert!(
+                requested_schema
+                    .pointer("/properties/question_0_custom")
+                    .is_some()
+            );
+            request_id
+        }
+        other => panic!("expected UserInputRequested, got {other:?}"),
+    };
+
+    let waiting = ok_or_panic(fx.store.get_thread(&fx.thread_id).await, "get_thread");
+    assert_eq!(waiting.status, ThreadStatus::WaitingApproval);
+    assert_eq!(
+        waiting.pending_request_kind,
+        Some(PendingRequestKind::UserInput)
+    );
+
+    let res = ok_or_panic(
+        fx.manager
+            .respond_user_input(
+                &fx.thread_id,
+                &request_id,
+                UserInputAction::Accept,
+                Some(json!({ "question_0": "Postgres" })),
+            )
+            .await,
+        "respond accept",
+    );
+    assert!(!res.already_resolved);
+    assert_eq!(res.user_input.status, UserInputStatus::Answered);
+
+    let items = collect_until(&mut sub.live_rx, is_turn_end).await;
+    let events = durable_events(&items);
+    assert!(
+        events.iter().any(|ev| matches!(
+            ev,
+            DurableEvent::MessageCompleted { text, .. }
+                if text == "ask_user_answers:{\"Which database should we use?\":\"Postgres\"}"
+        )),
+        "{events:#?}"
+    );
+    assert!(matches!(
+        events.last(),
+        Some(DurableEvent::TurnCompleted { .. })
+    ));
+
+    // 2. Decline AskUserQuestion -> allow with empty answers.
+    fx.send("trigger_ask_user_question").await;
+    let request_id_2 = match wait_for_event(&mut sub.live_rx, |ev| {
+        matches!(ev, DurableEvent::UserInputRequested { .. })
+    })
+    .await
+    {
+        DurableEvent::UserInputRequested { request_id, .. } => request_id,
+        other => panic!("expected UserInputRequested, got {other:?}"),
+    };
+    ok_or_panic(
+        fx.manager
+            .respond_user_input(&fx.thread_id, &request_id_2, UserInputAction::Decline, None)
+            .await,
+        "respond decline",
+    );
+    let items2 = collect_until(&mut sub.live_rx, is_turn_end).await;
+    let events2 = durable_events(&items2);
+    assert!(
+        events2.iter().any(|ev| matches!(
+            ev,
+            DurableEvent::MessageCompleted { text, .. } if text == "ask_user_answers:{}"
+        )),
+        "{events2:#?}"
+    );
 
     fx.manager.shutdown_all().await;
 }

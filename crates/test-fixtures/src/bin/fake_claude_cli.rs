@@ -414,6 +414,14 @@ impl SessionState {
 }
 
 fn permission_request_for_prompt(prompt_text: &str) -> (&'static str, Value) {
+    if prompt_text.contains("trigger_permission_exit_plan") {
+        return (
+            "ExitPlanMode",
+            json!({
+                "plan": "# Claude ExitPlanMode Plan\n1. Inspect\n2. Verify"
+            }),
+        );
+    }
     if prompt_text.contains("trigger_permission_git") {
         return (
             "Edit",
@@ -525,6 +533,15 @@ fn handle_user_turn(msg: &Value, rx: &Receiver<Value>, state: &mut SessionState)
 
     let prompt_text = extract_user_text(msg);
 
+    if prompt_text.contains("report_permission_mode") {
+        send_assistant_text(
+            &state.session_id,
+            &format!("permission_mode={}", state.permission_mode),
+        );
+        send_result_success(&state.session_id);
+        return;
+    }
+
     if prompt_text.contains("trigger_auth_required") {
         let err_msg = "Authentication required: run claude auth login";
         send_assistant_text(&state.session_id, err_msg);
@@ -582,6 +599,95 @@ fn handle_user_turn(msg: &Value, rx: &Receiver<Value>, state: &mut SessionState)
                 "session_id": state.session_id,
                 "result": "unknown_control_unexpected"
             }));
+        }
+        return;
+    }
+
+    if prompt_text.contains("trigger_ask_user_question") {
+        let input = json!({
+            "questions": [
+                {
+                    "question": "Which database should we use?",
+                    "header": "Database",
+                    "multiSelect": false,
+                    "options": [
+                        { "label": "Postgres", "description": "Relational database" },
+                        { "label": "SQLite", "description": "Embedded database" }
+                    ]
+                }
+            ]
+        });
+        write_frame(&json!({
+            "type": "assistant",
+            "session_id": state.session_id,
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "toolu_ask_1",
+                        "name": "AskUserQuestion",
+                        "input": input
+                    }
+                ]
+            }
+        }));
+        write_frame(&json!({
+            "type": "control_request",
+            "request_id": "ask-1",
+            "request": {
+                "subtype": "can_use_tool",
+                "tool_name": "AskUserQuestion",
+                "input": input,
+                "tool_use_id": "toolu_ask_1"
+            }
+        }));
+        let (resp_opt, interrupted) =
+            wait_for_control_response_or_interrupt(rx, "ask-1", Duration::from_secs(10), state);
+        if interrupted {
+            send_result_interrupted(&state.session_id);
+            return;
+        }
+        let Some(resp) = resp_opt else {
+            send_result_interrupted(&state.session_id);
+            return;
+        };
+        let behavior = resp
+            .pointer("/response/response/behavior")
+            .and_then(Value::as_str);
+        let deny_interrupt = resp
+            .pointer("/response/response/interrupt")
+            .and_then(Value::as_bool)
+            == Some(true);
+        if behavior == Some("allow") {
+            let answers = match resp
+                .pointer("/response/response/updatedInput/answers")
+                .cloned()
+            {
+                Some(val) => val,
+                None => Value::Null,
+            };
+            write_frame(&json!({
+                "type": "user",
+                "session_id": state.session_id,
+                "message": {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "toolu_ask_1",
+                            "content": "answered"
+                        }
+                    ]
+                }
+            }));
+            send_assistant_text(&state.session_id, &format!("ask_user_answers:{answers}"));
+            send_result_success(&state.session_id);
+        } else if behavior == Some("deny") && deny_interrupt {
+            send_result_interrupted(&state.session_id);
+        } else {
+            send_assistant_text(&state.session_id, "ask_user_denied");
+            send_result_success(&state.session_id);
         }
         return;
     }

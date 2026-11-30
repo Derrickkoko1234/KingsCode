@@ -13,7 +13,8 @@ use kingscode_core::CoreStore;
 use kingscode_core::rules::{RuleVerdict, permission_subject, rule_candidate};
 use kingscode_protocol::{
     AgentConfigOption, AgentConfigValue, ApprovalDecision, ApprovalStatus, AttachmentRef,
-    DurableEvent, EphemeralDelta, PlanEntry, ThreadStatus, TurnStatus,
+    DurableEvent, EphemeralDelta, InteractionMode, PlanEntry, ThreadStatus, TurnStatus,
+    UserInputAction, UserInputStatus,
 };
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -37,6 +38,8 @@ const MAX_INLINE_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 const MAX_INLINE_IMAGE_BYTES_U64: u64 = 10 * 1024 * 1024;
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 const INTERRUPT_GRACE: Duration = Duration::from_secs(2);
+const MAX_PLAN_FILE_BYTES: u64 = 1024 * 1024;
+const PLAN_MODE_FALLBACK_INSTRUCTION: &str = "Plan mode is active. Analyze the task, inspect relevant files read-only, and present a step-by-step plan without editing files or running destructive or mutating commands.";
 
 /// Commands dispatched to a thread's single Session Actor (ACP or native Claude Code).
 pub enum SessionCommand {
@@ -46,6 +49,7 @@ pub enum SessionCommand {
         attachments: Vec<AttachmentRef>,
         model: Option<String>,
         config_values: Vec<AgentConfigValue>,
+        interaction_mode: InteractionMode,
         /// Pre-turn checkpoint commit, passed back to the post-turn checkpoint hook.
         pre_commit_sha: Option<String>,
     },
@@ -64,6 +68,11 @@ pub enum SessionCommand {
     RespondPermission {
         approval_id: String,
         decision: ApprovalDecision,
+    },
+    RespondUserInput {
+        request_id: String,
+        action: UserInputAction,
+        content: Option<Value>,
     },
     Shutdown {
         reply: oneshot::Sender<()>,
@@ -100,6 +109,131 @@ enum OutgoingRpcKind {
         config_id: String,
         value: String,
     },
+    /// `session/set_mode` sent ahead of a prompt to enter or leave plan mode.
+    SetSessionMode {
+        turn_id: String,
+        mode_id: String,
+    },
+}
+
+#[derive(Debug, Default)]
+struct SessionModes {
+    current_mode_id: Option<String>,
+    available_mode_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+enum PrePlanModeState {
+    SessionMode(String),
+    ConfigOption { config_id: String, value: String },
+}
+
+fn is_acp_plan_mode_id(mode_id: &str) -> bool {
+    let segment = match mode_id.trim().rsplit('#').next() {
+        Some(seg) => seg,
+        None => mode_id.trim(),
+    };
+    let lower = segment.to_ascii_lowercase();
+    lower == "plan" || lower == "architect"
+}
+
+fn parse_session_modes(result: &Value) -> SessionModes {
+    let Some(modes) = result.get("modes") else {
+        return SessionModes::default();
+    };
+    let current_mode_id = modes
+        .get("currentModeId")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let available_mode_ids = match modes.get("availableModes").and_then(Value::as_array) {
+        Some(items) => items
+            .iter()
+            .filter_map(|item| item.get("id").and_then(Value::as_str).map(str::to_string))
+            .collect(),
+        None => Vec::new(),
+    };
+    SessionModes {
+        current_mode_id,
+        available_mode_ids,
+    }
+}
+
+fn is_acp_exit_plan_mode_request(tool_call: Option<&Value>, params: &Value) -> bool {
+    if tool_call
+        .and_then(|tc| tc.pointer("/_meta/claudeCode/toolName"))
+        .and_then(Value::as_str)
+        == Some("ExitPlanMode")
+    {
+        return true;
+    }
+    if tool_call
+        .and_then(|tc| tc.get("kind"))
+        .and_then(Value::as_str)
+        != Some("switch_mode")
+    {
+        return false;
+    }
+    if tool_call
+        .and_then(|tc| tc.get("title"))
+        .and_then(Value::as_str)
+        == Some("Approve Plan")
+        || params.get("title").and_then(Value::as_str) == Some("Ready to code?")
+    {
+        return true;
+    }
+    tool_call
+        .and_then(|tc| tc.get("rawInput"))
+        .is_some_and(|raw| raw.get("plan").is_some() || raw.get("planFilePath").is_some())
+}
+
+async fn read_plan_file_bounded(path: &str) -> Option<String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let meta = match tokio::fs::metadata(trimmed).await {
+        Ok(meta) => meta,
+        Err(err) => {
+            debug!(path = %trimmed, error = %err, "failed to stat ACP planFilePath");
+            return None;
+        }
+    };
+    if meta.len() > MAX_PLAN_FILE_BYTES {
+        warn!(
+            path = %trimmed,
+            size = meta.len(),
+            "ignoring oversized ACP planFilePath"
+        );
+        return None;
+    }
+    let content = match tokio::fs::read_to_string(trimmed).await {
+        Ok(content) => content,
+        Err(err) => {
+            debug!(path = %trimmed, error = %err, "failed to read ACP planFilePath");
+            return None;
+        }
+    };
+    if content.trim().is_empty() {
+        None
+    } else {
+        Some(content)
+    }
+}
+
+async fn extract_acp_plan_markdown(tool_call: Option<&Value>) -> Option<String> {
+    let Some(raw_input) = tool_call.and_then(|tc| tc.get("rawInput")) else {
+        return None;
+    };
+    if let Some(plan_file_path) = raw_input.get("planFilePath").and_then(Value::as_str)
+        && let Some(content) = read_plan_file_bounded(plan_file_path).await
+    {
+        return Some(content);
+    }
+    raw_input
+        .get("plan")
+        .and_then(Value::as_str)
+        .filter(|text| !text.trim().is_empty())
+        .map(str::to_string)
 }
 
 struct PendingPermissionEntry {
@@ -109,9 +243,17 @@ struct PendingPermissionEntry {
     reject_option_id: String,
 }
 
+struct PendingUserInputEntry {
+    jsonrpc_id: Value,
+    turn_id: Option<String>,
+}
+
 struct ActiveTurnState {
     turn_id: String,
     pre_commit_sha: Option<String>,
+    interaction_mode: InteractionMode,
+    produced_proposed_plan: bool,
+    last_assistant_message: Option<String>,
     message_id: String,
     message_buf: String,
     message_offset: u64,
@@ -126,10 +268,17 @@ struct ActiveTurnState {
 }
 
 impl ActiveTurnState {
-    fn new(turn_id: String, pre_commit_sha: Option<String>) -> Self {
+    fn new(
+        turn_id: String,
+        pre_commit_sha: Option<String>,
+        interaction_mode: InteractionMode,
+    ) -> Self {
         Self {
             turn_id,
             pre_commit_sha,
+            interaction_mode,
+            produced_proposed_plan: false,
+            last_assistant_message: None,
             message_id: Uuid::new_v4().to_string(),
             message_buf: String::new(),
             message_offset: 0,
@@ -186,13 +335,14 @@ impl RunningProcess {
 }
 
 /// `initialize` params KingsCode sends to every ACP agent. The terminal-auth
-/// and URL elicitation capabilities make agents advertise their sign-in methods.
+/// and elicitation capabilities make agents advertise their sign-in methods
+/// and send user questions as structured form elicitations.
 pub(crate) fn initialize_params() -> Value {
     json!({
         "protocolVersion": 1,
         "clientCapabilities": {
             "auth": { "terminal": true },
-            "elicitation": { "url": {} },
+            "elicitation": { "form": {}, "url": {} },
             "_meta": { "terminal-auth": true }
         },
         "clientInfo": {
@@ -466,10 +616,13 @@ pub fn spawn_acp_session_actor(
             next_rpc_id: 0,
             outgoing_requests: HashMap::new(),
             pending_permissions: HashMap::new(),
+            pending_user_inputs: HashMap::new(),
             active_turn: None,
             queued_prompt: None,
             interrupt_deadline: None,
             session_config: SessionConfig::default(),
+            session_modes: SessionModes::default(),
+            pre_plan_mode: None,
         };
         actor.run(cmd_rx).await;
     });
@@ -488,7 +641,9 @@ struct QueuedPrompt {
     pre_commit_sha: Option<String>,
     text: String,
     attachments: Vec<AttachmentRef>,
+    interaction_mode: InteractionMode,
     pending_settings: VecDeque<RequestedSetting>,
+    interaction_mode_applied: bool,
 }
 
 struct AcpActor {
@@ -507,11 +662,16 @@ struct AcpActor {
     next_rpc_id: u64,
     outgoing_requests: HashMap<String, OutgoingRpcKind>,
     pending_permissions: HashMap<String, PendingPermissionEntry>,
+    pending_user_inputs: HashMap<String, PendingUserInputEntry>,
     active_turn: Option<ActiveTurnState>,
     queued_prompt: Option<QueuedPrompt>,
     interrupt_deadline: Option<Instant>,
     /// Config options of the live ACP session, used to apply only changed values.
     session_config: SessionConfig,
+    /// Session modes advertised in `session/new|load|resume` and `current_mode_update`.
+    session_modes: SessionModes,
+    /// Previous mode remembered before switching an ACP session into plan mode.
+    pre_plan_mode: Option<PrePlanModeState>,
 }
 
 impl AcpActor {
@@ -610,6 +770,9 @@ impl AcpActor {
         }
         if !turn.message_buf.is_empty() {
             let text = std::mem::take(&mut turn.message_buf);
+            if !text.trim().is_empty() {
+                turn.last_assistant_message = Some(text.clone());
+            }
             let message_id = std::mem::replace(&mut turn.message_id, Uuid::new_v4().to_string());
             let idx = turn.content_index;
             turn.content_index += 1;
@@ -747,11 +910,43 @@ impl AcpActor {
         }
     }
 
+    async fn cancel_all_pending_user_inputs(&mut self) {
+        let entries: Vec<(String, PendingUserInputEntry)> =
+            self.pending_user_inputs.drain().collect();
+        for (request_id, entry) in entries {
+            let _ = self
+                .send_json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": entry.jsonrpc_id,
+                    "result": {
+                        "action": "cancel"
+                    }
+                }))
+                .await;
+            let _ = self.store.cancel_pending_user_input(&request_id).await;
+            let _ = self
+                .store
+                .append_durable_event(
+                    &self.config.thread_id,
+                    entry.turn_id.as_deref(),
+                    DurableEvent::UserInputResolved {
+                        thread_id: self.config.thread_id.clone(),
+                        turn_id: entry.turn_id.clone(),
+                        request_id,
+                        status: UserInputStatus::Cancelled,
+                        content: None,
+                    },
+                )
+                .await;
+        }
+    }
+
     async fn start_or_send_prompt(&mut self, prompt: QueuedPrompt) {
         self.increment_active_turns();
         self.active_turn = Some(ActiveTurnState::new(
             prompt.turn_id.clone(),
             prompt.pre_commit_sha.clone(),
+            prompt.interaction_mode,
         ));
         self.queued_prompt = Some(prompt);
 
@@ -826,6 +1021,183 @@ impl AcpActor {
                 self.fail_active_turn(err, false).await;
             }
             return;
+        }
+
+        if !prompt.interaction_mode_applied {
+            prompt.interaction_mode_applied = true;
+            match prompt.interaction_mode {
+                InteractionMode::Plan => {
+                    if let Some(plan_mode_id) = self
+                        .session_modes
+                        .available_mode_ids
+                        .iter()
+                        .find(|id| is_acp_plan_mode_id(id))
+                        .cloned()
+                    {
+                        if self.pre_plan_mode.is_none()
+                            && let Some(ref current_id) = self.session_modes.current_mode_id
+                            && !is_acp_plan_mode_id(current_id)
+                        {
+                            self.pre_plan_mode =
+                                Some(PrePlanModeState::SessionMode(current_id.clone()));
+                        }
+                        if self.session_modes.current_mode_id.as_deref()
+                            != Some(plan_mode_id.as_str())
+                        {
+                            let kind = OutgoingRpcKind::SetSessionMode {
+                                turn_id: prompt.turn_id.clone(),
+                                mode_id: plan_mode_id.clone(),
+                            };
+                            let params = json!({
+                                "sessionId": session_id,
+                                "modeId": plan_mode_id,
+                            });
+                            self.queued_prompt = Some(prompt);
+                            if let Err(err) =
+                                self.send_request("session/set_mode", params, kind).await
+                            {
+                                self.fail_active_turn(err, false).await;
+                            }
+                            return;
+                        }
+                    } else if let Some((config_id, target_value, previous_value)) =
+                        (!self.session_config.uses_legacy_set_model)
+                            .then(|| {
+                                self.session_config.options.iter().find_map(|option| {
+                                    if option.category.as_deref() != Some("mode") {
+                                        return None;
+                                    }
+                                    let Some(choice) = option
+                                        .choices
+                                        .iter()
+                                        .find(|c| is_acp_plan_mode_id(&c.value))
+                                    else {
+                                        return None;
+                                    };
+                                    Some((
+                                        option.id.clone(),
+                                        choice.value.clone(),
+                                        option.current_value.clone(),
+                                    ))
+                                })
+                            })
+                            .flatten()
+                    {
+                        if self.pre_plan_mode.is_none()
+                            && let Some(ref current_value) = previous_value
+                            && !is_acp_plan_mode_id(current_value)
+                        {
+                            self.pre_plan_mode = Some(PrePlanModeState::ConfigOption {
+                                config_id: config_id.clone(),
+                                value: current_value.clone(),
+                            });
+                        }
+                        if previous_value.as_deref() != Some(target_value.as_str()) {
+                            let kind = OutgoingRpcKind::SetSessionSetting {
+                                turn_id: prompt.turn_id.clone(),
+                                config_id: config_id.clone(),
+                                value: target_value.clone(),
+                            };
+                            let params = json!({
+                                "sessionId": session_id,
+                                "configId": config_id,
+                                "value": target_value,
+                            });
+                            self.queued_prompt = Some(prompt);
+                            if let Err(err) = self
+                                .send_request("session/set_config_option", params, kind)
+                                .await
+                            {
+                                self.fail_active_turn(err, false).await;
+                            }
+                            return;
+                        }
+                    } else {
+                        // Agent has no native plan mode; instruct the prompt itself without
+                        // altering the persisted DurableEvent::UserMessage.
+                        prompt.text = if prompt.text.trim().is_empty() {
+                            PLAN_MODE_FALLBACK_INSTRUCTION.to_string()
+                        } else {
+                            format!("{PLAN_MODE_FALLBACK_INSTRUCTION}\n\n{}", prompt.text)
+                        };
+                    }
+                }
+                InteractionMode::Default => {
+                    // A session resumed after a restart can still be in the agent's plan mode
+                    // with no remembered pre-plan mode; leave it for `default` (or the first
+                    // non-plan mode) so a default-mode turn can edit again.
+                    if self.pre_plan_mode.is_none()
+                        && self
+                            .session_modes
+                            .current_mode_id
+                            .as_deref()
+                            .is_some_and(is_acp_plan_mode_id)
+                    {
+                        let available = &self.session_modes.available_mode_ids;
+                        let fallback = match available.iter().find(|id| id.as_str() == "default") {
+                            Some(id) => Some(id.clone()),
+                            None => available
+                                .iter()
+                                .find(|id| !is_acp_plan_mode_id(id))
+                                .cloned(),
+                        };
+                        if let Some(mode_id) = fallback {
+                            self.pre_plan_mode = Some(PrePlanModeState::SessionMode(mode_id));
+                        }
+                    }
+                    if let Some(previous) = self.pre_plan_mode.take() {
+                        match previous {
+                            PrePlanModeState::SessionMode(mode_id) => {
+                                if self.session_modes.current_mode_id.as_deref()
+                                    != Some(mode_id.as_str())
+                                {
+                                    let kind = OutgoingRpcKind::SetSessionMode {
+                                        turn_id: prompt.turn_id.clone(),
+                                        mode_id: mode_id.clone(),
+                                    };
+                                    let params = json!({
+                                        "sessionId": session_id,
+                                        "modeId": mode_id,
+                                    });
+                                    self.queued_prompt = Some(prompt);
+                                    if let Err(err) =
+                                        self.send_request("session/set_mode", params, kind).await
+                                    {
+                                        self.fail_active_turn(err, false).await;
+                                    }
+                                    return;
+                                }
+                            }
+                            PrePlanModeState::ConfigOption { config_id, value } => {
+                                let requested =
+                                    RequestedSetting::Config(AgentConfigValue { config_id, value });
+                                if let Some((resolved_id, resolved_value)) =
+                                    self.plan_setting_change(&requested)
+                                {
+                                    let kind = OutgoingRpcKind::SetSessionSetting {
+                                        turn_id: prompt.turn_id.clone(),
+                                        config_id: resolved_id.clone(),
+                                        value: resolved_value.clone(),
+                                    };
+                                    let params = json!({
+                                        "sessionId": session_id,
+                                        "configId": resolved_id,
+                                        "value": resolved_value,
+                                    });
+                                    self.queued_prompt = Some(prompt);
+                                    if let Err(err) = self
+                                        .send_request("session/set_config_option", params, kind)
+                                        .await
+                                    {
+                                        self.fail_active_turn(err, false).await;
+                                    }
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         let mut path_only_attachments = Vec::with_capacity(prompt.attachments.len());
@@ -1009,6 +1381,37 @@ impl AcpActor {
                 None => "Approve tool execution",
             };
             let (allow_option_id, reject_option_id) = pick_permission_options(params);
+            if let Some(turn_id) = self
+                .active_turn
+                .as_ref()
+                .filter(|t| t.interaction_mode == InteractionMode::Plan)
+                .map(|t| t.turn_id.clone())
+                && is_acp_exit_plan_mode_request(tool_call, params)
+            {
+                // Intercept ExitPlanMode before approval rules so FullAccess never auto-approves
+                // exiting plan mode; reply with the agent's reject option to stay in planning.
+                if let Some(markdown) = extract_acp_plan_markdown(tool_call).await {
+                    if let Some(turn) = self.active_turn.as_mut() {
+                        turn.produced_proposed_plan = true;
+                    }
+                    let _ = self
+                        .store
+                        .append_durable_event(
+                            &self.config.thread_id,
+                            Some(&turn_id),
+                            DurableEvent::ProposedPlan {
+                                thread_id: self.config.thread_id.clone(),
+                                turn_id: turn_id.clone(),
+                                plan_id: Uuid::new_v4().to_string(),
+                                markdown,
+                            },
+                        )
+                        .await;
+                }
+                self.reply_permission_option(req_id, &reject_option_id)
+                    .await;
+                return;
+            }
             let turn_id = self.active_turn.as_ref().map(|t| t.turn_id.clone());
             let subject = permission_subject(params, &self.config.cwd);
             let verdict = match self
@@ -1117,6 +1520,70 @@ impl AcpActor {
             return;
         }
 
+        if method == "elicitation/create"
+            && params.get("mode").and_then(Value::as_str) == Some("form")
+        {
+            let message = match params.get("message").and_then(Value::as_str) {
+                Some(text) => text,
+                None => "Please provide input.",
+            };
+            let requested_schema = match params.get("requestedSchema") {
+                Some(schema) if !schema.is_null() => schema.clone(),
+                _ => json!({ "type": "object", "properties": {} }),
+            };
+            let turn_id = self.active_turn.as_ref().map(|t| t.turn_id.clone());
+            let pending = match self
+                .store
+                .insert_pending_user_input(
+                    &self.config.thread_id,
+                    turn_id.as_deref(),
+                    message,
+                    requested_schema,
+                )
+                .await
+            {
+                Ok(pending) => pending,
+                Err(err) => {
+                    warn!(error = %err, "failed to persist pending user input; cancelling");
+                    let _ = self
+                        .send_json(&json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": { "action": "cancel" }
+                        }))
+                        .await;
+                    return;
+                }
+            };
+            let request_id = pending.id.clone();
+            self.pending_user_inputs.insert(
+                request_id.clone(),
+                PendingUserInputEntry {
+                    jsonrpc_id: req_id,
+                    turn_id: turn_id.clone(),
+                },
+            );
+            let _ = self
+                .store
+                .update_thread_status(&self.config.thread_id, ThreadStatus::WaitingApproval, None)
+                .await;
+            let _ = self
+                .store
+                .append_durable_event(
+                    &self.config.thread_id,
+                    turn_id.as_deref(),
+                    DurableEvent::UserInputRequested {
+                        thread_id: self.config.thread_id.clone(),
+                        turn_id: turn_id.clone(),
+                        request_id,
+                        message: pending.message,
+                        requested_schema: pending.requested_schema,
+                    },
+                )
+                .await;
+            return;
+        }
+
         // Answer all unknown agent->client JSON-RPC requests cleanly so the agent never deadlocks.
         let _ = self
             .send_json(&json!({
@@ -1165,6 +1632,34 @@ impl AcpActor {
                     options: parse_config_options(items),
                     uses_legacy_set_model: false,
                 };
+            }
+            return;
+        }
+        if msg
+            .pointer("/params/update/sessionUpdate")
+            .and_then(Value::as_str)
+            == Some("current_mode_update")
+        {
+            if let Some(mode_id) = msg
+                .pointer("/params/update/currentModeId")
+                .and_then(Value::as_str)
+            {
+                self.session_modes.current_mode_id = Some(mode_id.to_string());
+                if !self.is_replaying_load
+                    && let Some(turn) = self.active_turn.as_ref()
+                {
+                    let _ = self
+                        .store
+                        .append_durable_event(
+                            &self.config.thread_id,
+                            Some(&turn.turn_id),
+                            DurableEvent::ModeChanged {
+                                thread_id: self.config.thread_id.clone(),
+                                mode_id: mode_id.to_string(),
+                            },
+                        )
+                        .await;
+                }
             }
             return;
         }
@@ -1287,6 +1782,12 @@ impl AcpActor {
                     Some(v) => v.clone(),
                     None => json!({}),
                 };
+                // Claude's ACP adapter tags a subagent's calls with the Task call that runs it.
+                let parent_call_id = update
+                    .pointer("/_meta/claudeCode/parentToolUseId")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_string);
                 turn.tool_calls.insert(call_id.clone(), title.clone());
                 let _ = self
                     .store
@@ -1300,6 +1801,7 @@ impl AcpActor {
                             title,
                             tool_kind,
                             raw_input,
+                            parent_call_id,
                         },
                     )
                     .await;
@@ -1381,21 +1883,6 @@ impl AcpActor {
                     )
                     .await;
             }
-            "current_mode_update" => {
-                if let Some(mode_id) = update.get("currentModeId").and_then(Value::as_str) {
-                    let _ = self
-                        .store
-                        .append_durable_event(
-                            &self.config.thread_id,
-                            Some(&turn.turn_id),
-                            DurableEvent::ModeChanged {
-                                thread_id: self.config.thread_id.clone(),
-                                mode_id: mode_id.to_string(),
-                            },
-                        )
-                        .await;
-                }
-            }
             "usage_update" => {
                 let used = match update.get("used").and_then(Value::as_u64) {
                     Some(v) => v,
@@ -1407,7 +1894,11 @@ impl AcpActor {
                 };
                 let cost_usd = update.pointer("/cost/amount").and_then(Value::as_f64);
                 turn.last_context_used = i64::try_from(used).ok();
-                turn.last_context_size = i64::try_from(size).ok();
+                turn.last_context_size = if size > 0 {
+                    i64::try_from(size).ok()
+                } else {
+                    None
+                };
                 turn.last_cost_usd = cost_usd;
                 let _ = self
                     .store
@@ -1459,6 +1950,16 @@ impl AcpActor {
                     value = %value,
                     error = %error_obj,
                     "ACP agent rejected a session setting; continuing with the prompt"
+                );
+                self.continue_queued_prompt(turn_id).await;
+                return;
+            }
+            if let OutgoingRpcKind::SetSessionMode { turn_id, mode_id } = &kind {
+                warn!(
+                    thread_id = %self.config.thread_id,
+                    mode_id = %mode_id,
+                    error = %error_obj,
+                    "ACP agent rejected session/set_mode; continuing with the prompt"
                 );
                 self.continue_queued_prompt(turn_id).await;
                 return;
@@ -1578,6 +2079,7 @@ impl AcpActor {
                 };
                 self.interrupt_deadline = None;
                 self.cancel_all_pending_permissions().await;
+                self.cancel_all_pending_user_inputs().await;
 
                 if let Some(mut turn) = self.active_turn.take()
                     && turn.turn_id == turn_id
@@ -1616,6 +2118,25 @@ impl AcpActor {
                             .await;
                         self.notify_turn_ended(TurnOutcome::Interrupted);
                     } else {
+                        if turn.interaction_mode == InteractionMode::Plan
+                            && !turn.produced_proposed_plan
+                            && let Some(markdown) = turn.last_assistant_message.take()
+                            && !markdown.trim().is_empty()
+                        {
+                            let _ = self
+                                .store
+                                .append_durable_event(
+                                    &self.config.thread_id,
+                                    Some(&turn.turn_id),
+                                    DurableEvent::ProposedPlan {
+                                        thread_id: self.config.thread_id.clone(),
+                                        turn_id: turn.turn_id.clone(),
+                                        plan_id: Uuid::new_v4().to_string(),
+                                        markdown,
+                                    },
+                                )
+                                .await;
+                        }
                         let _ = self
                             .store
                             .finish_turn(
@@ -1656,12 +2177,17 @@ impl AcpActor {
                 self.record_applied_setting(&config_id, value, result);
                 self.continue_queued_prompt(&turn_id).await;
             }
+            OutgoingRpcKind::SetSessionMode { turn_id, mode_id } => {
+                self.session_modes.current_mode_id = Some(mode_id);
+                self.continue_queued_prompt(&turn_id).await;
+            }
         }
     }
 
     async fn on_session_ready(&mut self, session_id: String, result: &Value) {
         self.acp_session_id = Some(session_id.clone());
         self.session_config = parse_session_config(result);
+        self.session_modes = parse_session_modes(result);
         let _ = self
             .store
             .update_thread_provider_session_id(&self.config.thread_id, &session_id)
@@ -1678,6 +2204,7 @@ impl AcpActor {
                 attachments,
                 model,
                 config_values,
+                interaction_mode,
                 pre_commit_sha,
             } => {
                 let pending_settings = model
@@ -1690,7 +2217,9 @@ impl AcpActor {
                     pre_commit_sha,
                     text,
                     attachments,
+                    interaction_mode,
                     pending_settings,
+                    interaction_mode_applied: false,
                 })
                 .await;
                 None
@@ -1714,7 +2243,10 @@ impl AcpActor {
                         }
                         ApprovalDecision::Deny => ApprovalStatus::Denied,
                     };
-                    if self.pending_permissions.is_empty() && self.active_turn.is_some() {
+                    if self.pending_permissions.is_empty()
+                        && self.pending_user_inputs.is_empty()
+                        && self.active_turn.is_some()
+                    {
                         let _ = self
                             .store
                             .update_thread_status(
@@ -1741,8 +2273,75 @@ impl AcpActor {
                 }
                 None
             }
+            SessionCommand::RespondUserInput {
+                request_id,
+                action,
+                content,
+            } => {
+                if let Some(entry) = self.pending_user_inputs.remove(&request_id) {
+                    let (reply_payload, status, resolved_content) = match action {
+                        UserInputAction::Accept => {
+                            let reply_content = match content {
+                                Some(val) if val.is_object() => val,
+                                _ => json!({}),
+                            };
+                            (
+                                json!({
+                                    "action": "accept",
+                                    "content": reply_content,
+                                }),
+                                UserInputStatus::Answered,
+                                Some(reply_content),
+                            )
+                        }
+                        UserInputAction::Decline => (
+                            json!({
+                                "action": "decline",
+                            }),
+                            UserInputStatus::Declined,
+                            None,
+                        ),
+                    };
+                    let _ = self
+                        .send_json(&json!({
+                            "jsonrpc": "2.0",
+                            "id": entry.jsonrpc_id,
+                            "result": reply_payload,
+                        }))
+                        .await;
+                    if self.pending_permissions.is_empty()
+                        && self.pending_user_inputs.is_empty()
+                        && self.active_turn.is_some()
+                    {
+                        let _ = self
+                            .store
+                            .update_thread_status(
+                                &self.config.thread_id,
+                                ThreadStatus::Running,
+                                None,
+                            )
+                            .await;
+                    }
+                    let _ = self
+                        .store
+                        .append_durable_event(
+                            &self.config.thread_id,
+                            entry.turn_id.as_deref(),
+                            DurableEvent::UserInputResolved {
+                                thread_id: self.config.thread_id.clone(),
+                                turn_id: entry.turn_id.clone(),
+                                request_id,
+                                status,
+                                content: resolved_content,
+                            },
+                        )
+                        .await;
+                }
+                None
+            }
             SessionCommand::Interrupt => {
                 self.cancel_all_pending_permissions().await;
+                self.cancel_all_pending_user_inputs().await;
                 if let Some(ref session_id) = self.acp_session_id {
                     let _ = self
                         .send_json(&json!({
@@ -1776,6 +2375,7 @@ impl AcpActor {
     async fn shutdown_process(&mut self, cancel_running: bool) {
         if cancel_running {
             self.cancel_all_pending_permissions().await;
+            self.cancel_all_pending_user_inputs().await;
             if let Some(ref session_id) = self.acp_session_id {
                 let _ = self
                     .send_json(&json!({
@@ -1796,6 +2396,8 @@ impl AcpActor {
         self.acp_session_id = None;
         self.outgoing_requests.clear();
         self.session_config = SessionConfig::default();
+        self.session_modes = SessionModes::default();
+        self.pre_plan_mode = None;
         let stderr_tail = proc_state.stderr_tail.lock().clone();
         if cancel_running && self.active_turn.is_some() {
             self.interrupt_active_turn("shutdown").await;
@@ -1844,12 +2446,14 @@ impl AcpActor {
                         Some(Err(err)) => {
                             warn!(thread_id = %self.config.thread_id, error = %err, "ACP stdout stream error");
                             self.cancel_all_pending_permissions().await;
+                            self.cancel_all_pending_user_inputs().await;
                             self.fail_active_turn(err, false).await;
                             self.shutdown_process(false).await;
                         }
                         None => {
                             // stdout closed (process exited).
                             self.cancel_all_pending_permissions().await;
+                            self.cancel_all_pending_user_inputs().await;
                             if self.active_turn.is_some() {
                                 if self.interrupt_deadline.is_some() {
                                     self.interrupt_active_turn("process exited during interrupt").await;

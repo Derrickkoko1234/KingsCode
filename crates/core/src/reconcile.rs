@@ -19,6 +19,7 @@ pub struct ReconcileReport {
     pub reaped_processes: usize,
     pub interrupted_turns: u64,
     pub expired_approvals: u64,
+    pub expired_user_inputs: u64,
     pub reset_threads: u64,
     pub missing_worktrees: u64,
     pub removed_orphaned_blobs: usize,
@@ -93,6 +94,10 @@ pub async fn reconcile_on_startup(store: &CoreStore) -> Result<ReconcileReport, 
         Err(err) => return Err(err),
     };
     report.expired_approvals = match store.expire_pending_approvals(now_ms).await {
+        Ok(count) => count,
+        Err(err) => return Err(err),
+    };
+    report.expired_user_inputs = match store.expire_pending_user_inputs(now_ms).await {
         Ok(count) => count,
         Err(err) => return Err(err),
     };

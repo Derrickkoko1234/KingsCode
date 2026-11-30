@@ -341,6 +341,21 @@ impl GitRunner {
         }
     }
 
+    pub(crate) fn apply_sanitized_env(cmd: &mut Command, base_env: &BTreeMap<String, String>) {
+        cmd.env_clear();
+        for key in ALLOWED_INHERITED_ENV_KEYS {
+            if let Some(val) = base_env.get(*key) {
+                cmd.env(key, val);
+            } else if let Some(val) = std::env::var_os(key) {
+                cmd.env(key, val);
+            }
+        }
+        cmd.env("GIT_TERMINAL_PROMPT", "0");
+        cmd.env("GIT_ASKPASS", "");
+        cmd.env("SSH_ASKPASS", "");
+        cmd.env("LC_ALL", "C");
+    }
+
     /// Spawns `git -C <cwd> <args>` with a sanitized environment and bounded output capture.
     #[allow(clippy::too_many_arguments)]
     async fn execute<S: AsRef<OsStr>>(
@@ -356,21 +371,10 @@ impl GitRunner {
     ) -> Result<ExecutedGit, GitError> {
         let mut cmd = Command::new("git");
         cmd.arg("-C").arg(cwd).args(args);
-        cmd.env_clear();
-        for key in ALLOWED_INHERITED_ENV_KEYS {
-            if let Some(val) = base_env.get(*key) {
-                cmd.env(key, val);
-            } else if let Some(val) = std::env::var_os(key) {
-                cmd.env(key, val);
-            }
-        }
+        Self::apply_sanitized_env(&mut cmd, base_env);
         for (key, val) in extra_env {
             cmd.env(key, val);
         }
-        cmd.env("GIT_TERMINAL_PROMPT", "0");
-        cmd.env("GIT_ASKPASS", "");
-        cmd.env("SSH_ASKPASS", "");
-        cmd.env("LC_ALL", "C");
         if literal_pathspecs {
             cmd.env("GIT_LITERAL_PATHSPECS", "1");
         }

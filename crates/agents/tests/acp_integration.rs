@@ -10,8 +10,9 @@ use kingscode_core::{CoreDb, CoreStore, ThreadBroadcastItem};
 use kingscode_env::EnvResolver;
 use kingscode_protocol::{
     AgentAuthMethodKind, AgentAuthState, AgentConfigValue, AgentLogin, AgentLoginPhase,
-    AppSettings, ApprovalDecision, ApprovalStatus, DurableEvent, ProjectAddParams,
-    ThreadCreateParams, ThreadStatus, TurnStatus,
+    AppSettings, ApprovalDecision, ApprovalStatus, DurableEvent, InteractionMode,
+    PendingRequestKind, ProjectAddParams, RuntimeMode, ThreadCreateParams, ThreadStatus,
+    TurnStatus, UserInputAction, UserInputStatus,
 };
 use kingscode_test_fixtures::fake_acp_agent_bin_path;
 
@@ -98,6 +99,8 @@ async fn acp_happy_path_permission_interrupt_unknown_malformed_and_hang() {
                     provider_agent_id: None,
                     model: None,
                     workspace_mode: None,
+                    runtime_mode: None,
+                    interaction_mode: None,
                     branch: None,
                     base_ref: None,
                     worktree_path: None,
@@ -405,6 +408,8 @@ async fn acp_session_load_suppresses_duplicate_history_replay() {
                     provider_agent_id: None,
                     model: None,
                     workspace_mode: None,
+                    runtime_mode: None,
+                    interaction_mode: None,
                     branch: None,
                     base_ref: None,
                     worktree_path: None,
@@ -497,6 +502,8 @@ async fn create_thread_in(store: &CoreStore, proj_dir: &tempfile::TempDir) -> St
                     provider_agent_id: None,
                     model: None,
                     workspace_mode: None,
+                    runtime_mode: None,
+                    interaction_mode: None,
                     branch: None,
                     base_ref: None,
                     worktree_path: None,
@@ -970,6 +977,8 @@ async fn acp_binds_uploaded_attachment_and_sends_image_content_block() {
                     provider_agent_id: None,
                     model: None,
                     workspace_mode: None,
+                    runtime_mode: None,
+                    interaction_mode: None,
                     branch: None,
                     base_ref: None,
                     worktree_path: None,
@@ -1076,6 +1085,8 @@ async fn local_mode_rejects_concurrent_turns_on_same_project_while_worktree_succ
                     provider_agent_id: None,
                     model: None,
                     workspace_mode: None,
+                    runtime_mode: None,
+                    interaction_mode: None,
                     branch: None,
                     base_ref: None,
                     worktree_path: None,
@@ -1098,6 +1109,8 @@ async fn local_mode_rejects_concurrent_turns_on_same_project_while_worktree_succ
                     provider_agent_id: None,
                     model: None,
                     workspace_mode: None,
+                    runtime_mode: None,
+                    interaction_mode: None,
                     branch: None,
                     base_ref: None,
                     worktree_path: None,
@@ -1120,6 +1133,8 @@ async fn local_mode_rejects_concurrent_turns_on_same_project_while_worktree_succ
                     provider_agent_id: None,
                     model: None,
                     workspace_mode: Some(kingscode_protocol::WorkspaceMode::Worktree),
+                    runtime_mode: None,
+                    interaction_mode: None,
                     branch: Some("feat/wt-c".to_string()),
                     base_ref: Some("main".to_string()),
                     worktree_path: Some(wt_dir.path().to_string_lossy().into_owned()),
@@ -1239,6 +1254,8 @@ async fn queue_drains_on_completion_pauses_on_interrupt_and_steers() {
                     provider_agent_id: None,
                     model: None,
                     workspace_mode: None,
+                    runtime_mode: None,
+                    interaction_mode: None,
                     branch: None,
                     base_ref: None,
                     worktree_path: None,
@@ -1403,5 +1420,636 @@ async fn acp_agent_writes_a_commit_message_from_the_staged_changes() {
     assert!(unknown.is_err(), "unknown agents must fail: {unknown:?}");
     assert!(!manager.is_claude_agent("opencode").await);
     assert!(!manager.is_claude_agent("missing").await);
+    manager.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn acp_plan_mode_switches_restores_captures_exit_plan_and_falls_back() {
+    let (_data_dir, proj_dir, store, manager) = setup_manager().await;
+    let project = ok_or_panic(
+        store
+            .add_project(ProjectAddParams {
+                id: None,
+                root_path: proj_dir.path().to_string_lossy().into_owned(),
+                name: Some("AcpPlanRepo".to_string()),
+                setup_script: None,
+            })
+            .await,
+        "add_project",
+    );
+    let thread = ok_or_panic(
+        store
+            .create_thread(
+                ThreadCreateParams {
+                    id: None,
+                    project_id: project.id.clone(),
+                    title: Some("ACP Plan".to_string()),
+                    provider: None,
+                    provider_agent_id: None,
+                    model: None,
+                    workspace_mode: None,
+                    runtime_mode: Some(RuntimeMode::FullAccess),
+                    interaction_mode: Some(InteractionMode::Plan),
+                    branch: None,
+                    base_ref: None,
+                    worktree_path: None,
+                    start_from_origin: None,
+                    initial_message: None,
+                },
+                "opencode",
+            )
+            .await,
+        "create_thread",
+    );
+    let mut sub = ok_or_panic(store.subscribe_thread(&thread.id, 0).await, "subscribe");
+
+    // 1. Plan turn + ExitPlanMode under FullAccess must capture ProposedPlan and reply reject.
+    ok_or_panic(
+        manager
+            .send_turn(
+                &thread.id,
+                "trigger_exit_plan_mode".to_string(),
+                Vec::new(),
+                None,
+                Vec::new(),
+                None,
+                None,
+                None,
+            )
+            .await,
+        "send plan ExitPlanMode",
+    );
+    wait_for_event(&mut sub.live_rx, |ev| {
+        matches!(ev, DurableEvent::TurnCompleted { .. })
+    })
+    .await;
+    let events = ok_or_panic(store.subscribe_thread(&thread.id, 0).await, "list events")
+        .initial
+        .events;
+    assert!(events.iter().any(|rec| matches!(
+        &rec.event,
+        DurableEvent::ModeChanged { mode_id, .. } if mode_id == "plan"
+    )));
+    assert!(events.iter().any(|rec| matches!(
+        &rec.event,
+        DurableEvent::ProposedPlan { markdown, .. } if markdown.contains("# ACP ExitPlanMode Plan")
+    )));
+    assert!(events.iter().any(|rec| matches!(
+        &rec.event,
+        DurableEvent::MessageCompleted { text, .. } if text == "exit_plan_outcome:reject"
+    )));
+    assert!(
+        !events
+            .iter()
+            .any(|rec| matches!(&rec.event, DurableEvent::PermissionRequested { .. }))
+    );
+
+    // 2. ExitPlanMode with planFilePath prefers file contents over rawInput.plan.
+    let plan_file = proj_dir.path().join("plan.md");
+    ok_or_panic(
+        std::fs::write(&plan_file, "# Plan From File\nStep A"),
+        "write plan file",
+    );
+    let after_seq_before_file =
+        ok_or_panic(store.get_thread(&thread.id).await, "get thread").last_seq;
+    ok_or_panic(
+        manager
+            .send_turn(
+                &thread.id,
+                format!("trigger_exit_plan_file:{}", plan_file.display()),
+                Vec::new(),
+                None,
+                Vec::new(),
+                None,
+                None,
+                None,
+            )
+            .await,
+        "send planFilePath",
+    );
+    wait_for_event(&mut sub.live_rx, |ev| {
+        matches!(ev, DurableEvent::TurnCompleted { .. })
+    })
+    .await;
+    let file_events = ok_or_panic(
+        store
+            .subscribe_thread(&thread.id, after_seq_before_file)
+            .await,
+        "list file events",
+    )
+    .initial
+    .events;
+    assert!(file_events.iter().any(|rec| matches!(
+        &rec.event,
+        DurableEvent::ProposedPlan { markdown, .. } if markdown == "# Plan From File\nStep A"
+    )));
+
+    // 3. Plan turn without ExitPlanMode falls back to final assistant message on completion.
+    let after_seq_before_fallback =
+        ok_or_panic(store.get_thread(&thread.id).await, "get thread").last_seq;
+    ok_or_panic(
+        manager
+            .send_turn(
+                &thread.id,
+                "report_mode".to_string(),
+                Vec::new(),
+                None,
+                Vec::new(),
+                None,
+                None,
+                None,
+            )
+            .await,
+        "send report_mode in plan",
+    );
+    wait_for_event(&mut sub.live_rx, |ev| {
+        matches!(ev, DurableEvent::TurnCompleted { .. })
+    })
+    .await;
+    let fallback_events = ok_or_panic(
+        store
+            .subscribe_thread(&thread.id, after_seq_before_fallback)
+            .await,
+        "list fallback events",
+    )
+    .initial
+    .events;
+    assert!(fallback_events.iter().any(|rec| matches!(
+        &rec.event,
+        DurableEvent::MessageCompleted { text, .. } if text == "mode=plan;received=set_mode=plan"
+    )));
+    assert!(fallback_events.iter().any(|rec| matches!(
+        &rec.event,
+        DurableEvent::ProposedPlan { markdown, .. }
+            if markdown == "mode=plan;received=set_mode=plan"
+    )));
+
+    // 4. Switching back to Default restores remembered pre-plan mode (`code`).
+    ok_or_panic(
+        store
+            .set_thread_interaction_mode(&thread.id, InteractionMode::Default)
+            .await,
+        "set_thread_interaction_mode default",
+    );
+    let after_seq_before_restore =
+        ok_or_panic(store.get_thread(&thread.id).await, "get thread").last_seq;
+    ok_or_panic(
+        manager
+            .send_turn(
+                &thread.id,
+                "report_mode".to_string(),
+                Vec::new(),
+                None,
+                Vec::new(),
+                None,
+                None,
+                None,
+            )
+            .await,
+        "send report_mode in default",
+    );
+    wait_for_event(&mut sub.live_rx, |ev| {
+        matches!(ev, DurableEvent::TurnCompleted { .. })
+    })
+    .await;
+    let restore_events = ok_or_panic(
+        store
+            .subscribe_thread(&thread.id, after_seq_before_restore)
+            .await,
+        "list restore events",
+    )
+    .initial
+    .events;
+    assert!(restore_events.iter().any(|rec| matches!(
+        &rec.event,
+        DurableEvent::MessageCompleted { text, .. } if text == "mode=code;received=set_mode=code"
+    )));
+    assert!(
+        !restore_events
+            .iter()
+            .any(|rec| matches!(&rec.event, DurableEvent::ProposedPlan { .. }))
+    );
+
+    manager.shutdown_all().await;
+
+    // 5. Agent without plan mode falls back to prompt instruction without mutating UserMessage.
+    let no_plan_data = ok_or_panic(tempfile::tempdir(), "no plan data");
+    let no_plan_proj = ok_or_panic(tempfile::tempdir(), "no plan proj");
+    let no_plan_db = ok_or_panic(CoreDb::open(no_plan_data.path()).await, "CoreDb::open");
+    let no_plan_store = CoreStore::new(no_plan_db);
+    let no_plan_env = EnvResolver::new(
+        no_plan_data.path().to_path_buf(),
+        AppSettings::default().acp_agents,
+    );
+    let no_plan_manager = AgentManager::new(no_plan_store.clone(), no_plan_env, None);
+    let fake_bin = ok_or_panic(fake_acp_agent_bin_path(), "fake_acp_agent_bin_path");
+    no_plan_manager.set_agent_override(
+        "opencode",
+        fake_bin.to_string_lossy().into_owned(),
+        vec!["--no-plan-mode".to_string()],
+    );
+    let no_plan_project = ok_or_panic(
+        no_plan_store
+            .add_project(ProjectAddParams {
+                id: None,
+                root_path: no_plan_proj.path().to_string_lossy().into_owned(),
+                name: Some("NoPlanRepo".to_string()),
+                setup_script: None,
+            })
+            .await,
+        "add no-plan project",
+    );
+    let no_plan_thread = ok_or_panic(
+        no_plan_store
+            .create_thread(
+                ThreadCreateParams {
+                    id: None,
+                    project_id: no_plan_project.id,
+                    title: Some("No Plan ACP".to_string()),
+                    provider: None,
+                    provider_agent_id: None,
+                    model: None,
+                    workspace_mode: None,
+                    runtime_mode: None,
+                    interaction_mode: Some(InteractionMode::Plan),
+                    branch: None,
+                    base_ref: None,
+                    worktree_path: None,
+                    start_from_origin: None,
+                    initial_message: None,
+                },
+                "opencode",
+            )
+            .await,
+        "create no-plan thread",
+    );
+    let mut no_plan_sub = ok_or_panic(
+        no_plan_store.subscribe_thread(&no_plan_thread.id, 0).await,
+        "subscribe no-plan",
+    );
+    ok_or_panic(
+        no_plan_manager
+            .send_turn(
+                &no_plan_thread.id,
+                "report_prompt_text".to_string(),
+                Vec::new(),
+                None,
+                Vec::new(),
+                None,
+                None,
+                None,
+            )
+            .await,
+        "send no-plan turn",
+    );
+    wait_for_event(&mut no_plan_sub.live_rx, |ev| {
+        matches!(ev, DurableEvent::TurnCompleted { .. })
+    })
+    .await;
+    let no_plan_events = ok_or_panic(
+        no_plan_store.subscribe_thread(&no_plan_thread.id, 0).await,
+        "list no-plan events",
+    )
+    .initial
+    .events;
+    assert!(no_plan_events.iter().any(|rec| matches!(
+        &rec.event,
+        DurableEvent::UserMessage { text, .. } if text == "report_prompt_text"
+    )));
+    assert!(no_plan_events.iter().any(|rec| matches!(
+        &rec.event,
+        DurableEvent::MessageCompleted { text, .. }
+            if text.contains("Plan mode is active.") && text.contains("report_prompt_text")
+    )));
+    assert!(no_plan_events.iter().any(|rec| matches!(
+        &rec.event,
+        DurableEvent::ProposedPlan { markdown, .. } if markdown.contains("Plan mode is active.")
+    )));
+    no_plan_manager.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn acp_elicitation_form_accept_decline_interrupt_and_initialize_capability() {
+    let (_data_dir, proj_dir, store, manager) = setup_manager().await;
+    let project = ok_or_panic(
+        store
+            .add_project(ProjectAddParams {
+                id: None,
+                root_path: proj_dir.path().to_string_lossy().into_owned(),
+                name: Some("ElicitRepo".to_string()),
+                setup_script: None,
+            })
+            .await,
+        "add_project",
+    );
+    let thread = ok_or_panic(
+        store
+            .create_thread(
+                ThreadCreateParams {
+                    id: None,
+                    project_id: project.id,
+                    title: Some("Elicitation Test".to_string()),
+                    provider: None,
+                    provider_agent_id: None,
+                    model: None,
+                    workspace_mode: None,
+                    runtime_mode: Some(RuntimeMode::FullAccess),
+                    interaction_mode: None,
+                    branch: None,
+                    base_ref: None,
+                    worktree_path: None,
+                    start_from_origin: None,
+                    initial_message: None,
+                },
+                "opencode",
+            )
+            .await,
+        "create_thread",
+    );
+    let mut sub = ok_or_panic(store.subscribe_thread(&thread.id, 0).await, "subscribe");
+
+    // 1. Accept form elicitation even under FullAccess (runtime mode must not auto-answer).
+    ok_or_panic(
+        manager
+            .send_turn(
+                &thread.id,
+                "trigger_elicitation_form".to_string(),
+                Vec::new(),
+                None,
+                Vec::new(),
+                None,
+                None,
+                None,
+            )
+            .await,
+        "send elicit turn 1",
+    );
+    let req_id_1 = match wait_for_event(&mut sub.live_rx, |ev| {
+        matches!(ev, DurableEvent::UserInputRequested { .. })
+    })
+    .await
+    {
+        DurableEvent::UserInputRequested {
+            request_id,
+            message,
+            requested_schema,
+            ..
+        } => {
+            assert_eq!(message, "Choose deployment target");
+            assert!(requested_schema.pointer("/properties/target").is_some());
+            request_id
+        }
+        other => panic!("expected UserInputRequested, got {other:?}"),
+    };
+
+    let waiting = ok_or_panic(store.get_thread(&thread.id).await, "get waiting thread");
+    assert_eq!(waiting.status, ThreadStatus::WaitingApproval);
+    assert_eq!(
+        waiting.pending_request_kind,
+        Some(PendingRequestKind::UserInput)
+    );
+
+    let accept_res = ok_or_panic(
+        manager
+            .respond_user_input(
+                &thread.id,
+                &req_id_1,
+                UserInputAction::Accept,
+                Some(serde_json::json!({ "target": "production" })),
+            )
+            .await,
+        "respond accept",
+    );
+    assert!(!accept_res.already_resolved);
+    assert_eq!(accept_res.user_input.status, UserInputStatus::Answered);
+
+    // Idempotent repeat returns existing resolved outcome.
+    let repeat_res = ok_or_panic(
+        manager
+            .respond_user_input(&thread.id, &req_id_1, UserInputAction::Decline, None)
+            .await,
+        "respond idempotent",
+    );
+    assert!(repeat_res.already_resolved);
+    assert_eq!(repeat_res.user_input.status, UserInputStatus::Answered);
+    assert_eq!(
+        repeat_res.user_input.content,
+        Some(serde_json::json!({ "target": "production" }))
+    );
+
+    let msg_1 = wait_for_event(&mut sub.live_rx, |ev| {
+        matches!(ev, DurableEvent::MessageCompleted { .. })
+    })
+    .await;
+    match msg_1 {
+        DurableEvent::MessageCompleted { text, .. } => {
+            assert!(text.contains("\"action\":\"accept\""), "got {text}");
+            assert!(
+                text.contains("\"content\":{\"target\":\"production\"}"),
+                "got {text}"
+            );
+            assert!(
+                text.contains("\"formCap\":true"),
+                "initialize must advertise elicitation.form, got {text}"
+            );
+        }
+        other => panic!("expected MessageCompleted, got {other:?}"),
+    }
+    wait_for_event(&mut sub.live_rx, |ev| {
+        matches!(ev, DurableEvent::TurnCompleted { .. })
+    })
+    .await;
+
+    // 2. Decline form elicitation.
+    ok_or_panic(
+        manager
+            .send_turn(
+                &thread.id,
+                "trigger_elicitation_form".to_string(),
+                Vec::new(),
+                None,
+                Vec::new(),
+                None,
+                None,
+                None,
+            )
+            .await,
+        "send elicit turn 2",
+    );
+    let req_id_2 = match wait_for_event(&mut sub.live_rx, |ev| {
+        matches!(ev, DurableEvent::UserInputRequested { .. })
+    })
+    .await
+    {
+        DurableEvent::UserInputRequested { request_id, .. } => request_id,
+        other => panic!("expected UserInputRequested, got {other:?}"),
+    };
+    let decline_res = ok_or_panic(
+        manager
+            .respond_user_input(&thread.id, &req_id_2, UserInputAction::Decline, None)
+            .await,
+        "respond decline",
+    );
+    assert!(!decline_res.already_resolved);
+    assert_eq!(decline_res.user_input.status, UserInputStatus::Declined);
+
+    let msg_2 = wait_for_event(&mut sub.live_rx, |ev| {
+        matches!(ev, DurableEvent::MessageCompleted { .. })
+    })
+    .await;
+    match msg_2 {
+        DurableEvent::MessageCompleted { text, .. } => {
+            assert!(text.contains("\"action\":\"decline\""), "got {text}");
+        }
+        other => panic!("expected MessageCompleted, got {other:?}"),
+    }
+    wait_for_event(&mut sub.live_rx, |ev| {
+        matches!(ev, DurableEvent::TurnCompleted { .. })
+    })
+    .await;
+
+    // 3. Interrupt while form elicitation is pending -> agent gets `cancel`, event is Cancelled.
+    ok_or_panic(
+        manager
+            .send_turn(
+                &thread.id,
+                "trigger_elicitation_form".to_string(),
+                Vec::new(),
+                None,
+                Vec::new(),
+                None,
+                None,
+                None,
+            )
+            .await,
+        "send elicit turn 3",
+    );
+    let req_id_3 = match wait_for_event(&mut sub.live_rx, |ev| {
+        matches!(ev, DurableEvent::UserInputRequested { .. })
+    })
+    .await
+    {
+        DurableEvent::UserInputRequested { request_id, .. } => request_id,
+        other => panic!("expected UserInputRequested, got {other:?}"),
+    };
+    ok_or_panic(manager.interrupt_turn(&thread.id).await, "interrupt_turn");
+
+    let resolved_3 = wait_for_event(&mut sub.live_rx, |ev| {
+        matches!(ev, DurableEvent::UserInputResolved { .. })
+    })
+    .await;
+    match resolved_3 {
+        DurableEvent::UserInputResolved {
+            request_id,
+            status,
+            content,
+            ..
+        } => {
+            assert_eq!(request_id, req_id_3);
+            assert_eq!(status, UserInputStatus::Cancelled);
+            assert_eq!(content, None);
+        }
+        other => panic!("expected UserInputResolved, got {other:?}"),
+    }
+    let msg_3 = wait_for_event(&mut sub.live_rx, |ev| {
+        matches!(ev, DurableEvent::MessageCompleted { .. })
+    })
+    .await;
+    match msg_3 {
+        DurableEvent::MessageCompleted { text, .. } => {
+            assert!(text.contains("elicitation_cancelled"), "got {text}");
+        }
+        other => panic!("expected MessageCompleted, got {other:?}"),
+    }
+    wait_for_event(&mut sub.live_rx, |ev| {
+        matches!(ev, DurableEvent::TurnInterrupted { .. })
+    })
+    .await;
+    let stored_3 = ok_or_panic(store.get_user_input(&req_id_3).await, "get cancelled input");
+    assert_eq!(stored_3.status, UserInputStatus::Cancelled);
+
+    manager.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn force_stop_kills_a_hung_agent_and_interrupts_its_turn() {
+    let (_data_dir, proj_dir, store, manager) = setup_manager().await;
+    let project = ok_or_panic(
+        store
+            .add_project(ProjectAddParams {
+                id: None,
+                root_path: proj_dir.path().to_string_lossy().into_owned(),
+                name: Some("ForceStopRepo".to_string()),
+                setup_script: None,
+            })
+            .await,
+        "add_project",
+    );
+    let thread = ok_or_panic(
+        store
+            .create_thread(
+                ThreadCreateParams {
+                    id: None,
+                    project_id: project.id.clone(),
+                    title: Some("Force stop".to_string()),
+                    provider: None,
+                    provider_agent_id: None,
+                    model: None,
+                    workspace_mode: None,
+                    runtime_mode: None,
+                    interaction_mode: None,
+                    branch: None,
+                    base_ref: None,
+                    worktree_path: None,
+                    start_from_origin: None,
+                    initial_message: None,
+                },
+                "opencode",
+            )
+            .await,
+        "create_thread",
+    );
+    let turn = ok_or_panic(
+        manager
+            .send_turn(
+                &thread.id,
+                "trigger_hang".to_string(),
+                Vec::new(),
+                None,
+                Vec::new(),
+                None,
+                None,
+                None,
+            )
+            .await,
+        "send hang turn",
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // A stale turn id is refused without stopping anything.
+    assert!(
+        manager
+            .force_stop_thread(&thread.id, Some("some-older-turn"))
+            .await
+            .is_err()
+    );
+
+    let started = std::time::Instant::now();
+    let killed = ok_or_panic(
+        manager.force_stop_thread(&thread.id, Some(&turn.id)).await,
+        "force stop",
+    );
+    assert!(killed, "the hung agent process should have been killed");
+    // Far quicker than the normal SIGINT -> SIGTERM -> SIGKILL ladder against an agent that
+    // ignores session/cancel.
+    assert!(started.elapsed() < Duration::from_secs(3));
+
+    let turns = ok_or_panic(store.list_turns(&thread.id).await, "list_turns");
+    assert_eq!(
+        turns.last().map(|t| t.status),
+        Some(TurnStatus::Interrupted)
+    );
+    let stopped = ok_or_panic(store.get_thread(&thread.id).await, "get_thread");
+    assert_eq!(stopped.status, ThreadStatus::Idle);
     manager.shutdown_all().await;
 }

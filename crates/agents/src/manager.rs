@@ -1,18 +1,19 @@
 //! Agent manager routing thread turns, approvals, interrupts, and shutdown
 //! across active Session Actors, plus agent probing and sign-in.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use kingscode_core::queue::NewQueuedMessage;
-use kingscode_core::{ApprovalResolution, CoreError, CoreStore};
+use kingscode_core::{ApprovalResolution, CoreError, CoreStore, UserInputResolution};
 use kingscode_env::EnvResolver;
 use kingscode_protocol::{
-    AcpAgentConfig, AgentConfigValue, AgentInstall, AgentLogin, AgentProbe, ApprovalDecision,
-    AttachmentRef, DurableEvent, ProviderKind, Thread, ThreadStatus, Turn, TurnFollowUpResult,
+    AcpAgentConfig, AcpAgentEnvVar, AgentConfigValue, AgentInstall, AgentInstallLatest, AgentLogin,
+    AgentProbe, ApprovalDecision, ApprovalStatus, AttachmentRef, DurableEvent, ProviderKind,
+    Thread, ThreadStatus, Turn, TurnFollowUpResult, TurnStatus, UserInputAction, UserInputStatus,
 };
 use parking_lot::Mutex;
 use tokio::sync::{RwLock, mpsc, oneshot, watch};
@@ -33,11 +34,36 @@ use crate::probe::{
 };
 use crate::text_generation::{
     CommitMessage, CommitStyle, commit_message_from_json, commit_message_from_text,
-    commit_message_schema,
+    commit_message_schema, thread_title_from_json, thread_title_from_text, thread_title_schema,
 };
 use crate::{AgentError, TurnCheckpointHook, record_pre_checkpoint};
 
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a force stop waits for the session to record the interruption itself after its
+/// processes were killed, before recording it on the session's behalf.
+const FORCE_STOP_GRACE: Duration = Duration::from_secs(3);
+
+/// Puts `vars` over `base`, later entries winning. A value of `~`, or one starting with
+/// `~/`, is expanded against `base`'s `HOME` because no shell does it for these processes.
+fn merge_agent_env(
+    base: BTreeMap<String, String>,
+    vars: &[AcpAgentEnvVar],
+) -> BTreeMap<String, String> {
+    let home = base.get("HOME").cloned();
+    let mut env = base;
+    for var in vars {
+        let home_relative = var
+            .value
+            .strip_prefix('~')
+            .filter(|rest| rest.is_empty() || rest.starts_with('/'));
+        let value = match (&home, home_relative) {
+            (Some(home), Some(rest)) => format!("{home}{rest}"),
+            _ => var.value.clone(),
+        };
+        env.insert(var.name.clone(), value);
+    }
+    env
+}
 
 /// A live Session Actor and what it supports.
 #[derive(Clone)]
@@ -208,15 +234,20 @@ impl AgentManager {
 
         let override_opt = self.agent_overrides.lock().get(agent_id).cloned();
         if let Some((command, args)) = override_opt {
-            // An override replaces only the command; the configured adapter still applies.
-            let provider = match settings
+            // An override replaces only the command; the configured adapter and environment
+            // still apply.
+            let configured = settings
                 .acp_agents
                 .iter()
-                .find(|agent| agent.id == agent_id)
-            {
+                .find(|agent| agent.id == agent_id);
+            let provider = match configured {
                 Some(agent) => agent.provider,
                 None if agent_id == "claude-code" => ProviderKind::ClaudeCode,
                 None => ProviderKind::Acp,
+            };
+            let env = match configured {
+                Some(agent) => agent.env.clone(),
+                None => Vec::new(),
             };
             return Ok(AcpAgentConfig {
                 id: agent_id.to_string(),
@@ -226,6 +257,7 @@ impl AgentManager {
                 default_model: None,
                 enabled: true,
                 provider,
+                env,
             });
         }
 
@@ -246,6 +278,12 @@ impl AgentManager {
                 "unknown ACP agent '{agent_id}'"
             ))),
         }
+    }
+
+    /// The environment for `agent`'s processes: the resolved login-shell environment with
+    /// the agent's configured variables on top.
+    fn agent_env(&self, agent: &AcpAgentConfig) -> BTreeMap<String, String> {
+        merge_agent_env(self.env_resolver.current_env(), &agent.env)
     }
 
     /// Returns what a short handshake with the agent reports. Successful probes
@@ -272,7 +310,7 @@ impl AgentManager {
             Err(err) => return Err(err),
         };
         let generation = self.probe_cache.generation(agent_id);
-        let env = self.env_resolver.current_env();
+        let env = self.agent_env(&agent);
         let cancel = self.cancel_short_sessions.subscribe();
         let probe = match agent.provider {
             ProviderKind::ClaudeCode => {
@@ -304,6 +342,70 @@ impl AgentManager {
         prompt: &str,
         style: &CommitStyle,
     ) -> Result<CommitMessage, AgentError> {
+        let schema = commit_message_schema();
+        let (display_name, reply) = match self
+            .run_text_generation(agent_id, model, cwd, prompt, &schema)
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(err) => return Err(err),
+        };
+        let generated = match reply {
+            Ok(TextGenerationReply::Json(value)) => commit_message_from_json(&value, style),
+            Ok(TextGenerationReply::Text(text)) => commit_message_from_text(&text, style),
+            Err(detail) => Err(detail),
+        };
+        match generated {
+            Ok(message) => Ok(message),
+            Err(detail) => Err(AgentError::TextGeneration(format!(
+                "{display_name} couldn't write a commit message: {detail}"
+            ))),
+        }
+    }
+
+    /// Asks `agent_id` (with `model`, when it offers it) for the thread title `prompt` requests
+    /// (see [`thread_title_prompt`](crate::text_generation::thread_title_prompt)). The provider
+    /// runs in `cwd` without tools, so it can only answer from what the prompt gives it.
+    ///
+    /// # Errors
+    /// Fails for an unknown or disabled agent, during shutdown, or with
+    /// [`AgentError::TextGeneration`] when the provider fails or its reply is unusable.
+    pub async fn generate_thread_title(
+        &self,
+        agent_id: &str,
+        model: Option<&str>,
+        cwd: &std::path::Path,
+        prompt: &str,
+    ) -> Result<String, AgentError> {
+        let schema = thread_title_schema();
+        let (display_name, reply) = match self
+            .run_text_generation(agent_id, model, cwd, prompt, &schema)
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(err) => return Err(err),
+        };
+        let generated = match reply {
+            Ok(TextGenerationReply::Json(value)) => thread_title_from_json(&value),
+            Ok(TextGenerationReply::Text(text)) => thread_title_from_text(&text),
+            Err(detail) => Err(detail),
+        };
+        match generated {
+            Ok(title) => Ok(title),
+            Err(detail) => Err(AgentError::TextGeneration(format!(
+                "{display_name} couldn't generate a thread title: {detail}"
+            ))),
+        }
+    }
+
+    async fn run_text_generation(
+        &self,
+        agent_id: &str,
+        model: Option<&str>,
+        cwd: &std::path::Path,
+        prompt: &str,
+        schema: &serde_json::Value,
+    ) -> Result<(String, Result<TextGenerationReply, String>), AgentError> {
         let agent = match self.resolve_acp_agent(agent_id).await {
             Ok(agent) => agent,
             Err(err) => return Err(err),
@@ -312,17 +414,16 @@ impl AgentManager {
         if self.shutting_down.load(Ordering::SeqCst) {
             return Err(AgentError::ShuttingDown);
         }
-        let env = self.env_resolver.current_env();
+        let env = self.agent_env(&agent);
         let cancel = self.cancel_short_sessions.subscribe();
-        let generated = match agent.provider {
+        let reply = match agent.provider {
             ProviderKind::ClaudeCode => {
-                let schema = commit_message_schema();
                 match run_claude_json_until_cancelled(
-                    &agent, &env, cwd, model, prompt, &schema, cancel,
+                    &agent, &env, cwd, model, prompt, schema, cancel,
                 )
                 .await
                 {
-                    Ok(reply) => commit_message_from_json(&reply, style),
+                    Ok(value) => Ok(TextGenerationReply::Json(value)),
                     Err(err) => Err(err),
                 }
             }
@@ -338,18 +439,12 @@ impl AgentManager {
                 )
                 .await
                 {
-                    Ok(reply) => commit_message_from_text(&reply, style),
+                    Ok(text) => Ok(TextGenerationReply::Text(text)),
                     Err(err) => Err(err),
                 }
             }
         };
-        match generated {
-            Ok(message) => Ok(message),
-            Err(detail) => Err(AgentError::TextGeneration(format!(
-                "{} couldn't write a commit message: {detail}",
-                agent.display_name
-            ))),
-        }
+        Ok((agent.display_name, reply))
     }
 
     /// Whether `agent_id` runs Claude (native Claude Code or the Claude ACP adapter), whose
@@ -412,10 +507,14 @@ impl AgentManager {
                 (None, None) => "This agent does not offer a sign-in command".to_string(),
             }));
         };
+        let agent = match self.resolve_acp_agent(agent_id).await {
+            Ok(agent) => agent,
+            Err(err) => return Err(err),
+        };
         let launch = LoginLaunch {
             agent_id: agent_id.to_string(),
             method,
-            env: self.env_resolver.current_env(),
+            env: self.agent_env(&agent),
         };
         self.logins
             .start(launch, &self.store, Arc::clone(&self.probe_cache))
@@ -466,7 +565,7 @@ impl AgentManager {
                 Ok(dir) => dir,
                 Err(err) => return Err(err),
             };
-            let env = self.env_resolver.current_env();
+            let env = self.agent_env(&agent);
             let cancel = self.cancel_short_sessions.subscribe();
             let outcome = match agent.provider {
                 ProviderKind::ClaudeCode => {
@@ -551,6 +650,40 @@ impl AgentManager {
                 self.install_effects(sharing_ids),
             )
             .await
+    }
+
+    /// Looks up the newest release of `agent_id`'s managed install. `latest_version` is
+    /// `None`, without any network use, when KingsCode can't install the agent's command.
+    /// Registry answers are reused for an hour.
+    ///
+    /// # Errors
+    /// Fails for an unknown agent, during shutdown, or when the registry can't be fetched.
+    pub async fn install_latest(&self, agent_id: &str) -> Result<AgentInstallLatest, AgentError> {
+        let (agent, _) = match self.configured_agent(agent_id).await {
+            Ok(found) => found,
+            Err(err) => return Err(err),
+        };
+        // Held like a probe's, so shutdown stops the download and waits for it.
+        let _running = self.short_sessions.read().await;
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err(AgentError::ShuttingDown);
+        }
+        let latest = self
+            .installs
+            .latest_version(
+                &agent,
+                self.env_resolver.data_dir(),
+                self.env_resolver.current_env(),
+                self.cancel_short_sessions.subscribe(),
+            )
+            .await;
+        match latest {
+            Ok(latest_version) => Ok(AgentInstallLatest {
+                agent_id: agent.id,
+                latest_version,
+            }),
+            Err(err) => Err(err),
+        }
     }
 
     /// Stops a running install of `agent_id`'s command.
@@ -743,6 +876,7 @@ impl AgentManager {
             attachments: resolved_attachments,
             model,
             config_values,
+            interaction_mode: thread.interaction_mode,
             pre_commit_sha,
         });
 
@@ -763,6 +897,7 @@ impl AgentManager {
             let _ = turn_ended_tx.send((ended_thread_id, outcome));
         });
         let checkpoint_hook = self.checkpoint_hook.get().cloned();
+        let env = self.agent_env(&agent);
         let handle = if is_claude {
             let tx = spawn_claude_session_actor(
                 ClaudeLaunchConfig {
@@ -775,7 +910,7 @@ impl AgentManager {
                     cwd,
                     command: agent.command,
                     extra_args: agent.args,
-                    env: self.env_resolver.current_env(),
+                    env,
                     trust_claude_settings: project.trust_claude_settings,
                 },
                 self.store.clone(),
@@ -797,7 +932,7 @@ impl AgentManager {
                     cwd,
                     command: agent.command,
                     args: agent.args,
-                    env: self.env_resolver.current_env(),
+                    env,
                 },
                 self.store.clone(),
                 Arc::clone(&self.active_turns),
@@ -1211,6 +1346,146 @@ impl AgentManager {
         Ok(handle.tx.send(SessionCommand::Interrupt).await.is_ok())
     }
 
+    /// Force-stops `thread_id` for an agent that ignores Stop: removes its live session, kills
+    /// every tracked agent process group of the thread with `SIGKILL`, and makes sure the
+    /// running turn ends as interrupted with its approvals and questions cancelled. The next
+    /// message starts a fresh agent process. Returns whether any process was killed.
+    ///
+    /// `expected_turn_id` is the turn the user saw ignore Stop; nothing is stopped when a newer
+    /// turn has started since.
+    ///
+    /// # Errors
+    /// `Core` for an unknown thread; `InvalidState` when a newer turn has started.
+    pub async fn force_stop_thread(
+        &self,
+        thread_id: &str,
+        expected_turn_id: Option<&str>,
+    ) -> Result<bool, AgentError> {
+        let thread = match self.store.get_thread(thread_id).await {
+            Ok(thread) => thread,
+            Err(err) => return Err(AgentError::Core(err)),
+        };
+        if let Some(expected) = expected_turn_id
+            && thread.latest_turn_id.as_deref() != Some(expected)
+        {
+            return Err(AgentError::InvalidState(
+                "A new turn started, so nothing was force stopped.".to_string(),
+            ));
+        }
+        let handle_opt = self.sessions.lock().remove(thread_id);
+        // Queue the shutdown before killing so the actor reads it as an interruption rather
+        // than an agent crash when its process disappears.
+        let reply_rx = match handle_opt {
+            Some(handle) => {
+                let (reply_tx, reply_rx) = oneshot::channel();
+                match handle
+                    .tx
+                    .try_send(SessionCommand::Shutdown { reply: reply_tx })
+                {
+                    Ok(()) => Some(reply_rx),
+                    Err(_) => None,
+                }
+            }
+            None => None,
+        };
+        let killed = kill_thread_agent_processes(&self.store, thread_id).await;
+        if let Some(reply_rx) = reply_rx
+            && tokio::time::timeout(FORCE_STOP_GRACE, reply_rx)
+                .await
+                .is_err()
+        {
+            warn!(thread_id = %thread_id, "force-stopped session did not acknowledge shutdown");
+        }
+        self.end_force_stopped_turn(thread_id).await;
+        Ok(killed > 0)
+    }
+
+    /// Records the interruption of `thread_id`'s still-running turn when its session could not
+    /// (a wedged actor), cancelling pending approvals and questions so no dead card remains.
+    async fn end_force_stopped_turn(&self, thread_id: &str) {
+        let thread = match self.store.get_thread(thread_id).await {
+            Ok(thread) => thread,
+            Err(err) => {
+                warn!(thread_id = %thread_id, error = %err, "force stop: thread vanished");
+                return;
+            }
+        };
+        let approvals = match self.store.list_pending_approvals(Some(thread_id)).await {
+            Ok(list) => list,
+            Err(_) => Vec::new(),
+        };
+        for approval in approvals {
+            if let Ok(true) = self.store.cancel_pending_approval(&approval.id).await {
+                let _ = self
+                    .store
+                    .append_durable_event(
+                        thread_id,
+                        approval.turn_id.as_deref(),
+                        DurableEvent::PermissionResolved {
+                            thread_id: thread_id.to_string(),
+                            turn_id: approval.turn_id.clone(),
+                            approval_id: approval.id.clone(),
+                            status: ApprovalStatus::Cancelled,
+                            decision: None,
+                        },
+                    )
+                    .await;
+            }
+        }
+        let questions = match self.store.list_pending_user_inputs(Some(thread_id)).await {
+            Ok(list) => list,
+            Err(_) => Vec::new(),
+        };
+        for question in questions {
+            if let Ok(true) = self.store.cancel_pending_user_input(&question.id).await {
+                let _ = self
+                    .store
+                    .append_durable_event(
+                        thread_id,
+                        question.turn_id.as_deref(),
+                        DurableEvent::UserInputResolved {
+                            thread_id: thread_id.to_string(),
+                            turn_id: question.turn_id.clone(),
+                            request_id: question.id.clone(),
+                            status: UserInputStatus::Cancelled,
+                            content: None,
+                        },
+                    )
+                    .await;
+            }
+        }
+        let (Some(turn_id), Some(TurnStatus::Running)) =
+            (thread.latest_turn_id.clone(), thread.latest_turn_status)
+        else {
+            return;
+        };
+        let _ = self
+            .store
+            .finish_turn(&turn_id, TurnStatus::Interrupted, None, None, None)
+            .await;
+        let _ = self
+            .store
+            .update_thread_status(thread_id, ThreadStatus::Idle, None)
+            .await;
+        let _ = self
+            .store
+            .append_durable_event(
+                thread_id,
+                Some(&turn_id),
+                DurableEvent::TurnInterrupted {
+                    thread_id: thread_id.to_string(),
+                    turn_id: turn_id.clone(),
+                    reason: "force_stopped".to_string(),
+                    finished_at_ms: crate::acp::now_epoch_ms(),
+                },
+            )
+            .await;
+        // Queued follow-ups pause after an interruption, as they do for a normal Stop.
+        let _ = self
+            .turn_ended_tx
+            .send((thread_id.to_string(), TurnOutcome::Interrupted));
+    }
+
     /// Stops the thread's live session (if any) and waits, bounded, for its process to exit,
     /// so the next turn starts a fresh process (after a rollback, or to fork the session).
     pub async fn evict_session(&self, thread_id: &str) {
@@ -1299,6 +1574,42 @@ impl AgentManager {
         Ok(resolution)
     }
 
+    /// Idempotently resolves a pending user-input prompt in SQLite and unblocks the owning actor.
+    pub async fn respond_user_input(
+        &self,
+        thread_id: &str,
+        request_id: &str,
+        action: UserInputAction,
+        content: Option<serde_json::Value>,
+    ) -> Result<UserInputResolution, AgentError> {
+        let resolution = match self
+            .store
+            .resolve_pending_user_input(thread_id, request_id, action, content)
+            .await
+        {
+            Ok(res) => res,
+            Err(err) => return Err(AgentError::Core(err)),
+        };
+
+        if resolution.already_resolved {
+            return Ok(resolution);
+        }
+
+        let handle_opt = self.sessions.lock().get(thread_id).cloned();
+        if let Some(handle) = handle_opt {
+            let _ = handle
+                .tx
+                .send(SessionCommand::RespondUserInput {
+                    request_id: request_id.to_string(),
+                    action,
+                    content: resolution.user_input.content.clone(),
+                })
+                .await;
+        }
+
+        Ok(resolution)
+    }
+
     /// Shuts down all agent Session Actors, sign-in commands, and probes cleanly
     /// within a bounded ~5s budget.
     pub async fn shutdown_all(&self) {
@@ -1362,11 +1673,124 @@ fn is_thread_busy(thread: &Thread) -> bool {
     thread.status == ThreadStatus::Running || thread.status == ThreadStatus::WaitingApproval
 }
 
+enum TextGenerationReply {
+    Json(serde_json::Value),
+    Text(String),
+}
+
 /// The id to store a user message under: the client's own id when it sent a usable one, so the
 /// client can match the stored message to the copy it already shows, or a new one otherwise.
 fn user_message_id(client_message_id: Option<String>) -> String {
     match client_message_id {
         Some(id) if !id.trim().is_empty() && id.len() <= 128 => id,
         _ => Uuid::new_v4().to_string(),
+    }
+}
+
+/// Sends `SIGKILL` to every tracked agent process group of `thread_id` whose leader is still the
+/// recorded process (same start time), so a reused PID is never signalled, and forgets the
+/// rows. Returns how many groups were signalled.
+async fn kill_thread_agent_processes(store: &CoreStore, thread_id: &str) -> usize {
+    let tracked = match store.list_processes().await {
+        Ok(rows) => rows,
+        Err(err) => {
+            warn!(thread_id = %thread_id, error = %err, "force stop: cannot list processes");
+            return 0;
+        }
+    };
+    let rows: Vec<_> = tracked
+        .into_iter()
+        .filter(|row| row.kind == "agent" && row.thread_id.as_deref() == Some(thread_id))
+        .collect();
+    if rows.is_empty() {
+        return 0;
+    }
+    let mut system = sysinfo::System::new();
+    system.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+    let mut killed = 0;
+    for row in rows {
+        let (Ok(pid), Ok(start_time)) = (
+            u32::try_from(row.leader_pid),
+            u64::try_from(row.leader_start_time),
+        ) else {
+            continue;
+        };
+        let is_same_process = system
+            .process(sysinfo::Pid::from_u32(pid))
+            .is_some_and(|process| process.start_time() == start_time);
+        #[cfg(unix)]
+        if is_same_process && let Ok(pgid) = i32::try_from(row.pgid) {
+            let _ = nix::sys::signal::killpg(
+                nix::unistd::Pid::from_raw(pgid),
+                nix::sys::signal::Signal::SIGKILL,
+            );
+            killed += 1;
+        }
+        #[cfg(not(unix))]
+        let _ = is_same_process;
+        let _ = store.unregister_process(&row.id).await;
+    }
+    killed
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use kingscode_protocol::AcpAgentEnvVar;
+
+    use super::merge_agent_env;
+
+    fn env_map(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(name, value)| ((*name).to_string(), (*value).to_string()))
+            .collect()
+    }
+
+    fn vars(pairs: &[(&str, &str)]) -> Vec<AcpAgentEnvVar> {
+        pairs
+            .iter()
+            .map(|(name, value)| AcpAgentEnvVar {
+                name: (*name).to_string(),
+                value: (*value).to_string(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn agent_env_overrides_the_base_and_expands_leading_tildes() {
+        let merged = merge_agent_env(
+            env_map(&[("HOME", "/Users/me"), ("PATH", "/usr/bin"), ("KEEP", "1")]),
+            &vars(&[
+                ("PATH", "/custom/bin"),
+                ("CONFIG_DIR", "~/.config/agent"),
+                ("JUST_HOME", "~"),
+                ("OTHER_USER", "~someone/dir"),
+                ("MIDDLE", "/a/~/b"),
+                ("HOME", "~/work"),
+                ("AFTER_HOME", "~/x"),
+            ]),
+        );
+        assert_eq!(
+            merged,
+            env_map(&[
+                ("KEEP", "1"),
+                ("PATH", "/custom/bin"),
+                ("CONFIG_DIR", "/Users/me/.config/agent"),
+                ("JUST_HOME", "/Users/me"),
+                ("OTHER_USER", "~someone/dir"),
+                ("MIDDLE", "/a/~/b"),
+                ("HOME", "/Users/me/work"),
+                // Expansion uses the resolved HOME, not one the agent sets.
+                ("AFTER_HOME", "/Users/me/x"),
+            ])
+        );
+    }
+
+    #[test]
+    fn agent_env_leaves_tildes_alone_without_home() {
+        let merged = merge_agent_env(BTreeMap::new(), &vars(&[("DIR", "~/data")]));
+        assert_eq!(merged, env_map(&[("DIR", "~/data")]));
     }
 }

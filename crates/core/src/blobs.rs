@@ -489,8 +489,10 @@ impl CoreStore {
         Ok(record)
     }
 
-    /// Deletes a single blob's SQLite metadata row and on-disk file.
-    pub async fn delete_blob(&self, blob_id: &str) -> Result<bool, CoreError> {
+    /// Deletes a pending upload's SQLite metadata row and on-disk file. Blobs already bound to
+    /// a thread are kept and reported as not deleted: clients release their composer uploads
+    /// after sending, and by then the sent message owns the file.
+    pub async fn delete_unbound_blob(&self, blob_id: &str) -> Result<bool, CoreError> {
         if let Err(err) = validate_blob_segment(blob_id, "blob id") {
             return Err(err);
         }
@@ -504,7 +506,7 @@ impl CoreStore {
         };
         let abs_path = self.blob_abs_path(&record).ok();
 
-        let res = match sqlx::query("DELETE FROM blobs WHERE id = ?")
+        let res = match sqlx::query("DELETE FROM blobs WHERE id = ? AND thread_id IS NULL")
             .bind(blob_id)
             .execute(self.db().writer())
             .await

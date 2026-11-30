@@ -220,6 +220,8 @@ async fn three_parallel_worktrees_crash_recovery_reaps_orphans_and_preserves_sta
                                     provider_agent_id: Some(agent_id.to_string()),
                                     model: None,
                                     workspace_mode: Some(WorkspaceMode::Worktree),
+                                    runtime_mode: None,
+                                    interaction_mode: None,
                                     branch: Some(created.branch),
                                     base_ref: Some(created.base_ref),
                                     worktree_path: Some(created.path.clone()),
@@ -589,6 +591,8 @@ async fn stress_10k_line_diff_and_50k_line_blob_spill() {
                     provider_agent_id: Some("claude-code".to_string()),
                     model: None,
                     workspace_mode: None,
+                    runtime_mode: None,
+                    interaction_mode: None,
                     branch: None,
                     base_ref: None,
                     worktree_path: None,
@@ -749,4 +753,127 @@ async fn stress_10k_line_diff_and_50k_line_blob_spill() {
     );
 
     db.close().await;
+}
+
+#[tokio::test]
+async fn reconcile_expires_unanswered_user_inputs_and_appends_resolved_event() {
+    let data_dir = ok_or_panic(tempfile::tempdir(), "data tempdir");
+    let proj_dir = ok_or_panic(tempfile::tempdir(), "proj tempdir");
+    let db = ok_or_panic(CoreDb::open(data_dir.path()).await, "CoreDb::open");
+    let store = CoreStore::new(db.clone());
+
+    let project = ok_or_panic(
+        store
+            .add_project(ProjectAddParams {
+                id: None,
+                root_path: proj_dir.path().to_string_lossy().into_owned(),
+                name: Some("ReconcileUserInputRepo".to_string()),
+                setup_script: None,
+            })
+            .await,
+        "add_project",
+    );
+    let thread = ok_or_panic(
+        store
+            .create_thread(
+                ThreadCreateParams {
+                    id: None,
+                    project_id: project.id,
+                    title: Some("UserInput Reconcile".to_string()),
+                    provider: None,
+                    provider_agent_id: None,
+                    model: None,
+                    workspace_mode: None,
+                    runtime_mode: None,
+                    interaction_mode: None,
+                    branch: None,
+                    base_ref: None,
+                    worktree_path: None,
+                    start_from_origin: None,
+                    initial_message: None,
+                },
+                "opencode",
+            )
+            .await,
+        "create_thread",
+    );
+    let turn = ok_or_panic(store.create_turn(&thread.id).await, "create_turn");
+    let pending = ok_or_panic(
+        store
+            .insert_pending_user_input(
+                &thread.id,
+                Some(&turn.id),
+                "Which environment?",
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "env": { "type": "string", "enum": ["dev", "prod"] }
+                    }
+                }),
+            )
+            .await,
+        "insert_pending_user_input",
+    );
+    ok_or_panic(
+        store
+            .update_thread_status(&thread.id, ThreadStatus::WaitingApproval, None)
+            .await,
+        "update_thread_status",
+    );
+    ok_or_panic(
+        store
+            .append_durable_event(
+                &thread.id,
+                Some(&turn.id),
+                DurableEvent::UserInputRequested {
+                    thread_id: thread.id.clone(),
+                    turn_id: Some(turn.id.clone()),
+                    request_id: pending.id.clone(),
+                    message: pending.message.clone(),
+                    requested_schema: pending.requested_schema.clone(),
+                },
+            )
+            .await,
+        "append UserInputRequested",
+    );
+    db.close().await;
+
+    let fresh_db = ok_or_panic(CoreDb::open(data_dir.path()).await, "reopen CoreDb");
+    let fresh_store = CoreStore::new(fresh_db.clone());
+    let report = ok_or_panic(
+        reconcile_on_startup(&fresh_store).await,
+        "reconcile_on_startup",
+    );
+    assert_eq!(report.expired_user_inputs, 1);
+
+    let pending_after = ok_or_panic(
+        fresh_store.list_pending_user_inputs(Some(&thread.id)).await,
+        "list_pending_user_inputs",
+    );
+    assert!(pending_after.is_empty());
+
+    let stored = ok_or_panic(
+        fresh_store.get_user_input(&pending.id).await,
+        "get_user_input",
+    );
+    assert_eq!(stored.status, kingscode_protocol::UserInputStatus::Expired);
+
+    let replayed = ok_or_panic(
+        fresh_store.subscribe_thread(&thread.id, 0).await,
+        "subscribe_thread",
+    );
+    assert!(replayed.initial.events.iter().any(|rec| matches!(
+        &rec.event,
+        DurableEvent::UserInputResolved {
+            request_id,
+            status: kingscode_protocol::UserInputStatus::Expired,
+            content: None,
+            ..
+        } if *request_id == pending.id
+    )));
+    let thread_after = ok_or_panic(fresh_store.get_thread(&thread.id).await, "get_thread");
+    assert_eq!(thread_after.status, ThreadStatus::Idle);
+    assert_eq!(thread_after.pending_request_kind, None);
+
+    fresh_db.close().await;
 }

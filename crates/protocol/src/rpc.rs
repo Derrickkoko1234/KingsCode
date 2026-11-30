@@ -5,8 +5,8 @@ use ts_rs::TS;
 
 use crate::domain::{
     AppSettings, ApprovalDecision, ApprovalRuleDecision, ApprovalRuleRecord, AttachmentRef,
-    InFlightSnapshot, PendingApproval, Project, ProviderKind, QueuedMessage, Thread, Turn,
-    WorkspaceMode,
+    InFlightSnapshot, InteractionMode, PendingApproval, PendingUserInput, Project, ProviderKind,
+    QueuedMessage, RuntimeMode, Thread, Turn, UserInputAction, WorkspaceMode,
 };
 use crate::events::ThreadEventRecord;
 
@@ -176,6 +176,12 @@ pub struct ThreadCreateParams {
     pub workspace_mode: Option<WorkspaceMode>,
     #[serde(default)]
     #[ts(optional)]
+    pub runtime_mode: Option<RuntimeMode>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub interaction_mode: Option<InteractionMode>,
+    #[serde(default)]
+    #[ts(optional)]
     pub branch: Option<String>,
     #[serde(default)]
     #[ts(optional)]
@@ -198,6 +204,95 @@ pub struct ThreadCreateResult {
     pub thread: Thread,
 }
 
+/// One sidebar filing action for `thread.organize`, mirroring T3's thread commands.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum ThreadOrganizeAction {
+    Pin {
+        #[serde(default)]
+        #[ts(optional)]
+        order_key: Option<String>,
+    },
+    Unpin,
+    PinReorder {
+        order_key: String,
+    },
+    ActiveReorder {
+        order_key: String,
+    },
+    /// Ignored when `expected_latest_turn_id` is set and a newer turn has started.
+    Settle {
+        #[serde(default)]
+        #[ts(optional)]
+        expected_latest_turn_id: Option<String>,
+        #[serde(default)]
+        #[ts(optional, type = "number")]
+        settled_at_ms: Option<i64>,
+    },
+    /// Ignored when the user already chose, or a turn started after `snapshot_at_ms`.
+    AutoSettle {
+        #[ts(type = "number")]
+        snapshot_at_ms: i64,
+        #[serde(default)]
+        #[ts(optional, type = "number")]
+        settled_at_ms: Option<i64>,
+    },
+    Unsettle {
+        #[serde(default)]
+        #[ts(optional, type = "number")]
+        restore_unsettled_at_ms: Option<i64>,
+    },
+    SetAutoSettle {
+        enabled: bool,
+    },
+    Snooze {
+        #[ts(type = "number")]
+        snoozed_until_ms: i64,
+    },
+    Unsnooze,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadOrganizeParams {
+    pub thread_id: String,
+    pub action: ThreadOrganizeAction,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadOrganizeResult {
+    pub thread: Thread,
+}
+
+/// `thread.fork`: a new thread with a copy of the source's conversation up to a turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadForkParams {
+    pub source_thread_id: String,
+    /// The new thread's id; generated when absent.
+    #[serde(default)]
+    #[ts(optional)]
+    pub target_thread_id: Option<String>,
+    /// Copy through this turn. Wins over `up_to_turn_index`.
+    #[serde(default)]
+    #[ts(optional)]
+    pub up_to_turn_id: Option<String>,
+    /// Copy every turn at or before this index (a checkpoint position).
+    #[serde(default)]
+    #[ts(optional, type = "number")]
+    pub up_to_turn_index: Option<i64>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub title: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadForkResult {
+    pub thread: Thread,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadGetParams {
@@ -210,6 +305,9 @@ pub struct ThreadGetResult {
     pub thread: Thread,
     pub turns: Vec<Turn>,
     pub pending_approvals: Vec<PendingApproval>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub pending_user_inputs: Option<Vec<PendingUserInput>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -222,6 +320,32 @@ pub struct ThreadRenameParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadRenameResult {
+    pub thread: Thread,
+}
+
+/// Parameters for `thread.generate_title`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadGenerateTitleParams {
+    pub thread_id: String,
+    pub text_generation_agent_id: String,
+    #[serde(default)]
+    #[ts(optional)]
+    pub text_generation_model: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub instructions: Option<String>,
+    /// Rename only if the thread is still titled this when the title is ready, so an automatic
+    /// title never replaces a rename the user made meanwhile. Unset: always rename.
+    #[serde(default)]
+    #[ts(optional)]
+    pub only_if_title_is: Option<String>,
+}
+
+/// Result of `thread.generate_title`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadGenerateTitleResult {
     pub thread: Thread,
 }
 
@@ -240,6 +364,36 @@ pub struct ThreadUpdateModelParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadUpdateModelResult {
+    pub thread: Thread,
+}
+
+/// Parameters for `thread.set_runtime_mode`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadSetRuntimeModeParams {
+    pub thread_id: String,
+    pub runtime_mode: RuntimeMode,
+}
+
+/// Result of `thread.set_runtime_mode`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadSetRuntimeModeResult {
+    pub thread: Thread,
+}
+
+/// Parameters for `thread.set_interaction_mode`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadSetInteractionModeParams {
+    pub thread_id: String,
+    pub interaction_mode: InteractionMode,
+}
+
+/// Result of `thread.set_interaction_mode`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadSetInteractionModeResult {
     pub thread: Thread,
 }
 
@@ -351,6 +505,25 @@ pub struct ThreadSearchMatch {
 pub struct ThreadSearchMessagesResult {
     pub matches: Vec<ThreadSearchMatch>,
     pub threads: Vec<Thread>,
+}
+
+/// Request parameters for `thread.tool_output`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadToolOutputParams {
+    pub thread_id: String,
+    pub call_id: String,
+}
+
+/// Full tool output for a single tool call, with spilled blob references resolved.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadToolOutputResult {
+    pub found: bool,
+    pub output: Option<String>,
+    #[ts(type = "unknown | null")]
+    pub raw_output: Option<serde_json::Value>,
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -513,6 +686,24 @@ pub struct TurnInterruptResult {
     pub interrupted: bool,
 }
 
+/// `turn.force_stop`: kills a thread's agent processes when it ignores a normal interrupt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnForceStopParams {
+    pub thread_id: String,
+    /// The turn the user saw ignore Stop; nothing is stopped once a newer turn has started.
+    #[serde(default)]
+    #[ts(optional)]
+    pub turn_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnForceStopResult {
+    /// True when at least one agent process was killed; false when none was running.
+    pub killed: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct ApprovalRespondParams {
@@ -524,6 +715,26 @@ pub struct ApprovalRespondParams {
 #[serde(rename_all = "camelCase")]
 pub struct ApprovalRespondResult {
     pub approval: PendingApproval,
+    pub already_resolved: bool,
+}
+
+/// Parameters for `user_input.respond`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct UserInputRespondParams {
+    pub thread_id: String,
+    pub request_id: String,
+    pub action: UserInputAction,
+    #[serde(default)]
+    #[ts(optional)]
+    pub content: Option<serde_json::Value>,
+}
+
+/// Result of `user_input.respond`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct UserInputRespondResult {
+    pub user_input: PendingUserInput,
     pub already_resolved: bool,
 }
 
@@ -810,6 +1021,15 @@ pub struct AgentInstallParams {
 #[serde(rename_all = "camelCase")]
 pub struct AgentInstallResult {
     pub install: AgentInstall,
+}
+
+/// The newest release of an agent's managed install, answered by `agent.install.latest`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentInstallLatest {
+    pub agent_id: String,
+    /// `None` when KingsCode has no managed install for this agent's command.
+    pub latest_version: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -1574,6 +1794,54 @@ pub struct GitRunStackedActionResult {
     pub pushed_branch: Option<String>,
     pub upstream_branch: Option<String>,
     pub set_upstream: bool,
+    /// `created`, `opened_existing` or `skipped_not_requested`.
+    #[serde(default = "default_skipped_not_requested")]
+    pub pr_status: String,
+    /// The pull request a `create_pr` / `commit_push_pr` action opened or found.
+    #[serde(default)]
+    pub pull_request: Option<GitPullRequestStatus>,
+}
+
+fn default_skipped_not_requested() -> String {
+    "skipped_not_requested".to_string()
+}
+
+/// `git.resolve_pull_request`: a PR number, `#123`, or a pull request URL.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct GitResolvePullRequestParams {
+    pub cwd: String,
+    pub reference: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct GitResolvePullRequestResult {
+    pub pull_request: GitPullRequestStatus,
+}
+
+/// `git.prepare_pull_request_thread`: puts a pull request's head on a local branch, either
+/// checked out in the repository (`local`) or in a new managed worktree (`worktree`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct GitPreparePullRequestThreadParams {
+    pub cwd: String,
+    pub reference: String,
+    /// `local` or `worktree`.
+    pub mode: String,
+    #[serde(default)]
+    #[ts(optional)]
+    pub thread_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct GitPreparePullRequestThreadResult {
+    pub pull_request: GitPullRequestStatus,
+    pub branch: String,
+    pub worktree_path: Option<String>,
+    /// False when an existing local `pr/<n>` branch with other commits was left as it was.
+    pub is_on_pull_request_head: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -1834,4 +2102,180 @@ pub struct PtyMetadataEvent {
     #[serde(default)]
     #[ts(optional)]
     pub terminal_id: Option<String>,
+}
+
+fn default_project_create_init_git() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectCreateNewParams {
+    #[serde(default)]
+    #[ts(optional)]
+    pub parent_path: Option<String>,
+    pub name: String,
+    #[serde(default)]
+    #[ts(optional)]
+    pub title: Option<String>,
+    #[serde(default = "default_project_create_init_git")]
+    pub init_git: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectCreateNewResult {
+    pub project: Project,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct GitCloneParams {
+    pub url: String,
+    pub parent_path: String,
+    #[serde(default)]
+    #[ts(optional)]
+    pub directory_name: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub title: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub protocol: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub wait: Option<bool>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub register_project: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct GitCloneJobSnapshot {
+    pub project_id: String,
+    pub workspace_root: String,
+    pub title: String,
+    pub url: String,
+    pub parent_path: String,
+    pub directory_name: String,
+    pub stage: String,
+    pub phase: String,
+    #[ts(type = "number | null")]
+    pub percent: Option<u8>,
+    pub detail: Option<String>,
+    #[ts(type = "number")]
+    pub started_at_ms: i64,
+    #[ts(type = "number | null")]
+    pub ended_at_ms: Option<i64>,
+    pub error: Option<String>,
+    #[ts(type = "number")]
+    pub sequence: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct GitCloneResult {
+    pub snapshot: GitCloneJobSnapshot,
+    pub project: Option<Project>,
+    pub workspace_root: String,
+    pub title: String,
+    pub already_cloned: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct GitCloneActionParams {
+    pub project_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct GitCloneActionResult {
+    pub accepted: bool,
+    pub snapshot: Option<GitCloneJobSnapshot>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct GitCloneListResult {
+    pub clones: Vec<GitCloneJobSnapshot>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct GitLookupRepositoryParams {
+    pub reference: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct GitRepositoryInfo {
+    pub provider: String,
+    pub host: String,
+    pub owner: String,
+    pub name: String,
+    pub full_name: String,
+    pub description: Option<String>,
+    pub default_branch: Option<String>,
+    pub is_private: bool,
+    pub html_url: String,
+    pub https_clone_url: String,
+    pub ssh_clone_url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct GitPublishRepositoryParams {
+    pub cwd: String,
+    pub name: String,
+    pub visibility: String,
+    #[serde(default)]
+    #[ts(optional)]
+    pub description: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub remote_name: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub protocol: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct GitPublishRepositoryResult {
+    pub provider: String,
+    pub remote_name: String,
+    pub remote_url: String,
+    pub status: String,
+    pub branch: Option<String>,
+    pub repository: GitRepositoryInfo,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct GhAuthAccount {
+    pub host: String,
+    pub login: String,
+    pub active: bool,
+    #[serde(default)]
+    #[ts(optional)]
+    pub protocol: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemSourceControlDiscoveryResult {
+    pub git_available: bool,
+    pub git_version: Option<String>,
+    pub git_detail: Option<String>,
+    pub gh_available: bool,
+    pub gh_version: Option<String>,
+    pub gh_detail: Option<String>,
+    pub gh_authenticated: bool,
+    pub gh_account: Option<GhAuthAccount>,
+    pub gh_auth_detail: Option<String>,
 }

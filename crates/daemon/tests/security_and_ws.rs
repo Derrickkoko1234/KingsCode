@@ -397,7 +397,7 @@ async fn ws_rpc(
                     None => Value::Null,
                 };
             }
-            ServerFrame::Event { seq, event, .. } => buffered_events.push((seq, event)),
+            ServerFrame::Event { seq, event, .. } => buffered_events.push((seq, *event)),
             ServerFrame::Delta { .. } | ServerFrame::Res { .. } => continue,
             other => panic!("unexpected server frame: {other:?}"),
         }
@@ -549,7 +549,7 @@ async fn ws_auth_timeout_and_full_e2e_turn_approval_reconnect() {
         if let WsMessage::Text(txt) = msg
             && let Ok(ServerFrame::Event { seq, event, .. }) = serde_json::from_str(&txt)
         {
-            events.push((seq, event));
+            events.push((seq, *event));
         }
     };
 
@@ -591,7 +591,7 @@ async fn ws_auth_timeout_and_full_e2e_turn_approval_reconnect() {
         if let WsMessage::Text(txt) = msg
             && let Ok(ServerFrame::Event { seq, event, .. }) = serde_json::from_str(&txt)
         {
-            events.push((seq, event));
+            events.push((seq, *event));
         }
     }
 

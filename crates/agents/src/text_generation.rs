@@ -9,6 +9,9 @@ const MAX_STAGED_SUMMARY_CHARS: usize = 6_000;
 const MAX_STAGED_PATCH_CHARS: usize = 40_000;
 const FALLBACK_SUBJECT: &str = "Update project files";
 const MAX_STYLE_INSTRUCTIONS_CHARS: usize = 20_000;
+const MAX_THREAD_TITLE_CHARS: usize = 60;
+const MAX_THREAD_TITLE_USER_MESSAGE_CHARS: usize = 4_000;
+const MAX_THREAD_TITLE_ASSISTANT_REPLY_CHARS: usize = 4_000;
 
 /// T3 Code's instructions for the Conventional Commits writing style.
 const CONVENTIONAL_COMMITS_INSTRUCTIONS: &str = "Use Conventional Commits when generating commit subjects. Prefer the narrowest accurate type and include a scope only when it is obvious from the diff. Start the description after the colon with a lowercase word, never a proper noun or acronym, because commitlint rejects a capitalized description.";
@@ -136,6 +139,39 @@ pub fn commit_message_prompt(
     lines.join("\n")
 }
 
+/// Longest commit log and diff stat passed to the model when it writes a pull request.
+const MAX_PULL_REQUEST_LOG_CHARS: usize = 12_000;
+const MAX_PULL_REQUEST_DIFF_STAT_CHARS: usize = 8_000;
+
+/// The prompt asking for a pull request title and description. The reply has the same
+/// `{subject, body}` shape as a commit message (subject is the title, body the Markdown
+/// description), so it is read with [`commit_message_from_json`] / [`commit_message_from_text`].
+/// Long inputs are cut so the prompt stays within a quick model call.
+pub fn pull_request_prompt(
+    head_branch: &str,
+    base_branch: &str,
+    commit_log: &str,
+    diff_stat: &str,
+) -> String {
+    [
+        "You write pull request titles and descriptions.".to_string(),
+        "Return a JSON object with keys: subject, body.".to_string(),
+        "Rules:".to_string(),
+        "- subject is the pull request title: imperative, <= 72 chars, no trailing period".to_string(),
+        "- body is a short Markdown description: a one-paragraph summary, then a bullet list of the notable changes".to_string(),
+        "- describe only what the commits and diff show; do not invent testing or issue numbers".to_string(),
+        String::new(),
+        format!("Branch: {head_branch} -> {base_branch}"),
+        String::new(),
+        "Commits:".to_string(),
+        limit_section(commit_log, MAX_PULL_REQUEST_LOG_CHARS),
+        String::new(),
+        "Diff stat:".to_string(),
+        limit_section(diff_stat, MAX_PULL_REQUEST_DIFF_STAT_CHARS),
+    ]
+    .join("\n")
+}
+
 /// JSON Schema of the reply, for providers that enforce structured output.
 pub fn commit_message_schema() -> Value {
     json!({
@@ -147,6 +183,85 @@ pub fn commit_message_schema() -> Value {
         "required": ["subject", "body"],
         "additionalProperties": false
     })
+}
+
+/// The prompt asking for a short thread title from the first user message (and assistant reply
+/// when available). Long inputs are cut so the prompt stays within what a quick call can take.
+pub fn thread_title_prompt(
+    user_message: &str,
+    assistant_reply: Option<&str>,
+    instructions: Option<&str>,
+) -> String {
+    let mut lines: Vec<String> = [
+        "You write concise titles for coding assistant threads.",
+        "Return a JSON object with key: title.",
+        "Rules:",
+        "- title must be 3 to 8 words summarizing the main task or topic",
+        "- <= 60 chars, one line, no surrounding quotes, no trailing period",
+    ]
+    .iter()
+    .map(|line| (*line).to_string())
+    .collect();
+
+    if let Some(instructions) = instructions.map(str::trim).filter(|text| !text.is_empty()) {
+        lines.push(String::new());
+        lines.push("Additional instructions:".to_string());
+        lines.push(limit_section(instructions, MAX_STYLE_INSTRUCTIONS_CHARS));
+    }
+
+    lines.push(String::new());
+    lines.push("First user message:".to_string());
+    lines.push(limit_section(
+        user_message.trim(),
+        MAX_THREAD_TITLE_USER_MESSAGE_CHARS,
+    ));
+
+    if let Some(reply) = assistant_reply
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+    {
+        lines.push(String::new());
+        lines.push("First assistant reply:".to_string());
+        lines.push(limit_section(reply, MAX_THREAD_TITLE_ASSISTANT_REPLY_CHARS));
+    }
+
+    lines.join("\n")
+}
+
+/// JSON Schema of the thread title reply, for providers that enforce structured output.
+pub fn thread_title_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "title": { "type": "string" }
+        },
+        "required": ["title"],
+        "additionalProperties": false
+    })
+}
+
+/// Reads a `{title}` reply object and normalizes it to one line without surrounding quotes or a
+/// trailing period, capped at 60 characters.
+///
+/// # Errors
+/// Fails when `title` is missing, not a string, or empty after sanitization.
+pub fn thread_title_from_json(value: &Value) -> Result<String, String> {
+    let Some(raw) = value.get("title").and_then(Value::as_str) else {
+        return Err("the reply has no title".to_string());
+    };
+    sanitize_thread_title(raw)
+}
+
+/// Reads a `{title}` reply object out of free text. Agents that cannot enforce a schema may wrap
+/// it in prose or a code fence.
+///
+/// # Errors
+/// Fails when the text holds no JSON object with a non-empty string `title`.
+pub fn thread_title_from_text(text: &str) -> Result<String, String> {
+    match extract_json_object(text) {
+        Some(value) => thread_title_from_json(&value),
+        None => Err("the reply was not a JSON object".to_string()),
+    }
 }
 
 /// Reads a `{subject, body}` reply object.
@@ -268,6 +383,62 @@ fn sanitize_subject(raw: &str) -> String {
     }
 }
 
+/// Normalizes a generated thread title to one line, stripping surrounding quotes and trailing
+/// periods and capping at 60 characters.
+fn sanitize_thread_title(raw: &str) -> Result<String, String> {
+    let first_line = match raw.trim().lines().next() {
+        Some(line) => line.trim(),
+        None => "",
+    };
+    let mut cleaned = first_line.split_whitespace().collect::<Vec<_>>().join(" ");
+    loop {
+        let before = cleaned.clone();
+        let trimmed = cleaned.trim();
+        let stripped = if let Some(inner) = trimmed
+            .strip_prefix('"')
+            .and_then(|rest| rest.strip_suffix('"'))
+        {
+            inner
+        } else if let Some(inner) = trimmed
+            .strip_prefix('\'')
+            .and_then(|rest| rest.strip_suffix('\''))
+        {
+            inner
+        } else if let Some(inner) = trimmed
+            .strip_prefix('`')
+            .and_then(|rest| rest.strip_suffix('`'))
+        {
+            inner
+        } else if let Some(inner) = trimmed
+            .strip_prefix('“')
+            .and_then(|rest| rest.strip_suffix('”'))
+        {
+            inner
+        } else if let Some(inner) = trimmed
+            .strip_prefix('‘')
+            .and_then(|rest| rest.strip_suffix('’'))
+        {
+            inner
+        } else {
+            trimmed
+                .trim_matches(|c| matches!(c, '"' | '`' | '“' | '”'))
+                .trim_end_matches('.')
+                .trim()
+        };
+        cleaned = stripped.trim().to_string();
+        if cleaned == before {
+            break;
+        }
+    }
+    let capped: String = cleaned.chars().take(MAX_THREAD_TITLE_CHARS).collect();
+    let final_title = capped.trim_end().trim_end_matches('.').trim_end();
+    if final_title.is_empty() {
+        Err("the reply had an empty title".to_string())
+    } else {
+        Ok(final_title.to_string())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -288,6 +459,23 @@ mod tests {
         let detached = commit_message_prompt(None, "", "", &CommitStyle::default());
         assert!(detached.contains("Branch: (detached)"));
         assert!(!detached.contains("Additional instructions:"));
+    }
+
+    #[test]
+    fn pull_request_prompt_names_branches_and_reads_back_as_title_and_body() {
+        let log = "y".repeat(MAX_PULL_REQUEST_LOG_CHARS + 10);
+        let prompt = pull_request_prompt("feat/login", "main", &log, " 2 files changed");
+        assert!(prompt.contains("Branch: feat/login -> main"));
+        assert!(prompt.contains("2 files changed"));
+        assert!(prompt.contains("[truncated]"));
+
+        let reply = "Here you go:\n{\"subject\": \"Add login form\", \"body\": \"Adds a form.\"}";
+        let message = match commit_message_from_text(reply, &CommitStyle::default()) {
+            Ok(message) => message,
+            Err(err) => panic!("reply should parse: {err}"),
+        };
+        assert_eq!(message.subject, "Add login form");
+        assert_eq!(message.body, "Adds a form.");
     }
 
     #[test]
@@ -405,5 +593,70 @@ mod tests {
             plain.map(|message| message.subject),
             Ok("fix: Update".to_string())
         );
+    }
+
+    #[test]
+    fn thread_title_prompt_bounds_sections_and_includes_optional_context() {
+        let long_user = "u".repeat(MAX_THREAD_TITLE_USER_MESSAGE_CHARS + 20);
+        let long_assistant = "a".repeat(MAX_THREAD_TITLE_ASSISTANT_REPLY_CHARS + 20);
+        let prompt = thread_title_prompt(
+            &long_user,
+            Some(&long_assistant),
+            Some("  Prefer verb-first phrasing.  "),
+        );
+        assert!(prompt.contains("Additional instructions:\nPrefer verb-first phrasing."));
+        assert!(prompt.contains("First user message:\n"));
+        assert!(prompt.contains("First assistant reply:\n"));
+        assert!(prompt.contains("[truncated]"));
+
+        let minimal = thread_title_prompt("Fix login bug", None, Some("   "));
+        assert!(!minimal.contains("Additional instructions:"));
+        assert!(!minimal.contains("First assistant reply:"));
+        assert!(minimal.contains("First user message:\nFix login bug"));
+    }
+
+    #[test]
+    fn thread_title_sanitizes_quotes_periods_newlines_and_length() {
+        assert_eq!(
+            thread_title_from_json(&json!({ "title": "\"Fix login redirect bug.\"" })),
+            Ok("Fix login redirect bug".to_string())
+        );
+        assert_eq!(
+            thread_title_from_json(&json!({ "title": "'Add dark mode toggle.'" })),
+            Ok("Add dark mode toggle".to_string())
+        );
+        assert_eq!(
+            thread_title_from_json(&json!({ "title": "`Refactor auth middleware`" })),
+            Ok("Refactor auth middleware".to_string())
+        );
+        assert_eq!(
+            thread_title_from_json(
+                &json!({ "title": "Fix   session\ttoken\nIgnored second line" })
+            ),
+            Ok("Fix session token".to_string())
+        );
+
+        let long_title = format!("{}.", "w".repeat(90));
+        let capped = match thread_title_from_json(&json!({ "title": long_title })) {
+            Ok(title) => title,
+            Err(err) => panic!("long title should sanitize: {err}"),
+        };
+        assert_eq!(capped.chars().count(), MAX_THREAD_TITLE_CHARS);
+        assert_eq!(capped, "w".repeat(MAX_THREAD_TITLE_CHARS));
+
+        assert!(thread_title_from_json(&json!({ "title": "   " })).is_err());
+        assert!(thread_title_from_json(&json!({ "title": "\"...\"" })).is_err());
+        assert!(thread_title_from_json(&json!({ "title": 42 })).is_err());
+    }
+
+    #[test]
+    fn thread_title_from_text_extracts_json_wrapped_in_prose() {
+        let reply = "Sure, here is a title:\n```json\n{\"title\": \"Fix WebSocket reconnect handling.\"}\n```";
+        assert_eq!(
+            thread_title_from_text(reply),
+            Ok("Fix WebSocket reconnect handling".to_string())
+        );
+        assert!(thread_title_from_text("no json here").is_err());
+        assert!(thread_title_from_text("{\"title\": \"\"}").is_err());
     }
 }

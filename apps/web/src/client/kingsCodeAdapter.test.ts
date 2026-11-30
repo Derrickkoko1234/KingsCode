@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 import {
+  DEFAULT_SERVER_SETTINGS,
   EditorId,
   EnvironmentId,
   MessageId,
@@ -15,10 +16,19 @@ import {
   ProjectId,
   ServerProvider,
   ThreadId,
+  TurnItemId,
   WS_METHODS,
+  type GitActionProgressEvent,
   type OrchestrationMessageContext,
   type OrchestrationV2Command,
+  type ProviderInstanceConfig,
+  type ProviderInstanceEnvironmentVariable,
 } from "@t3tools/contracts";
+import {
+  deriveLatestContextWindowSnapshot,
+  latestProviderTurnTokenUsage,
+} from "@t3tools/client-runtime/state/context-window";
+import { tokenizeCliArgs } from "@t3tools/shared/cliArgs";
 import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
 import {
   PrimaryConnectionTarget,
@@ -30,6 +40,7 @@ import { asLaunchingThread, isThreadWorking } from "@t3tools/client-runtime/stat
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
@@ -51,19 +62,25 @@ import type {
 
 import { resolveSidebarRowStatus } from "../components/Sidebar.logic";
 import { parsePrimaryBearerTokenOption } from "../connection/platform";
-import type { GlobalThreadsCallbacks, KingsCodeDaemonClient } from "./daemonClient";
+import type {
+  GlobalThreadsCallbacks,
+  KingsCodeDaemonClient,
+  ThreadSubscriptionCallbacks,
+} from "./daemonClient";
 import {
   agentIdForInstanceId,
   applyProviderInstanceMutationToAgents,
   buildThreadProjection,
   createKingsCodeRpcSessionLayer,
   decodeUsageSummary,
+  formatLaunchArgs,
   getCachedKingsCodeEnvHealth,
   KINGSCODE_ENVIRONMENT_ID,
   kingsCodeAuthenticatedSessionState,
   mapProjectToShell,
   mapSystemToServerConfig,
   mapThreadToShell,
+  providerInstanceOverlay,
   providerInstancesFromAgents,
   resolveCommitMessageWriter,
   resolveTextGenerationAgent,
@@ -167,6 +184,7 @@ function sampleEnvHealth(): EnvHealth {
         defaultModel: "opencode-acp",
         enabled: true,
         provider: "acp",
+        env: [],
       },
       {
         id: "claude-agent-acp",
@@ -176,6 +194,7 @@ function sampleEnvHealth(): EnvHealth {
         defaultModel: "claude-sonnet-4-5",
         enabled: true,
         provider: "acp",
+        env: [],
       },
       {
         id: "codex-acp",
@@ -185,6 +204,7 @@ function sampleEnvHealth(): EnvHealth {
         defaultModel: null,
         enabled: true,
         provider: "acp",
+        env: [],
       },
       {
         id: "antigravity-acp",
@@ -194,6 +214,7 @@ function sampleEnvHealth(): EnvHealth {
         defaultModel: null,
         enabled: true,
         provider: "acp",
+        env: [],
       },
     ],
     anthropicApiKeySet: true,
@@ -595,6 +616,116 @@ describe("kingsCodeAdapter", () => {
     expect(result.refreshProbes).toBe(sampleAppSettings().acpAgents.length);
   });
 
+  it("opens a pull request through git.run_stacked_action and resolves pull request references", async () => {
+    const calls: Array<[string, unknown]> = [];
+    const pullRequest = {
+      number: 42,
+      title: "Add login form",
+      url: "https://github.com/o/r/pull/42",
+      baseRef: "main",
+      headRef: "feat/login",
+      state: "open",
+      isDraft: false,
+      updatedAt: null,
+    };
+    const mockClient = {
+      ensureConnected: async () => undefined,
+      request: async <T>(method: string, params?: unknown): Promise<T> => {
+        if (method === "system.info") return sampleSystemInfo() as T;
+        if (method === "system.env_health") return sampleEnvHealth() as T;
+        if (method === "system.settings_get") {
+          return { settings: sampleAppSettings() } satisfies SystemSettingsGetResult as T;
+        }
+        if (method === "system.ui_settings_get") {
+          return { settings: null } satisfies SystemUiSettingsGetResult as T;
+        }
+        if (method === "system.keybindings_get") return { rules: [] } as T;
+        calls.push([method, params]);
+        if (method === "git.run_stacked_action") {
+          return {
+            action: "commit_push_pr",
+            branchCreated: null,
+            commitStatus: "created",
+            commitSha: "abc123",
+            commitSubject: "Add login form",
+            pushStatus: "pushed",
+            pushedBranch: "feat/login",
+            upstreamBranch: "origin/feat/login",
+            setUpstream: true,
+            prStatus: "created",
+            pullRequest,
+          } as T;
+        }
+        if (method === "git.resolve_pull_request") return { pullRequest } as T;
+        throw new Error(`Unexpected mock RPC method: ${method}`);
+      },
+    } as unknown as KingsCodeDaemonClient;
+
+    const run = <A>(
+      body: (client: Record<string, (input: never) => unknown>) => Effect.Effect<A, unknown>,
+    ) =>
+      Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const factory = yield* RpcSessionFactory;
+            const session = yield* factory.connect(preparedKingsCodeConnection());
+            return yield* body(
+              session.client as unknown as Record<string, (input: never) => unknown>,
+            );
+          }),
+        ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+      );
+
+    const events = await run((client) =>
+      Stream.runCollect(
+        client[WS_METHODS.gitRunStackedAction]({
+          actionId: "action-1",
+          cwd: "/repo",
+          action: "commit_push_pr",
+          commitMessage: "Add login form",
+        } as never) as Stream.Stream<GitActionProgressEvent, unknown>,
+      ),
+    );
+    const finished = Array.from(events).find((event) => event.kind === "action_finished");
+    expect(finished?.kind === "action_finished" ? finished.result.pr : null).toEqual({
+      status: "created",
+      url: "https://github.com/o/r/pull/42",
+      number: 42,
+      baseBranch: "main",
+      headBranch: "feat/login",
+      title: "Add login form",
+    });
+    expect(finished?.kind === "action_finished" ? finished.result.toast.cta : null).toEqual({
+      kind: "open_pr",
+      label: "View pull request",
+      url: "https://github.com/o/r/pull/42",
+    });
+    expect(Array.from(events).some((event) => event.kind === "action_failed")).toBe(false);
+
+    const resolved = await run(
+      (client) =>
+        client[WS_METHODS.gitResolvePullRequest]({
+          cwd: "/repo",
+          reference: "42",
+        } as never) as Effect.Effect<unknown, unknown>,
+    );
+    expect(resolved).toEqual({
+      pullRequest: {
+        number: 42,
+        title: "Add login form",
+        url: "https://github.com/o/r/pull/42",
+        baseBranch: "main",
+        headBranch: "feat/login",
+        state: "open",
+      },
+    });
+    // Connecting also loads providers and the shell; only the git requests matter here.
+    expect(calls.map(([method]) => method).filter((method) => method.startsWith("git."))).toEqual([
+      "git.run_stacked_action",
+      "git.resolve_pull_request",
+    ]);
+  });
+
   it("launches a new thread by creating it on the daemon and sending the first message", async () => {
     const calls: Array<[string, unknown]> = [];
     const createdThread: Thread = {
@@ -606,6 +737,8 @@ describe("kingsCodeAdapter", () => {
       model: "opus",
       providerSessionId: null,
       workspaceMode: "local",
+      runtimeMode: "approval-required",
+      interactionMode: "default",
       branch: null,
       baseRef: null,
       worktreePath: null,
@@ -639,6 +772,7 @@ describe("kingsCodeAdapter", () => {
           return { thread: { ...createdThread, id: p.id ?? createdThread.id } } as T;
         }
         if (method === "turn.send") return {} as T;
+        if (method === "thread.generate_title") return { thread: createdThread } as T;
         if (method === "thread.get") {
           const p = (params ?? {}) as { threadId?: string };
           return {
@@ -680,13 +814,19 @@ describe("kingsCodeAdapter", () => {
     const result = await launch(launchInput);
     expect(result.threadId).toBe("thread-new");
     expect(result.resumed).toBe(false);
-    expect(calls.map(([method]) => method)).toEqual(["thread.create", "turn.send", "thread.get"]);
+    expect(calls.map(([method]) => method)).toEqual([
+      "thread.create",
+      "turn.send",
+      "thread.get",
+      "thread.generate_title",
+    ]);
     expect(calls[0]?.[1]).toMatchObject({
       id: "thread-new",
       projectId: "proj-1",
       providerAgentId: "claude-agent-acp",
       model: "opus",
       workspaceMode: "local",
+      runtimeMode: "full-access",
     });
     expect(calls[1]?.[1]).toEqual({
       threadId: "thread-new",
@@ -947,6 +1087,7 @@ describe("kingsCodeAdapter", () => {
       defaultModel: "claude-sonnet-4-5",
       enabled: true,
       provider: "acp",
+      env: [],
     });
     expect(providerInstancesFromAgents(added)["claudeAgent_2" as ProviderInstanceId]?.driver).toBe(
       "claudeAgent",
@@ -957,7 +1098,11 @@ describe("kingsCodeAdapter", () => {
       instanceId: ProviderInstanceId.make("local_acp"),
       instance: {
         driver: ProviderDriverKind.make("acpRegistry"),
-        config: { source: "local", command: "/usr/local/bin/my-agent", commandArgs: ["--acp"] },
+        config: {
+          source: "local",
+          commandPath: "/usr/local/bin/my-agent",
+          commandArgs: ["--acp"],
+        },
       },
     });
     expect(local.at(-1)).toMatchObject({ command: "/usr/local/bin/my-agent", args: ["--acp"] });
@@ -1000,6 +1145,173 @@ describe("kingsCodeAdapter", () => {
     ).toThrow("can't run Cursor");
   });
 
+  it("round-trips provider settings through the daemon agent and the UI overlay", () => {
+    const agents = sampleAppSettings().acpAgents;
+    const codexId = ProviderInstanceId.make("codex");
+    const codexDriver = ProviderDriverKind.make("codex");
+    const instance: ProviderInstanceConfig = {
+      driver: codexDriver,
+      displayName: "Work Codex",
+      accentColor: "#2563eb",
+      enabled: true,
+      environment: [
+        { name: "OPENAI_BASE_URL", value: "https://proxy.example", sensitive: false },
+        { name: "OPENAI_API_KEY", value: "sk-test", sensitive: true },
+      ],
+      config: {
+        binaryPath: "/opt/bin/codex-acp",
+        homePath: "~/.codex-work",
+        launchArgs: "-c 'model=\"o3\"' --flag",
+        setupMode: "existing",
+        customModels: [{ slug: "gpt-x", name: "GPT X" }],
+      },
+    };
+    const saved = applyProviderInstanceMutationToAgents(agents, {
+      operation: "upsert",
+      instanceId: codexId,
+      instance,
+    });
+    const codexAgent = saved.find((agent) => agent.id === "codex-acp");
+    expect(codexAgent).toMatchObject({
+      displayName: "Work Codex",
+      command: "/opt/bin/codex-acp",
+      args: ["-c", 'model="o3"', "--flag"],
+      env: [
+        { name: "OPENAI_BASE_URL", value: "https://proxy.example" },
+        { name: "OPENAI_API_KEY", value: "sk-test" },
+        { name: "CODEX_HOME", value: "~/.codex-work" },
+      ],
+    });
+
+    // The overlay keeps what the agent record can't, and never a variable's value.
+    const overlay = providerInstanceOverlay(instance);
+    expect(overlay).toEqual({
+      driver: codexDriver,
+      accentColor: "#2563eb",
+      environment: [{ name: "OPENAI_API_KEY", value: "", sensitive: true }],
+      config: { setupMode: "existing", customModels: [{ slug: "gpt-x", name: "GPT X" }] },
+    });
+
+    const projected = providerInstancesFromAgents(saved, { [codexId]: overlay })[codexId];
+    expect(projected).toEqual({
+      driver: codexDriver,
+      displayName: "Work Codex",
+      accentColor: "#2563eb",
+      enabled: true,
+      environment: [
+        { name: "OPENAI_BASE_URL", value: "https://proxy.example", sensitive: false },
+        { name: "OPENAI_API_KEY", value: "sk-test", sensitive: true },
+      ],
+      config: {
+        setupMode: "existing",
+        customModels: [{ slug: "gpt-x", name: "GPT X" }],
+        homePath: "~/.codex-work",
+        binaryPath: "/opt/bin/codex-acp",
+        launchArgs: "-c 'model=\"o3\"' --flag",
+      },
+    });
+
+    // Cleared fields are omitted by the form and fall back to the defaults; a redacted value
+    // keeps the stored one.
+    const cleared = applyProviderInstanceMutationToAgents(saved, {
+      operation: "upsert",
+      instanceId: codexId,
+      instance: {
+        driver: codexDriver,
+        enabled: true,
+        environment: [{ name: "OPENAI_API_KEY", value: "", sensitive: true, valueRedacted: true }],
+        config: {},
+      },
+    });
+    expect(cleared.find((agent) => agent.id === "codex-acp")).toMatchObject({
+      displayName: "Codex (ACP)",
+      command: "codex-acp",
+      args: [],
+      env: [{ name: "OPENAI_API_KEY", value: "sk-test" }],
+    });
+
+    // A changed binary path keeps the instance's driver.
+    expect(
+      providerInstancesFromAgents(saved.map((agent) => ({ ...agent, command: "my-codex" })))[
+        codexId
+      ]?.driver,
+    ).toBe("codex");
+
+    expect(() =>
+      applyProviderInstanceMutationToAgents(agents, {
+        operation: "upsert",
+        instanceId: codexId,
+        instance: {
+          driver: codexDriver,
+          environment: [
+            {
+              name: "OPENAI_API_KEY",
+              value: { provider: "onepassword", reference: "op://vault/item/key" },
+              sensitive: true,
+            } as unknown as ProviderInstanceEnvironmentVariable,
+          ],
+        },
+      }),
+    ).toThrow("secret references");
+  });
+
+  it("formats launch arguments the tokenizer reads back unchanged", () => {
+    const args = ["--flag", "two words", "it's", "", 'say "hi"', "a=b,c/d"];
+    expect(tokenizeCliArgs(formatLaunchArgs(args))).toEqual(args);
+  });
+
+  it("lists custom models and offers updates for KingsCode's own installs", () => {
+    const codexId = ProviderInstanceId.make("codex");
+    const config = mapSystemToServerConfig(
+      sampleSystemInfo(),
+      sampleEnvHealth(),
+      sampleAppSettings(),
+      {
+        ...DEFAULT_SERVER_SETTINGS,
+        providerInstances: {
+          [codexId]: {
+            driver: ProviderDriverKind.make("codex"),
+            config: { customModels: ["gpt-x", { slug: "gpt-y", name: "GPT Y" }] },
+          },
+        },
+      },
+      new Map(),
+      new Map([
+        [
+          "codex-acp",
+          {
+            agentId: "codex-acp",
+            installId: null,
+            phase: "idle",
+            canInstall: true,
+            downloadedBytes: 0,
+            totalBytes: null,
+            version: "1.0.0",
+            installedVersion: "1.0.0",
+            message: null,
+          },
+        ],
+      ]),
+      [],
+      [],
+      new Map([["codex-acp", "1.2.0"]]),
+    );
+    const codex = config.providers.find((provider) => provider.instanceId === codexId);
+    expect(codex?.models.filter((model) => model.isCustom).map((model) => model.name)).toEqual([
+      "gpt-x",
+      "GPT Y",
+    ]);
+    expect(codex?.versionAdvisory).toMatchObject({
+      status: "behind_latest",
+      currentVersion: "1.0.0",
+      latestVersion: "1.2.0",
+      canUpdate: true,
+    });
+    expect(
+      config.providers.find((provider) => provider.instanceId === "opencode")?.versionAdvisory,
+    ).toBeUndefined();
+  });
+
   it("maps Project and Thread records to shell representations", () => {
     const project: Project = {
       id: "proj-1",
@@ -1027,6 +1339,8 @@ describe("kingsCodeAdapter", () => {
       model: "opencode-acp",
       providerSessionId: "sess-1",
       workspaceMode: "local",
+      runtimeMode: "approval-required",
+      interactionMode: "default",
       branch: "main",
       baseRef: null,
       worktreePath: null,
@@ -1061,6 +1375,8 @@ describe("kingsCodeAdapter", () => {
       model: null,
       providerSessionId: null,
       workspaceMode: "local",
+      runtimeMode: "approval-required",
+      interactionMode: "default",
       branch: "main",
       baseRef: null,
       worktreePath: null,
@@ -1135,6 +1451,8 @@ describe("kingsCodeAdapter", () => {
       model: null,
       providerSessionId: "sess-1",
       workspaceMode: "local",
+      runtimeMode: "approval-required",
+      interactionMode: "default",
       branch: null,
       baseRef: null,
       worktreePath: null,
@@ -1212,6 +1530,8 @@ describe("kingsCodeAdapter", () => {
       model: null,
       providerSessionId: "sess-1",
       workspaceMode: "local",
+      runtimeMode: "approval-required",
+      interactionMode: "default",
       branch: null,
       baseRef: null,
       worktreePath: null,
@@ -1612,6 +1932,7 @@ describe("kingsCodeAdapter", () => {
       defaultModel: null,
       enabled: true,
       provider: "acp" as const,
+      env: [],
     };
     const config = mapSystemToServerConfig(sampleSystemInfo(), envHealth, {
       ...sampleAppSettings(),
@@ -1675,7 +1996,7 @@ describe("kingsCodeAdapter", () => {
     ]);
   });
 
-  it("saves UI server settings to the daemon without provider instances", async () => {
+  it("saves UI server settings and provider overlays, never variable values, to the daemon", async () => {
     const savedBlobs: Array<unknown> = [];
     const mockClient = {
       ensureConnected: async () => undefined,
@@ -1693,6 +2014,9 @@ describe("kingsCodeAdapter", () => {
           savedBlobs.push(settings);
           return { settings } as T;
         }
+        if (method === "system.settings_set") {
+          return { settings: (params as { readonly settings: AppSettings }).settings } as T;
+        }
         throw new Error(`Unexpected mock RPC method: ${method}`);
       },
     } as unknown as KingsCodeDaemonClient;
@@ -1708,16 +2032,41 @@ describe("kingsCodeAdapter", () => {
               providerHealthRefreshInterval: Duration.minutes(2),
             },
           });
+          const saved = yield* session.client[WS_METHODS.serverUpdateSettings]({
+            patch: {},
+            providerInstanceMutation: {
+              operation: "upsert",
+              instanceId: ProviderInstanceId.make("codex"),
+              instance: {
+                driver: ProviderDriverKind.make("codex"),
+                accentColor: "#2563eb",
+                enabled: true,
+                environment: [{ name: "OPENAI_API_KEY", value: "sk-test", sensitive: true }],
+                config: { binaryPath: "codex-acp" },
+              },
+            },
+          });
+          expect(saved.providerInstances["codex" as ProviderInstanceId]).toMatchObject({
+            accentColor: "#2563eb",
+            environment: [{ name: "OPENAI_API_KEY", value: "sk-test", sensitive: true }],
+          });
         }),
       ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
     );
 
-    expect(savedBlobs).toHaveLength(1);
+    expect(savedBlobs).toHaveLength(2);
     expect(savedBlobs[0]).toMatchObject({
       fastWorktreeCheckout: true,
       providerHealthRefreshInterval: 120_000,
+      providerInstances: {},
     });
-    expect(savedBlobs[0]).not.toHaveProperty("providerInstances");
+    expect((savedBlobs[1] as Record<string, unknown>).providerInstances).toEqual({
+      codex: {
+        driver: "codex",
+        accentColor: "#2563eb",
+        environment: [{ name: "OPENAI_API_KEY", value: "", sensitive: true }],
+      },
+    });
   });
 
   it("fails the settings update when the daemon cannot save the UI settings", async () => {
@@ -2122,6 +2471,10 @@ describe("kingsCodeAdapter", () => {
           } as T;
         }
         if (method === "agent.install.status") {
+          const { agentId } = params as { readonly agentId: string };
+          if (agentId !== "codex-acp") {
+            return { install: { ...baseInstall({ installId: null }), agentId } } as T;
+          }
           statusPolls += 1;
           if (!installed && statusPolls === 1) {
             return { install: baseInstall({ installId: null }) } as T;
@@ -2252,6 +2605,8 @@ describe("kingsCodeAdapter", () => {
       model: "opus",
       providerSessionId: null,
       workspaceMode: "local",
+      runtimeMode: "approval-required",
+      interactionMode: "default",
       branch: null,
       baseRef: null,
       worktreePath: null,
@@ -2539,6 +2894,8 @@ describe("kingsCodeAdapter", () => {
       model: "opus",
       providerSessionId: null,
       workspaceMode: "local",
+      runtimeMode: "approval-required",
+      interactionMode: "default",
       branch: null,
       baseRef: null,
       worktreePath: null,
@@ -2707,6 +3064,8 @@ describe("kingsCodeAdapter", () => {
                 model: "opus",
                 providerSessionId: null,
                 workspaceMode: "worktree",
+                runtimeMode: "approval-required",
+                interactionMode: "default",
                 branch: "feat/demo",
                 baseRef: "main",
                 worktreePath: "/tmp/wt-path",
@@ -2950,6 +3309,8 @@ describe("kingsCodeAdapter", () => {
       model: "sonnet",
       providerSessionId: "sess-appr",
       workspaceMode: "local",
+      runtimeMode: "approval-required",
+      interactionMode: "default",
       branch: null,
       baseRef: null,
       worktreePath: "/tmp/repo",
@@ -3058,6 +3419,8 @@ describe("kingsCodeAdapter", () => {
       model: "opus",
       providerSessionId: "sess-cp",
       workspaceMode: "worktree",
+      runtimeMode: "approval-required",
+      interactionMode: "default",
       branch: "feat/cp",
       baseRef: "main",
       worktreePath: "/tmp/wt-cp",
@@ -3309,6 +3672,8 @@ describe("kingsCodeAdapter", () => {
       model: "opus",
       providerSessionId: null,
       workspaceMode: "local",
+      runtimeMode: "approval-required",
+      interactionMode: "default",
       branch: null,
       baseRef: null,
       worktreePath: null,
@@ -3538,6 +3903,7 @@ describe("kingsCodeAdapter", () => {
           defaultModel: "claude-sonnet-4-5",
           enabled: true,
           provider: "claude_code",
+          env: [],
         },
         ...baseHealth.configuredAgents,
       ],
@@ -3722,6 +4088,8 @@ describe("kingsCodeAdapter", () => {
       model: "opencode-acp",
       providerSessionId: null,
       workspaceMode: "local",
+      runtimeMode: "approval-required",
+      interactionMode: "default",
       branch: "main",
       baseRef: null,
       worktreePath: null,
@@ -3816,6 +4184,8 @@ describe("kingsCodeAdapter", () => {
       model: "opencode-acp",
       providerSessionId: null,
       workspaceMode: "local",
+      runtimeMode: "approval-required",
+      interactionMode: "default",
       branch: null,
       baseRef: null,
       worktreePath: null,
@@ -4130,8 +4500,87 @@ describe("usage mapping", () => {
               unpricedTokens: 0,
               sessions: 1,
             },
+            {
+              day: "2026-11-01",
+              hourStart: null,
+              provider: "opencode",
+              model: "gemini-2.5-pro",
+              sourcePath: "/home/me/.local/share/opencode",
+              totals: {
+                uncachedInputTokens: 10,
+                cachedInputTokens: 0,
+                cacheCreationTokens: 0,
+                outputTokens: 5,
+                reasoningTokens: 0,
+              },
+              costUsd: 0.01,
+              cacheSavingsUsd: 0,
+              categoryCostUsd: null,
+              fastCostUsd: null,
+              ultrafastCostUsd: null,
+              speedPremiumUsd: null,
+              costSource: "modelPriced",
+              records: 1,
+              unpricedRecords: 0,
+              unpricedTokens: 0,
+              sessions: 1,
+            },
+            {
+              day: "2026-11-01",
+              hourStart: null,
+              provider: "antigravity",
+              model: "claude-opus-4-5",
+              sourcePath: "/home/me/.gemini/antigravity-cli/brain",
+              totals: {
+                uncachedInputTokens: 20,
+                cachedInputTokens: 5,
+                cacheCreationTokens: 0,
+                outputTokens: 8,
+                reasoningTokens: 0,
+              },
+              costUsd: 0.02,
+              cacheSavingsUsd: 0.001,
+              categoryCostUsd: null,
+              fastCostUsd: null,
+              ultrafastCostUsd: null,
+              speedPremiumUsd: null,
+              costSource: "modelPriced",
+              records: 1,
+              unpricedRecords: 0,
+              unpricedTokens: 0,
+              sessions: 1,
+            },
           ],
-          sources: [],
+          sources: [
+            {
+              fingerprint: {
+                hostId: "host-1",
+                provider: "opencode",
+                resolvedHomePath: "/home/me/.local/share/opencode",
+                volumeId: "1:2",
+              },
+              status: "ok",
+              scannedFiles: 1,
+              skippedFiles: 0,
+              malformedRecords: 0,
+              distinctSessions: 1,
+              message: null,
+            },
+            {
+              fingerprint: {
+                hostId: "host-1",
+                provider: "antigravity",
+                resolvedHomePath: "/home/me/.gemini/antigravity-cli/brain",
+                volumeId: "1:3",
+              },
+              status: "ok",
+              scannedFiles: 1,
+              skippedFiles: 0,
+              malformedRecords: 0,
+              distinctSessions: 1,
+              message: null,
+            },
+          ],
           pricing: { status: "fresh", source: "litellm", fetchedAt: null, knownModels: 1 },
           scanDurationMs: 3,
           modelFilter: null,
@@ -4139,8 +4588,10 @@ describe("usage mapping", () => {
         input,
       ),
     );
-    const [bucket] = summary.buckets;
+    const [bucket, opencodeBucket, antigravityBucket] = summary.buckets;
     expect(bucket?.sourcePath).toBe("/home/me/.claude/projects");
+    expect(opencodeBucket?.provider).toBe("opencode");
+    expect(antigravityBucket?.provider).toBe("antigravity");
     expect(bucket !== undefined && "hourStart" in bucket).toBe(false);
     expect(bucket !== undefined && "categoryCostUsd" in bucket).toBe(false);
     expect("modelFilter" in summary).toBe(false);
@@ -4179,5 +4630,2047 @@ describe("usage mapping", () => {
       usedPercent: 100,
     });
     expect("unavailable" in limits).toBe(false);
+  });
+
+  it("shows a Claude Task call as a subagent card and links the subagent's own calls to it", () => {
+    const thread: Thread = {
+      id: "thread-sub",
+      projectId: "proj-1",
+      title: "Subagents",
+      provider: "acp",
+      providerAgentId: "claude-agent-acp",
+      model: null,
+      providerSessionId: "session-1",
+      workspaceMode: "local",
+      runtimeMode: "approval-required",
+      interactionMode: "default",
+      branch: null,
+      baseRef: null,
+      worktreePath: null,
+      status: "running",
+      archived: false,
+      lastSeq: 3,
+      createdAtMs: 1_700_000_000_000,
+      updatedAtMs: 1_700_000_000_000,
+      latestTurnId: "turn-1",
+      latestTurnStatus: "running",
+      latestTurnStartedAtMs: 1_700_000_000_000,
+      latestTurnFinishedAtMs: null,
+    };
+    const toolStarted = (
+      seq: number,
+      callId: string,
+      title: string,
+      rawInput: Record<string, string>,
+      parentCallId: string | null,
+    ): ThreadEventRecord => ({
+      threadId: "thread-sub",
+      seq,
+      turnId: "turn-1",
+      createdAtMs: 1_700_000_000_000 + seq,
+      event: {
+        kind: "tool_call_started",
+        thread_id: "thread-sub",
+        turn_id: "turn-1",
+        call_id: callId,
+        title,
+        tool_kind: "other",
+        raw_input: rawInput,
+        parent_call_id: parentCallId,
+      },
+    });
+    const events: ThreadEventRecord[] = [
+      toolStarted(
+        1,
+        "task-1",
+        "Explore the repo",
+        { subagent_type: "Explore", description: "Explore", prompt: "Find the auth code" },
+        null,
+      ),
+      toolStarted(2, "child-1", "Read src/auth.ts", { file_path: "src/auth.ts" }, "task-1"),
+      toolStarted(3, "main-1", "cargo test", { command: "cargo test" }, null),
+    ];
+    const projection = buildThreadProjection({
+      thread,
+      turns: [],
+      events,
+      inFlight: { messages: [], pendingApprovals: [] },
+    });
+    const card = projection.turnItems.find((item) => item.id === "item-tool-task-1");
+    expect(card?.type).toBe("subagent");
+    if (card?.type !== "subagent") throw new Error("expected a subagent card");
+    expect(card.prompt).toBe("Find the auth code");
+    expect(card.progress).toBe("Read src/auth.ts");
+    expect(card.origin).toBe("provider_native");
+    const child = projection.turnItems.find((item) => item.id === "item-tool-child-1");
+    expect(child?.parentItemId).toBe("item-tool-task-1");
+    const mainCall = projection.turnItems.find((item) => item.id === "item-tool-main-1");
+    expect(mainCall?.type).toBe("command_execution");
+    expect(mainCall?.parentItemId).toBeNull();
+  });
+
+  it("discovers GitHub, creates and clones projects, and streams clone progress", async () => {
+    const calls: Array<[string, unknown]> = [];
+    const cloneSnapshot = {
+      projectId: "proj-clone",
+      workspaceRoot: "/Users/me/code/repo",
+      title: "repo",
+      url: "https://github.com/o/repo.git",
+      parentPath: "/Users/me/code",
+      directoryName: "repo",
+      stage: "cloning",
+      phase: "receiving",
+      percent: 42,
+      detail: "Receiving objects:  42%",
+      startedAtMs: 1_700_000_000_000,
+      endedAtMs: null,
+      error: null,
+      sequence: 3,
+    };
+    const mockClient = {
+      ensureConnected: async () => undefined,
+      subscribeTopic: () => () => undefined,
+      request: async <T>(method: string, params?: unknown): Promise<T> => {
+        if (method === "system.info") return sampleSystemInfo() as T;
+        if (method === "system.env_health") return sampleEnvHealth() as T;
+        if (method === "system.settings_get") {
+          return { settings: sampleAppSettings() } satisfies SystemSettingsGetResult as T;
+        }
+        if (method === "system.ui_settings_get") {
+          return { settings: null } satisfies SystemUiSettingsGetResult as T;
+        }
+        if (method === "system.keybindings_get") return { rules: [] } as T;
+        calls.push([method, params]);
+        if (method === "server.discover_source_control") {
+          return {
+            gitAvailable: true,
+            gitVersion: "2.47.0",
+            gitDetail: null,
+            ghAvailable: true,
+            ghVersion: "2.60.0",
+            ghDetail: null,
+            ghAuthenticated: true,
+            ghAccount: { host: "github.com", login: "octocat", active: true },
+            ghAuthDetail: null,
+          } as T;
+        }
+        if (method === "project.create_new") {
+          return {
+            project: {
+              id: "proj-new",
+              name: "demo",
+              rootPath: "/Users/me/KingsCode Projects/demo",
+              setupScript: null,
+              createdAtMs: 0,
+              updatedAtMs: 0,
+            },
+          } as T;
+        }
+        if (method === "git.clone") {
+          return {
+            snapshot: cloneSnapshot,
+            project: null,
+            workspaceRoot: cloneSnapshot.workspaceRoot,
+            title: "repo",
+            alreadyCloned: false,
+          } as T;
+        }
+        if (method === "git.clone_subscribe") return { clones: [cloneSnapshot] } as T;
+        throw new Error(`Unexpected mock RPC: ${method}`);
+      },
+    } as unknown as KingsCodeDaemonClient;
+
+    const results = await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const factory = yield* RpcSessionFactory;
+          const session = yield* factory.connect(preparedKingsCodeConnection());
+          const discovery = yield* session.client[WS_METHODS.serverDiscoverSourceControl]({});
+          const created = yield* session.client[WS_METHODS.projectsCreateNew]({
+            name: "demo",
+          } as never);
+          const started = yield* session.client[WS_METHODS.projectCloneStart]({
+            projectId: "proj-clone",
+            title: "repo",
+            createdAt: "2026-01-01T00:00:00.000Z",
+            remoteUrl: "https://github.com/o/repo.git",
+            destinationPath: "/Users/me/code/repo",
+          } as never);
+          const firstClones = yield* Stream.runHead(
+            session.client[WS_METHODS.subscribeProjectClones]({}),
+          );
+          return { discovery, created, started, firstClones };
+        }),
+      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+    );
+
+    const github = results.discovery.sourceControlProviders[0];
+    expect(github?.kind).toBe("github");
+    expect(github?.auth.status).toBe("authenticated");
+    expect(github ? Option.getOrNull(github.auth.account) : null).toBe("octocat");
+    expect(results.created).toEqual({
+      projectId: "proj-new",
+      workspaceRoot: "/Users/me/KingsCode Projects/demo",
+    });
+    expect(results.started.cwd).toBe("/Users/me/code/repo");
+    const clones = Option.getOrNull(results.firstClones);
+    expect(clones?.[0]).toMatchObject({
+      projectId: "proj-clone",
+      phase: "running",
+      stage: "receiving",
+      percent: 42,
+    });
+    expect(calls.find(([method]) => method === "git.clone")?.[1]).toEqual({
+      url: "https://github.com/o/repo.git",
+      parentPath: "/Users/me/code",
+      directoryName: "repo",
+      projectId: "proj-clone",
+      title: "repo",
+      wait: false,
+      registerProject: true,
+    });
+  });
+
+  it("files threads with thread.organize and shows pins, settles and snoozes", async () => {
+    const filedThread: Thread = {
+      id: "thread-filed",
+      projectId: "proj-1",
+      title: "Filed",
+      provider: "acp",
+      providerAgentId: "opencode",
+      model: null,
+      providerSessionId: null,
+      workspaceMode: "local",
+      runtimeMode: "approval-required",
+      interactionMode: "default",
+      branch: null,
+      baseRef: null,
+      worktreePath: null,
+      status: "idle",
+      archived: false,
+      lastSeq: 0,
+      createdAtMs: 1_700_000_000_000,
+      updatedAtMs: 1_700_000_000_000,
+      latestTurnId: "turn-1",
+      latestTurnStatus: "completed",
+      latestTurnStartedAtMs: 1_700_000_000_000,
+      latestTurnFinishedAtMs: 1_700_000_001_000,
+      organization: {
+        pinnedAtMs: 1_700_000_002_000,
+        pinOrderKey: "a0",
+        activeOrderKey: null,
+        settledOverride: "settled",
+        settledAtMs: 1_700_000_003_000,
+        unsettledAtMs: null,
+        snoozedUntilMs: 1_800_000_000_000,
+        snoozedAtMs: 1_700_000_004_000,
+        autoSettleDisabledAtMs: null,
+      },
+    };
+    const projected = buildThreadProjection({
+      thread: filedThread,
+      turns: [],
+      events: [],
+      inFlight: { messages: [], pendingApprovals: [] },
+    }).thread;
+    expect(projected.settledOverride).toBe("settled");
+    expect(projected.pinOrderKey).toBe("a0");
+    expect(projected.pinnedAt ? DateTime.toEpochMillis(projected.pinnedAt) : null).toBe(
+      1_700_000_002_000,
+    );
+    expect(projected.snoozedUntil ? DateTime.toEpochMillis(projected.snoozedUntil) : null).toBe(
+      1_800_000_000_000,
+    );
+
+    const calls: Array<[string, unknown]> = [];
+    const mockClient = {
+      ensureConnected: async () => undefined,
+      request: async <T>(method: string, params?: unknown): Promise<T> => {
+        if (method === "system.info") return sampleSystemInfo() as T;
+        if (method === "system.env_health") return sampleEnvHealth() as T;
+        if (method === "system.settings_get") {
+          return { settings: sampleAppSettings() } satisfies SystemSettingsGetResult as T;
+        }
+        if (method === "system.ui_settings_get") {
+          return { settings: null } satisfies SystemUiSettingsGetResult as T;
+        }
+        if (method === "system.keybindings_get") return { rules: [] } as T;
+        calls.push([method, params]);
+        if (method === "thread.organize") return { thread: filedThread } as T;
+        throw new Error(`Unexpected mock RPC: ${method}`);
+      },
+    } as unknown as KingsCodeDaemonClient;
+
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const factory = yield* RpcSessionFactory;
+          const session = yield* factory.connect(preparedKingsCodeConnection());
+          const dispatch = (command: unknown) =>
+            session.client[ORCHESTRATION_V2_WS_METHODS.dispatchCommand](
+              command as OrchestrationV2Command,
+            );
+          const threadId = ThreadId.make("thread-filed");
+          yield* dispatch({ type: "thread.pin", commandId: "c1", threadId, orderKey: "a1" });
+          yield* dispatch({
+            type: "thread.settle",
+            commandId: "c2",
+            threadId,
+            expectedLatestRunId: "turn-1",
+          });
+          yield* dispatch({
+            type: "thread.snooze",
+            commandId: "c3",
+            threadId,
+            snoozedUntil: "2027-01-01T00:00:00.000Z",
+          });
+          yield* dispatch({ type: "thread.unsnooze", commandId: "c4", threadId, reason: "user" });
+        }),
+      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+    );
+
+    expect(
+      calls.filter(([method]) => method === "thread.organize").map(([, params]) => params),
+    ).toEqual([
+      { threadId: "thread-filed", action: { action: "pin", orderKey: "a1" } },
+      { threadId: "thread-filed", action: { action: "settle", expectedLatestTurnId: "turn-1" } },
+      {
+        threadId: "thread-filed",
+        action: { action: "snooze", snoozedUntilMs: Date.parse("2027-01-01T00:00:00.000Z") },
+      },
+      { threadId: "thread-filed", action: { action: "unsnooze" } },
+    ]);
+  });
+
+  it("force-stops a thread through turn.force_stop and advertises the capability", async () => {
+    const calls: Array<[string, unknown]> = [];
+    const mockClient = {
+      ensureConnected: async () => undefined,
+      request: async <T>(method: string, params?: unknown): Promise<T> => {
+        if (method === "system.info") return sampleSystemInfo() as T;
+        if (method === "system.env_health") return sampleEnvHealth() as T;
+        if (method === "system.settings_get") {
+          return { settings: sampleAppSettings() } satisfies SystemSettingsGetResult as T;
+        }
+        if (method === "system.ui_settings_get") {
+          return { settings: null } satisfies SystemUiSettingsGetResult as T;
+        }
+        if (method === "system.keybindings_get") return { rules: [] } as T;
+        calls.push([method, params]);
+        if (method === "turn.force_stop") return { killed: true } as T;
+        throw new Error(`Unexpected mock RPC: ${method}`);
+      },
+    } as unknown as KingsCodeDaemonClient;
+
+    const result = await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const factory = yield* RpcSessionFactory;
+          const session = yield* factory.connect(preparedKingsCodeConnection());
+          const config = yield* session.client[WS_METHODS.serverGetConfig]({} as never);
+          expect(config.environment.capabilities.threadForceStop).toBe(true);
+          return yield* session.client[ORCHESTRATION_V2_WS_METHODS.forceStopThread]({
+            threadId: ThreadId.make("thread-stuck"),
+            runId: "turn-7",
+          } as never);
+        }),
+      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+    );
+    expect(result).toEqual({ outcome: "killed", sharedWithThreadIds: [] });
+    expect(calls.filter(([method]) => method === "turn.force_stop")).toEqual([
+      ["turn.force_stop", { threadId: "thread-stuck", turnId: "turn-7" }],
+    ]);
+  });
+
+  it("forks threads at a run or checkpoint and shows the fork's lineage", async () => {
+    const forkThread: Thread = {
+      id: "thread-fork",
+      projectId: "proj-1",
+      title: "Original fork",
+      provider: "acp",
+      providerAgentId: "opencode",
+      model: null,
+      providerSessionId: null,
+      workspaceMode: "local",
+      runtimeMode: "approval-required",
+      interactionMode: "default",
+      branch: null,
+      baseRef: null,
+      worktreePath: null,
+      status: "idle",
+      archived: false,
+      lastSeq: 0,
+      createdAtMs: 1_700_000_000_000,
+      updatedAtMs: 1_700_000_000_000,
+      latestTurnId: null,
+      latestTurnStatus: null,
+      latestTurnStartedAtMs: null,
+      latestTurnFinishedAtMs: null,
+      forkedFromThreadId: "thread-source",
+      forkedFromTurnId: "turn-2",
+    };
+    const projection = buildThreadProjection({
+      thread: forkThread,
+      turns: [],
+      events: [],
+      inFlight: { messages: [], pendingApprovals: [] },
+    });
+    expect(projection.thread.lineage).toEqual({
+      parentThreadId: "thread-source",
+      relationshipToParent: "fork",
+      rootThreadId: "thread-source",
+    });
+    expect(projection.thread.forkedFrom).toEqual({
+      type: "run",
+      threadId: "thread-source",
+      runId: "turn-2",
+    });
+
+    const calls: Array<[string, unknown]> = [];
+    const mockClient = {
+      ensureConnected: async () => undefined,
+      request: async <T>(method: string, params?: unknown): Promise<T> => {
+        if (method === "system.info") return sampleSystemInfo() as T;
+        if (method === "system.env_health") return sampleEnvHealth() as T;
+        if (method === "system.settings_get") {
+          return { settings: sampleAppSettings() } satisfies SystemSettingsGetResult as T;
+        }
+        if (method === "system.ui_settings_get") {
+          return { settings: null } satisfies SystemUiSettingsGetResult as T;
+        }
+        if (method === "system.keybindings_get") return { rules: [] } as T;
+        calls.push([method, params]);
+        if (method === "thread.fork") return { thread: forkThread } as T;
+        throw new Error(`Unexpected mock RPC: ${method}`);
+      },
+    } as unknown as KingsCodeDaemonClient;
+
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const factory = yield* RpcSessionFactory;
+          const session = yield* factory.connect(preparedKingsCodeConnection());
+          yield* session.client[ORCHESTRATION_V2_WS_METHODS.dispatchCommand]({
+            type: "thread.fork",
+            commandId: "cmd-fork-run",
+            createdBy: "user",
+            creationSource: "web",
+            sourceThreadId: ThreadId.make("thread-source"),
+            targetThreadId: ThreadId.make("thread-fork"),
+            sourcePoint: { type: "run", runId: "turn-2" },
+            title: "Original fork",
+          } as unknown as OrchestrationV2Command);
+          yield* session.client[ORCHESTRATION_V2_WS_METHODS.dispatchCommand]({
+            type: "thread.fork",
+            commandId: "cmd-fork-checkpoint",
+            createdBy: "user",
+            creationSource: "web",
+            sourceThreadId: ThreadId.make("thread-source"),
+            targetThreadId: ThreadId.make("thread-fork-2"),
+            sourcePoint: { type: "checkpoint", checkpointId: "cp:thread-source:1" },
+          } as unknown as OrchestrationV2Command);
+        }),
+      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+    );
+
+    expect(calls.filter(([method]) => method === "thread.fork")).toEqual([
+      [
+        "thread.fork",
+        {
+          sourceThreadId: "thread-source",
+          targetThreadId: "thread-fork",
+          upToTurnId: "turn-2",
+          title: "Original fork",
+        },
+      ],
+      [
+        "thread.fork",
+        { sourceThreadId: "thread-source", targetThreadId: "thread-fork-2", upToTurnIndex: 1 },
+      ],
+    ]);
+  });
+
+  it("maps daemon thread runtimeMode into shell and thread projections and forwards runtime mode commands", async () => {
+    const storedThread: Thread = {
+      id: "thread-rt",
+      projectId: "proj-1",
+      title: "Runtime mode thread",
+      provider: "acp",
+      providerAgentId: "opencode",
+      model: "opencode-acp",
+      providerSessionId: null,
+      workspaceMode: "local",
+      runtimeMode: "auto-accept-edits",
+      interactionMode: "default",
+      branch: "main",
+      baseRef: "main",
+      worktreePath: "/tmp/proj",
+      status: "idle",
+      archived: false,
+      lastSeq: 1,
+      createdAtMs: 1_700_000_000_000,
+      updatedAtMs: 1_700_000_000_000,
+      latestTurnId: null,
+      latestTurnStatus: null,
+      latestTurnStartedAtMs: null,
+      latestTurnFinishedAtMs: null,
+    };
+
+    expect(mapThreadToShell(storedThread).runtimeMode).toBe("auto-accept-edits");
+    expect(
+      buildThreadProjection({
+        thread: storedThread,
+        turns: [],
+        events: [],
+        inFlight: { messages: [], pendingApprovals: [] },
+      }).thread.runtimeMode,
+    ).toBe("auto-accept-edits");
+
+    const calls: Array<[string, unknown]> = [];
+    const mockClient = {
+      ensureConnected: async () => undefined,
+      request: async <T>(method: string, params?: unknown): Promise<T> => {
+        if (method === "system.info") return sampleSystemInfo() as T;
+        if (method === "system.env_health") return sampleEnvHealth() as T;
+        if (method === "system.settings_get") {
+          return { settings: sampleAppSettings() } satisfies SystemSettingsGetResult as T;
+        }
+        if (method === "system.ui_settings_get") {
+          return { settings: null } satisfies SystemUiSettingsGetResult as T;
+        }
+        if (method === "system.keybindings_get") {
+          return { rules: [] } as T;
+        }
+        calls.push([method, params]);
+        if (method === "thread.set_runtime_mode") {
+          const p = (params ?? {}) as { runtimeMode?: Thread["runtimeMode"] };
+          return {
+            thread: { ...storedThread, runtimeMode: p.runtimeMode ?? "approval-required" },
+          } as T;
+        }
+        if (method === "thread.create") {
+          return { thread: storedThread } as T;
+        }
+        if (method === "thread.get") {
+          return { thread: storedThread, turns: [], pendingApprovals: [] } as T;
+        }
+        if (method === "turn.send") return {} as T;
+        throw new Error(`Unexpected mock RPC: ${method}`);
+      },
+    } as unknown as KingsCodeDaemonClient;
+
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const factory = yield* RpcSessionFactory;
+          const session = yield* factory.connect(preparedKingsCodeConnection());
+          yield* session.client[ORCHESTRATION_V2_WS_METHODS.dispatchCommand]({
+            type: "thread.runtime-mode.set",
+            commandId: "cmd-rt-set",
+            threadId: ThreadId.make("thread-rt"),
+            runtimeMode: "full-access",
+          } as unknown as OrchestrationV2Command);
+          yield* session.client[ORCHESTRATION_V2_WS_METHODS.dispatchCommand]({
+            type: "thread.create",
+            commandId: "cmd-rt-create",
+            createdBy: "user",
+            creationSource: "web",
+            threadId: ThreadId.make("thread-rt-new"),
+            projectId: ProjectId.make("proj-1"),
+            title: "Created thread",
+            modelSelection: {
+              instanceId: ProviderInstanceId.make("opencode"),
+              model: "opencode-acp",
+            },
+            runtimeMode: "auto",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+          } as unknown as OrchestrationV2Command);
+          yield* session.client[ORCHESTRATION_V2_WS_METHODS.launchThread]({
+            commandId: "cmd-rt-resume",
+            threadId: ThreadId.make("thread-rt"),
+            reuseExistingThread: true,
+            projectId: ProjectId.make("proj-1"),
+            title: "Runtime mode thread",
+            modelSelection: {
+              instanceId: ProviderInstanceId.make("opencode"),
+              model: "opencode-acp",
+            },
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            workspaceStrategy: { type: "root" },
+            initialMessage: { messageId: MessageId.make("msg-1"), text: "hi", attachments: [] },
+          } as never);
+        }),
+      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+    );
+
+    expect(calls[0]).toEqual([
+      "thread.set_runtime_mode",
+      { threadId: "thread-rt", runtimeMode: "full-access" },
+    ]);
+    expect(calls[1]?.[0]).toBe("thread.create");
+    expect(calls[1]?.[1]).toMatchObject({
+      id: "thread-rt-new",
+      runtimeMode: "auto",
+    });
+    expect(calls.slice(2).map(([method]) => method)).toEqual([
+      "thread.get",
+      "thread.set_runtime_mode",
+      "turn.send",
+      "thread.get",
+    ]);
+    expect(calls[3]).toEqual([
+      "thread.set_runtime_mode",
+      { threadId: "thread-rt", runtimeMode: "full-access" },
+    ]);
+  });
+
+  it("maps daemon thread interactionMode, forwards interaction-mode commands, and projects proposed_plan events", async () => {
+    const storedThread: Thread = {
+      id: "thread-plan",
+      projectId: "proj-1",
+      title: "Plan mode thread",
+      provider: "acp",
+      providerAgentId: "opencode",
+      model: "opencode-acp",
+      providerSessionId: null,
+      workspaceMode: "local",
+      runtimeMode: "approval-required",
+      interactionMode: "plan",
+      branch: "main",
+      baseRef: "main",
+      worktreePath: "/tmp/proj",
+      status: "idle",
+      archived: false,
+      lastSeq: 4,
+      createdAtMs: 1_700_000_000_000,
+      updatedAtMs: 1_700_000_005_000,
+      latestTurnId: "turn-2",
+      latestTurnStatus: "completed",
+      latestTurnStartedAtMs: 1_700_000_001_000,
+      latestTurnFinishedAtMs: 1_700_000_005_000,
+    };
+
+    expect(mapThreadToShell(storedThread).interactionMode).toBe("plan");
+
+    const projection = buildThreadProjection({
+      thread: storedThread,
+      turns: [
+        {
+          id: "turn-1",
+          threadId: "thread-plan",
+          turnIndex: 1,
+          status: "completed",
+          stopReason: "end_turn",
+          contextUsed: null,
+          contextSize: null,
+          costUsd: null,
+          startedAtMs: 1_700_000_001_000,
+          finishedAtMs: 1_700_000_002_000,
+        },
+        {
+          id: "turn-2",
+          threadId: "thread-plan",
+          turnIndex: 2,
+          status: "completed",
+          stopReason: "end_turn",
+          contextUsed: null,
+          contextSize: null,
+          costUsd: null,
+          startedAtMs: 1_700_000_003_000,
+          finishedAtMs: 1_700_000_005_000,
+        },
+      ],
+      events: [
+        {
+          seq: 1,
+          threadId: "thread-plan",
+          turnId: "turn-1",
+          createdAtMs: 1_700_000_002_000,
+          event: {
+            kind: "proposed_plan",
+            thread_id: "thread-plan",
+            turn_id: "turn-1",
+            plan_id: "plan-1",
+            markdown: "# First Plan",
+          },
+        },
+        {
+          seq: 2,
+          threadId: "thread-plan",
+          turnId: "turn-2",
+          createdAtMs: 1_700_000_004_000,
+          event: {
+            kind: "proposed_plan",
+            thread_id: "thread-plan",
+            turn_id: "turn-2",
+            plan_id: "plan-2",
+            markdown: "# Revised Plan",
+          },
+        },
+      ],
+      inFlight: { messages: [], pendingApprovals: [] },
+    });
+
+    expect(projection.thread.interactionMode).toBe("plan");
+    expect(projection.plans).toEqual([
+      expect.objectContaining({
+        id: "plan-1",
+        status: "superseded",
+        kind: "proposed_plan",
+        markdown: "# First Plan",
+      }),
+      expect.objectContaining({
+        id: "plan-2",
+        status: "active",
+        kind: "proposed_plan",
+        markdown: "# Revised Plan",
+      }),
+    ]);
+    const proposedItems = projection.visibleTurnItems
+      .map((entry) => entry.item)
+      .filter((item) => item.type === "proposed_plan");
+    expect(proposedItems).toEqual([
+      expect.objectContaining({
+        type: "proposed_plan",
+        planId: "plan-1",
+        markdown: "# First Plan",
+        streaming: false,
+      }),
+      expect.objectContaining({
+        type: "proposed_plan",
+        planId: "plan-2",
+        markdown: "# Revised Plan",
+        streaming: false,
+      }),
+    ]);
+
+    const calls: Array<[string, unknown]> = [];
+    const mockClient = {
+      ensureConnected: async () => undefined,
+      request: async <T>(method: string, params?: unknown): Promise<T> => {
+        if (method === "system.info") return sampleSystemInfo() as T;
+        if (method === "system.env_health") return sampleEnvHealth() as T;
+        if (method === "system.settings_get") {
+          return { settings: sampleAppSettings() } satisfies SystemSettingsGetResult as T;
+        }
+        if (method === "system.ui_settings_get") {
+          return { settings: null } satisfies SystemUiSettingsGetResult as T;
+        }
+        if (method === "system.keybindings_get") {
+          return { rules: [] } as T;
+        }
+        calls.push([method, params]);
+        if (method === "thread.set_interaction_mode") {
+          const p = (params ?? {}) as { interactionMode?: Thread["interactionMode"] };
+          return {
+            thread: { ...storedThread, interactionMode: p.interactionMode ?? "default" },
+          } as T;
+        }
+        if (method === "thread.create") {
+          return { thread: storedThread } as T;
+        }
+        if (method === "thread.get") {
+          return { thread: storedThread, turns: [], pendingApprovals: [] } as T;
+        }
+        if (method === "turn.send") return {} as T;
+        throw new Error(`Unexpected mock RPC: ${method}`);
+      },
+    } as unknown as KingsCodeDaemonClient;
+
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const factory = yield* RpcSessionFactory;
+          const session = yield* factory.connect(preparedKingsCodeConnection());
+          yield* session.client[ORCHESTRATION_V2_WS_METHODS.dispatchCommand]({
+            type: "thread.interaction-mode.set",
+            commandId: "cmd-im-set",
+            threadId: ThreadId.make("thread-plan"),
+            interactionMode: "default",
+          } as unknown as OrchestrationV2Command);
+          yield* session.client[ORCHESTRATION_V2_WS_METHODS.dispatchCommand]({
+            type: "thread.create",
+            commandId: "cmd-im-create",
+            createdBy: "user",
+            creationSource: "web",
+            threadId: ThreadId.make("thread-plan-new"),
+            projectId: ProjectId.make("proj-1"),
+            title: "Created plan thread",
+            modelSelection: {
+              instanceId: ProviderInstanceId.make("opencode"),
+              model: "opencode-acp",
+            },
+            runtimeMode: "approval-required",
+            interactionMode: "plan",
+            branch: null,
+            worktreePath: null,
+          } as unknown as OrchestrationV2Command);
+          yield* session.client[ORCHESTRATION_V2_WS_METHODS.launchThread]({
+            commandId: "cmd-im-resume",
+            threadId: ThreadId.make("thread-plan"),
+            reuseExistingThread: true,
+            projectId: ProjectId.make("proj-1"),
+            title: "Plan mode thread",
+            modelSelection: {
+              instanceId: ProviderInstanceId.make("opencode"),
+              model: "opencode-acp",
+            },
+            runtimeMode: "approval-required",
+            interactionMode: "default",
+            workspaceStrategy: { type: "root" },
+            initialMessage: { messageId: MessageId.make("msg-1"), text: "hi", attachments: [] },
+          } as never);
+        }),
+      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+    );
+
+    expect(calls[0]).toEqual([
+      "thread.set_interaction_mode",
+      { threadId: "thread-plan", interactionMode: "default" },
+    ]);
+    expect(calls[1]?.[0]).toBe("thread.create");
+    expect(calls[1]?.[1]).toMatchObject({
+      id: "thread-plan-new",
+      interactionMode: "plan",
+    });
+    expect(calls.slice(2).map(([method]) => method)).toEqual([
+      "thread.get",
+      "thread.set_interaction_mode",
+      "turn.send",
+      "thread.get",
+    ]);
+    expect(calls[3]).toEqual([
+      "thread.set_interaction_mode",
+      { threadId: "thread-plan", interactionMode: "default" },
+    ]);
+  });
+
+  it("projects user_input_requested/resolved events, shell pendingRuntimeRequest, and routes respond/dismiss", async () => {
+    const thread: Thread = {
+      id: "thread-ui",
+      projectId: "proj-1",
+      title: "User Input Test",
+      provider: "acp",
+      providerAgentId: "claude-agent-acp",
+      model: "opus",
+      providerSessionId: "sess-ui",
+      workspaceMode: "local",
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      baseRef: null,
+      worktreePath: null,
+      status: "waiting_approval",
+      archived: false,
+      lastSeq: 1,
+      createdAtMs: 1_700_000_000_000,
+      updatedAtMs: 1_700_000_002_000,
+      latestTurnId: "turn-ui-1",
+      latestTurnStatus: "running",
+      latestTurnStartedAtMs: 1_700_000_001_000,
+      latestTurnFinishedAtMs: null,
+      pendingRequestKind: "user_input",
+    };
+
+    const shell = mapThreadToShell(thread, 0);
+    expect(shell.pendingRuntimeRequest?.kind).toBe("user_input");
+
+    const schema = {
+      type: "object",
+      properties: {
+        question_0: {
+          type: "string",
+          title: "Database",
+          description: "Which database?",
+          oneOf: [
+            { const: "Postgres", title: "Postgres" },
+            { const: "SQLite", title: "SQLite" },
+          ],
+        },
+        question_0_custom: {
+          type: "string",
+          title: "Other",
+        },
+        retries: {
+          type: "integer",
+          title: "Retries",
+          description: "How many retries?",
+        },
+      },
+      required: ["retries"],
+    };
+
+    const pendingProjection = buildThreadProjection({
+      thread,
+      turns: [
+        {
+          id: "turn-ui-1",
+          threadId: "thread-ui",
+          turnIndex: 1,
+          status: "running",
+          headSha: null,
+          preTurnCommitSha: null,
+          preTurnIndexSha: null,
+          preTurnRef: null,
+          postTurnCommitSha: null,
+          postTurnRef: null,
+          inputTokens: null,
+          outputTokens: null,
+          contextUsedTokens: null,
+          contextWindowTokens: null,
+          costUsd: null,
+          startedAtMs: 1_700_000_001_000,
+          finishedAtMs: null,
+          checkpointStatus: null,
+          checkpointWarning: null,
+          checkpointFiles: [],
+        },
+      ],
+      events: [
+        {
+          threadId: "thread-ui",
+          seq: 1,
+          turnId: "turn-ui-1",
+          createdAtMs: 1_700_000_002_000,
+          event: {
+            kind: "user_input_requested",
+            thread_id: "thread-ui",
+            turn_id: "turn-ui-1",
+            request_id: "ui-req-1",
+            message: "Choose options",
+            requested_schema: schema,
+          },
+        },
+      ],
+      inFlight: { messages: [], pendingApprovals: [] },
+    });
+
+    expect(pendingProjection.runtimeRequests).toHaveLength(1);
+    expect(pendingProjection.runtimeRequests[0]).toMatchObject({
+      id: "ui-req-1",
+      kind: "user_input",
+      status: "pending",
+    });
+    const uiItem = pendingProjection.turnItems.find((item) => item.type === "user_input_request");
+    expect(uiItem).toMatchObject({
+      type: "user_input_request",
+      requestId: "ui-req-1",
+      questions: [
+        {
+          id: "question_0",
+          header: "Database",
+          question: "Which database?",
+          required: false,
+        },
+        {
+          id: "retries",
+          header: "Retries",
+          question: "How many retries?",
+        },
+      ],
+    });
+
+    const answeredProjection = buildThreadProjection({
+      thread: { ...thread, status: "running", pendingRequestKind: undefined },
+      turns: [],
+      events: [
+        {
+          threadId: "thread-ui",
+          seq: 1,
+          turnId: "turn-ui-1",
+          createdAtMs: 1_700_000_002_000,
+          event: {
+            kind: "user_input_requested",
+            thread_id: "thread-ui",
+            turn_id: "turn-ui-1",
+            request_id: "ui-req-1",
+            message: "Choose options",
+            requested_schema: schema,
+          },
+        },
+        {
+          threadId: "thread-ui",
+          seq: 2,
+          turnId: "turn-ui-1",
+          createdAtMs: 1_700_000_003_000,
+          event: {
+            kind: "user_input_resolved",
+            thread_id: "thread-ui",
+            turn_id: "turn-ui-1",
+            request_id: "ui-req-1",
+            status: "answered",
+            content: { question_0_custom: "DuckDB", retries: 2 },
+          },
+        },
+      ],
+    });
+    expect(answeredProjection.runtimeRequests[0]).toMatchObject({
+      id: "ui-req-1",
+      kind: "user_input",
+      status: "resolved",
+      answers: { question_0: "DuckDB", retries: 2 },
+    });
+
+    // Unparseable schema falls back to a single free-text `response` question.
+    const fallbackProjection = buildThreadProjection({
+      thread,
+      turns: [],
+      events: [
+        {
+          threadId: "thread-ui",
+          seq: 1,
+          turnId: "turn-ui-1",
+          createdAtMs: 1_700_000_002_000,
+          event: {
+            kind: "user_input_requested",
+            thread_id: "thread-ui",
+            turn_id: "turn-ui-1",
+            request_id: "ui-fallback",
+            message: "Enter your note",
+            requested_schema: { type: "object", properties: { nested: { type: "object" } } },
+          },
+        },
+      ],
+    });
+    expect(
+      fallbackProjection.turnItems.find((item) => item.type === "user_input_request"),
+    ).toMatchObject({
+      requestId: "ui-fallback",
+      questions: [
+        {
+          id: "response",
+          header: "Question",
+          question: "Enter your note",
+          options: [],
+        },
+      ],
+    });
+
+    const calls: Array<[string, unknown]> = [];
+    const mockClient = {
+      ensureConnected: async () => undefined,
+      request: async <T>(method: string, params?: unknown): Promise<T> => {
+        if (method === "system.info") return sampleSystemInfo() as T;
+        if (method === "system.env_health") return sampleEnvHealth() as T;
+        if (method === "system.settings_get") {
+          return { settings: sampleAppSettings() } satisfies SystemSettingsGetResult as T;
+        }
+        if (method === "system.ui_settings_get") {
+          return { settings: null } satisfies SystemUiSettingsGetResult as T;
+        }
+        if (method === "thread.get") {
+          const reqThreadId = (params as { threadId: string }).threadId;
+          if (reqThreadId === "thread-fallback") {
+            return {
+              thread: { ...thread, id: "thread-fallback" },
+              turns: [],
+              pendingApprovals: [],
+              pendingUserInputs: [
+                {
+                  id: "ui-fallback",
+                  threadId: "thread-fallback",
+                  turnId: "turn-ui-1",
+                  message: "Enter your note",
+                  requestedSchema: { type: "object", properties: { nested: { type: "object" } } },
+                  status: "pending",
+                  content: null,
+                  createdAtMs: 1_700_000_002_000,
+                  resolvedAtMs: null,
+                },
+              ],
+            } as T;
+          }
+          return {
+            thread,
+            turns: [],
+            pendingApprovals: [],
+            pendingUserInputs: [
+              {
+                id: "ui-req-1",
+                threadId: "thread-ui",
+                turnId: "turn-ui-1",
+                message: "Choose options",
+                requestedSchema: schema,
+                status: "pending",
+                content: null,
+                createdAtMs: 1_700_000_002_000,
+                resolvedAtMs: null,
+              },
+            ],
+          } as T;
+        }
+        if (method === "user_input.respond") {
+          calls.push([method, params]);
+          return {
+            userInput: {
+              id: "ui-req-1",
+              threadId: "thread-ui",
+              turnId: "turn-ui-1",
+              message: "Choose options",
+              requestedSchema: schema,
+              status: "answered",
+              content: null,
+              createdAtMs: 1_700_000_002_000,
+              resolvedAtMs: 1_700_000_003_000,
+            },
+            alreadyResolved: false,
+          } as T;
+        }
+        throw new Error(`Unexpected mock RPC: ${method}`);
+      },
+    } as unknown as KingsCodeDaemonClient;
+
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const factory = yield* RpcSessionFactory;
+          const session = yield* factory.connect(preparedKingsCodeConnection());
+          yield* session.client[ORCHESTRATION_V2_WS_METHODS.dispatchCommand]({
+            type: "runtime-request.respond",
+            commandId: "cmd-ui-accept",
+            threadId: ThreadId.make("thread-ui"),
+            requestId: "ui-req-1",
+            answers: { question_0: "DuckDB", retries: "3" },
+          } as unknown as OrchestrationV2Command);
+
+          yield* session.client[ORCHESTRATION_V2_WS_METHODS.dispatchCommand]({
+            type: "runtime-request.respond",
+            commandId: "cmd-ui-fallback",
+            threadId: ThreadId.make("thread-fallback"),
+            requestId: "ui-fallback",
+            answers: { response: "hello world" },
+          } as unknown as OrchestrationV2Command);
+
+          yield* session.client[ORCHESTRATION_V2_WS_METHODS.dispatchCommand]({
+            type: "thread.user-input.dismiss",
+            commandId: "cmd-ui-dismiss",
+            threadId: ThreadId.make("thread-ui"),
+            requestId: "ui-req-1",
+          } as unknown as OrchestrationV2Command);
+
+          const missingErr = yield* Effect.flip(
+            session.client[ORCHESTRATION_V2_WS_METHODS.dispatchCommand]({
+              type: "runtime-request.respond",
+              commandId: "cmd-ui-missing",
+              threadId: ThreadId.make("thread-ui"),
+              requestId: "ui-req-1",
+              answers: { question_0: "Postgres" },
+            } as unknown as OrchestrationV2Command),
+          );
+          expect(missingErr.message).toContain("required");
+        }),
+      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+    );
+
+    expect(calls).toEqual([
+      [
+        "user_input.respond",
+        {
+          threadId: "thread-ui",
+          requestId: "ui-req-1",
+          action: "accept",
+          content: { question_0_custom: "DuckDB", retries: 3 },
+        },
+      ],
+      [
+        "user_input.respond",
+        {
+          threadId: "thread-fallback",
+          requestId: "ui-fallback",
+          action: "accept",
+          content: { response: "hello world" },
+        },
+      ],
+      [
+        "user_input.respond",
+        {
+          threadId: "thread-ui",
+          requestId: "ui-req-1",
+          action: "decline",
+        },
+      ],
+    ]);
+  });
+
+  it("projects context_usage events and Turn token column fallback onto providerTurns and feeds the context meter", async () => {
+    const baseThread: Thread = {
+      id: "thread-ctx",
+      projectId: "proj-ctx",
+      title: "Context Usage",
+      provider: "acp",
+      providerAgentId: "opencode",
+      model: "opencode-acp",
+      providerSessionId: "sess-ctx",
+      workspaceMode: "local",
+      runtimeMode: "approval-required",
+      interactionMode: "default",
+      branch: null,
+      baseRef: null,
+      worktreePath: null,
+      status: "running",
+      archived: false,
+      lastSeq: 3,
+      createdAtMs: 1_700_000_000_000,
+      updatedAtMs: 1_700_000_020_000,
+      latestTurnId: null,
+      latestTurnStatus: null,
+      latestTurnStartedAtMs: null,
+      latestTurnFinishedAtMs: null,
+    };
+
+    const makeTurn = (overrides: Partial<Turn> = {}): Turn => ({
+      id: "turn-1",
+      threadId: "thread-ctx",
+      turnIndex: 1,
+      status: "completed",
+      headSha: null,
+      preTurnCommitSha: null,
+      preTurnIndexSha: null,
+      preTurnRef: null,
+      postTurnCommitSha: null,
+      postTurnRef: null,
+      inputTokens: null,
+      outputTokens: null,
+      contextUsedTokens: null,
+      contextWindowTokens: null,
+      costUsd: null,
+      startedAtMs: 1_700_000_001_000,
+      finishedAtMs: 1_700_000_010_000,
+      checkpointStatus: null,
+      checkpointWarning: null,
+      checkpointFiles: [],
+      ...overrides,
+    });
+
+    // 1. Newest context_usage event sets tokenUsage on that providerTurn (and size=0 -> maxTokens: null).
+    const eventProjection = buildThreadProjection({
+      thread: baseThread,
+      turns: [makeTurn({ status: "running", finishedAtMs: null })],
+      events: [
+        {
+          threadId: "thread-ctx",
+          seq: 1,
+          turnId: "turn-1",
+          createdAtMs: 1_700_000_002_000,
+          event: {
+            kind: "context_usage",
+            thread_id: "thread-ctx",
+            turn_id: "turn-1",
+            used: 1200,
+            size: 200_000,
+            cost_usd: 0.001,
+          },
+        },
+        {
+          threadId: "thread-ctx",
+          seq: 2,
+          turnId: "turn-1",
+          createdAtMs: 1_700_000_005_000,
+          event: {
+            kind: "context_usage",
+            thread_id: "thread-ctx",
+            turn_id: "turn-1",
+            used: 4500,
+            size: 200_000,
+            cost_usd: 0.004,
+          },
+        },
+      ],
+    });
+
+    expect(eventProjection.providerTurns).toHaveLength(1);
+    expect(eventProjection.providerTurns[0]?.tokenUsage).toEqual({
+      usedTokens: 4500,
+      maxTokens: 200_000,
+      updatedAt: new Date(1_700_000_005_000).toISOString(),
+    });
+    const activeProviderThread = eventProjection.providerThreads.find(
+      (pt) => pt.id === eventProjection.thread.activeProviderThreadId,
+    );
+    const liveUsage = latestProviderTurnTokenUsage(
+      eventProjection.providerTurns,
+      eventProjection,
+      activeProviderThread,
+    );
+    const snapshot = deriveLatestContextWindowSnapshot(
+      eventProjection.visibleTurnItems,
+      liveUsage,
+      activeProviderThread,
+    );
+    expect(snapshot).toMatchObject({
+      usedTokens: 4500,
+      maxTokens: 200_000,
+      usedPercentage: 2.25,
+    });
+
+    const zeroSizeProjection = buildThreadProjection({
+      thread: baseThread,
+      turns: [makeTurn()],
+      events: [
+        {
+          threadId: "thread-ctx",
+          seq: 1,
+          turnId: "turn-1",
+          createdAtMs: 1_700_000_003_000,
+          event: {
+            kind: "context_usage",
+            thread_id: "thread-ctx",
+            turn_id: "turn-1",
+            used: 900,
+            size: 0,
+            cost_usd: null,
+          },
+        },
+      ],
+    });
+    expect(zeroSizeProjection.providerTurns[0]?.tokenUsage).toEqual({
+      usedTokens: 900,
+      maxTokens: null,
+      updatedAt: new Date(1_700_000_003_000).toISOString(),
+    });
+
+    // 2. Fallback from Turn columns when no context_usage event is present (e.g. thread.get).
+    const fallbackProjection = buildThreadProjection({
+      thread: { ...baseThread, status: "idle" },
+      turns: [
+        makeTurn({
+          contextUsedTokens: 8200,
+          contextWindowTokens: 128_000,
+          inputTokens: 7000,
+          outputTokens: 1200,
+        }),
+      ],
+      events: [],
+    });
+    expect(fallbackProjection.providerTurns[0]?.tokenUsage).toEqual({
+      usedTokens: 8200,
+      maxTokens: 128_000,
+      inputTokens: 7000,
+      outputTokens: 1200,
+      updatedAt: new Date(1_700_000_010_000).toISOString(),
+    });
+
+    // 3. Omit tokenUsage when nothing is known.
+    const emptyProjection = buildThreadProjection({
+      thread: { ...baseThread, status: "idle" },
+      turns: [makeTurn()],
+      events: [],
+    });
+    expect(emptyProjection.providerTurns[0]?.tokenUsage).toBeUndefined();
+
+    // 4. Live subscription re-projects immediately when context_usage arrives mid-turn.
+    let capturedCallbacks: ThreadSubscriptionCallbacks | null = null;
+    const mockClient = {
+      ensureConnected: async () => undefined,
+      request: async <T>(method: string): Promise<T> => {
+        if (method === "system.info") return sampleSystemInfo() as T;
+        if (method === "system.env_health") return sampleEnvHealth() as T;
+        if (method === "system.settings_get") {
+          return { settings: sampleAppSettings() } satisfies SystemSettingsGetResult as T;
+        }
+        if (method === "system.ui_settings_get") {
+          return { settings: null } satisfies SystemUiSettingsGetResult as T;
+        }
+        throw new Error(`Unexpected mock RPC: ${method}`);
+      },
+      subscribeThread: (_threadId: string, callbacks: ThreadSubscriptionCallbacks) => {
+        capturedCallbacks = callbacks;
+        callbacks.onInitialSnapshot({
+          thread: baseThread,
+          turns: [makeTurn({ status: "running", finishedAtMs: null })],
+          events: [],
+          inFlight: { messages: [], pendingApprovals: [] },
+          lastReplayedSeq: 0,
+        });
+        return () => undefined;
+      },
+    } as unknown as KingsCodeDaemonClient;
+
+    const projections: Array<number | undefined> = [];
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const factory = yield* RpcSessionFactory;
+          const session = yield* factory.connect(preparedKingsCodeConnection());
+          const stream = session.client[ORCHESTRATION_V2_WS_METHODS.subscribeThread]({
+            threadId: ThreadId.make("thread-ctx"),
+          });
+          const fiber = yield* Stream.runForEach(Stream.take(stream, 3), (item) =>
+            Effect.sync(() => {
+              if (item.kind === "snapshot") {
+                projections.push(item.projection.providerTurns[0]?.tokenUsage?.usedTokens);
+              }
+            }),
+          ).pipe(Effect.forkChild);
+          yield* Effect.sleep("10 millis");
+          capturedCallbacks?.onEvent(1, {
+            kind: "context_usage",
+            thread_id: "thread-ctx",
+            turn_id: "turn-1",
+            used: 3333,
+            size: 100_000,
+            cost_usd: 0.002,
+          });
+          yield* Fiber.await(fiber);
+        }),
+      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+    );
+    expect(projections).toEqual([undefined, 3333]);
+  });
+
+  it("marks clipped tool outputs with outputOmitted and resolves full items via getTurnItem and subscribeCommandOutput", async () => {
+    const thread: Thread = {
+      id: "thread-tools",
+      projectId: "proj-tools",
+      title: "Tool Output",
+      provider: "acp",
+      providerAgentId: "opencode",
+      model: "opencode-acp",
+      providerSessionId: "sess-tools",
+      workspaceMode: "local",
+      runtimeMode: "approval-required",
+      interactionMode: "default",
+      branch: null,
+      baseRef: null,
+      worktreePath: null,
+      status: "running",
+      archived: false,
+      lastSeq: 3,
+      createdAtMs: 1_700_000_000_000,
+      updatedAtMs: 1_700_000_010_000,
+      latestTurnId: null,
+      latestTurnStatus: null,
+      latestTurnStartedAtMs: null,
+      latestTurnFinishedAtMs: null,
+    };
+    const turns: Turn[] = [
+      {
+        id: "turn-t1",
+        threadId: "thread-tools",
+        turnIndex: 1,
+        status: "running",
+        headSha: null,
+        preTurnCommitSha: null,
+        preTurnIndexSha: null,
+        preTurnRef: null,
+        postTurnCommitSha: null,
+        postTurnRef: null,
+        inputTokens: null,
+        outputTokens: null,
+        contextUsedTokens: null,
+        contextWindowTokens: null,
+        costUsd: null,
+        startedAtMs: 1_700_000_001_000,
+        finishedAtMs: null,
+        checkpointStatus: null,
+        checkpointWarning: null,
+        checkpointFiles: [],
+      },
+    ];
+
+    const fullLongOutput = Array.from({ length: 300 }, (_, i) => `row-${i}`).join("\n");
+    const shortOutput = "ok";
+    const spilledFullOutput = "B".repeat(70_000);
+    const events: ThreadEventRecord[] = [
+      {
+        threadId: "thread-tools",
+        seq: 1,
+        turnId: "turn-t1",
+        createdAtMs: 1_700_000_002_000,
+        event: {
+          kind: "tool_call_started",
+          thread_id: "thread-tools",
+          turn_id: "turn-t1",
+          call_id: "call-short",
+          title: "echo ok",
+          tool_kind: "execute",
+          raw_input: { command: "echo ok" },
+        },
+      },
+      {
+        threadId: "thread-tools",
+        seq: 2,
+        turnId: "turn-t1",
+        createdAtMs: 1_700_000_003_000,
+        event: {
+          kind: "tool_call_finished",
+          thread_id: "thread-tools",
+          turn_id: "turn-t1",
+          call_id: "call-short",
+          status: "completed",
+          output: shortOutput,
+          raw_output: null,
+        },
+      },
+      {
+        threadId: "thread-tools",
+        seq: 3,
+        turnId: "turn-t1",
+        createdAtMs: 1_700_000_004_000,
+        event: {
+          kind: "tool_call_started",
+          thread_id: "thread-tools",
+          turn_id: "turn-t1",
+          call_id: "call-long",
+          title: "seq 300",
+          tool_kind: "execute",
+          raw_input: { command: "seq 300" },
+        },
+      },
+      {
+        threadId: "thread-tools",
+        seq: 4,
+        turnId: "turn-t1",
+        createdAtMs: 1_700_000_005_000,
+        event: {
+          kind: "tool_call_finished",
+          thread_id: "thread-tools",
+          turn_id: "turn-t1",
+          call_id: "call-long",
+          status: "completed",
+          output: fullLongOutput,
+          raw_output: null,
+        },
+      },
+      {
+        threadId: "thread-tools",
+        seq: 5,
+        turnId: "turn-t1",
+        createdAtMs: 1_700_000_006_000,
+        event: {
+          kind: "tool_call_started",
+          thread_id: "thread-tools",
+          turn_id: "turn-t1",
+          call_id: "call-spilled",
+          title: "cat big.txt",
+          tool_kind: "execute",
+          raw_input: { command: "cat big.txt" },
+        },
+      },
+      {
+        threadId: "thread-tools",
+        seq: 6,
+        turnId: "turn-t1",
+        createdAtMs: 1_700_000_007_000,
+        event: {
+          kind: "tool_call_finished",
+          thread_id: "thread-tools",
+          turn_id: "turn-t1",
+          call_id: "call-spilled",
+          status: "completed",
+          output: "BBBB\n...[truncated; full output in blob blob-123]",
+          raw_output: null,
+        },
+      },
+    ];
+
+    const clippedProjection = buildThreadProjection({ thread, turns, events });
+    const shortItem = clippedProjection.turnItems.find((i) => i.id === "item-tool-call-short");
+    const longItem = clippedProjection.turnItems.find((i) => i.id === "item-tool-call-long");
+    const spilledItem = clippedProjection.turnItems.find((i) => i.id === "item-tool-call-spilled");
+    expect(shortItem?.type === "command_execution" ? shortItem.outputOmitted : "x").toBeUndefined();
+    expect(longItem?.type === "command_execution" ? longItem.outputOmitted : false).toBe(true);
+    expect(spilledItem?.type === "command_execution" ? spilledItem.outputOmitted : false).toBe(
+      true,
+    );
+
+    let activeCallbacks: ThreadSubscriptionCallbacks | null = null;
+    let unsubscribedCount = 0;
+    const mockClient = {
+      ensureConnected: async () => undefined,
+      request: async <T>(method: string, params?: unknown): Promise<T> => {
+        if (method === "system.info") return sampleSystemInfo() as T;
+        if (method === "system.env_health") return sampleEnvHealth() as T;
+        if (method === "system.settings_get") {
+          return { settings: sampleAppSettings() } satisfies SystemSettingsGetResult as T;
+        }
+        if (method === "system.ui_settings_get") {
+          return { settings: null } satisfies SystemUiSettingsGetResult as T;
+        }
+        if (method === "thread.get") {
+          return {
+            thread,
+            turns,
+            pendingApprovals: [],
+          } as T;
+        }
+        if (method === "thread.subscribe") {
+          return {
+            thread,
+            turns,
+            events: [
+              ...events,
+              {
+                threadId: "thread-tools",
+                seq: 7,
+                turnId: "turn-t1",
+                createdAtMs: 1_700_000_008_000,
+                event: {
+                  kind: "tool_call_started",
+                  thread_id: "thread-tools",
+                  turn_id: "turn-t1",
+                  call_id: "call-live",
+                  title: "tail -f",
+                  tool_kind: "execute",
+                  raw_input: { command: "tail -f" },
+                },
+              },
+            ],
+            inFlight: { messages: [], pendingApprovals: [] },
+            lastReplayedSeq: 7,
+          } as T;
+        }
+        if (method === "thread.unsubscribe") {
+          return { unsubscribed: true } as T;
+        }
+        if (method === "thread.tool_output") {
+          const p = params as { readonly callId: string };
+          if (p.callId === "call-spilled") {
+            return {
+              found: true,
+              output: spilledFullOutput,
+              rawOutput: null,
+              truncated: false,
+            } as T;
+          }
+          return { found: false, output: null, rawOutput: null, truncated: false } as T;
+        }
+        throw new Error(`Unexpected mock RPC: ${method}`);
+      },
+      subscribeThread: (_threadId: string, callbacks: ThreadSubscriptionCallbacks) => {
+        activeCallbacks = callbacks;
+        callbacks.onInitialSnapshot({
+          thread,
+          turns,
+          events: [
+            {
+              threadId: "thread-tools",
+              seq: 7,
+              turnId: "turn-t1",
+              createdAtMs: 1_700_000_008_000,
+              event: {
+                kind: "tool_call_started",
+                thread_id: "thread-tools",
+                turn_id: "turn-t1",
+                call_id: "call-live",
+                title: "tail -f",
+                tool_kind: "execute",
+                raw_input: { command: "tail -f" },
+              },
+            },
+            {
+              threadId: "thread-tools",
+              seq: 8,
+              turnId: "turn-t1",
+              createdAtMs: 1_700_000_009_000,
+              event: {
+                kind: "tool_call_updated",
+                thread_id: "thread-tools",
+                turn_id: "turn-t1",
+                call_id: "call-live",
+                status: "running",
+                title: null,
+                output: "line-1\n",
+                raw_output: null,
+              },
+            },
+          ],
+          inFlight: { messages: [], pendingApprovals: [] },
+          lastReplayedSeq: 8,
+        });
+        return () => {
+          unsubscribedCount += 1;
+        };
+      },
+    } as unknown as KingsCodeDaemonClient;
+
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const factory = yield* RpcSessionFactory;
+          const session = yield* factory.connect(preparedKingsCodeConnection());
+          const config = yield* session.client[WS_METHODS.serverGetConfig](undefined);
+          expect(config.environment.capabilities.commandOutputStreaming).toBe(true);
+
+          const fullRes = yield* session.client[ORCHESTRATION_V2_WS_METHODS.getTurnItem]({
+            threadId: ThreadId.make("thread-tools"),
+            itemId: TurnItemId.make("item-tool-call-long"),
+          });
+          expect(fullRes.item?.type).toBe("command_execution");
+          if (fullRes.item?.type === "command_execution") {
+            expect(fullRes.item.output).toBe(fullLongOutput);
+            expect(fullRes.item.outputOmitted).toBeUndefined();
+          }
+
+          const spilledRes = yield* session.client[ORCHESTRATION_V2_WS_METHODS.getTurnItem]({
+            threadId: ThreadId.make("thread-tools"),
+            itemId: TurnItemId.make("item-tool-call-spilled"),
+          });
+          if (spilledRes.item?.type === "command_execution") {
+            expect(spilledRes.item.output).toBe(spilledFullOutput);
+          }
+
+          const missingRes = yield* session.client[ORCHESTRATION_V2_WS_METHODS.getTurnItem]({
+            threadId: ThreadId.make("thread-tools"),
+            itemId: TurnItemId.make("item-tool-unknown"),
+          });
+          expect(missingRes.item).toBeNull();
+
+          const frames: Array<{
+            readonly kind: string;
+            readonly text: string;
+            readonly truncated: boolean;
+            readonly running: boolean;
+          }> = [];
+          const outStream = session.client[ORCHESTRATION_V2_WS_METHODS.subscribeCommandOutput]({
+            threadId: ThreadId.make("thread-tools"),
+            itemId: TurnItemId.make("item-tool-call-live"),
+          });
+          const fiber = yield* Stream.runForEach(outStream, (frame) =>
+            Effect.sync(() => {
+              frames.push(frame);
+            }),
+          ).pipe(Effect.forkChild);
+
+          yield* Effect.sleep("10 millis");
+          activeCallbacks?.onDeltas([
+            {
+              kind: "tool_output_delta",
+              thread_id: "thread-tools",
+              turn_id: "turn-t1",
+              call_id: "call-live",
+              chunk: "line-2\n",
+            },
+          ]);
+          activeCallbacks?.onEvent(9, {
+            kind: "tool_call_finished",
+            thread_id: "thread-tools",
+            turn_id: "turn-t1",
+            call_id: "call-live",
+            status: "completed",
+            output: "line-1\nline-2\ndone\n",
+            raw_output: null,
+          });
+          yield* Fiber.await(fiber);
+
+          expect(frames).toEqual([
+            { kind: "replace", text: "line-1\n", truncated: false, running: true },
+            { kind: "append", text: "line-2\n", truncated: false, running: true },
+            { kind: "append", text: "done\n", truncated: false, running: false },
+          ]);
+        }),
+      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+    );
+    expect(unsubscribedCount).toBe(1);
+  });
+
+  it("calls thread.generate_title for thread.metadata.update with regenerateTitle and surfaces errors", async () => {
+    const generateCalls: Array<unknown> = [];
+    const renameCalls: Array<unknown> = [];
+    let shouldFailGenerate = false;
+
+    const mockClient = {
+      ensureConnected: async () => undefined,
+      request: async <T>(method: string, params?: unknown): Promise<T> => {
+        if (method === "system.info") return sampleSystemInfo() as T;
+        if (method === "system.env_health") return sampleEnvHealth() as T;
+        if (method === "system.settings_get") {
+          return { settings: sampleAppSettings() } satisfies SystemSettingsGetResult as T;
+        }
+        if (method === "system.ui_settings_get") {
+          return {
+            settings: {
+              textGenerationModelSelection: {
+                instanceId: "opencode",
+                model: "opencode-acp",
+              },
+              threadTitleInstructions: "Keep titles under 5 words.",
+            } as unknown as SystemUiSettingsGetResult["settings"],
+          } satisfies SystemUiSettingsGetResult as T;
+        }
+        if (method === "system.keybindings_get") {
+          return { rules: [] } as T;
+        }
+        if (method === "thread.rename") {
+          renameCalls.push(params);
+          return {} as T;
+        }
+        if (method === "thread.generate_title") {
+          generateCalls.push(params);
+          if (shouldFailGenerate) {
+            throw new Error("Title generation backend failed");
+          }
+          return {} as T;
+        }
+        throw new Error(`Unexpected mock RPC method: ${method}`);
+      },
+    } as unknown as KingsCodeDaemonClient;
+
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const factory = yield* RpcSessionFactory;
+          const session = yield* factory.connect(preparedKingsCodeConnection());
+          yield* session.client[ORCHESTRATION_V2_WS_METHODS.dispatchCommand]({
+            type: "thread.metadata.update",
+            commandId: "cmd-rename",
+            threadId: ThreadId.make("thread-1"),
+            title: "Manual Title",
+          } as unknown as OrchestrationV2Command);
+          yield* session.client[ORCHESTRATION_V2_WS_METHODS.dispatchCommand]({
+            type: "thread.metadata.update",
+            commandId: "cmd-regen",
+            threadId: ThreadId.make("thread-1"),
+            regenerateTitle: true,
+          } as unknown as OrchestrationV2Command);
+
+          shouldFailGenerate = true;
+          const failure = yield* Effect.flip(
+            session.client[ORCHESTRATION_V2_WS_METHODS.dispatchCommand]({
+              type: "thread.metadata.update",
+              commandId: "cmd-regen-fail",
+              threadId: ThreadId.make("thread-1"),
+              regenerateTitle: true,
+            } as unknown as OrchestrationV2Command),
+          );
+          expect(failure.message).toContain("Title generation backend failed");
+        }),
+      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+    );
+
+    expect(renameCalls).toEqual([{ threadId: "thread-1", title: "Manual Title" }]);
+    expect(generateCalls).toEqual([
+      {
+        threadId: "thread-1",
+        textGenerationAgentId: "opencode",
+        textGenerationModel: "opencode-acp",
+        instructions: "Keep titles under 5 words.",
+      },
+      {
+        threadId: "thread-1",
+        textGenerationAgentId: "opencode",
+        textGenerationModel: "opencode-acp",
+        instructions: "Keep titles under 5 words.",
+      },
+    ]);
+  });
+
+  it("triggers background thread.generate_title on first turn when configured and skips when unavailable or renamed", async () => {
+    const runScenario = async (options: {
+      readonly hasUsableProvider: boolean;
+      readonly failBackgroundGenerate?: boolean;
+    }) => {
+      const generateCalls: Array<unknown> = [];
+      const createdThread: Thread = {
+        id: "thread-auto",
+        projectId: "proj-1",
+        title: "Fix login bug",
+        provider: "acp",
+        providerAgentId: "opencode",
+        model: "opencode-acp",
+        providerSessionId: null,
+        workspaceMode: "local",
+        runtimeMode: "approval-required",
+        interactionMode: "default",
+        branch: null,
+        baseRef: null,
+        worktreePath: null,
+        status: "idle",
+        archived: false,
+        lastSeq: 0,
+        createdAtMs: 1_700_000_000_000,
+        updatedAtMs: 1_700_000_000_000,
+        latestTurnId: null,
+        latestTurnStatus: null,
+        latestTurnStartedAtMs: null,
+        latestTurnFinishedAtMs: null,
+      };
+      const envHealth = sampleEnvHealth();
+      const disabledSettings: AppSettings = {
+        ...sampleAppSettings(),
+        acpAgents: sampleAppSettings().acpAgents.map((agent) => ({
+          ...agent,
+          enabled: options.hasUsableProvider,
+        })),
+      };
+      const mockClient = {
+        ensureConnected: async () => undefined,
+        request: async <T>(method: string, params?: unknown): Promise<T> => {
+          if (method === "system.info") return sampleSystemInfo() as T;
+          if (method === "system.env_health") return envHealth as T;
+          if (method === "system.settings_get") {
+            return { settings: disabledSettings } satisfies SystemSettingsGetResult as T;
+          }
+          if (method === "system.ui_settings_get") {
+            return {
+              settings: (options.hasUsableProvider
+                ? {
+                    textGenerationModelSelection: {
+                      instanceId: "opencode",
+                      model: "opencode-acp",
+                    },
+                    threadTitleInstructions: "Short title",
+                  }
+                : null) as unknown as SystemUiSettingsGetResult["settings"],
+            } satisfies SystemUiSettingsGetResult as T;
+          }
+          if (method === "system.keybindings_get") {
+            return { rules: [] } as T;
+          }
+          if (method === "thread.create") {
+            const p = (params ?? {}) as { id?: string; title?: string };
+            return {
+              thread: {
+                ...createdThread,
+                id: p.id ?? createdThread.id,
+                title: p.title ?? "New thread",
+              },
+            } as T;
+          }
+          if (method === "turn.send") return {} as T;
+          if (method === "thread.rename") return {} as T;
+          if (method === "thread.get") {
+            const p = (params ?? {}) as { threadId?: string };
+            return {
+              thread: { ...createdThread, id: p.threadId ?? createdThread.id },
+              turns: [],
+              pendingApprovals: [],
+            } as T;
+          }
+          if (method === "thread.generate_title") {
+            generateCalls.push(params);
+            if (options.failBackgroundGenerate) {
+              throw new Error("background failure must not fail send");
+            }
+            return { thread: createdThread } as T;
+          }
+          throw new Error(`Unexpected mock RPC method: ${method}`);
+        },
+      } as unknown as KingsCodeDaemonClient;
+
+      await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const factory = yield* RpcSessionFactory;
+            const session = yield* factory.connect(preparedKingsCodeConnection());
+            // 1. launchThread with matching auto-derived title -> triggers on first turn.
+            yield* session.client[ORCHESTRATION_V2_WS_METHODS.launchThread]({
+              commandId: "cmd-launch-auto",
+              threadId: "thread-auto",
+              projectId: "proj-1",
+              title: "Fix login bug",
+              modelSelection: {
+                instanceId: ProviderInstanceId.make("opencode"),
+                model: "opencode-acp",
+              },
+              runtimeMode: "approval-required",
+              interactionMode: "default",
+              workspaceStrategy: { type: "root" },
+              initialMessage: { messageId: "msg-1", text: "Fix login bug", attachments: [] },
+            } as never);
+
+            // 2. message.dispatch on newly created un-renamed thread -> triggers once on first turn, not on second.
+            yield* session.client[ORCHESTRATION_V2_WS_METHODS.dispatchCommand]({
+              type: "thread.create",
+              commandId: "cmd-create-empty",
+              createdBy: "user",
+              creationSource: "web",
+              threadId: ThreadId.make("thread-dispatch"),
+              projectId: ProjectId.make("proj-1"),
+              title: "New thread",
+              modelSelection: {
+                instanceId: ProviderInstanceId.make("opencode"),
+                model: "opencode-acp",
+              },
+              runtimeMode: "approval-required",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: null,
+            } as unknown as OrchestrationV2Command);
+            yield* session.client[ORCHESTRATION_V2_WS_METHODS.dispatchCommand]({
+              type: "message.dispatch",
+              commandId: "cmd-msg-1",
+              threadId: ThreadId.make("thread-dispatch"),
+              messageId: MessageId.make("msg-d1"),
+              text: "Add unit tests",
+              attachments: [],
+              dispatchMode: { type: "start_immediately" },
+            } as unknown as OrchestrationV2Command);
+            yield* session.client[ORCHESTRATION_V2_WS_METHODS.dispatchCommand]({
+              type: "message.dispatch",
+              commandId: "cmd-msg-2",
+              threadId: ThreadId.make("thread-dispatch"),
+              messageId: MessageId.make("msg-d2"),
+              text: "Follow up question",
+              attachments: [],
+              dispatchMode: { type: "start_immediately" },
+            } as unknown as OrchestrationV2Command);
+
+            // 3. User-renamed thread before first message -> does NOT trigger background title generation.
+            yield* session.client[ORCHESTRATION_V2_WS_METHODS.dispatchCommand]({
+              type: "thread.create",
+              commandId: "cmd-create-renamed",
+              createdBy: "user",
+              creationSource: "web",
+              threadId: ThreadId.make("thread-renamed"),
+              projectId: ProjectId.make("proj-1"),
+              title: "New thread",
+              modelSelection: {
+                instanceId: ProviderInstanceId.make("opencode"),
+                model: "opencode-acp",
+              },
+              runtimeMode: "approval-required",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: null,
+            } as unknown as OrchestrationV2Command);
+            yield* session.client[ORCHESTRATION_V2_WS_METHODS.dispatchCommand]({
+              type: "thread.metadata.update",
+              commandId: "cmd-user-rename",
+              threadId: ThreadId.make("thread-renamed"),
+              title: "My Custom Thread Name",
+            } as unknown as OrchestrationV2Command);
+            yield* session.client[ORCHESTRATION_V2_WS_METHODS.dispatchCommand]({
+              type: "message.dispatch",
+              commandId: "cmd-msg-renamed",
+              threadId: ThreadId.make("thread-renamed"),
+              messageId: MessageId.make("msg-r1"),
+              text: "Explain the codebase",
+              attachments: [],
+              dispatchMode: { type: "start_immediately" },
+            } as unknown as OrchestrationV2Command);
+          }),
+        ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+      );
+      return generateCalls;
+    };
+
+    const configuredCalls = await runScenario({
+      hasUsableProvider: true,
+      failBackgroundGenerate: true,
+    });
+    expect(configuredCalls).toEqual([
+      {
+        threadId: "thread-auto",
+        textGenerationAgentId: "opencode",
+        textGenerationModel: "opencode-acp",
+        instructions: "Short title",
+        // Automatic titles only replace the title the thread had when generation started.
+        onlyIfTitleIs: "Fix login bug",
+      },
+      {
+        threadId: "thread-dispatch",
+        textGenerationAgentId: "opencode",
+        textGenerationModel: "opencode-acp",
+        instructions: "Short title",
+        onlyIfTitleIs: "New thread",
+      },
+    ]);
+
+    const unavailableCalls = await runScenario({ hasUsableProvider: false });
+    expect(unavailableCalls).toEqual([]);
   });
 });

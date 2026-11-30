@@ -7,6 +7,7 @@ pub mod diff;
 pub mod error;
 pub mod pr;
 pub mod runner;
+pub mod source_control;
 pub mod watcher;
 pub mod workspace_fs;
 pub mod worktree;
@@ -19,5 +20,12 @@ pub use checkpoint::{
 pub use error::GitError;
 pub use pr::{GitPullRequestInfo, PrStatusCache, fetch_pr_status, parse_gh_pr_json};
 pub use runner::{GitRunner, RawGitOutput};
+pub use source_control::{
+    CloneJobManager, CloneJobSnapshot, GhAuthAccountInfo, GitRepositoryMetadata,
+    PublishRepositoryOutput, PublishRepositoryRequest, SourceControlDiscovery, StartCloneParams,
+    ValidatedCloneSource, derive_clone_directory_name, discover_source_control, lookup_repository,
+    publish_repository, validate_clone_url, validate_publish_repository_name,
+    validate_repository_reference, validate_single_folder_segment,
+};
 pub use watcher::{WatcherPauseGuard, WorkspaceWatcher};
 pub use worktree::{SetupScriptRunner, SetupSnapshotUpdate};

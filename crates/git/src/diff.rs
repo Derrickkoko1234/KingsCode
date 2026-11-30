@@ -159,7 +159,7 @@ async fn has_head_commit(
         .is_ok_and(|o| o.success)
 }
 
-async fn detect_default_branch(
+pub(crate) async fn detect_default_branch(
     runner: &GitRunner,
     root: &Path,
     base_env: &BTreeMap<String, String>,
@@ -2126,11 +2126,6 @@ pub async fn run_stacked_action(
     feature_branch: bool,
     file_paths: Option<&[String]>,
 ) -> Result<StackedActionOutcome, GitError> {
-    if matches!(action, "create_pr" | "commit_push_pr") {
-        return Err(GitError::InvalidInput(
-            "Creating pull requests isn't available in KingsCode yet.".to_string(),
-        ));
-    }
     let root = match runner.repo_root(cwd, base_env).await {
         Ok(r) => r,
         Err(err) => return Err(err),
@@ -2156,8 +2151,13 @@ pub async fn run_stacked_action(
         branch_created = Some(branch_name);
     }
 
-    let wants_commit = matches!(action, "commit" | "commit_push");
-    let wants_push = matches!(action, "push" | "commit_push");
+    // The pull request itself is opened by the caller once the branch is pushed; here the PR
+    // actions only commit and push like their non-PR counterparts.
+    let wants_commit = matches!(action, "commit" | "commit_push" | "commit_push_pr");
+    let wants_push = matches!(
+        action,
+        "push" | "commit_push" | "create_pr" | "commit_push_pr"
+    );
 
     let mut commit_sha = None;
     let mut commit_subject = None;

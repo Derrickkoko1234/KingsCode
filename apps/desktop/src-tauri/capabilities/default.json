@@ -12,6 +12,10 @@
     "core:window:allow-set-theme",
     "dialog:allow-open",
     "notification:default",
-    "opener:allow-open-url"
+    "core:window:allow-set-title",
+    {
+      "identifier": "opener:allow-open-url",
+      "allow": [{ "url": "https://*" }, { "url": "http://*" }, { "url": "mailto:*" }]
+    }
   ]
 }

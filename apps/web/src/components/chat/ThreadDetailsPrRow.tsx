@@ -1,4 +1,5 @@
 import { resolvePullRequestDetailChecks } from "@t3tools/client-runtime/pull-request-checks";
+import { KINGSCODE_SUPPORTS } from "../../kingsCodeFeatures";
 import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
 import { changeRequestTermKind } from "../pullRequest/changeRequestTerm";
 import { T, useGT, useMessages, Var } from "gt-react";
@@ -115,7 +116,9 @@ export function ThreadDetailsPrRow({
   const gt = useGT();
   const m = useMessages();
   const serverConfigs = useServerConfigs();
-  const supportsPullRequests = serverConfigs.get(environmentId) !== undefined;
+  // Without the pull request detail query the row is a plain link that opens the host's page.
+  const supportsPullRequests =
+    KINGSCODE_SUPPORTS.pullRequests && serverConfigs.get(environmentId) !== undefined;
   const repository = sourceControlClients.repositorySelector(project?.repositoryIdentity);
   const reference: PullRequestRef | null =
     supportsPullRequests && project !== null

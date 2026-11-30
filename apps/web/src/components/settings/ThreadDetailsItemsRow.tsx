@@ -2,7 +2,10 @@ import { T, useGT, Var } from "gt-react";
 import { ChevronDownIcon } from "lucide-react";
 
 import { updateClientSettings, useClientSettings } from "../../hooks/useSettings";
-import { ThreadDetailsItemsMenuItems } from "../chat/ThreadDetailsItemsMenu";
+import {
+  isThreadDetailsItemOffered,
+  ThreadDetailsItemsMenuItems,
+} from "../chat/ThreadDetailsItemsMenu";
 import {
   isDefaultThreadDetailsVisibility,
   resolveThreadDetailsVisibility,
@@ -18,7 +21,8 @@ export function ThreadDetailsItemsRow() {
   const gt = useGT();
   const searchableSetting = useSearchableSetting();
   const visibility = useClientSettings(resolveThreadDetailsVisibility);
-  const enabled = THREAD_DETAILS_ITEMS.filter((item) => visibility[item.id]).length;
+  const offered = THREAD_DETAILS_ITEMS.filter((item) => isThreadDetailsItemOffered(item.id));
+  const enabled = offered.filter((item) => visibility[item.id]).length;
   return (
     <SettingsRow
       {...searchableSetting("thread-details-items")}
@@ -43,13 +47,13 @@ export function ThreadDetailsItemsRow() {
                 className="w-full justify-between sm:w-40"
                 aria-label={gt("Thread details: {enabled} of {total} on", {
                   enabled,
-                  total: THREAD_DETAILS_ITEMS.length,
+                  total: offered.length,
                 })}
               />
             }
           >
             <T>
-              <Var>{enabled}</Var> of <Var>{THREAD_DETAILS_ITEMS.length}</Var> on
+              <Var>{enabled}</Var> of <Var>{offered.length}</Var> on
             </T>
             <ChevronDownIcon aria-hidden />
           </MenuTrigger>

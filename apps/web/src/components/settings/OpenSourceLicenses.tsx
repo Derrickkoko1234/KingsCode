@@ -312,6 +312,14 @@ export function OpenSourceLicensesPanel() {
             <T>Loading open-source notices…</T>
           </p>
         )}
+        {manifest ? (
+          <p className="px-3 py-4 text-xs/5 text-muted-foreground sm:px-4">
+            <T>
+              These notices cover the web interface's packages. The licenses of KingsCode's Rust
+              crates are not listed here.
+            </T>
+          </p>
+        ) : null}
       </SettingsSection>
     </SettingsPageContainer>
   );

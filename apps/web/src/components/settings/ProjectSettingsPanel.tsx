@@ -712,52 +712,54 @@ function ProjectDetail({
               />
             }
           />
-          <SettingsRow
-            title={gt("Project icon")}
-            description={
-              projectIcon?.kind === "lucide"
-                ? `${projectIcon.name} · ${projectIcon.color}`
-                : projectIcon?.kind === "monogram"
-                  ? `${projectIcon.text} · ${projectIcon.color}`
-                  : projectIcon?.kind === "emoji"
-                    ? projectIcon.emoji
-                    : (faviconPath ?? gt("Automatic"))
-            }
-            resetAction={
-              group.memberProjects.some((member) => !hasDefaultProjectIcon(member)) ? (
-                <SettingResetButton
-                  ariaLabel={gt("Reset project icon to default")}
-                  disabled={isSavingFavicon || !canEditGroup}
-                  onClick={() => void setProjectIcon(defaultProjectIcon)}
-                />
-              ) : null
-            }
-            control={
-              <div className="flex items-center gap-2">
-                <ProjectFavicon project={group} className="size-6" />
-                <Button
-                  size="sm"
-                  variant="outline"
-                  type="button"
-                  aria-label={gt("Choose a project icon")}
-                  disabled={isSavingFavicon || !canEditGroup}
-                  onClick={() => setIconPickerOpen(true)}
-                >
-                  <T>Choose icon</T>
-                </Button>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  type="button"
-                  aria-label={gt("Choose a project icon file")}
-                  disabled={isSavingFavicon || !canEditGroup}
-                  onClick={() => setFaviconPickerOpen(true)}
-                >
-                  <T>Choose file</T>
-                </Button>
-              </div>
-            }
-          />
+          {KINGSCODE_SUPPORTS.projectIcons ? (
+            <SettingsRow
+              title={gt("Project icon")}
+              description={
+                projectIcon?.kind === "lucide"
+                  ? `${projectIcon.name} · ${projectIcon.color}`
+                  : projectIcon?.kind === "monogram"
+                    ? `${projectIcon.text} · ${projectIcon.color}`
+                    : projectIcon?.kind === "emoji"
+                      ? projectIcon.emoji
+                      : (faviconPath ?? gt("Automatic"))
+              }
+              resetAction={
+                group.memberProjects.some((member) => !hasDefaultProjectIcon(member)) ? (
+                  <SettingResetButton
+                    ariaLabel={gt("Reset project icon to default")}
+                    disabled={isSavingFavicon || !canEditGroup}
+                    onClick={() => void setProjectIcon(defaultProjectIcon)}
+                  />
+                ) : null
+              }
+              control={
+                <div className="flex items-center gap-2">
+                  <ProjectFavicon project={group} className="size-6" />
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    type="button"
+                    aria-label={gt("Choose a project icon")}
+                    disabled={isSavingFavicon || !canEditGroup}
+                    onClick={() => setIconPickerOpen(true)}
+                  >
+                    <T>Choose icon</T>
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    type="button"
+                    aria-label={gt("Choose a project icon file")}
+                    disabled={isSavingFavicon || !canEditGroup}
+                    onClick={() => setFaviconPickerOpen(true)}
+                  >
+                    <T>Choose file</T>
+                  </Button>
+                </div>
+              }
+            />
+          ) : null}
           {canOrganize ? (
             <>
               <SettingsRow
@@ -811,11 +813,11 @@ function ProjectDetail({
         <ProjectActionsSettings />
         <ProjectClaudeTrustSettings projectId={group.id} members={group.memberProjects} />
         <ApprovalRulesPanel projectId={group.id} projectName={group.displayName} />
+        {KINGSCODE_SUPPORTS.projectRepositories ? (
+          <ProjectRepositoriesSettings members={group.memberProjects} />
+        ) : null}
         {KINGSCODE_SUPPORTS.worktrees ? (
-          <>
-            <ProjectRepositoriesSettings members={group.memberProjects} />
-            <ProjectWorktreeLayoutSettings members={group.memberProjects} />
-          </>
+          <ProjectWorktreeLayoutSettings members={group.memberProjects} />
         ) : null}
         {checkoutChoices}
         <SettingsSection title={gt("Danger")}>

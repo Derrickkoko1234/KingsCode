@@ -684,3 +684,36 @@ describe("threadLinkContextReferences", () => {
     expect(pasted).toEqual({ text, records: [] });
   });
 });
+
+describe("projectComposerContextForProvider inline content", () => {
+  const threadId = ThreadId.make("thread-ref");
+  const environmentId = EnvironmentId.make("env-1");
+  const record = threadContextRecord({ threadId, environmentId }, "Other thread");
+  const text = `Look at [Other thread](${formatComposerContextHref("thread", record.contextId)})`;
+
+  it("points at t3_thread_read without inline content (T3 behavior)", () => {
+    const projected = projectComposerContextForProvider({ text, records: [record] });
+    expect(projected).toContain("t3_thread_read(");
+  });
+
+  it("inlines the transcript instead of t3_thread_read when content is given", () => {
+    const projected = projectComposerContextForProvider({
+      text,
+      records: [record],
+      inline: new Map([[record.contextId, "user: hi\n\nassistant: hello"]]),
+    });
+    expect(projected).not.toContain("t3_thread_read");
+    expect(projected).toContain("user: hi");
+    expect(projected).toContain("assistant: hello");
+  });
+
+  it("says history is unavailable rather than naming a missing tool", () => {
+    const projected = projectComposerContextForProvider({
+      text,
+      records: [record],
+      inline: new Map(),
+    });
+    expect(projected).not.toContain("t3_thread_read");
+    expect(projected).toContain("history is not available");
+  });
+});

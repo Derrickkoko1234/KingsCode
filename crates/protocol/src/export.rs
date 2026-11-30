@@ -56,20 +56,21 @@ use crate::{
     ThreadSetInteractionModeResult, ThreadSetRuntimeModeParams, ThreadSetRuntimeModeResult,
     ThreadStatus, ThreadSubscribeParams, ThreadSubscribeResult, ThreadToolOutputParams,
     ThreadToolOutputResult, ThreadUnsubscribeParams, ThreadUnsubscribeResult,
-    ThreadUpdateModelParams, ThreadUpdateModelResult, ThreadWorktreeOccupantsParams,
-    ThreadWorktreeOccupantsResult, ThreadsSubscribeResult, ToolProbeStatus, Turn,
-    TurnFollowUpResult, TurnForceStopParams, TurnForceStopResult, TurnInterruptParams,
-    TurnInterruptResult, TurnQueueCancelParams, TurnQueueCancelResult, TurnQueueEditParams,
-    TurnQueueReorderParams, TurnQueueResult, TurnQueueStartParams, TurnRollbackParams,
-    TurnRollbackResult, TurnSendParams, TurnSendResult, TurnStatus, UsagePricing, UsageSummary,
-    UsageSummaryParams, UserInputAction, UserInputRespondParams, UserInputRespondResult,
-    UserInputStatus, WorkspaceContentMatch, WorkspaceContentMatchRange, WorkspaceEntryItem,
-    WorkspaceGetMetadataParams, WorkspaceGetMetadataResult, WorkspaceIgnoredFile,
-    WorkspaceListEntriesParams, WorkspaceListEntriesResult, WorkspaceListIgnoredParams,
-    WorkspaceListIgnoredResult, WorkspaceMode, WorkspacePathMetadata, WorkspaceReadFileParams,
-    WorkspaceReadFileResult, WorkspaceSearchContentsParams, WorkspaceSearchContentsResult,
-    WorkspaceSearchEntriesParams, WorkspaceSearchEntriesResult, WorkspaceWriteFileParams,
-    WorkspaceWriteFileResult, WorktreeSetupCancelResult, WorktreeSetupSnapshot, WorktreeSetupStage,
+    ThreadUpdateModelParams, ThreadUpdateModelResult, ThreadUpdateWorkspaceParams,
+    ThreadUpdateWorkspaceResult, ThreadWorktreeOccupantsParams, ThreadWorktreeOccupantsResult,
+    ThreadsSubscribeResult, ToolProbeStatus, Turn, TurnFollowUpResult, TurnForceStopParams,
+    TurnForceStopResult, TurnInterruptParams, TurnInterruptResult, TurnQueueCancelParams,
+    TurnQueueCancelResult, TurnQueueEditParams, TurnQueueReorderParams, TurnQueueResult,
+    TurnQueueStartParams, TurnRollbackParams, TurnRollbackResult, TurnSendParams, TurnSendResult,
+    TurnStatus, UsagePricing, UsageSummary, UsageSummaryParams, UserInputAction,
+    UserInputRespondParams, UserInputRespondResult, UserInputStatus, WorkspaceContentMatch,
+    WorkspaceContentMatchRange, WorkspaceEntryItem, WorkspaceGetMetadataParams,
+    WorkspaceGetMetadataResult, WorkspaceIgnoredFile, WorkspaceListEntriesParams,
+    WorkspaceListEntriesResult, WorkspaceListIgnoredParams, WorkspaceListIgnoredResult,
+    WorkspaceMode, WorkspacePathMetadata, WorkspaceReadFileParams, WorkspaceReadFileResult,
+    WorkspaceSearchContentsParams, WorkspaceSearchContentsResult, WorkspaceSearchEntriesParams,
+    WorkspaceSearchEntriesResult, WorkspaceWriteFileParams, WorkspaceWriteFileResult,
+    WorktreeSetupCancelResult, WorktreeSetupSnapshot, WorktreeSetupStage,
     WorktreeSetupThreadParams,
 };
 
@@ -137,7 +138,7 @@ pub fn export_typescript_bindings(package_src_dir: &Path) -> Result<(), String> 
     }
 
     type ExporterFn = fn(&Path) -> Result<(), String>;
-    let exporters: [ExporterFn; 251] = [
+    let exporters: [ExporterFn; 253] = [
         export_one::<DaemonBootstrap>,
         export_one::<RpcError>,
         export_one::<ClientFrame>,
@@ -201,6 +202,8 @@ pub fn export_typescript_bindings(package_src_dir: &Path) -> Result<(), String> 
         export_one::<ThreadRenameParams>,
         export_one::<ThreadRenameResult>,
         export_one::<ThreadUpdateModelParams>,
+        export_one::<ThreadUpdateWorkspaceParams>,
+        export_one::<ThreadUpdateWorkspaceResult>,
         export_one::<ThreadUpdateModelResult>,
         export_one::<ThreadSetRuntimeModeParams>,
         export_one::<ThreadSetRuntimeModeResult>,

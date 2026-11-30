@@ -1,4 +1,5 @@
 import type { EnvironmentId, ProviderThreadId, ThreadId } from "@t3tools/contracts";
+import { KINGSCODE_SUPPORTS } from "../../kingsCodeFeatures";
 import { useAtomValue } from "@effect/atom-react";
 import { T, useGT } from "gt-react";
 import { CheckIcon, CopyIcon, ExternalLinkIcon } from "lucide-react";
@@ -61,7 +62,7 @@ export function McpSignInAction({
   const [callbackUrl, setCallbackUrl] = useState("");
   // Counts attempts, so a result that lands after a close or a restart changes nothing.
   const attempt = useRef(0);
-  if (!allowed) return null;
+  if (!allowed || !KINGSCODE_SUPPORTS.nativeAgentExtras) return null;
 
   const input = { threadId, providerThreadId, server };
   const close = () => {

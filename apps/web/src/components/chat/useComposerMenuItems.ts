@@ -1,4 +1,5 @@
 import { useGT, useMessages } from "gt-react";
+import { KINGSCODE_SUPPORTS } from "../../kingsCodeFeatures";
 import {
   legacyThreadPullRequestKey,
   threadPullRequestKeyOf,
@@ -292,10 +293,10 @@ export function useComposerMenuItems({
             ] as const)
           : []),
       ] satisfies ReadonlyArray<Extract<ComposerCommandItem, { type: "slash-command" }>>;
-      const slashMenuSkills = getProviderSkillsForSlashMenu(
-        selectedProviderSkills,
-        showSkillsInSlashMenu,
-      );
+      // KingsCode agents report no skills, so there is nothing to list as `/skill:`.
+      const slashMenuSkills = KINGSCODE_SUPPORTS.skills
+        ? getProviderSkillsForSlashMenu(selectedProviderSkills, showSkillsInSlashMenu)
+        : [];
       const providerSlashCommandItems = getProviderSlashCommandsForSlashMenu(
         selectedProviderSlashCommands,
         slashMenuSkills,
@@ -332,6 +333,7 @@ export function useComposerMenuItems({
       return searchSlashCommandItems(slashCommandItems, query);
     }
     if (composerTrigger.kind === "skill") {
+      if (!KINGSCODE_SUPPORTS.skills) return [];
       return searchProviderSkills(selectedProviderSkills, composerTrigger.query).map((skill) => ({
         id: `skill:${selectedProvider}:${skill.name}`,
         type: "skill" as const,
@@ -346,6 +348,7 @@ export function useComposerMenuItems({
     }
     if (
       composerTrigger.kind === "pull-request" &&
+      KINGSCODE_SUPPORTS.pullRequests &&
       pullRequestProjectId !== null &&
       pullRequestRepository !== null
     ) {

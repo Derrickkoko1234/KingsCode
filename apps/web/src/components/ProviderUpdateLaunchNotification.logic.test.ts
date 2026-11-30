@@ -130,6 +130,19 @@ describe("provider update launch notification logic", () => {
     ).toBe(true);
   });
 
+  it("offers one-click updates for managed installs that have no update command", () => {
+    const candidate = updateCandidate({
+      driver: driver("codex"),
+      latestVersion: "2.0.0",
+      canUpdate: true,
+      updateCommand: null,
+    });
+
+    expect(isProviderSettingsUpdateCandidate(candidate)).toBe(true);
+    expect(hasOneClickUpdateProviderCandidate(candidate, [candidate])).toBe(true);
+    expect(canOneClickUpdateProviderCandidate(candidate, [candidate])).toBe(true);
+  });
+
   it("keeps the inline update action available while a provider update is already running", () => {
     const candidate = updateCandidate({
       driver: driver("codex"),

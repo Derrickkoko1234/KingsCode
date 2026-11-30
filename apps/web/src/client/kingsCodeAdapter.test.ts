@@ -80,6 +80,7 @@ import {
   mapProjectToShell,
   mapSystemToServerConfig,
   mapThreadToShell,
+  modelsForAgent,
   providerInstanceOverlay,
   providerInstancesFromAgents,
   resolveCommitMessageWriter,
@@ -312,6 +313,31 @@ function mapClaudeProvider(probe: AgentProbe): ServerProvider | undefined {
     new Map([[probe.agentId, probe]]),
   ).providers.find((provider) => provider.instanceId === "claudeAgent");
 }
+
+describe("modelsForAgent", () => {
+  it("keeps a custom model's own capabilities and gives others the probed ones", () => {
+    const agent = sampleAppSettings().acpAgents[0]!;
+    const own = {
+      optionDescriptors: [
+        {
+          id: "effort",
+          label: "Effort",
+          type: "select" as const,
+          options: [{ id: "low", label: "Low" }],
+        },
+      ],
+    };
+    const models = modelsForAgent(agent, sampleClaudeProbe(), [
+      { slug: "mine", name: "Mine", capabilities: own },
+      { slug: "plain", name: "Plain" },
+    ]);
+    const mine = models.find((model) => model.slug === "mine");
+    const plain = models.find((model) => model.slug === "plain");
+    expect(mine?.capabilities).toEqual(own);
+    expect(plain?.capabilities?.optionDescriptors?.length).toBeGreaterThan(0);
+    expect(plain?.capabilities).not.toEqual(own);
+  });
+});
 
 describe("resolveTextGenerationAgent", () => {
   const claudeInstanceId = ProviderInstanceId.make("claudeAgent");
@@ -2067,6 +2093,147 @@ describe("kingsCodeAdapter", () => {
         environment: [{ name: "OPENAI_API_KEY", value: "", sensitive: true }],
       },
     });
+  });
+
+  it("merges settings patches per project override, null removals, and model favorites", async () => {
+    const savedBlobs: Array<Record<string, unknown>> = [];
+    const mockClient = {
+      ensureConnected: async () => undefined,
+      request: async <T>(method: string, params?: unknown): Promise<T> => {
+        if (method === "system.info") return sampleSystemInfo() as T;
+        if (method === "system.env_health") return sampleEnvHealth() as T;
+        if (method === "system.settings_get") {
+          return { settings: sampleAppSettings() } satisfies SystemSettingsGetResult as T;
+        }
+        if (method === "system.ui_settings_get") {
+          return { settings: null } satisfies SystemUiSettingsGetResult as T;
+        }
+        if (method === "system.ui_settings_set") {
+          const { settings } = params as { readonly settings: Record<string, unknown> };
+          savedBlobs.push(settings);
+          return { settings } as T;
+        }
+        throw new Error(`Unexpected mock RPC method: ${method}`);
+      },
+    } as unknown as KingsCodeDaemonClient;
+    const projectA = ProjectId.make("project-a");
+    const projectB = ProjectId.make("project-b");
+
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const factory = yield* RpcSessionFactory;
+          const session = yield* factory.connect(preparedKingsCodeConnection());
+          const update = session.client[WS_METHODS.serverUpdateSettings];
+          yield* update({
+            patch: {
+              projectSettingsOverrides: { [projectA]: { newWorktreesStartFromOrigin: true } },
+            },
+          });
+          yield* update({
+            patch: { projectSettingsOverrides: { [projectB]: { defaultAutoPull: true } } },
+          });
+          // Editing A keeps B.
+          const edited = yield* update({
+            patch: { projectSettingsOverrides: { [projectA]: { defaultAutoPull: false } } },
+          });
+          expect(edited.projectSettingsOverrides[projectB]).toMatchObject({
+            defaultAutoPull: true,
+          });
+          expect(edited.projectSettingsOverrides[projectA]).toMatchObject({
+            defaultAutoPull: false,
+          });
+          // Clearing B's only override removes the entry and still encodes.
+          const cleared = yield* update({
+            patch: { projectSettingsOverrides: { [projectB]: null } },
+          });
+          expect(cleared.projectSettingsOverrides[projectB]).toBeUndefined();
+          expect(cleared.projectSettingsOverrides[projectA]).toBeDefined();
+          const favorited = yield* update({
+            patch: {
+              setModelFavorites: [
+                { provider: ProviderDriverKind.make("codex"), model: "gpt-x", favorite: true },
+              ],
+            },
+          });
+          expect(favorited.favorites).toEqual([{ provider: "codex", model: "gpt-x" }]);
+        }),
+      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+    );
+
+    expect(savedBlobs).toHaveLength(5);
+    const overridesOf = (blob: Record<string, unknown>) =>
+      blob.projectSettingsOverrides as Record<string, unknown>;
+    expect(Object.keys(overridesOf(savedBlobs[2]!)).sort()).toEqual(["project-a", "project-b"]);
+    expect(Object.keys(overridesOf(savedBlobs[3]!))).toEqual(["project-a"]);
+    expect(savedBlobs[4]!.favorites).toEqual([{ provider: "codex", model: "gpt-x" }]);
+  });
+
+  it("checks managed provider versions only while update checks are enabled", async () => {
+    const run = async (enableProviderUpdateChecks: boolean) => {
+      const latestCalls: Array<unknown> = [];
+      const mockClient = {
+        ensureConnected: async () => undefined,
+        request: async <T>(method: string, params?: unknown): Promise<T> => {
+          if (method === "system.info") return sampleSystemInfo() as T;
+          if (method === "system.env_health") return sampleEnvHealth() as T;
+          if (method === "system.settings_get") {
+            return { settings: sampleAppSettings() } satisfies SystemSettingsGetResult as T;
+          }
+          if (method === "system.ui_settings_get") {
+            return {
+              settings: {
+                enableProviderUpdateChecks,
+              } as unknown as SystemUiSettingsGetResult["settings"],
+            } satisfies SystemUiSettingsGetResult as T;
+          }
+          if (method === "agent.install.status") {
+            const { agentId } = params as { readonly agentId: string };
+            return {
+              install: {
+                agentId,
+                installId: null,
+                phase: "idle",
+                downloadedBytes: 0,
+                totalBytes: null,
+                version: null,
+                installedVersion: "1.0.0",
+                message: null,
+              },
+            } as T;
+          }
+          if (method === "agent.install.latest") {
+            latestCalls.push(params);
+            return { latestVersion: "2.0.0" } as T;
+          }
+          if (method === "agent.probe") throw new Error("probe unavailable");
+          throw new Error(`Unexpected mock RPC method: ${method}`);
+        },
+      } as unknown as KingsCodeDaemonClient;
+      const config = await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const factory = yield* RpcSessionFactory;
+            const session = yield* factory.connect(preparedKingsCodeConnection());
+            yield* Effect.sleep("60 millis");
+            return yield* session.client[WS_METHODS.serverGetConfig]({});
+          }),
+        ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+      );
+      return { latestCalls, config };
+    };
+
+    const disabled = await run(false);
+    expect(disabled.latestCalls).toEqual([]);
+
+    const enabled = await run(true);
+    expect(enabled.latestCalls.length).toBeGreaterThan(0);
+    const advisories = enabled.config.providers.flatMap((p) =>
+      p.versionAdvisory?.status === "behind_latest" ? [p.versionAdvisory] : [],
+    );
+    expect(advisories.length).toBeGreaterThan(0);
+    // Managed installs update in place, so the advisory offers a one-click update, not a command.
+    expect(advisories[0]).toMatchObject({ canUpdate: true, updateCommand: null });
   });
 
   it("fails the settings update when the daemon cannot save the UI settings", async () => {
@@ -4932,11 +5099,11 @@ describe("usage mapping", () => {
     expect(
       calls.filter(([method]) => method === "thread.organize").map(([, params]) => params),
     ).toEqual([
-      { threadId: "thread-filed", action: { action: "pin", orderKey: "a1" } },
-      { threadId: "thread-filed", action: { action: "settle", expectedLatestTurnId: "turn-1" } },
+      { threadId: "thread-filed", action: { action: "pin", order_key: "a1" } },
+      { threadId: "thread-filed", action: { action: "settle", expected_latest_turn_id: "turn-1" } },
       {
         threadId: "thread-filed",
-        action: { action: "snooze", snoozedUntilMs: Date.parse("2027-01-01T00:00:00.000Z") },
+        action: { action: "snooze", snoozed_until_ms: Date.parse("2027-01-01T00:00:00.000Z") },
       },
       { threadId: "thread-filed", action: { action: "unsnooze" } },
     ]);
@@ -6455,6 +6622,58 @@ describe("usage mapping", () => {
         textGenerationModel: "opencode-acp",
         instructions: "Keep titles under 5 words.",
       },
+    ]);
+  });
+
+  it("persists a started thread's branch and worktree through thread.update_workspace", async () => {
+    const workspaceCalls: Array<unknown> = [];
+    const mockClient = {
+      ensureConnected: async () => undefined,
+      request: async <T>(method: string, params?: unknown): Promise<T> => {
+        if (method === "system.info") return sampleSystemInfo() as T;
+        if (method === "system.env_health") return sampleEnvHealth() as T;
+        if (method === "system.settings_get") {
+          return { settings: sampleAppSettings() } satisfies SystemSettingsGetResult as T;
+        }
+        if (method === "system.ui_settings_get") {
+          return { settings: null } satisfies SystemUiSettingsGetResult as T;
+        }
+        if (method === "system.keybindings_get") return { rules: [] } as T;
+        if (method === "thread.update_workspace") {
+          workspaceCalls.push(params);
+          return {
+            thread: { id: "thread-1", projectId: "proj-1", title: "T", latestTurnId: null },
+          } as T;
+        }
+        throw new Error(`Unexpected mock RPC method: ${method}`);
+      },
+    } as unknown as KingsCodeDaemonClient;
+
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const factory = yield* RpcSessionFactory;
+          const session = yield* factory.connect(preparedKingsCodeConnection());
+          yield* session.client[ORCHESTRATION_V2_WS_METHODS.dispatchCommand]({
+            type: "thread.metadata.update",
+            commandId: "cmd-branch",
+            threadId: ThreadId.make("thread-1"),
+            branch: "feature/x",
+            worktreePath: "/tmp/wt-x",
+          } as unknown as OrchestrationV2Command);
+          yield* session.client[ORCHESTRATION_V2_WS_METHODS.dispatchCommand]({
+            type: "thread.metadata.update",
+            commandId: "cmd-clear",
+            threadId: ThreadId.make("thread-1"),
+            worktreePath: null,
+          } as unknown as OrchestrationV2Command);
+        }),
+      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+    );
+
+    expect(workspaceCalls).toEqual([
+      { threadId: "thread-1", branch: "feature/x", worktreePath: "/tmp/wt-x" },
+      { threadId: "thread-1", clearWorktreePath: true },
     ]);
   });
 

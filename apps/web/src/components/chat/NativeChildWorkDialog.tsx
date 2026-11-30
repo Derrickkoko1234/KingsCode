@@ -5,6 +5,7 @@ import type {
   OrchestrationV2NativeChildWork,
   ThreadId,
 } from "@t3tools/contracts";
+import { KINGSCODE_SUPPORTS } from "../../kingsCodeFeatures";
 import { T, useGT } from "gt-react";
 import { ListTreeIcon } from "lucide-react";
 import { useState } from "react";
@@ -33,6 +34,7 @@ export function NativeChildWorkDialog(props: {
   readonly threadId: ThreadId;
 }) {
   const [open, setOpen] = useState(false);
+  if (!KINGSCODE_SUPPORTS.nativeAgentExtras) return null;
   return (
     <Dialog open={open} onOpenChange={setOpen}>
       <Button size="sm" variant="ghost" onClick={() => setOpen(true)}>

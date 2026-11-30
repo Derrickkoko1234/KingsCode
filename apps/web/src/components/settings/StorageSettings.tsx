@@ -38,7 +38,6 @@ import { SettingResetButton, SettingsRow, SettingsSection } from "./settingsLayo
 import { DatabaseStorageNotice } from "./DatabaseStorageNotice";
 import { AdvancedSettings } from "./AdvancedSettings";
 import { FoldedSettingsSection } from "./FoldedSettingsSection";
-import { SettingsScopeNotice } from "./SettingsScopeNotice";
 import { SettingsGroup } from "./SettingsGroup";
 import type { ScopedSettingsTarget } from "./scopedSettings";
 import { useSettingsScope } from "./SettingsScopeContext";
@@ -573,28 +572,6 @@ function supportsStorageCleanup(
   );
 }
 
-/** Narrows a mixed selection to the machines that support cleanup. */
-function StorageCleanupScopeNotice() {
-  const gt = useGT();
-  const { connectedEnvironments } = useSettingsScope();
-  return (
-    <SettingsScopeNotice
-      inline
-      target="environment"
-      eligibleEnvironmentIds={connectedEnvironments
-        .filter(
-          (environment) =>
-            environment.serverConfig?.environment.capabilities.storageCleanup === true,
-        )
-        .map((environment) => environment.environmentId)}
-    >
-      {gt(
-        "Update the selected environments to use storage cleanup, or choose a machine that supports it.",
-      )}
-    </SettingsScopeNotice>
-  );
-}
-
 export function WorktreeCleanupSection() {
   const messages = useMessages();
   const setting = useSearchableSetting();
@@ -633,6 +610,7 @@ export function WorktreeCleanupSection() {
       ? updateSettings({ worktreeCleanup: { mode: "custom", rules: patch } }, options)
       : update(patch, options);
 
+  // Machines that cannot run cleanup yet get no cleanup section, rather than a notice with no way to act on it.
   if (
     isProjectScope &&
     connectedEnvironments.some(
@@ -640,21 +618,9 @@ export function WorktreeCleanupSection() {
         environment.serverConfig?.environment.capabilities.projectWorktreeCleanup !== true,
     )
   ) {
-    return (
-      <SettingsSection id="storage-worktrees" title={gt("Cleanup")} variant="plain">
-        <SettingsScopeNotice inline target="all">
-          {gt("Update the selected machines to configure project worktree cleanup.")}
-        </SettingsScopeNotice>
-      </SettingsSection>
-    );
+    return null;
   }
-  if (!supportsStorageCleanup(connectedEnvironments)) {
-    return (
-      <SettingsSection id="storage-worktrees" title={gt("Cleanup")} variant="plain">
-        <StorageCleanupScopeNotice />
-      </SettingsSection>
-    );
-  }
+  if (!supportsStorageCleanup(connectedEnvironments)) return null;
 
   return (
     <SettingsSection id="storage-worktrees" title={gt("Cleanup")}>
@@ -912,16 +878,8 @@ export function StorageCleanupSections() {
       )}
     />
   );
-  if (!supportsStorageCleanup(connectedEnvironments)) {
-    return (
-      <>
-        <SettingsSection id="storage-artifacts" title={gt("Artifacts and logs")} variant="plain">
-          <StorageCleanupScopeNotice />
-        </SettingsSection>
-        {databaseStorageNotice}
-      </>
-    );
-  }
+  // Machines that cannot run cleanup yet get no artifacts section, rather than a notice with no way to act on it.
+  if (!supportsStorageCleanup(connectedEnvironments)) return databaseStorageNotice;
 
   // Machines report their databases after the page renders, so the notice goes last to push nothing down.
   return (

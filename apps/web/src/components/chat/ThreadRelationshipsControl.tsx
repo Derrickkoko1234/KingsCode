@@ -1,4 +1,5 @@
 import { useAtomValue } from "@effect/atom-react";
+import { KINGSCODE_SUPPORTS } from "../../kingsCodeFeatures";
 import { threadKey } from "@t3tools/client-runtime/state/entities";
 import { ThreadDetailsControl } from "./ThreadDetailsControl";
 import { ThreadHoverCardPopup } from "../ThreadHoverCard";
@@ -827,6 +828,7 @@ export function ThreadRelationshipsPanel(props: {
     const agent = workflowGroup ? projectedAgent : currentSubagent(projectedAgent, node?.thread);
     const failed = rowStatus === "failed" || rowStatus === "error";
     const canStop =
+      KINGSCODE_SUPPORTS.nativeAgentExtras &&
       agent &&
       (agent.origin === "app_owned" ||
         (agent.origin === "provider_native" &&
@@ -855,6 +857,7 @@ export function ThreadRelationshipsPanel(props: {
     );
     const providerDriver = agent?.driver ?? provider?.driver;
     const canStopWorkflow =
+      KINGSCODE_SUPPORTS.workflows &&
       canOperateWorkflow &&
       workflowGroup?.workflow.status === "running" &&
       agent?.origin === "provider_native" &&
@@ -968,7 +971,7 @@ export function ThreadRelationshipsPanel(props: {
     }
     return (
       <li key={threadId} className="group relative flex h-8 items-center rounded-lg">
-        {isMergeTarget ? (
+        {isMergeTarget && KINGSCODE_SUPPORTS.nativeAgentExtras ? (
           <div className={THREAD_DETAILS_PANEL_SPLIT_GROUP_CLASS}>
             <Tooltip>
               <TooltipTrigger

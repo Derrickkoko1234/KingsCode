@@ -23,9 +23,25 @@ export const KINGSCODE_SUPPORTS: Readonly<
     | "snapShots"
     | "promptSuggestions"
     | "textGeneration"
+    | "textGenerationOptions"
     | "customTextGenerators"
     | "responseStreaming"
-    | "advancedDiagnostics",
+    | "advancedDiagnostics"
+    | "acpRegistry"
+    | "managedChatGpt"
+    | "skills"
+    | "nativeAgentExtras"
+    | "settleActions"
+    | "projectIcons"
+    | "projectRepositories"
+    | "projectGrouping"
+    | "branchNaming"
+    | "worktreeSubmodules"
+    | "worktreeCleanup"
+    | "backgroundActivity"
+    | "autoSettleInactiveThreads"
+    | "sideChats"
+    | "htmlPreviewWidth",
     boolean
   >
 > = {
@@ -68,13 +84,56 @@ export const KINGSCODE_SUPPORTS: Readonly<
   promptSuggestions: false,
   /** Text generation model picker, automatic thread titles, and thread title instructions. */
   textGeneration: true,
+  /** Effort/traits for the text generation model; the daemon's one-shot generation takes only agent + model. */
+  textGenerationOptions: false,
   /** Custom OpenAI/Anthropic text generator endpoints in Settings → Providers (needs `server.listTextGeneratorModels`). */
   customTextGenerators: false,
   /** Turn vs paragraph response streaming mode (not implemented in daemon). */
   responseStreaming: false,
   /** T3 Server trace diagnostics, host resource telemetry, and OTLP export; EnvironmentHealthPanel remains visible. */
   advancedDiagnostics: false,
+  /** ACP Registry search, manual registry entries, and the registry "ACP source" in Add provider (the daemon only runs local ACP commands). */
+  acpRegistry: false,
+  /** "Continue with ChatGPT" managed Codex sign-in in Add provider (needs managed setup RPCs and `providerInstanceMutation`). */
+  managedChatGpt: false,
+  /** Composer `$` and `/skill:` skills and "Skills in slash menu" (the daemon reports no skills). */
+  skills: false,
+  /** Antigravity "Subagent work", MCP sign-in and app frames, merge back and stop subagent, failed workspace-prep Retry, and secret, feedback and link request cards (the daemon emits nothing for them and rejects their commands). */
+  nativeAgentExtras: false,
+  /** Project actions that run or stop when a thread settles (nothing in the client or daemon runs them). */
+  settleActions: false,
+  /** The project icon row and automatic project favicons in Settings → Projects. */
+  projectIcons: false,
+  /** The Repositories section in Settings → Projects (tracked folders and scanned checkouts). */
+  projectRepositories: false,
+  /** Sidebar project grouping in Settings → General. */
+  projectGrouping: false,
+  /** Branch naming mode, prefix and instructions in Settings → Worktrees (the daemon names branches itself). */
+  branchNaming: false,
+  /** Worktree submodule handling in Settings → Worktrees (the daemon never initializes submodules). */
+  worktreeSubmodules: false,
+  /** Worktree cleanup rules, storage cleanup and artifact retention in Settings → Maintenance and Worktrees. */
+  worktreeCleanup: false,
+  /** Keep awake, continue threads after restarts, background activity intervals and policies in Maintenance, plus the provider health interval. */
+  backgroundActivity: false,
+  /** Settling sidebar threads after a number of idle days (the adapter's hourly sweep sends `auto_settle`). */
+  autoSettleInactiveThreads: true,
+  /** Opening subagents and side chats in the side panel or main view (the daemon has no side chats). */
+  sideChats: false,
+  /** HTML preview width in Settings → Appearance (nothing produces HTML previews). */
+  htmlPreviewWidth: false,
 };
+
+/**
+ * Built-in provider drivers the daemon can run (`DRIVER_ACP_AGENTS` in kingsCodeAdapter.ts); Add
+ * provider offers no other, since saving one fails.
+ */
+export const KINGSCODE_SUPPORTED_PROVIDER_DRIVERS: ReadonlySet<string> = new Set([
+  "claudeAgent",
+  "codex",
+  "opencode",
+  "antigravity",
+]);
 
 /**
  * Provider settings fields (`<driver>.<field>`) that only T3 Code's server applies. The KingsCode

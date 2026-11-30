@@ -1,4 +1,5 @@
 import { WorkLogBlock } from "./WorkLog";
+import { KINGSCODE_SUPPORTS } from "../../kingsCodeFeatures";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { useAtomValue } from "@effect/atom-react";
 import { environmentThreadDetails } from "../../state/threads";
@@ -24,7 +25,8 @@ export function V2EventTimelineRow({ row }: { row: Extract<TimelineRow, { kind: 
   if (item.type === "subagent" && (row.subagents?.length ?? 1) > 1) {
     return <V2SubagentGroup key={row.id} row={row} />;
   }
-  if (item.type === "secret_request") {
+  const hasRequestCards = KINGSCODE_SUPPORTS.nativeAgentExtras;
+  if (item.type === "secret_request" && hasRequestCards) {
     return (
       <SecretRequestCard
         environmentId={ctx.activeThreadEnvironmentId}
@@ -33,7 +35,7 @@ export function V2EventTimelineRow({ row }: { row: Extract<TimelineRow, { kind: 
       />
     );
   }
-  if (item.type === "feedback_request") {
+  if (item.type === "feedback_request" && hasRequestCards) {
     return (
       <FeedbackRequestCard
         environmentId={ctx.activeThreadEnvironmentId}
@@ -42,7 +44,7 @@ export function V2EventTimelineRow({ row }: { row: Extract<TimelineRow, { kind: 
       />
     );
   }
-  if (item.type === "link_request") {
+  if (item.type === "link_request" && hasRequestCards) {
     return (
       <LinkRequestCard
         environmentId={ctx.activeThreadEnvironmentId}

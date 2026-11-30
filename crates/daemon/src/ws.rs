@@ -40,11 +40,12 @@ use kingscode_protocol::{
     ThreadSetInteractionModeParams, ThreadSetInteractionModeResult, ThreadSetRuntimeModeParams,
     ThreadSetRuntimeModeResult, ThreadStatus, ThreadSubscribeParams, ThreadToolOutputParams,
     ThreadUnsubscribeParams, ThreadUnsubscribeResult, ThreadUpdateModelParams,
-    ThreadUpdateModelResult, ThreadsSubscribeResult, TurnForceStopParams, TurnForceStopResult,
-    TurnInterruptParams, TurnInterruptResult, TurnQueueCancelParams, TurnQueueCancelResult,
-    TurnQueueEditParams, TurnQueueReorderParams, TurnQueueResult, TurnQueueStartParams,
-    TurnRollbackParams, TurnRollbackResult, TurnSendParams, TurnSendResult, TurnStatus,
-    UsageSummaryParams, UserInputRespondParams, UserInputRespondResult, WorkspaceMode,
+    ThreadUpdateModelResult, ThreadUpdateWorkspaceParams, ThreadUpdateWorkspaceResult,
+    ThreadsSubscribeResult, TurnForceStopParams, TurnForceStopResult, TurnInterruptParams,
+    TurnInterruptResult, TurnQueueCancelParams, TurnQueueCancelResult, TurnQueueEditParams,
+    TurnQueueReorderParams, TurnQueueResult, TurnQueueStartParams, TurnRollbackParams,
+    TurnRollbackResult, TurnSendParams, TurnSendResult, TurnStatus, UsageSummaryParams,
+    UserInputRespondParams, UserInputRespondResult, WorkspaceMode,
 };
 use kingscode_usage::{UsageDirectories, UsageError};
 use serde::Serialize;
@@ -970,6 +971,31 @@ async fn dispatch_rpc(
                 Err(err) => return Err(map_core_error(err)),
             };
             serialize_result(ThreadRenameResult { thread })
+        }
+        "thread.update_workspace" => {
+            let parsed: ThreadUpdateWorkspaceParams = match parse_params(params) {
+                Ok(p) => p,
+                Err(e) => return Err(e),
+            };
+            let branch = if parsed.clear_branch == Some(true) {
+                Some(None)
+            } else {
+                parsed.branch.map(Some)
+            };
+            let worktree_path = if parsed.clear_worktree_path == Some(true) {
+                Some(None)
+            } else {
+                parsed.worktree_path.map(Some)
+            };
+            let thread = match state
+                .store
+                .update_thread_workspace(&parsed.thread_id, branch, worktree_path)
+                .await
+            {
+                Ok(t) => t,
+                Err(err) => return Err(map_core_error(err)),
+            };
+            serialize_result(ThreadUpdateWorkspaceResult { thread })
         }
         "thread.generate_title" => dispatch_thread_generate_title(state, params).await,
         "thread.update_model" => {

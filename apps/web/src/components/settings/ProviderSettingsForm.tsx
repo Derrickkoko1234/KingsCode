@@ -16,7 +16,10 @@ import { msg, T, useGT, useMessages } from "gt-react";
 import { PlusIcon, XIcon } from "lucide-react";
 
 import { m, type MessageResolver } from "../../i18n/messages";
-import { KINGSCODE_UNSUPPORTED_PROVIDER_SETTINGS } from "../../kingsCodeFeatures";
+import {
+  KINGSCODE_SUPPORTS,
+  KINGSCODE_UNSUPPORTED_PROVIDER_SETTINGS,
+} from "../../kingsCodeFeatures";
 import { cn } from "../../lib/utils";
 import { Button } from "../ui/button";
 import { DraftInput } from "../ui/draft-input";
@@ -326,6 +329,14 @@ export function deriveProviderSettingsFields(
         return [];
       }
       if (isLocalAcp && key !== "source" && key !== "commandPath") return [];
+      // Registry sources fail to save, so a local ACP command is the only source left to pick.
+      if (
+        !KINGSCODE_SUPPORTS.acpRegistry &&
+        definition.driverKind === "acpRegistry" &&
+        key === "source"
+      ) {
+        return [];
+      }
 
       const annotatedTitle = readFieldAnnotationString(fieldSchema, "title");
       const annotatedDescription = readFieldAnnotationString(fieldSchema, "description");

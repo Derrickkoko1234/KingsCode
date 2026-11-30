@@ -8,6 +8,7 @@ import {
   ServerProviderUsageWindow,
   UsageProviderKind,
 } from "@t3tools/contracts";
+import { KINGSCODE_SUPPORTS } from "../../kingsCodeFeatures";
 import { useAtomValue } from "@effect/atom-react";
 import { normalizeProviderAccentColor } from "@t3tools/client-runtime/state/provider-instance-display";
 import {
@@ -356,6 +357,7 @@ export function ResetCredits({
     useResetCredit(environmentId);
   const gt = useGT();
   const m = useMessages();
+  if (!KINGSCODE_SUPPORTS.usageLimitExtras) return null;
   if (credits.availableCount === 0 && status === null) return null;
   return (
     <div className="flex flex-col gap-1 text-xs text-muted-foreground">

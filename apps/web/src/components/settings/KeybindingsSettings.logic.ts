@@ -23,6 +23,7 @@ import {
   shortcutKeyFromEvent,
 } from "../../keybindings";
 import { isMacPlatform } from "../../lib/utils";
+import { KINGSCODE_SUPPORTS } from "../../kingsCodeFeatures";
 import { METRIC_OPTIONS, WINDOW_OPTIONS } from "../usage/usageShortcuts";
 
 // Rank every usage command; mixing rank and alphabetical comparisons makes order input-dependent.
@@ -440,6 +441,16 @@ export function buildWhenVariableOptions(): ReadonlyArray<WhenVariableOption> {
   });
 }
 
+/** Whether a command's feature is available, so its shortcut can do something. */
+export function isKeybindingCommandOffered(command: KeybindingCommand): boolean {
+  if (command.startsWith("preview.")) return KINGSCODE_SUPPORTS.preview;
+  if (command === "composer.dictation") return KINGSCODE_SUPPORTS.voice;
+  if (command === "pullRequest.copyNumber" || command === "thread.copyReference") {
+    return KINGSCODE_SUPPORTS.pullRequests;
+  }
+  return true;
+}
+
 export function buildKeybindingCommandOptions(
   keybindings: ResolvedKeybindingsConfig,
   resolve: MessageResolver = m,
@@ -448,9 +459,11 @@ export function buildKeybindingCommandOptions(
   for (const binding of keybindings) {
     commands.add(binding.command);
   }
-  return [...commands].toSorted((left, right) =>
-    compareCommands(left, right, (command) => commandLabel(command, resolve)),
-  );
+  return [...commands]
+    .filter(isKeybindingCommandOffered)
+    .toSorted((left, right) =>
+      compareCommands(left, right, (command) => commandLabel(command, resolve)),
+    );
 }
 
 const COMMAND_LABELS: Partial<Record<KeybindingCommand, string>> = {

@@ -367,6 +367,35 @@ pub struct ThreadUpdateModelResult {
     pub thread: Thread,
 }
 
+/// Parameters for `thread.update_workspace`: moves a started thread to another branch or
+/// worktree after the checkout already happened on disk. A field left out keeps the stored
+/// value; its `clear_*` flag removes it instead.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadUpdateWorkspaceParams {
+    pub thread_id: String,
+    #[serde(default)]
+    #[ts(optional)]
+    pub branch: Option<String>,
+    /// Removes the branch; wins over `branch`.
+    #[serde(default)]
+    #[ts(optional)]
+    pub clear_branch: Option<bool>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub worktree_path: Option<String>,
+    /// Returns the thread to the project folder; wins over `worktree_path`.
+    #[serde(default)]
+    #[ts(optional)]
+    pub clear_worktree_path: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadUpdateWorkspaceResult {
+    pub thread: Thread,
+}
+
 /// Parameters for `thread.set_runtime_mode`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]

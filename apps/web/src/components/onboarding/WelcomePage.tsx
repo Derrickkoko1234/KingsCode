@@ -335,7 +335,8 @@ export function WelcomePage({
                 </Button>
               </div>
             </div>
-            <TelemetryNotice environmentId={environmentId} />
+            {/* KingsCode collects no usage data and has no privacy policy page to link to. */}
+            {PRIVACY_POLICY_URL ? <TelemetryNotice environmentId={environmentId} /> : null}
           </div>
         </div>
       </div>

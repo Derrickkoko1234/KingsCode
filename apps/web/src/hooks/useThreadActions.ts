@@ -240,8 +240,10 @@ function useMarkThreadUnread() {
         environmentId: target.environmentId,
         input: { threadId: target.threadId },
       });
-      return;
     }
+    // Servers that do not persist read watermarks (KingsCode) leave the shell's `lastVisitedAt`
+    // undefined, so the local watermark is what shows the thread as unread. A server that does
+    // persist them overrides this value.
     const thread = readThreadShell(target);
     markThreadUnreadLocal(scopedThreadKey(target), thread?.latestRun?.completedAt);
   };

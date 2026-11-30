@@ -52,6 +52,7 @@ import {
   type ThemeCardDefinition,
   type ThemeMode,
 } from "./ThemePreviewCircles";
+import { saveTextFileNative } from "../../bridge/tauriNative";
 import { ThemeWireframe } from "./ThemeWireframe";
 import { T, useGT } from "gt-react";
 
@@ -79,6 +80,15 @@ function collectionVariantLabels(themes: ReadonlyArray<ThemeDefinition>): Readon
 }
 
 function downloadThemeFile(filename: string, contents: string): void {
+  // Tauri's webview ignores blob `<a download>`; use the native save dialog there.
+  void saveTextFileNative(filename, contents)
+    .then((saved) => {
+      if (saved === null) downloadThemeFileInBrowser(filename, contents);
+    })
+    .catch(() => undefined);
+}
+
+function downloadThemeFileInBrowser(filename: string, contents: string): void {
   const url = URL.createObjectURL(new Blob([contents], { type: "application/json" }));
   const anchor = document.createElement("a");
   anchor.href = url;

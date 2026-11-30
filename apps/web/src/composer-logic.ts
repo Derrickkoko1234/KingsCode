@@ -1,4 +1,5 @@
 import type { ClientSettings } from "@t3tools/contracts/settings";
+import { KINGSCODE_SUPPORTS } from "./kingsCodeFeatures";
 import type {
   AssistantCitation,
   EnvironmentId,
@@ -272,9 +273,12 @@ export function detectComposerTrigger(text: string, cursorInput: number): Compos
       rangeEnd: cursor,
     };
   }
-  const pullRequestTrigger = detectComposerPullRequestTrigger(token, cursor);
+  // `#` and `$` stay literal text while KingsCode can back neither pull requests nor skills.
+  const pullRequestTrigger = KINGSCODE_SUPPORTS.pullRequests
+    ? detectComposerPullRequestTrigger(token, cursor)
+    : null;
   if (pullRequestTrigger) return pullRequestTrigger;
-  const skillPrefix = /^\p{Sc}/u.exec(token);
+  const skillPrefix = KINGSCODE_SUPPORTS.skills ? /^\p{Sc}/u.exec(token) : null;
   if (skillPrefix) {
     if (isCurrencyAmountQuery(token.slice(skillPrefix[0].length))) return null;
     return {

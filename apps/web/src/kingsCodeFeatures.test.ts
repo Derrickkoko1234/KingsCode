@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 
+import { isKeybindingCommandOffered } from "./components/settings/KeybindingsSettings.logic";
 import { searchSettings, settingsNavGroups } from "./components/settings/settingsSearch";
 import { KINGSCODE_SUPPORTS } from "./kingsCodeFeatures";
 
@@ -56,7 +57,7 @@ describe("KingsCode feature gating", () => {
     expect(foundIds.filter((id) => hiddenIds.includes(id))).toEqual([]);
     expect(searchSettings("providers").some((item) => item.id === "providers")).toBe(true);
     expect(searchSettings("workspace").some((item) => item.id === "new-threads")).toBe(true);
-    expect(searchSettings("worktree").some((item) => item.id === "storage-worktrees")).toBe(true);
+    expect(searchSettings("worktree").some((item) => item.id === "start-from-origin")).toBe(true);
   });
 
   it("enables text generation model and thread title instructions while keeping custom generators hidden", () => {
@@ -77,6 +78,60 @@ describe("KingsCode feature gating", () => {
     expect(KINGSCODE_SUPPORTS.pullRequestCheckout).toBe(true);
     expect(KINGSCODE_SUPPORTS.sourceControlClone).toBe(true);
     expect(KINGSCODE_SUPPORTS.pullRequests).toBe(false);
+  });
+
+  it("keeps settings rows that the daemon cannot back out of search", () => {
+    const hiddenIds = [
+      "project-repositories",
+      "project-grouping",
+      "worktree-branch-naming",
+      "worktree-submodules",
+      "storage-delete-now",
+      "storage-worktree-keep-when",
+      "storage-artifacts",
+      "storage-worktrees-location",
+      "keep-awake-while-agents-work",
+      "continue-threads-after-server-update",
+      "background-activity",
+      "git-fetch-interval",
+      "provider-health-check-interval",
+      "side-thread-open-target",
+      "html-preview-width",
+      "update-track",
+      "privacy-policy",
+      "quit-confirmation",
+      "skills-in-slash-menu",
+    ];
+    const foundIds = [
+      "repositories",
+      "project grouping",
+      "branch naming",
+      "submodules",
+      "delete now",
+      "keep worktrees",
+      "artifacts and logs",
+      "worktree location",
+      "keep awake",
+      "continue threads",
+      "background activity",
+      "git fetch interval",
+      "provider health",
+      "auto-settle inactive",
+      "days before auto-settle",
+      "side chats",
+      "html preview width",
+      "update track",
+      "privacy policy",
+      "quit shortcut",
+      "skills in slash menu",
+    ].flatMap((query) => searchSettings(query));
+    const ids = foundIds.map((item) => item.id);
+
+    expect(ids.filter((id) => hiddenIds.includes(id))).toEqual([]);
+    expect(KINGSCODE_SUPPORTS.projectRepositories).toBe(false);
+    expect(isKeybindingCommandOffered("preview.toggle")).toBe(false);
+    expect(isKeybindingCommandOffered("composer.dictation")).toBe(false);
+    expect(isKeybindingCommandOffered("thread.steerQueuedMessage")).toBe(true);
   });
 
   it("enables the welcome setup page and keeps its About settings search entry", () => {

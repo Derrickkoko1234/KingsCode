@@ -626,11 +626,14 @@ export function SettingsPageContainer({
   className,
   width = "readable",
   searchTargetFallbacks,
+  showScope = true,
 }: {
   children: ReactNode;
   className?: string;
   width?: WorkspacePageWidth;
   searchTargetFallbacks?: Readonly<Record<string, string | undefined>>;
+  /** Pages whose content does not depend on the selected scope hide its menus. */
+  showScope?: boolean;
 }) {
   const navigate = useNavigate();
   const hash = useLocation({ select: (location) => location.hash });
@@ -659,7 +662,7 @@ export function SettingsPageContainer({
         data-settings-page-scroll
       >
         <WorkspacePageContainer width={width} className={cn("gap-8", className)}>
-          <SettingsScopeSentence />
+          {showScope ? <SettingsScopeSentence /> : null}
           {children}
         </WorkspacePageContainer>
       </div>

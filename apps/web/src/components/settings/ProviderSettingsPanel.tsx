@@ -1171,77 +1171,80 @@ export function EnvironmentProviderSettings({
       ) : null}
 
       <SettingsSection title={gt("Advanced")}>
-        <SettingsRow
-          id={searchableSetting("provider-health-check-interval").id}
-          title={
-            <span className="inline-flex items-center gap-1.5">
-              {searchableSetting("provider-health-check-interval").title}
-              <PolicyTooltip>
-                {gt(
-                  "This interval is configured here, then the shared Background activity policy decides whether provider probes may run when the timer fires. Custom intervals appear as Advanced in Maintenance settings.",
-                )}
-              </PolicyTooltip>
-            </span>
-          }
-          description={gt(
-            "Refresh provider status, versions, and models in the background. Set to 0 to disable.",
-          )}
-          resetAction={
-            providerHealthRefreshIntervalSeconds !== defaultProviderHealthRefreshIntervalSeconds ? (
-              <span
+        {KINGSCODE_SUPPORTS.backgroundActivity ? (
+          <SettingsRow
+            id={searchableSetting("provider-health-check-interval").id}
+            title={
+              <span className="inline-flex items-center gap-1.5">
+                {searchableSetting("provider-health-check-interval").title}
+                <PolicyTooltip>
+                  {gt(
+                    "This interval is configured here, then the shared Background activity policy decides whether provider probes may run when the timer fires. Custom intervals appear as Advanced in Maintenance settings.",
+                  )}
+                </PolicyTooltip>
+              </span>
+            }
+            description={gt(
+              "Refresh provider status, versions, and models in the background. Set to 0 to disable.",
+            )}
+            resetAction={
+              providerHealthRefreshIntervalSeconds !==
+              defaultProviderHealthRefreshIntervalSeconds ? (
+                <span
+                  inert={!canWriteSettings}
+                  className={!canWriteSettings ? "opacity-50" : undefined}
+                >
+                  <SettingResetButton
+                    ariaLabel={gt("Reset provider health check interval to default")}
+                    onClick={() =>
+                      updateSettings(
+                        backgroundActivityOverrideSettings(
+                          settings.backgroundActivity,
+                          resolvedBackgroundActivity,
+                          { providerHealthRefreshInterval: undefined },
+                        ),
+                      )
+                    }
+                  />
+                </span>
+              ) : null
+            }
+            control={
+              <div
                 inert={!canWriteSettings}
-                className={!canWriteSettings ? "opacity-50" : undefined}
+                aria-disabled={!canWriteSettings || undefined}
+                className={cn(
+                  "flex shrink-0 items-center gap-2",
+                  !canWriteSettings && "opacity-50 select-none",
+                )}
               >
-                <SettingResetButton
-                  ariaLabel={gt("Reset provider health check interval to default")}
-                  onClick={() =>
+                <IntervalSecondsField
+                  labels={{
+                    decrease: gt("Decrease provider health check interval"),
+                    input: gt("Provider health check interval in seconds"),
+                    increase: gt("Increase provider health check interval"),
+                  }}
+                  value={providerHealthRefreshIntervalSeconds}
+                  min={0}
+                  step={PROVIDER_HEALTH_INTERVAL_STEP_SECONDS}
+                  onCommit={(seconds, options) =>
                     updateSettings(
                       backgroundActivityOverrideSettings(
                         settings.backgroundActivity,
                         resolvedBackgroundActivity,
-                        { providerHealthRefreshInterval: undefined },
+                        { providerHealthRefreshInterval: Duration.seconds(seconds) },
                       ),
+                      options,
                     )
                   }
                 />
-              </span>
-            ) : null
-          }
-          control={
-            <div
-              inert={!canWriteSettings}
-              aria-disabled={!canWriteSettings || undefined}
-              className={cn(
-                "flex shrink-0 items-center gap-2",
-                !canWriteSettings && "opacity-50 select-none",
-              )}
-            >
-              <IntervalSecondsField
-                labels={{
-                  decrease: gt("Decrease provider health check interval"),
-                  input: gt("Provider health check interval in seconds"),
-                  increase: gt("Increase provider health check interval"),
-                }}
-                value={providerHealthRefreshIntervalSeconds}
-                min={0}
-                step={PROVIDER_HEALTH_INTERVAL_STEP_SECONDS}
-                onCommit={(seconds, options) =>
-                  updateSettings(
-                    backgroundActivityOverrideSettings(
-                      settings.backgroundActivity,
-                      resolvedBackgroundActivity,
-                      { providerHealthRefreshInterval: Duration.seconds(seconds) },
-                    ),
-                    options,
-                  )
-                }
-              />
-              <span className="text-xs text-muted-foreground">
-                <T>seconds</T>
-              </span>
-            </div>
-          }
-        />
+                <span className="text-xs text-muted-foreground">
+                  <T>seconds</T>
+                </span>
+              </div>
+            }
+          />
+        ) : null}
         <CompactIdleThreadsRow />
       </SettingsSection>
 

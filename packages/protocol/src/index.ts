@@ -202,6 +202,8 @@ export type { ThreadUnsubscribeParams } from "./generated/ThreadUnsubscribeParam
 export type { ThreadUnsubscribeResult } from "./generated/ThreadUnsubscribeResult";
 export type { ThreadUpdateModelParams } from "./generated/ThreadUpdateModelParams";
 export type { ThreadUpdateModelResult } from "./generated/ThreadUpdateModelResult";
+export type { ThreadUpdateWorkspaceParams } from "./generated/ThreadUpdateWorkspaceParams";
+export type { ThreadUpdateWorkspaceResult } from "./generated/ThreadUpdateWorkspaceResult";
 export type { ThreadWorktreeOccupantsParams } from "./generated/ThreadWorktreeOccupantsParams";
 export type { ThreadWorktreeOccupantsResult } from "./generated/ThreadWorktreeOccupantsResult";
 export type { ThreadsSubscribeResult } from "./generated/ThreadsSubscribeResult";

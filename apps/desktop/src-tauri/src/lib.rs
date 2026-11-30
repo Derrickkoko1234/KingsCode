@@ -65,6 +65,134 @@ fn open_external_url(app: tauri::AppHandle, url: String) -> Result<(), String> {
     }
 }
 
+/// Largest theme file the picker will read into memory.
+const MAX_PICKED_THEME_FILE_BYTES: u64 = 5 * 1024 * 1024;
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PickedThemeFile {
+    name: String,
+    size: u64,
+    text: String,
+}
+
+/// Shows the native file picker for theme files and returns their text contents.
+#[tauri::command]
+async fn pick_theme_files(app: tauri::AppHandle) -> Result<Option<Vec<PickedThemeFile>>, String> {
+    use tauri_plugin_dialog::DialogExt;
+
+    let picked = tauri::async_runtime::spawn_blocking(move || {
+        app.dialog()
+            .file()
+            .set_title("Choose theme files")
+            .add_filter("Theme files", &["json"])
+            .blocking_pick_files()
+    })
+    .await;
+    let paths = match picked {
+        Ok(Some(paths)) => paths,
+        Ok(None) => return Ok(None),
+        Err(err) => return Err(format!("File picker failed: {err}")),
+    };
+
+    let mut files = Vec::new();
+    for file_path in paths {
+        let path = match file_path.into_path() {
+            Ok(path) => path,
+            Err(err) => return Err(format!("Unsupported file location: {err}")),
+        };
+        let metadata = match std::fs::metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(err) => return Err(format!("Could not read file: {err}")),
+        };
+        if metadata.len() > MAX_PICKED_THEME_FILE_BYTES {
+            return Err("Theme file is too large.".to_string());
+        }
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(err) => return Err(format!("Could not read file: {err}")),
+        };
+        let name = match path.file_name() {
+            Some(name) => name.to_string_lossy().into_owned(),
+            None => continue,
+        };
+        files.push(PickedThemeFile {
+            name,
+            size: metadata.len(),
+            text,
+        });
+    }
+    Ok(Some(files))
+}
+
+/// Asks the user where to save `contents` and writes it there. Returns whether a file was saved.
+/// The destination always comes from the native save dialog, never from the webview.
+#[tauri::command]
+async fn save_text_file(
+    app: tauri::AppHandle,
+    suggested_name: String,
+    contents: String,
+) -> Result<bool, String> {
+    use tauri_plugin_dialog::DialogExt;
+
+    let chosen = tauri::async_runtime::spawn_blocking(move || {
+        app.dialog()
+            .file()
+            .set_file_name(suggested_name)
+            .blocking_save_file()
+    })
+    .await;
+    let file_path = match chosen {
+        Ok(Some(file_path)) => file_path,
+        Ok(None) => return Ok(false),
+        Err(err) => return Err(format!("Save dialog failed: {err}")),
+    };
+    let path = match file_path.into_path() {
+        Ok(path) => path,
+        Err(err) => return Err(format!("Unsupported file location: {err}")),
+    };
+    match std::fs::write(&path, contents) {
+        Ok(()) => Ok(true),
+        Err(err) => Err(format!("Could not save file: {err}")),
+    }
+}
+
+/// Absolute paths of the files in the drag currently (or most recently) over the window.
+///
+/// WKWebView hands HTML5 drop handlers `File` objects without paths, and Tauri's native
+/// drag-drop handler would swallow HTML5 drag events, so the webview asks for the drag
+/// pasteboard's file URLs instead.
+#[tauri::command]
+fn get_drag_pasteboard_paths() -> Vec<String> {
+    #[cfg(target_os = "macos")]
+    {
+        use objc2_app_kit::{NSPasteboard, NSPasteboardNameDrag, NSPasteboardTypeFileURL};
+
+        let mut paths = Vec::new();
+        let pasteboard = unsafe { NSPasteboard::pasteboardWithName(NSPasteboardNameDrag) };
+        let Some(items) = pasteboard.pasteboardItems() else {
+            return paths;
+        };
+        for item in items.iter() {
+            let Some(raw) = (unsafe { item.stringForType(NSPasteboardTypeFileURL) }) else {
+                continue;
+            };
+            let Ok(url) = url::Url::parse(&raw.to_string()) else {
+                continue;
+            };
+            let Ok(path) = url.to_file_path() else {
+                continue;
+            };
+            paths.push(path.to_string_lossy().into_owned());
+        }
+        paths
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Vec::new()
+    }
+}
+
 #[tauri::command]
 fn get_daemon_bootstrap(
     state: tauri::State<'_, DesktopDaemonState>,
@@ -778,11 +906,16 @@ fn resolve_data_dir(app: &tauri::App) -> Result<PathBuf, Box<dyn std::error::Err
     )))
 }
 
+// `tauri::generate_handler!` expands async commands with `?`.
+#[allow(clippy::question_mark_used)]
 fn base_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Sync + 'static
 {
     tauri::generate_handler![
         get_app_info,
         open_external_url,
+        pick_theme_files,
+        save_text_file,
+        get_drag_pasteboard_paths,
         get_daemon_bootstrap,
         open_in_editor,
         filesystem_browse,
@@ -963,7 +1096,11 @@ pub fn run() {
             .inner_size(1280.0, 820.0)
             .min_inner_size(900.0, 600.0)
             .on_navigation(|url| navigation::is_allowed_navigation_url(url, cfg!(debug_assertions)))
-            .on_new_window(|_url, _features| NewWindowResponse::Deny);
+            .on_new_window(|_url, _features| NewWindowResponse::Deny)
+            // Tauri's native drag-drop handler swallows HTML5 drag events on every platform.
+            // KingsCode relies on them (composer mentions, theme drops, sidebar folder drops);
+            // absolute file paths come from `get_drag_pasteboard_paths` instead.
+            .disable_drag_drop_handler();
 
             #[cfg(target_os = "macos")]
             {

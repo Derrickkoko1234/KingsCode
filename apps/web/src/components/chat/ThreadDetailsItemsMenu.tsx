@@ -16,8 +16,12 @@ import {
 } from "./threadDetailsItems";
 
 /** Items whose card section KingsCode never shows, so they are not offered as choices. */
-function isItemSupported(id: ThreadDetailsItemId): boolean {
+export function isThreadDetailsItemOffered(id: ThreadDetailsItemId): boolean {
   switch (id) {
+    // No running dev servers or side chats are reported to the card.
+    case "servers":
+    case "sideChats":
+      return false;
     case "branch":
     case "gitActions":
     case "changes":
@@ -41,7 +45,7 @@ export function ThreadDetailsItemsMenuItems() {
         <MenuGroupLabel>
           <T>Show in thread details</T>
         </MenuGroupLabel>
-        {THREAD_DETAILS_ITEMS.filter((item) => isItemSupported(item.id)).map((item) => (
+        {THREAD_DETAILS_ITEMS.filter((item) => isThreadDetailsItemOffered(item.id)).map((item) => (
           <MenuCheckboxItem
             key={item.id}
             checked={visibility[item.id]}

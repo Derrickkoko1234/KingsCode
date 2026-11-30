@@ -65,6 +65,7 @@ import type {
   ProjectAddResult,
   ProjectEnsureScratchResult as DaemonProjectEnsureScratchResult,
   ProjectListResult,
+  ProjectUpdateParams,
   ProjectUpdateResult,
   ProviderKind,
   PtyAttachResult,
@@ -86,6 +87,8 @@ import type {
   ThreadForkResult,
   ThreadOrganizeAction,
   ThreadOrganizeResult,
+  ThreadUpdateWorkspaceParams,
+  ThreadUpdateWorkspaceResult,
   TurnForceStopResult,
   ThreadEventRecord,
   ThreadGetResult,
@@ -145,6 +148,7 @@ import {
   RunAttemptId,
   RunId,
   ServerSettings,
+  ServerSettingsPatch,
   ThreadId,
   TurnItemId,
   WS_METHODS,
@@ -339,10 +343,17 @@ import {
   type WsRpcProtocolClient,
 } from "@t3tools/client-runtime/rpc";
 import { deriveThreadTitleSeed } from "@t3tools/client-runtime/operations";
-import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
+import {
+  type ComposerContextInlineContent,
+  projectComposerContextForProvider,
+} from "@t3tools/shared/composerContextReferences";
+import { resolveComposerContextInline } from "./kingsCodeContextInline";
+import { patchTouchesProjectScripts, projectSetupScriptUpdates } from "./kingsCodeProjectSetup";
+import { threadsDueForAutoSettle } from "./kingsCodeAutoSettle";
 import { tokenizeCliArgs } from "@t3tools/shared/cliArgs";
 import { compileResolvedKeybindingRule } from "@t3tools/shared/keybindings";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
+import { applyServerSettingsPatch } from "@t3tools/shared/serverSettings";
 import { searchableMessageSegments, searchablePlanSegments } from "@t3tools/shared/threadFindText";
 import { findThreadSearchOccurrences } from "@t3tools/shared/threadSearch";
 import * as Cause from "effect/Cause";
@@ -357,7 +368,6 @@ import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import { invoke } from "@tauri-apps/api/core";
 
-import { notifyIfUnfocused } from "../bridge/installTauriDesktopBridge";
 import {
   DaemonRpcError,
   getKingsCodeDaemonClient,
@@ -1439,7 +1449,7 @@ function optionDescriptorsFromProbe(probe: AgentProbe): Array<ProviderOptionDesc
  * The picker's models for an agent. Until a probe reports a model option, the agent's default
  * model stands in so threads can still be started.
  */
-function modelsForAgent(
+export function modelsForAgent(
   agent: AcpAgentConfig,
   probe: AgentProbe | undefined,
   customModels: unknown = [],
@@ -1479,7 +1489,9 @@ function modelsForAgent(
       name: typeof name === "string" && name.trim() ? name.trim() : slug.trim(),
       isCustom: true,
       isDefault: false,
-      capabilities,
+      // A custom model keeps the options the user set for it; the agent's own apply otherwise.
+      capabilities: (asConfigRecord(entry).capabilities ??
+        capabilities) as ServerProviderModel["capabilities"],
     });
   }
   return listedModels;
@@ -2270,6 +2282,7 @@ const decodeMessageContextOption = Schema.decodeUnknownOption(OrchestrationMessa
 function buildSendContextPayload(
   text: string,
   context: OrchestrationMessageContext | undefined,
+  inline?: ComposerContextInlineContent,
 ): { readonly providerText?: string; readonly contextJson?: JsonValue } {
   if (!context || context.records.length === 0) {
     return {};
@@ -2278,6 +2291,7 @@ function buildSendContextPayload(
     providerText: projectComposerContextForProvider({
       text,
       records: context.records,
+      ...(inline ? { inline } : {}),
     }),
     contextJson: context as unknown as JsonValue,
   };
@@ -2403,40 +2417,41 @@ function mapThreadOrganizeAction(
     }
   >,
 ): ThreadOrganizeAction {
+  // Variant fields are snake_case on the wire: the daemon enum renames variants, not fields.
   switch (cmd.type) {
     case "thread.pin":
-      return { action: "pin", ...(cmd.orderKey !== undefined ? { orderKey: cmd.orderKey } : {}) };
+      return { action: "pin", ...(cmd.orderKey !== undefined ? { order_key: cmd.orderKey } : {}) };
     case "thread.unpin":
       return { action: "unpin" };
     case "thread.pin.reorder":
-      return { action: "pin_reorder", orderKey: cmd.orderKey };
+      return { action: "pin_reorder", order_key: cmd.orderKey };
     case "thread.active.reorder":
-      return { action: "active_reorder", orderKey: cmd.orderKey };
+      return { action: "active_reorder", order_key: cmd.orderKey };
     case "thread.settle":
       return {
         action: "settle",
         ...(cmd.expectedLatestRunId !== undefined
-          ? { expectedLatestTurnId: cmd.expectedLatestRunId }
+          ? { expected_latest_turn_id: cmd.expectedLatestRunId }
           : {}),
-        ...(cmd.settledAt !== undefined ? { settledAtMs: epochMsOf(cmd.settledAt) } : {}),
+        ...(cmd.settledAt !== undefined ? { settled_at_ms: epochMsOf(cmd.settledAt) } : {}),
       };
     case "thread.auto-settle":
       return {
         action: "auto_settle",
-        snapshotAtMs: epochMsOf(cmd.snapshotAt),
-        ...(cmd.settledAt !== undefined ? { settledAtMs: epochMsOf(cmd.settledAt) } : {}),
+        snapshot_at_ms: epochMsOf(cmd.snapshotAt),
+        ...(cmd.settledAt !== undefined ? { settled_at_ms: epochMsOf(cmd.settledAt) } : {}),
       };
     case "thread.unsettle":
       return {
         action: "unsettle",
         ...(cmd.restoreUnsettledAt !== undefined && cmd.restoreUnsettledAt !== null
-          ? { restoreUnsettledAtMs: epochMsOf(cmd.restoreUnsettledAt) }
+          ? { restore_unsettled_at_ms: epochMsOf(cmd.restoreUnsettledAt) }
           : {}),
       };
     case "thread.auto-settle.set":
       return { action: "set_auto_settle", enabled: cmd.enabled };
     case "thread.snooze":
-      return { action: "snooze", snoozedUntilMs: epochMsOf(cmd.snoozedUntil) };
+      return { action: "snooze", snoozed_until_ms: epochMsOf(cmd.snoozedUntil) };
     case "thread.unsnooze":
       return { action: "unsnooze" };
   }
@@ -4339,6 +4354,9 @@ function createProviderSignInController({
 }
 
 const INSTALL_POLL_INTERVAL = "400 millis";
+/** Auto-settle thresholds are whole days, so an hourly sweep is plenty. */
+const AUTO_SETTLE_SWEEP_INTERVAL = "1 hour";
+const AUTO_SETTLE_FIRST_SWEEP_DELAY = "30 seconds";
 
 function isInstallPhaseRunning(phase: AgentInstall["phase"]): boolean {
   return phase === "downloading" || phase === "verifying" || phase === "extracting";
@@ -4908,6 +4926,8 @@ export function createKingsCodeRpcSessionLayer(
         const managedVersionsSnapshot = () =>
           JSON.stringify([[...installsByAgentId], [...latestVersionsByAgentId]]);
         const refreshManagedVersions = Effect.suspend(() => {
+          // Checking asks the registry about every managed install, so it follows the setting.
+          if (!cachedServerSettings.enableProviderUpdateChecks) return Effect.void;
           const before = managedVersionsSnapshot();
           return Effect.forEach(
             selectConfiguredAgents(cachedAppSettings, cachedEnvHealth).filter((agent) =>
@@ -4944,6 +4964,42 @@ export function createKingsCodeRpcSessionLayer(
           );
         });
         yield* Effect.forkIn(refreshManagedVersions, sessionScope);
+
+        // T3's server settles idle threads on its own timer; the daemon only applies
+        // `auto_settle` (re-checking that no turn started after the snapshot), so the
+        // "Auto-settle inactive threads" sweep runs here.
+        const sweepAutoSettle = Effect.tryPromise(async () => {
+          const { threads } = await daemonClient.request<ThreadListResult>("thread.list", {});
+          const nowMs = Date.now();
+          const due = threadsDueForAutoSettle(
+            threads,
+            (projectId) =>
+              resolveProjectSettings(cachedServerSettings, ProjectId.make(projectId)).settings
+                .sidebarAutoSettleAfterDays ?? null,
+            nowMs,
+          );
+          for (const thread of due) {
+            await daemonClient.request<ThreadOrganizeResult>("thread.organize", {
+              threadId: thread.id,
+              action: { action: "auto_settle", snapshot_at_ms: nowMs },
+            });
+          }
+        }).pipe(
+          Effect.catch((error) =>
+            Effect.logWarning(`Could not auto-settle inactive threads: ${String(error)}`),
+          ),
+        );
+        // The first sweep waits a little so it stays out of the way of connecting.
+        yield* Effect.forkIn(
+          Effect.sleep(AUTO_SETTLE_FIRST_SWEEP_DELAY).pipe(
+            Effect.andThen(
+              Effect.forever(
+                sweepAutoSettle.pipe(Effect.andThen(Effect.sleep(AUTO_SETTLE_SWEEP_INTERVAL))),
+              ),
+            ),
+          ),
+          sessionScope,
+        );
 
         // Ref-counts active git watcher subscriptions per workspace directory so
         // `subscribeVcsStatus` and `subscribeVcsBranch` can share one daemon watcher.
@@ -5186,6 +5242,31 @@ export function createKingsCodeRpcSessionLayer(
             ),
           );
 
+        /** Best effort: the settings are saved either way, and the next change retries. */
+        const syncProjectSetupScripts = async (settings: ServerSettings): Promise<void> => {
+          const updates = projectSetupScriptUpdates(
+            settings,
+            Array.from(cachedProjectsById.values(), (project) => ({
+              id: ProjectId.make(project.id),
+              scripts: mapProjectToShell(project).scripts,
+              setupScript: project.setupScript,
+            })),
+          );
+          await Promise.all(
+            updates.map(async ({ projectId, setupScript }) => {
+              try {
+                const res = await daemonClient.request<ProjectUpdateResult>("project.update", {
+                  projectId,
+                  setupScript,
+                } satisfies ProjectUpdateParams);
+                cachedProjectsById.set(res.project.id, res.project);
+              } catch (error) {
+                console.warn("Could not sync the project's worktree setup script.", error);
+              }
+            }),
+          );
+        };
+
         const handleProjectMutation = async (input: ProjectMutation): Promise<ContractProject> => {
           switch (input.type) {
             case "project.create": {
@@ -5253,6 +5334,20 @@ export function createKingsCodeRpcSessionLayer(
           } catch {
             return null;
           }
+        };
+
+        /**
+         * KingsCode agents have no `t3_thread_read`, so @-mentioned threads and replied-to
+         * responses are inlined into the provider text from the referenced thread's messages.
+         */
+        const resolveInlineContext = async (
+          context: OrchestrationMessageContext | undefined,
+        ): Promise<ComposerContextInlineContent | undefined> => {
+          if (!context || context.records.length === 0) return undefined;
+          return resolveComposerContextInline(context.records, async (threadId) => {
+            const { projection } = await loadThreadProjectionForSearch(threadId);
+            return projection.messages;
+          });
         };
 
         const fetchThreadProjection = async (
@@ -5354,6 +5449,7 @@ export function createKingsCodeRpcSessionLayer(
             const contextPayload = buildSendContextPayload(
               input.initialMessage.text,
               input.initialMessage.context,
+              await resolveInlineContext(input.initialMessage.context),
             );
             await daemonClient.request("turn.send", {
               threadId,
@@ -5497,21 +5593,41 @@ export function createKingsCodeRpcSessionLayer(
                   tracked.title = cmd.title;
                   tracked.userRenamed = true;
                 }
-                if (cmd.regenerateTitle !== true) {
-                  return { sequence: 0 };
-                }
+              }
+              // The checkout already happened on disk; this records it on the thread.
+              if (cmd.branch !== undefined || cmd.worktreePath !== undefined) {
+                const moved = await daemonClient.request<ThreadUpdateWorkspaceResult>(
+                  "thread.update_workspace",
+                  {
+                    threadId: cmd.threadId,
+                    ...(cmd.branch === null
+                      ? { clearBranch: true }
+                      : cmd.branch !== undefined
+                        ? { branch: cmd.branch }
+                        : {}),
+                    ...(cmd.worktreePath === null
+                      ? { clearWorktreePath: true }
+                      : cmd.worktreePath !== undefined
+                        ? { worktreePath: cmd.worktreePath }
+                        : {}),
+                  } satisfies ThreadUpdateWorkspaceParams,
+                );
+                recordCachedThread(moved.thread);
               }
               if (cmd.regenerateTitle === true) {
                 const tracked = cachedThreadsById.get(cmd.threadId);
                 await requestThreadTitleGeneration(cmd.threadId, tracked?.projectId ?? null);
                 return { sequence: 0 };
               }
-              if (
+              const changedSomething =
+                cmd.title !== undefined ||
                 cmd.branch !== undefined ||
-                cmd.worktreePath !== undefined ||
-                cmd.linkedPullRequest !== undefined ||
-                cmd.regenerateTitle !== undefined ||
-                cmd.limitRecovery !== undefined
+                cmd.worktreePath !== undefined;
+              if (
+                !changedSomething &&
+                (cmd.linkedPullRequest !== undefined ||
+                  cmd.regenerateTitle !== undefined ||
+                  cmd.limitRecovery !== undefined)
               ) {
                 throw new Error("Updating that thread metadata isn't available in KingsCode yet.");
               }
@@ -5545,7 +5661,11 @@ export function createKingsCodeRpcSessionLayer(
             case "message.dispatch": {
               const configValues = configValuesFromSelections(cmd.modelSelection?.options);
               const daemonAttachments = mapChatAttachmentsToDaemon(cmd.attachments);
-              const contextPayload = buildSendContextPayload(cmd.text, cmd.context);
+              const contextPayload = buildSendContextPayload(
+                cmd.text,
+                cmd.context,
+                await resolveInlineContext(cmd.context),
+              );
               const dispatchMethod = daemonMethodForDispatch(cmd);
               await daemonClient.request(dispatchMethod, {
                 threadId: cmd.threadId,
@@ -5754,7 +5874,11 @@ export function createKingsCodeRpcSessionLayer(
               return { sequence: 0 };
             }
             case "queued-run.edit": {
-              const contextPayload = buildSendContextPayload(cmd.text, cmd.context);
+              const contextPayload = buildSendContextPayload(
+                cmd.text,
+                cmd.context,
+                await resolveInlineContext(cmd.context),
+              );
               await daemonClient.request("turn.queue_edit", {
                 threadId: cmd.threadId,
                 queuedMessageId: cmd.runId,
@@ -5775,8 +5899,11 @@ export function createKingsCodeRpcSessionLayer(
             case "thread.issue.link":
             case "thread.issue.unlink":
               throw new Error("Issue linking isn't available in KingsCode yet.");
-            case "provider-session.detach":
-              throw new Error("Detaching provider sessions isn't available in KingsCode yet.");
+            // A thread has one agent session; dropping it makes the next message start a new one.
+            case "provider-session.detach": {
+              await daemonClient.request("turn.force_stop", { threadId: cmd.threadId });
+              return { sequence: 0 };
+            }
             case "thread.user-input.dismiss": {
               await daemonClient.request("user_input.respond", {
                 threadId: cmd.threadId,
@@ -5887,21 +6014,9 @@ export function createKingsCodeRpcSessionLayer(
                         location: "active",
                         threadId: ThreadId.make(event.thread_id),
                       });
-                    } else if (event.kind === "permission_requested") {
-                      void notifyIfUnfocused(
-                        "Approval Requested",
-                        event.summary || `Approve tool ${event.tool_name}`,
-                      );
-                    } else if (event.kind === "user_input_requested") {
-                      void notifyIfUnfocused(
-                        "Question Asked",
-                        event.message || "Agent is waiting for your answer.",
-                      );
-                    } else if (event.kind === "turn_failed") {
-                      void notifyIfUnfocused("Turn Failed", event.message);
-                    } else if (event.kind === "turn_completed") {
-                      void notifyIfUnfocused("Turn Completed", "Agent finished its turn.");
                     }
+                    // Thread notifications are owned by ThreadNotificationCoordinator, which honours
+                    // the Settings "Thread notifications" mode; do not notify from here.
                   },
                   onError: (err) => {
                     Queue.failCauseUnsafe(queue, Cause.fail(err));
@@ -6973,7 +7088,7 @@ export function createKingsCodeRpcSessionLayer(
               );
             case WS_METHODS.serverUpdateSettings: {
               const { patch, providerInstanceMutation } = (payload ?? {}) as {
-                readonly patch?: Partial<ServerSettings>;
+                readonly patch?: ServerSettingsPatch;
                 readonly providerInstanceMutation?: ProviderInstanceMutation;
               };
               // The daemon's ACP agent list owns provider instances, apart from the UI overlay
@@ -7040,9 +7155,13 @@ export function createKingsCodeRpcSessionLayer(
               // Saved before the cache changes, so a failed save leaves the UI on the old values.
               return saveAgents.pipe(
                 Effect.andThen(() => {
+                  // Merged like the T3 server does, so per-project overrides, `null` removals and
+                  // model favorites / hidden / order changes are applied rather than overwritten.
                   const nextServerSettings: ServerSettings = {
-                    ...cachedServerSettings,
-                    ...otherSettings,
+                    ...applyServerSettingsPatch(
+                      cachedServerSettings,
+                      otherSettings as ServerSettingsPatch,
+                    ),
                     providerInstances: providerOverlays,
                   };
                   return Effect.try({
@@ -7054,13 +7173,28 @@ export function createKingsCodeRpcSessionLayer(
                         settings,
                       }),
                     ),
+                    // The daemon runs one setup script per project, so actions marked "run on
+                    // worktree creation" are folded into it.
+                    Effect.tap(() =>
+                      patchTouchesProjectScripts(patch)
+                        ? Effect.promise(() => syncProjectSetupScripts(nextServerSettings))
+                        : Effect.void,
+                    ),
                     Effect.as(nextServerSettings),
                   );
                 }),
-                Effect.map((nextServerSettings) => {
+                Effect.flatMap((nextServerSettings) => {
+                  const checksTurnedOn =
+                    nextServerSettings.enableProviderUpdateChecks &&
+                    !cachedServerSettings.enableProviderUpdateChecks;
                   cachedServerSettings = nextServerSettings;
                   publishServerConfig();
-                  return latestServerConfig.settings;
+                  // Turning checks back on looks for updates now rather than at the next connect.
+                  return (
+                    checksTurnedOn
+                      ? Effect.forkIn(refreshManagedVersions, sessionScope)
+                      : Effect.void
+                  ).pipe(Effect.as(latestServerConfig.settings));
                 }),
               );
             }
@@ -7437,6 +7571,32 @@ export function createKingsCodeRpcSessionLayer(
                   };
                 }),
               );
+            case ORCHESTRATION_V2_WS_METHODS.getThreadTitles: {
+              const { threadIds } = payload as { readonly threadIds: ReadonlyArray<string> };
+              return Effect.tryPromise({
+                try: async () => {
+                  const titles: Record<string, string> = {};
+                  await Promise.all(
+                    threadIds.map(async (threadId) => {
+                      const cached = cachedThreadsById.get(threadId);
+                      if (cached) {
+                        titles[threadId] = cached.title;
+                        return;
+                      }
+                      const res = await daemonClient
+                        .request<ThreadGetResult>("thread.get", { threadId })
+                        .catch(() => null);
+                      if (res) {
+                        recordCachedThread(res.thread, { hasTurn: res.turns.length > 0 });
+                        titles[threadId] = res.thread.title;
+                      }
+                    }),
+                  );
+                  return titles;
+                },
+                catch: (cause) => (cause instanceof Error ? cause : new Error(String(cause))),
+              });
+            }
             case ORCHESTRATION_V2_WS_METHODS.getWorktreeThreadIds: {
               const input = payload as OrchestrationV2GetWorktreeThreadIdsInput;
               return runDaemonRpc<ThreadWorktreeOccupantsResult>("thread.worktree_occupants", {

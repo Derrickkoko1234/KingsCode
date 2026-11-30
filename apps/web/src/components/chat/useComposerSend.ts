@@ -1,4 +1,5 @@
 import * as Equal from "effect/Equal";
+import { KINGSCODE_SUPPORTS } from "../../kingsCodeFeatures";
 import { msg } from "gt-react";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { m } from "~/i18n/messages";
@@ -876,7 +877,9 @@ export function useComposerSend(input: ComposerSendInput) {
         composerThreadContexts.length +
         composerEnvironmentContexts.length,
     });
+    // `/feedback` uploads to T3's hosted service, which KingsCode lacks; it goes as a normal message.
     const feedbackCommand =
+      KINGSCODE_SUPPORTS.t3Services &&
       ctxSelectedProvider === "codex" &&
       composerImages.length === 0 &&
       composerFiles.length === 0 &&

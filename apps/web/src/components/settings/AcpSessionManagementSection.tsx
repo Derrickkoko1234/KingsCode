@@ -1,4 +1,5 @@
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+import { KINGSCODE_SUPPORTS } from "../../kingsCodeFeatures";
 import {
   AuthOrchestrationOperateScope,
   AuthProvidersManageScope,
@@ -178,7 +179,9 @@ function InstanceSessionManagement(
     props.provider.nativeSessions?.canLoad === true ||
     props.provider.nativeSessions?.canResume === true;
   const canLogout =
-    props.provider.auth.canLogout === true && !props.provider.setup?.canAuthenticate;
+    KINGSCODE_SUPPORTS.acpRegistry &&
+    props.provider.auth.canLogout === true &&
+    !props.provider.setup?.canAuthenticate;
   const canDelete = props.provider.nativeSessions?.canDelete === true;
   const canConfigureProviders = props.provider.configurableProviders === true;
   const projectOperationPending =

@@ -5,6 +5,7 @@ import { AdvancedSettings } from "./AdvancedSettings";
 import { BranchNamingSettings } from "./BranchNamingSettings";
 import { WorktreeSubmodulesRow } from "./ProjectDefaultsSettings";
 import { ScopedSwitch } from "./ScopedSwitch";
+import { KINGSCODE_SUPPORTS } from "../../kingsCodeFeatures";
 import { useSettingsScope } from "./SettingsScopeContext";
 import {
   SettingResetButton,
@@ -70,14 +71,18 @@ export function WorktreesSettingsPanel() {
       >
         {!isProjectScope && <WorktreesDirectoryRow />}
         <StartFromRemoteRow />
-        <AdvancedSettings targetIds={[searchableSetting("worktree-submodules").id]}>
-          <WorktreeSubmodulesRow />
-        </AdvancedSettings>
+        {KINGSCODE_SUPPORTS.worktreeSubmodules ? (
+          <AdvancedSettings targetIds={[searchableSetting("worktree-submodules").id]}>
+            <WorktreeSubmodulesRow />
+          </AdvancedSettings>
+        ) : null}
       </SettingsSection>
-      <SettingsSection id="worktree-branches" title={gt("Branches")}>
-        <BranchNamingSettings />
-      </SettingsSection>
-      <WorktreeCleanupSection />
+      {KINGSCODE_SUPPORTS.branchNaming ? (
+        <SettingsSection id="worktree-branches" title={gt("Branches")}>
+          <BranchNamingSettings />
+        </SettingsSection>
+      ) : null}
+      {KINGSCODE_SUPPORTS.worktreeCleanup ? <WorktreeCleanupSection /> : null}
     </SettingsPageContainer>
   );
 }

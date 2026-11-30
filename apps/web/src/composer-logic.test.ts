@@ -1,3 +1,4 @@
+import { KINGSCODE_SUPPORTS } from "./kingsCodeFeatures";
 import { threadPullRequestKeyOf } from "@t3tools/client-runtime/thread-pull-requests";
 import { filterComposerPullRequestMatches } from "@t3tools/shared/composerPullRequestMatches";
 import { EnvironmentId, MessageId, ThreadId, type AssistantCitation } from "@t3tools/contracts";
@@ -11,7 +12,7 @@ import {
   compileResolvedKeybindingsConfig,
   mergeWithDefaultKeybindings,
 } from "@t3tools/shared/keybindings";
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 
 import {
   clampCollapsedComposerCursor,
@@ -48,6 +49,11 @@ const citation: AssistantCitation = {
   suffix: " 後",
 };
 const citationSource = serializeAssistantCitation(citation).replaceAll("+", "%20");
+
+// Covers inherited `#` and `$` triggers; individual tests turn them off to match KingsCode.
+vi.mock("./kingsCodeFeatures", () => ({
+  KINGSCODE_SUPPORTS: { pullRequests: true, skills: true },
+}));
 
 describe("isPathSuggestionCurrent", () => {
   const searchedTarget = {
@@ -339,6 +345,18 @@ describe("detectComposerTrigger", () => {
       rangeStart: "Compare this with ".length,
       rangeEnd: text.length,
     });
+  });
+
+  it("leaves # and $ as plain text when pull requests and skills are unsupported", () => {
+    const previous = { ...KINGSCODE_SUPPORTS };
+    Object.assign(KINGSCODE_SUPPORTS, { pullRequests: false, skills: false });
+    try {
+      expect(detectComposerTrigger("see #8737", "see #8737".length)).toBeNull();
+      expect(detectComposerTrigger("$review", "$review".length)).toBeNull();
+      expect(detectComposerTrigger("/skill:x", "/skill:x".length)?.kind).toBe("slash-command");
+    } finally {
+      Object.assign(KINGSCODE_SUPPORTS, previous);
+    }
   });
 
   it("does not keep pull request completion active for headings or embedded hashes", () => {

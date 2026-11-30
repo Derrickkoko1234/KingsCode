@@ -2635,6 +2635,7 @@ dependencies = [
  "kingscode-env",
  "kingscode-protocol",
  "objc2",
+ "objc2-app-kit",
  "objc2-foundation",
  "parking_lot",
  "serde",

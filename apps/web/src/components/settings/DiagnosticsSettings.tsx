@@ -748,7 +748,7 @@ export function DiagnosticsSettingsPanel() {
   const { environment } = useSettingsScope();
   if (!KINGSCODE_SUPPORTS.advancedDiagnostics && isKingsCodeDaemonActive()) {
     return (
-      <SettingsPageContainer width="expanded" className="gap-10">
+      <SettingsPageContainer width="expanded" className="gap-10" showScope={false}>
         <EnvironmentHealthPanel />
       </SettingsPageContainer>
     );

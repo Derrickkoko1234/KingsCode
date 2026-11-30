@@ -29,6 +29,7 @@ import {
   usePersistEnvironmentProviderInstanceMutation,
 } from "../../hooks/useSettings";
 
+import { KINGSCODE_SUPPORTED_PROVIDER_DRIVERS, KINGSCODE_SUPPORTS } from "../../kingsCodeFeatures";
 import { cn } from "../../lib/utils";
 import { normalizeProviderAccentColor } from "../../providerInstances";
 import { managedInstanceLocks, useManagedPolicy } from "../../state/managedPolicy";
@@ -71,7 +72,9 @@ const DEFAULT_DRIVER_KIND = ProviderDriverKind.make("codex");
 const ACP_REGISTRY_DRIVER_KIND = ProviderDriverKind.make("acpRegistry");
 const DEFAULT_DRIVER_OPTION = providerClients.definitions[0]!;
 const DRIVER_OPTIONS = providerClients.definitions.filter(
-  (option) => option.driverKind !== ACP_REGISTRY_DRIVER_KIND,
+  (option) =>
+    option.driverKind !== ACP_REGISTRY_DRIVER_KIND &&
+    KINGSCODE_SUPPORTED_PROVIDER_DRIVERS.has(option.driverKind),
 );
 const FEATURED_DRIVER_OPTIONS = DRIVER_OPTIONS.filter((option) => option.featured !== false);
 const MORE_DRIVER_OPTIONS = DRIVER_OPTIONS.filter((option) => option.featured === false);
@@ -216,7 +219,10 @@ export function AddProviderInstanceDialog({
     wizardStep === 0 &&
     !(isAcpRegistry && isManualAcpConfiguration);
   // Searches while Show more is closed, so the fold opens on results.
-  const registry = useAcpRegistrySearch(environmentId, showRegistrySearch);
+  const registry = useAcpRegistrySearch(
+    environmentId,
+    showRegistrySearch && KINGSCODE_SUPPORTS.acpRegistry,
+  );
   const isPreparingRegistryAgent = registry.preparingId !== null;
   const defaultIdentity: ProviderIdentityDraft = {
     label: driverOption.label,
@@ -529,7 +535,7 @@ export function AddProviderInstanceDialog({
                         onValueChange={selectDriver}
                         aria-label={gt("More providers")}
                       />
-                      {!acpRegistryAllowed ? null : (
+                      {!acpRegistryAllowed || !KINGSCODE_SUPPORTS.acpRegistry ? null : (
                         <div className="flex items-center gap-3 text-xs text-muted-foreground">
                           <div aria-hidden className="flex-1 border-t border-border/70" />
                           <span>
@@ -563,7 +569,11 @@ export function AddProviderInstanceDialog({
                               size="xs"
                               variant="ghost"
                             >
-                              <T>Search registry</T>
+                              {KINGSCODE_SUPPORTS.acpRegistry ? (
+                                <T>Search registry</T>
+                              ) : (
+                                <T>Back</T>
+                              )}
                             </Button>
                           </div>
                           <SettingsGroup variant="plain">
@@ -587,6 +597,21 @@ export function AddProviderInstanceDialog({
                           {isAcpRegistry && hasAttemptedSubmit && acpSelectionError ? (
                             <p className="text-2xs text-destructive">{acpSelectionError}</p>
                           ) : null}
+                        </div>
+                      ) : !KINGSCODE_SUPPORTS.acpRegistry ? (
+                        // The daemon only runs local ACP commands, not registry agents.
+                        <div className="flex items-center justify-between gap-3">
+                          <p className="text-xs text-muted-foreground">
+                            <T>Run an installed ACP executable.</T>
+                          </p>
+                          <Button
+                            onClick={handleLocalAcpConfiguration}
+                            size="sm"
+                            type="button"
+                            variant="outline"
+                          >
+                            <T>Local ACP command</T>
+                          </Button>
                         </div>
                       ) : (
                         <>
@@ -773,10 +798,15 @@ export function AddProviderInstanceDialog({
               </Button>
               {wizardStep === 0 && driver === "codex" ? (
                 <>
-                  <Button variant="outline" size="sm" onClick={() => navigateToStep(1)}>
+                  <Button
+                    variant={KINGSCODE_SUPPORTS.managedChatGpt ? "outline" : "default"}
+                    size="sm"
+                    onClick={() => navigateToStep(1)}
+                  >
                     <T>Configure manually</T>
                   </Button>
-                  {driverLocks?.configKeys.has("setupMode") ? null : (
+                  {driverLocks?.configKeys.has("setupMode") ||
+                  !KINGSCODE_SUPPORTS.managedChatGpt ? null : (
                     <ChatGptConnectionButton
                       size="sm"
                       onClick={() => setAddingChatGptAccount(true)}

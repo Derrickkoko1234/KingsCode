@@ -15,7 +15,7 @@ import { TYPOGRAPHY_ADVANCED_STORAGE_KEY } from "../../appearanceFonts";
 import { writeLocalStorageValue } from "../../hooks/useLocalStorage";
 import { KINGSCODE_SUPPORTS } from "../../kingsCodeFeatures";
 import type { MessageResolver } from "../../i18n/messages";
-import { commandLabel } from "./KeybindingsSettings.logic";
+import { commandLabel, isKeybindingCommandOffered } from "./KeybindingsSettings.logic";
 import type { ResolvedSettingsScope } from "./settingsScope";
 
 export type SettingsPath =
@@ -211,14 +211,27 @@ export function isSettingsPathSupported(pathname: string): boolean {
 const FEATURE_SETTING_IDS: Readonly<
   Partial<Record<keyof typeof KINGSCODE_SUPPORTS, ReadonlyArray<string>>>
 > = {
-  git: ["git-fetch-interval"],
-  worktrees: [
-    "new-threads",
-    "worktree-fast-checkout",
-    "project-repositories",
+  worktrees: ["new-threads", "worktree-fast-checkout"],
+  projectRepositories: ["project-repositories"],
+  projectGrouping: ["project-grouping"],
+  branchNaming: ["worktree-branch-naming"],
+  worktreeSubmodules: ["worktree-submodules"],
+  worktreeCleanup: [
+    "storage-worktrees",
+    "storage-worktree-keep-when",
     "storage-delete-now",
     "storage-artifacts",
   ],
+  backgroundActivity: [
+    "background-activity",
+    "keep-awake-while-agents-work",
+    "continue-threads-after-server-update",
+    "git-fetch-interval",
+    "provider-health-check-interval",
+  ],
+  autoSettleInactiveThreads: ["auto-settle-inactive-threads", "days-before-auto-settle"],
+  sideChats: ["side-thread-open-target"],
+  htmlPreviewWidth: ["html-preview-width"],
   pullRequests: [
     "proactive-panels",
     "ghq-clone-layout",
@@ -238,9 +251,22 @@ const FEATURE_SETTING_IDS: Readonly<
   advancedDiagnostics: ["telemetry-export"],
 };
 
+/**
+ * Rows that never appear in search. These belong to features whose settings are not behind a flag
+ * above (their backing daemon or desktop behavior is missing), so the id list is the gate.
+ */
+const ALWAYS_HIDDEN_SETTING_IDS: ReadonlySet<string> = new Set([
+  "storage-worktrees-location",
+  "update-track",
+  "privacy-policy",
+  "quit-confirmation",
+  "skills-in-slash-menu",
+]);
+
 function isSettingSupported(item: SettingsSearchItem): boolean {
   return (
     isSettingsPathSupported(item.to) &&
+    !ALWAYS_HIDDEN_SETTING_IDS.has(item.id) &&
     Object.entries(FEATURE_SETTING_IDS).every(
       ([feature, ids]) =>
         KINGSCODE_SUPPORTS[feature as keyof typeof KINGSCODE_SUPPORTS] || !ids.includes(item.id),
@@ -264,21 +290,21 @@ export function keybindingSearchAnchorId<Command extends KeybindingCommand>(comm
 
 const untranslated = ((message) => message) as MessageResolver;
 
-const KEYBINDING_SEARCH_ITEMS = STATIC_KEYBINDING_COMMANDS.toSorted((left, right) =>
-  commandLabel(left).localeCompare(commandLabel(right)),
-).map((command) => {
-  const defaultKeys = DEFAULT_KEYBINDINGS.filter((binding) => binding.command === command).map(
-    (binding) => binding.key,
-  );
-  return {
-    id: keybindingSearchAnchorId(command),
-    title: commandLabel(command, untranslated),
-    to: "/settings/keybindings" as const,
-    searchTerms: [command, ...defaultKeys],
-    secondary: true,
-    ...(defaultKeys.length === 0 ? { targetId: "keybindings" } : {}),
-  };
-});
+const KEYBINDING_SEARCH_ITEMS = STATIC_KEYBINDING_COMMANDS.filter(isKeybindingCommandOffered)
+  .toSorted((left, right) => commandLabel(left).localeCompare(commandLabel(right)))
+  .map((command) => {
+    const defaultKeys = DEFAULT_KEYBINDINGS.filter((binding) => binding.command === command).map(
+      (binding) => binding.key,
+    );
+    return {
+      id: keybindingSearchAnchorId(command),
+      title: commandLabel(command, untranslated),
+      to: "/settings/keybindings" as const,
+      searchTerms: [command, ...defaultKeys],
+      secondary: true,
+      ...(defaultKeys.length === 0 ? { targetId: "keybindings" } : {}),
+    };
+  });
 
 export function sourceControlHostSettingsSearchId(kind: string) {
   return `source-control-host-${kind}` as const;

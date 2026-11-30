@@ -16,7 +16,6 @@ import {
   type IssueListResult,
   type IssueTrackerConnectionList,
   type OrchestrationV2OlderSettledThreadsPage,
-  type OrchestrationV2ThreadTitles,
   type PeerLinkName,
   type PeerLinkSummary,
   type PreviewListResult,
@@ -75,6 +74,7 @@ export const WIRED_RPC_METHODS: ReadonlySet<string> = new Set<string>([
   ORCHESTRATION_V2_WS_METHODS.getFullThreadDiff,
   ORCHESTRATION_V2_WS_METHODS.getArchivedShellSnapshot,
   ORCHESTRATION_V2_WS_METHODS.getWorktreeThreadIds,
+  ORCHESTRATION_V2_WS_METHODS.getThreadTitles,
   ORCHESTRATION_V2_WS_METHODS.getTurnItem,
   ORCHESTRATION_V2_WS_METHODS.forceStopThread,
   ORCHESTRATION_V2_WS_METHODS.subscribeCommandOutput,
@@ -150,10 +150,6 @@ export const EMPTY_RPC_VALUES: ReadonlyMap<string, unknown> = new Map<string, un
   ],
 
   // Threads
-  [
-    ORCHESTRATION_V2_WS_METHODS.getThreadTitles,
-    {} satisfies typeof OrchestrationV2ThreadTitles.Type,
-  ],
   [
     ORCHESTRATION_V2_WS_METHODS.getOlderSettledThreads,
     {

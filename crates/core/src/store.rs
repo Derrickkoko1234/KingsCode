@@ -1943,6 +1943,61 @@ impl CoreStore {
         Ok(thread)
     }
 
+    /// Points a thread at another branch and/or worktree. `None` leaves a field alone and
+    /// `Some(None)` clears it. A worktree path makes the thread a worktree thread; clearing it
+    /// returns the thread to the project folder.
+    pub async fn update_thread_workspace(
+        &self,
+        thread_id: &str,
+        branch: Option<Option<String>>,
+        worktree_path: Option<Option<String>>,
+    ) -> Result<Thread, CoreError> {
+        let existing = match self.get_thread(thread_id).await {
+            Ok(t) => t,
+            Err(err) => return Err(err),
+        };
+        let normalize = |value: Option<String>| {
+            value
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
+        let next_branch = match branch {
+            Some(value) => normalize(value),
+            None => existing.branch.clone(),
+        };
+        let next_worktree = match worktree_path {
+            Some(value) => normalize(value),
+            None => existing.worktree_path.clone(),
+        };
+        let next_mode = if next_worktree.is_some() {
+            WorkspaceMode::Worktree
+        } else {
+            WorkspaceMode::Local
+        };
+        let now_ms = now_epoch_ms();
+        if let Err(err) = sqlx::query(
+            "UPDATE threads SET branch = ?, worktree_path = ?, workspace_mode = ?, updated_at_ms = ? WHERE id = ?",
+        )
+        .bind(&next_branch)
+        .bind(&next_worktree)
+        .bind(workspace_mode_str(next_mode))
+        .bind(now_ms)
+        .bind(thread_id)
+        .execute(self.db.writer())
+        .await
+        {
+            return Err(db_err("update_thread_workspace", err));
+        }
+        let thread = match self.get_thread(thread_id).await {
+            Ok(t) => t,
+            Err(err) => return Err(err),
+        };
+        self.bus.publish_global(DurableEvent::ThreadUpdated {
+            thread: thread.clone(),
+        });
+        Ok(thread)
+    }
+
     /// Reads the thread's first non-empty user message and first non-empty assistant reply
     /// (excluding superseded turns) to seed title generation.
     pub async fn read_thread_title_context(

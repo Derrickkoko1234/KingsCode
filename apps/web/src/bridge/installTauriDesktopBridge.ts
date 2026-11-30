@@ -2,11 +2,6 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import {
-  isPermissionGranted,
-  requestPermission,
-  sendNotification,
-} from "@tauri-apps/plugin-notification";
 import type { DaemonBootstrap } from "@kingscode/protocol";
 import {
   PRIMARY_LOCAL_ENVIRONMENT_ID,
@@ -24,14 +19,11 @@ import {
 import { getKingsCodeDaemonClient } from "../client/daemonClient";
 import { readBrowserClientSettings, writeBrowserClientSettings } from "../clientPersistenceStorage";
 import { showContextMenuFallback } from "../contextMenuFallback";
+import { createDroppedFilePathResolver, isTauriRuntime, pickThemeFilesNative } from "./tauriNative";
 
 const KINGSCODE_LOCAL_ENVIRONMENT_ID = "kingscode-local";
 
 const CONNECTION_CATALOG_STORAGE_KEY = "kingscode:connection-catalog:v1";
-
-function isTauriRuntime(): boolean {
-  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
-}
 
 function detectElectronStylePlatform(): "darwin" | "win32" | "linux" {
   const hint =
@@ -270,25 +262,95 @@ function installTitlebarDragSupport(platform: "darwin" | "win32" | "linux"): voi
 }
 
 /**
- * Sends a desktop OS notification when running inside Tauri and the window is
- * currently unfocused.
+ * `tauri-plugin-notification` replaces `window.Notification` with a fire-and-forget shim: the
+ * instance has no `tag`, `close()` or event listeners, so `ThreadNotificationCoordinator`
+ * (which owns thread notifications and honours the Settings mode) would throw when it tracks
+ * or clears them. This wraps the shim into the subset of the Notification API the coordinator
+ * uses. Desktop notification plugins cannot report clicks, so `click` listeners are accepted
+ * but never fire; clicking a banner only activates the app.
  */
-export async function notifyIfUnfocused(title: string, body: string): Promise<void> {
-  if (!isTauriRuntime() || typeof document === "undefined" || document.hasFocus()) {
-    return;
-  }
-  try {
-    let granted = await isPermissionGranted();
-    if (!granted) {
-      const permission = await requestPermission();
-      granted = permission === "granted";
+function installNotificationApiAdapter(): void {
+  const Shim = window.Notification as unknown as
+    | (typeof Notification & { new (title: string, options?: NotificationOptions): object })
+    | undefined;
+  if (Shim === undefined) return;
+
+  class TauriNotification extends EventTarget {
+    readonly title: string;
+    readonly body: string;
+    readonly tag: string;
+    constructor(title: string, options: NotificationOptions = {}) {
+      super();
+      this.title = title;
+      this.body = options.body ?? "";
+      this.tag = options.tag ?? "";
+      // The plugin takes `title`/`body` and ignores web-only options; keep the call minimal.
+      void new Shim(title, { body: options.body });
     }
-    if (granted) {
-      sendNotification({ title, body });
+    close(): void {}
+    static get permission(): NotificationPermission {
+      return Shim.permission;
     }
-  } catch {
-    // Notification delivery is best-effort and must not disrupt the event stream.
+    static requestPermission(): Promise<NotificationPermission> {
+      return Shim.requestPermission();
+    }
   }
+  Object.defineProperty(window, "Notification", {
+    value: TauriNotification,
+    writable: true,
+    configurable: true,
+  });
+}
+
+/**
+ * Plain `<a target="_blank">` links do nothing in the webview (new windows are denied by the
+ * shell), so route external http(s)/mailto clicks to the OS.
+ */
+function installExternalLinkInterceptor(): void {
+  document.addEventListener(
+    "click",
+    (event) => {
+      if (event.defaultPrevented || event.button !== 0) return;
+      const anchor =
+        event.target instanceof Element ? event.target.closest<HTMLAnchorElement>("a[href]") : null;
+      if (anchor === null || anchor.hasAttribute("download")) return;
+      let url: URL;
+      try {
+        url = new URL(anchor.href, window.location.href);
+      } catch {
+        return;
+      }
+      const isWeb = url.protocol === "https:" || url.protocol === "http:";
+      const isMail = url.protocol === "mailto:";
+      if (!isWeb && !isMail) return;
+      // In-app http(s) links to the app's own origin are navigations handled by the router.
+      if (isWeb && url.origin === window.location.origin) return;
+      event.preventDefault();
+      const open = isMail
+        ? invoke<void>("plugin:opener|open_url", { url: url.href })
+        : invoke<void>("open_external_url", { url: url.href });
+      void open.catch(() => undefined);
+    },
+    // Bubble phase: links whose own click handler already handled them stay in the app.
+    false,
+  );
+}
+
+/** Mirrors `document.title` onto the native window title (taskbars, screen readers, Mission Control). */
+function installWindowTitleSync(): void {
+  const titleElement = document.querySelector("title");
+  if (titleElement === null) return;
+  const sync = () => {
+    void getCurrentWindow()
+      .setTitle(document.title)
+      .catch(() => undefined);
+  };
+  new MutationObserver(sync).observe(titleElement, {
+    childList: true,
+    characterData: true,
+    subtree: true,
+  });
+  sync();
 }
 
 /**
@@ -327,6 +389,10 @@ export async function installTauriDesktopBridge(): Promise<void> {
   const platform = detectElectronStylePlatform();
   installTitlebarDragSupport(platform);
   installWindowCloseShortcutGuard();
+  installNotificationApiAdapter();
+  installExternalLinkInterceptor();
+  installWindowTitleSync();
+  const getDroppedFilePath = createDroppedFilePathResolver();
   const fullscreenTracker = createWindowFullscreenTracker();
 
   const stageLabel = import.meta.env.DEV ? "Dev" : "Beta";
@@ -339,7 +405,7 @@ export async function installTauriDesktopBridge(): Promise<void> {
     }),
     getDatabaseMigrationProgress: async () => null,
     getRelayTelemetryEnabled: () => false,
-    getPathForFile: (file) => file.name,
+    getPathForFile: getDroppedFilePath,
     getClientPlatform: () => platform,
     restartAudioService: async () => false,
     setNotificationBadge: noopAsync,
@@ -496,7 +562,13 @@ export async function installTauriDesktopBridge(): Promise<void> {
     },
     toLocalBackendPath: async (_backendId, windowsPath) => windowsPath,
     pickProjectFavicon: async () => null,
-    pickThemeFiles: async () => null,
+    pickThemeFiles: async () => {
+      try {
+        return await pickThemeFilesNative();
+      } catch {
+        return null;
+      }
+    },
     setTheme: async (theme) => {
       await getCurrentWindow().setTheme(theme === "system" ? null : theme);
     },
@@ -505,6 +577,8 @@ export async function installTauriDesktopBridge(): Promise<void> {
       throw new Error("Provider OAuth loopback callback is not configured.");
     },
     cancelProviderAuthCallback: noopAsync,
+    // Outgoing native file drags are not implemented; `startFileDrag` is removed below so the UI
+    // keeps its normal HTML5 drag instead of offering a drag that always fails.
     startFileDrag: async () => false,
     openExternal: async (url) => {
       try {
@@ -658,6 +732,8 @@ export async function installTauriDesktopBridge(): Promise<void> {
     },
     preview: createDisabledPreviewBridge(),
   };
+
+  delete (bridge as Partial<DesktopBridge>).startFileDrag;
 
   window.desktopBridge = bridge;
 }

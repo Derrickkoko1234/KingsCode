@@ -23,6 +23,7 @@ import {
 import { environmentUnreachableAtom } from "../state/presentation";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { useEnvironmentShellStatus } from "../state/shell";
+import { KINGSCODE_SUPPORTS } from "../kingsCodeFeatures";
 import { environmentThreadShells, threadFamilies, useEnvironmentThread } from "../state/threads";
 import {
   buildThreadRouteParams,
@@ -258,11 +259,13 @@ function UnreachableEnvironmentState() {
           <T>This thread is on an environment this app is not connected to.</T>
         </EmptyDescription>
       </EmptyHeader>
-      <EmptyContent>
-        <Button render={<Link to="/settings/connections" />} size="sm">
-          <T>Open Environments</T>
-        </Button>
-      </EmptyContent>
+      {KINGSCODE_SUPPORTS.remoteAccess ? (
+        <EmptyContent>
+          <Button render={<Link to="/settings/connections" />} size="sm">
+            <T>Open Environments</T>
+          </Button>
+        </EmptyContent>
+      ) : null}
     </Empty>
   );
 }

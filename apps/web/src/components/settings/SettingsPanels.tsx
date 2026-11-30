@@ -2,6 +2,7 @@ import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { m as resolveMessage } from "~/i18n/messages";
 import { useAtomValue } from "@effect/atom-react";
 import { NotificationSettings } from "./NotificationSettings";
+import { isTauriRuntime } from "../../bridge/tauriNative";
 import { PRIVACY_POLICY_URL } from "../../legalLinks";
 import { CheckIcon } from "lucide-react";
 import { msg, T, useGT, useMessages } from "gt-react";
@@ -134,6 +135,7 @@ import { downloadLocalUpdate } from "../sidebar/SidebarUpdatePill";
 import { useUpdateEverythingRun } from "../sidebar/updateEverythingRun";
 import { awaitsTrackSwitch, channelSwitchLabel } from "../sidebar/updateEverything.logic";
 import { isHostedByThisApp } from "../sidebar/useUpdateEverything";
+import { isKingsCodeDaemonActive } from "../../client/daemonBootstrap";
 import { KINGSCODE_SUPPORTS } from "../../kingsCodeFeatures";
 
 const RESPONSE_STREAMING_MODE_LABELS: Record<ResponseStreamingMode, string> = {
@@ -366,7 +368,8 @@ function AboutVersionSection() {
           </Tooltip>
         }
       />
-      {hasDesktopBridge ? (
+      {/* Tauri has no nightly track: setUpdateChannel is a no-op and no npm release exists. */}
+      {hasDesktopBridge && !isTauriRuntime() ? (
         <SettingsRow
           {...setting("update-track")}
           description={
@@ -881,41 +884,44 @@ export function GeneralSettingsPanel() {
       </SettingsSection>
 
       <SettingsSection id="sidebar" title={gt("Sidebar")}>
-        <SettingsRow
-          {...setting("project-grouping")}
-          description={<T>Combine matching repositories across environments.</T>}
-          resetAction={
-            settings.sidebarProjectGroupingMode !==
-            DEFAULT_UNIFIED_SETTINGS.sidebarProjectGroupingMode ? (
-              <SettingResetButton
-                ariaLabel={gt("Reset project grouping to default")}
-                onClick={() =>
+        {KINGSCODE_SUPPORTS.projectGrouping ? (
+          <SettingsRow
+            {...setting("project-grouping")}
+            description={<T>Combine matching repositories across environments.</T>}
+            resetAction={
+              settings.sidebarProjectGroupingMode !==
+              DEFAULT_UNIFIED_SETTINGS.sidebarProjectGroupingMode ? (
+                <SettingResetButton
+                  ariaLabel={gt("Reset project grouping to default")}
+                  onClick={() =>
+                    updateSettings({
+                      sidebarProjectGroupingMode:
+                        DEFAULT_UNIFIED_SETTINGS.sidebarProjectGroupingMode,
+                    })
+                  }
+                />
+              ) : null
+            }
+            control={
+              <Switch
+                checked={isProjectGroupingEnabled(settings.sidebarProjectGroupingMode)}
+                onCheckedChange={(checked) => {
+                  if (!checked && settings.sidebarProjectGroupingMode !== "separate") {
+                    lastEnabledProjectGroupingMode.current = settings.sidebarProjectGroupingMode;
+                    rememberEnabledProjectGroupingMode(settings.sidebarProjectGroupingMode);
+                  }
                   updateSettings({
-                    sidebarProjectGroupingMode: DEFAULT_UNIFIED_SETTINGS.sidebarProjectGroupingMode,
-                  })
-                }
+                    sidebarProjectGroupingMode: projectGroupingModeFromToggle(
+                      checked,
+                      lastEnabledProjectGroupingMode.current,
+                    ),
+                  });
+                }}
+                aria-label={gt("Project grouping")}
               />
-            ) : null
-          }
-          control={
-            <Switch
-              checked={isProjectGroupingEnabled(settings.sidebarProjectGroupingMode)}
-              onCheckedChange={(checked) => {
-                if (!checked && settings.sidebarProjectGroupingMode !== "separate") {
-                  lastEnabledProjectGroupingMode.current = settings.sidebarProjectGroupingMode;
-                  rememberEnabledProjectGroupingMode(settings.sidebarProjectGroupingMode);
-                }
-                updateSettings({
-                  sidebarProjectGroupingMode: projectGroupingModeFromToggle(
-                    checked,
-                    lastEnabledProjectGroupingMode.current,
-                  ),
-                });
-              }}
-              aria-label={gt("Project grouping")}
-            />
-          }
-        />
+            }
+          />
+        ) : null}
         <SettingsRow
           {...setting("project-order")}
           description={<T>Order of projects in the sidebar project picker and command palette.</T>}
@@ -1092,7 +1098,8 @@ export function GeneralSettingsPanel() {
             />
           }
         />
-        {isElectron ? (
+        {/* Tauri's native Quit exits immediately, so the quit-shortcut modes cannot apply. */}
+        {isElectron && !isTauriRuntime() ? (
           <SettingsRow
             {...setting("quit-confirmation")}
             description={<T>Hold mode also quits on two quick presses.</T>}
@@ -1322,35 +1329,38 @@ export function ChatSettingsPanel() {
             </Select>
           }
         />
-        <AdvancedSettings targetIds={[setting("skills-in-slash-menu").id]}>
-          <SettingsRow
-            {...setting("skills-in-slash-menu")}
-            description={gt(
-              "Also include skills in the / command menu. Skills always appear when you type $.",
-            )}
-            resetAction={
-              settings.showSkillsInSlashMenu !== DEFAULT_UNIFIED_SETTINGS.showSkillsInSlashMenu ? (
-                <SettingResetButton
-                  ariaLabel={gt("Reset skills in slash menu to default")}
-                  onClick={() =>
-                    updateSettings({
-                      showSkillsInSlashMenu: DEFAULT_UNIFIED_SETTINGS.showSkillsInSlashMenu,
-                    })
+        {KINGSCODE_SUPPORTS.skills ? (
+          <AdvancedSettings targetIds={[setting("skills-in-slash-menu").id]}>
+            <SettingsRow
+              {...setting("skills-in-slash-menu")}
+              description={gt(
+                "Also include skills in the / command menu. Skills always appear when you type $.",
+              )}
+              resetAction={
+                settings.showSkillsInSlashMenu !==
+                DEFAULT_UNIFIED_SETTINGS.showSkillsInSlashMenu ? (
+                  <SettingResetButton
+                    ariaLabel={gt("Reset skills in slash menu to default")}
+                    onClick={() =>
+                      updateSettings({
+                        showSkillsInSlashMenu: DEFAULT_UNIFIED_SETTINGS.showSkillsInSlashMenu,
+                      })
+                    }
+                  />
+                ) : null
+              }
+              control={
+                <Switch
+                  checked={settings.showSkillsInSlashMenu}
+                  onCheckedChange={(checked) =>
+                    updateSettings({ showSkillsInSlashMenu: Boolean(checked) })
                   }
+                  aria-label={gt("Show skills in slash menu")}
                 />
-              ) : null
-            }
-            control={
-              <Switch
-                checked={settings.showSkillsInSlashMenu}
-                onCheckedChange={(checked) =>
-                  updateSettings({ showSkillsInSlashMenu: Boolean(checked) })
-                }
-                aria-label={gt("Show skills in slash menu")}
-              />
-            }
-          />
-        </AdvancedSettings>
+              }
+            />
+          </AdvancedSettings>
+        ) : null}
       </SettingsSection>
 
       <SettingsSection id="follow-ups" title={gt("Follow-ups")}>
@@ -1416,60 +1426,62 @@ export function ChatSettingsPanel() {
       </SettingsSection>
 
       <SettingsSection id="side-threads" title={gt("Subagents and side chats")}>
-        <SettingsRow
-          {...setting("side-thread-open-target")}
-          description={
-            settings.sideThreadOpenTarget === "panel"
-              ? gt(
-                  "Where a click opens a subagent, a side chat, or a thread on a linked environment. {modifier}-click or middle-click opens it in the main view instead.",
-                  { modifier: modifierLabel },
-                )
-              : gt(
-                  "Where a click opens a subagent, a side chat, or a thread on a linked environment. {modifier}-click or middle-click opens it in the side panel instead.",
-                  { modifier: modifierLabel },
-                )
-          }
-          resetAction={
-            settings.sideThreadOpenTarget !== DEFAULT_UNIFIED_SETTINGS.sideThreadOpenTarget ? (
-              <SettingResetButton
-                ariaLabel={gt("Reset where subagents and side chats open to default")}
-                onClick={() =>
-                  updateSettings({
-                    sideThreadOpenTarget: DEFAULT_UNIFIED_SETTINGS.sideThreadOpenTarget,
-                  })
-                }
-              />
-            ) : null
-          }
-          control={
-            <Select
-              value={settings.sideThreadOpenTarget}
-              onValueChange={(value) => {
-                if (value === "panel" || value === "main") {
-                  updateSettings({ sideThreadOpenTarget: value });
-                }
-              }}
-            >
-              <SelectTrigger
-                size="sm"
-                className="w-auto min-w-0"
-                aria-label={gt("Open subagents and side chats in")}
+        {KINGSCODE_SUPPORTS.sideChats ? (
+          <SettingsRow
+            {...setting("side-thread-open-target")}
+            description={
+              settings.sideThreadOpenTarget === "panel"
+                ? gt(
+                    "Where a click opens a subagent, a side chat, or a thread on a linked environment. {modifier}-click or middle-click opens it in the main view instead.",
+                    { modifier: modifierLabel },
+                  )
+                : gt(
+                    "Where a click opens a subagent, a side chat, or a thread on a linked environment. {modifier}-click or middle-click opens it in the side panel instead.",
+                    { modifier: modifierLabel },
+                  )
+            }
+            resetAction={
+              settings.sideThreadOpenTarget !== DEFAULT_UNIFIED_SETTINGS.sideThreadOpenTarget ? (
+                <SettingResetButton
+                  ariaLabel={gt("Reset where subagents and side chats open to default")}
+                  onClick={() =>
+                    updateSettings({
+                      sideThreadOpenTarget: DEFAULT_UNIFIED_SETTINGS.sideThreadOpenTarget,
+                    })
+                  }
+                />
+              ) : null
+            }
+            control={
+              <Select
+                value={settings.sideThreadOpenTarget}
+                onValueChange={(value) => {
+                  if (value === "panel" || value === "main") {
+                    updateSettings({ sideThreadOpenTarget: value });
+                  }
+                }}
               >
-                <SelectValue>
-                  {settings.sideThreadOpenTarget === "panel" ? gt("Side panel") : gt("Main view")}
-                </SelectValue>
-              </SelectTrigger>
-              <SelectPopup align="end" alignItemWithTrigger={false}>
-                <SelectItem value="panel">
-                  <T>Side panel</T>
-                </SelectItem>
-                <SelectItem value="main">
-                  <T>Main view</T>
-                </SelectItem>
-              </SelectPopup>
-            </Select>
-          }
-        />
+                <SelectTrigger
+                  size="sm"
+                  className="w-auto min-w-0"
+                  aria-label={gt("Open subagents and side chats in")}
+                >
+                  <SelectValue>
+                    {settings.sideThreadOpenTarget === "panel" ? gt("Side panel") : gt("Main view")}
+                  </SelectValue>
+                </SelectTrigger>
+                <SelectPopup align="end" alignItemWithTrigger={false}>
+                  <SelectItem value="panel">
+                    <T>Side panel</T>
+                  </SelectItem>
+                  <SelectItem value="main">
+                    <T>Main view</T>
+                  </SelectItem>
+                </SelectPopup>
+              </Select>
+            }
+          />
+        ) : null}
       </SettingsSection>
 
       <SettingsSection id="activity" title={gt("Activity")}>
@@ -1774,9 +1786,7 @@ export function DiffsSettingsPanel() {
         />
         <SettingsRow
           {...setting("default-diff-file-state")}
-          description={gt(
-            "Start with files expanded or collapsed when opening diffs or a pull request's Code tab.",
-          )}
+          description={gt("Start with files expanded or collapsed when opening diffs.")}
           resetAction={
             settings.diffFilesCollapsed !== DEFAULT_UNIFIED_SETTINGS.diffFilesCollapsed ? (
               <SettingResetButton
@@ -1921,17 +1931,20 @@ function ScopedCompactIdleThreadsRow() {
             </SelectValue>
           </SelectTrigger>
           <SelectPopup align="end" alignItemWithTrigger={false}>
-            {IDLE_COMPACTION_MODES.map((mode) => (
-              <SelectItem
-                hideIndicator
-                key={mode.value}
-                value={mode.value}
-                // A server from before modes has only the on/off switch, so it cannot store "Never".
-                disabled={mode.value === "off" && !idleCompaction.neverAvailable}
-              >
-                {messages(IDLE_COMPACTION_MODE_LABELS[mode.value])}
-              </SelectItem>
-            ))}
+            {/* The daemon has no background scheduler for "before the cache expires", so it is not offered. */}
+            {IDLE_COMPACTION_MODES.filter((mode) => mode.value !== "beforeCacheExpires").map(
+              (mode) => (
+                <SelectItem
+                  hideIndicator
+                  key={mode.value}
+                  value={mode.value}
+                  // A server from before modes has only the on/off switch, so it cannot store "Never".
+                  disabled={mode.value === "off" && !idleCompaction.neverAvailable}
+                >
+                  {messages(IDLE_COMPACTION_MODE_LABELS[mode.value])}
+                </SelectItem>
+              ),
+            )}
           </SelectPopup>
         </Select>
       }
@@ -2113,7 +2126,8 @@ export function ThreadsSettingsPanel() {
         </SettingsSection>
       ) : null}
 
-      {hasServerTargets ? (
+      {hasServerTargets &&
+      (KINGSCODE_SUPPORTS.pullRequests || KINGSCODE_SUPPORTS.autoSettleInactiveThreads) ? (
         <SettingsSection id="auto-settle" title={gt("Auto-settle")}>
           {KINGSCODE_SUPPORTS.pullRequests ? (
             <SettingsRow
@@ -2149,39 +2163,44 @@ export function ThreadsSettingsPanel() {
             />
           ) : null}
 
-          <SettingsRow
-            serverScoped
-            settingKeys={["sidebarAutoSettleAfterDays"]}
-            {...setting("auto-settle-inactive-threads")}
-            description={gt("Sidebar threads with no activity for this long settle automatically.")}
-            resetAction={
-              settings.sidebarAutoSettleAfterDays !==
-              DEFAULT_UNIFIED_SETTINGS.sidebarAutoSettleAfterDays ? (
-                <SettingResetButton
-                  ariaLabel={gt("Reset auto-settle to default")}
-                  onClick={() =>
+          {KINGSCODE_SUPPORTS.autoSettleInactiveThreads ? (
+            <SettingsRow
+              serverScoped
+              settingKeys={["sidebarAutoSettleAfterDays"]}
+              {...setting("auto-settle-inactive-threads")}
+              description={gt(
+                "Sidebar threads with no activity for this long settle automatically.",
+              )}
+              resetAction={
+                settings.sidebarAutoSettleAfterDays !==
+                DEFAULT_UNIFIED_SETTINGS.sidebarAutoSettleAfterDays ? (
+                  <SettingResetButton
+                    ariaLabel={gt("Reset auto-settle to default")}
+                    onClick={() =>
+                      updateSettings({
+                        sidebarAutoSettleAfterDays:
+                          DEFAULT_UNIFIED_SETTINGS.sidebarAutoSettleAfterDays,
+                      })
+                    }
+                  />
+                ) : null
+              }
+              control={
+                <ScopedSwitch
+                  settingKeys={["sidebarAutoSettleAfterDays"]}
+                  checked={settings.sidebarAutoSettleAfterDays !== null}
+                  onCheckedChange={(checked) =>
                     updateSettings({
-                      sidebarAutoSettleAfterDays:
-                        DEFAULT_UNIFIED_SETTINGS.sidebarAutoSettleAfterDays,
+                      sidebarAutoSettleAfterDays: checked ? AUTO_SETTLE_DEFAULT_DAYS : null,
                     })
                   }
+                  aria-label={gt("Auto-settle inactive threads")}
                 />
-              ) : null
-            }
-            control={
-              <ScopedSwitch
-                settingKeys={["sidebarAutoSettleAfterDays"]}
-                checked={settings.sidebarAutoSettleAfterDays !== null}
-                onCheckedChange={(checked) =>
-                  updateSettings({
-                    sidebarAutoSettleAfterDays: checked ? AUTO_SETTLE_DEFAULT_DAYS : null,
-                  })
-                }
-                aria-label={gt("Auto-settle inactive threads")}
-              />
-            }
-          />
-          {settings.sidebarAutoSettleAfterDays !== null ? (
+              }
+            />
+          ) : null}
+          {KINGSCODE_SUPPORTS.autoSettleInactiveThreads &&
+          settings.sidebarAutoSettleAfterDays !== null ? (
             <SettingsRow
               serverScoped
               settingKeys={["sidebarAutoSettleAfterDays"]}
@@ -2198,6 +2217,7 @@ export function ThreadsSettingsPanel() {
             />
           ) : null}
           {KINGSCODE_SUPPORTS.pullRequests &&
+          KINGSCODE_SUPPORTS.autoSettleInactiveThreads &&
           settings.sidebarAutoSettleAfterDays !== null &&
           supportsAutoSettlementScope ? (
             <SettingsRow
@@ -2300,7 +2320,8 @@ export function ThreadsSettingsPanel() {
                       });
                     }}
                   />
-                  {textGenInstanceEntry ? (
+                  {/* The daemon's text generation takes an agent and model only, not effort or traits. */}
+                  {textGenInstanceEntry && KINGSCODE_SUPPORTS.textGenerationOptions ? (
                     <TraitsPicker
                       provider={textGenProvider}
                       models={textGenInstanceEntry?.models ?? []}
@@ -2445,91 +2466,97 @@ export function MaintenanceSettingsPanel() {
             />
           }
         />
-        <SettingsRow
-          {...setting("continue-threads-after-server-update")}
-          serverScoped
-          settingKeys={["continueThreadsAfterServerUpdate"]}
-          description={gt(
-            "Automatically resume interrupted threads after an update, crash, or machine restart on the selected environments.",
-          )}
-          status={
-            !hasServerTargets
-              ? gt("All selected connected environments must support restart continuation.")
-              : undefined
-          }
-          resetAction={
-            hasServerTargets &&
-            settings.continueThreadsAfterServerUpdate !==
-              DEFAULT_UNIFIED_SETTINGS.continueThreadsAfterServerUpdate ? (
-              <SettingResetButton
-                ariaLabel={gt("Reset continue threads after restarts to default")}
-                onClick={() =>
-                  updateSettings({
-                    continueThreadsAfterServerUpdate:
-                      DEFAULT_UNIFIED_SETTINGS.continueThreadsAfterServerUpdate,
-                  })
+        {KINGSCODE_SUPPORTS.backgroundActivity ? (
+          <SettingsRow
+            {...setting("continue-threads-after-server-update")}
+            serverScoped
+            settingKeys={["continueThreadsAfterServerUpdate"]}
+            description={gt(
+              "Automatically resume interrupted threads after an update, crash, or machine restart on the selected environments.",
+            )}
+            status={
+              !hasServerTargets
+                ? gt("All selected connected environments must support restart continuation.")
+                : undefined
+            }
+            resetAction={
+              hasServerTargets &&
+              settings.continueThreadsAfterServerUpdate !==
+                DEFAULT_UNIFIED_SETTINGS.continueThreadsAfterServerUpdate ? (
+                <SettingResetButton
+                  ariaLabel={gt("Reset continue threads after restarts to default")}
+                  onClick={() =>
+                    updateSettings({
+                      continueThreadsAfterServerUpdate:
+                        DEFAULT_UNIFIED_SETTINGS.continueThreadsAfterServerUpdate,
+                    })
+                  }
+                />
+              ) : null
+            }
+            control={
+              <ScopedSwitch
+                settingKeys={["continueThreadsAfterServerUpdate"]}
+                checked={settings.continueThreadsAfterServerUpdate}
+                disabled={!hasServerTargets}
+                onCheckedChange={(checked) =>
+                  updateSettings({ continueThreadsAfterServerUpdate: Boolean(checked) })
                 }
+                aria-label={gt("Continue threads after restarts")}
               />
-            ) : null
-          }
-          control={
-            <ScopedSwitch
-              settingKeys={["continueThreadsAfterServerUpdate"]}
-              checked={settings.continueThreadsAfterServerUpdate}
-              disabled={!hasServerTargets}
-              onCheckedChange={(checked) =>
-                updateSettings({ continueThreadsAfterServerUpdate: Boolean(checked) })
-              }
-              aria-label={gt("Continue threads after restarts")}
-            />
-          }
-        />
+            }
+          />
+        ) : null}
       </SettingsSection>
 
-      <SettingsSection id="background" title={gt("Background activity")}>
-        <BackgroundActivitySettingsRow />
-        <SettingsRow
-          serverScoped
-          settingKeys={["keepAwakeWhileAgentsWork"]}
-          {...setting("keep-awake-while-agents-work")}
-          description={gt(
-            "Stop the computer from going to sleep while agents are working, and let it sleep once they finish. Closing a laptop lid still puts it to sleep.",
-          )}
-          resetAction={
-            settings.keepAwakeWhileAgentsWork !==
-            DEFAULT_UNIFIED_SETTINGS.keepAwakeWhileAgentsWork ? (
-              <SettingResetButton
-                ariaLabel={gt("Reset keep awake while agents work to default")}
-                onClick={() =>
-                  updateSettings({
-                    keepAwakeWhileAgentsWork: DEFAULT_UNIFIED_SETTINGS.keepAwakeWhileAgentsWork,
-                  })
+      {KINGSCODE_SUPPORTS.backgroundActivity ? (
+        <SettingsSection id="background" title={gt("Background activity")}>
+          <BackgroundActivitySettingsRow />
+          <SettingsRow
+            serverScoped
+            settingKeys={["keepAwakeWhileAgentsWork"]}
+            {...setting("keep-awake-while-agents-work")}
+            description={gt(
+              "Stop the computer from going to sleep while agents are working, and let it sleep once they finish. Closing a laptop lid still puts it to sleep.",
+            )}
+            resetAction={
+              settings.keepAwakeWhileAgentsWork !==
+              DEFAULT_UNIFIED_SETTINGS.keepAwakeWhileAgentsWork ? (
+                <SettingResetButton
+                  ariaLabel={gt("Reset keep awake while agents work to default")}
+                  onClick={() =>
+                    updateSettings({
+                      keepAwakeWhileAgentsWork: DEFAULT_UNIFIED_SETTINGS.keepAwakeWhileAgentsWork,
+                    })
+                  }
+                />
+              ) : null
+            }
+            control={
+              <ScopedSwitch
+                settingKeys={["keepAwakeWhileAgentsWork"]}
+                checked={settings.keepAwakeWhileAgentsWork}
+                onCheckedChange={(checked) =>
+                  updateSettings({ keepAwakeWhileAgentsWork: Boolean(checked) })
                 }
+                aria-label={gt("Keep awake while agents work")}
               />
-            ) : null
-          }
-          control={
-            <ScopedSwitch
-              settingKeys={["keepAwakeWhileAgentsWork"]}
-              checked={settings.keepAwakeWhileAgentsWork}
-              onCheckedChange={(checked) =>
-                updateSettings({ keepAwakeWhileAgentsWork: Boolean(checked) })
-              }
-              aria-label={gt("Keep awake while agents work")}
-            />
-          }
-        />
-      </SettingsSection>
+            }
+          />
+        </SettingsSection>
+      ) : null}
 
-      {KINGSCODE_SUPPORTS.worktrees ? <StorageCleanupSections /> : null}
+      {KINGSCODE_SUPPORTS.worktreeCleanup ? <StorageCleanupSections /> : null}
 
       <SettingsSection id="diagnostics-section" title={gt("Diagnostics")}>
         <SettingsRow
           {...setting("diagnostics")}
           description={
-            isEnvironmentScope
-              ? gt("Inspect processes, resource use, and logs on this environment.")
-              : gt("Inspect processes, resource use, and logs on one environment at a time.")
+            !KINGSCODE_SUPPORTS.advancedDiagnostics && isKingsCodeDaemonActive()
+              ? gt("Check this computer's login shell, installed tools, and agent settings.")
+              : isEnvironmentScope
+                ? gt("Inspect processes, resource use, and logs on this environment.")
+                : gt("Inspect processes, resource use, and logs on one environment at a time.")
           }
           control={
             <Button
@@ -2607,25 +2634,25 @@ export function AboutSettingsPanel() {
       </SettingsSection>
 
       <SettingsSection id="legal" title={gt("Legal")}>
-        <SettingsRow
-          {...setting("privacy-policy")}
-          description={
-            telemetryOff === undefined
-              ? gt(
-                  "How we handle your data, including the anonymous usage data KingsCode collects.",
-                )
-              : gt("How we handle your data. {telemetryOff}", { telemetryOff })
-          }
-          control={
-            <Button
-              render={<a href={PRIVACY_POLICY_URL} target="_blank" rel="noreferrer noopener" />}
-              size="sm"
-              variant="outline"
-            >
-              <T>View policy</T>
-            </Button>
-          }
-        />
+        {PRIVACY_POLICY_URL ? (
+          <SettingsRow
+            {...setting("privacy-policy")}
+            description={
+              telemetryOff === undefined
+                ? gt("How we handle your data.")
+                : gt("How we handle your data. {telemetryOff}", { telemetryOff })
+            }
+            control={
+              <Button
+                render={<a href={PRIVACY_POLICY_URL} target="_blank" rel="noreferrer noopener" />}
+                size="sm"
+                variant="outline"
+              >
+                <T>View policy</T>
+              </Button>
+            }
+          />
+        ) : null}
         <SettingsRow
           {...setting("built-on-t3-code")}
           description={gt(

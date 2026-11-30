@@ -2873,3 +2873,88 @@ async fn conversation_transcript_lists_user_and_assistant_messages_in_order() {
     );
     db.close().await;
 }
+
+#[tokio::test]
+async fn update_thread_workspace_persists_branch_and_worktree() {
+    let data_dir = ok_or_panic(tempfile::tempdir(), "tempdir");
+    let proj_dir = ok_or_panic(tempfile::tempdir(), "proj tempdir");
+    let db = ok_or_panic(CoreDb::open(data_dir.path()).await, "CoreDb::open");
+    let store = CoreStore::new(db);
+    let project = ok_or_panic(
+        store
+            .add_project(ProjectAddParams {
+                id: None,
+                root_path: proj_dir.path().to_string_lossy().into_owned(),
+                name: Some("WorkspaceRepo".to_string()),
+                setup_script: None,
+            })
+            .await,
+        "add_project",
+    );
+    let thread = ok_or_panic(
+        store
+            .create_thread(
+                ThreadCreateParams {
+                    id: None,
+                    project_id: project.id.clone(),
+                    title: None,
+                    provider: None,
+                    provider_agent_id: None,
+                    model: None,
+                    workspace_mode: None,
+                    runtime_mode: None,
+                    interaction_mode: None,
+                    branch: None,
+                    base_ref: None,
+                    worktree_path: None,
+                    start_from_origin: None,
+                    initial_message: None,
+                },
+                "opencode",
+            )
+            .await,
+        "create_thread",
+    );
+
+    let moved = ok_or_panic(
+        store
+            .update_thread_workspace(
+                &thread.id,
+                Some(Some("feature/x".to_string())),
+                Some(Some("/tmp/wt-x".to_string())),
+            )
+            .await,
+        "move to worktree",
+    );
+    assert_eq!(moved.branch.as_deref(), Some("feature/x"));
+    assert_eq!(moved.worktree_path.as_deref(), Some("/tmp/wt-x"));
+    assert_eq!(
+        moved.workspace_mode,
+        kingscode_protocol::WorkspaceMode::Worktree
+    );
+
+    // Absent fields stay; the branch alone can change.
+    let rebranched = ok_or_panic(
+        store
+            .update_thread_workspace(&thread.id, Some(Some("feature/y".to_string())), None)
+            .await,
+        "rebranch",
+    );
+    assert_eq!(rebranched.branch.as_deref(), Some("feature/y"));
+    assert_eq!(rebranched.worktree_path.as_deref(), Some("/tmp/wt-x"));
+
+    // Clearing the worktree returns the thread to the project folder.
+    let local = ok_or_panic(
+        store
+            .update_thread_workspace(&thread.id, None, Some(None))
+            .await,
+        "back to local",
+    );
+    assert_eq!(local.worktree_path, None);
+    assert_eq!(
+        local.workspace_mode,
+        kingscode_protocol::WorkspaceMode::Local
+    );
+    let reread = ok_or_panic(store.get_thread(&thread.id).await, "get_thread");
+    assert_eq!(reread.branch.as_deref(), Some("feature/y"));
+}

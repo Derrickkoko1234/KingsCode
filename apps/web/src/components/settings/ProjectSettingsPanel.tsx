@@ -334,9 +334,9 @@ function ProjectClaudeTrustSettings({
       setTrusted(next);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setSaving(false);
     }
+    // After the catch rather than in a `finally`, which React Compiler cannot compile.
+    setSaving(false);
   };
 
   return (

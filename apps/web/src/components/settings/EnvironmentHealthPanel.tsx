@@ -236,9 +236,9 @@ export function EnvironmentHealthPanel() {
         setHealth(result);
       } catch (err) {
         setError(err instanceof Error ? err.message : String(err));
-      } finally {
-        setLoading(false);
       }
+      // After the catch rather than in a `finally`, which React Compiler cannot compile.
+      setLoading(false);
     },
     [daemonActive],
   );

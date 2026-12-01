@@ -40,7 +40,7 @@ import {
   TextSelection,
   type Transaction,
 } from "@tiptap/pm/state";
-import { ReplaceStep } from "@tiptap/pm/transform";
+import { ReplaceStep, type Step } from "@tiptap/pm/transform";
 
 import { splitPromptIntoComposerSegments } from "~/composer-editor-mentions";
 import { nextOrderedMarkerText } from "~/composer-list-continuation";
@@ -484,7 +484,10 @@ const ComposerListItemExtension = ListItem.extend({
     return {
       ...withoutBlockChords(this.parent?.(), LIST_NESTING_KEYS),
       // Replacing Tiptap's Backspace drops its undoInputRule, which keeps a just-typed "+ " literal.
-      Backspace: () => this.editor.commands.undoInputRule() || backspaceAcrossList(this.editor),
+      Backspace: () =>
+        this.editor.commands.undoInputRule() ||
+        undoListNormalization(this.editor) ||
+        backspaceAcrossList(this.editor),
       Delete: () => deleteAcrossList(this.editor),
     };
   },
@@ -645,12 +648,62 @@ function parseListPrefix(line: string): { prefix: ListLinePrefix; markerLength: 
   return null;
 }
 
+/** The steps that turned a just-typed list prefix into a list, kept so Backspace can undo them. */
+type ListNormalizationUndo = {
+  readonly steps: readonly Step[];
+  readonly docs: readonly ProseMirrorNode[];
+};
+
+const listNormalizationKey = new PluginKey<ListNormalizationUndo | null>(
+  "composerListNormalization",
+);
+const LIST_NORMALIZATION_UNDO_META = "composerListNormalizationUndo";
+
+/** A transaction group that is exactly one typed character, however Tiptap or ProseMirror made it. */
+function isTypedCharacter(transactions: readonly Transaction[]): boolean {
+  const [only] = transactions;
+  if (transactions.length !== 1 || !only || only.steps.length !== 1) return false;
+  const [step] = only.steps;
+  return (
+    step instanceof ReplaceStep &&
+    step.from === step.to &&
+    step.slice.size === 1 &&
+    step.slice.content.firstChild?.isText === true
+  );
+}
+
+/**
+ * Backspace right after the composer turned a typed `- `/`1. ` prefix into a list restores the
+ * literal text, like Tiptap's undoInputRule. Tiptap (3.35+) dispatches the typed character before
+ * it runs a rule, so list normalization converts the prefix first and no input rule is left to undo.
+ */
+function undoListNormalization(editor: Editor): boolean {
+  const undo = listNormalizationKey.getState(editor.state);
+  if (!undo) return false;
+  const tr = editor.state.tr;
+  for (let index = undo.steps.length - 1; index >= 0; index -= 1) {
+    tr.step(undo.steps[index]!.invert(undo.docs[index]!));
+  }
+  tr.setMeta(LIST_NORMALIZATION_UNDO_META, true);
+  editor.view.dispatch(tr);
+  return true;
+}
+
 /** Only changed top-level paragraphs can acquire a literal list prefix outside an input rule. */
 function listNormalizationPlugin(isComposing: () => boolean) {
   let pending = new Set<number>();
-  const key = new PluginKey("composerListNormalization");
+  const key = listNormalizationKey;
   return new Plugin({
     key,
+    state: {
+      init: () => null,
+      apply(tr, previous) {
+        const stored = tr.getMeta(key) as ListNormalizationUndo | undefined;
+        if (stored) return stored;
+        // Like Tiptap's undoInputRule, only the very next edit or caret move can still undo.
+        return tr.docChanged || tr.selectionSet ? null : previous;
+      },
+    },
     props: {
       handleDOMEvents: {
         // ProseMirror tags the DOM flush after compositionend as composition, so nothing else would normalize.
@@ -669,7 +722,11 @@ function listNormalizationPlugin(isComposing: () => boolean) {
       const undoesInputRule = oldState.plugins.some(
         (plugin) => plugin.spec.isInputRules && plugin.getState(oldState),
       );
-      if (undoesInputRule || transactions.some(isHistoryTransaction)) {
+      if (
+        undoesInputRule ||
+        transactions.some(isHistoryTransaction) ||
+        transactions.some((tr) => tr.getMeta(LIST_NORMALIZATION_UNDO_META) === true)
+      ) {
         pending.clear();
         return null;
       }
@@ -757,7 +814,11 @@ function listNormalizationPlugin(isComposing: () => boolean) {
         joinCompatibleLists(tr, pos);
       }
       pending = new Set([...pending].map((pos) => tr.mapping.map(pos, 1)));
-      return tr.docChanged ? tr : null;
+      if (!tr.docChanged) return null;
+      if (isTypedCharacter(transactions)) {
+        tr.setMeta(key, { steps: [...tr.steps], docs: [...tr.docs] } satisfies ListNormalizationUndo);
+      }
+      return tr;
     },
   });
 }

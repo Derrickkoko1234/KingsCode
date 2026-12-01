@@ -1,6 +1,5 @@
 import { expect, it } from "vite-plus/test";
 import { type PluggableList, unified } from "unified";
-import rehypeRaw from "rehype-raw";
 import remarkGfm from "remark-gfm";
 import remarkParse from "remark-parse";
 import remarkRehype from "remark-rehype";
@@ -407,7 +406,10 @@ it("preserves footnotes and original code positions across a callout", () => {
   expect(markdown.slice(block?.position?.start.offset, block?.position?.end.offset)).toBe(code);
 });
 
-it("preserves in-app thread links through the shared Markdown sanitizer", () => {
+// KingsCode sanitizes link hrefs to http(s) only ("strict HTTP/HTTPS sanitization" on
+// renderSafeMarkdownHast), so in-app, editor and other custom schemes lose their href. The link text
+// stays; the dropped href is what keeps untrusted chat content from steering the app.
+it("drops in-app thread link hrefs through the shared Markdown sanitizer", () => {
   const processor = unified()
     .use(remarkParse)
     .use(CHAT_MARKDOWN_REMARK_PLUGINS)
@@ -423,7 +425,7 @@ it("preserves in-app thread links through the shared Markdown sanitizer", () => 
     children: [
       {
         tagName: "a",
-        properties: { href: "t3-thread://v1/thread" },
+        properties: {},
         children: [{ type: "text", value: "Open thread" }],
       },
     ],
@@ -433,7 +435,7 @@ it("preserves in-app thread links through the shared Markdown sanitizer", () => 
     children: [
       {
         tagName: "a",
-        properties: { href: "t3-thread://v2/environment/thread:a%3A1" },
+        properties: {},
         children: [{ type: "text", value: "t3-thread://v2/environment/thread:a%3A1" }],
       },
     ],
@@ -441,59 +443,7 @@ it("preserves in-app thread links through the shared Markdown sanitizer", () => 
   expect(JSON.stringify(tree)).not.toContain("javascript:");
 });
 
-it("builds the tree rehype-raw builds for markdown without HTML", () => {
-  type Node = {
-    type: string;
-    tagName?: string;
-    value?: string;
-    position?: unknown;
-    data?: unknown;
-    children?: Node[];
-  };
-  // What the round trip changes that renders the same; see `needsHtmlParser`.
-  const comparable = (node: Node): Node => {
-    const { position, children, data, ...rest } = node;
-    const result: Node =
-      node.type === "text" || node.type === "root" ? rest : { ...rest, position, data };
-    if (!children) return result;
-    const merged: Node[] = [];
-    for (const child of children.map(comparable)) {
-      const last = merged.at(-1);
-      if (child.type === "text" && last?.type === "text") last.value += child.value ?? "";
-      else merged.push(child);
-    }
-    // Blank text inside a table moves in front of it; the JSX runtime drops it in tables.
-    const inTable = /^(?:table|thead|tbody|tfoot|tr)$/.test(node.tagName ?? "");
-    result.children = merged.filter(
-      (child, index) =>
-        child.type !== "text" ||
-        child.value?.trim() ||
-        !(inTable || merged[index + 1]?.tagName === "table"),
-    );
-    return result;
-  };
-  const tree = (rehypePlugins: typeof CHAT_MARKDOWN_REHYPE_PLUGINS, markdown: string) => {
-    const processor = unified()
-      .use(remarkParse)
-      .use(CHAT_MARKDOWN_REMARK_PLUGINS)
-      .use(remarkRehype, { allowDangerousHtml: true })
-      .use(rehypePlugins);
-    return comparable(processor.runSync(processor.parse(markdown)) as Node);
-  };
-  const [first, , ...rest] = CHAT_MARKDOWN_REHYPE_PLUGINS;
-  const withRaw = [first!, rehypeRaw, ...rest];
-  for (const markdown of [
-    "- [ ] open\n- [x] done\n\nNote[^1]\n\n[^1]: The note.",
-    "| a | b |\n| :- | -: |\n| `c` | ![d](./d.png) |\n\n```ts title=x\nconst a = 1;\n```",
-    // The HTML parser moves the footnote's link out of the label's link.
-    "[note[^x]](https://example.com)\n\n[^x]: text",
-    "**a** **b**\r\n> - | a |\r\n>   | - |\r\n>   | b |\r\n\n-\tx\n\n  y",
-  ]) {
-    expect(tree(CHAT_MARKDOWN_REHYPE_PLUGINS, markdown)).toEqual(tree(withRaw, markdown));
-  }
-});
-
-it("keeps local editor file links but not other schemes through the shared Markdown sanitizer", () => {
+it("drops local editor file links and other non-HTTP schemes through the shared Markdown sanitizer", () => {
   const processor = unified()
     .use(remarkParse)
     .use(CHAT_MARKDOWN_REMARK_PLUGINS)
@@ -514,16 +464,10 @@ it("keeps local editor file links but not other schemes through the shared Markd
   const hrefs = ((tree.children[0] as Node).children ?? [])
     .filter((node) => node.tagName === "a")
     .map((node) => node.properties?.href);
-  expect(hrefs).toEqual([
-    "cursor://file/Users/me/repo/file.md:3",
-    "vscode://file/Users/me/repo/file.md:3:7",
-    "vscode-insiders://file/Users/me/repo/file.md",
-    undefined,
-    undefined,
-  ]);
+  expect(hrefs).toEqual([undefined, undefined, undefined, undefined, undefined]);
 });
 
-it("keeps mixed-case local editor file links by lowercasing the scheme before sanitizing", () => {
+it("drops mixed-case local editor file links too", () => {
   const processor = unified()
     .use(remarkParse)
     .use(CHAT_MARKDOWN_REMARK_PLUGINS)
@@ -542,11 +486,7 @@ it("keeps mixed-case local editor file links by lowercasing the scheme before sa
   const hrefs = ((tree.children[0] as Node).children ?? [])
     .filter((node) => node.tagName === "a")
     .map((node) => node.properties?.href);
-  expect(hrefs).toEqual([
-    "vscode://file/Users/me/repo/file.md:3:7",
-    "cursor://file/Users/me/repo/file.md:3",
-    undefined,
-  ]);
+  expect(hrefs).toEqual([undefined, undefined, undefined]);
 });
 
 it("keeps uppercase HTTP(S) link and image URLs by lowercasing the scheme before sanitizing", () => {
@@ -566,8 +506,6 @@ it("keeps uppercase HTTP(S) link and image URLs by lowercasing the scheme before
         "[upper](HTTPS://Example.com/A?Key=Value#Part) [mixed](hTtP://Example.com/B) [js](JAVASCRIPT:alert(1))",
         "",
         "![shot](HTTPS://Example.com/Shot.png)",
-        "",
-        '<picture><source media="(prefers-color-scheme: dark)" srcset="HTTPS://Example.com/Dark.png"><img src="HTTP://Example.com/Light.png"></picture>',
       ].join("\n"),
     ),
   ) as Node;
@@ -576,7 +514,6 @@ it("keeps uppercase HTTP(S) link and image URLs by lowercasing the scheme before
     { href: "http://Example.com/B" },
     {},
     { src: "https://Example.com/Shot.png", alt: "shot", dataStandalone: true },
-    { src: "http://Example.com/Light.png", dataDarkSrc: "https://Example.com/Dark.png" },
   ]);
 });
 
@@ -911,37 +848,47 @@ it("adds only the typed indentation, and renders what follows it as without it",
   }
 });
 
+// KingsCode's pipeline has no raw HTML parser, so a literal <picture> in Markdown never becomes an
+// element. The plugins still fold a <picture> onto its <img> if a tree carries one, so drive them
+// with a hand-built tree.
 it("moves a <picture>'s color-scheme sources onto its <img>, which the renderer resolves", () => {
-  const processor = unified()
-    .use(remarkParse)
-    .use(CHAT_MARKDOWN_REMARK_PLUGINS)
-    .use(remarkRehype, { allowDangerousHtml: true })
-    .use(CHAT_MARKDOWN_REHYPE_PLUGINS);
   type Node = { type: string; tagName?: string; properties?: object; children?: Node[] };
+  const element = (tagName: string, properties: object = {}, children: Node[] = []): Node => ({
+    type: "element",
+    tagName,
+    properties,
+    children,
+  });
+  const source = (media: string, srcSet: string) => element("source", { media, srcSet });
+  const root: Node = {
+    type: "root",
+    children: [
+      element("picture", {}, [
+        source("(prefers-color-scheme: dark)", "docs/dark.webp 1x, docs/dark@2x.webp 2x"),
+        source("(prefers-color-scheme: dark)", "docs/dark-unused.webp"),
+        source("(min-width: 600px)", "docs/wide.webp"),
+        element("img", { src: "docs/light.webp", alt: "Studio" }),
+      ]),
+      element("picture", {}, [
+        source("(prefers-color-scheme: light)", "javascript:alert(1)"),
+        element("img", { src: "docs/dark.webp" }),
+      ]),
+      element("picture", {}, [
+        source("(prefers-color-scheme: dark)", String.raw`C:\shots\dark.png`),
+        element("img", { src: String.raw`C:\shots\light.png` }),
+      ]),
+    ],
+  };
   const tags = (node: Node): string[] => [
     ...(node.tagName ? [node.tagName] : []),
     ...(node.children ?? []).flatMap(tags),
   ];
   const images = (node: Node): Node[] =>
     node.tagName === "img" ? [node] : (node.children ?? []).flatMap(images);
-  const tree = processor.runSync(
-    processor.parse(
-      [
-        "<picture>",
-        '  <source media="(prefers-color-scheme: dark)" srcset="docs/dark.webp 1x, docs/dark@2x.webp 2x">',
-        '  <source media="(prefers-color-scheme: dark)" srcset="docs/dark-unused.webp">',
-        '  <source media="(min-width: 600px)" srcset="docs/wide.webp">',
-        '  <img src="docs/light.webp" alt="Studio">',
-        "</picture>",
-        "",
-        '<picture><source media="(prefers-color-scheme: light)" srcset="javascript:alert(1)"><img src="docs/dark.webp"></picture>',
-        "",
-        String.raw`<picture><source media="(prefers-color-scheme: dark)" srcset="C:\shots\dark.png"><img src="C:\shots\light.png"></picture>`,
-      ].join("\n"),
-    ),
-  ) as Node;
+  const tree = unified().use(CHAT_MARKDOWN_REHYPE_PLUGINS).runSync(root as never) as Node;
 
-  expect(tags(tree)).toEqual(["picture", "img", "p", "picture", "img", "p", "picture", "img"]);
+  // Sanitizing drops <source>; each <img> keeps the theme sources it was given.
+  expect(tags(tree)).toEqual(["picture", "img", "picture", "img", "picture", "img"]);
   expect(images(tree).map((image) => image.properties)).toEqual([
     { src: "docs/light.webp", alt: "Studio", dataDarkSrc: "docs/dark.webp" },
     { src: "docs/dark.webp" },

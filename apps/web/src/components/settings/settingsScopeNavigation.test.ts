@@ -8,6 +8,7 @@ import {
 } from "@tanstack/react-router";
 import { describe, expect, it, vi } from "vite-plus/test";
 
+import { nodeRouterOptions } from "../../../test/nodeRouterOptions";
 import { resolveSettingsScope } from "./settingsScope";
 import { retainSettingsScope, validateSettingsRouteSearch } from "./settingsScopeNavigation";
 
@@ -82,6 +83,7 @@ function createSettingsRouter(initialEntry = "/settings/general") {
       legacyProject,
     ]),
     history: createMemoryHistory({ initialEntries: [initialEntry] }),
+    ...nodeRouterOptions,
   });
 }
 
@@ -225,8 +227,7 @@ describe("settings scope navigation", () => {
       to: "/projects/$projectKey",
       params: { projectKey: "legacy-project" },
     });
-    expect(router.state.redirect).not.toBeUndefined();
-    await router.navigate(router.state.redirect!.options);
+    // The router follows the redirect itself, so navigation settles on the target.
     expect(router.state.location.pathname).toBe("/settings/projects");
     expect(router.state.location.search).toEqual({ project: "legacy-project" });
   });
@@ -234,8 +235,7 @@ describe("settings scope navigation", () => {
   it("keeps scope through the settings index redirect", async () => {
     const router = createSettingsRouter();
     await router.navigate({ to: "/settings", search: { machine: "remote-server" } });
-    expect(router.state.redirect).not.toBeUndefined();
-    await router.navigate(router.state.redirect!.options);
+    // The router follows the redirect itself, so navigation settles on the target.
     expect(router.state.location.pathname).toBe("/settings/general");
     expect(router.state.location.search).toEqual({ machine: "remote-server" });
   });

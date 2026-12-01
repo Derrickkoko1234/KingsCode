@@ -25,6 +25,7 @@ it("initializes React refresh before a shared UI chunk runs in bundled dev", asy
 
   try {
     await NodeFSP.mkdir(NodePath.join(root, "src/lib"), { recursive: true });
+    await NodeFSP.mkdir(NodePath.join(root, "src/bridge"), { recursive: true });
     await NodeFSP.writeFile(NodePath.join(root, "package.json"), '{"type":"module"}');
     for (const file of [
       "index.html",
@@ -34,6 +35,12 @@ it("initializes React refresh before a shared UI chunk runs in bundled dev", asy
     ]) {
       await NodeFSP.copyFile(new URL(`../${file}`, import.meta.url), NodePath.join(root, file));
     }
+    // The real Tauri bridge pulls in the whole desktop runtime; this test only cares that the
+    // real bootstrap runs its startup chain after React refresh is ready.
+    await NodeFSP.writeFile(
+      NodePath.join(root, "src/bridge/installTauriDesktopBridge.ts"),
+      "export const installTauriDesktopBridge = () => Promise.resolve();",
+    );
     await NodeFSP.writeFile(
       NodePath.join(root, "src/shared.tsx"),
       "export function Shared() { return <div>ready</div>; }",

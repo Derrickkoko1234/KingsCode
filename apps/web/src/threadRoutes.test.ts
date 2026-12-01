@@ -12,6 +12,7 @@ import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
 import { linkedThreadRouteParams } from "./linkedThreadSurface";
 import { makeThreadProjectionFixture } from "./test-fixtures";
+import { nodeRouterOptions } from "../test/nodeRouterOptions";
 
 import {
   isThreadRoutePathname,
@@ -57,6 +58,7 @@ describe("threadRoutes", () => {
     const router = createRouter({
       routeTree: root.addChildren([thread, newThread]),
       history: createMemoryHistory({ initialEntries: ["/new"] }),
+      ...nodeRouterOptions,
     });
     await router.load();
     const ref = scopeThreadRef("local" as never, ThreadId.make("mcp:example"));

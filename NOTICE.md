@@ -11,6 +11,7 @@ The Rust daemon (`crates/*`), the Tauri desktop shell (`apps/desktop`), and the 
 Other bundled third-party code keeps its own license next to it, for example:
 
 - `apps/web/src/terminal/ghostty/fonts/LICENSE` (MIT, Ryan L McIntyre)
+- `native/libghostty-vt/LICENSE` (MIT, Mitchell Hashimoto and Ghostty contributors), the pinned upstream key-event header that the vendored terminal WebAssembly is checked against
 - `apps/web/src/components/files/office/LICENSE.opencode` (MIT, opencode)
 
 ## Trademarks and excluded assets

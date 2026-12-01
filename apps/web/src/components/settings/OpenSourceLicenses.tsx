@@ -286,20 +286,21 @@ function rustLicenseEntries(manifest: RustLicenseManifest): ReadonlyArray<ThirdP
   });
 }
 
-// Loaded on demand: the manifest is large and only needed when this page is open.
+// Loaded on demand: the manifest is large and only needed when this page is open. The dynamic
+// import lives outside the hook because React Compiler cannot compile `import()` expressions.
+function loadRustLicenseEntries(): Promise<ReadonlyArray<ThirdPartyLicenseEntry>> {
+  return import("../../generated/rust-licenses.json")
+    .then((module) => rustLicenseEntries(module.default as unknown as RustLicenseManifest))
+    .catch(() => []);
+}
+
 function useRustLicenseEntries(): ReadonlyArray<ThirdPartyLicenseEntry> | null {
   const [entries, setEntries] = useState<ReadonlyArray<ThirdPartyLicenseEntry> | null>(null);
   useEffect(() => {
     let cancelled = false;
-    import("../../generated/rust-licenses.json")
-      .then((module) => {
-        if (!cancelled) {
-          setEntries(rustLicenseEntries(module.default as unknown as RustLicenseManifest));
-        }
-      })
-      .catch(() => {
-        if (!cancelled) setEntries([]);
-      });
+    void loadRustLicenseEntries().then((loaded) => {
+      if (!cancelled) setEntries(loaded);
+    });
     return () => {
       cancelled = true;
     };

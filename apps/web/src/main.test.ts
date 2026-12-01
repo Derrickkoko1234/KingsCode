@@ -4,6 +4,9 @@ vi.mock("./appInit", () => ({ startAppServices: () => ({ load: async () => {} })
 vi.mock("./AppRoot", () => ({ AppRoot: () => null }));
 vi.mock("./i18n/runtime", () => ({ whenLocaleReady: async () => {} }));
 vi.mock("react-dom/client", () => ({ default: { createRoot: () => ({ render: () => {} }) } }));
+// Avoid running Tailwind v4 / font CSS transforms twice across `vi.resetModules()` in Node.
+vi.mock("./index.css", () => ({}));
+vi.mock("@fontsource-variable/inter", () => ({}));
 
 // Boots the entry in a fresh page that shares the tab's sessionStorage, as a reload does.
 async function bootThenFailLazyChunk(sessionStorage: Map<string, string>) {

@@ -8,6 +8,7 @@ import {
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { describe, expect, it } from "vite-plus/test";
 
+import { nodeRouterOptions } from "../../test/nodeRouterOptions";
 import { selectActiveRightPanelSurface, useRightPanelStore } from "../rightPanelStore";
 import {
   assistantCitationFromLocation,
@@ -33,6 +34,7 @@ function createCitationRouter(initialEntry = "/environment-one/thread-one") {
   return createRouter({
     routeTree: root.addChildren([thread]),
     history: createMemoryHistory({ initialEntries: [initialEntry] }),
+    ...nodeRouterOptions,
   });
 }
 

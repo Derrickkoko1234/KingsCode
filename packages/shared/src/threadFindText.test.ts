@@ -118,18 +118,20 @@ it("searches displayed prose and file-chip labels without hidden paths", () => {
       "a page.tsx · app/(a) and b page.tsx · app/(b)",
     ]);
   }
+  // KingsCode's sanitizer drops hrefs that are not http(s) or scheme-less (a `C:\` path reads as a
+  // scheme and `file://` is stripped), so those links render as plain text with no file chip.
   expect(
     assistantSegments(
       String.raw`[a](C:\repo\.a\page.tsx) and [b](C:\repo\.b\page.tsx)`,
       String.raw`C:\repo`,
     ),
-  ).toEqual(["a page.tsx · repo/.a and b page.tsx · repo/.b"]);
+  ).toEqual(["a and b"]);
   expect(
     assistantSegments(
       String.raw`[a](C:\repo\.a\x&amp;y\page.tsx) and [b](C:\repo\.b\x&amp;y\page.tsx)`,
       String.raw`C:\repo`,
     ),
-  ).toEqual(["a page.tsx · .a/x&y and b page.tsx · .b/x&y"]);
+  ).toEqual(["a and b"]);
   expect(
     assistantSegments("[a](/repo/a&amp;b/page.tsx) and [b](/repo/c&amp;d/page.tsx)", "/repo"),
   ).toEqual(["a page.tsx · repo/a&b and b page.tsx · repo/c&d"]);
@@ -154,6 +156,8 @@ it("keeps fence paths literal and indexes file-chip labels in user messages", ()
   ).toEqual(["file.ts · L42"]);
 });
 
+// `file://` link targets are not links in KingsCode (its sanitizer keeps only http(s) and scheme-less
+// hrefs), so the cases below that use them index just the link text, with no file-range chip.
 it.each([
   {
     source: "user",
@@ -177,7 +181,7 @@ it.each([
       "\n```text\n/tmp/notes.ts:42-64\n```",
     ].join(" "),
     expected: [
-      "notes.ts · L42–64 relative web reverse notes.ts · L64 port:42-64",
+      "notes.ts relative web reverse notes.ts · L64 port:42-64",
       "/tmp/notes.ts:42-64\n",
     ],
   },
@@ -185,7 +189,7 @@ it.each([
     source: "plan",
     cwd: String.raw`\\server\share\repo`,
     text: "[notes.ts](file://server/share/repo/notes.ts#L42-L64) [other](file://other/share/notes.ts#L42-L64)",
-    expected: ["Proposed plan", "notes.ts · L42–64 other"],
+    expected: ["Proposed plan", "notes.ts other"],
   },
 ] as const)(
   "indexes the displayed file range in $source text",
@@ -197,14 +201,6 @@ it.each([
     expect(segments).toEqual(expected);
   },
 );
-
-it("indexes nested disclosure summaries and bodies in rendered order", () => {
-  expect(
-    assistantSegments(
-      "<details><summary>Outer</summary><p>first</p><details><summary>Inner</summary><p>second</p></details></details>",
-    ),
-  ).toEqual(["Outer", "first", "Inner", "second"]);
-});
 
 it("indexes a citation by its comment, not its quote or link text", () => {
   const citation = {

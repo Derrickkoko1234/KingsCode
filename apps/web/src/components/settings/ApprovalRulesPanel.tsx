@@ -65,9 +65,10 @@ export function ApprovalRulesPanel({
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setLoading(false);
     }
+    // After the catch rather than in a `finally`, which React Compiler cannot compile. The catch
+    // never rethrows, so this still runs on every path.
+    setLoading(false);
   }, [daemonActive, projectId]);
 
   useEffect(() => {
@@ -90,13 +91,13 @@ export function ApprovalRulesPanel({
       setRules((prev) => (prev ? prev.filter((rule) => rule.id !== ruleId) : prev));
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setDeletingIds((prev) => {
-        const next = new Set(prev);
-        next.delete(ruleId);
-        return next;
-      });
     }
+    // After the catch rather than in a `finally`, which React Compiler cannot compile.
+    setDeletingIds((prev) => {
+      const next = new Set(prev);
+      next.delete(ruleId);
+      return next;
+    });
   }, []);
 
   if (!daemonActive) {

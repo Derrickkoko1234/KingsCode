@@ -75,6 +75,7 @@ interface GlobalSubscriptionEntry {
 export class KingsCodeDaemonClient {
   private readonly getBootstrap: () => DaemonBootstrap | null;
   private socket: WebSocket | null = null;
+  private connectingSocket: WebSocket | null = null;
   private connectPromise: Promise<void> | null = null;
   private connectionState: DaemonConnectionState = "disconnected";
   private readonly stateListeners = new Set<(state: DaemonConnectionState) => void>();
@@ -84,6 +85,8 @@ export class KingsCodeDaemonClient {
   private readonly topicListeners = new Map<string, Set<(payload: unknown) => void>>();
   private readonly ptyBinaryListeners = new Map<string, Set<(bytes: Uint8Array) => void>>();
   private readonly earlyPtyBuffers = new Map<string, Array<Uint8Array>>();
+  private inboundFrameCount = 0;
+  private connectionEpoch = 0;
   private reconnectAttempt = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private disposed = false;
@@ -94,6 +97,10 @@ export class KingsCodeDaemonClient {
 
   getState(): DaemonConnectionState {
     return this.connectionState;
+  }
+
+  getInboundFrameCount(): number {
+    return this.inboundFrameCount;
   }
 
   onConnectionStateChange(listener: (state: DaemonConnectionState) => void): () => void {
@@ -120,10 +127,45 @@ export class KingsCodeDaemonClient {
       throw new Error("KingsCode daemon bootstrap is unavailable");
     }
 
-    this.connectPromise = this.openAndAuthenticate(bootstrap).finally(() => {
-      this.connectPromise = null;
+    const promise = this.openAndAuthenticate(bootstrap).finally(() => {
+      if (this.connectPromise === promise) {
+        this.connectPromise = null;
+      }
     });
-    return this.connectPromise;
+    this.connectPromise = promise;
+    return promise;
+  }
+
+  /**
+   * Closes the active or in-flight WebSocket and rejects pending RPCs so the next
+   * `ensureConnected()` opens a fresh socket without losing active subscriptions.
+   */
+  resetConnection(reason = "KingsCode daemon connection reset"): void {
+    this.connectionEpoch += 1;
+    if (this.reconnectTimer !== null) {
+      globalThis.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    const sockets = new Set<WebSocket>();
+    if (this.socket) {
+      sockets.add(this.socket);
+    }
+    if (this.connectingSocket) {
+      sockets.add(this.connectingSocket);
+    }
+    this.socket = null;
+    this.connectingSocket = null;
+    this.connectPromise = null;
+    this.reconnectAttempt = 0;
+    this.setState("disconnected");
+    this.rejectAllPending(new Error(reason));
+    for (const ws of sockets) {
+      try {
+        ws.close();
+      } catch {
+        // Ignore close errors on already-closed or mock sockets.
+      }
+    }
   }
 
   async request<TResult>(method: string, params: unknown = {}): Promise<TResult> {
@@ -271,6 +313,7 @@ export class KingsCodeDaemonClient {
 
   dispose(): void {
     this.disposed = true;
+    this.connectionEpoch += 1;
     if (this.reconnectTimer !== null) {
       globalThis.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -284,8 +327,23 @@ export class KingsCodeDaemonClient {
     this.ptyBinaryListeners.clear();
     this.earlyPtyBuffers.clear();
     this.rejectAllPending(new Error("Daemon client disposed"));
-    this.socket?.close();
+    const sockets = new Set<WebSocket>();
+    if (this.socket) {
+      sockets.add(this.socket);
+    }
+    if (this.connectingSocket) {
+      sockets.add(this.connectingSocket);
+    }
     this.socket = null;
+    this.connectingSocket = null;
+    this.connectPromise = null;
+    for (const ws of sockets) {
+      try {
+        ws.close();
+      } catch {
+        // Ignore close errors on already-closed or mock sockets.
+      }
+    }
     this.setState("disconnected");
   }
 
@@ -301,14 +359,25 @@ export class KingsCodeDaemonClient {
 
   private openAndAuthenticate(bootstrap: DaemonBootstrap): Promise<void> {
     this.setState("connecting");
+    const epoch = this.connectionEpoch;
     return new Promise<void>((resolve, reject) => {
       let settled = false;
       const ws = new WebSocket(bootstrap.wsUrl);
+      this.connectingSocket = ws;
       ws.binaryType = "arraybuffer";
+      const clearConnecting = () => {
+        if (this.connectingSocket === ws) {
+          this.connectingSocket = null;
+        }
+      };
       const authTimeout = globalThis.setTimeout(() => {
         if (!settled) {
           settled = true;
+          clearConnecting();
           ws.close();
+          if (epoch === this.connectionEpoch && !this.disposed) {
+            this.setState("disconnected");
+          }
           reject(new Error("Timed out authenticating with KingsCode daemon"));
         }
       }, AUTH_TIMEOUT_MS);
@@ -318,17 +387,26 @@ export class KingsCodeDaemonClient {
           return;
         }
         settled = true;
+        clearConnecting();
         globalThis.clearTimeout(authTimeout);
-        this.setState("disconnected");
+        if (epoch === this.connectionEpoch && !this.disposed) {
+          this.setState("disconnected");
+        }
         reject(err);
       };
 
       ws.addEventListener("open", () => {
+        if (epoch !== this.connectionEpoch || this.disposed) {
+          failHandshake(new Error("KingsCode daemon connection reset"));
+          ws.close();
+          return;
+        }
         const authFrame: ClientFrame = { type: "auth", token: bootstrap.token };
         ws.send(JSON.stringify(authFrame));
       });
 
       ws.addEventListener("message", (event) => {
+        this.inboundFrameCount += 1;
         if (event.data instanceof ArrayBuffer) {
           const buf = new Uint8Array(event.data);
           if (buf.byteLength >= 2 && buf[0] === 1) {
@@ -364,7 +442,13 @@ export class KingsCodeDaemonClient {
 
         if (!settled) {
           if (frame.type === "auth_ok") {
+            if (epoch !== this.connectionEpoch || this.disposed) {
+              failHandshake(new Error("KingsCode daemon connection reset"));
+              ws.close();
+              return;
+            }
             settled = true;
+            clearConnecting();
             globalThis.clearTimeout(authTimeout);
             this.socket = ws;
             this.reconnectAttempt = 0;
@@ -391,6 +475,9 @@ export class KingsCodeDaemonClient {
       ws.addEventListener("close", () => {
         if (!settled) {
           failHandshake(new Error("WebSocket closed before daemon authentication completed"));
+          return;
+        }
+        if (epoch !== this.connectionEpoch) {
           return;
         }
         if (this.socket === ws) {
@@ -581,13 +668,16 @@ export class KingsCodeDaemonClient {
     if (this.disposed || this.reconnectTimer !== null) {
       return;
     }
+    const epoch = this.connectionEpoch;
     const delayMs = Math.min(INITIAL_RECONNECT_MS * 2 ** this.reconnectAttempt, MAX_RECONNECT_MS);
     this.reconnectAttempt += 1;
     this.reconnectTimer = globalThis.setTimeout(() => {
       this.reconnectTimer = null;
-      if (!this.disposed) {
+      if (!this.disposed && epoch === this.connectionEpoch) {
         void this.ensureConnected().catch(() => {
-          this.scheduleReconnect();
+          if (epoch === this.connectionEpoch) {
+            this.scheduleReconnect();
+          }
         });
       }
     }, delayMs);

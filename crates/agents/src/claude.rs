@@ -1214,7 +1214,11 @@ impl ClaudeActor {
                 reply,
             } => {
                 // Acknowledge only input the running turn actually received; on `false` the
-                // manager queues or starts it instead of losing it.
+                // manager queues or starts it instead of losing it. Discard if the caller
+                // already timed out and fell back to queueing.
+                if reply.is_closed() {
+                    return None;
+                }
                 let active_turn_id = match (&self.active_turn, &self.process) {
                     (Some(turn), Some(_)) => Some(turn.turn_id.clone()),
                     _ => None,
@@ -1225,6 +1229,9 @@ impl ClaudeActor {
                     return None;
                 };
                 let frame = user_frame(&text, &attachments).await;
+                if reply.is_closed() {
+                    return None;
+                }
                 if let Err(err) = self.send_user_frame(frame).await {
                     warn!(error = %err, "failed to send mid-turn input");
                     let _ = reply.send(false);

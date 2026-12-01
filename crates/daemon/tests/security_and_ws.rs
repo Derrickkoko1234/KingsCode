@@ -1203,3 +1203,136 @@ async fn pty_binary_websocket_frames_and_lifecycle_rpcs_work_end_to_end() {
 
     handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn ws_slow_rpc_does_not_block_concurrent_rpcs() {
+    let (_data_dir, proj_dir, handle) = start_test_daemon(5_000).await;
+    let bootstrap = handle.state().bootstrap();
+
+    for args in [
+        vec!["init", "-b", "main"],
+        vec!["config", "user.email", "dev@kingscode.local"],
+        vec!["config", "user.name", "KingsCode Dev"],
+    ] {
+        let out = ok_or_panic(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(proj_dir.path())
+                .args(&args)
+                .output(),
+            "git setup",
+        );
+        assert!(out.status.success());
+    }
+    ok_or_panic(
+        std::fs::write(proj_dir.path().join("README.md"), "# KingsCode\n"),
+        "write README",
+    );
+    let add_out = ok_or_panic(
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(proj_dir.path())
+            .args(["add", "."])
+            .output(),
+        "git add",
+    );
+    assert!(add_out.status.success());
+    let commit_out = ok_or_panic(
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(proj_dir.path())
+            .args(["commit", "-m", "init"])
+            .output(),
+        "git commit",
+    );
+    assert!(commit_out.status.success());
+
+    let mut ws = connect_ws_authenticated(&bootstrap.ws_url, &bootstrap.token).await;
+    let cwd = proj_dir.path().to_string_lossy().into_owned();
+
+    // Hold the per-repo write mutex so `git.create_ref` blocks waiting for it.
+    let repo_guard = handle.state().git_runner.lock_repo(proj_dir.path()).await;
+
+    let slow_req = ok_or_panic(
+        serde_json::to_string(&ClientFrame::Req {
+            id: "slow-create-ref".to_string(),
+            method: "git.create_ref".to_string(),
+            params: json!({
+                "cwd": cwd,
+                "refName": "feat/concurrent-check",
+                "switchRef": false,
+            }),
+        }),
+        "serialize slow req",
+    );
+    ok_or_panic(ws.send(WsMessage::Text(slow_req.into())).await, "send slow req");
+
+    let fast_req = ok_or_panic(
+        serde_json::to_string(&ClientFrame::Req {
+            id: "fast-system-info".to_string(),
+            method: "system.info".to_string(),
+            params: json!({}),
+        }),
+        "serialize fast req",
+    );
+    ok_or_panic(ws.send(WsMessage::Text(fast_req.into())).await, "send fast req");
+
+    let mut fast_done = false;
+    let fast_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    while tokio::time::Instant::now() < fast_deadline {
+        match tokio::time::timeout(std::time::Duration::from_secs(2), ws.next()).await {
+            Ok(Some(Ok(WsMessage::Text(txt)))) => {
+                let parsed: ServerFrame = ok_or_panic(serde_json::from_str(&txt), "parse frame");
+                if let ServerFrame::Res { id, ok, .. } = parsed {
+                    assert_eq!(id, "fast-system-info", "slow RPC must still be blocked");
+                    assert!(ok, "system.info should succeed");
+                    fast_done = true;
+                    break;
+                }
+            }
+            Ok(Some(Ok(_))) => continue,
+            Ok(Some(Err(err))) => panic!("ws read error: {err}"),
+            Ok(None) => panic!("ws closed unexpectedly"),
+            Err(_) => break,
+        }
+    }
+    assert!(
+        fast_done,
+        "system.info should complete promptly while git.create_ref is blocked"
+    );
+
+    drop(repo_guard);
+
+    let mut slow_ref_name: Option<String> = None;
+    let slow_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while tokio::time::Instant::now() < slow_deadline {
+        match tokio::time::timeout(std::time::Duration::from_secs(5), ws.next()).await {
+            Ok(Some(Ok(WsMessage::Text(txt)))) => {
+                let parsed: ServerFrame = ok_or_panic(serde_json::from_str(&txt), "parse frame");
+                if let ServerFrame::Res {
+                    id,
+                    ok,
+                    result,
+                    error,
+                } = parsed
+                    && id == "slow-create-ref"
+                {
+                    assert!(ok, "git.create_ref failed: {error:?}");
+                    slow_ref_name = result
+                        .as_ref()
+                        .and_then(|val| val.get("refName"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    break;
+                }
+            }
+            Ok(Some(Ok(_))) => continue,
+            Ok(Some(Err(err))) => panic!("ws read error: {err}"),
+            Ok(None) => panic!("ws closed unexpectedly"),
+            Err(_) => break,
+        }
+    }
+    assert_eq!(slow_ref_name.as_deref(), Some("feat/concurrent-check"));
+
+    handle.shutdown().await;
+}

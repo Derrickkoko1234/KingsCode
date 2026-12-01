@@ -32,6 +32,7 @@ import {
 import { tokenizeCliArgs } from "@t3tools/shared/cliArgs";
 import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
 import {
+  ConnectionTransientError,
   PrimaryConnectionTarget,
   type PreparedConnection,
 } from "@t3tools/client-runtime/connection";
@@ -39,9 +40,11 @@ import { RpcSessionFactory } from "@t3tools/client-runtime/rpc";
 import { presentThreadShell } from "@t3tools/client-runtime/state/models";
 import { deriveThreadStructureRuntime } from "@t3tools/client-runtime/state/thread-execution";
 import { asLaunchingThread, isThreadWorking } from "@t3tools/client-runtime/state/thread-inbox";
+import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -65,6 +68,7 @@ import type {
 import { resolveSidebarRowStatus } from "../components/Sidebar.logic";
 import { parsePrimaryBearerTokenOption } from "../connection/platform";
 import type {
+  DaemonConnectionState,
   GlobalThreadsCallbacks,
   KingsCodeDaemonClient,
   ThreadSubscriptionCallbacks,
@@ -7415,5 +7419,103 @@ describe("usage limits", () => {
     expect(continuationDispatchText({ text: "keep going", manualContinuationOfRunId: "r" })).toBe(
       "keep going",
     );
+  });
+
+  it("tracks live inboundFrames, fails closed on socket disconnect, and resets the daemon connection on close", async () => {
+    let frameCount = 4;
+    let resetCalls = 0;
+    const stateListeners = new Set<(state: DaemonConnectionState) => void>();
+    const mockClient = {
+      ensureConnected: async () => undefined,
+      getInboundFrameCount: () => frameCount,
+      resetConnection: () => {
+        resetCalls += 1;
+      },
+      onConnectionStateChange: (listener: (state: DaemonConnectionState) => void) => {
+        stateListeners.add(listener);
+        listener("connected");
+        return () => {
+          stateListeners.delete(listener);
+        };
+      },
+      request: async <T>(method: string): Promise<T> => {
+        if (method === "system.info") return sampleSystemInfo() as T;
+        if (method === "system.env_health") return sampleEnvHealth() as T;
+        if (method === "system.settings_get") {
+          return { settings: sampleAppSettings() } satisfies SystemSettingsGetResult as T;
+        }
+        if (method === "system.ui_settings_get") {
+          return { settings: null } satisfies SystemUiSettingsGetResult as T;
+        }
+        if (method === "system.keybindings_get") return { rules: [] } as T;
+        if (method === "agent.probe") {
+          return { probe: sampleClaudeProbe() } as T;
+        }
+        if (method === "agent.list_skills") {
+          return { agents: [] } as T;
+        }
+        throw new Error(`Unexpected mock RPC method: ${method}`);
+      },
+    } as unknown as KingsCodeDaemonClient;
+
+    const closedExit = await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const factory = yield* RpcSessionFactory;
+          const session = yield* factory.connect(preparedKingsCodeConnection());
+          expect(yield* session.inboundFrames).toBe(4);
+          frameCount = 9;
+          expect(yield* session.inboundFrames).toBe(9);
+
+          const closedFiber = yield* Effect.forkChild(Effect.exit(session.closed));
+          yield* Effect.yieldNow;
+          for (const listener of stateListeners) {
+            listener("disconnected");
+          }
+          return yield* Fiber.join(closedFiber);
+        }),
+      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+    );
+
+    expect(Exit.isFailure(closedExit)).toBe(true);
+    if (Exit.isFailure(closedExit)) {
+      expect(Cause.squash(closedExit.cause)).toBeInstanceOf(ConnectionTransientError);
+    }
+    expect(resetCalls).toBe(1);
+    expect(stateListeners.size).toBe(0);
+  });
+
+  it("resets the daemon connection when initial bootstrap RPCs fail", async () => {
+    let resetCalls = 0;
+    const mockClient = {
+      ensureConnected: async () => undefined,
+      resetConnection: () => {
+        resetCalls += 1;
+      },
+      onConnectionStateChange: (listener: (state: DaemonConnectionState) => void) => {
+        listener("connected");
+        return () => undefined;
+      },
+      request: async <T>(method: string): Promise<T> => {
+        if (method === "system.info") {
+          throw new Error("RPC 'system.info' timed out after 30000ms");
+        }
+        return {} as T;
+      },
+    } as unknown as KingsCodeDaemonClient;
+
+    const exit = await Effect.runPromise(
+      Effect.exit(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const factory = yield* RpcSessionFactory;
+            return yield* factory.connect(preparedKingsCodeConnection());
+          }),
+        ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+      ),
+    );
+
+    expect(Exit.isFailure(exit)).toBe(true);
+    expect(resetCalls).toBe(1);
   });
 });

@@ -52,6 +52,7 @@ use kingscode_protocol::{
     UserInputRespondParams, UserInputRespondResult, WorkspaceMode,
 };
 use kingscode_usage::{UsageDirectories, UsageError};
+use parking_lot::Mutex;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -219,26 +220,6 @@ fn response_frame(id: String, response: Result<Value, RpcError>) -> ServerFrame 
     }
 }
 
-/// RPCs that may wait on an agent process for many seconds. They run off the read
-/// loop so they cannot delay `turn.interrupt` or `approval.respond`.
-fn runs_in_background(method: &str) -> bool {
-    matches!(
-        method,
-        "agent.probe"
-            | "agent.login.start"
-            | "agent.logout"
-            | "agent.install.cancel"
-            | "agent.install.remove"
-            // Fetches the agent registry.
-            | "agent.install.latest"
-            | "agent.registry.search"
-            | "thread.generate_title"
-            | "thread.generate_branch_name"
-            // Writing a commit message or PR description and talking to GitHub can take a while.
-            | "git.run_stacked_action"
-    )
-}
-
 fn spawn_thread_forwarder(
     thread_id: String,
     mut live_rx: broadcast::Receiver<ThreadBroadcastItem>,
@@ -349,59 +330,325 @@ pub(crate) struct PtySubHandles {
     pub(crate) event_task: JoinHandle<()>,
 }
 
+#[derive(Default)]
+struct VersionedTask {
+    handle: Option<JoinHandle<()>>,
+    seq: u64,
+}
+
+impl VersionedTask {
+    fn set(
+        &mut self,
+        handle: JoinHandle<()>,
+        req_seq: u64,
+        closed: bool,
+    ) -> Option<JoinHandle<()>> {
+        if closed || req_seq < self.seq {
+            return Some(handle);
+        }
+        self.seq = req_seq;
+        self.handle.replace(handle)
+    }
+
+    fn remove(&mut self, req_seq: u64) -> Option<JoinHandle<()>> {
+        if req_seq < self.seq {
+            return None;
+        }
+        self.seq = req_seq;
+        self.handle.take()
+    }
+}
+
+#[derive(Default)]
+struct VersionedTaskMap {
+    tasks: HashMap<String, JoinHandle<()>>,
+    seqs: HashMap<String, u64>,
+}
+
+impl VersionedTaskMap {
+    fn set(
+        &mut self,
+        key: String,
+        handle: JoinHandle<()>,
+        req_seq: u64,
+        closed: bool,
+    ) -> Option<JoinHandle<()>> {
+        let latest = match self.seqs.get(&key) {
+            Some(&seq) => seq,
+            None => 0,
+        };
+        if closed || req_seq < latest {
+            return Some(handle);
+        }
+        self.seqs.insert(key.clone(), req_seq);
+        self.tasks.insert(key, handle)
+    }
+
+    fn remove(&mut self, key: &str, req_seq: u64) -> Option<JoinHandle<()>> {
+        let latest = match self.seqs.get(key) {
+            Some(&seq) => seq,
+            None => 0,
+        };
+        if req_seq < latest {
+            return None;
+        }
+        self.seqs.insert(key.to_string(), req_seq);
+        self.tasks.remove(key)
+    }
+}
+
+#[derive(Default)]
+struct SubscriptionState {
+    closed: bool,
+    threads: VersionedTaskMap,
+    global: VersionedTask,
+    git_tasks: HashMap<String, (String, JoinHandle<()>)>,
+    git_seqs: HashMap<String, u64>,
+    setups: VersionedTaskMap,
+    clone: VersionedTask,
+    pty_subs: HashMap<(String, u64), PtySubHandles>,
+    pty_metadata: VersionedTask,
+    local_servers: VersionedTask,
+}
+
+#[derive(Clone)]
 pub(crate) struct ConnectionSubscriptions {
-    pub(crate) thread_tasks: HashMap<String, JoinHandle<()>>,
-    pub(crate) global_task: Option<JoinHandle<()>>,
-    pub(crate) git_tasks: HashMap<String, (String, JoinHandle<()>)>,
-    pub(crate) setup_tasks: HashMap<String, JoinHandle<()>>,
-    pub(crate) clone_task: Option<JoinHandle<()>>,
-    pub(crate) pty_subs: HashMap<(String, u64), PtySubHandles>,
-    pub(crate) pty_metadata_task: Option<JoinHandle<()>>,
-    pub(crate) local_servers_task: Option<JoinHandle<()>>,
+    inner: Arc<Mutex<SubscriptionState>>,
 }
 
 impl ConnectionSubscriptions {
     pub(crate) fn new() -> Self {
         Self {
-            thread_tasks: HashMap::new(),
-            global_task: None,
-            git_tasks: HashMap::new(),
-            setup_tasks: HashMap::new(),
-            clone_task: None,
-            pty_subs: HashMap::new(),
-            pty_metadata_task: None,
-            local_servers_task: None,
+            inner: Arc::new(Mutex::new(SubscriptionState::default())),
         }
     }
 
-    fn clear_all(&mut self, state: &DaemonState) {
-        for (_, handle) in self.thread_tasks.drain() {
+    pub(crate) fn set_thread_task(&self, thread_id: String, handle: JoinHandle<()>, req_seq: u64) {
+        let abort_target = {
+            let mut guard = self.inner.lock();
+            let closed = guard.closed;
+            guard.threads.set(thread_id, handle, req_seq, closed)
+        };
+        if let Some(task) = abort_target {
+            task.abort();
+        }
+    }
+
+    pub(crate) fn remove_thread_task(&self, thread_id: &str, req_seq: u64) -> bool {
+        let removed = {
+            let mut guard = self.inner.lock();
+            guard.threads.remove(thread_id, req_seq)
+        };
+        match removed {
+            Some(handle) => {
+                handle.abort();
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub(crate) fn set_global_task(&self, handle: JoinHandle<()>, req_seq: u64) {
+        let abort_target = {
+            let mut guard = self.inner.lock();
+            let closed = guard.closed;
+            guard.global.set(handle, req_seq, closed)
+        };
+        if let Some(task) = abort_target {
+            task.abort();
+        }
+    }
+
+    pub(crate) fn set_git_task(
+        &self,
+        state: &DaemonState,
+        cwd: String,
+        watch_key: String,
+        handle: JoinHandle<()>,
+        req_seq: u64,
+    ) {
+        let cleanup = {
+            let mut guard = self.inner.lock();
+            let latest = match guard.git_seqs.get(&cwd) {
+                Some(&seq) => seq,
+                None => 0,
+            };
+            if guard.closed || req_seq < latest {
+                Some((watch_key, handle))
+            } else {
+                guard.git_seqs.insert(cwd.clone(), req_seq);
+                guard.git_tasks.insert(cwd, (watch_key, handle))
+            }
+        };
+        if let Some((old_key, old_handle)) = cleanup {
+            old_handle.abort();
+            state.workspace_watcher.unwatch(&old_key);
+        }
+    }
+
+    pub(crate) fn remove_git_task(&self, state: &DaemonState, cwd: &str, req_seq: u64) {
+        let removed = {
+            let mut guard = self.inner.lock();
+            let latest = match guard.git_seqs.get(cwd) {
+                Some(&seq) => seq,
+                None => 0,
+            };
+            if req_seq < latest {
+                None
+            } else {
+                guard.git_seqs.insert(cwd.to_string(), req_seq);
+                guard.git_tasks.remove(cwd)
+            }
+        };
+        if let Some((key, handle)) = removed {
+            handle.abort();
+            state.workspace_watcher.unwatch(&key);
+        }
+    }
+
+    pub(crate) fn set_setup_task(&self, thread_id: String, handle: JoinHandle<()>, req_seq: u64) {
+        let abort_target = {
+            let mut guard = self.inner.lock();
+            let closed = guard.closed;
+            guard.setups.set(thread_id, handle, req_seq, closed)
+        };
+        if let Some(task) = abort_target {
+            task.abort();
+        }
+    }
+
+    pub(crate) fn set_clone_task(&self, handle: JoinHandle<()>, req_seq: u64) {
+        let abort_target = {
+            let mut guard = self.inner.lock();
+            let closed = guard.closed;
+            guard.clone.set(handle, req_seq, closed)
+        };
+        if let Some(task) = abort_target {
+            task.abort();
+        }
+    }
+
+    pub(crate) fn insert_pty_sub(
+        &self,
+        state: &DaemonState,
+        pty_id: String,
+        sub_id: u64,
+        handles: PtySubHandles,
+    ) {
+        let cleanup = {
+            let mut guard = self.inner.lock();
+            if guard.closed {
+                Some(handles)
+            } else {
+                guard.pty_subs.insert((pty_id.clone(), sub_id), handles)
+            }
+        };
+        if let Some(sub) = cleanup {
+            sub.output_task.abort();
+            sub.event_task.abort();
+            state.pty_manager.detach(&pty_id, sub_id, sub.is_attached);
+        }
+    }
+
+    pub(crate) fn remove_pty_sub(&self, pty_id: &str, sub_id: u64) -> Option<PtySubHandles> {
+        let mut guard = self.inner.lock();
+        guard.pty_subs.remove(&(pty_id.to_string(), sub_id))
+    }
+
+    pub(crate) fn set_pty_metadata_task(&self, handle: JoinHandle<()>, req_seq: u64) {
+        let abort_target = {
+            let mut guard = self.inner.lock();
+            let closed = guard.closed;
+            guard.pty_metadata.set(handle, req_seq, closed)
+        };
+        if let Some(task) = abort_target {
+            task.abort();
+        }
+    }
+
+    pub(crate) fn remove_pty_metadata_task(&self, req_seq: u64) {
+        let removed = {
+            let mut guard = self.inner.lock();
+            guard.pty_metadata.remove(req_seq)
+        };
+        if let Some(task) = removed {
+            task.abort();
+        }
+    }
+
+    pub(crate) fn set_local_servers_task(&self, handle: JoinHandle<()>, req_seq: u64) {
+        let abort_target = {
+            let mut guard = self.inner.lock();
+            let closed = guard.closed;
+            guard.local_servers.set(handle, req_seq, closed)
+        };
+        if let Some(task) = abort_target {
+            task.abort();
+        }
+    }
+
+    pub(crate) fn remove_local_servers_task(&self, req_seq: u64) {
+        let removed = {
+            let mut guard = self.inner.lock();
+            guard.local_servers.remove(req_seq)
+        };
+        if let Some(task) = removed {
+            task.abort();
+        }
+    }
+
+    fn clear_all(&self, state: &DaemonState) {
+        let (
+            thread_tasks,
+            global_task,
+            git_tasks,
+            setup_tasks,
+            clone_task,
+            pty_subs,
+            pty_metadata_task,
+            local_servers_task,
+        ) = {
+            let mut guard = self.inner.lock();
+            guard.closed = true;
+            (
+                guard.threads.tasks.drain().collect::<Vec<_>>(),
+                guard.global.handle.take(),
+                guard.git_tasks.drain().collect::<Vec<_>>(),
+                guard.setups.tasks.drain().collect::<Vec<_>>(),
+                guard.clone.handle.take(),
+                guard.pty_subs.drain().collect::<Vec<_>>(),
+                guard.pty_metadata.handle.take(),
+                guard.local_servers.handle.take(),
+            )
+        };
+
+        for (_, handle) in thread_tasks {
             handle.abort();
         }
-        if let Some(handle) = self.global_task.take() {
+        if let Some(handle) = global_task {
             handle.abort();
         }
-        for (_, (watch_key, handle)) in self.git_tasks.drain() {
+        for (_, (watch_key, handle)) in git_tasks {
             handle.abort();
             state.workspace_watcher.unwatch(&watch_key);
         }
-        for (_, handle) in self.setup_tasks.drain() {
+        for (_, handle) in setup_tasks {
             handle.abort();
         }
-        if let Some(handle) = self.clone_task.take() {
+        if let Some(handle) = clone_task {
             handle.abort();
         }
-        for ((pty_id, subscriber_id), sub) in self.pty_subs.drain() {
+        for ((pty_id, subscriber_id), sub) in pty_subs {
             sub.output_task.abort();
             sub.event_task.abort();
             state
                 .pty_manager
                 .detach(&pty_id, subscriber_id, sub.is_attached);
         }
-        if let Some(handle) = self.pty_metadata_task.take() {
+        if let Some(handle) = pty_metadata_task {
             handle.abort();
         }
-        if let Some(handle) = self.local_servers_task.take() {
+        if let Some(handle) = local_servers_task {
             handle.abort();
         }
     }
@@ -475,7 +722,8 @@ async fn handle_ws_connection(socket: WebSocket, state: Arc<DaemonState>) {
         let _ = ws_sink.close().await;
     });
 
-    let mut subs = ConnectionSubscriptions::new();
+    let subs = ConnectionSubscriptions::new();
+    let mut next_req_seq: u64 = 0;
 
     while let Some(msg_res) = ws_stream.next().await {
         let msg = match msg_res {
@@ -497,51 +745,25 @@ async fn handle_ws_connection(socket: WebSocket, state: Arc<DaemonState>) {
                 };
                 match frame {
                     ClientFrame::Auth { .. } => {
-                        send_frame(
-                            &out_tx,
-                            ServerFrame::AuthErr {
-                                message: "Already authenticated".to_string(),
-                            },
-                        )
-                        .await;
+                        let _ = out_tx.try_send(WsOutbound::text(ServerFrame::AuthErr {
+                            message: "Already authenticated".to_string(),
+                        }));
                     }
                     ClientFrame::Req { id, method, params } => {
-                        if runs_in_background(&method) {
-                            let state = Arc::clone(&state);
-                            // Weak so a pending probe does not keep a closed socket open.
-                            let reply_tx = out_tx.downgrade();
-                            tokio::spawn(async move {
-                                let response = if method == "thread.generate_title" {
-                                    dispatch_thread_generate_title(&state, params).await
-                                } else if method == "thread.generate_branch_name" {
-                                    dispatch_thread_generate_branch_name(&state, params).await
-                                } else if method == "git.run_stacked_action" {
-                                    let Some(git_tx) = reply_tx.upgrade() else {
-                                        return;
-                                    };
-                                    // The stacked action subscribes to nothing, so it gets an
-                                    // empty subscription set of its own.
-                                    let mut no_subscriptions = ConnectionSubscriptions::new();
-                                    crate::git_rpc::dispatch_workspace_or_git_rpc(
-                                        &state,
-                                        &method,
-                                        params,
-                                        &git_tx,
-                                        &mut no_subscriptions,
-                                    )
-                                    .await
-                                } else {
-                                    dispatch_agent_rpc(&state, &method, params).await
-                                };
-                                if let Some(reply_tx) = reply_tx.upgrade() {
-                                    send_frame(&reply_tx, response_frame(id, response)).await;
-                                }
-                            });
-                            continue;
-                        }
-                        let response =
-                            dispatch_rpc(&state, &method, params, &out_tx, &mut subs).await;
-                        send_frame(&out_tx, response_frame(id, response)).await;
+                        next_req_seq = next_req_seq.saturating_add(1);
+                        let req_seq = next_req_seq;
+                        let state = Arc::clone(&state);
+                        let subs = subs.clone();
+                        // Weak so an in-flight RPC does not keep a closed socket's writer alive.
+                        let reply_tx = out_tx.downgrade();
+                        tokio::spawn(async move {
+                            let response =
+                                dispatch_rpc(&state, &method, params, &reply_tx, &subs, req_seq)
+                                    .await;
+                            if let Some(tx) = reply_tx.upgrade() {
+                                send_frame(&tx, response_frame(id, response)).await;
+                            }
+                        });
                     }
                 }
             }
@@ -565,8 +787,9 @@ pub(crate) async fn dispatch_rpc(
     state: &Arc<DaemonState>,
     method: &str,
     params: Value,
-    out_tx: &mpsc::Sender<WsOutbound>,
-    subs: &mut ConnectionSubscriptions,
+    reply_tx: &mpsc::WeakSender<WsOutbound>,
+    subs: &ConnectionSubscriptions,
+    req_seq: u64,
 ) -> Result<Value, RpcError> {
     if state.shutting_down.load(Ordering::SeqCst) {
         return Err(RpcError {
@@ -1235,9 +1458,7 @@ pub(crate) async fn dispatch_rpc(
                 Ok(d) => d,
                 Err(err) => return Err(map_core_error(err)),
             };
-            if let Some(handle) = subs.thread_tasks.remove(&parsed.thread_id) {
-                handle.abort();
-            }
+            subs.remove_thread_task(&parsed.thread_id, req_seq);
             let _ = state
                 .pty_manager
                 .close_for_thread(&parsed.thread_id, None)
@@ -1304,16 +1525,15 @@ pub(crate) async fn dispatch_rpc(
                 Ok(s) => s,
                 Err(err) => return Err(map_core_error(err)),
             };
-            if let Some(old_handle) = subs.thread_tasks.remove(&parsed.thread_id) {
-                old_handle.abort();
+            if let Some(tx) = reply_tx.upgrade() {
+                let handle = spawn_thread_forwarder(
+                    parsed.thread_id.clone(),
+                    sub.live_rx,
+                    sub.initial.last_replayed_seq,
+                    tx,
+                );
+                subs.set_thread_task(parsed.thread_id, handle, req_seq);
             }
-            let handle = spawn_thread_forwarder(
-                parsed.thread_id.clone(),
-                sub.live_rx,
-                sub.initial.last_replayed_seq,
-                out_tx.clone(),
-            );
-            subs.thread_tasks.insert(parsed.thread_id, handle);
             serialize_result(sub.initial)
         }
         "thread.unsubscribe" => {
@@ -1321,19 +1541,11 @@ pub(crate) async fn dispatch_rpc(
                 Ok(p) => p,
                 Err(e) => return Err(e),
             };
-            let unsubscribed = if let Some(handle) = subs.thread_tasks.remove(&parsed.thread_id) {
-                handle.abort();
-                true
-            } else {
-                false
-            };
+            let unsubscribed = subs.remove_thread_task(&parsed.thread_id, req_seq);
             serialize_result(ThreadUnsubscribeResult { unsubscribed })
         }
         "threads.subscribe" => {
             let rx = state.store.subscribe_global_threads();
-            if let Some(old_handle) = subs.global_task.take() {
-                old_handle.abort();
-            }
             let projects = match state.store.list_projects().await {
                 Ok(list) => list,
                 Err(err) => return Err(map_core_error(err)),
@@ -1350,7 +1562,10 @@ pub(crate) async fn dispatch_rpc(
                 Ok(n) => n,
                 Err(_) => u32::MAX,
             };
-            subs.global_task = Some(spawn_global_forwarder(rx, out_tx.clone()));
+            if let Some(tx) = reply_tx.upgrade() {
+                let handle = spawn_global_forwarder(rx, tx);
+                subs.set_global_task(handle, req_seq);
+            }
             serialize_result(ThreadsSubscribeResult {
                 projects,
                 threads,
@@ -1922,47 +2137,43 @@ pub(crate) async fn dispatch_rpc(
             })
         }
         "local_servers.subscribe" => {
-            if let Some(old_handle) = subs.local_servers_task.take() {
-                old_handle.abort();
-            }
             let snapshot = state.local_servers.poll_once(state).await;
-            let (mut sub, _) = state.local_servers.subscribe();
-            let tx_clone = out_tx.clone();
-            let handle = tokio::spawn(async move {
-                loop {
-                    match sub.rx.recv().await {
-                        Ok(update) => {
-                            if let Ok(payload) = serde_json::to_value(update)
-                                && tx_clone
-                                    .send(WsOutbound::text(ServerFrame::TopicEvent {
-                                        topic: "local_servers".to_string(),
-                                        payload,
-                                    }))
-                                    .await
-                                    .is_err()
-                            {
-                                break;
+            if let Some(tx_clone) = reply_tx.upgrade() {
+                let (mut sub, _) = state.local_servers.subscribe();
+                let handle = tokio::spawn(async move {
+                    loop {
+                        match sub.rx.recv().await {
+                            Ok(update) => {
+                                if let Ok(payload) = serde_json::to_value(update)
+                                    && tx_clone
+                                        .send(WsOutbound::text(ServerFrame::TopicEvent {
+                                            topic: "local_servers".to_string(),
+                                            payload,
+                                        }))
+                                        .await
+                                        .is_err()
+                                {
+                                    break;
+                                }
                             }
+                            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(broadcast::error::RecvError::Closed) => break,
                         }
-                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                        Err(broadcast::error::RecvError::Closed) => break,
                     }
-                }
-            });
-            subs.local_servers_task = Some(handle);
+                });
+                subs.set_local_servers_task(handle, req_seq);
+            }
             serialize_result(snapshot)
         }
         "local_servers.unsubscribe" => {
-            if let Some(handle) = subs.local_servers_task.take() {
-                handle.abort();
-            }
+            subs.remove_local_servers_task(req_seq);
             Ok(serde_json::json!({ "unsubscribed": true }))
         }
         "gh.run" | "thread.set_links" => {
             crate::pr_rpc::dispatch_pr_rpc(state, method, params).await
         }
         other if other.starts_with("pty.") => {
-            crate::pty_rpc::dispatch_pty_rpc(state, other, params, out_tx, subs).await
+            crate::pty_rpc::dispatch_pty_rpc(state, other, params, reply_tx, subs, req_seq).await
         }
         other
             if other == "thread.worktree_occupants"
@@ -1970,7 +2181,10 @@ pub(crate) async fn dispatch_rpc(
                 || other.starts_with("git.")
                 || other.starts_with("worktree.") =>
         {
-            crate::git_rpc::dispatch_workspace_or_git_rpc(state, other, params, out_tx, subs).await
+            crate::git_rpc::dispatch_workspace_or_git_rpc(
+                state, other, params, reply_tx, subs, req_seq,
+            )
+            .await
         }
         other => Err(unknown_method(other)),
     }

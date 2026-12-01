@@ -441,6 +441,7 @@ import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
@@ -5488,6 +5489,38 @@ export function createKingsCodeRpcSessionLayer(
             }),
         });
 
+        const closedDeferred = yield* Deferred.make<never, ConnectionTransientError>();
+        let sessionActive = true;
+        const unlistenConnectionState =
+          typeof daemonClient.onConnectionStateChange === "function"
+            ? daemonClient.onConnectionStateChange((nextState) => {
+                if (sessionActive && nextState === "disconnected") {
+                  Deferred.doneUnsafe(
+                    closedDeferred,
+                    Exit.fail(
+                      new ConnectionTransientError({
+                        reason: "transport",
+                        detail: "KingsCode daemon socket disconnected.",
+                        hop: "server",
+                        via: "direct",
+                      }),
+                    ),
+                  );
+                }
+              })
+            : () => undefined;
+        // Registered before bootstrap and subscription finalizers so LIFO teardown resets
+        // any wedged WebSocket after subscriptions clean up, and also resets on bootstrap failure.
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => {
+            sessionActive = false;
+            unlistenConnectionState();
+            if (typeof daemonClient.resetConnection === "function") {
+              daemonClient.resetConnection("KingsCode session closed");
+            }
+          }),
+        );
+
         let cachedInfo: SystemInfo;
         let cachedEnvHealth: EnvHealth;
         let cachedAppSettings: AppSettings;
@@ -5799,7 +5832,6 @@ export function createKingsCodeRpcSessionLayer(
           }),
         );
 
-        const closedDeferred = yield* Deferred.make<never, ConnectionTransientError>();
         const sessionScope = yield* Effect.scope;
 
         // "Open keybindings.json" edits the daemon's file in an editor; reading the keybindings
@@ -10271,7 +10303,11 @@ export function createKingsCodeRpcSessionLayer(
           subscribeServerConfig,
           ready: Effect.void,
           probe,
-          inboundFrames: Effect.sync(() => 1),
+          inboundFrames: Effect.sync(() =>
+            typeof daemonClient.getInboundFrameCount === "function"
+              ? daemonClient.getInboundFrameCount()
+              : 1,
+          ),
           closed: Deferred.await(closedDeferred),
         } satisfies RpcSession;
       }),

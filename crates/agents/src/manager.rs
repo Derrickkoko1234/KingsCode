@@ -44,6 +44,11 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a force stop waits for the session to record the interruption itself after its
 /// processes were killed, before recording it on the session's behalf.
 const FORCE_STOP_GRACE: Duration = Duration::from_secs(3);
+/// Maximum wait for a running session actor to accept mid-turn steering input before
+/// falling back to queueing and interrupting.
+const MID_TURN_INPUT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Maximum wait to enqueue an interrupt command onto a session actor's channel.
+const INTERRUPT_SEND_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Puts `vars` over `base`, later entries winning. A value of `~`, or one starting with
 /// `~/`, is expanded against `base`'s `HOME` because no shell does it for these processes.
@@ -1171,7 +1176,13 @@ impl AgentManager {
             && let Some(turn_id) = thread.latest_turn_id.clone()
         {
             match self
-                .steer_into_running_turn(thread_id, &turn_id, handle.tx, message)
+                .steer_into_running_turn(
+                    thread_id,
+                    &turn_id,
+                    handle.tx,
+                    message,
+                    MID_TURN_INPUT_TIMEOUT,
+                )
                 .await
             {
                 Ok(SteerAttempt::Delivered(result)) => return Ok(*result),
@@ -1205,6 +1216,7 @@ impl AgentManager {
         turn_id: &str,
         tx: mpsc::Sender<SessionCommand>,
         mut message: NewQueuedMessage,
+        timeout: Duration,
     ) -> Result<SteerAttempt, AgentError> {
         message.attachments = match self
             .resolve_attachments(thread_id, message.attachments)
@@ -1232,12 +1244,27 @@ impl AgentManager {
             user_message: Box::new(user_message),
             reply: reply_tx,
         };
-        if tx.send(command).await.is_err() {
-            return Ok(SteerAttempt::Rejected(message));
+        match tokio::time::timeout(timeout, tx.send(command)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => return Ok(SteerAttempt::Rejected(message)),
+            Err(_) => {
+                warn!(
+                    thread_id = %thread_id,
+                    "timed out queuing mid-turn steering input; falling back to interrupt"
+                );
+                return Ok(SteerAttempt::Rejected(message));
+            }
         }
-        match reply_rx.await {
-            Ok(true) => {}
-            Ok(false) | Err(_) => return Ok(SteerAttempt::Rejected(message)),
+        match tokio::time::timeout(timeout, reply_rx).await {
+            Ok(Ok(true)) => {}
+            Ok(Ok(false)) | Ok(Err(_)) => return Ok(SteerAttempt::Rejected(message)),
+            Err(_) => {
+                warn!(
+                    thread_id = %thread_id,
+                    "timed out waiting for mid-turn steering acknowledgement; falling back to interrupt"
+                );
+                return Ok(SteerAttempt::Rejected(message));
+            }
         }
         match self.store.get_turn(turn_id).await {
             Ok(turn) => Ok(SteerAttempt::Delivered(Box::new(TurnFollowUpResult {
@@ -1471,7 +1498,22 @@ impl AgentManager {
         let Some(handle) = handle_opt else {
             return Ok(false);
         };
-        Ok(handle.tx.send(SessionCommand::Interrupt).await.is_ok())
+        match tokio::time::timeout(
+            INTERRUPT_SEND_TIMEOUT,
+            handle.tx.send(SessionCommand::Interrupt),
+        )
+        .await
+        {
+            Ok(Ok(())) => Ok(true),
+            Ok(Err(_)) => Ok(false),
+            Err(_) => {
+                warn!(
+                    thread_id = %thread_id,
+                    "timed out sending interrupt command to stalled session actor"
+                );
+                Ok(false)
+            }
+        }
     }
 
     /// Force-stops `thread_id` for an agent that ignores Stop: removes its live session, kills
@@ -1864,10 +1906,15 @@ async fn kill_thread_agent_processes(store: &CoreStore, thread_id: &str) -> usiz
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::time::Duration;
 
+    use kingscode_core::queue::NewQueuedMessage;
+    use kingscode_core::{CoreDb, CoreStore};
+    use kingscode_env::EnvResolver;
     use kingscode_protocol::AcpAgentEnvVar;
+    use tokio::sync::mpsc;
 
-    use super::merge_agent_env;
+    use super::{AgentManager, SessionCommand, SteerAttempt, merge_agent_env};
 
     fn env_map(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
         pairs
@@ -1920,5 +1967,53 @@ mod tests {
     fn agent_env_leaves_tildes_alone_without_home() {
         let merged = merge_agent_env(BTreeMap::new(), &vars(&[("DIR", "~/data")]));
         assert_eq!(merged, env_map(&[("DIR", "~/data")]));
+    }
+
+    #[tokio::test]
+    async fn steer_into_running_turn_times_out_and_closes_reply_when_actor_stalls() {
+        let dir = match tempfile::tempdir() {
+            Ok(dir) => dir,
+            Err(err) => panic!("tempdir failed: {err}"),
+        };
+        let db = match CoreDb::open(dir.path()).await {
+            Ok(db) => db,
+            Err(err) => panic!("CoreDb::open failed: {err}"),
+        };
+        let store = CoreStore::new(db);
+        let env_resolver = EnvResolver::new(dir.path().to_path_buf(), Vec::new());
+        let manager = AgentManager::new(store, env_resolver, None);
+
+        let (tx, mut rx) = mpsc::channel::<SessionCommand>(4);
+        let message = NewQueuedMessage {
+            text: "steered follow-up".to_string(),
+            attachments: Vec::new(),
+            message_id: None,
+            model: None,
+            config_values: Vec::new(),
+            provider_text: None,
+            context_json: None,
+        };
+
+        let result = manager
+            .steer_into_running_turn("thread-1", "turn-1", tx, message, Duration::from_millis(50))
+            .await;
+        match result {
+            Ok(SteerAttempt::Rejected(returned)) => {
+                assert_eq!(returned.text, "steered follow-up");
+            }
+            Ok(SteerAttempt::Delivered(_)) => panic!("expected stalled actor steer to reject"),
+            Err(err) => panic!("unexpected error from steer_into_running_turn: {err}"),
+        }
+
+        match rx.try_recv() {
+            Ok(SessionCommand::MidTurnInput { reply, .. }) => {
+                assert!(
+                    reply.is_closed(),
+                    "timed-out steer must close reply channel so a slow actor discards it"
+                );
+            }
+            Ok(_) => panic!("expected MidTurnInput command in actor queue"),
+            Err(err) => panic!("expected queued MidTurnInput command: {err}"),
+        }
     }
 }

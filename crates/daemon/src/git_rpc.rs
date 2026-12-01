@@ -622,8 +622,9 @@ pub(crate) async fn dispatch_workspace_or_git_rpc(
     state: &Arc<DaemonState>,
     method: &str,
     params: Value,
-    out_tx: &mpsc::Sender<WsOutbound>,
-    subs: &mut ConnectionSubscriptions,
+    reply_tx: &mpsc::WeakSender<WsOutbound>,
+    subs: &ConnectionSubscriptions,
+    req_seq: u64,
 ) -> Result<Value, RpcError> {
     match method {
         "thread.worktree_occupants" => {
@@ -1504,56 +1505,58 @@ pub(crate) async fn dispatch_workspace_or_git_rpc(
                 }
             };
             if !watch_key.is_empty() {
-                if let Some((old_key, old_handle)) = subs.git_tasks.remove(&parsed.cwd) {
-                    old_handle.abort();
-                    state.workspace_watcher.unwatch(&old_key);
-                }
-                let mut rx = state.workspace_watcher.subscribe();
-                let st_clone = Arc::clone(state);
-                let client_cwd = parsed.cwd.clone();
-                let key_clone = watch_key.clone();
-                let tx_clone = out_tx.clone();
-                let handle = tokio::spawn(async move {
-                    loop {
-                        match rx.recv().await {
-                            Ok(changed_key) => {
-                                if changed_key != key_clone {
-                                    continue;
-                                }
-                                let env_now = st_clone.env_resolver.current_env();
-                                match diff::status(
-                                    &st_clone.git_runner,
-                                    Path::new(&client_cwd),
-                                    &env_now,
-                                )
-                                .await
-                                {
-                                    Ok(sum) => {
-                                        let dto = git_status_to_protocol(sum);
-                                        if let Ok(payload) = serde_json::to_value(dto)
-                                            && tx_clone
-                                                .send(WsOutbound::text(ServerFrame::TopicEvent {
-                                                    topic: format!("git:{client_cwd}"),
-                                                    payload,
-                                                }))
-                                                .await
-                                                .is_err()
-                                        {
-                                            break;
+                if let Some(tx_clone) = reply_tx.upgrade() {
+                    let mut rx = state.workspace_watcher.subscribe();
+                    let st_clone = Arc::clone(state);
+                    let client_cwd = parsed.cwd.clone();
+                    let key_clone = watch_key.clone();
+                    let handle = tokio::spawn(async move {
+                        loop {
+                            match rx.recv().await {
+                                Ok(changed_key) => {
+                                    if changed_key != key_clone {
+                                        continue;
+                                    }
+                                    let env_now = st_clone.env_resolver.current_env();
+                                    match diff::status(
+                                        &st_clone.git_runner,
+                                        Path::new(&client_cwd),
+                                        &env_now,
+                                    )
+                                    .await
+                                    {
+                                        Ok(sum) => {
+                                            let dto = git_status_to_protocol(sum);
+                                            if let Ok(payload) = serde_json::to_value(dto)
+                                                && tx_clone
+                                                    .send(WsOutbound::text(
+                                                        ServerFrame::TopicEvent {
+                                                            topic: format!("git:{client_cwd}"),
+                                                            payload,
+                                                        },
+                                                    ))
+                                                    .await
+                                                    .is_err()
+                                            {
+                                                break;
+                                            }
+                                        }
+                                        Err(err) => {
+                                            warn!(cwd = %client_cwd, error = %err, "failed refreshing watched git status");
                                         }
                                     }
-                                    Err(err) => {
-                                        warn!(cwd = %client_cwd, error = %err, "failed refreshing watched git status");
-                                    }
                                 }
+                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                    continue;
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                             }
-                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                         }
-                    }
-                });
-                subs.git_tasks
-                    .insert(parsed.cwd.clone(), (watch_key, handle));
+                    });
+                    subs.set_git_task(state, parsed.cwd.clone(), watch_key, handle, req_seq);
+                } else {
+                    state.workspace_watcher.unwatch(&watch_key);
+                }
             }
             let initial =
                 match diff::status(&state.git_runner, Path::new(&parsed.cwd), &env_map).await {
@@ -1567,10 +1570,7 @@ pub(crate) async fn dispatch_workspace_or_git_rpc(
                 Ok(p) => p,
                 Err(e) => return Err(e),
             };
-            if let Some((key, handle)) = subs.git_tasks.remove(&parsed.cwd) {
-                handle.abort();
-                state.workspace_watcher.unwatch(&key);
-            }
+            subs.remove_git_task(state, &parsed.cwd, req_seq);
             Ok(json!({ "unsubscribed": true }))
         }
         "worktree.setup_subscribe" => {
@@ -1578,42 +1578,42 @@ pub(crate) async fn dispatch_workspace_or_git_rpc(
                 Ok(p) => p,
                 Err(e) => return Err(e),
             };
-            if let Some(old_handle) = subs.setup_tasks.remove(&parsed.thread_id) {
-                old_handle.abort();
-            }
+            let rx_opt = reply_tx
+                .upgrade()
+                .map(|tx| (tx, state.setup_runner.subscribe()));
             let latest = state
                 .setup_runner
                 .latest_snapshot(&parsed.thread_id)
                 .map(setup_snapshot_to_protocol);
-            let mut rx = state.setup_runner.subscribe();
-            let tid = parsed.thread_id.clone();
-            let tx_clone = out_tx.clone();
-            let handle = tokio::spawn(async move {
-                loop {
-                    match rx.recv().await {
-                        Ok(snap) => {
-                            if snap.thread_id != tid {
-                                continue;
+            if let Some((tx_clone, mut rx)) = rx_opt {
+                let tid = parsed.thread_id.clone();
+                let handle = tokio::spawn(async move {
+                    loop {
+                        match rx.recv().await {
+                            Ok(snap) => {
+                                if snap.thread_id != tid {
+                                    continue;
+                                }
+                                let dto = setup_snapshot_to_protocol(snap);
+                                if let Ok(payload) = serde_json::to_value(dto)
+                                    && tx_clone
+                                        .send(WsOutbound::text(ServerFrame::TopicEvent {
+                                            topic: format!("worktree_setup:{tid}"),
+                                            payload,
+                                        }))
+                                        .await
+                                        .is_err()
+                                {
+                                    break;
+                                }
                             }
-                            let dto = setup_snapshot_to_protocol(snap);
-                            if let Ok(payload) = serde_json::to_value(dto)
-                                && tx_clone
-                                    .send(WsOutbound::text(ServerFrame::TopicEvent {
-                                        topic: format!("worktree_setup:{tid}"),
-                                        payload,
-                                    }))
-                                    .await
-                                    .is_err()
-                            {
-                                break;
-                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                         }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
-                }
-            });
-            subs.setup_tasks.insert(parsed.thread_id, handle);
+                });
+                subs.set_setup_task(parsed.thread_id, handle, req_seq);
+            }
             serialize_result(latest)
         }
         "worktree.setup_cancel" => {
@@ -1809,45 +1809,45 @@ pub(crate) async fn dispatch_workspace_or_git_rpc(
             })
         }
         "git.clone_subscribe" => {
-            if let Some(old_handle) = subs.clone_task.take() {
-                old_handle.abort();
-            }
-            let mut rx = state.clone_manager.subscribe();
+            let rx_opt = reply_tx
+                .upgrade()
+                .map(|tx| (tx, state.clone_manager.subscribe()));
             let initial: Vec<GitCloneJobSnapshot> = state
                 .clone_manager
                 .list_snapshots()
                 .into_iter()
                 .map(clone_snapshot_to_protocol)
                 .collect();
-            let tx_clone = out_tx.clone();
-            let handle = tokio::spawn(async move {
-                loop {
-                    match rx.recv().await {
-                        Ok(snapshots) => {
-                            let dto = GitCloneListResult {
-                                clones: snapshots
-                                    .into_iter()
-                                    .map(clone_snapshot_to_protocol)
-                                    .collect(),
-                            };
-                            if let Ok(payload) = serde_json::to_value(dto)
-                                && tx_clone
-                                    .send(WsOutbound::text(ServerFrame::TopicEvent {
-                                        topic: "git:clones".to_string(),
-                                        payload,
-                                    }))
-                                    .await
-                                    .is_err()
-                            {
-                                break;
+            if let Some((tx_clone, mut rx)) = rx_opt {
+                let handle = tokio::spawn(async move {
+                    loop {
+                        match rx.recv().await {
+                            Ok(snapshots) => {
+                                let dto = GitCloneListResult {
+                                    clones: snapshots
+                                        .into_iter()
+                                        .map(clone_snapshot_to_protocol)
+                                        .collect(),
+                                };
+                                if let Ok(payload) = serde_json::to_value(dto)
+                                    && tx_clone
+                                        .send(WsOutbound::text(ServerFrame::TopicEvent {
+                                            topic: "git:clones".to_string(),
+                                            payload,
+                                        }))
+                                        .await
+                                        .is_err()
+                                {
+                                    break;
+                                }
                             }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                         }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
-                }
-            });
-            subs.clone_task = Some(handle);
+                });
+                subs.set_clone_task(handle, req_seq);
+            }
             serialize_result(GitCloneListResult { clones: initial })
         }
         other => Err(RpcError {

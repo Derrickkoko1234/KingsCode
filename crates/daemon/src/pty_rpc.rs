@@ -230,9 +230,10 @@ fn lifecycle_to_protocol(ev: PtyLifecycleUpdate) -> PtyLifecycleEvent {
 }
 
 fn spawn_attach_forwarders(
+    state: &DaemonState,
     handle: PtyAttachHandle,
-    out_tx: &mpsc::Sender<WsOutbound>,
-    subs: &mut ConnectionSubscriptions,
+    reply_tx: &mpsc::WeakSender<WsOutbound>,
+    subs: &ConnectionSubscriptions,
 ) -> PtyAttachResult {
     let pty_id = handle.pty_id;
     let sub_id = handle.subscriber_id;
@@ -240,6 +241,14 @@ fn spawn_attach_forwarders(
     let mut output_rx = handle.output_rx;
     let mut event_rx = handle.event_rx;
     let snapshot = snapshot_to_protocol(handle.snapshot);
+
+    let Some(out_tx) = reply_tx.upgrade() else {
+        state.pty_manager.detach(&pty_id, sub_id, is_attached);
+        return PtyAttachResult {
+            snapshot,
+            subscriber_id: sub_id,
+        };
+    };
 
     let out_tx_bin = out_tx.clone();
     let bin_pty_id = pty_id.clone();
@@ -253,7 +262,7 @@ fn spawn_attach_forwarders(
         }
     });
 
-    let out_tx_ev = out_tx.clone();
+    let out_tx_ev = out_tx;
     let ev_topic = format!("pty_event:{pty_id}");
     let ev_handle: JoinHandle<()> = tokio::spawn(async move {
         loop {
@@ -278,8 +287,10 @@ fn spawn_attach_forwarders(
         }
     });
 
-    subs.pty_subs.insert(
-        (pty_id, sub_id),
+    subs.insert_pty_sub(
+        state,
+        pty_id,
+        sub_id,
         PtySubHandles {
             is_attached,
             output_task: out_handle,
@@ -298,8 +309,9 @@ pub(crate) async fn dispatch_pty_rpc(
     state: &Arc<DaemonState>,
     method: &str,
     params: Value,
-    out_tx: &mpsc::Sender<WsOutbound>,
-    subs: &mut ConnectionSubscriptions,
+    reply_tx: &mpsc::WeakSender<WsOutbound>,
+    subs: &ConnectionSubscriptions,
+    req_seq: u64,
 ) -> Result<Value, RpcError> {
     match method {
         "pty.open" => {
@@ -378,7 +390,7 @@ pub(crate) async fn dispatch_pty_rpc(
                 Ok(h) => h,
                 Err(err) => return Err(map_pty_error(err)),
             };
-            let result = spawn_attach_forwarders(handle, out_tx, subs);
+            let result = spawn_attach_forwarders(state, handle, reply_tx, subs);
             serialize_result(result)
         }
         "pty.observe" => {
@@ -397,7 +409,7 @@ pub(crate) async fn dispatch_pty_rpc(
                     Ok(h) => h,
                     Err(err) => return Err(map_pty_error(err)),
                 };
-            let result = spawn_attach_forwarders(handle, out_tx, subs);
+            let result = spawn_attach_forwarders(state, handle, reply_tx, subs);
             serialize_result(result)
         }
         "pty.detach" => {
@@ -405,10 +417,7 @@ pub(crate) async fn dispatch_pty_rpc(
                 Ok(p) => p,
                 Err(e) => return Err(e),
             };
-            if let Some(sub) = subs
-                .pty_subs
-                .remove(&(parsed.pty_id.clone(), parsed.subscriber_id))
-            {
+            if let Some(sub) = subs.remove_pty_sub(&parsed.pty_id, parsed.subscriber_id) {
                 sub.output_task.abort();
                 sub.event_task.abort();
                 state
@@ -502,55 +511,55 @@ pub(crate) async fn dispatch_pty_rpc(
             serialize_result(PtyListResult { terminals: list })
         }
         "pty.subscribe_metadata" => {
-            if let Some(old_handle) = subs.pty_metadata_task.take() {
-                old_handle.abort();
-            }
-            let mut rx = state.pty_manager.subscribe_metadata();
-            let tx_clone = out_tx.clone();
-            let handle = tokio::spawn(async move {
-                loop {
-                    match rx.recv().await {
-                        Ok(update) => {
-                            let ev = match update {
-                                PtyMetadataUpdate::Upsert(sum) => PtyMetadataEvent {
-                                    kind: "upsert".to_string(),
-                                    terminals: None,
-                                    terminal: Some(summary_to_protocol(sum)),
-                                    thread_id: None,
-                                    terminal_id: None,
-                                },
-                                PtyMetadataUpdate::Remove {
-                                    thread_id,
-                                    terminal_id,
-                                } => PtyMetadataEvent {
-                                    kind: "remove".to_string(),
-                                    terminals: None,
-                                    terminal: None,
-                                    thread_id: Some(thread_id),
-                                    terminal_id: Some(terminal_id),
-                                },
-                            };
-                            if let Ok(payload) = serde_json::to_value(ev)
-                                && tx_clone
-                                    .send(WsOutbound::text(ServerFrame::TopicEvent {
-                                        topic: "pty_metadata".to_string(),
-                                        payload,
-                                    }))
-                                    .await
-                                    .is_err()
-                            {
-                                break;
+            let rx_opt = reply_tx
+                .upgrade()
+                .map(|tx| (tx, state.pty_manager.subscribe_metadata()));
+            if let Some((tx_clone, mut rx)) = rx_opt {
+                let handle = tokio::spawn(async move {
+                    loop {
+                        match rx.recv().await {
+                            Ok(update) => {
+                                let ev = match update {
+                                    PtyMetadataUpdate::Upsert(sum) => PtyMetadataEvent {
+                                        kind: "upsert".to_string(),
+                                        terminals: None,
+                                        terminal: Some(summary_to_protocol(sum)),
+                                        thread_id: None,
+                                        terminal_id: None,
+                                    },
+                                    PtyMetadataUpdate::Remove {
+                                        thread_id,
+                                        terminal_id,
+                                    } => PtyMetadataEvent {
+                                        kind: "remove".to_string(),
+                                        terminals: None,
+                                        terminal: None,
+                                        thread_id: Some(thread_id),
+                                        terminal_id: Some(terminal_id),
+                                    },
+                                };
+                                if let Ok(payload) = serde_json::to_value(ev)
+                                    && tx_clone
+                                        .send(WsOutbound::text(ServerFrame::TopicEvent {
+                                            topic: "pty_metadata".to_string(),
+                                            payload,
+                                        }))
+                                        .await
+                                        .is_err()
+                                {
+                                    break;
+                                }
                             }
+                            Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                                warn!(skipped, "pty metadata subscriber lagged");
+                                continue;
+                            }
+                            Err(broadcast::error::RecvError::Closed) => break,
                         }
-                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                            warn!(skipped, "pty metadata subscriber lagged");
-                            continue;
-                        }
-                        Err(broadcast::error::RecvError::Closed) => break,
                     }
-                }
-            });
-            subs.pty_metadata_task = Some(handle);
+                });
+                subs.set_pty_metadata_task(handle, req_seq);
+            }
             let list: Vec<PtySummary> = state
                 .pty_manager
                 .list_summaries()
@@ -560,9 +569,7 @@ pub(crate) async fn dispatch_pty_rpc(
             serialize_result(PtyListResult { terminals: list })
         }
         "pty.unsubscribe_metadata" => {
-            if let Some(handle) = subs.pty_metadata_task.take() {
-                handle.abort();
-            }
+            subs.remove_pty_metadata_task(req_seq);
             Ok(json!({ "unsubscribed": true }))
         }
         other => Err(RpcError {

@@ -108,8 +108,9 @@ pub(super) fn specs() -> Vec<ToolSpec> {
 async fn rpc(state: &Arc<DaemonState>, method: &str, params: Value) -> Result<Value, String> {
     // These methods open no subscriptions, so the channel and bookkeeping stay unused.
     let (out_tx, _out_rx) = mpsc::channel(1);
-    let mut subs = ConnectionSubscriptions::new();
-    match ws::dispatch_rpc(state, method, params, &out_tx, &mut subs).await {
+    let subs = ConnectionSubscriptions::new();
+    let reply_tx = out_tx.downgrade();
+    match ws::dispatch_rpc(state, method, params, &reply_tx, &subs, 0).await {
         Ok(value) => Ok(value),
         Err(err) => Err(format!("{}: {}", err.code, err.message)),
     }

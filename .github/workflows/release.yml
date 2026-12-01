@@ -1,42 +1,153 @@
+# Builds and publishes a KingsCode release for macOS (Apple Silicon + Intel), Windows and Linux.
+#
+# Run it from the Actions tab ("Release" → "Run workflow") on `main`:
+#   - channel: beta   → vX.Y.Z-beta.N, a GitHub prerelease, served on the Beta update feed
+#   - channel: stable → vX.Y.Z, the "Latest" GitHub release, served on the Stable update feed
+# The version is worked out from existing tags (see scripts/release/lib.mjs); set `version` only
+# to start a new X.Y.Z. Everything happens on a draft release that is published only after every
+# platform built, so a failed build never leaves a half-finished release. See docs/releasing.md.
+
 name: Release
 
 on:
-  push:
-    tags:
-      - "v*"
   workflow_dispatch:
     inputs:
-      tag:
-        description: "Optional release tag name (defaults to branch/ref name)"
+      channel:
+        description: "Release channel"
+        type: choice
+        options:
+          - beta
+          - stable
+        default: beta
+      version:
+        description: "Optional X.Y.Z. Stable defaults to the latest beta's version; beta continues the current beta series (or the next patch after the latest stable)."
         required: false
         default: ""
 
 permissions:
   contents: write
 
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 env:
   SQLX_OFFLINE: "true"
+  CARGO_TERM_COLOR: always
+  GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+  GH_REPO: ${{ github.repository }}
+  KINGSCODE_UPDATE_ENDPOINT_STABLE: https://github.com/${{ github.repository }}/releases/latest/download/latest.json
+  KINGSCODE_UPDATE_ENDPOINT_BETA: https://github.com/${{ github.repository }}/releases/download/beta/latest.json
 
 jobs:
-  release:
+  prepare:
+    name: Plan release and write notes
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      tag: ${{ steps.plan.outputs.tag }}
+      previous_tag: ${{ steps.plan.outputs.previous_tag }}
+      prerelease: ${{ steps.plan.outputs.prerelease }}
+      sha: ${{ steps.sha.outputs.sha }}
+    steps:
+      - name: Require main
+        if: github.ref != 'refs/heads/main'
+        run: |
+          echo "::error::Releases are cut from main only (this run is on ${GITHUB_REF})."
+          exit 1
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Record commit
+        id: sha
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Plan version
+        id: plan
+        run: node scripts/release/release.mjs plan --channel "${{ inputs.channel }}" --version "${{ inputs.version }}"
+
+      - name: Install release script dependencies
+        run: npm ci --prefix scripts/release --no-audit --no-fund
+
+      - name: Write release notes
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          node scripts/release/notes.mjs \
+            --repo "$GH_REPO" \
+            --sha "${{ steps.sha.outputs.sha }}" \
+            --tag "${{ steps.plan.outputs.tag }}" \
+            --previous-tag "${{ steps.plan.outputs.previous_tag }}" \
+            --version "${{ steps.plan.outputs.version }}" \
+            --channel "${{ inputs.channel }}" \
+            --out "$RUNNER_TEMP/notes.md" \
+            --highlights-out "$RUNNER_TEMP/highlights.md"
+
+      - name: Create draft release
+        env:
+          TAG: ${{ steps.plan.outputs.tag }}
+          VERSION: ${{ steps.plan.outputs.version }}
+          PRERELEASE: ${{ steps.plan.outputs.prerelease }}
+          SHA: ${{ steps.sha.outputs.sha }}
+        run: |
+          # A draft left behind by an earlier failed run of the same version is replaced.
+          if [ "$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null)" = "true" ]; then
+            gh release delete "$TAG" --yes
+          fi
+          flags=(--draft --target "$SHA" --title "KingsCode $VERSION" --notes-file "$RUNNER_TEMP/notes.md")
+          if [ "$PRERELEASE" = "true" ]; then flags+=(--prerelease); fi
+          gh release create "$TAG" "${flags[@]}"
+
+      - name: Keep notes for publishing
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-notes
+          path: |
+            ${{ runner.temp }}/notes.md
+            ${{ runner.temp }}/highlights.md
+
+  build:
+    name: Build ${{ matrix.label }}
+    needs: prepare
     strategy:
       fail-fast: false
       matrix:
         include:
-          - platform: macos-latest
-            args: "--target universal-apple-darwin"
-          - platform: ubuntu-22.04
-            args: ""
-          - platform: windows-latest
-            args: ""
-
-    name: Build & Draft Release (${{ matrix.platform }})
-    runs-on: ${{ matrix.platform }}
-    timeout-minutes: 60
-
+          - label: macos-arm64
+            runner: macos-latest
+            rust_target: aarch64-apple-darwin
+            bundles: app,dmg
+          - label: macos-x64
+            runner: macos-latest
+            rust_target: x86_64-apple-darwin
+            bundles: app,dmg
+          - label: windows-x64
+            runner: windows-latest
+            rust_target: x86_64-pc-windows-msvc
+            bundles: nsis
+          - label: linux-x64
+            runner: ubuntu-22.04
+            rust_target: x86_64-unknown-linux-gnu
+            bundles: deb,rpm,appimage
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
     steps:
-      - name: Checkout repository
+      - name: Checkout release commit
         uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
@@ -50,109 +161,158 @@ jobs:
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+          targets: ${{ matrix.rust_target }}
 
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.rust_target }}
 
       - name: Install Linux Tauri system dependencies
-        if: matrix.platform == 'ubuntu-22.04'
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            libwebkit2gtk-4.1-dev \
-            libappindicator3-dev \
-            librsvg2-dev \
-            patchelf \
-            libssl-dev
+            build-essential curl wget file patchelf xdg-utils \
+            libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev \
+            libwebkit2gtk-4.1-dev
 
       - name: Install JS dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Prepare optional Tauri updater config override
-        id: updater-config
-        shell: bash
+      - name: Set release version
+        run: node scripts/release/release.mjs set-version "${{ needs.prepare.outputs.version }}"
+
+      - name: Expose signing secrets that are set
+        env:
+          SECRET_TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          SECRET_TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          SECRET_APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          SECRET_APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          SECRET_APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          SECRET_APPLE_ID: ${{ secrets.APPLE_ID }}
+          SECRET_APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          SECRET_APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          # The Tauri CLI treats a variable that is set but empty as configured (and fails), so
+          # only secrets that exist are exported.
+          for name in TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD \
+            APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY \
+            APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
+            secret_var="SECRET_${name}"
+            value="${!secret_var}"
+            if [ -n "$value" ]; then
+              delimiter="EOF_$(openssl rand -hex 8)"
+              { echo "${name}<<${delimiter}"; echo "$value"; echo "$delimiter"; } >> "$GITHUB_ENV"
+            fi
+          done
+
+      - name: Write release build config
         env:
           TAURI_UPDATER_PUBKEY: ${{ secrets.TAURI_UPDATER_PUBKEY }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          BASE_ARGS: ${{ matrix.args }}
-        run: |
-          ARGS="$BASE_ARGS"
-          if [ -n "${TAURI_UPDATER_PUBKEY:-}" ] && [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
-            OVERRIDE_PATH="$RUNNER_TEMP/tauri-updater.conf.json"
-            node -e '
-              const fs = require("node:fs");
-              const cfg = {
-                bundle: { createUpdaterArtifacts: true },
-                plugins: {
-                  updater: {
-                    pubkey: process.env.TAURI_UPDATER_PUBKEY,
-                    endpoints: [
-                      "https://github.com/Derrickkoko1234/KingsCode/releases/latest/download/latest.json",
-                    ],
-                  },
-                },
-              };
-              fs.writeFileSync(process.argv[1], JSON.stringify(cfg, null, 2));
-            ' "$OVERRIDE_PATH"
-            if [ -n "$ARGS" ]; then
-              ARGS="$ARGS --config $OVERRIDE_PATH"
-            else
-              ARGS="--config $OVERRIDE_PATH"
-            fi
-            echo "Updater public and signing keys configured; generated override at $OVERRIDE_PATH"
-          else
-            echo "::notice::TAURI_UPDATER_PUBKEY or TAURI_SIGNING_PRIVATE_KEY is not set; building without updater artifacts."
-          fi
-          echo "tauri_args=$ARGS" >> "$GITHUB_OUTPUT"
+        run: node scripts/release/release.mjs updater-config --out "$RUNNER_TEMP/release.conf.json"
 
-      - name: Build Tauri app and upload draft release assets
-        uses: tauri-apps/tauri-action@v0
+      - name: Build app
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           KINGSCODE_TELEMETRY_ENDPOINT: ${{ secrets.KINGSCODE_TELEMETRY_ENDPOINT }}
           KINGSCODE_POSTHOG_HOST: ${{ secrets.KINGSCODE_POSTHOG_HOST }}
           KINGSCODE_POSTHOG_API_KEY: ${{ secrets.KINGSCODE_POSTHOG_API_KEY }}
-        with:
-          projectPath: apps/desktop
-          tagName: ${{ inputs.tag || github.ref_name }}
-          releaseName: "KingsCode ${{ inputs.tag || github.ref_name }}"
-          releaseBody: "See the assets below to download and install this release."
-          releaseDraft: true
-          prerelease: false
-          includeUpdaterJson: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' && secrets.TAURI_UPDATER_PUBKEY != '' }}
-          args: ${{ steps.updater-config.outputs.tauri_args }}
-
-      - name: Check macOS .app bundle size
-        if: matrix.platform == 'macos-latest'
-        shell: bash
         run: |
-          APP_BUNDLE=""
-          for candidate in \
-            target/universal-apple-darwin/release/bundle/macos/*.app \
-            target/release/bundle/macos/*.app \
-            apps/desktop/src-tauri/target/universal-apple-darwin/release/bundle/macos/*.app \
-            apps/desktop/src-tauri/target/release/bundle/macos/*.app; do
-            if [ -d "$candidate" ]; then
-              APP_BUNDLE="$candidate"
-              break
+          pnpm tauri:build \
+            --target "${{ matrix.rust_target }}" \
+            --bundles "${{ matrix.bundles }}" \
+            --config "$RUNNER_TEMP/release.conf.json"
+
+      - name: Collect release assets
+        run: |
+          node scripts/release/release.mjs collect \
+            --label "${{ matrix.label }}" \
+            --version "${{ needs.prepare.outputs.version }}" \
+            --out release-out/assets \
+            --fragments release-out/fragments \
+            --base-url "https://github.com/$GH_REPO/releases/download/${{ needs.prepare.outputs.tag }}"
+
+      # Workspace-relative paths: $RUNNER_TEMP has backslashes on Windows, which break globs.
+      - name: Upload assets to the draft release
+        run: gh release upload "${{ needs.prepare.outputs.tag }}" release-out/assets/* --clobber
+
+      - name: Keep build fragment for publishing
+        uses: actions/upload-artifact@v4
+        with:
+          name: fragment-${{ matrix.label }}
+          path: release-out/fragments/${{ matrix.label }}.json
+
+  publish:
+    name: Publish release
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+      PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+      SHA: ${{ needs.prepare.outputs.sha }}
+    steps:
+      - name: Checkout release commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Download build fragments
+        uses: actions/download-artifact@v4
+        with:
+          pattern: fragment-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/fragments
+
+      - name: Download release notes
+        uses: actions/download-artifact@v4
+        with:
+          name: release-notes
+          path: ${{ runner.temp }}/notes
+
+      - name: Write update feed and checksums
+        run: |
+          node scripts/release/release.mjs finalize \
+            --version "$VERSION" \
+            --fragments "$RUNNER_TEMP/fragments" \
+            --notes-file "$RUNNER_TEMP/notes/highlights.md" \
+            --out "$RUNNER_TEMP/final"
+          gh release upload "$TAG" "$RUNNER_TEMP"/final/* --clobber
+
+      - name: Publish
+        run: |
+          if [ "$PRERELEASE" = "true" ]; then
+            gh release edit "$TAG" --draft=false --prerelease --latest=false
+          else
+            gh release edit "$TAG" --draft=false --latest
+          fi
+
+      - name: Update the Beta update feed
+        run: |
+          feed="$RUNNER_TEMP/final/latest.json"
+          if [ ! -f "$feed" ]; then
+            echo "::notice::No signed updater artifacts (updater secrets not set); update feeds unchanged."
+            exit 0
+          fi
+          # Beta users also get a stable release when it is newer than the current beta.
+          if [ "$PRERELEASE" != "true" ]; then
+            mkdir -p "$RUNNER_TEMP/current-beta"
+            gh release download beta --pattern latest.json --dir "$RUNNER_TEMP/current-beta" 2>/dev/null || true
+            newer=$(node scripts/release/release.mjs is-newer --version "$VERSION" --feed "$RUNNER_TEMP/current-beta/latest.json")
+            if [ "$newer" != "true" ]; then
+              echo "Beta feed already serves a newer build; leaving it."
+              exit 0
             fi
-          done
-          if [ -z "$APP_BUNDLE" ]; then
-            echo "::error::Could not locate macOS .app bundle to measure size."
-            exit 1
           fi
-          SIZE_KB=$(du -sk "$APP_BUNDLE" | awk '{print $1}')
-          SIZE_MB=$(awk "BEGIN {printf \"%.2f\", $SIZE_KB / 1024}")
-          echo "macOS bundle $APP_BUNDLE size: ${SIZE_KB} KB (${SIZE_MB} MB)"
-          if [ "$SIZE_KB" -gt 30720 ]; then
-            echo "::warning::macOS .app bundle size (${SIZE_MB} MB) exceeds 30 MB target (30720 KB)."
+          if ! gh release view beta >/dev/null 2>&1; then
+            gh release create beta --prerelease --latest=false --target "$SHA" \
+              --title "Beta update feed" \
+              --notes "Holds the update feed (latest.json) that KingsCode Beta builds check for updates. Not a download: get Beta builds from the newest v*-beta.* release."
           fi
+          gh release upload beta "$feed" --clobber

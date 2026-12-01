@@ -5,11 +5,11 @@ code, what each platform supports, and what you have to supply or click-test by 
 
 ## Update tracks (About → Update track, Check for Updates)
 
-The desktop app has two tracks, **Stable** (`latest`) and **Nightly** (`nightly`).
+The desktop app has two tracks, **Stable** (`stable`) and **Beta** (`beta`).
 
 - The saved track is stored in `<app config dir>/update-channel.json`
   (`~/Library/Application Support/com.kingscode.app/update-channel.json` on macOS):
-  `{ "channel": "latest" | "nightly", "minimumVersion": "x.y.z" | null }`.
+  `{ "channel": "stable" | "beta", "minimumVersion": "x.y.z" | null }`.
 - `setUpdateChannel(channel, minimumVersion?)` calls the `set_desktop_update_channel` command. It
   persists the track, drops any pending update from the old feed, and — when `minimumVersion` is
   given (a guarded track switch that reinstalls) — immediately re-checks the new track's feed so
@@ -18,44 +18,43 @@ The desktop app has two tracks, **Stable** (`latest`) and **Nightly** (`nightly`
   accepts a release at least as new as `minimumVersion` even if it sorts lower than the running
   version (tracks version independently); otherwise only a strictly newer release is offered.
   A build already on the selected track never downgrades.
-- A nightly build is recognised by a `nightly` pre-release tag in its version
-  (`0.2.0-nightly.20260101`).
+- A beta build is recognised by its version: `X.Y.Z-beta.N` (for example `0.2.0-beta.3`).
+  Anything else is Stable.
 - The **Update track** row appears in Tauri only when the updater is configured
   (`plugins.updater.pubkey` is set), the same condition that enables Check for Updates.
 
+### Feeds
+
+Both feeds are published automatically by `.github/workflows/release.yml` (see
+[`docs/releasing.md`](releasing.md)):
+
+| Track  | Feed URL                                                                                   | Baked in via                       |
+| ------ | ------------------------------------------------------------------------------------------ | ---------------------------------- |
+| Stable | `https://github.com/Derrickkoko1234/KingsCode/releases/latest/download/latest.json`        | `KINGSCODE_UPDATE_ENDPOINT_STABLE` |
+| Beta   | `https://github.com/Derrickkoko1234/KingsCode/releases/download/beta/latest.json`          | `KINGSCODE_UPDATE_ENDPOINT_BETA`   |
+
+GitHub's `/releases/latest` skips prereleases, so the Stable URL always serves the newest stable
+release. The Beta feed is a rolling `beta` release whose only asset is `latest.json`; every beta
+release overwrites it, and so does a stable release that is newer than the current beta (so Beta
+users get stable releases too).
+
+Resolution order for each track's feed, first one set wins: the run-time environment variable,
+the same variable at build time (`option_env!`), then — Stable only — `plugins.updater.endpoints`
+in `tauri.conf.json`. A track with no feed does not silently read the other one: Check for Updates
+reports "No update feed is configured for the … track" naming the variable to set. Endpoints must
+be `https` in release builds (a Tauri requirement).
+
 ### What you must provide
 
-The code ships no keys and no feed URLs. Without them the updater stays disabled
-(`status: "disabled"`) and the Update track row is hidden.
+The code ships no keys. Without them the updater stays disabled (`status: "disabled"`), the Update
+track row is hidden, and release builds are still produced, just without in-app updates.
 
 1. **Signing key pair** (once): `pnpm --dir apps/desktop exec tauri signer generate -w ~/.tauri/kingscode.key`.
    Keep the private key secret; the public key is what the app trusts.
-2. **Public key** in `tauri.conf.json` → `plugins.updater.pubkey`. The release workflow
-   (`.github/workflows/release.yml`) already writes this from the `TAURI_UPDATER_PUBKEY` secret
-   together with `bundle.createUpdaterArtifacts: true`. Add the matching `TAURI_SIGNING_PRIVATE_KEY`
-   (+ `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`) secrets so artifacts get signed.
-3. **One feed URL per track.** Each feed is a Tauri updater manifest (`latest.json`, as produced by
-   `tauri-action` with `includeUpdaterJson`). The URL may use the usual `{{target}}`, `{{arch}}`
-   and `{{current_version}}` placeholders. Resolution order, first one set wins:
-
-   | Track   | 1. run-time env var                | 2. build-time env var (`option_env!`) | 3. config fallback                   |
-   | ------- | ---------------------------------- | ------------------------------------- | ------------------------------------ |
-   | Stable  | `KINGSCODE_UPDATE_ENDPOINT_STABLE`  | `KINGSCODE_UPDATE_ENDPOINT_STABLE`    | `plugins.updater.endpoints` (stable only) |
-   | Nightly | `KINGSCODE_UPDATE_ENDPOINT_NIGHTLY` | `KINGSCODE_UPDATE_ENDPOINT_NIGHTLY`   | none                                 |
-
-   The release workflow's override config already sets
-   `https://github.com/Derrickkoko1234/KingsCode/releases/latest/download/latest.json` as the stable
-   endpoint, so Stable works with only the keys above. **Nightly needs you to publish a nightly
-   manifest and bake its URL in**, e.g. add to the `tauri-action` step's `env:` in `release.yml`:
-
-   ```yaml
-   KINGSCODE_UPDATE_ENDPOINT_NIGHTLY: https://github.com/<owner>/<repo>/releases/download/nightly/latest.json
-   ```
-
-   (and a workflow that builds with a `X.Y.Z-nightly.<date>` version and uploads to that release).
-   A track with no feed does not silently read the other one: Check for Updates reports
-   "No update feed is configured for the … track" naming the variable to set.
-4. Endpoints must be `https` in release builds (a Tauri requirement).
+2. **GitHub Actions secrets**: `TAURI_UPDATER_PUBKEY` (the public key),
+   `TAURI_SIGNING_PRIVATE_KEY` (the private key file's contents) and
+   `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`. The release workflow writes the public key and the Stable
+   feed into the build config and signs the updater artifacts.
 
 ## Notification click-to-open
 
@@ -139,5 +138,5 @@ Build a bundle (`pnpm tauri:build`) and run the `.app`; none of these can be exe
 3. **Paste as Plain Text**: copy rich text, focus the composer, Edit → Paste as Plain Text
    (Cmd+Alt+Shift+V): plain text lands in the composer.
 4. **Update track**: with the keys and feeds above in place, About → Update track → switch to
-   Nightly, confirm the track survives a restart (`update-channel.json`), and that Check for
-   Updates reads the nightly feed.
+   Beta, confirm the track survives a restart (`update-channel.json`), and that Check for
+   Updates reads the beta feed.

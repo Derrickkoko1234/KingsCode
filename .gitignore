@@ -24,3 +24,4 @@ CHECKLIST.md
 # Assets without a redistribution license (kept locally, never published; see NOTICE.md)
 apps/web/src/components/device/models/*.glb
 patches/@cursor__sdk@1.5.0.patch
+release-out/

@@ -515,6 +515,9 @@ fn now_iso8601_utc() -> String {
     format_unix_seconds_iso8601(secs)
 }
 
+/// Turns a feed's release notes into popover items. Release notes keep the full changelog in a
+/// collapsed `<details>` block after the highlights; only the highlights are shown in the app, so
+/// reading stops there, and headings / HTML lines are skipped.
 fn build_release_notes(version: &str, body: Option<&str>) -> Vec<DesktopUpdateReleaseNote> {
     let Some(raw_body) = body else {
         return Vec::new();
@@ -522,7 +525,8 @@ fn build_release_notes(version: &str, body: Option<&str>) -> Vec<DesktopUpdateRe
     let items: Vec<String> = raw_body
         .lines()
         .map(str::trim)
-        .filter(|line| !line.is_empty())
+        .take_while(|line| !line.starts_with("<details"))
+        .filter(|line| !line.is_empty() && !line.starts_with('#') && !line.starts_with('<'))
         .map(|line| {
             let trimmed = line.trim_start_matches(['-', '*', '•']).trim();
             if trimmed.is_empty() {
@@ -1510,5 +1514,19 @@ mod tests {
             }]
         );
         assert!(build_release_notes("0.2.0", None).is_empty());
+    }
+
+    #[test]
+    fn build_release_notes_keeps_only_highlights_before_the_full_changelog() {
+        let body = "## Highlights\n\n- **Faster startup.** Opens in half the time.\n\n<details>\n<summary>Full changelog</summary>\n\n* fix: something by @someone\n</details>\n";
+        let notes = build_release_notes("0.2.0", Some(body));
+        assert_eq!(
+            notes,
+            vec![DesktopUpdateReleaseNote {
+                version: "0.2.0".to_string(),
+                items: vec!["**Faster startup.** Opens in half the time.".to_string()],
+                total_items: 1,
+            }]
+        );
     }
 }

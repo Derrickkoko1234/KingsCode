@@ -71,9 +71,13 @@ pub struct UsageDirectories {
 impl UsageDirectories {
     /// Honors `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, and `XDG_DATA_HOME`, defaulting under `HOME`.
     pub fn from_env(env: &BTreeMap<String, String>) -> Self {
-        let home = match env.get("HOME").filter(|home| !home.trim().is_empty()) {
+        let home = match env
+            .get("HOME")
+            .or_else(|| env.get("USERPROFILE"))
+            .filter(|home| !home.trim().is_empty())
+        {
             Some(home) => PathBuf::from(home),
-            None => match std::env::var_os("HOME") {
+            None => match std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
                 Some(home) => PathBuf::from(home),
                 None => PathBuf::from("."),
             },

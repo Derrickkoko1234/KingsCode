@@ -105,14 +105,25 @@ fn canonical_root(cwd: &str) -> Result<PathBuf, GitError> {
     Ok(canonical)
 }
 
+/// `HOME`, or `USERPROFILE` on Windows where `HOME` is normally unset.
+fn home_dir_os() -> Option<std::ffi::OsString> {
+    std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+}
+
 pub fn expand_tilde(raw: &str) -> PathBuf {
     if raw == "~"
-        && let Some(home) = std::env::var_os("HOME")
+        && let Some(home) = home_dir_os()
     {
         return PathBuf::from(home);
     }
     if let Some(rest) = raw.strip_prefix("~/")
-        && let Some(home) = std::env::var_os("HOME")
+        && let Some(home) = home_dir_os()
+    {
+        return PathBuf::from(home).join(rest);
+    }
+    #[cfg(windows)]
+    if let Some(rest) = raw.strip_prefix("~\\")
+        && let Some(home) = home_dir_os()
     {
         return PathBuf::from(home).join(rest);
     }

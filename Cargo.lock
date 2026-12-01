@@ -2713,7 +2713,6 @@ version = "0.1.0"
 dependencies = [
  "kingscode-core",
  "kingscode-env",
- "libc",
  "nix 0.29.0",
  "parking_lot",
  "portable-pty",

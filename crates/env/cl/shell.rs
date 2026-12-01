@@ -34,18 +34,18 @@ pub fn resolve_login_shell() -> String {
         }
         if cfg!(target_os = "macos") {
             "/bin/zsh".to_string()
-        } else {
+        } else if Path::new("/bin/bash").is_file() {
             "/bin/bash".to_string()
+        } else {
+            "/bin/sh".to_string()
         }
     }
     #[cfg(not(unix))]
     {
-        if let Ok(comspec) = env::var("COMSPEC") {
-            if !comspec.trim().is_empty() {
-                return comspec;
-            }
+        match env::var("COMSPEC") {
+            Ok(comspec) if !comspec.trim().is_empty() => comspec,
+            _ => "cmd.exe".to_string(),
         }
-        "cmd.exe".to_string()
     }
 }
 
@@ -104,20 +104,37 @@ pub fn sanitize_env(
         env_map.remove(key);
     }
 
-    let home_dir = env_map
-        .get("HOME")
-        .cloned()
-        .or_else(|| env::var("HOME").ok());
+    // Windows spells it `Path` and keeps the home directory in `USERPROFILE`. Downstream lookups
+    // use the Unix names, so normalize them here.
+    #[cfg(windows)]
+    normalize_windows_env(&mut env_map);
+
+    let home_dir = match env_map.get("HOME").cloned() {
+        Some(home) => Some(home),
+        None => {
+            #[cfg(windows)]
+            {
+                env::var("HOME")
+                    .ok()
+                    .or_else(|| env::var("USERPROFILE").ok())
+            }
+            #[cfg(not(windows))]
+            {
+                env::var("HOME").ok()
+            }
+        }
+    };
 
     let mut path_entries: Vec<PathBuf> = match env_map.get("PATH") {
         Some(existing) => env::split_paths(existing).collect(),
         None => Vec::new(),
     };
 
-    let mut fallback_dirs: Vec<PathBuf> = vec![
-        PathBuf::from("/opt/homebrew/bin"),
-        PathBuf::from("/usr/local/bin"),
-    ];
+    let mut fallback_dirs: Vec<PathBuf> = Vec::new();
+    if !cfg!(windows) {
+        fallback_dirs.push(PathBuf::from("/opt/homebrew/bin"));
+        fallback_dirs.push(PathBuf::from("/usr/local/bin"));
+    }
     if let Some(home) = home_dir {
         let home_path = PathBuf::from(home);
         fallback_dirs.push(home_path.join(".local").join("bin"));
@@ -146,6 +163,7 @@ pub fn sanitize_env(
 
     let joined_os: OsString = match env::join_paths(&path_entries) {
         Ok(joined) => joined,
+        Err(_) if cfg!(windows) => OsString::new(),
         Err(_) => OsString::from("/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"),
     };
     env_map.insert("PATH".to_string(), joined_os.to_string_lossy().into_owned());
@@ -155,6 +173,25 @@ pub fn sanitize_env(
     }
 
     env_map
+}
+
+/// Renames the `Path` variable to `PATH` and mirrors `USERPROFILE` into `HOME` when unset.
+#[cfg(windows)]
+fn normalize_windows_env(env_map: &mut BTreeMap<String, String>) {
+    let path_key = env_map
+        .keys()
+        .find(|key| key.as_str() != "PATH" && key.eq_ignore_ascii_case("PATH"))
+        .cloned();
+    if let Some(key) = path_key
+        && let Some(value) = env_map.remove(&key)
+    {
+        env_map.insert("PATH".to_string(), value);
+    }
+    if !env_map.contains_key("HOME")
+        && let Some(profile) = env_map.get("USERPROFILE").cloned()
+    {
+        env_map.insert("HOME".to_string(), profile);
+    }
 }
 
 /// Checks whether a command is executable via absolute path or `PATH` lookup.
@@ -169,21 +206,46 @@ pub fn resolve_command_in_env(
 
     let direct = Path::new(trimmed);
     if trimmed.contains('/') || trimmed.contains('\\') {
-        if is_executable_file(direct) {
-            return Some(direct.to_path_buf());
-        }
-        return None;
+        return first_executable_candidate(direct, env_map);
     }
 
     let Some(path_val) = env_map.get("PATH") else {
         return None;
     };
     for dir in env::split_paths(path_val) {
-        let candidate = dir.join(trimmed);
-        if is_executable_file(&candidate) {
-            return Some(candidate);
+        if let Some(found) = first_executable_candidate(&dir.join(trimmed), env_map) {
+            return Some(found);
         }
     }
+    None
+}
+
+/// Returns `candidate` when it is an executable file. On Windows it also tries each `PATHEXT`
+/// extension (`git` -> `git.exe`, `npm` -> `npm.cmd`).
+fn first_executable_candidate(
+    candidate: &Path,
+    env_map: &BTreeMap<String, String>,
+) -> Option<PathBuf> {
+    if is_executable_file(candidate) {
+        return Some(candidate.to_path_buf());
+    }
+    #[cfg(windows)]
+    {
+        let pathext = match env_map.get("PATHEXT") {
+            Some(val) if !val.trim().is_empty() => val.as_str(),
+            _ => ".COM;.EXE;.BAT;.CMD",
+        };
+        for ext in pathext.split(';').filter(|ext| !ext.is_empty()) {
+            let mut with_ext = candidate.as_os_str().to_os_string();
+            with_ext.push(ext);
+            let with_ext = PathBuf::from(with_ext);
+            if is_executable_file(&with_ext) {
+                return Some(with_ext);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = env_map;
     None
 }
 
@@ -316,6 +378,12 @@ pub async fn capture_login_env(
     managed_bin_dir: &Path,
 ) -> (String, BTreeMap<String, String>) {
     let login_shell = resolve_login_shell();
+    // Windows has no login shell to ask: the GUI process already carries the user's environment
+    // (and `/usr/bin/env` does not exist), so use it directly.
+    if cfg!(windows) {
+        let current: BTreeMap<String, String> = env::vars().collect();
+        return (login_shell, sanitize_env(current, managed_bin_dir));
+    }
     let pass1_env = match run_shell_capture_with_timeout(
         &login_shell,
         &["-l", "-c", "/usr/bin/env -0"],
@@ -407,9 +475,21 @@ mod tests {
         let Some(path) = sanitized.get("PATH") else {
             panic!("expected PATH");
         };
-        assert!(path.contains("/opt/homebrew/bin"));
-        assert!(path.contains("/Users/test/.local/bin"));
-        assert!(path.ends_with(":/Users/test/.kingscode/bin"));
+        let entries: Vec<std::path::PathBuf> = std::env::split_paths(path).collect();
+        if !cfg!(windows) {
+            assert!(entries.contains(&std::path::PathBuf::from("/opt/homebrew/bin")));
+        }
+        assert!(
+            entries.contains(
+                &std::path::PathBuf::from("/Users/test")
+                    .join(".local")
+                    .join("bin")
+            )
+        );
+        assert_eq!(
+            entries.last(),
+            Some(&std::path::PathBuf::from("/Users/test/.kingscode/bin"))
+        );
         assert_eq!(
             sanitized.get("LANG").map(String::as_str),
             Some("en_US.UTF-8")

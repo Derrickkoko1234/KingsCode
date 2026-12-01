@@ -3,7 +3,9 @@
 //! rollback trash older than seven days.
 
 use std::path::Path;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+#[cfg(unix)]
+use std::time::Duration;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use sysinfo::{Pid, ProcessesToUpdate, System};
 use tracing::{info, warn};
@@ -73,6 +75,17 @@ pub async fn reconcile_on_startup(store: &CoreStore) -> Result<ReconcileReport, 
                     let _ = nix::sys::signal::killpg(pgid, nix::sys::signal::Signal::SIGTERM);
                     tokio::time::sleep(Duration::from_millis(200)).await;
                     let _ = nix::sys::signal::killpg(pgid, nix::sys::signal::Signal::SIGKILL);
+                    report.reaped_processes += 1;
+                }
+                #[cfg(windows)]
+                {
+                    let _ = tokio::process::Command::new("taskkill")
+                        .args(["/PID", &pid_u32.to_string(), "/T", "/F"])
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status()
+                        .await;
                     report.reaped_processes += 1;
                 }
             } else {

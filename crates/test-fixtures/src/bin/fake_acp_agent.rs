@@ -858,7 +858,24 @@ fn handle_prompt(
     send_result(req_id, json!({ "stopReason": "end_turn" }));
 }
 
+fn run_fake_login() -> ! {
+    println!("visit https://example.com/x");
+    let _ = io::stdout().flush();
+    let mut line = String::new();
+    let _ = io::stdin().read_line(&mut line);
+    let trimmed = line.trim();
+    println!("got {trimmed}");
+    let _ = io::stdout().flush();
+    if trimmed == "fail" {
+        std::process::exit(1);
+    }
+    std::process::exit(0);
+}
+
 fn main() {
+    if std::env::args().any(|arg| arg == "--fake-login") {
+        run_fake_login();
+    }
     let (tx, rx) = mpsc::channel::<Value>();
     thread::spawn(move || {
         let stdin = io::stdin();
@@ -954,8 +971,19 @@ fn main() {
                             "type": "terminal",
                             "args": ["--ignored"],
                             "_meta": { "terminal-auth": {
-                                "command": "/bin/sh",
-                                "args": ["-c", LOGIN_SCRIPT],
+                                "command": if cfg!(windows) {
+                                    match std::env::current_exe() {
+                                        Ok(path) => path.to_string_lossy().into_owned(),
+                                        Err(_) => "fake-acp-agent.exe".to_string(),
+                                    }
+                                } else {
+                                    "/bin/sh".to_string()
+                                },
+                                "args": if cfg!(windows) {
+                                    vec!["--fake-login", "--step"]
+                                } else {
+                                    vec!["-c", LOGIN_SCRIPT]
+                                },
                                 "label": "Fake Login"
                             } }
                         },

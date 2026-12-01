@@ -749,10 +749,15 @@ async fn probe_returns_models_account_and_sign_in_methods() {
         .iter()
         .map(|m| (m.id.as_str(), m.command.as_str(), m.args.len()))
         .collect();
+    let expected_login_cmd = if cfg!(windows) {
+        fake_bin.as_str()
+    } else {
+        "/bin/sh"
+    };
     assert_eq!(
         methods,
         [
-            ("fake-login", "/bin/sh", 2),
+            ("fake-login", expected_login_cmd, 2),
             ("fake-console-login", fake_bin.as_str(), 1),
         ]
     );

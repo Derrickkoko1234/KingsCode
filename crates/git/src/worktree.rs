@@ -26,6 +26,54 @@ const MAX_TAIL_LINES: usize = 20;
 const MAX_TAIL_LINE_CHARS: usize = 400;
 const MAX_ERROR_CHARS: usize = 1000;
 
+/// Shell that runs a worktree setup script on macOS and Linux: `zsh` on macOS, otherwise the
+/// user's `$SHELL` when it is POSIX-compatible, else `bash`, else `sh`.
+#[cfg(not(windows))]
+fn unix_setup_shell() -> String {
+    if cfg!(target_os = "macos") {
+        return "/bin/zsh".to_string();
+    }
+    if let Ok(shell) = std::env::var("SHELL") {
+        let name = Path::new(shell.trim())
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_string);
+        if let Some(name) = name
+            && matches!(name.as_str(), "bash" | "zsh" | "sh" | "dash" | "ksh")
+        {
+            return shell.trim().to_string();
+        }
+    }
+    if Path::new("/bin/bash").is_file() {
+        "/bin/bash".to_string()
+    } else {
+        "/bin/sh".to_string()
+    }
+}
+
+/// Builds the command that runs a setup script through the platform shell. Windows uses
+/// `%COMSPEC%` (`cmd.exe`) because it understands `&&` chains, which Windows PowerShell 5.1
+/// does not, and the script is passed verbatim so `cmd` sees its own quoting.
+fn setup_script_command(script: &str) -> Command {
+    #[cfg(windows)]
+    {
+        let comspec = match std::env::var("COMSPEC") {
+            Ok(val) if !val.trim().is_empty() => val,
+            _ => "cmd.exe".to_string(),
+        };
+        let mut cmd = Command::new(comspec);
+        cmd.args(["/d", "/s", "/c"]);
+        cmd.raw_arg(format!("\"{script}\""));
+        cmd
+    }
+    #[cfg(not(windows))]
+    {
+        let mut cmd = Command::new(unix_setup_shell());
+        cmd.arg("-lc").arg(script);
+        cmd
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreatedWorktree {
     pub path: String,
@@ -138,6 +186,17 @@ impl SetupScriptRunner {
             tokio::time::sleep(Duration::from_millis(200)).await;
             let _ = nix::sys::signal::killpg(pgid, nix::sys::signal::Signal::SIGKILL);
         }
+        // Windows has no process groups: `taskkill /T` ends the script and everything it started.
+        #[cfg(windows)]
+        if let Some(pid) = pgid_opt {
+            let _ = Command::new("taskkill")
+                .args(["/PID", &pid.to_string(), "/T", "/F"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await;
+        }
         true
     }
 
@@ -238,8 +297,7 @@ impl SetupScriptRunner {
                 },
             );
 
-            let mut cmd = Command::new("/bin/zsh");
-            cmd.arg("-lc").arg(&setup_script);
+            let mut cmd = setup_script_command(&setup_script);
             cmd.current_dir(&worktree_path);
             cmd.env_clear();
             for (k, v) in &env_map {

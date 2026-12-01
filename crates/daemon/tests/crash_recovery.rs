@@ -18,8 +18,8 @@ use kingscode_git::{
     worktree,
 };
 use kingscode_protocol::{
-    AppSettings, DurableEvent, ProjectAddParams, ProviderKind, ThreadCreateParams, ThreadStatus,
-    TurnStatus, WorkspaceMode,
+    AppSettings, ApprovalStatus, DurableEvent, ProjectAddParams, ProviderKind, ThreadCreateParams,
+    ThreadStatus, TurnStatus, WorkspaceMode,
 };
 use kingscode_pty::{PtyManager, PtySessionConfig};
 use kingscode_test_fixtures::{fake_acp_agent_bin_path, fake_claude_cli_bin_path};
@@ -59,6 +59,7 @@ fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
+#[cfg(unix)]
 fn is_pid_alive(pid: i64) -> bool {
     if pid <= 0 {
         return false;
@@ -74,34 +75,27 @@ fn is_pid_alive(pid: i64) -> bool {
     output.success()
 }
 
-fn query_tracked_processes(db_path: &Path) -> Vec<(i64, i64)> {
+#[cfg(windows)]
+fn is_pid_alive(pid: i64) -> bool {
+    if pid <= 0 {
+        return false;
+    }
     let output = ok_or_panic(
-        Command::new("sqlite3")
-            .arg(db_path)
-            .arg("SELECT leader_pid, pgid FROM processes;")
+        Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
             .output(),
-        "run sqlite3",
-    );
-    assert!(
-        output.status.success(),
-        "sqlite3 failed: {}",
-        String::from_utf8_lossy(&output.stderr)
+        "run tasklist",
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut rows = Vec::new();
-    for line in stdout.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Some((pid_str, pgid_str)) = trimmed.split_once('|') else {
-            panic!("unexpected sqlite3 row: {trimmed}");
-        };
-        let leader_pid = ok_or_panic(pid_str.parse::<i64>(), "parse leader_pid");
-        let pgid = ok_or_panic(pgid_str.parse::<i64>(), "parse pgid");
-        rows.push((leader_pid, pgid));
-    }
-    rows
+    let needle = format!(",\"{pid}\",");
+    stdout.lines().any(|line| line.contains(&needle))
+}
+
+async fn query_tracked_processes(store: &CoreStore) -> Vec<(i64, i64)> {
+    ok_or_panic(store.list_processes().await, "list_processes")
+        .into_iter()
+        .map(|row| (row.leader_pid, row.pgid))
+        .collect()
 }
 
 #[tokio::test]
@@ -125,7 +119,7 @@ async fn three_parallel_worktrees_crash_recovery_reaps_orphans_and_preserves_sta
     // Run the pre-crash workload on an isolated Tokio runtime and terminate it via
     // `shutdown_background()` while `AgentManager` / `PtyManager` are still alive so
     // session actors never run graceful `shutdown()` (simulating an abrupt SIGKILL).
-    let (mut sleep_child, sleep_pid_i64, thread_ids, worktree_paths, queued_tid) = ok_or_panic(
+    let (mut sleep_child, sleep_pid_i64, thread_ids, worktree_paths, queued_tid, approval_id) = ok_or_panic(
         tokio::task::spawn_blocking(move || {
             let crash_rt = ok_or_panic(
                 tokio::runtime::Builder::new_multi_thread()
@@ -143,6 +137,7 @@ async fn three_parallel_worktrees_crash_recovery_reaps_orphans_and_preserves_sta
                 thread_ids,
                 worktree_paths,
                 queued_tid,
+                approval_id,
             ) = crash_rt.block_on(async move {
                 let db = ok_or_panic(CoreDb::open(&data_path).await, "CoreDb::open");
                 let store = CoreStore::new(db.clone());
@@ -303,14 +298,16 @@ async fn three_parallel_worktrees_crash_recovery_reaps_orphans_and_preserves_sta
                 // Wait until the Claude thread reaches WaitingApproval and all 6 processes are tracked.
                 let approval_tid = some_or_panic(thread_ids.get(2), "third thread_id").clone();
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-                loop {
+                let approval_id = loop {
                     let approvals = ok_or_panic(
                         store.list_pending_approvals(Some(&approval_tid)).await,
                         "list_pending_approvals",
                     );
-                    let tracked = query_tracked_processes(db.db_path());
-                    if !approvals.is_empty() && tracked.len() >= 6 {
-                        break;
+                    let tracked = query_tracked_processes(&store).await;
+                    if let Some(first) = approvals.first()
+                        && tracked.len() >= 6
+                    {
+                        break first.id.clone();
                     }
                     assert!(
                         tokio::time::Instant::now() < deadline,
@@ -319,10 +316,10 @@ async fn three_parallel_worktrees_crash_recovery_reaps_orphans_and_preserves_sta
                         tracked.len()
                     );
                     tokio::time::sleep(Duration::from_millis(25)).await;
-                }
+                };
 
                 // Verify >= 3 active tracked processes exist in SQLite and are alive in the OS.
-                let tracked_before = query_tracked_processes(db.db_path());
+                let tracked_before = query_tracked_processes(&store).await;
                 assert!(
                     tracked_before.len() >= 3,
                     "expected >= 3 tracked processes, got {tracked_before:?}"
@@ -340,9 +337,19 @@ async fn three_parallel_worktrees_crash_recovery_reaps_orphans_and_preserves_sta
                 // so even if dropping runtime futures reaps Tokio `kill_on_drop` children, we prove
                 // `reconcile_on_startup` genuinely kills surviving OS process groups matching
                 // `(leader_pid, leader_start_time)`.
-                let mut sleep_cmd = Command::new("sh");
+                #[cfg(unix)]
+                let mut sleep_cmd = {
+                    let mut cmd = Command::new("sh");
+                    cmd.args(["-c", "sleep 60"]);
+                    cmd
+                };
+                #[cfg(windows)]
+                let mut sleep_cmd = {
+                    let mut cmd = Command::new("powershell");
+                    cmd.args(["-NoProfile", "-Command", "Start-Sleep -Seconds 60"]);
+                    cmd
+                };
                 sleep_cmd
-                    .args(["-c", "sleep 60"])
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null());
@@ -380,6 +387,7 @@ async fn three_parallel_worktrees_crash_recovery_reaps_orphans_and_preserves_sta
                     thread_ids,
                     worktree_paths,
                     queued_tid,
+                    approval_id,
                 )
             });
 
@@ -396,6 +404,7 @@ async fn three_parallel_worktrees_crash_recovery_reaps_orphans_and_preserves_sta
                 thread_ids,
                 worktree_paths,
                 queued_tid,
+                approval_id,
             )
         })
         .await,
@@ -449,7 +458,7 @@ async fn three_parallel_worktrees_crash_recovery_reaps_orphans_and_preserves_sta
     );
 
     // All tracked processes rows are cleared after reconciliation.
-    assert!(query_tracked_processes(fresh_db.db_path()).is_empty());
+    assert!(query_tracked_processes(&fresh_store).await.is_empty());
 
     // All 3 threads are reset to Idle, all turns are Interrupted, pending approvals are Expired.
     for thread_id in &thread_ids {
@@ -465,21 +474,11 @@ async fn three_parallel_worktrees_crash_recovery_reaps_orphans_and_preserves_sta
         "list_pending_approvals",
     );
     assert!(pending_after.is_empty());
-    let expired_row = ok_or_panic(
-        Command::new("sqlite3")
-            .arg(fresh_db.db_path())
-            .arg("SELECT COUNT(*) FROM pending_approvals WHERE status = 'expired';")
-            .output(),
-        "query expired approvals",
+    let expired_approval = ok_or_panic(
+        fresh_store.get_approval(&approval_id).await,
+        "get expired approval",
     );
-    let expired_count = String::from_utf8_lossy(&expired_row.stdout)
-        .trim()
-        .parse::<i64>()
-        .ok();
-    assert!(
-        expired_count.is_some_and(|n| n >= 1),
-        "expected expired approval row, got {expired_count:?}"
-    );
+    assert_eq!(expired_approval.status, ApprovalStatus::Expired);
 
     // Queued message is preserved and NOT auto-drained on boot.
     let queued = ok_or_panic(
@@ -700,23 +699,17 @@ async fn stress_10k_line_diff_and_50k_line_blob_spill() {
     );
 
     // Stored `thread_events.payload_json` stays compact (< 16 KiB).
-    let stored_json_len = ok_or_panic(
-        Command::new("sqlite3")
-            .arg(db.db_path())
-            .arg(format!(
-                "SELECT length(payload_json) FROM thread_events WHERE thread_id = '{}' AND seq = {};",
-                thread.id, event_record.seq
-            ))
-            .output(),
-        "query payload_json length",
+    let history = ok_or_panic(
+        store
+            .read_thread_history_page(&thread.id, i64::MAX, None)
+            .await,
+        "read_thread_history_page",
     );
-    let payload_bytes = some_or_panic(
-        String::from_utf8_lossy(&stored_json_len.stdout)
-            .trim()
-            .parse::<usize>()
-            .ok(),
-        "parse payload_json length",
+    let stored_record = some_or_panic(
+        history.events.iter().find(|rec| rec.seq == event_record.seq),
+        "persisted spilled event record",
     );
+    let payload_bytes = ok_or_panic(serde_json::to_string(&stored_record.event), "serialize event").len();
     assert!(
         payload_bytes < 16 * 1024,
         "expected compact payload_json (<16 KiB), got {payload_bytes}"

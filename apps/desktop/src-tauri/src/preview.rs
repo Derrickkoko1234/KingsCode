@@ -1268,6 +1268,7 @@ pub fn preview_clear_browsing_data(
 
     #[cfg(not(target_os = "macos"))]
     {
+        let _ = kind;
         let labels: Vec<String> = {
             let guard = manager.tabs.lock();
             guard

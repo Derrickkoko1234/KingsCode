@@ -245,10 +245,42 @@ fn sanitize_env_key(key: &str) -> bool {
     chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+/// Picks the shell for an interactive terminal. `$SHELL` wins on Unix; the fallback is `zsh` on
+/// macOS and `bash` (then `sh`) elsewhere.
+#[cfg(not(windows))]
 fn default_shell() -> String {
     match std::env::var("SHELL") {
+        Ok(val) if !val.trim().is_empty() => return val,
+        _ => {}
+    }
+    if cfg!(target_os = "macos") {
+        return "/bin/zsh".to_string();
+    }
+    if Path::new("/bin/bash").is_file() {
+        "/bin/bash".to_string()
+    } else {
+        "/bin/sh".to_string()
+    }
+}
+
+/// Picks the shell for an interactive terminal on Windows: Windows PowerShell when it is
+/// installed, otherwise `%COMSPEC%` (`cmd.exe`). `$SHELL` is ignored because a POSIX path in it
+/// cannot be launched natively.
+#[cfg(windows)]
+fn default_shell() -> String {
+    if let Some(root) = std::env::var_os("SystemRoot") {
+        let powershell = Path::new(&root)
+            .join("System32")
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe");
+        if powershell.is_file() {
+            return powershell.to_string_lossy().into_owned();
+        }
+    }
+    match std::env::var("COMSPEC") {
         Ok(val) if !val.trim().is_empty() => val,
-        _ => "/bin/zsh".to_string(),
+        _ => "cmd.exe".to_string(),
     }
 }
 
@@ -344,6 +376,9 @@ fn kill_session_process_group(pgid: Option<i32>, child: Option<&mut Box<dyn Chil
         }
         let _ = nix::sys::signal::killpg(target, nix::sys::signal::Signal::SIGKILL);
     }
+
+    #[cfg(not(unix))]
+    let _ = pgid;
 
     if let Some(ch) = child {
         let _ = ch.kill();

@@ -29,6 +29,29 @@ const ALLOWED_INHERITED_ENV_KEYS: &[&str] = &[
     "SSH_AUTH_SOCK",
     "GIT_CONFIG_GLOBAL",
     "GIT_CONFIG_SYSTEM",
+    // Git for Windows needs these to find its config, temp files, and to use sockets/DNS.
+    #[cfg(windows)]
+    "SystemRoot",
+    #[cfg(windows)]
+    "USERPROFILE",
+    #[cfg(windows)]
+    "APPDATA",
+    #[cfg(windows)]
+    "LOCALAPPDATA",
+    #[cfg(windows)]
+    "TEMP",
+    #[cfg(windows)]
+    "TMP",
+    #[cfg(windows)]
+    "HOMEDRIVE",
+    #[cfg(windows)]
+    "HOMEPATH",
+    #[cfg(windows)]
+    "ProgramData",
+    #[cfg(windows)]
+    "PATHEXT",
+    #[cfg(windows)]
+    "ComSpec",
 ];
 
 #[derive(Debug, Clone)]

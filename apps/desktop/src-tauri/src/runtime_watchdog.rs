@@ -9,7 +9,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 /// Time between two healthy probes.
 const PROBE_INTERVAL: Duration = Duration::from_secs(5);
@@ -17,6 +17,7 @@ const PROBE_INTERVAL: Duration = Duration::from_secs(5);
 /// web client's 30s RPC timeout, so the evidence is captured while requests are still failing.
 const STALL_THRESHOLD: Duration = Duration::from_secs(10);
 /// Seconds `sample` records for.
+#[cfg(target_os = "macos")]
 const SAMPLE_SECONDS: &str = "3";
 
 /// Starts the watchdog thread. It runs for the life of the process; failing to start it only
@@ -71,6 +72,8 @@ fn start_probe(runtime: &tokio::runtime::Handle) -> mpsc::Receiver<()> {
 
 #[cfg(target_os = "macos")]
 fn record_process_sample(report_dir: &Path) {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
     if let Err(err) = std::fs::create_dir_all(report_dir) {
         tracing::error!(error = %err, dir = %report_dir.display(), "could not create diagnostics dir");
         return;

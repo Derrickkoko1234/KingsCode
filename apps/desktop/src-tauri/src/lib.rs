@@ -1132,7 +1132,7 @@ fn resolve_data_dir(app: &tauri::App) -> Result<PathBuf, Box<dyn std::error::Err
     if let Ok(dir) = app.path().app_data_dir() {
         return Ok(dir);
     }
-    if let Some(home) = std::env::var_os("HOME") {
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
         return Ok(PathBuf::from(home).join(".kingscode"));
     }
     Err(Box::new(std::io::Error::new(

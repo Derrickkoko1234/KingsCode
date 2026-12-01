@@ -57,7 +57,10 @@ fn merge_agent_env(
     base: BTreeMap<String, String>,
     vars: &[AcpAgentEnvVar],
 ) -> BTreeMap<String, String> {
-    let home = base.get("HOME").cloned();
+    let home = match base.get("HOME").cloned() {
+        Some(home) => Some(home),
+        None => base.get("USERPROFILE").cloned(),
+    };
     let mut env = base;
     for var in vars {
         let home_relative = var
@@ -2027,7 +2030,18 @@ async fn kill_thread_agent_processes(store: &CoreStore, thread_id: &str) -> usiz
             );
             killed += 1;
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        if is_same_process {
+            let _ = tokio::process::Command::new("taskkill")
+                .args(["/PID", &pid.to_string(), "/T", "/F"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .await;
+            killed += 1;
+        }
+        #[cfg(not(any(unix, windows)))]
         let _ = is_same_process;
         let _ = store.unregister_process(&row.id).await;
     }

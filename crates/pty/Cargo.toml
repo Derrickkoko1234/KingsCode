@@ -11,8 +11,6 @@ workspace = true
 [dependencies]
 kingscode-core = { path = "../core" }
 kingscode-env = { path = "../env" }
-libc.workspace = true
-nix.workspace = true
 parking_lot.workspace = true
 portable-pty.workspace = true
 sysinfo.workspace = true
@@ -20,6 +18,9 @@ thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 uuid.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+nix.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

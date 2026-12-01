@@ -462,9 +462,13 @@ impl LoginManager {
             handle.cancel().await;
         }
 
-        let home = match launch.env.get("HOME") {
+        let home = match launch
+            .env
+            .get("HOME")
+            .or_else(|| launch.env.get("USERPROFILE"))
+        {
             Some(home) => PathBuf::from(home),
-            None => match std::env::var_os("HOME") {
+            None => match std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
                 Some(home) => PathBuf::from(home),
                 None => std::env::temp_dir(),
             },

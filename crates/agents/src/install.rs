@@ -690,8 +690,17 @@ impl InstallContext {
 
     async fn verify_sha256(&mut self, file: &Path, expected: &str) -> Result<(), StepError> {
         self.set_phase(AgentInstallPhase::Verifying, None);
-        let mut command = self.tool("shasum");
-        command.args(["-a", "256"]).arg(file);
+        let command = if resolve_command_in_env("shasum", &self.env).is_none()
+            && resolve_command_in_env("sha256sum", &self.env).is_some()
+        {
+            let mut cmd = self.tool("sha256sum");
+            cmd.arg(file);
+            cmd
+        } else {
+            let mut cmd = self.tool("shasum");
+            cmd.args(["-a", "256"]).arg(file);
+            cmd
+        };
         let output = match self.run(command, "Checking the download", None).await {
             Ok(output) => output,
             Err(err) => return Err(err),

@@ -130,15 +130,21 @@ async fn credit_backpressure_stalls_without_dropping_bytes_until_replenished() {
     );
 
     // Emit ~4 KiB of numbered lines so output exceeds 256-byte initial credit.
-    let cmd = "python3 -c 'for i in range(120): print(f\"LINE_{i:03d}_END\")'\n";
-    let fallback_cmd =
-        "i=0; while [ $i -lt 120 ]; do printf 'LINE_%03d_END\\n' $i; i=$((i+1)); done\n";
+    let newline = if cfg!(windows) { "\r\n" } else { "\n" };
+    let cmd = format!(
+        "python3 -c 'for i in range(120): print(f\"LINE_{{i:03d}}_END\")'{newline}"
+    );
+    let fallback_cmd = if cfg!(windows) {
+        "0..119 | ForEach-Object { 'LINE_{0:D3}_END' -f $_ }\r\n"
+    } else {
+        "i=0; while [ $i -lt 120 ]; do printf 'LINE_%03d_END\\n' $i; i=$((i+1)); done\n"
+    };
     let script = if std::process::Command::new("python3")
         .arg("--version")
         .output()
-        .is_ok()
+        .is_ok_and(|out| out.status.success())
     {
-        cmd
+        cmd.as_str()
     } else {
         fallback_cmd
     };

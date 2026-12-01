@@ -52,10 +52,10 @@ jobs:
         run: cargo check --workspace
 
       - name: Cargo clippy workspace
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --keep-going -- -D warnings
 
       - name: Cargo test workspace
-        run: cargo test --workspace
+        run: cargo test --workspace --no-fail-fast
 
       - name: Build web frontend
         run: pnpm build:web
@@ -106,10 +106,10 @@ jobs:
             librsvg2-dev libwebkit2gtk-4.1-dev
 
       - name: Cargo clippy workspace
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --keep-going -- -D warnings
 
       - name: Cargo test workspace
-        run: cargo test --workspace
+        run: cargo test --workspace --no-fail-fast
 
   rust-windows:
     name: Rust (Windows)
@@ -129,7 +129,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Cargo clippy workspace
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --keep-going -- -D warnings
 
       - name: Cargo test workspace
-        run: cargo test --workspace
+        run: cargo test --workspace --no-fail-fast

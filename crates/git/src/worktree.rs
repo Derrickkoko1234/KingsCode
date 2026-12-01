@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
@@ -183,7 +183,7 @@ impl SetupScriptRunner {
         if let Some(pgid_raw) = pgid_opt {
             let pgid = nix::unistd::Pid::from_raw(pgid_raw);
             let _ = nix::sys::signal::killpg(pgid, nix::sys::signal::Signal::SIGTERM);
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
             let _ = nix::sys::signal::killpg(pgid, nix::sys::signal::Signal::SIGKILL);
         }
         // Windows has no process groups: `taskkill /T` ends the script and everything it started.

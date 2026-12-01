@@ -7,6 +7,7 @@
 //! when the discovered set changes.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+#[cfg(target_os = "macos")]
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -17,6 +18,7 @@ use kingscode_protocol::{
     LocalServersListResult,
 };
 use parking_lot::Mutex;
+#[cfg(target_os = "macos")]
 use tokio::process::Command;
 use tokio::sync::{Notify, broadcast};
 use tracing::{debug, warn};
@@ -28,6 +30,8 @@ pub const KINGSCODE_DEV_UI_PORT: u16 = 5733;
 
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
 const MAX_POLL_INTERVAL: Duration = Duration::from_secs(15);
+// Discovery shells out to lsof/ps only on macOS; other platforms report no servers.
+#[cfg(target_os = "macos")]
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_ANCESTRY_DEPTH: usize = 64;
 
@@ -491,6 +495,7 @@ pub fn attribute_listeners(
     by_port.into_values().collect()
 }
 
+#[cfg(target_os = "macos")]
 async fn run_command_with_timeout(program: &str, args: &[&str]) -> Option<String> {
     let mut cmd = Command::new(program);
     cmd.args(args)

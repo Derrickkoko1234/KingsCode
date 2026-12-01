@@ -114,8 +114,6 @@ overrides:
   vite: "catalog:"
   vite-plus: "catalog:"
   yaml: "catalog:"
-  "@vercel/routing-utils>path-to-regexp": 6.3.0
-  "@vercel/config>zod": 4.6.7
 
 packageExtensions:
   "@effect/vitest@*":

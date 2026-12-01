@@ -304,7 +304,7 @@ pub(super) async fn thread_launch(ctx: &ToolContext, args: &Value) -> ToolResult
     if !worktree {
         match state
             .store
-            .has_other_active_local_thread(&parent.project_id, "")
+            .find_other_active_local_thread(&parent.project_id, "")
             .await
         {
             Ok(Some(_)) => {

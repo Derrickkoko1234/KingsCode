@@ -1716,7 +1716,9 @@ export function BrowserSettingsPanel() {
         <SettingsUnavailableGroup message={desktopOnlyMessage}>
           <BrowserProfilesSetting disabled={desktopOnly} />
           <BrowserLinkTargetSetting disabled={desktopOnly} />
-          {!isTauriPreview ? <BrowserAutoShowFloatingPreviewSetting disabled={desktopOnly} /> : null}
+          {!isTauriPreview ? (
+            <BrowserAutoShowFloatingPreviewSetting disabled={desktopOnly} />
+          ) : null}
         </SettingsUnavailableGroup>
         {/* Not desktop-only: web clients search from server-run browser tabs too. */}
         <BrowserSearchEngineSetting />

@@ -969,7 +969,7 @@ export function threadLinkShellFields(thread: Pick<DaemonThread, "links">): {
   readonly pullRequests?: ThreadPullRequestLink[];
   readonly issues?: ThreadIssueLink[];
 } {
-  if (thread.links === undefined) return {};
+  if (thread.links === undefined || thread.links === null) return {};
   const { pullRequests, issues } = threadLinksOf(thread);
   return {
     ...(pullRequests.length > 0 ? { pullRequests } : {}),
@@ -1547,6 +1547,7 @@ export function createKingsCodePullRequests(deps: KingsCodePullRequestDeps) {
         !thread.archived &&
         deps.settleOnMerge(thread.projectId) &&
         (organization === undefined ||
+          organization === null ||
           (organization.settledAtMs === null && organization.settledOverride === null))
       ) {
         await deps.settleThread(thread.id).catch(() => undefined);

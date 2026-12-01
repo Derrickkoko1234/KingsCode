@@ -612,7 +612,10 @@ async fn request_secret_stores_the_value_in_a_private_file_and_never_in_events()
     );
     assert!(path.exists(), "secret file kept after the turn");
     // ...and go away with the thread.
-    ok_or_panic(h.state().store.delete_thread(&thread.id).await, "delete thread");
+    ok_or_panic(
+        h.state().store.delete_thread(&thread.id).await,
+        "delete thread",
+    );
     wait_until("secret file cleanup", || {
         let path = path.clone();
         async move { !path.exists() }

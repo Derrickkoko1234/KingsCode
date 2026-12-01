@@ -243,6 +243,7 @@ import {
   useEnvironmentSettings,
 } from "../hooks/useSettings";
 import { useNowMinute } from "../hooks/useNowMinute";
+import { useDeadlinePassed } from "../hooks/useDeadline";
 import { usePanelAnimationSettings, usePanelPresence } from "../panelAnimations";
 import { useNewThreadHandler } from "../hooks/useHandleNewThread";
 import { useWorktreeRepositoryChoices } from "../hooks/useWorktreeRepositoryChoices";
@@ -427,6 +428,8 @@ import {
 } from "./ChatView.logic";
 
 const EMPTY_PROVIDERS: ServerProvider[] = [];
+/** How long a provider may stay silent after a send before the starting label explains why. */
+const SLOW_PROVIDER_START_MS = 10_000;
 const ACTIVE_RUN_STATUSES: ReadonlySet<string> = new Set([
   "preparing",
   "queued",
@@ -1623,6 +1626,17 @@ export default function ChatView(props: ChatViewProps) {
             driver: selectedProviderEntry.driverKind,
           })
         : null;
+  // A provider prints nothing until its MCP servers connect, and Claude Code waits up to 30s
+  // for a slow one. Past this point the label says why instead of looking frozen.
+  const providerStartingStartedAtMs =
+    providerStartingRun?.providerStartingLabelMsg && activeWorkStartedAt !== null
+      ? Date.parse(activeWorkStartedAt)
+      : Number.NaN;
+  const isProviderStartSlow = useDeadlinePassed(
+    Number.isNaN(providerStartingStartedAtMs)
+      ? null
+      : providerStartingStartedAtMs + SLOW_PROVIDER_START_MS,
+  );
   const activeRunPreparing = activeActivityRun?.status === "preparing";
   const sendQueuesBehindSetup =
     isServerThread && (activeRunPreparing || activeActivityRun?.status === "starting");
@@ -3706,7 +3720,11 @@ export default function ChatView(props: ChatViewProps) {
                   activeTurnStartedAt={activeWorkStartedAt}
                   providerStartingLabel={
                     providerStartingRun?.providerStartingLabelMsg
-                      ? messages(providerStartingRun.providerStartingLabelMsg)
+                      ? isProviderStartSlow
+                        ? gt("{label} · MCP servers can take up to 30s to connect", {
+                            label: messages(providerStartingRun.providerStartingLabelMsg),
+                          })
+                        : messages(providerStartingRun.providerStartingLabelMsg)
                       : null
                   }
                   providerStarting={

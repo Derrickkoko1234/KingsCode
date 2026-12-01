@@ -20,7 +20,10 @@ export const SECRET_SCHEMA_MARKER = "x-kingscode-secret";
 const SECRET_ITEM_PREFIX = "item-secret-";
 
 type SecretRequestItem = Extract<OrchestrationV2TurnItem, { readonly type: "secret_request" }>;
-type CommandExecutionItem = Extract<OrchestrationV2TurnItem, { readonly type: "command_execution" }>;
+type CommandExecutionItem = Extract<
+  OrchestrationV2TurnItem,
+  { readonly type: "command_execution" }
+>;
 type DynamicToolItem = Extract<OrchestrationV2TurnItem, { readonly type: "dynamic_tool" }>;
 
 /** The fields every turn item has, which a secret card item is built on. */

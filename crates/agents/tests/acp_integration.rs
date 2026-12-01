@@ -1185,7 +1185,7 @@ async fn local_mode_rejects_concurrent_turns_on_same_project_while_worktree_succ
         )
         .await;
     assert!(
-        matches!(second_local, Err(kingscode_agents::AgentError::LocalWorkspaceBusy(ref id)) if id == &local_a.id),
+        matches!(second_local, Err(kingscode_agents::AgentError::LocalWorkspaceBusy { ref thread_id, .. }) if thread_id == &local_a.id),
         "expected LocalWorkspaceBusy referencing local_a, got: {second_local:?}"
     );
 

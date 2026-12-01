@@ -53,6 +53,7 @@ describe("threadsDueForAutoSettle", () => {
     const due = threadsDueForAutoSettle(
       [
         thread("old"),
+        thread("wire-nulls", { pendingRequestKind: null, organization: null }),
         thread("recent", { latestTurnFinishedAtMs: NOW - 2 * DAY }),
         thread("new-empty", {
           createdAtMs: NOW - DAY,
@@ -64,7 +65,7 @@ describe("threadsDueForAutoSettle", () => {
       sevenDays,
       NOW,
     );
-    expect(due.map((t) => t.id)).toEqual(["old"]);
+    expect(due.map((t) => t.id)).toEqual(["old", "wire-nulls"]);
   });
 
   it("skips busy, archived, and user-filed threads", () => {

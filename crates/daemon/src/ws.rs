@@ -38,19 +38,18 @@ use kingscode_protocol::{
     ThreadArchiveParams, ThreadArchiveResult, ThreadCreateParams, ThreadCreateResult,
     ThreadDeleteParams, ThreadDeleteResult, ThreadForkParams, ThreadForkResult,
     ThreadGenerateBranchNameParams, ThreadGenerateBranchNameResult, ThreadGenerateTitleParams,
-    ThreadGenerateTitleResult, ThreadGetParams, ThreadGetResult, ThreadListParams,
-    ThreadLimitRecoveryParams, ThreadLimitRecoveryResult, ThreadListResult, ThreadOrganizeParams,
-    ThreadOrganizeResult, ThreadRenameParams,
-    ThreadRenameResult, ThreadSearchMessagesParams, ThreadSetInteractionModeParams,
-    ThreadSetInteractionModeResult, ThreadSetRuntimeModeParams, ThreadSetRuntimeModeResult,
-    ThreadStatus, ThreadSubscribeParams, ThreadToolOutputParams, ThreadUnsubscribeParams,
-    ThreadUnsubscribeResult, ThreadUpdateModelParams, ThreadUpdateModelResult,
-    ThreadUpdateWorkspaceParams, ThreadUpdateWorkspaceResult, ThreadsSubscribeResult,
-    TurnForceStopParams, TurnForceStopResult, TurnInterruptParams, TurnInterruptResult,
-    TurnQueueCancelParams, TurnQueueCancelResult, TurnQueueEditParams, TurnQueueReorderParams,
-    TurnQueueResult, TurnQueueStartParams, TurnRollbackParams, TurnRollbackResult, TurnSendParams,
-    TurnSendResult, TurnStatus, UsageSummaryParams, UserInputRespondParams, UserInputRespondResult,
-    WorkspaceMode,
+    ThreadGenerateTitleResult, ThreadGetParams, ThreadGetResult, ThreadLimitRecoveryParams,
+    ThreadLimitRecoveryResult, ThreadListParams, ThreadListResult, ThreadOrganizeParams,
+    ThreadOrganizeResult, ThreadRenameParams, ThreadRenameResult, ThreadSearchMessagesParams,
+    ThreadSetInteractionModeParams, ThreadSetInteractionModeResult, ThreadSetRuntimeModeParams,
+    ThreadSetRuntimeModeResult, ThreadStatus, ThreadSubscribeParams, ThreadToolOutputParams,
+    ThreadUnsubscribeParams, ThreadUnsubscribeResult, ThreadUpdateModelParams,
+    ThreadUpdateModelResult, ThreadUpdateWorkspaceParams, ThreadUpdateWorkspaceResult,
+    ThreadsSubscribeResult, TurnForceStopParams, TurnForceStopResult, TurnInterruptParams,
+    TurnInterruptResult, TurnQueueCancelParams, TurnQueueCancelResult, TurnQueueEditParams,
+    TurnQueueReorderParams, TurnQueueResult, TurnQueueStartParams, TurnRollbackParams,
+    TurnRollbackResult, TurnSendParams, TurnSendResult, TurnStatus, UsageSummaryParams,
+    UserInputRespondParams, UserInputRespondResult, WorkspaceMode,
 };
 use kingscode_usage::{UsageDirectories, UsageError};
 use serde::Serialize;
@@ -140,7 +139,7 @@ pub(crate) fn map_agent_error(err: AgentError) -> RpcError {
     let code = match err {
         AgentError::Core(core_err) => return map_core_error(core_err),
         AgentError::ThreadBusy => "thread_busy",
-        AgentError::LocalWorkspaceBusy(_) => "local_workspace_busy",
+        AgentError::LocalWorkspaceBusy { .. } => "local_workspace_busy",
         AgentError::ShuttingDown => "shutting_down",
         AgentError::ActorUnavailable
         | AgentError::InvalidState(_)
@@ -321,7 +320,23 @@ fn spawn_global_forwarder(
                         break;
                     }
                 }
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                    // A dropped `thread_updated` would leave a thread out of the client's list
+                    // until reload, so the client re-subscribes for a fresh snapshot. Forwarding
+                    // continues meanwhile; the re-subscribe replaces this task.
+                    warn!(skipped, "threads subscriber lagged; requesting resync");
+                    if out_tx
+                        .send(WsOutbound::text(ServerFrame::ThreadsResyncRequired {
+                            reason: format!(
+                                "Broadcast channel lagged by {skipped} messages; re-subscribe required"
+                            ),
+                        }))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
                 Err(broadcast::error::RecvError::Closed) => break,
             }
         }
@@ -2149,11 +2164,11 @@ async fn rollback_thread(
     if thread.workspace_mode == WorkspaceMode::Local {
         match state
             .store
-            .has_other_active_local_thread(&thread.project_id, &thread.id)
+            .find_other_active_local_thread(&thread.project_id, &thread.id)
             .await
         {
-            Ok(Some(other_id)) => {
-                return Err(map_agent_error(AgentError::LocalWorkspaceBusy(other_id)));
+            Ok(Some(busy)) => {
+                return Err(map_agent_error(AgentError::local_workspace_busy(&busy)));
             }
             Ok(None) => {}
             Err(err) => return Err(map_core_error(err)),

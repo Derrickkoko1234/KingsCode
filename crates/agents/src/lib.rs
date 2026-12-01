@@ -11,8 +11,8 @@ pub mod probe;
 pub mod process;
 pub mod skills;
 pub mod text_generation;
-pub mod usage_limit;
 mod tool_images;
+pub mod usage_limit;
 
 use std::future::Future;
 use std::path::PathBuf;
@@ -20,7 +20,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use kingscode_core::{CoreError, CoreStore};
-use kingscode_protocol::{CheckpointFileSummary, DurableEvent};
+use kingscode_protocol::{CheckpointFileSummary, DurableEvent, Thread, ThreadStatus};
 use thiserror::Error;
 use tracing::warn;
 
@@ -35,10 +35,18 @@ pub enum AgentError {
     Core(CoreError),
     #[error("thread already has an active turn running")]
     ThreadBusy,
+    /// Another local thread is working in the project folder.
     #[error(
-        "another local thread ({0}) is already running in this project; stop it or use a worktree thread"
+        "\"{title}\" is {} in this project folder. {}, or start this thread in a worktree.",
+        if *is_waiting_on_user { "waiting for your answer" } else { "still running" },
+        if *is_waiting_on_user { "Answer or stop it" } else { "Stop it" }
     )]
-    LocalWorkspaceBusy(String),
+    LocalWorkspaceBusy {
+        thread_id: String,
+        title: String,
+        /// True when the thread waits on an approval or a question rather than working.
+        is_waiting_on_user: bool,
+    },
     #[error("daemon is shutting down")]
     ShuttingDown,
     #[error("agent session actor is unavailable")]
@@ -54,6 +62,17 @@ pub enum AgentError {
     /// A provider could not write requested text (such as a commit message), worded for the user.
     #[error("{0}")]
     TextGeneration(String),
+}
+
+impl AgentError {
+    /// The error for starting a local turn while `busy` already works in the project folder.
+    pub fn local_workspace_busy(busy: &Thread) -> Self {
+        Self::LocalWorkspaceBusy {
+            thread_id: busy.id.clone(),
+            title: busy.title.clone(),
+            is_waiting_on_user: busy.status == ThreadStatus::WaitingApproval,
+        }
+    }
 }
 
 /// What a pre-turn checkpoint captured (or why it did not, via `status` and `warning`).
@@ -209,5 +228,32 @@ pub(crate) async fn record_post_checkpoint(
         .await
     {
         warn!(error = %err, "failed to record post-turn checkpoint event");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AgentError;
+
+    #[test]
+    fn local_workspace_busy_names_the_thread_and_what_it_waits_on() {
+        let waiting = AgentError::LocalWorkspaceBusy {
+            thread_id: "thread-1".to_string(),
+            title: "Review features".to_string(),
+            is_waiting_on_user: true,
+        };
+        assert_eq!(
+            waiting.to_string(),
+            "\"Review features\" is waiting for your answer in this project folder. Answer or stop it, or start this thread in a worktree."
+        );
+        let running = AgentError::LocalWorkspaceBusy {
+            thread_id: "thread-1".to_string(),
+            title: "Review features".to_string(),
+            is_waiting_on_user: false,
+        };
+        assert_eq!(
+            running.to_string(),
+            "\"Review features\" is still running in this project folder. Stop it, or start this thread in a worktree."
+        );
     }
 }

@@ -23,19 +23,17 @@ describe("computeNativePreviewBounds", () => {
 
   it("returns null when clipped outside the viewport or collapsed to <= 1px", () => {
     expect(
-      computeNativePreviewBounds(
-        { x: 1300, y: 50, width: 300, height: 400 },
-        null,
-        { width: 1280, height: 800 },
-      ),
+      computeNativePreviewBounds({ x: 1300, y: 50, width: 300, height: 400 }, null, {
+        width: 1280,
+        height: 800,
+      }),
     ).toBeNull();
 
     expect(
-      computeNativePreviewBounds(
-        { x: 500, y: 50, width: 1, height: 400 },
-        null,
-        { width: 1280, height: 800 },
-      ),
+      computeNativePreviewBounds({ x: 500, y: 50, width: 1, height: 400 }, null, {
+        width: 1280,
+        height: 800,
+      }),
     ).toBeNull();
   });
 

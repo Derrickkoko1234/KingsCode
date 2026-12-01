@@ -189,15 +189,15 @@ pub struct Thread {
     pub latest_turn_finished_at_ms: Option<i64>,
     /// Derived kind of the active pending request when the thread is waiting on the user.
     #[serde(default)]
-    #[ts(optional)]
+    #[ts(optional = nullable)]
     pub pending_request_kind: Option<PendingRequestKind>,
     /// The thread this one was forked from, if any. Kept after the source is deleted.
     #[serde(default)]
-    #[ts(optional)]
+    #[ts(optional = nullable)]
     pub forked_from_thread_id: Option<String>,
     /// The last turn of the source thread the fork copied; `None` for a fork of an empty thread.
     #[serde(default)]
-    #[ts(optional)]
+    #[ts(optional = nullable)]
     pub forked_from_turn_id: Option<String>,
     /// A side chat: a fork opened beside its source, shown in the source's view rather than in
     /// thread lists.
@@ -207,17 +207,17 @@ pub struct Thread {
     /// snooze it.
     /// Boxed to keep `Thread` (and every event that carries one) small.
     #[serde(default)]
-    #[ts(optional)]
+    #[ts(optional = nullable)]
     pub organization: Option<Box<ThreadOrganization>>,
     /// Pull requests and issues linked to the thread; `None` until one is linked.
     /// Boxed for the same reason as `organization`.
     #[serde(default)]
-    #[ts(optional)]
+    #[ts(optional = nullable)]
     pub links: Option<Box<ThreadLinks>>,
     /// Set while the thread's latest turn is stopped by an agent usage limit; cleared when a
     /// new turn starts. Boxed for the same reason as `organization`.
     #[serde(default)]
-    #[ts(optional)]
+    #[ts(optional = nullable)]
     pub usage_limit: Option<Box<ThreadUsageLimit>>,
 }
 

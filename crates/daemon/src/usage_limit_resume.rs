@@ -212,7 +212,7 @@ impl ResumeScheduler {
                 let refund = matches!(
                     err,
                     AgentError::ThreadBusy
-                        | AgentError::LocalWorkspaceBusy(_)
+                        | AgentError::LocalWorkspaceBusy { .. }
                         | AgentError::ShuttingDown
                 );
                 if let Err(abort_err) = self

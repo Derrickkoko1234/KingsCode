@@ -22,15 +22,15 @@ latestTurnId: string | null, latestTurnStatus: TurnStatus | null, latestTurnStar
 /**
  * Derived kind of the active pending request when the thread is waiting on the user.
  */
-pendingRequestKind?: PendingRequestKind, 
+pendingRequestKind?: PendingRequestKind | null, 
 /**
  * The thread this one was forked from, if any. Kept after the source is deleted.
  */
-forkedFromThreadId?: string, 
+forkedFromThreadId?: string | null, 
 /**
  * The last turn of the source thread the fork copied; `None` for a fork of an empty thread.
  */
-forkedFromTurnId?: string, 
+forkedFromTurnId?: string | null, 
 /**
  * A side chat: a fork opened beside its source, shown in the source's view rather than in
  * thread lists.
@@ -41,14 +41,14 @@ sideChat: boolean,
  * snooze it.
  * Boxed to keep `Thread` (and every event that carries one) small.
  */
-organization?: ThreadOrganization, 
+organization?: ThreadOrganization | null, 
 /**
  * Pull requests and issues linked to the thread; `None` until one is linked.
  * Boxed for the same reason as `organization`.
  */
-links?: ThreadLinks, 
+links?: ThreadLinks | null, 
 /**
  * Set while the thread's latest turn is stopped by an agent usage limit; cleared when a
  * new turn starts. Boxed for the same reason as `organization`.
  */
-usageLimit?: ThreadUsageLimit, };
+usageLimit?: ThreadUsageLimit | null, };

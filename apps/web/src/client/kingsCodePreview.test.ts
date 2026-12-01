@@ -1,9 +1,4 @@
-import {
-  BrowserProfileId,
-  PreviewTabId,
-  ThreadId,
-  type PreviewEvent,
-} from "@t3tools/contracts";
+import { BrowserProfileId, PreviewTabId, ThreadId, type PreviewEvent } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Stream from "effect/Stream";

@@ -1226,44 +1226,45 @@ pub fn run() {
                 return true;
             }
             match invoke.message.command() {
-            "check_desktop_update" => {
-                let app = invoke.message.webview().app_handle().clone();
-                invoke.resolver.respond_async_serialized(async move {
-                    let result = check_desktop_update(app).await;
-                    match tauri::ipc::IpcResponse::body(result) {
-                        Ok(body) => Ok(body),
-                        Err(err) => Err(tauri::ipc::InvokeError::from_error(err)),
-                    }
-                });
-                true
-            }
-            "download_and_install_desktop_update" => {
-                let app = invoke.message.webview().app_handle().clone();
-                let input = match invoke.message.payload() {
-                    tauri::ipc::InvokeBody::Json(value) => {
-                        match serde_json::from_value::<DownloadAndInstallInput>(value.clone()) {
-                            Ok(parsed) => parsed,
-                            Err(_) => DownloadAndInstallInput::default(),
+                "check_desktop_update" => {
+                    let app = invoke.message.webview().app_handle().clone();
+                    invoke.resolver.respond_async_serialized(async move {
+                        let result = check_desktop_update(app).await;
+                        match tauri::ipc::IpcResponse::body(result) {
+                            Ok(body) => Ok(body),
+                            Err(err) => Err(tauri::ipc::InvokeError::from_error(err)),
                         }
-                    }
-                    tauri::ipc::InvokeBody::Raw(_) => DownloadAndInstallInput::default(),
-                };
-                invoke.resolver.respond_async_serialized(async move {
-                    let result = download_and_install_desktop_update(
-                        app,
-                        input.expected_version,
-                        input.restart,
-                    )
-                    .await;
-                    match tauri::ipc::IpcResponse::body(result) {
-                        Ok(body) => Ok(body),
-                        Err(err) => Err(tauri::ipc::InvokeError::from_error(err)),
-                    }
-                });
-                true
+                    });
+                    true
+                }
+                "download_and_install_desktop_update" => {
+                    let app = invoke.message.webview().app_handle().clone();
+                    let input = match invoke.message.payload() {
+                        tauri::ipc::InvokeBody::Json(value) => {
+                            match serde_json::from_value::<DownloadAndInstallInput>(value.clone()) {
+                                Ok(parsed) => parsed,
+                                Err(_) => DownloadAndInstallInput::default(),
+                            }
+                        }
+                        tauri::ipc::InvokeBody::Raw(_) => DownloadAndInstallInput::default(),
+                    };
+                    invoke.resolver.respond_async_serialized(async move {
+                        let result = download_and_install_desktop_update(
+                            app,
+                            input.expected_version,
+                            input.restart,
+                        )
+                        .await;
+                        match tauri::ipc::IpcResponse::body(result) {
+                            Ok(body) => Ok(body),
+                            Err(err) => Err(tauri::ipc::InvokeError::from_error(err)),
+                        }
+                    });
+                    true
+                }
+                _ => base_handler(invoke),
             }
-            _ => base_handler(invoke),
-        }})
+        })
         .setup(move |app| {
             let data_dir = match resolve_data_dir(app) {
                 Ok(dir) => dir,

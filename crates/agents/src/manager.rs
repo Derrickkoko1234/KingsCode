@@ -862,10 +862,10 @@ impl AgentManager {
         if thread.workspace_mode == kingscode_protocol::WorkspaceMode::Local {
             match self
                 .store
-                .has_other_active_local_thread(&thread.project_id, thread_id)
+                .find_other_active_local_thread(&thread.project_id, thread_id)
                 .await
             {
-                Ok(Some(other_id)) => return Err(AgentError::LocalWorkspaceBusy(other_id)),
+                Ok(Some(busy)) => return Err(AgentError::local_workspace_busy(&busy)),
                 Ok(None) => {}
                 Err(err) => return Err(AgentError::Core(err)),
             }

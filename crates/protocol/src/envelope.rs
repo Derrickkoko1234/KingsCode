@@ -72,4 +72,9 @@ pub enum ServerFrame {
         thread_id: String,
         reason: String,
     },
+    /// The `threads` stream dropped events; the client must call `threads.subscribe` again for
+    /// a fresh snapshot.
+    ThreadsResyncRequired {
+        reason: String,
+    },
 }

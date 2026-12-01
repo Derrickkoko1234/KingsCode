@@ -503,6 +503,11 @@ export class KingsCodeDaemonClient {
         return;
       }
 
+      case "threads_resync_required": {
+        this.resyncGlobalThreads();
+        return;
+      }
+
       case "auth_err": {
         this.socket?.close();
         return;
@@ -542,16 +547,22 @@ export class KingsCodeDaemonClient {
     }
   }
 
-  private resubscribeAllAfterReconnect(): void {
-    if (this.globalSubs.size > 0) {
-      void this.sendRpcOverOpenSocket<ThreadsSubscribeResult>("threads.subscribe", {})
-        .then((snapshot) => {
-          for (const entry of this.globalSubs) {
-            entry.callbacks.onInitialSnapshot(snapshot);
-          }
-        })
-        .catch(() => undefined);
+  /** Re-subscribes to the `threads` stream and hands every global subscriber a fresh snapshot. */
+  private resyncGlobalThreads(): void {
+    if (this.globalSubs.size === 0) {
+      return;
     }
+    void this.sendRpcOverOpenSocket<ThreadsSubscribeResult>("threads.subscribe", {})
+      .then((snapshot) => {
+        for (const entry of this.globalSubs) {
+          entry.callbacks.onInitialSnapshot(snapshot);
+        }
+      })
+      .catch(() => undefined);
+  }
+
+  private resubscribeAllAfterReconnect(): void {
+    this.resyncGlobalThreads();
 
     for (const threadId of this.threadSubs.keys()) {
       void this.resyncThread(threadId);

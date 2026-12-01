@@ -30,6 +30,8 @@ use crate::mcp_access::{McpLease, McpSessionProvider, lease_for_acp};
 use crate::probe::{
     SessionConfig, parse_available_commands, parse_config_options, parse_session_config,
 };
+#[cfg(unix)]
+use crate::process::spawn_group_watchdog;
 use crate::process::{capture_leader_start_time, escalate_and_reap, truncate_to_tail};
 use crate::tool_images::{
     collect_acp_update_images, output_with_notes, store_tool_images, strip_image_data,
@@ -312,6 +314,10 @@ pub(crate) struct RunningProcess {
     pub(crate) stderr_tail: Arc<Mutex<String>>,
     /// Access to KingsCode's MCP server; revoked when the process is dropped.
     pub(crate) mcp_lease: Option<McpLease>,
+    /// Stops the agent's process group when dropped or when KingsCode dies; see
+    /// `spawn_group_watchdog`. Never read: holding it keeps its stdin pipe open.
+    #[cfg(unix)]
+    _group_watchdog: Option<Child>,
 }
 
 impl RunningProcess {
@@ -612,6 +618,8 @@ pub(crate) async fn spawn_acp_process(
         stdout_rx,
         stderr_tail,
         mcp_lease: None,
+        #[cfg(unix)]
+        _group_watchdog: spawn_group_watchdog(leader_pid),
     })
 }
 

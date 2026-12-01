@@ -64,7 +64,8 @@ export interface KingsCodePreviewRegistry {
 
 function toInvalidUrlError(rawUrl: string, cause: unknown): PreviewInvalidUrlError {
   if (isPreviewUrlNormalizationError(cause)) {
-    const protocol = "protocol" in cause && typeof cause.protocol === "string" ? cause.protocol : undefined;
+    const protocol =
+      "protocol" in cause && typeof cause.protocol === "string" ? cause.protocol : undefined;
     const reason =
       cause.reason === "empty" ||
       cause.reason === "parse" ||

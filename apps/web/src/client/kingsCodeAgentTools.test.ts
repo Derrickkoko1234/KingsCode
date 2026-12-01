@@ -110,27 +110,36 @@ describe("secret request cards", () => {
         answer({ ...base, answer: { type: "save", values: { user: "a", pass: "b" } } }),
       ),
     ).toMatchObject({ action: "save", values: { user: "a", pass: "b" } });
-    expect(
-      secretAnswerToDaemonParams(answer({ ...base, answer: { type: "decline" } })),
-    ).toEqual({ threadId: "thread-1", requestId: "req-9", action: "decline" });
+    expect(secretAnswerToDaemonParams(answer({ ...base, answer: { type: "decline" } }))).toEqual({
+      threadId: "thread-1",
+      requestId: "req-9",
+      action: "decline",
+    });
     expect(() =>
       secretAnswerToDaemonParams(
-        answer({ ...base, answer: { type: "reference", reference: { provider: "p", reference: "r" } } }),
+        answer({
+          ...base,
+          answer: { type: "reference", reference: { provider: "p", reference: "r" } },
+        }),
       ),
     ).toThrow(SecretRequestError);
     expect(() =>
-      secretAnswerToDaemonParams(answer({ threadId: "t", turnItemId: "item-x", answer: { type: "decline" } })),
+      secretAnswerToDaemonParams(
+        answer({ threadId: "t", turnItemId: "item-x", answer: { type: "decline" } }),
+      ),
     ).toThrow(SecretRequestError);
   });
 
   it("maps daemon errors to the card's failure reasons without leaking the value", () => {
-    expect(secretRequestErrorFrom(new DaemonRpcError({ code: "not_found", message: "x" })).reason).toBe("not_found");
-    expect(secretRequestErrorFrom(new DaemonRpcError({ code: "agent_stopped", message: "x" })).reason).toBe(
-      "agent_stopped",
-    );
-    expect(secretRequestErrorFrom(new DaemonRpcError({ code: "invalid_params", message: "x" })).reason).toBe(
-      "fields_mismatch",
-    );
+    expect(
+      secretRequestErrorFrom(new DaemonRpcError({ code: "not_found", message: "x" })).reason,
+    ).toBe("not_found");
+    expect(
+      secretRequestErrorFrom(new DaemonRpcError({ code: "agent_stopped", message: "x" })).reason,
+    ).toBe("agent_stopped");
+    expect(
+      secretRequestErrorFrom(new DaemonRpcError({ code: "invalid_params", message: "x" })).reason,
+    ).toBe("fields_mismatch");
     expect(secretRequestErrorFrom(new Error("boom hunter2")).reason).toBe("store_failed");
   });
 });
@@ -176,10 +185,9 @@ describe("KingsCode tool calls", () => {
 
   it("presents a call as a dynamic tool with T3's name, input and the agent's own words", () => {
     const output = JSON.stringify({ sentMessage: "Build **done**", delivered: true });
-    const item = presentKingsCodeToolItem(
-      command("mcp__kingscode__send_to_user", output),
-      { message: "Build **done**" },
-    );
+    const item = presentKingsCodeToolItem(command("mcp__kingscode__send_to_user", output), {
+      message: "Build **done**",
+    });
     expect(item).toMatchObject({
       type: "dynamic_tool",
       toolName: "mcp__kingscode__send_to_user",

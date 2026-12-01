@@ -10,6 +10,7 @@ import {
   mapGhPullRequestState,
   mapGhPullRequestSummary,
   pullRequestSearchQualifiers,
+  threadLinkShellFields,
 } from "./kingsCodePullRequests";
 
 const context = {
@@ -122,5 +123,12 @@ describe("gh failures and search", () => {
       'label:"bug","ab"',
       "sort:updated-desc",
     ]);
+  });
+});
+
+describe("threadLinkShellFields", () => {
+  it("returns empty fields when links is null or undefined", () => {
+    expect(threadLinkShellFields({ links: null })).toEqual({});
+    expect(threadLinkShellFields({ links: undefined })).toEqual({});
   });
 });

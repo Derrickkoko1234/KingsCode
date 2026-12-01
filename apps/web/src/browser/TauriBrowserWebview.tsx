@@ -244,7 +244,9 @@ export function TauriBrowserWebview(props: {
     lastSentVisibleRef.current = null;
     primeTauriPreviewTabInit(runtimeTabId, {
       url: initialUrlRef.current,
-      ...(initialProfileIdRef.current !== undefined ? { profileId: initialProfileIdRef.current } : {}),
+      ...(initialProfileIdRef.current !== undefined
+        ? { profileId: initialProfileIdRef.current }
+        : {}),
       bounds: measuredBoundsRef.current,
       visible: false,
     });
@@ -320,7 +322,9 @@ export function TauriBrowserWebview(props: {
     const observed: Element[] = [];
     if (slotRef.current) observed.push(slotRef.current);
     if (wrapperRef.current) observed.push(wrapperRef.current);
-    observed.push(...document.querySelectorAll('[data-preview-panel-mode="inline"], [data-slot="sidebar-gap"]'));
+    observed.push(
+      ...document.querySelectorAll('[data-preview-panel-mode="inline"], [data-slot="sidebar-gap"]'),
+    );
     const stopResize = observed.length > 0 ? observeResize(observed, measureSlot) : () => {};
 
     // Sync continuously during CSS transitions (e.g. sidebar collapse or inline sheet slide).
@@ -427,10 +431,7 @@ export function TauriBrowserWebview(props: {
   useEffect(() => {
     if (!clientSettingsHydrated) return;
     const nextBounds = measuredRects.nativeBounds;
-    if (
-      nextBounds !== null &&
-      !tauriPreviewBoundsEqual(lastSentBoundsRef.current, nextBounds)
-    ) {
+    if (nextBounds !== null && !tauriPreviewBoundsEqual(lastSentBoundsRef.current, nextBounds)) {
       lastSentBoundsRef.current = nextBounds;
       withDesktopTab(runtimeTabId, () => setTauriPreviewBounds(runtimeTabId, nextBounds));
     }

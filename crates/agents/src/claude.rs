@@ -2070,39 +2070,37 @@ impl ClaudeActor {
             None => "",
         };
         let stop_reason = frame.get("stop_reason").and_then(Value::as_str);
-        let end =
-            if subtype == "interrupted" || stop_reason == Some("interrupted") || is_interrupting {
-                TurnEnd::Interrupted {
-                    reason: "cancelled".to_string(),
-                }
-            } else if frame.get("is_error").and_then(Value::as_bool) == Some(true) {
-                let message = result_error_message(frame, subtype);
-                let limit = claude_result_usage_limit(
-                    frame,
-                    &message,
-                    rate_limit_reset_at_ms,
-                    now_epoch_ms(),
-                );
-                if let Some(limit) = limit {
-                    TurnEnd::UsageLimited {
-                        message,
-                        reset_at_ms: limit.reset_at_ms,
-                    }
-                } else {
-                    let auth_required = is_auth_error(&message);
-                    TurnEnd::Failed {
-                        message,
-                        auth_required,
-                    }
+        let end = if subtype == "interrupted"
+            || stop_reason == Some("interrupted")
+            || is_interrupting
+        {
+            TurnEnd::Interrupted {
+                reason: "cancelled".to_string(),
+            }
+        } else if frame.get("is_error").and_then(Value::as_bool) == Some(true) {
+            let message = result_error_message(frame, subtype);
+            let limit =
+                claude_result_usage_limit(frame, &message, rate_limit_reset_at_ms, now_epoch_ms());
+            if let Some(limit) = limit {
+                TurnEnd::UsageLimited {
+                    message,
+                    reset_at_ms: limit.reset_at_ms,
                 }
             } else {
-                TurnEnd::Completed {
-                    stop_reason: match stop_reason {
-                        Some(reason) if !reason.is_empty() => reason.to_string(),
-                        _ => "end_turn".to_string(),
-                    },
+                let auth_required = is_auth_error(&message);
+                TurnEnd::Failed {
+                    message,
+                    auth_required,
                 }
-            };
+            }
+        } else {
+            TurnEnd::Completed {
+                stop_reason: match stop_reason {
+                    Some(reason) if !reason.is_empty() => reason.to_string(),
+                    _ => "end_turn".to_string(),
+                },
+            }
+        };
         self.end_turn(end).await;
     }
 

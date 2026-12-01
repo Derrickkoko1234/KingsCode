@@ -11,4 +11,4 @@ export type ServerFrame = { "type": "auth_ok", protocol_version: number, } | { "
 /**
  * Boxed so the frame enum stays small; the wire format is unchanged.
  */
-event: DurableEvent, } | { "type": "delta", topic: string, delta: EphemeralDelta, } | { "type": "topic_event", topic: string, payload: JsonValue, } | { "type": "resync_required", thread_id: string, reason: string, };
+event: DurableEvent, } | { "type": "delta", topic: string, delta: EphemeralDelta, } | { "type": "topic_event", topic: string, payload: JsonValue, } | { "type": "resync_required", thread_id: string, reason: string, } | { "type": "threads_resync_required", reason: string, };

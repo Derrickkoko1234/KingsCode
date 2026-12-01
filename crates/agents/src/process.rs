@@ -21,6 +21,44 @@ pub fn capture_leader_start_time(leader_pid: u32) -> i64 {
     }
 }
 
+/// Blocks until its stdin closes, then stops every process in its own process group. It ignores
+/// the group signals the normal teardown sends, so only `SIGKILL` (or its own ladder) ends it.
+#[cfg(unix)]
+const GROUP_WATCHDOG_SCRIPT: &str =
+    "trap '' INT TERM HUP; read -r _; kill -TERM 0 2>/dev/null; sleep 3; kill -KILL 0 2>/dev/null";
+
+/// Starts a watchdog inside the agent's process group `pgid` that stops the group once the
+/// returned child's stdin closes: when the caller drops it, or when this process dies in any way
+/// (crash, `SIGKILL`, a dev-runner restart). Without it, an agent outlives the app and keeps
+/// running its turn until the next launch reaps it. Living in the group means the group id
+/// cannot be reused while the watchdog waits, so it never signals an unrelated group.
+///
+/// Returns `None` (after logging) when the watchdog cannot start, for example because the
+/// agent already exited and its group is gone.
+#[cfg(unix)]
+pub(crate) fn spawn_group_watchdog(pgid: u32) -> Option<Child> {
+    let Ok(pgid) = i32::try_from(pgid) else {
+        return None;
+    };
+    if pgid <= 0 {
+        return None;
+    }
+    let mut cmd = tokio::process::Command::new("/bin/sh");
+    cmd.arg("-c")
+        .arg(GROUP_WATCHDOG_SCRIPT)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .process_group(pgid);
+    match cmd.spawn() {
+        Ok(child) => Some(child),
+        Err(err) => {
+            warn!(pgid, error = %err, "failed to start agent process-group watchdog");
+            None
+        }
+    }
+}
+
 /// Drops the oldest text so `text` is at most `max_bytes`, keeping whole characters.
 pub(crate) fn truncate_to_tail(text: &mut String, max_bytes: usize) {
     if text.len() <= max_bytes {
@@ -120,4 +158,44 @@ pub async fn escalate_and_reap(
     }
 
     exit_code
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// Dropping the watchdog (as happens when KingsCode dies and its pipe closes) stops the
+    /// agent's whole process group.
+    #[tokio::test]
+    async fn group_watchdog_stops_the_group_when_its_pipe_closes() {
+        let mut agent_cmd = tokio::process::Command::new("/bin/sleep");
+        agent_cmd.arg("30").process_group(0).kill_on_drop(true);
+        let mut agent = match agent_cmd.spawn() {
+            Ok(child) => child,
+            Err(err) => panic!("failed to spawn the stand-in agent: {err}"),
+        };
+        let pgid = match agent.id() {
+            Some(pid) => pid,
+            None => panic!("the stand-in agent has no pid"),
+        };
+
+        let watchdog = spawn_group_watchdog(pgid);
+        assert!(
+            watchdog.is_some(),
+            "the watchdog should join the agent's group"
+        );
+        // The watchdog keeps waiting while its pipe is open.
+        let early = tokio::time::timeout(Duration::from_millis(300), agent.wait()).await;
+        assert!(
+            early.is_err(),
+            "the agent must keep running while the pipe is open"
+        );
+
+        drop(watchdog);
+        match tokio::time::timeout(Duration::from_secs(5), agent.wait()).await {
+            Ok(Ok(status)) => assert!(!status.success(), "the agent should be signalled"),
+            Ok(Err(err)) => panic!("failed to wait for the agent: {err}"),
+            Err(_) => panic!("the watchdog did not stop the agent's group"),
+        }
+    }
 }

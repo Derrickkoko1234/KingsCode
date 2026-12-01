@@ -83,7 +83,10 @@ function isOwnEnclosingSheetOverlay(candidate: Element, previewSlot: Element | n
   }
   const enclosingSheet = previewSlot.closest('[data-slot="sheet-viewport"]');
   if (!enclosingSheet) return false;
-  return enclosingSheet.parentElement !== null && enclosingSheet.parentElement === candidate.parentElement;
+  return (
+    enclosingSheet.parentElement !== null &&
+    enclosingSheet.parentElement === candidate.parentElement
+  );
 }
 
 /**
@@ -102,7 +105,10 @@ export function hasOverlappingOverlay(
   }
   const candidates = root.querySelectorAll(OVERLAY_CANDIDATE_SELECTOR);
   for (const candidate of candidates) {
-    if (candidate.hasAttribute("data-preview-viewport") || candidate.hasAttribute("data-preview-tab")) {
+    if (
+      candidate.hasAttribute("data-preview-viewport") ||
+      candidate.hasAttribute("data-preview-tab")
+    ) {
       continue;
     }
     if (isOwnEnclosingSheetOverlay(candidate, previewSlot)) {
@@ -175,7 +181,16 @@ export function usePreviewOverlayOccluded(
       childList: true,
       subtree: true,
       attributes: true,
-      attributeFilter: ["style", "class", "hidden", "aria-hidden", "data-open", "data-closed", "data-slot", "role"],
+      attributeFilter: [
+        "style",
+        "class",
+        "hidden",
+        "aria-hidden",
+        "data-open",
+        "data-closed",
+        "data-slot",
+        "role",
+      ],
     });
     window.addEventListener("resize", scheduleEvaluate);
     window.addEventListener("scroll", scheduleEvaluate, true);

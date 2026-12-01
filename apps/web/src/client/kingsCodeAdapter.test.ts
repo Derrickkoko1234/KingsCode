@@ -1920,6 +1920,104 @@ describe("kingsCodeAdapter", () => {
     expect(renamedTool?.type === "command_execution" ? renamedTool.input : null).toBe("ls -la");
   });
 
+  it("lists a launched thread in the shell without waiting for the daemon's broadcast", async () => {
+    // A new thread's page subscribes to its detail only once the shell lists the thread, so a
+    // missed `thread_updated` broadcast used to leave it showing "Starting <provider>" forever.
+    const createdThread: Thread = {
+      id: "thread-launched",
+      projectId: "proj-1",
+      title: "Hello",
+      provider: "claude-code",
+      providerAgentId: "claude-code",
+      model: "opus",
+      providerSessionId: null,
+      workspaceMode: "local",
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      baseRef: null,
+      worktreePath: null,
+      status: "idle",
+      archived: false,
+      lastSeq: 0,
+      createdAtMs: 1_700_000_000_000,
+      updatedAtMs: 1_700_000_000_000,
+      latestTurnId: null,
+      latestTurnStatus: null,
+      latestTurnStartedAtMs: null,
+      latestTurnFinishedAtMs: null,
+    };
+    const mockClient = {
+      ensureConnected: async () => undefined,
+      request: async <T>(method: string): Promise<T> => {
+        if (method === "system.info") return sampleSystemInfo() as T;
+        if (method === "system.env_health") return sampleEnvHealth() as T;
+        if (method === "system.settings_get") {
+          return { settings: sampleAppSettings() } satisfies SystemSettingsGetResult as T;
+        }
+        if (method === "system.ui_settings_get") {
+          return { settings: null } satisfies SystemUiSettingsGetResult as T;
+        }
+        if (method === "system.keybindings_get") return { rules: [] } as T;
+        if (method === "thread.create") return { thread: createdThread } as T;
+        if (method === "turn.send") return {} as T;
+        if (method === "thread.get") {
+          return { thread: createdThread, turns: [], pendingApprovals: [] } as T;
+        }
+        // No thread in the reply, so only the launch itself can list the thread.
+        if (method === "thread.generate_title") return {} as T;
+        if (method === "git.project_identities") return { identities: [] } as T;
+        throw new Error(`Unexpected mock RPC method: ${method}`);
+      },
+      // The snapshot arrives, but no `thread_updated` event ever follows.
+      subscribeGlobalThreads: (callbacks: GlobalThreadsCallbacks) => {
+        callbacks.onInitialSnapshot({ projects: [], threads: [], pendingApprovalsCount: 0 });
+        return () => undefined;
+      },
+    } as unknown as KingsCodeDaemonClient;
+
+    const shellEvents = await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const factory = yield* RpcSessionFactory;
+          const session = yield* factory.connect(preparedKingsCodeConnection());
+          const fiber = yield* Effect.forkChild(
+            session.client[ORCHESTRATION_V2_WS_METHODS.subscribeShell]({}).pipe(
+              Stream.take(3),
+              Stream.runCollect,
+            ),
+          );
+          // Let the shell stream subscribe before the launch.
+          yield* Effect.sleep("20 millis");
+          yield* session.client[ORCHESTRATION_V2_WS_METHODS.launchThread]({
+            commandId: "command-launch",
+            threadId: "thread-launched",
+            projectId: "proj-1",
+            title: "Hello",
+            modelSelection: {
+              instanceId: ProviderInstanceId.make("claudeAgent"),
+              model: "opus",
+              options: [],
+            },
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            workspaceStrategy: { type: "root" },
+            initialMessage: { messageId: "message-launch", text: "Hello", attachments: [] },
+          } as never);
+          return yield* Fiber.join(fiber);
+        }),
+      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+    );
+
+    expect(shellEvents.map((event) => event.kind)).toEqual([
+      "snapshot",
+      "synchronized",
+      "thread.updated",
+    ]);
+    const listed = shellEvents[2];
+    expect(listed?.kind === "thread.updated" ? listed.thread.id : null).toBe("thread-launched");
+  });
+
   it("emits server lifecycle welcome/ready and shell snapshot/synchronized on connect", async () => {
     const project: Project = {
       id: "proj-connect-1",
@@ -7087,11 +7185,17 @@ describe("usage limits", () => {
     expect(shell.usageLimitResetAt).toBeUndefined();
     expect(shell.limitRecovery).toBeUndefined();
     expect(mapThreadUsageLimit({ usageLimit: undefined }, true)).toEqual({});
+
+    const nullShell = mapThreadToShell(limitedThread({ usageLimit: null }));
+    expect(nullShell.lastErrorClass).toBeUndefined();
+    expect(nullShell.usageLimitResetAt).toBeUndefined();
+    expect(nullShell.limitRecovery).toBeUndefined();
+    expect(mapThreadUsageLimit({ usageLimit: null }, true)).toEqual({});
   });
 
   it("follows the global auto-resume setting until the user chooses", () => {
     const usageLimit = limitedThread().usageLimit;
-    if (usageLimit === undefined) throw new Error("fixture");
+    if (usageLimit === undefined || usageLimit === null) throw new Error("fixture");
     expect(mapThreadUsageLimit({ usageLimit }, true).limitRecovery?.autoResume).toBe(true);
     expect(
       mapThreadUsageLimit({ usageLimit: { ...usageLimit, autoResume: false } }, true).limitRecovery
@@ -7105,7 +7209,7 @@ describe("usage limits", () => {
 
   it("carries the recovery's snooze and its snoozedUntil, and has no recovery without a reset", () => {
     const usageLimit = limitedThread().usageLimit;
-    if (usageLimit === undefined) throw new Error("fixture");
+    if (usageLimit === undefined || usageLimit === null) throw new Error("fixture");
     const snoozed = mapThreadToShell(
       limitedThread({
         usageLimit: { ...usageLimit, snooze: true },

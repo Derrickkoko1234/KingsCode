@@ -72,10 +72,7 @@ const primedTabInitByTabId = new Map<string, TauriPreviewTabInitOptions>();
  * subsequent `previewBridge.createTab(tabId, defaults)` call from `acquireDesktopTab` creates
  * the native child webview with the right data store and URL immediately.
  */
-export function primeTauriPreviewTabInit(
-  tabId: string,
-  options: TauriPreviewTabInitOptions,
-): void {
+export function primeTauriPreviewTabInit(tabId: string, options: TauriPreviewTabInitOptions): void {
   primedTabInitByTabId.set(tabId, options);
 }
 
@@ -390,7 +387,8 @@ export function createTauriPreviewBridge(deps: TauriPreviewBridgeDeps = {}): Des
       await invokeFn<void>("preview_open_devtools", { tabId });
     },
 
-    clearCookies: (environmentId, profileId) => clearBrowsingData(environmentId, profileId, "cookies"),
+    clearCookies: (environmentId, profileId) =>
+      clearBrowsingData(environmentId, profileId, "cookies"),
     clearCache: (environmentId, profileId) => clearBrowsingData(environmentId, profileId, "cache"),
 
     getPreviewConfig: async (_environmentId, profileId) => ({

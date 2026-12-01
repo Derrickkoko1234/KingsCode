@@ -26,9 +26,9 @@ export function threadsDueForAutoSettle(
   return threads.filter((thread) => {
     if (thread.archived) return false;
     // Busy or waiting on the user: never settle out from under them.
-    if (thread.status !== "idle" || thread.pendingRequestKind !== undefined) return false;
+    if (thread.status !== "idle" || thread.pendingRequestKind != null) return false;
     const organization = thread.organization;
-    if (organization !== undefined) {
+    if (organization !== undefined && organization !== null) {
       // Already settled, a manual settle/unsettle (`settledOverride`), auto-settle turned off for
       // this thread, pinned, or snoozed: the thread stays where the user put it.
       if (

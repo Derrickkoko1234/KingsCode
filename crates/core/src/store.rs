@@ -1990,13 +1990,13 @@ impl CoreStore {
         Ok(ids)
     }
 
-    /// Returns the ID of another active (`running` / `waiting_approval`) local-mode
-    /// thread in `project_id`, enforcing the single-active-local-thread rule.
-    pub async fn has_other_active_local_thread(
+    /// The project's local (non-worktree) thread, other than `exclude_thread_id`, that is
+    /// running or waiting on the user. Only one may work in the project folder at a time.
+    pub async fn find_other_active_local_thread(
         &self,
         project_id: &str,
         exclude_thread_id: &str,
-    ) -> Result<Option<String>, CoreError> {
+    ) -> Result<Option<Thread>, CoreError> {
         let row = match sqlx::query(
             "SELECT id FROM threads WHERE project_id = ? AND id != ? AND workspace_mode = 'local' \
              AND status IN ('running', 'waiting_approval') LIMIT 1",
@@ -2007,11 +2007,14 @@ impl CoreStore {
         .await
         {
             Ok(row) => row,
-            Err(err) => return Err(db_err("has_other_active_local_thread", err)),
+            Err(err) => return Err(db_err("find_other_active_local_thread", err)),
         };
         match row {
             Some(r) => match r.try_get::<String, _>("id") {
-                Ok(id) => Ok(Some(id)),
+                Ok(id) => match self.get_thread(&id).await {
+                    Ok(thread) => Ok(Some(thread)),
+                    Err(err) => Err(err),
+                },
                 Err(err) => Err(db_err("read active local thread id", err)),
             },
             None => Ok(None),

@@ -232,7 +232,6 @@ fn lifecycle_to_protocol(ev: PtyLifecycleUpdate) -> PtyLifecycleEvent {
 fn spawn_attach_forwarders(
     state: &DaemonState,
     handle: PtyAttachHandle,
-    reply_tx: &mpsc::WeakSender<WsOutbound>,
     subs: &ConnectionSubscriptions,
 ) -> PtyAttachResult {
     let pty_id = handle.pty_id;
@@ -242,7 +241,10 @@ fn spawn_attach_forwarders(
     let mut event_rx = handle.event_rx;
     let snapshot = snapshot_to_protocol(handle.snapshot);
 
-    let Some(out_tx) = reply_tx.upgrade() else {
+    // Output and lifecycle events share the connection's PTY queue so a `cleared`, `restarted`
+    // or `exited` event never overtakes output produced before it, while thread events and RPC
+    // replies on the main queue still go first.
+    let Some(pty_tx) = subs.upgrade_pty_sender() else {
         state.pty_manager.detach(&pty_id, sub_id, is_attached);
         return PtyAttachResult {
             snapshot,
@@ -250,19 +252,18 @@ fn spawn_attach_forwarders(
         };
     };
 
-    let out_tx_bin = out_tx.clone();
+    let out_tx_ev = pty_tx.clone();
     let bin_pty_id = pty_id.clone();
     let out_handle: JoinHandle<()> = tokio::spawn(async move {
         while let Some(chunk) = output_rx.recv().await {
             if let Some(frame) = encode_pty_binary_frame(&bin_pty_id, &chunk)
-                && out_tx_bin.send(WsOutbound::Binary(frame)).await.is_err()
+                && pty_tx.send(WsOutbound::Binary(frame)).await.is_err()
             {
                 break;
             }
         }
     });
 
-    let out_tx_ev = out_tx;
     let ev_topic = format!("pty_event:{pty_id}");
     let ev_handle: JoinHandle<()> = tokio::spawn(async move {
         loop {
@@ -390,7 +391,7 @@ pub(crate) async fn dispatch_pty_rpc(
                 Ok(h) => h,
                 Err(err) => return Err(map_pty_error(err)),
             };
-            let result = spawn_attach_forwarders(state, handle, reply_tx, subs);
+            let result = spawn_attach_forwarders(state, handle, subs);
             serialize_result(result)
         }
         "pty.observe" => {
@@ -409,7 +410,7 @@ pub(crate) async fn dispatch_pty_rpc(
                     Ok(h) => h,
                     Err(err) => return Err(map_pty_error(err)),
                 };
-            let result = spawn_attach_forwarders(state, handle, reply_tx, subs);
+            let result = spawn_attach_forwarders(state, handle, subs);
             serialize_result(result)
         }
         "pty.detach" => {

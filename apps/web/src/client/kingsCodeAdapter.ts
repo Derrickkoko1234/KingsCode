@@ -109,6 +109,7 @@ import type {
   TurnForceStopResult,
   ThreadEventRecord,
   ThreadGetResult,
+  ThreadHistoryPageResult,
   ThreadListResult,
   ThreadSearchMessagesParams,
   ThreadSearchMessagesResult,
@@ -261,6 +262,7 @@ import {
   type OrchestrationV2SubscribeCommandOutputInput,
   type OrchestrationV2ThreadLaunchInput,
   type OrchestrationV2ThreadLaunchResult,
+  type OrchestrationV2ThreadHistoryPage,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2ThreadShell,
   type OrchestrationV2ThreadStreamItem,
@@ -465,6 +467,7 @@ import {
   RollbackConfirmationRequiredError,
   consumeRollbackConfirmationOverride,
 } from "./rollbackConfirmation";
+import { deltaCoalesceKey, mergeDeltaPair } from "./deltaBatcher";
 import { truncateToolOutput } from "./toolOutputTruncate";
 
 /** Stable local environment identifier reported by the embedded KingsCode daemon. */
@@ -761,6 +764,68 @@ function formatRawInputSummary(title: string, rawInput: unknown): string {
 const SPILLED_TEXT_MARKER = "\n...[truncated; full output in blob ";
 const MAX_FULL_TURN_ITEM_OUTPUT_BYTES = 4 * 1024 * 1024;
 const COMMAND_OUTPUT_TAIL_MAX_BYTES = 1024 * 1024;
+/** Live thread projections wait this many times their last build time before rebuilding again… */
+const PROJECTION_REBUILD_GAP_PER_BUILD_MS = 3;
+/** …but never longer than this, so updates keep flowing on very long threads. */
+const MAX_PROJECTION_REBUILD_GAP_MS = 250;
+
+/**
+ * Turns a thread opens with and loads per "load earlier" page, for clients that page history
+ * (`acceptBoundedSnapshot`). Opening a long thread then replays and projects only its recent
+ * turns instead of its whole history.
+ */
+const THREAD_HISTORY_PAGE_TURNS = 20;
+const THREAD_HISTORY_CURSOR_PREFIX = "turns-before:";
+
+function threadHistoryCursor(startTurnIndex: number | null): string | null {
+  return startTurnIndex === null ? null : `${THREAD_HISTORY_CURSOR_PREFIX}${startTurnIndex}`;
+}
+
+function parseThreadHistoryCursor(cursor: string): number | null {
+  if (!cursor.startsWith(THREAD_HISTORY_CURSOR_PREFIX)) return null;
+  const value = Number(cursor.slice(THREAD_HISTORY_CURSOR_PREFIX.length));
+  return Number.isSafeInteger(value) ? value : null;
+}
+
+type ThreadHistoryLoader = (
+  cursor: string,
+  loadAll: boolean,
+) => Promise<OrchestrationV2ThreadHistoryPage>;
+
+/** History page loaders of the open thread streams, for `loadKingsCodeThreadHistoryPage`. */
+const threadHistoryLoaders = new Map<string, Set<ThreadHistoryLoader>>();
+
+function registerThreadHistoryLoader(threadId: string, loader: ThreadHistoryLoader): () => void {
+  let loaders = threadHistoryLoaders.get(threadId);
+  if (!loaders) {
+    loaders = new Set();
+    threadHistoryLoaders.set(threadId, loaders);
+  }
+  loaders.add(loader);
+  return () => {
+    const current = threadHistoryLoaders.get(threadId);
+    current?.delete(loader);
+    if (current?.size === 0) threadHistoryLoaders.delete(threadId);
+  };
+}
+
+/**
+ * Answers the client runtime's "load earlier" request (`threadHistoryPage`) for a KingsCode
+ * thread from its open streams, which then keep the loaded turns in their snapshots. With
+ * `throughEntryId` (jumping to an older entry) every remaining turn is loaded.
+ */
+export async function loadKingsCodeThreadHistoryPage(input: {
+  readonly threadId: string;
+  readonly cursor: string;
+  readonly throughEntryId?: string | undefined;
+}): Promise<OrchestrationV2ThreadHistoryPage | null> {
+  const loaders = [...(threadHistoryLoaders.get(input.threadId) ?? [])];
+  if (loaders.length === 0) return null;
+  const pages = await Promise.all(
+    loaders.map((loader) => loader(input.cursor, input.throughEntryId !== undefined)),
+  );
+  return pages.find((page) => page.items.length > 0) ?? pages[0] ?? null;
+}
 const TOOL_OUTPUT_UTF8_ENCODER = new TextEncoder();
 const TOOL_OUTPUT_UTF8_DECODER = new TextDecoder("utf-8", { fatal: false });
 
@@ -807,11 +872,67 @@ function boundCommandOutputTail(
   };
 }
 
+type ToolItemOutputFields = { readonly output?: string; readonly outputOmitted?: boolean };
+
+/**
+ * Formatted tool output per source event. A projection is rebuilt from every event of the thread
+ * on each streamed frame, and formatting (line split, UTF-8 encode, JSON pretty-print) every tool
+ * call's output each time dominated that cost. Event objects keep their identity across rebuilds,
+ * so the result is cached per event and checked against the exact input it was made from.
+ */
+const toolOutputFieldsByEvent = new WeakMap<
+  object,
+  {
+    readonly rawOutput: string;
+    readonly spilledToBlob: boolean;
+    readonly clipToolOutputs: boolean;
+    readonly fields: ToolItemOutputFields;
+  }
+>();
+const rawOutputTextByEvent = new WeakMap<object, string>();
+
+function cachedExtractRawOutputText(
+  event: object,
+  output: string | null,
+  rawOutput: unknown,
+): string {
+  const cached = rawOutputTextByEvent.get(event);
+  if (cached !== undefined) {
+    return cached;
+  }
+  const text = extractRawOutputText(output, rawOutput);
+  rawOutputTextByEvent.set(event, text);
+  return text;
+}
+
+function formatToolItemOutputForSource(
+  sourceEvent: object | null,
+  rawOutput: string,
+  spilledToBlob: boolean,
+  clipToolOutputs: boolean,
+): ToolItemOutputFields {
+  if (sourceEvent === null) {
+    return formatToolItemOutput(rawOutput, spilledToBlob, clipToolOutputs);
+  }
+  const cached = toolOutputFieldsByEvent.get(sourceEvent);
+  if (
+    cached !== undefined &&
+    cached.spilledToBlob === spilledToBlob &&
+    cached.clipToolOutputs === clipToolOutputs &&
+    cached.rawOutput === rawOutput
+  ) {
+    return cached.fields;
+  }
+  const fields = formatToolItemOutput(rawOutput, spilledToBlob, clipToolOutputs);
+  toolOutputFieldsByEvent.set(sourceEvent, { rawOutput, spilledToBlob, clipToolOutputs, fields });
+  return fields;
+}
+
 function formatToolItemOutput(
   rawOutput: string,
   spilledToBlob: boolean,
   clipToolOutputs: boolean,
-): { readonly output?: string; readonly outputOmitted?: boolean } {
+): ToolItemOutputFields {
   if (rawOutput.length === 0) {
     return spilledToBlob && clipToolOutputs ? { outputOmitted: true } : {};
   }
@@ -2438,7 +2559,7 @@ export function mapThreadToShell(
 
   return {
     createdBy: "user",
-    creationSource: "user_ui",
+    creationSource: "web",
     id: threadId,
     projectId: ProjectId.make(thread.projectId),
     title: thread.title.trim() || "New Thread",
@@ -3259,6 +3380,8 @@ interface ToolAccumulator {
   inputIsTitle: boolean;
   rawOutput: string;
   spilledToBlob: boolean;
+  /** The event `rawOutput` came from, keying the formatted-output cache; null when built from deltas. */
+  rawOutputSource: object | null;
   /** The daemon's tool kind and raw input, to present the call once it returns images. */
   toolKind: string;
   rawInput: unknown;
@@ -3303,7 +3426,7 @@ function buildThreadProjectionWithClipping(
 
   const appThread: OrchestrationV2AppThread = {
     createdBy: "user",
-    creationSource: "user_ui",
+    creationSource: "web",
     id: threadId,
     projectId: ProjectId.make(thread.projectId),
     title: thread.title.trim() || "New Thread",
@@ -3450,6 +3573,27 @@ function buildThreadProjectionWithClipping(
   const turnById = new Map<string, DaemonTurn>(turns.map((t) => [t.id, t]));
   const messages: OrchestrationV2ConversationMessage[] = [];
   const rawItems: Array<OrchestrationV2TurnItem> = [];
+  // `rawItems.findIndex` per tool/plan update made a rebuild quadratic in the thread's length.
+  // While events are folded, items are only appended or replaced in place (same id), so an index
+  // of each id's first position, extended lazily, finds the same item.
+  const rawItemIndexById = new Map<string, number>();
+  let rawItemsIndexedCount = 0;
+  const findRawItemIndex = (itemId: string): number => {
+    for (; rawItemsIndexedCount < rawItems.length; rawItemsIndexedCount += 1) {
+      const indexedId = rawItems[rawItemsIndexedCount]?.id;
+      if (indexedId !== undefined && !rawItemIndexById.has(indexedId)) {
+        rawItemIndexById.set(indexedId, rawItemsIndexedCount);
+      }
+    }
+    const known = rawItemIndexById.get(itemId);
+    if (known === undefined) {
+      return -1;
+    }
+    if (rawItems[known]?.id === itemId) {
+      return known;
+    }
+    return rawItems.findIndex((item) => item.id === itemId);
+  };
   const plansById = new Map<string, OrchestrationV2PlanArtifact>();
   const toolAccumulators = new Map<string, ToolAccumulator>();
   // Claude Task/Agent calls (by call id) and, for calls a subagent made, the Task call that ran it.
@@ -3507,7 +3651,7 @@ function buildThreadProjectionWithClipping(
         const idleCompactionField = idleCompactionFieldOf(evt.context_json);
         messages.push({
           createdBy: "user",
-          creationSource: "user_ui",
+          creationSource: "web",
           ...idleCompactionField,
           id: messageId,
           threadId,
@@ -3523,7 +3667,7 @@ function buildThreadProjectionWithClipping(
         });
         rawItems.push({
           createdBy: "user",
-          creationSource: "user_ui",
+          creationSource: "web",
           id: TurnItemId.make(`item-user-${evt.message_id}`),
           threadId,
           runId,
@@ -3557,7 +3701,7 @@ function buildThreadProjectionWithClipping(
         const nodeId = NodeId.make(`node-assistant-${messageId}`);
         messages.push({
           createdBy: "agent",
-          creationSource: "user_ui",
+          creationSource: "web",
           id: messageId,
           threadId,
           runId,
@@ -3635,6 +3779,7 @@ function buildThreadProjectionWithClipping(
           inputIsTitle: input === (evt.title || "tool_call"),
           rawOutput: "",
           spilledToBlob: false,
+          rawOutputSource: null,
           toolKind: evt.tool_kind,
           rawInput: evt.raw_input,
           images: [],
@@ -3679,7 +3824,7 @@ function buildThreadProjectionWithClipping(
         const nextOutput =
           eventImages.length > 0 || (existing?.images.length ?? 0) > 0
             ? (evt.output ?? "")
-            : extractRawOutputText(evt.output, evt.raw_output);
+            : cachedExtractRawOutputText(evt, evt.output, evt.raw_output);
         const defaultStatus: OrchestrationV2TurnItemStatus =
           evt.kind === "tool_call_finished" ? "completed" : "running";
         const mappedStatus = mapToolStatus(evt.status, defaultStatus);
@@ -3694,6 +3839,7 @@ function buildThreadProjectionWithClipping(
           if (nextOutput.length > 0) {
             existing.rawOutput = nextOutput;
             existing.spilledToBlob = isSpilledBlobPayload(evt.output, evt.raw_output);
+            existing.rawOutputSource = evt;
           }
           if (eventImages.length > 0) existing.images = eventImages;
           existing.status = mappedStatus;
@@ -3702,9 +3848,10 @@ function buildThreadProjectionWithClipping(
           if (evt.kind === "tool_call_finished") {
             existing.completedAt = evtTimestamp;
           }
-          const idx = rawItems.findIndex((item) => item.id === itemId);
+          const idx = findRawItemIndex(itemId);
           if (idx !== -1) {
-            const outputFields = formatToolItemOutput(
+            const outputFields = formatToolItemOutputForSource(
+              existing.rawOutputSource,
               existing.rawOutput,
               existing.spilledToBlob,
               clipToolOutputs,
@@ -3733,7 +3880,12 @@ function buildThreadProjectionWithClipping(
           }
         } else {
           const spilledToBlob = isSpilledBlobPayload(evt.output, evt.raw_output);
-          const outputFields = formatToolItemOutput(nextOutput, spilledToBlob, clipToolOutputs);
+          const outputFields = formatToolItemOutputForSource(
+            evt,
+            nextOutput,
+            spilledToBlob,
+            clipToolOutputs,
+          );
           const runId = toRunId(evt.turn_id);
           const nodeId = NodeId.make(`node-tool-${evt.call_id}`);
           const acc: ToolAccumulator = {
@@ -3746,6 +3898,7 @@ function buildThreadProjectionWithClipping(
             inputIsTitle: true,
             rawOutput: nextOutput,
             spilledToBlob,
+            rawOutputSource: evt,
             toolKind: "other",
             rawInput: undefined,
             images: eventImages,
@@ -3801,7 +3954,7 @@ function buildThreadProjectionWithClipping(
           steps,
         });
         const itemId = TurnItemId.make(`item-plan-${evt.turn_id}`);
-        const existingIdx = rawItems.findIndex((item) => item.id === itemId);
+        const existingIdx = findRawItemIndex(itemId);
         const planItem: OrchestrationV2TurnItem = {
           id: itemId,
           threadId,
@@ -4250,7 +4403,7 @@ function buildThreadProjectionWithClipping(
     });
     messages.push({
       createdBy: "user",
-      creationSource: "user_ui",
+      creationSource: "web",
       id: messageId,
       threadId,
       runId,
@@ -4322,6 +4475,7 @@ function buildThreadProjectionWithClipping(
       if (acc && acc.status === "running") {
         acc.rawOutput += delta.chunk;
         acc.spilledToBlob = false;
+        acc.rawOutputSource = null;
         const itemId = TurnItemId.make(`item-tool-${delta.call_id}`);
         const idx = rawItems.findIndex((item) => item.id === itemId);
         if (idx !== -1) {
@@ -4347,7 +4501,7 @@ function buildThreadProjectionWithClipping(
       const nodeId = NodeId.make(`node-assistant-${messageId}`);
       messages.push({
         createdBy: "agent",
-        creationSource: "user_ui",
+        creationSource: "web",
         id: messageId,
         threadId,
         runId,
@@ -7408,6 +7562,7 @@ export function createKingsCodeRpcSessionLayer(
 
         const createThreadStream = (
           threadId: string,
+          acceptBoundedSnapshot: boolean,
         ): Stream.Stream<OrchestrationV2ThreadStreamItem, Error> =>
           Stream.callback<OrchestrationV2ThreadStreamItem, Error>((queue) =>
             Effect.acquireRelease(
@@ -7417,6 +7572,36 @@ export function createKingsCodeRpcSessionLayer(
                 let currentEvents: ThreadEventRecord[] = [];
                 let currentInFlight: InFlightSnapshot = { messages: [], pendingApprovals: [] };
                 let currentLiveDeltas: EphemeralDelta[] = [];
+                // For a client that pages history: the oldest turn index whose content is
+                // loaded, or null once the whole thread is. Set by the first replay, then moved
+                // back only by history pages; later replays are resumes and keep it.
+                let historyStartTurnIndex: number | null = null;
+                let historyWindowInitialized = false;
+                let lastProjection: OrchestrationV2ThreadProjection | null = null;
+                // One merged entry per streamed message, thinking block or tool call, so a
+                // rebuild folds one delta per stream instead of one per animation frame.
+                const liveDeltaIndexByKey = new Map<string, number>();
+                const setLiveDeltas = (next: EphemeralDelta[]) => {
+                  currentLiveDeltas = next;
+                  liveDeltaIndexByKey.clear();
+                  next.forEach((delta, index) => {
+                    liveDeltaIndexByKey.set(deltaCoalesceKey(delta), index);
+                  });
+                };
+                const appendLiveDeltas = (deltas: ReadonlyArray<EphemeralDelta>) => {
+                  for (const delta of deltas) {
+                    const key = deltaCoalesceKey(delta);
+                    const index = liveDeltaIndexByKey.get(key);
+                    const existing = index === undefined ? undefined : currentLiveDeltas[index];
+                    const merged = existing === undefined ? null : mergeDeltaPair(existing, delta);
+                    if (index !== undefined && merged !== null) {
+                      currentLiveDeltas[index] = merged;
+                    } else {
+                      liveDeltaIndexByKey.set(key, currentLiveDeltas.length);
+                      currentLiveDeltas.push(delta);
+                    }
+                  }
+                };
                 let currentLastSeq = 0;
                 let streamSeq = 0;
                 liveThreadStreamCounts.set(
@@ -7424,7 +7609,7 @@ export function createKingsCodeRpcSessionLayer(
                   (liveThreadStreamCounts.get(threadId) ?? 0) + 1,
                 );
 
-                const emitProjectionSnapshot = (markSynchronized: boolean) => {
+                const recordLiveState = () => {
                   if (!currentThread) {
                     return;
                   }
@@ -7436,6 +7621,43 @@ export function createKingsCodeRpcSessionLayer(
                     liveDeltas: currentLiveDeltas,
                     lastSeq: currentLastSeq,
                   });
+                };
+
+                // A rebuild folds every event of the thread, so bursts of events and streamed
+                // frames are coalesced into one rebuild, spaced by a multiple of how long the
+                // last rebuild took: long threads stay responsive while an agent streams.
+                let pendingSnapshotTimer: ReturnType<typeof setTimeout> | null = null;
+                let lastBuildFinishedAtMs = 0;
+                let lastBuildDurationMs = 0;
+                const scheduleProjectionSnapshot = () => {
+                  recordLiveState();
+                  if (pendingSnapshotTimer !== null) {
+                    return;
+                  }
+                  const minGapMs = Math.min(
+                    MAX_PROJECTION_REBUILD_GAP_MS,
+                    lastBuildDurationMs * PROJECTION_REBUILD_GAP_PER_BUILD_MS,
+                  );
+                  const delayMs = Math.max(0, lastBuildFinishedAtMs + minGapMs - performance.now());
+                  pendingSnapshotTimer = setTimeout(() => {
+                    pendingSnapshotTimer = null;
+                    emitProjectionSnapshot(false);
+                  }, delayMs);
+                };
+                const cancelScheduledSnapshot = () => {
+                  if (pendingSnapshotTimer !== null) {
+                    clearTimeout(pendingSnapshotTimer);
+                    pendingSnapshotTimer = null;
+                  }
+                };
+
+                const emitProjectionSnapshot = (markSynchronized: boolean) => {
+                  if (!currentThread) {
+                    return;
+                  }
+                  cancelScheduledSnapshot();
+                  recordLiveState();
+                  const buildStartedAtMs = performance.now();
                   const projection = buildThreadProjection({
                     thread: currentThread,
                     turns: currentTurns,
@@ -7453,197 +7675,284 @@ export function createKingsCodeRpcSessionLayer(
                       snapshotSequence,
                     ),
                   });
+                  lastBuildFinishedAtMs = performance.now();
+                  lastBuildDurationMs = lastBuildFinishedAtMs - buildStartedAtMs;
+                  lastProjection = projection;
                   Queue.offerUnsafe(queue, {
                     kind: "snapshot",
                     snapshotSequence,
                     projection,
+                    ...(acceptBoundedSnapshot
+                      ? {
+                          historyCursor: threadHistoryCursor(historyStartTurnIndex),
+                          hasMoreHistory: historyStartTurnIndex !== null,
+                        }
+                      : {}),
                   });
                   if (markSynchronized) {
                     Queue.offerUnsafe(queue, { kind: "synchronized" });
                   }
                 };
 
-                const unsubscribeThread = daemonClient.subscribeThread(threadId, {
-                  onInitialSnapshot: (snapshot: ThreadSubscribeResult) => {
-                    currentThread = snapshot.thread;
-                    currentTurns = [...snapshot.turns];
-                    const bySeq = new Map<number, ThreadEventRecord>();
-                    for (const prev of currentEvents) {
-                      bySeq.set(prev.seq, prev);
-                    }
-                    for (const incoming of snapshot.events) {
-                      bySeq.set(incoming.seq, incoming);
-                    }
-                    currentEvents = Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
-                    for (const rec of currentEvents) {
-                      if (rec.event.kind === "user_input_requested") {
+                // Loads the turns before the loaded window and returns their timeline rows, which
+                // every later snapshot of this stream also carries.
+                const loadEarlierHistory = async (
+                  cursor: string,
+                  loadAll: boolean,
+                ): Promise<OrchestrationV2ThreadHistoryPage> => {
+                  const requestedStart = parseThreadHistoryCursor(cursor);
+                  const before = historyStartTurnIndex;
+                  if (requestedStart === null || before === null || requestedStart !== before) {
+                    return {
+                      snapshotSequence: streamSeq,
+                      items: [],
+                      nextCursor: threadHistoryCursor(before),
+                      hasMoreHistory: before !== null,
+                    };
+                  }
+                  const page = await daemonClient.request<ThreadHistoryPageResult>(
+                    "thread.history_page",
+                    {
+                      threadId,
+                      beforeTurnIndex: before,
+                      ...(loadAll ? {} : { turnCount: THREAD_HISTORY_PAGE_TURNS }),
+                    },
+                  );
+                  // Another page may have landed while this one loaded.
+                  if (historyStartTurnIndex !== before || !currentThread) {
+                    return {
+                      snapshotSequence: streamSeq,
+                      items: [],
+                      nextCursor: threadHistoryCursor(historyStartTurnIndex),
+                      hasMoreHistory: historyStartTurnIndex !== null,
+                    };
+                  }
+                  const bySeq = new Map<number, ThreadEventRecord>();
+                  for (const record of currentEvents) bySeq.set(record.seq, record);
+                  for (const record of page.events) bySeq.set(record.seq, record);
+                  currentEvents = Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
+                  historyStartTurnIndex = page.historyStartTurnIndex ?? null;
+                  recordLiveState();
+                  const shownItemIds = new Set(
+                    (lastProjection?.visibleTurnItems ?? []).map((row) => String(row.sourceItemId)),
+                  );
+                  const projection = buildThreadProjection({
+                    thread: currentThread,
+                    turns: currentTurns,
+                    events: currentEvents,
+                    inFlight: currentInFlight,
+                    liveDeltas: currentLiveDeltas,
+                    projectRootPath:
+                      cachedProjectsById.get(currentThread.projectId)?.rootPath ?? null,
+                  });
+                  lastProjection = projection;
+                  return {
+                    snapshotSequence: streamSeq,
+                    items: projection.visibleTurnItems.filter(
+                      (row) => !shownItemIds.has(String(row.sourceItemId)),
+                    ),
+                    nextCursor: threadHistoryCursor(historyStartTurnIndex),
+                    hasMoreHistory: historyStartTurnIndex !== null,
+                    ...(projection.subagents.length > 0 ? { subagents: projection.subagents } : {}),
+                  };
+                };
+                const unregisterHistoryLoader = acceptBoundedSnapshot
+                  ? registerThreadHistoryLoader(threadId, loadEarlierHistory)
+                  : () => undefined;
+
+                const unsubscribeThread = daemonClient.subscribeThread(
+                  threadId,
+                  {
+                    onInitialSnapshot: (snapshot: ThreadSubscribeResult) => {
+                      if (!historyWindowInitialized) {
+                        historyWindowInitialized = true;
+                        historyStartTurnIndex = snapshot.historyStartTurnIndex ?? null;
+                      }
+                      currentThread = snapshot.thread;
+                      currentTurns = [...snapshot.turns];
+                      const bySeq = new Map<number, ThreadEventRecord>();
+                      for (const prev of currentEvents) {
+                        bySeq.set(prev.seq, prev);
+                      }
+                      for (const incoming of snapshot.events) {
+                        bySeq.set(incoming.seq, incoming);
+                      }
+                      currentEvents = Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
+                      for (const rec of currentEvents) {
+                        if (rec.event.kind === "user_input_requested") {
+                          recordUserInputPrompt(
+                            threadId,
+                            rec.event.request_id,
+                            rec.event.message,
+                            rec.event.requested_schema,
+                          );
+                        }
+                      }
+                      for (const pending of snapshot.inFlight.pendingUserInputs ?? []) {
                         recordUserInputPrompt(
                           threadId,
-                          rec.event.request_id,
-                          rec.event.message,
-                          rec.event.requested_schema,
+                          pending.id,
+                          pending.message,
+                          pending.requestedSchema,
                         );
                       }
-                    }
-                    for (const pending of snapshot.inFlight.pendingUserInputs ?? []) {
-                      recordUserInputPrompt(
-                        threadId,
-                        pending.id,
-                        pending.message,
-                        pending.requestedSchema,
-                      );
-                    }
-                    currentInFlight = snapshot.inFlight;
-                    currentLiveDeltas = [];
-                    currentLastSeq = Math.max(currentLastSeq, snapshot.lastReplayedSeq);
-                    emitProjectionSnapshot(true);
-                  },
-                  onEvent: (seq: number, event: DurableEvent) => {
-                    if (seq > currentLastSeq) {
-                      currentLastSeq = seq;
-                    }
-                    const turnId = "turn_id" in event ? event.turn_id : null;
-                    if (event.kind === "user_input_requested") {
-                      recordUserInputPrompt(
-                        threadId,
-                        event.request_id,
-                        event.message,
-                        event.requested_schema,
-                      );
-                    }
-                    currentEvents.push({
-                      threadId,
-                      seq,
-                      turnId,
-                      event,
-                      createdAtMs: Date.now(),
-                    });
-                    if (event.kind === "thread_updated") {
-                      currentThread = event.thread;
-                    } else if (event.kind === "turn_started") {
-                      const existingTurn = currentTurns.find((t) => t.id === event.turn_id);
-                      if (!existingTurn) {
-                        currentTurns.push({
-                          id: event.turn_id,
-                          threadId: event.thread_id,
-                          turnIndex: event.turn_index,
-                          status: "running",
-                          headSha: null,
-                          preTurnCommitSha: null,
-                          preTurnIndexSha: null,
-                          preTurnRef: null,
-                          postTurnCommitSha: null,
-                          postTurnRef: null,
-                          inputTokens: null,
-                          outputTokens: null,
-                          contextUsedTokens: null,
-                          contextWindowTokens: null,
-                          costUsd: null,
-                          startedAtMs: event.started_at_ms,
-                          finishedAtMs: null,
-                          checkpointStatus: null,
-                          checkpointWarning: null,
-                          checkpointFiles: [],
-                        });
+                      currentInFlight = snapshot.inFlight;
+                      setLiveDeltas([]);
+                      currentLastSeq = Math.max(currentLastSeq, snapshot.lastReplayedSeq);
+                      emitProjectionSnapshot(true);
+                    },
+                    onEvent: (seq: number, event: DurableEvent) => {
+                      if (seq > currentLastSeq) {
+                        currentLastSeq = seq;
                       }
-                    } else if (event.kind === "checkpoint_captured") {
-                      currentTurns = currentTurns.map((t) => {
-                        if (t.id !== event.turn_id) return t;
-                        if (event.stage === "pre") {
+                      const turnId = "turn_id" in event ? event.turn_id : null;
+                      if (event.kind === "user_input_requested") {
+                        recordUserInputPrompt(
+                          threadId,
+                          event.request_id,
+                          event.message,
+                          event.requested_schema,
+                        );
+                      }
+                      currentEvents.push({
+                        threadId,
+                        seq,
+                        turnId,
+                        event,
+                        createdAtMs: Date.now(),
+                      });
+                      if (event.kind === "thread_updated") {
+                        currentThread = event.thread;
+                      } else if (event.kind === "turn_started") {
+                        const existingTurn = currentTurns.find((t) => t.id === event.turn_id);
+                        if (!existingTurn) {
+                          currentTurns.push({
+                            id: event.turn_id,
+                            threadId: event.thread_id,
+                            turnIndex: event.turn_index,
+                            status: "running",
+                            headSha: null,
+                            preTurnCommitSha: null,
+                            preTurnIndexSha: null,
+                            preTurnRef: null,
+                            postTurnCommitSha: null,
+                            postTurnRef: null,
+                            inputTokens: null,
+                            outputTokens: null,
+                            contextUsedTokens: null,
+                            contextWindowTokens: null,
+                            costUsd: null,
+                            startedAtMs: event.started_at_ms,
+                            finishedAtMs: null,
+                            checkpointStatus: null,
+                            checkpointWarning: null,
+                            checkpointFiles: [],
+                          });
+                        }
+                      } else if (event.kind === "checkpoint_captured") {
+                        currentTurns = currentTurns.map((t) => {
+                          if (t.id !== event.turn_id) return t;
+                          if (event.stage === "pre") {
+                            return {
+                              ...t,
+                              preTurnCommitSha: event.commit_sha ?? t.preTurnCommitSha,
+                              preTurnRef: event.ref_name ?? t.preTurnRef,
+                              checkpointStatus:
+                                event.warning && !event.commit_sha ? "error" : t.checkpointStatus,
+                              checkpointWarning: event.warning ?? t.checkpointWarning,
+                            };
+                          }
                           return {
                             ...t,
-                            preTurnCommitSha: event.commit_sha ?? t.preTurnCommitSha,
-                            preTurnRef: event.ref_name ?? t.preTurnRef,
-                            checkpointStatus:
-                              event.warning && !event.commit_sha ? "error" : t.checkpointStatus,
+                            postTurnCommitSha: event.commit_sha ?? t.postTurnCommitSha,
+                            postTurnRef: event.ref_name ?? t.postTurnRef,
+                            checkpointFiles: event.files,
+                            checkpointStatus: event.commit_sha
+                              ? "captured"
+                              : event.warning
+                                ? "error"
+                                : t.checkpointStatus,
                             checkpointWarning: event.warning ?? t.checkpointWarning,
                           };
-                        }
-                        return {
-                          ...t,
-                          postTurnCommitSha: event.commit_sha ?? t.postTurnCommitSha,
-                          postTurnRef: event.ref_name ?? t.postTurnRef,
-                          checkpointFiles: event.files,
-                          checkpointStatus: event.commit_sha
-                            ? "captured"
-                            : event.warning
-                              ? "error"
-                              : t.checkpointStatus,
-                          checkpointWarning: event.warning ?? t.checkpointWarning,
+                        });
+                      } else if (event.kind === "thread_rolled_back") {
+                        const supersededSet = new Set(event.superseded_turn_ids);
+                        currentTurns = currentTurns.map((t) =>
+                          supersededSet.has(t.id) || t.turnIndex > event.target_turn_index
+                            ? { ...t, status: "superseded" }
+                            : t,
+                        );
+                      } else if (
+                        event.kind === "turn_completed" ||
+                        event.kind === "turn_interrupted" ||
+                        event.kind === "turn_failed"
+                      ) {
+                        currentTurns = currentTurns.map((t) =>
+                          t.id === event.turn_id
+                            ? {
+                                ...t,
+                                status:
+                                  event.kind === "turn_completed"
+                                    ? "completed"
+                                    : event.kind === "turn_interrupted"
+                                      ? "interrupted"
+                                      : "failed",
+                                finishedAtMs: event.finished_at_ms,
+                              }
+                            : t,
+                        );
+                        currentInFlight = {
+                          messages: [],
+                          pendingApprovals: currentInFlight.pendingApprovals,
+                          ...(currentInFlight.pendingUserInputs !== undefined
+                            ? { pendingUserInputs: currentInFlight.pendingUserInputs }
+                            : {}),
                         };
-                      });
-                    } else if (event.kind === "thread_rolled_back") {
-                      const supersededSet = new Set(event.superseded_turn_ids);
-                      currentTurns = currentTurns.map((t) =>
-                        supersededSet.has(t.id) || t.turnIndex > event.target_turn_index
-                          ? { ...t, status: "superseded" }
-                          : t,
-                      );
-                    } else if (
-                      event.kind === "turn_completed" ||
-                      event.kind === "turn_interrupted" ||
-                      event.kind === "turn_failed"
-                    ) {
-                      currentTurns = currentTurns.map((t) =>
-                        t.id === event.turn_id
-                          ? {
-                              ...t,
-                              status:
-                                event.kind === "turn_completed"
-                                  ? "completed"
-                                  : event.kind === "turn_interrupted"
-                                    ? "interrupted"
-                                    : "failed",
-                              finishedAtMs: event.finished_at_ms,
-                            }
-                          : t,
-                      );
-                      currentInFlight = {
-                        messages: [],
-                        pendingApprovals: currentInFlight.pendingApprovals,
-                        ...(currentInFlight.pendingUserInputs !== undefined
-                          ? { pendingUserInputs: currentInFlight.pendingUserInputs }
-                          : {}),
-                      };
-                      currentLiveDeltas = [];
-                    } else if (event.kind === "context_usage") {
-                      currentTurns = currentTurns.map((t) =>
-                        t.id === event.turn_id
-                          ? {
-                              ...t,
-                              contextUsedTokens: event.used,
-                              contextWindowTokens:
-                                event.size > 0 ? event.size : t.contextWindowTokens,
-                              costUsd: event.cost_usd ?? t.costUsd,
-                            }
-                          : t,
-                      );
-                    } else if (
-                      event.kind === "message_completed" ||
-                      event.kind === "thinking_completed"
-                    ) {
-                      currentLiveDeltas = currentLiveDeltas.filter(
-                        (d) =>
-                          d.kind === "tool_output_delta" ||
-                          d.turn_id !== event.turn_id ||
-                          d.message_id !== event.message_id ||
-                          d.content_index !== event.content_index,
-                      );
-                    }
-                    emitProjectionSnapshot(false);
+                        setLiveDeltas([]);
+                      } else if (event.kind === "context_usage") {
+                        currentTurns = currentTurns.map((t) =>
+                          t.id === event.turn_id
+                            ? {
+                                ...t,
+                                contextUsedTokens: event.used,
+                                contextWindowTokens:
+                                  event.size > 0 ? event.size : t.contextWindowTokens,
+                                costUsd: event.cost_usd ?? t.costUsd,
+                              }
+                            : t,
+                        );
+                      } else if (
+                        event.kind === "message_completed" ||
+                        event.kind === "thinking_completed"
+                      ) {
+                        setLiveDeltas(
+                          currentLiveDeltas.filter(
+                            (d) =>
+                              d.kind === "tool_output_delta" ||
+                              d.turn_id !== event.turn_id ||
+                              d.message_id !== event.message_id ||
+                              d.content_index !== event.content_index,
+                          ),
+                        );
+                      }
+                      scheduleProjectionSnapshot();
+                    },
+                    onDeltas: (deltas: ReadonlyArray<EphemeralDelta>) => {
+                      if (deltas.length === 0) {
+                        return;
+                      }
+                      appendLiveDeltas(deltas);
+                      scheduleProjectionSnapshot();
+                    },
+                    onError: (err) => {
+                      Queue.failCauseUnsafe(queue, Cause.fail(err));
+                    },
                   },
-                  onDeltas: (deltas: ReadonlyArray<EphemeralDelta>) => {
-                    if (deltas.length === 0) {
-                      return;
-                    }
-                    currentLiveDeltas.push(...deltas);
-                    emitProjectionSnapshot(false);
-                  },
-                  onError: (err) => {
-                    Queue.failCauseUnsafe(queue, Cause.fail(err));
-                  },
-                });
+                  acceptBoundedSnapshot ? { tailTurns: THREAD_HISTORY_PAGE_TURNS } : {},
+                );
                 return () => {
+                  cancelScheduledSnapshot();
+                  unregisterHistoryLoader();
                   const remaining = (liveThreadStreamCounts.get(threadId) ?? 1) - 1;
                   if (remaining <= 0) {
                     liveThreadStreamCounts.delete(threadId);
@@ -8397,8 +8706,11 @@ export function createKingsCodeRpcSessionLayer(
             return createShellStream();
           }
           if (method === ORCHESTRATION_V2_WS_METHODS.subscribeThread) {
-            const { threadId } = payload as { readonly threadId: string };
-            return createThreadStream(threadId);
+            const { threadId, acceptBoundedSnapshot } = payload as {
+              readonly threadId: string;
+              readonly acceptBoundedSnapshot?: boolean;
+            };
+            return createThreadStream(threadId, acceptBoundedSnapshot === true);
           }
           if (method === ORCHESTRATION_V2_WS_METHODS.subscribeCommandOutput) {
             return createCommandOutputStream(payload as OrchestrationV2SubscribeCommandOutputInput);

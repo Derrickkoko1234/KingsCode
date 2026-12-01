@@ -13,9 +13,10 @@ use kingscode_protocol::{
     ApprovalRuleRecord, ApprovalRulesUpsertParams, ApprovalStatus, CheckpointFileSummary,
     DurableEvent, EphemeralDelta, InteractionMode, PendingApproval, PendingRequestKind,
     PendingUserInput, Project, ProjectAddParams, ProjectTrackedFolder, ProjectUpdateParams,
-    ProviderKind, RuntimeMode, Thread, ThreadCreateParams, ThreadEventRecord, ThreadSearchMatch,
-    ThreadSearchMessagesParams, ThreadSearchMessagesResult, ThreadStatus, ThreadSubscribeResult,
-    ThreadToolOutputResult, Turn, TurnStatus, UserInputAction, UserInputStatus, WorkspaceMode,
+    ProviderKind, RuntimeMode, Thread, ThreadCreateParams, ThreadEventRecord,
+    ThreadHistoryPageResult, ThreadSearchMatch, ThreadSearchMessagesParams,
+    ThreadSearchMessagesResult, ThreadStatus, ThreadSubscribeResult, ThreadToolOutputResult, Turn,
+    TurnStatus, UserInputAction, UserInputStatus, WorkspaceMode,
 };
 use sqlx::{Row, sqlite::SqliteRow};
 use tokio::process::Command;
@@ -948,6 +949,14 @@ pub(crate) fn row_to_event_record(row: &SqliteRow) -> Result<ThreadEventRecord, 
     })
 }
 
+/// Event kinds that make up one turn's content, paged by turn in `subscribe_thread_window` and
+/// `read_thread_history_page`. Every other kind is thread state and is always replayed.
+const TURN_CONTENT_EVENT_KINDS_SQL: &str = "('turn_started', 'user_message', 'message_completed', \
+     'thinking_completed', 'tool_call_started', 'tool_call_updated', 'tool_call_finished', \
+     'permission_requested', 'permission_resolved', 'user_input_requested', 'user_input_resolved', \
+     'plan_updated', 'proposed_plan', 'context_usage', 'turn_completed', 'turn_interrupted', \
+     'turn_failed', 'checkpoint_captured')";
+
 fn durable_event_kind(event: &DurableEvent) -> &'static str {
     match event {
         DurableEvent::TurnStarted { .. } => "turn_started",
@@ -1563,39 +1572,48 @@ impl CoreStore {
         let mut matches = Vec::new();
         let mut matched_thread_ids = HashSet::new();
 
+        const SEARCH_CANDIDATE_LIMIT: i64 = 2000;
+
         if !titles_only {
-            let rows = match &project_filter {
-                Some(filter) if filter.len() <= 500 => {
-                    let placeholders = vec!["?"; filter.len()].join(", ");
-                    let sql = format!(
-                        "SELECT te.thread_id, te.kind, te.payload_json, te.created_at_ms \
-                         FROM thread_events te \
-                         JOIN threads t ON t.id = te.thread_id \
-                         WHERE te.kind IN ('user_message', 'message_completed') \
-                           AND t.archived = 0 \
-                           AND t.project_id IN ({placeholders}) \
-                         ORDER BY te.created_at_ms DESC, te.seq DESC"
-                    );
-                    let mut q = sqlx::query(&sql);
-                    for pid in filter {
-                        q = q.bind(pid);
-                    }
-                    q.fetch_all(self.db.reader()).await
+            let mut sql = String::from(
+                "SELECT te.thread_id, te.kind, \
+                        json_extract(te.payload_json, '$.text') AS text, \
+                        json_extract(te.payload_json, '$.message_id') AS message_id, \
+                        te.created_at_ms \
+                 FROM thread_events te \
+                 JOIN threads t ON t.id = te.thread_id \
+                 WHERE te.kind IN ('user_message', 'message_completed') \
+                   AND t.archived = 0",
+            );
+            let mut project_binds: Vec<&str> = Vec::new();
+            if let Some(filter) = &project_filter
+                && filter.len() <= 500
+            {
+                let placeholders = vec!["?"; filter.len()].join(", ");
+                sql.push_str(&format!(" AND t.project_id IN ({placeholders})"));
+                for pid in filter {
+                    project_binds.push(pid.as_str());
                 }
-                _ => {
-                    sqlx::query(
-                        "SELECT te.thread_id, te.kind, te.payload_json, te.created_at_ms \
-                         FROM thread_events te \
-                         JOIN threads t ON t.id = te.thread_id \
-                         WHERE te.kind IN ('user_message', 'message_completed') \
-                           AND t.archived = 0 \
-                         ORDER BY te.created_at_ms DESC, te.seq DESC",
-                    )
-                    .fetch_all(self.db.reader())
-                    .await
-                }
-            };
-            let rows = match rows {
+            }
+            // Prefilter in SQL so only candidate messages are loaded and parsed. SQLite's lower()
+            // folds only ASCII, so a token with other characters (which could be upper case in
+            // the text) is left to `score_search_text`, the final Unicode-aware check.
+            let sql_tokens: Vec<&String> = tokens.iter().filter(|token| token.is_ascii()).collect();
+            for _ in &sql_tokens {
+                sql.push_str(" AND instr(lower(json_extract(te.payload_json, '$.text')), ?) > 0");
+            }
+            sql.push_str(" ORDER BY te.created_at_ms DESC, te.seq DESC LIMIT ?");
+
+            let mut q = sqlx::query(&sql);
+            for pid in project_binds {
+                q = q.bind(pid);
+            }
+            for token in sql_tokens {
+                q = q.bind(token);
+            }
+            q = q.bind(SEARCH_CANDIDATE_LIMIT);
+
+            let rows = match q.fetch_all(self.db.reader()).await {
                 Ok(rows) => rows,
                 Err(err) => return Err(db_err("search_thread_messages", err)),
             };
@@ -1612,38 +1630,34 @@ impl CoreStore {
                     Ok(v) => v,
                     Err(err) => return Err(err),
                 };
-                let payload_json = match row_str(row, "payload_json") {
-                    Ok(v) => v,
-                    Err(err) => return Err(err),
-                };
                 let created_at_ms = match row_i64(row, "created_at_ms") {
                     Ok(v) => v,
                     Err(err) => return Err(err),
                 };
-                let Ok(payload) = serde_json::from_str::<serde_json::Value>(&payload_json) else {
-                    continue;
-                };
-                let Some(text) = payload.get("text").and_then(|v| v.as_str()) else {
+                let Some(text) = (match row_opt_str(row, "text") {
+                    Ok(v) => v,
+                    Err(err) => return Err(err),
+                }) else {
                     continue;
                 };
                 if text.trim().is_empty() {
                     continue;
                 }
                 let Some((hits, match_char_idx)) =
-                    Self::score_search_text(text, &tokens, &full_query_lower)
+                    Self::score_search_text(&text, &tokens, &full_query_lower)
                 else {
                     continue;
                 };
-                let message_id = payload
-                    .get("message_id")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string);
+                let message_id = match row_opt_str(row, "message_id") {
+                    Ok(v) => v,
+                    Err(err) => return Err(err),
+                };
                 let source = if kind == "user_message" {
                     "user".to_string()
                 } else {
                     "assistant".to_string()
                 };
-                let snippet = Self::build_search_snippet(text, match_char_idx);
+                let snippet = Self::build_search_snippet(&text, match_char_idx);
                 matched_thread_ids.insert(thread_id.clone());
                 matches.push(ThreadSearchMatch {
                     thread_id,
@@ -3151,6 +3165,19 @@ impl CoreStore {
         thread_id: &str,
         after_seq: i64,
     ) -> Result<ThreadSubscription, CoreError> {
+        self.subscribe_thread_window(thread_id, after_seq, None)
+            .await
+    }
+
+    /// `subscribe_thread`, replaying on a first subscribe (`after_seq` 0) only the content of the
+    /// newest `tail_turns` turns. Thread state (queue, mode, status, rollbacks) is always
+    /// replayed; older turns come from `read_thread_history_page`.
+    pub async fn subscribe_thread_window(
+        &self,
+        thread_id: &str,
+        after_seq: i64,
+        tail_turns: Option<u32>,
+    ) -> Result<ThreadSubscription, CoreError> {
         let live_rx = self.bus.subscribe_thread_channel(thread_id);
 
         let thread = match self.get_thread(thread_id).await {
@@ -3162,15 +3189,43 @@ impl CoreStore {
             Err(err) => return Err(err),
         };
 
-        let event_rows = match sqlx::query(
-            "SELECT thread_id, seq, turn_id, payload_json, created_at_ms \
-             FROM thread_events WHERE thread_id = ? AND seq > ? ORDER BY seq ASC",
-        )
-        .bind(thread_id)
-        .bind(after_seq)
-        .fetch_all(self.db.reader())
-        .await
-        {
+        let history_start_turn_index = match tail_turns {
+            Some(count) if after_seq == 0 && count > 0 => {
+                match self.history_window_start(thread_id, i64::MAX, count).await {
+                    Ok(start) => start,
+                    Err(err) => return Err(err),
+                }
+            }
+            _ => None,
+        };
+
+        let event_rows = match history_start_turn_index {
+            Some(start_turn_index) => {
+                sqlx::query(&format!(
+                    "SELECT thread_id, seq, turn_id, payload_json, created_at_ms \
+                     FROM thread_events WHERE thread_id = ?1 AND seq > ?2 \
+                     AND (turn_id IS NULL OR kind NOT IN {TURN_CONTENT_EVENT_KINDS_SQL} \
+                       OR turn_id IN (SELECT id FROM turns WHERE thread_id = ?1 AND turn_index >= ?3)) \
+                     ORDER BY seq ASC"
+                ))
+                .bind(thread_id)
+                .bind(after_seq)
+                .bind(start_turn_index)
+                .fetch_all(self.db.reader())
+                .await
+            }
+            None => {
+                sqlx::query(
+                    "SELECT thread_id, seq, turn_id, payload_json, created_at_ms \
+                     FROM thread_events WHERE thread_id = ? AND seq > ? ORDER BY seq ASC",
+                )
+                .bind(thread_id)
+                .bind(after_seq)
+                .fetch_all(self.db.reader())
+                .await
+            }
+        };
+        let event_rows = match event_rows {
             Ok(rows) => rows,
             Err(err) => return Err(db_err("query thread_events after_seq", err)),
         };
@@ -3208,9 +3263,99 @@ impl CoreStore {
                 events,
                 in_flight,
                 last_replayed_seq,
+                history_start_turn_index,
             },
             live_rx,
         })
+    }
+
+    /// The content events of the `turn_count` turns (not counting rolled-back ones) before
+    /// `before_turn_index`, or of every older turn when `turn_count` is `None`.
+    pub async fn read_thread_history_page(
+        &self,
+        thread_id: &str,
+        before_turn_index: i64,
+        turn_count: Option<u32>,
+    ) -> Result<ThreadHistoryPageResult, CoreError> {
+        let window_start = match turn_count {
+            Some(count) if count > 0 => {
+                match self
+                    .history_window_start(thread_id, before_turn_index, count)
+                    .await
+                {
+                    Ok(start) => start,
+                    Err(err) => return Err(err),
+                }
+            }
+            _ => None,
+        };
+        let rows = match sqlx::query(&format!(
+            "SELECT thread_id, seq, turn_id, payload_json, created_at_ms \
+             FROM thread_events WHERE thread_id = ?1 AND kind IN {TURN_CONTENT_EVENT_KINDS_SQL} \
+             AND turn_id IN (SELECT id FROM turns WHERE thread_id = ?1 \
+               AND turn_index >= ?2 AND turn_index < ?3) \
+             ORDER BY seq ASC"
+        ))
+        .bind(thread_id)
+        .bind(match window_start {
+            Some(start) => start,
+            None => i64::MIN,
+        })
+        .bind(before_turn_index)
+        .fetch_all(self.db.reader())
+        .await
+        {
+            Ok(rows) => rows,
+            Err(err) => return Err(db_err("read_thread_history_page", err)),
+        };
+        let mut events = Vec::with_capacity(rows.len());
+        for row in &rows {
+            match row_to_event_record(row) {
+                Ok(record) => events.push(record),
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(ThreadHistoryPageResult {
+            events,
+            history_start_turn_index: window_start,
+        })
+    }
+
+    /// The lowest `turn_index` of the newest `turn_count` turns below `before_turn_index`
+    /// (rolled-back turns in that range are included but not counted), when older turns remain
+    /// below it; `None` when that range already reaches the thread's first turn.
+    async fn history_window_start(
+        &self,
+        thread_id: &str,
+        before_turn_index: i64,
+        turn_count: u32,
+    ) -> Result<Option<i64>, CoreError> {
+        let start = match sqlx::query_scalar::<_, i64>(
+            "SELECT turn_index FROM turns WHERE thread_id = ? AND turn_index < ? \
+             AND status != 'superseded' ORDER BY turn_index DESC LIMIT 1 OFFSET ?",
+        )
+        .bind(thread_id)
+        .bind(before_turn_index)
+        .bind(i64::from(turn_count.saturating_sub(1)))
+        .fetch_optional(self.db.reader())
+        .await
+        {
+            Ok(Some(start)) => start,
+            Ok(None) => return Ok(None),
+            Err(err) => return Err(db_err("history_window_start", err)),
+        };
+        match sqlx::query_scalar::<_, i64>(
+            "SELECT EXISTS (SELECT 1 FROM turns WHERE thread_id = ? AND turn_index < ?)",
+        )
+        .bind(thread_id)
+        .bind(start)
+        .fetch_one(self.db.reader())
+        .await
+        {
+            Ok(0) => Ok(None),
+            Ok(_) => Ok(Some(start)),
+            Err(err) => Err(db_err("history_window_start older turns", err)),
+        }
     }
 
     /// Reads the latest full output and raw output for a tool call on `thread_id`, resolving any

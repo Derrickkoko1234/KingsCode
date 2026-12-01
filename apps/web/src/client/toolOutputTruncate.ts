@@ -25,19 +25,33 @@ export function truncateToolOutput(
   maxLines: number = DEFAULT_TOOL_OUTPUT_MAX_LINES,
   maxBytes: number = DEFAULT_TOOL_OUTPUT_MAX_BYTES,
 ): TruncatedToolOutput {
-  const lines = input.split(/\r?\n/);
-  const totalLines = lines.length;
+  // Scans for newlines instead of splitting the whole input: outputs can be megabytes and this
+  // runs whenever a thread's projection is rebuilt.
+  let totalLines = 1;
+  let clipEnd = -1;
+  for (let at = input.indexOf("\n"); at !== -1; at = input.indexOf("\n", at + 1)) {
+    if (totalLines === maxLines) {
+      clipEnd = at;
+    }
+    totalLines += 1;
+  }
   const totalBytes = UTF8_ENCODER.encode(input).byteLength;
 
   let clippedText = input;
   let wasTruncated = false;
 
-  if (totalLines > maxLines) {
-    clippedText = lines.slice(0, maxLines).join("\n");
+  if (totalLines > maxLines && clipEnd !== -1) {
+    // Same text as splitting on /\r?\n/ and joining the first `maxLines` lines with "\n".
+    const head = input.slice(0, clipEnd);
+    clippedText = (head.endsWith("\r") ? head.slice(0, -1) : head).replace(/\r\n/g, "\n");
     wasTruncated = true;
   }
 
-  const clippedBytes = UTF8_ENCODER.encode(clippedText);
+  // Every UTF-16 unit encodes to at least one byte, so a prefix one unit longer than the byte
+  // cap (keeping a surrogate pair whole) still covers the first `maxBytes` bytes.
+  const clippedBytes = UTF8_ENCODER.encode(
+    clippedText.length > maxBytes + 1 ? clippedText.slice(0, maxBytes + 1) : clippedText,
+  );
   if (clippedBytes.byteLength > maxBytes) {
     clippedText = UTF8_DECODER.decode(clippedBytes.slice(0, maxBytes));
     wasTruncated = true;

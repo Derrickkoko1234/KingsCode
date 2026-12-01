@@ -1,7 +1,7 @@
 //! Local dev-server discovery for the in-app browser preview (`local_servers.subscribe`).
 //!
-//! While at least one WebSocket client is subscribed, polls listening TCP sockets roughly every
-//! 2 seconds (`lsof -nP -iTCP -sTCP:LISTEN -F pcn` on macOS, with a bounded timeout), attributes
+//! While at least one WebSocket client is subscribed, polls listening TCP sockets with adaptive
+//! backoff starting at 2 seconds (`lsof -nP -iTCP -sTCP:LISTEN -F pcn` on macOS, with a bounded timeout), attributes
 //! each listener to its originating thread through PTY sessions, agent process groups, and
 //! worktree setup/project action processes (including descendants), and broadcasts updates only
 //! when the discovered set changes.
@@ -27,6 +27,7 @@ use crate::{DaemonState, now_ms};
 pub const KINGSCODE_DEV_UI_PORT: u16 = 5733;
 
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
+const MAX_POLL_INTERVAL: Duration = Duration::from_secs(15);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_ANCESTRY_DEPTH: usize = 64;
 
@@ -83,6 +84,11 @@ impl LocalServerMonitor {
 
     /// Runs one immediate scan and publishes the updated snapshot if the server list changed.
     pub async fn poll_once(&self, state: &DaemonState) -> LocalServersListResult {
+        let (snapshot, _) = self.poll_once_with_changed(state).await;
+        snapshot
+    }
+
+    async fn poll_once_with_changed(&self, state: &DaemonState) -> (LocalServersListResult, bool) {
         let servers = scan_attributed_local_servers(state).await;
         let snapshot = LocalServersListResult {
             servers,
@@ -100,7 +106,19 @@ impl LocalServerMonitor {
         if changed {
             let _ = self.tx.send(snapshot.clone());
         }
-        snapshot
+        (snapshot, changed)
+    }
+}
+
+/// Computes the next local-server poll interval: resets to `POLL_INTERVAL` (2 s) after a
+/// change, otherwise doubles `current` up to `MAX_POLL_INTERVAL` (15 s).
+pub(crate) fn next_poll_interval(current: Duration, changed: bool) -> Duration {
+    if changed {
+        POLL_INTERVAL
+    } else {
+        current
+            .saturating_mul(2)
+            .clamp(POLL_INTERVAL, MAX_POLL_INTERVAL)
     }
 }
 
@@ -124,18 +142,23 @@ impl Drop for LocalServerSubscription {
 pub fn spawn_local_server_poller(state: Arc<DaemonState>) {
     tokio::spawn(async move {
         let monitor = Arc::clone(&state.local_servers);
+        let mut interval = POLL_INTERVAL;
         loop {
             if state.shutting_down.load(Ordering::SeqCst) {
                 break;
             }
             if monitor.subscribers.load(Ordering::SeqCst) == 0 {
+                interval = POLL_INTERVAL;
                 monitor.wake.notified().await;
                 continue;
             }
-            let _ = monitor.poll_once(&state).await;
+            let (_, changed) = monitor.poll_once_with_changed(&state).await;
+            interval = next_poll_interval(interval, changed);
             tokio::select! {
-                _ = tokio::time::sleep(POLL_INTERVAL) => {}
-                _ = monitor.wake.notified() => {}
+                _ = tokio::time::sleep(interval) => {}
+                _ = monitor.wake.notified() => {
+                    interval = POLL_INTERVAL;
+                }
             }
         }
     });
@@ -812,5 +835,32 @@ nnot-a-port
         assert_eq!(monitor.subscriber_count(), 1);
         drop(sub_two);
         assert_eq!(monitor.subscriber_count(), 0);
+    }
+
+    #[test]
+    fn next_poll_interval_backs_off_to_15s_and_resets_on_change() {
+        use std::time::Duration;
+
+        let initial = Duration::from_secs(2);
+        let after_one_unchanged = super::next_poll_interval(initial, false);
+        assert_eq!(after_one_unchanged, Duration::from_secs(4));
+
+        let after_two_unchanged = super::next_poll_interval(after_one_unchanged, false);
+        assert_eq!(after_two_unchanged, Duration::from_secs(8));
+
+        let after_three_unchanged = super::next_poll_interval(after_two_unchanged, false);
+        assert_eq!(after_three_unchanged, Duration::from_secs(15));
+
+        let after_four_unchanged = super::next_poll_interval(after_three_unchanged, false);
+        assert_eq!(after_four_unchanged, Duration::from_secs(15));
+
+        assert_eq!(
+            super::next_poll_interval(after_four_unchanged, true),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            super::next_poll_interval(Duration::from_secs(0), false),
+            Duration::from_secs(2)
+        );
     }
 }

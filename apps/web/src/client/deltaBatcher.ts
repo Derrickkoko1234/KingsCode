@@ -14,7 +14,7 @@ export interface DeltaBatcherOptions {
   readonly fallbackMs?: number;
 }
 
-function deltaCoalesceKey(delta: EphemeralDelta): string {
+export function deltaCoalesceKey(delta: EphemeralDelta): string {
   switch (delta.kind) {
     case "text_delta":
       return `text:${delta.turn_id}:${delta.message_id}:${delta.content_index}`;
@@ -35,7 +35,10 @@ function deltaPayloadBytes(delta: EphemeralDelta): number {
   }
 }
 
-function mergeDeltaPair(existing: EphemeralDelta, incoming: EphemeralDelta): EphemeralDelta | null {
+export function mergeDeltaPair(
+  existing: EphemeralDelta,
+  incoming: EphemeralDelta,
+): EphemeralDelta | null {
   if (existing.kind === "text_delta" && incoming.kind === "text_delta") {
     return {
       ...existing,

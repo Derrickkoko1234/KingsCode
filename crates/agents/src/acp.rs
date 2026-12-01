@@ -257,6 +257,117 @@ struct PendingUserInputEntry {
     turn_id: Option<String>,
 }
 
+/// How often an in-progress tool call's update is persisted. ACP `tool_call_update`s carry the
+/// call's whole output so far, so persisting every one stored that output again per update (and
+/// wrote a new blob file once it passed 64 KiB). Updates in between are held, and only the
+/// latest is persisted: when the interval passes, the call finishes, or the turn moves on.
+const TOOL_UPDATE_PERSIST_INTERVAL: Duration = Duration::from_millis(750);
+
+/// In-progress tool updates of a turn held back by `TOOL_UPDATE_PERSIST_INTERVAL`.
+#[derive(Default)]
+struct HeldToolUpdates {
+    last_persisted_at: HashMap<String, Instant>,
+    /// Latest held `ToolCallUpdated` per call id, with when it becomes due.
+    held: HashMap<String, (DurableEvent, Instant)>,
+}
+
+impl HeldToolUpdates {
+    /// Returns the update to persist now, or `None` when it was held.
+    fn offer(
+        &mut self,
+        call_id: &str,
+        event: DurableEvent,
+        now: Instant,
+        persist_now: bool,
+    ) -> Option<DurableEvent> {
+        let due_at = self
+            .last_persisted_at
+            .get(call_id)
+            .map(|last| *last + TOOL_UPDATE_PERSIST_INTERVAL);
+        match due_at {
+            Some(due_at) if now < due_at && !persist_now => {
+                let event = match self.held.remove(call_id) {
+                    Some((held, _)) => keep_held_title(held, event),
+                    None => event,
+                };
+                self.held.insert(call_id.to_string(), (event, due_at));
+                None
+            }
+            _ => {
+                let event = match self.held.remove(call_id) {
+                    Some((held, _)) => keep_held_title(held, event),
+                    None => event,
+                };
+                self.last_persisted_at.insert(call_id.to_string(), now);
+                Some(event)
+            }
+        }
+    }
+
+    /// Ends throttling for a finished call, returning its held update to persist first.
+    fn take_for_finish(&mut self, call_id: &str) -> Option<DurableEvent> {
+        self.last_persisted_at.remove(call_id);
+        self.held.remove(call_id).map(|(event, _)| event)
+    }
+
+    fn next_due_at(&self) -> Option<Instant> {
+        self.held.values().map(|(_, due_at)| *due_at).min()
+    }
+
+    /// Removes the held updates due by `now` (all of them when `now` is `None`).
+    fn take_due(&mut self, now: Option<Instant>) -> Vec<DurableEvent> {
+        let due_ids: Vec<String> = self
+            .held
+            .iter()
+            .filter(|(_, (_, due_at))| now.is_none_or(|now| *due_at <= now))
+            .map(|(call_id, _)| call_id.clone())
+            .collect();
+        let mut due = Vec::with_capacity(due_ids.len());
+        for call_id in due_ids {
+            if let Some((event, _)) = self.held.remove(&call_id) {
+                if let Some(now) = now {
+                    self.last_persisted_at.insert(call_id, now);
+                }
+                due.push(event);
+            }
+        }
+        due
+    }
+}
+
+/// A later update without a title keeps the title of the held one it replaces, so a command
+/// named in a skipped update is not lost.
+fn keep_held_title(held: DurableEvent, next: DurableEvent) -> DurableEvent {
+    match (held, next) {
+        (
+            DurableEvent::ToolCallUpdated {
+                title: Some(held_title),
+                ..
+            },
+            DurableEvent::ToolCallUpdated {
+                thread_id,
+                turn_id,
+                call_id,
+                status,
+                title: None,
+                output,
+                raw_output,
+                images,
+            },
+        ) => DurableEvent::ToolCallUpdated {
+            thread_id,
+            turn_id,
+            call_id,
+            status,
+            title: Some(held_title),
+            output,
+            raw_output,
+            images,
+        },
+        (_, next) => next,
+    }
+}
+
 struct ActiveTurnState {
     turn_id: String,
     pre_commit_sha: Option<String>,
@@ -271,6 +382,7 @@ struct ActiveTurnState {
     thinking_offset: u64,
     content_index: u32,
     tool_calls: HashMap<String, String>,
+    held_tool_updates: HeldToolUpdates,
     last_context_used: Option<i64>,
     last_context_size: Option<i64>,
     last_cost_usd: Option<f64>,
@@ -296,6 +408,7 @@ impl ActiveTurnState {
             thinking_offset: 0,
             content_index: 0,
             tool_calls: HashMap::new(),
+            held_tool_updates: HeldToolUpdates::default(),
             last_context_used: None,
             last_context_size: None,
             last_cost_usd: None,
@@ -751,6 +864,23 @@ impl AcpActor {
         self.notify_active_turns(next);
     }
 
+    /// Persists held in-progress tool updates that are due by `now`, or all when `now` is `None`.
+    async fn persist_held_tool_updates(&self, turn: &mut ActiveTurnState, now: Option<Instant>) {
+        for event in turn.held_tool_updates.take_due(now) {
+            self.append_event(Some(&turn.turn_id), event).await;
+        }
+    }
+
+    async fn append_event(&self, turn_id: Option<&str>, event: DurableEvent) {
+        if let Err(err) = self
+            .store
+            .append_durable_event(&self.config.thread_id, turn_id, event)
+            .await
+        {
+            warn!(thread_id = %self.config.thread_id, error = %err, "failed to append durable event");
+        }
+    }
+
     /// Captures the post-turn checkpoint; runs before the turn is reported as ended.
     async fn capture_post_checkpoint(&self, turn: &mut ActiveTurnState) {
         record_post_checkpoint(
@@ -800,26 +930,24 @@ impl AcpActor {
     }
 
     async fn flush_open_buffers(&self, turn: &mut ActiveTurnState) {
+        self.persist_held_tool_updates(turn, None).await;
         if !turn.thinking_buf.is_empty() {
             let text = std::mem::take(&mut turn.thinking_buf);
             let thinking_id = std::mem::replace(&mut turn.thinking_id, Uuid::new_v4().to_string());
             let idx = turn.content_index;
             turn.content_index += 1;
             turn.thinking_offset = 0;
-            let _ = self
-                .store
-                .append_durable_event(
-                    &self.config.thread_id,
-                    Some(&turn.turn_id),
-                    DurableEvent::ThinkingCompleted {
-                        thread_id: self.config.thread_id.clone(),
-                        turn_id: turn.turn_id.clone(),
-                        message_id: thinking_id,
-                        content_index: idx,
-                        text,
-                    },
-                )
-                .await;
+            self.append_event(
+                Some(&turn.turn_id),
+                DurableEvent::ThinkingCompleted {
+                    thread_id: self.config.thread_id.clone(),
+                    turn_id: turn.turn_id.clone(),
+                    message_id: thinking_id,
+                    content_index: idx,
+                    text,
+                },
+            )
+            .await;
         }
         if !turn.message_buf.is_empty() {
             let text = std::mem::take(&mut turn.message_buf);
@@ -830,20 +958,17 @@ impl AcpActor {
             let idx = turn.content_index;
             turn.content_index += 1;
             turn.message_offset = 0;
-            let _ = self
-                .store
-                .append_durable_event(
-                    &self.config.thread_id,
-                    Some(&turn.turn_id),
-                    DurableEvent::MessageCompleted {
-                        thread_id: self.config.thread_id.clone(),
-                        turn_id: turn.turn_id.clone(),
-                        message_id,
-                        content_index: idx,
-                        text,
-                    },
-                )
-                .await;
+            self.append_event(
+                Some(&turn.turn_id),
+                DurableEvent::MessageCompleted {
+                    thread_id: self.config.thread_id.clone(),
+                    turn_id: turn.turn_id.clone(),
+                    message_id,
+                    content_index: idx,
+                    text,
+                },
+            )
+            .await;
         }
     }
 
@@ -885,22 +1010,19 @@ impl AcpActor {
                 )
                 .await;
             self.decrement_active_turns();
-            let _ = self
-                .store
-                .append_durable_event(
-                    &self.config.thread_id,
-                    Some(&turn.turn_id),
-                    DurableEvent::TurnFailed {
-                        thread_id: self.config.thread_id.clone(),
-                        turn_id: turn.turn_id.clone(),
-                        message,
-                        auth_required,
-                        failure_class,
-                        usage_limit_reset_at_ms,
-                        finished_at_ms,
-                    },
-                )
-                .await;
+            self.append_event(
+                Some(&turn.turn_id),
+                DurableEvent::TurnFailed {
+                    thread_id: self.config.thread_id.clone(),
+                    turn_id: turn.turn_id.clone(),
+                    message,
+                    auth_required,
+                    failure_class,
+                    usage_limit_reset_at_ms,
+                    finished_at_ms,
+                },
+            )
+            .await;
             self.notify_turn_ended(TurnOutcome::Failed);
         }
         self.interrupt_deadline = None;
@@ -927,19 +1049,16 @@ impl AcpActor {
                 .update_thread_status(&self.config.thread_id, ThreadStatus::Idle, None)
                 .await;
             self.decrement_active_turns();
-            let _ = self
-                .store
-                .append_durable_event(
-                    &self.config.thread_id,
-                    Some(&turn.turn_id),
-                    DurableEvent::TurnInterrupted {
-                        thread_id: self.config.thread_id.clone(),
-                        turn_id: turn.turn_id.clone(),
-                        reason: reason.to_string(),
-                        finished_at_ms,
-                    },
-                )
-                .await;
+            self.append_event(
+                Some(&turn.turn_id),
+                DurableEvent::TurnInterrupted {
+                    thread_id: self.config.thread_id.clone(),
+                    turn_id: turn.turn_id.clone(),
+                    reason: reason.to_string(),
+                    finished_at_ms,
+                },
+            )
+            .await;
             self.notify_turn_ended(TurnOutcome::Interrupted);
         }
         self.interrupt_deadline = None;
@@ -961,20 +1080,17 @@ impl AcpActor {
                 }))
                 .await;
             let _ = self.store.cancel_pending_approval(&approval_id).await;
-            let _ = self
-                .store
-                .append_durable_event(
-                    &self.config.thread_id,
-                    entry.turn_id.as_deref(),
-                    DurableEvent::PermissionResolved {
-                        thread_id: self.config.thread_id.clone(),
-                        turn_id: entry.turn_id.clone(),
-                        approval_id,
-                        status: ApprovalStatus::Cancelled,
-                        decision: None,
-                    },
-                )
-                .await;
+            self.append_event(
+                entry.turn_id.as_deref(),
+                DurableEvent::PermissionResolved {
+                    thread_id: self.config.thread_id.clone(),
+                    turn_id: entry.turn_id.clone(),
+                    approval_id,
+                    status: ApprovalStatus::Cancelled,
+                    decision: None,
+                },
+            )
+            .await;
         }
     }
 
@@ -992,20 +1108,17 @@ impl AcpActor {
                 }))
                 .await;
             let _ = self.store.cancel_pending_user_input(&request_id).await;
-            let _ = self
-                .store
-                .append_durable_event(
-                    &self.config.thread_id,
-                    entry.turn_id.as_deref(),
-                    DurableEvent::UserInputResolved {
-                        thread_id: self.config.thread_id.clone(),
-                        turn_id: entry.turn_id.clone(),
-                        request_id,
-                        status: UserInputStatus::Cancelled,
-                        content: None,
-                    },
-                )
-                .await;
+            self.append_event(
+                entry.turn_id.as_deref(),
+                DurableEvent::UserInputResolved {
+                    thread_id: self.config.thread_id.clone(),
+                    turn_id: entry.turn_id.clone(),
+                    request_id,
+                    status: UserInputStatus::Cancelled,
+                    content: None,
+                },
+            )
+            .await;
         }
     }
 
@@ -1462,19 +1575,16 @@ impl AcpActor {
                     if let Some(turn) = self.active_turn.as_mut() {
                         turn.produced_proposed_plan = true;
                     }
-                    let _ = self
-                        .store
-                        .append_durable_event(
-                            &self.config.thread_id,
-                            Some(&turn_id),
-                            DurableEvent::ProposedPlan {
-                                thread_id: self.config.thread_id.clone(),
-                                turn_id: turn_id.clone(),
-                                plan_id: Uuid::new_v4().to_string(),
-                                markdown,
-                            },
-                        )
-                        .await;
+                    self.append_event(
+                        Some(&turn_id),
+                        DurableEvent::ProposedPlan {
+                            thread_id: self.config.thread_id.clone(),
+                            turn_id: turn_id.clone(),
+                            plan_id: Uuid::new_v4().to_string(),
+                            markdown,
+                        },
+                    )
+                    .await;
                 }
                 self.reply_permission_option(req_id, &reject_option_id)
                     .await;
@@ -1533,10 +1643,7 @@ impl AcpActor {
                 RuleVerdict::Ask => None,
             };
             if let Some(decision) = auto_decision {
-                let _ = self
-                    .store
-                    .append_durable_event(&self.config.thread_id, turn_id.as_deref(), requested)
-                    .await;
+                self.append_event(turn_id.as_deref(), requested).await;
                 let (option_id, status) = match decision {
                     ApprovalDecision::Deny => (&reject_option_id, ApprovalStatus::Denied),
                     ApprovalDecision::AllowOnce | ApprovalDecision::AllowProject => {
@@ -1551,20 +1658,17 @@ impl AcpActor {
                     warn!(error = %err, "failed to record rule-based approval");
                 }
                 self.reply_permission_option(req_id, option_id).await;
-                let _ = self
-                    .store
-                    .append_durable_event(
-                        &self.config.thread_id,
-                        turn_id.as_deref(),
-                        DurableEvent::PermissionResolved {
-                            thread_id: self.config.thread_id.clone(),
-                            turn_id: turn_id.clone(),
-                            approval_id,
-                            status,
-                            decision: Some(decision),
-                        },
-                    )
-                    .await;
+                self.append_event(
+                    turn_id.as_deref(),
+                    DurableEvent::PermissionResolved {
+                        thread_id: self.config.thread_id.clone(),
+                        turn_id: turn_id.clone(),
+                        approval_id,
+                        status,
+                        decision: Some(decision),
+                    },
+                )
+                .await;
                 return;
             }
 
@@ -1581,10 +1685,7 @@ impl AcpActor {
                 .store
                 .update_thread_status(&self.config.thread_id, ThreadStatus::WaitingApproval, None)
                 .await;
-            let _ = self
-                .store
-                .append_durable_event(&self.config.thread_id, turn_id.as_deref(), requested)
-                .await;
+            self.append_event(turn_id.as_deref(), requested).await;
             return;
         }
 
@@ -1635,20 +1736,17 @@ impl AcpActor {
                 .store
                 .update_thread_status(&self.config.thread_id, ThreadStatus::WaitingApproval, None)
                 .await;
-            let _ = self
-                .store
-                .append_durable_event(
-                    &self.config.thread_id,
-                    turn_id.as_deref(),
-                    DurableEvent::UserInputRequested {
-                        thread_id: self.config.thread_id.clone(),
-                        turn_id: turn_id.clone(),
-                        request_id,
-                        message: pending.message,
-                        requested_schema: pending.requested_schema,
-                    },
-                )
-                .await;
+            self.append_event(
+                turn_id.as_deref(),
+                DurableEvent::UserInputRequested {
+                    thread_id: self.config.thread_id.clone(),
+                    turn_id: turn_id.clone(),
+                    request_id,
+                    message: pending.message,
+                    requested_schema: pending.requested_schema,
+                },
+            )
+            .await;
             return;
         }
 
@@ -1716,17 +1814,14 @@ impl AcpActor {
                 if !self.is_replaying_load
                     && let Some(turn) = self.active_turn.as_ref()
                 {
-                    let _ = self
-                        .store
-                        .append_durable_event(
-                            &self.config.thread_id,
-                            Some(&turn.turn_id),
-                            DurableEvent::ModeChanged {
-                                thread_id: self.config.thread_id.clone(),
-                                mode_id: mode_id.to_string(),
-                            },
-                        )
-                        .await;
+                    self.append_event(
+                        Some(&turn.turn_id),
+                        DurableEvent::ModeChanged {
+                            thread_id: self.config.thread_id.clone(),
+                            mode_id: mode_id.to_string(),
+                        },
+                    )
+                    .await;
                 }
             }
             return;
@@ -1746,17 +1841,14 @@ impl AcpActor {
         if kind == "available_commands_update" {
             let commands = parse_available_commands(update);
             let turn_id = self.active_turn.as_ref().map(|t| t.turn_id.as_str());
-            let _ = self
-                .store
-                .append_durable_event(
-                    &self.config.thread_id,
-                    turn_id,
-                    DurableEvent::AvailableCommandsUpdated {
-                        thread_id: self.config.thread_id.clone(),
-                        commands,
-                    },
-                )
-                .await;
+            self.append_event(
+                turn_id,
+                DurableEvent::AvailableCommandsUpdated {
+                    thread_id: self.config.thread_id.clone(),
+                    commands,
+                },
+            )
+            .await;
             return;
         }
 
@@ -1775,20 +1867,17 @@ impl AcpActor {
                         let idx = turn.content_index;
                         turn.content_index += 1;
                         turn.thinking_offset = 0;
-                        let _ = self
-                            .store
-                            .append_durable_event(
-                                &self.config.thread_id,
-                                Some(&turn.turn_id),
-                                DurableEvent::ThinkingCompleted {
-                                    thread_id: self.config.thread_id.clone(),
-                                    turn_id: turn.turn_id.clone(),
-                                    message_id: thinking_id,
-                                    content_index: idx,
-                                    text,
-                                },
-                            )
-                            .await;
+                        self.append_event(
+                            Some(&turn.turn_id),
+                            DurableEvent::ThinkingCompleted {
+                                thread_id: self.config.thread_id.clone(),
+                                turn_id: turn.turn_id.clone(),
+                                message_id: thinking_id,
+                                content_index: idx,
+                                text,
+                            },
+                        )
+                        .await;
                     }
                     let offset = turn.message_offset;
                     let chunk_len = match u64::try_from(chunk.len()) {
@@ -1858,22 +1947,19 @@ impl AcpActor {
                     .map(str::to_string);
                 turn.tool_calls.insert(call_id.clone(), title.clone());
                 let started_call_id = call_id.clone();
-                let _ = self
-                    .store
-                    .append_durable_event(
-                        &self.config.thread_id,
-                        Some(&turn.turn_id),
-                        DurableEvent::ToolCallStarted {
-                            thread_id: self.config.thread_id.clone(),
-                            turn_id: turn.turn_id.clone(),
-                            call_id,
-                            title,
-                            tool_kind,
-                            raw_input,
-                            parent_call_id,
-                        },
-                    )
-                    .await;
+                self.append_event(
+                    Some(&turn.turn_id),
+                    DurableEvent::ToolCallStarted {
+                        thread_id: self.config.thread_id.clone(),
+                        turn_id: turn.turn_id.clone(),
+                        call_id,
+                        title,
+                        tool_kind,
+                        raw_input,
+                        parent_call_id,
+                    },
+                )
+                .await;
                 // The start event has no image field, so images sent with it follow as an update.
                 let stored = store_tool_images(
                     &self.store,
@@ -1882,23 +1968,20 @@ impl AcpActor {
                 )
                 .await;
                 if !stored.refs.is_empty() || !stored.notes.is_empty() {
-                    let _ = self
-                        .store
-                        .append_durable_event(
-                            &self.config.thread_id,
-                            Some(&turn.turn_id),
-                            DurableEvent::ToolCallUpdated {
-                                thread_id: self.config.thread_id.clone(),
-                                turn_id: turn.turn_id.clone(),
-                                call_id: started_call_id,
-                                status: "in_progress".to_string(),
-                                title: None,
-                                output: output_with_notes(None, &stored.notes),
-                                raw_output: None,
-                                images: stored.refs,
-                            },
-                        )
-                        .await;
+                    self.append_event(
+                        Some(&turn.turn_id),
+                        DurableEvent::ToolCallUpdated {
+                            thread_id: self.config.thread_id.clone(),
+                            turn_id: turn.turn_id.clone(),
+                            call_id: started_call_id,
+                            status: "in_progress".to_string(),
+                            title: None,
+                            output: output_with_notes(None, &stored.notes),
+                            raw_output: None,
+                            images: stored.refs,
+                        },
+                    )
+                    .await;
                 }
             }
             "tool_call_update" => {
@@ -1959,10 +2042,32 @@ impl AcpActor {
                             images,
                         }
                     };
-                let _ = self
-                    .store
-                    .append_durable_event(&self.config.thread_id, Some(&turn.turn_id), durable)
-                    .await;
+                let now = Instant::now();
+                match &durable {
+                    DurableEvent::ToolCallFinished { call_id, .. } => {
+                        // The held update goes first: a final event without output keeps the
+                        // output the client last saw.
+                        if let Some(held) = turn.held_tool_updates.take_for_finish(call_id) {
+                            self.append_event(Some(&turn.turn_id), held).await;
+                        }
+                        self.append_event(Some(&turn.turn_id), durable).await;
+                    }
+                    DurableEvent::ToolCallUpdated {
+                        call_id, images, ..
+                    } => {
+                        // Image refs are only in the update that carried them, so it is never
+                        // replaced by a later held one.
+                        let persist_now = !images.is_empty();
+                        let call_id = call_id.clone();
+                        if let Some(event) =
+                            turn.held_tool_updates
+                                .offer(&call_id, durable, now, persist_now)
+                        {
+                            self.append_event(Some(&turn.turn_id), event).await;
+                        }
+                    }
+                    _ => self.append_event(Some(&turn.turn_id), durable).await,
+                }
             }
             "plan" => {
                 let mut entries = Vec::new();
@@ -1986,18 +2091,15 @@ impl AcpActor {
                         });
                     }
                 }
-                let _ = self
-                    .store
-                    .append_durable_event(
-                        &self.config.thread_id,
-                        Some(&turn.turn_id),
-                        DurableEvent::PlanUpdated {
-                            thread_id: self.config.thread_id.clone(),
-                            turn_id: turn.turn_id.clone(),
-                            entries,
-                        },
-                    )
-                    .await;
+                self.append_event(
+                    Some(&turn.turn_id),
+                    DurableEvent::PlanUpdated {
+                        thread_id: self.config.thread_id.clone(),
+                        turn_id: turn.turn_id.clone(),
+                        entries,
+                    },
+                )
+                .await;
             }
             "usage_update" => {
                 let used = match update.get("used").and_then(Value::as_u64) {
@@ -2016,20 +2118,17 @@ impl AcpActor {
                     None
                 };
                 turn.last_cost_usd = cost_usd;
-                let _ = self
-                    .store
-                    .append_durable_event(
-                        &self.config.thread_id,
-                        Some(&turn.turn_id),
-                        DurableEvent::ContextUsage {
-                            thread_id: self.config.thread_id.clone(),
-                            turn_id: turn.turn_id.clone(),
-                            used,
-                            size,
-                            cost_usd,
-                        },
-                    )
-                    .await;
+                self.append_event(
+                    Some(&turn.turn_id),
+                    DurableEvent::ContextUsage {
+                        thread_id: self.config.thread_id.clone(),
+                        turn_id: turn.turn_id.clone(),
+                        used,
+                        size,
+                        cost_usd,
+                    },
+                )
+                .await;
             }
             "user_message_chunk" | "session_info_update" => {
                 debug!(kind = %kind, "received ACP informational update");
@@ -2299,19 +2398,16 @@ impl AcpActor {
                             .update_thread_status(&self.config.thread_id, ThreadStatus::Idle, None)
                             .await;
                         self.decrement_active_turns();
-                        let _ = self
-                            .store
-                            .append_durable_event(
-                                &self.config.thread_id,
-                                Some(&turn.turn_id),
-                                DurableEvent::TurnInterrupted {
-                                    thread_id: self.config.thread_id.clone(),
-                                    turn_id: turn.turn_id.clone(),
-                                    reason: "cancelled".to_string(),
-                                    finished_at_ms,
-                                },
-                            )
-                            .await;
+                        self.append_event(
+                            Some(&turn.turn_id),
+                            DurableEvent::TurnInterrupted {
+                                thread_id: self.config.thread_id.clone(),
+                                turn_id: turn.turn_id.clone(),
+                                reason: "cancelled".to_string(),
+                                finished_at_ms,
+                            },
+                        )
+                        .await;
                         self.notify_turn_ended(TurnOutcome::Interrupted);
                     } else {
                         if turn.interaction_mode == InteractionMode::Plan
@@ -2319,19 +2415,16 @@ impl AcpActor {
                             && let Some(markdown) = turn.last_assistant_message.take()
                             && !markdown.trim().is_empty()
                         {
-                            let _ = self
-                                .store
-                                .append_durable_event(
-                                    &self.config.thread_id,
-                                    Some(&turn.turn_id),
-                                    DurableEvent::ProposedPlan {
-                                        thread_id: self.config.thread_id.clone(),
-                                        turn_id: turn.turn_id.clone(),
-                                        plan_id: Uuid::new_v4().to_string(),
-                                        markdown,
-                                    },
-                                )
-                                .await;
+                            self.append_event(
+                                Some(&turn.turn_id),
+                                DurableEvent::ProposedPlan {
+                                    thread_id: self.config.thread_id.clone(),
+                                    turn_id: turn.turn_id.clone(),
+                                    plan_id: Uuid::new_v4().to_string(),
+                                    markdown,
+                                },
+                            )
+                            .await;
                         }
                         let _ = self
                             .store
@@ -2348,19 +2441,16 @@ impl AcpActor {
                             .update_thread_status(&self.config.thread_id, ThreadStatus::Idle, None)
                             .await;
                         self.decrement_active_turns();
-                        let _ = self
-                            .store
-                            .append_durable_event(
-                                &self.config.thread_id,
-                                Some(&turn.turn_id),
-                                DurableEvent::TurnCompleted {
-                                    thread_id: self.config.thread_id.clone(),
-                                    turn_id: turn.turn_id.clone(),
-                                    stop_reason,
-                                    finished_at_ms,
-                                },
-                            )
-                            .await;
+                        self.append_event(
+                            Some(&turn.turn_id),
+                            DurableEvent::TurnCompleted {
+                                thread_id: self.config.thread_id.clone(),
+                                turn_id: turn.turn_id.clone(),
+                                stop_reason,
+                                finished_at_ms,
+                            },
+                        )
+                        .await;
                         self.notify_turn_ended(TurnOutcome::Completed);
                     }
                 }
@@ -2452,20 +2542,17 @@ impl AcpActor {
                             )
                             .await;
                     }
-                    let _ = self
-                        .store
-                        .append_durable_event(
-                            &self.config.thread_id,
-                            entry.turn_id.as_deref(),
-                            DurableEvent::PermissionResolved {
-                                thread_id: self.config.thread_id.clone(),
-                                turn_id: entry.turn_id.clone(),
-                                approval_id,
-                                status,
-                                decision: Some(decision),
-                            },
-                        )
-                        .await;
+                    self.append_event(
+                        entry.turn_id.as_deref(),
+                        DurableEvent::PermissionResolved {
+                            thread_id: self.config.thread_id.clone(),
+                            turn_id: entry.turn_id.clone(),
+                            approval_id,
+                            status,
+                            decision: Some(decision),
+                        },
+                    )
+                    .await;
                 }
                 None
             }
@@ -2518,20 +2605,17 @@ impl AcpActor {
                             )
                             .await;
                     }
-                    let _ = self
-                        .store
-                        .append_durable_event(
-                            &self.config.thread_id,
-                            entry.turn_id.as_deref(),
-                            DurableEvent::UserInputResolved {
-                                thread_id: self.config.thread_id.clone(),
-                                turn_id: entry.turn_id.clone(),
-                                request_id,
-                                status,
-                                content: resolved_content,
-                            },
-                        )
-                        .await;
+                    self.append_event(
+                        entry.turn_id.as_deref(),
+                        DurableEvent::UserInputResolved {
+                            thread_id: self.config.thread_id.clone(),
+                            turn_id: entry.turn_id.clone(),
+                            request_id,
+                            status,
+                            content: resolved_content,
+                        },
+                    )
+                    .await;
                 }
                 None
             }
@@ -2598,24 +2682,25 @@ impl AcpActor {
         if cancel_running && self.active_turn.is_some() {
             self.interrupt_active_turn("shutdown").await;
         }
-        let _ = self
-            .store
-            .append_durable_event(
-                &self.config.thread_id,
-                None,
-                DurableEvent::SessionExited {
-                    thread_id: self.config.thread_id.clone(),
-                    code: exit_code,
-                    stderr_tail,
-                },
-            )
-            .await;
+        self.append_event(
+            None,
+            DurableEvent::SessionExited {
+                thread_id: self.config.thread_id.clone(),
+                code: exit_code,
+                stderr_tail,
+            },
+        )
+        .await;
     }
 
     async fn run(mut self, mut cmd_rx: mpsc::Receiver<SessionCommand>) {
         loop {
             let sleep_until = self.interrupt_deadline;
             let has_process = self.process.is_some();
+            let held_tool_updates_due_at = self
+                .active_turn
+                .as_ref()
+                .and_then(|turn| turn.held_tool_updates.next_due_at());
 
             tokio::select! {
                 cmd_opt = cmd_rx.recv() => {
@@ -2673,7 +2758,136 @@ impl AcpActor {
                         self.shutdown_process(true).await;
                     }
                 }
+                _ = async {
+                    match held_tool_updates_due_at {
+                        Some(due_at) => tokio::time::sleep_until(due_at).await,
+                        None => std::future::pending().await,
+                    }
+                }, if held_tool_updates_due_at.is_some() => {
+                    if let Some(mut turn) = self.active_turn.take() {
+                        self.persist_held_tool_updates(&mut turn, Some(Instant::now())).await;
+                        self.active_turn = Some(turn);
+                    }
+                }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod held_tool_update_tests {
+    use super::*;
+
+    fn update(call_id: &str, title: Option<&str>, output: &str) -> DurableEvent {
+        DurableEvent::ToolCallUpdated {
+            thread_id: "thread".to_string(),
+            turn_id: "turn".to_string(),
+            call_id: call_id.to_string(),
+            status: "in_progress".to_string(),
+            title: title.map(str::to_string),
+            output: Some(output.to_string()),
+            raw_output: None,
+            images: Vec::new(),
+        }
+    }
+
+    fn output_of(event: &DurableEvent) -> Option<&str> {
+        match event {
+            DurableEvent::ToolCallUpdated { output, .. } => output.as_deref(),
+            _ => None,
+        }
+    }
+
+    fn title_of(event: &DurableEvent) -> Option<&str> {
+        match event {
+            DurableEvent::ToolCallUpdated { title, .. } => title.as_deref(),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn holds_updates_within_the_interval_and_keeps_only_the_latest() {
+        let mut held = HeldToolUpdates::default();
+        let start = Instant::now();
+
+        let first = held.offer("call", update("call", None, "a"), start, false);
+        assert_eq!(first.as_ref().and_then(output_of), Some("a"));
+
+        let later = start + Duration::from_millis(100);
+        assert!(
+            held.offer(
+                "call",
+                update("call", Some("cargo build"), "ab"),
+                later,
+                false
+            )
+            .is_none()
+        );
+        assert!(
+            held.offer("call", update("call", None, "abc"), later, false)
+                .is_none()
+        );
+        assert_eq!(
+            held.next_due_at(),
+            Some(start + TOOL_UPDATE_PERSIST_INTERVAL)
+        );
+
+        // Not due yet, then due: only the latest is persisted, with the skipped update's title.
+        assert!(held.take_due(Some(later)).is_empty());
+        let due = held.take_due(Some(start + TOOL_UPDATE_PERSIST_INTERVAL));
+        assert_eq!(due.len(), 1);
+        assert_eq!(due.first().and_then(output_of), Some("abc"));
+        assert_eq!(due.first().and_then(title_of), Some("cargo build"));
+        assert!(held.next_due_at().is_none());
+    }
+
+    #[test]
+    fn persist_now_and_finish_release_the_held_update() {
+        let mut held = HeldToolUpdates::default();
+        let start = Instant::now();
+        let later = start + Duration::from_millis(10);
+
+        assert!(
+            held.offer("call", update("call", None, "a"), start, false)
+                .is_some()
+        );
+        assert!(
+            held.offer("call", update("call", None, "ab"), later, false)
+                .is_none()
+        );
+        let forced = held.offer("call", update("call", None, "abc"), later, true);
+        assert_eq!(forced.as_ref().and_then(output_of), Some("abc"));
+        assert!(held.next_due_at().is_none());
+
+        assert!(
+            held.offer("call", update("call", None, "abcd"), later, false)
+                .is_none()
+        );
+        let before_finish = held.take_for_finish("call");
+        assert_eq!(before_finish.as_ref().and_then(output_of), Some("abcd"));
+        // After finishing, a new update for the call is not throttled.
+        assert!(
+            held.offer("call", update("call", None, "x"), later, false)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn flushing_without_a_time_releases_every_held_update() {
+        let mut held = HeldToolUpdates::default();
+        let start = Instant::now();
+        let later = start + Duration::from_millis(10);
+        for call_id in ["one", "two"] {
+            assert!(
+                held.offer(call_id, update(call_id, None, "a"), start, false)
+                    .is_some()
+            );
+            assert!(
+                held.offer(call_id, update(call_id, None, "ab"), later, false)
+                    .is_none()
+            );
+        }
+        assert_eq!(held.take_due(None).len(), 2);
+        assert!(held.next_due_at().is_none());
     }
 }

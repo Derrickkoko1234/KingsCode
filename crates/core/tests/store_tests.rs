@@ -10,7 +10,7 @@ use kingscode_protocol::{
     AcpAgentConfig, AcpAgentEnvVar, AppSettings, ApprovalDecision, ApprovalRuleDecision,
     ApprovalRulesUpsertParams, ApprovalStatus, CheckpointFileSummary, DurableEvent, EphemeralDelta,
     InteractionMode, Project, ProjectAddParams, ProviderKind, RuntimeMode, Thread,
-    ThreadCreateParams, ThreadStatus, TurnStatus,
+    ThreadCreateParams, ThreadEventRecord, ThreadStatus, TurnStatus,
 };
 
 fn ok_or_panic<T, E: Debug>(res: Result<T, E>, ctx: &str) -> T {
@@ -2103,6 +2103,177 @@ async fn search_thread_messages_matches_snippets_filters_and_short_queries() {
 }
 
 #[tokio::test]
+async fn search_thread_messages_requires_all_tokens_and_excludes_non_matching_threads() {
+    use kingscode_protocol::ThreadSearchMessagesParams;
+
+    let data_dir = ok_or_panic(tempfile::tempdir(), "tempdir");
+    let proj_dir = ok_or_panic(tempfile::tempdir(), "proj tempdir");
+    let (store, project) = store_with_project(&data_dir, &proj_dir).await;
+
+    let create_named_thread = |title: &str| ThreadCreateParams {
+        id: None,
+        project_id: project.id.clone(),
+        title: Some(title.to_string()),
+        provider: None,
+        provider_agent_id: None,
+        model: None,
+        workspace_mode: None,
+        runtime_mode: None,
+        interaction_mode: None,
+        branch: None,
+        base_ref: None,
+        worktree_path: None,
+        start_from_origin: None,
+        initial_message: None,
+        worktree_submodules: None,
+    };
+
+    let matching_thread = ok_or_panic(
+        store
+            .create_thread(create_named_thread("General notes"), "opencode")
+            .await,
+        "create matching_thread",
+    );
+    let partial_thread = ok_or_panic(
+        store
+            .create_thread(create_named_thread("Other notes"), "opencode")
+            .await,
+        "create partial_thread",
+    );
+    let unrelated_thread = ok_or_panic(
+        store
+            .create_thread(create_named_thread("Unrelated"), "opencode")
+            .await,
+        "create unrelated_thread",
+    );
+
+    let matching_turn = ok_or_panic(
+        store.create_turn(&matching_thread.id).await,
+        "matching_turn",
+    );
+    let partial_turn = ok_or_panic(store.create_turn(&partial_thread.id).await, "partial_turn");
+    let unrelated_turn = ok_or_panic(
+        store.create_turn(&unrelated_thread.id).await,
+        "unrelated_turn",
+    );
+
+    ok_or_panic(
+        store
+            .append_durable_event(
+                &matching_thread.id,
+                Some(&matching_turn.id),
+                DurableEvent::UserMessage {
+                    thread_id: matching_thread.id.clone(),
+                    turn_id: matching_turn.id.clone(),
+                    message_id: "match-1".to_string(),
+                    text: "Check the AlphaWidget configuration before BetaService starts."
+                        .to_string(),
+                    attachments: Vec::new(),
+                    context_json: None,
+                },
+            )
+            .await,
+        "append matching message",
+    );
+    ok_or_panic(
+        store
+            .append_durable_event(
+                &partial_thread.id,
+                Some(&partial_turn.id),
+                DurableEvent::MessageCompleted {
+                    thread_id: partial_thread.id.clone(),
+                    turn_id: partial_turn.id.clone(),
+                    message_id: "partial-1".to_string(),
+                    content_index: 0,
+                    text: "Only AlphaWidget is mentioned here.".to_string(),
+                },
+            )
+            .await,
+        "append partial message",
+    );
+    ok_or_panic(
+        store
+            .append_durable_event(
+                &unrelated_thread.id,
+                Some(&unrelated_turn.id),
+                DurableEvent::UserMessage {
+                    thread_id: unrelated_thread.id.clone(),
+                    turn_id: unrelated_turn.id.clone(),
+                    message_id: "unrelated-1".to_string(),
+                    text: "Completely different topic.".to_string(),
+                    attachments: Vec::new(),
+                    context_json: None,
+                },
+            )
+            .await,
+        "append unrelated message",
+    );
+
+    let result = ok_or_panic(
+        store
+            .search_thread_messages(&ThreadSearchMessagesParams {
+                query: "betaservice alphawidget".to_string(),
+                project_ids: None,
+                limit: None,
+                titles_only: None,
+            })
+            .await,
+        "two-token search",
+    );
+
+    assert_eq!(result.matches.len(), 1);
+    assert_eq!(result.threads.len(), 1);
+    let Some(first_match) = result.matches.first() else {
+        panic!("expected one match");
+    };
+    assert_eq!(first_match.thread_id, matching_thread.id);
+    assert_eq!(first_match.message_id.as_deref(), Some("match-1"));
+    assert_eq!(first_match.hits, 2);
+    assert!(
+        !result
+            .matches
+            .iter()
+            .any(|m| m.thread_id == partial_thread.id || m.thread_id == unrelated_thread.id)
+    );
+
+    // Non-ASCII upper case in the text still matches a lower-case query (SQLite's lower() only
+    // folds ASCII, so such tokens are matched in Rust).
+    ok_or_panic(
+        store
+            .append_durable_event(
+                &unrelated_thread.id,
+                Some(&unrelated_turn.id),
+                DurableEvent::MessageCompleted {
+                    thread_id: unrelated_thread.id.clone(),
+                    turn_id: unrelated_turn.id.clone(),
+                    message_id: "unicode-1".to_string(),
+                    content_index: 1,
+                    text: "ÄRGER mit dem Build".to_string(),
+                },
+            )
+            .await,
+        "append unicode message",
+    );
+    let unicode_result = ok_or_panic(
+        store
+            .search_thread_messages(&ThreadSearchMessagesParams {
+                query: "ärger build".to_string(),
+                project_ids: None,
+                limit: None,
+                titles_only: None,
+            })
+            .await,
+        "unicode search",
+    );
+    assert!(
+        unicode_result
+            .matches
+            .iter()
+            .any(|m| m.message_id.as_deref() == Some("unicode-1"))
+    );
+}
+
+#[tokio::test]
 async fn keybindings_round_trip_in_settings() {
     let data_dir = ok_or_panic(tempfile::tempdir(), "tempdir");
     let db = ok_or_panic(CoreDb::open(data_dir.path()).await, "CoreDb::open");
@@ -3018,4 +3189,167 @@ async fn update_thread_workspace_persists_branch_and_worktree() {
     );
     let reread = ok_or_panic(store.get_thread(&thread.id).await, "get_thread");
     assert_eq!(reread.branch.as_deref(), Some("feature/y"));
+}
+
+#[tokio::test]
+async fn windowed_subscribe_replays_newest_turns_and_pages_older_ones() {
+    let data_dir = ok_or_panic(tempfile::tempdir(), "tempdir");
+    let proj_dir = ok_or_panic(tempfile::tempdir(), "proj tempdir");
+    let (store, project) = store_with_project(&data_dir, &proj_dir).await;
+    let thread = ok_or_panic(
+        store
+            .create_thread(
+                ThreadCreateParams {
+                    id: None,
+                    project_id: project.id.clone(),
+                    title: Some("Paged".to_string()),
+                    provider: None,
+                    provider_agent_id: None,
+                    model: None,
+                    workspace_mode: None,
+                    runtime_mode: None,
+                    interaction_mode: None,
+                    branch: None,
+                    base_ref: None,
+                    worktree_path: None,
+                    start_from_origin: None,
+                    initial_message: None,
+                    worktree_submodules: None,
+                },
+                "opencode",
+            )
+            .await,
+        "create_thread",
+    );
+
+    // Five turns, each with one user message; the first also records thread state (a mode).
+    let mut turns = Vec::new();
+    for index in 0..5 {
+        let turn = ok_or_panic(store.create_turn(&thread.id).await, "create_turn");
+        ok_or_panic(
+            store
+                .append_durable_event(
+                    &thread.id,
+                    Some(&turn.id),
+                    DurableEvent::UserMessage {
+                        thread_id: thread.id.clone(),
+                        turn_id: turn.id.clone(),
+                        message_id: format!("message-{index}"),
+                        text: format!("turn {index}"),
+                        attachments: Vec::new(),
+                        context_json: None,
+                    },
+                )
+                .await,
+            "append user message",
+        );
+        if index == 0 {
+            ok_or_panic(
+                store
+                    .append_durable_event(
+                        &thread.id,
+                        Some(&turn.id),
+                        DurableEvent::ModeChanged {
+                            thread_id: thread.id.clone(),
+                            mode_id: "plan".to_string(),
+                        },
+                    )
+                    .await,
+                "append mode change",
+            );
+        }
+        turns.push(turn);
+    }
+    let message_ids = |events: &[ThreadEventRecord]| -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|record| match &record.event {
+                DurableEvent::UserMessage { message_id, .. } => Some(message_id.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let has_mode_change = |events: &[ThreadEventRecord]| {
+        events
+            .iter()
+            .any(|record| matches!(record.event, DurableEvent::ModeChanged { .. }))
+    };
+    let turn_index = |position: usize| match turns.get(position) {
+        Some(turn) => turn.turn_index,
+        None => panic!("missing turn {position}"),
+    };
+
+    // A full replay is unchanged.
+    let full = ok_or_panic(
+        store.subscribe_thread(&thread.id, 0).await,
+        "full subscribe",
+    );
+    assert_eq!(message_ids(&full.initial.events).len(), 5);
+    assert_eq!(full.initial.history_start_turn_index, None);
+
+    // The newest two turns, plus thread state recorded under the first turn.
+    let windowed = ok_or_panic(
+        store.subscribe_thread_window(&thread.id, 0, Some(2)).await,
+        "windowed subscribe",
+    );
+    assert_eq!(
+        message_ids(&windowed.initial.events),
+        ["message-3", "message-4"]
+    );
+    assert!(has_mode_change(&windowed.initial.events));
+    assert_eq!(
+        windowed.initial.history_start_turn_index,
+        Some(turn_index(3))
+    );
+    assert_eq!(
+        windowed.initial.last_replayed_seq,
+        full.initial.last_replayed_seq
+    );
+
+    // Pages walk back to the first turn, then report the thread complete.
+    let page = ok_or_panic(
+        store
+            .read_thread_history_page(&thread.id, turn_index(3), Some(2))
+            .await,
+        "first page",
+    );
+    assert_eq!(message_ids(&page.events), ["message-1", "message-2"]);
+    assert!(!has_mode_change(&page.events));
+    assert_eq!(page.history_start_turn_index, Some(turn_index(1)));
+    let last = ok_or_panic(
+        store
+            .read_thread_history_page(&thread.id, turn_index(1), Some(2))
+            .await,
+        "last page",
+    );
+    assert_eq!(message_ids(&last.events), ["message-0"]);
+    assert_eq!(last.history_start_turn_index, None);
+
+    // A resumed subscribe replays only newer events, never a window.
+    let resumed = ok_or_panic(
+        store
+            .subscribe_thread_window(&thread.id, full.initial.last_replayed_seq, Some(2))
+            .await,
+        "resumed subscribe",
+    );
+    assert!(resumed.initial.events.is_empty());
+    assert_eq!(resumed.initial.history_start_turn_index, None);
+
+    // Rolled-back turns are kept in the window but not counted toward its size.
+    ok_or_panic(
+        store.supersede_turns_after(&thread.id, turn_index(2)).await,
+        "supersede",
+    );
+    let after_rollback = ok_or_panic(
+        store.subscribe_thread_window(&thread.id, 0, Some(2)).await,
+        "subscribe after rollback",
+    );
+    assert_eq!(
+        message_ids(&after_rollback.initial.events),
+        ["message-1", "message-2", "message-3", "message-4"]
+    );
+    assert_eq!(
+        after_rollback.initial.history_start_turn_index,
+        Some(turn_index(1))
+    );
 }

@@ -1585,8 +1585,8 @@ impl AgentManager {
             Err(_) => Vec::new(),
         };
         for approval in approvals {
-            if let Ok(true) = self.store.cancel_pending_approval(&approval.id).await {
-                let _ = self
+            if let Ok(true) = self.store.cancel_pending_approval(&approval.id).await
+                && let Err(err) = self
                     .store
                     .append_durable_event(
                         thread_id,
@@ -1599,7 +1599,9 @@ impl AgentManager {
                             decision: None,
                         },
                     )
-                    .await;
+                    .await
+            {
+                warn!(thread_id = %thread_id, error = %err, "failed to append durable event");
             }
         }
         let questions = match self.store.list_pending_user_inputs(Some(thread_id)).await {
@@ -1607,8 +1609,8 @@ impl AgentManager {
             Err(_) => Vec::new(),
         };
         for question in questions {
-            if let Ok(true) = self.store.cancel_pending_user_input(&question.id).await {
-                let _ = self
+            if let Ok(true) = self.store.cancel_pending_user_input(&question.id).await
+                && let Err(err) = self
                     .store
                     .append_durable_event(
                         thread_id,
@@ -1621,7 +1623,9 @@ impl AgentManager {
                             content: None,
                         },
                     )
-                    .await;
+                    .await
+            {
+                warn!(thread_id = %thread_id, error = %err, "failed to append durable event");
             }
         }
         let (Some(turn_id), Some(TurnStatus::Running)) =
@@ -1637,7 +1641,7 @@ impl AgentManager {
             .store
             .update_thread_status(thread_id, ThreadStatus::Idle, None)
             .await;
-        let _ = self
+        if let Err(err) = self
             .store
             .append_durable_event(
                 thread_id,
@@ -1649,7 +1653,10 @@ impl AgentManager {
                     finished_at_ms: crate::acp::now_epoch_ms(),
                 },
             )
-            .await;
+            .await
+        {
+            warn!(thread_id = %thread_id, error = %err, "failed to append durable event");
+        }
         // Queued follow-ups pause after an interruption, as they do for a normal Stop.
         let _ = self
             .turn_ended_tx

@@ -38,18 +38,18 @@ use kingscode_protocol::{
     ThreadArchiveParams, ThreadArchiveResult, ThreadCreateParams, ThreadCreateResult,
     ThreadDeleteParams, ThreadDeleteResult, ThreadForkParams, ThreadForkResult,
     ThreadGenerateBranchNameParams, ThreadGenerateBranchNameResult, ThreadGenerateTitleParams,
-    ThreadGenerateTitleResult, ThreadGetParams, ThreadGetResult, ThreadLimitRecoveryParams,
-    ThreadLimitRecoveryResult, ThreadListParams, ThreadListResult, ThreadOrganizeParams,
-    ThreadOrganizeResult, ThreadRenameParams, ThreadRenameResult, ThreadSearchMessagesParams,
-    ThreadSetInteractionModeParams, ThreadSetInteractionModeResult, ThreadSetRuntimeModeParams,
-    ThreadSetRuntimeModeResult, ThreadStatus, ThreadSubscribeParams, ThreadToolOutputParams,
-    ThreadUnsubscribeParams, ThreadUnsubscribeResult, ThreadUpdateModelParams,
-    ThreadUpdateModelResult, ThreadUpdateWorkspaceParams, ThreadUpdateWorkspaceResult,
-    ThreadsSubscribeResult, TurnForceStopParams, TurnForceStopResult, TurnInterruptParams,
-    TurnInterruptResult, TurnQueueCancelParams, TurnQueueCancelResult, TurnQueueEditParams,
-    TurnQueueReorderParams, TurnQueueResult, TurnQueueStartParams, TurnRollbackParams,
-    TurnRollbackResult, TurnSendParams, TurnSendResult, TurnStatus, UsageSummaryParams,
-    UserInputRespondParams, UserInputRespondResult, WorkspaceMode,
+    ThreadGenerateTitleResult, ThreadGetParams, ThreadGetResult, ThreadHistoryPageParams,
+    ThreadLimitRecoveryParams, ThreadLimitRecoveryResult, ThreadListParams, ThreadListResult,
+    ThreadOrganizeParams, ThreadOrganizeResult, ThreadRenameParams, ThreadRenameResult,
+    ThreadSearchMessagesParams, ThreadSetInteractionModeParams, ThreadSetInteractionModeResult,
+    ThreadSetRuntimeModeParams, ThreadSetRuntimeModeResult, ThreadStatus, ThreadSubscribeParams,
+    ThreadToolOutputParams, ThreadUnsubscribeParams, ThreadUnsubscribeResult,
+    ThreadUpdateModelParams, ThreadUpdateModelResult, ThreadUpdateWorkspaceParams,
+    ThreadUpdateWorkspaceResult, ThreadsSubscribeResult, TurnForceStopParams, TurnForceStopResult,
+    TurnInterruptParams, TurnInterruptResult, TurnQueueCancelParams, TurnQueueCancelResult,
+    TurnQueueEditParams, TurnQueueReorderParams, TurnQueueResult, TurnQueueStartParams,
+    TurnRollbackParams, TurnRollbackResult, TurnSendParams, TurnSendResult, TurnStatus,
+    UsageSummaryParams, UserInputRespondParams, UserInputRespondResult, WorkspaceMode,
 };
 use kingscode_usage::{UsageDirectories, UsageError};
 use parking_lot::Mutex;
@@ -66,6 +66,8 @@ use crate::DaemonState;
 const MAX_WS_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_BLOB_READ_RPC_BYTES: usize = 2 * 1024 * 1024;
 const MAX_TOTAL_IMAGE_BYTES_PER_TURN: usize = 80 * 1024 * 1024;
+const WS_MAIN_OUTBOUND_CAPACITY: usize = 1024;
+const WS_PTY_OUTBOUND_CAPACITY: usize = 256;
 
 pub async fn ws_upgrade_handler(
     ws: WebSocketUpgrade,
@@ -400,6 +402,7 @@ impl VersionedTaskMap {
 #[derive(Default)]
 struct SubscriptionState {
     closed: bool,
+    pty_tx: Option<mpsc::WeakSender<WsOutbound>>,
     threads: VersionedTaskMap,
     global: VersionedTask,
     git_tasks: HashMap<String, (String, JoinHandle<()>)>,
@@ -421,6 +424,23 @@ impl ConnectionSubscriptions {
         Self {
             inner: Arc::new(Mutex::new(SubscriptionState::default())),
         }
+    }
+
+    pub(crate) fn with_pty_sender(pty_tx: mpsc::WeakSender<WsOutbound>) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(SubscriptionState {
+                pty_tx: Some(pty_tx),
+                ..SubscriptionState::default()
+            })),
+        }
+    }
+
+    pub(crate) fn upgrade_pty_sender(&self) -> Option<mpsc::Sender<WsOutbound>> {
+        let guard = self.inner.lock();
+        if guard.closed {
+            return None;
+        }
+        guard.pty_tx.as_ref().and_then(mpsc::WeakSender::upgrade)
     }
 
     pub(crate) fn set_thread_task(&self, thread_id: String, handle: JoinHandle<()>, req_seq: u64) {
@@ -610,6 +630,7 @@ impl ConnectionSubscriptions {
         ) = {
             let mut guard = self.inner.lock();
             guard.closed = true;
+            guard.pty_tx = None;
             (
                 guard.threads.tasks.drain().collect::<Vec<_>>(),
                 guard.global.handle.take(),
@@ -652,6 +673,49 @@ impl ConnectionSubscriptions {
             handle.abort();
         }
     }
+}
+
+async fn run_ws_writer<S, E>(
+    mut ws_sink: S,
+    mut out_rx: mpsc::Receiver<WsOutbound>,
+    mut pty_rx: mpsc::Receiver<WsOutbound>,
+) where
+    S: futures_util::Sink<Message, Error = E> + Unpin,
+{
+    let mut pty_open = true;
+    loop {
+        let item = tokio::select! {
+            biased;
+            maybe_item = out_rx.recv() => {
+                match maybe_item {
+                    Some(item) => item,
+                    None => break,
+                }
+            }
+            maybe_pty = pty_rx.recv(), if pty_open => {
+                match maybe_pty {
+                    Some(item) => item,
+                    None => {
+                        pty_open = false;
+                        continue;
+                    }
+                }
+            }
+        };
+        let msg = match item {
+            WsOutbound::Text(frame) => {
+                let Ok(text) = serde_json::to_string(&frame) else {
+                    continue;
+                };
+                Message::Text(text.into())
+            }
+            WsOutbound::Binary(bytes) => Message::Binary(bytes.into()),
+        };
+        if ws_sink.send(msg).await.is_err() {
+            break;
+        }
+    }
+    let _ = ws_sink.close().await;
 }
 
 async fn handle_ws_connection(socket: WebSocket, state: Arc<DaemonState>) {
@@ -703,26 +767,11 @@ async fn handle_ws_connection(socket: WebSocket, state: Arc<DaemonState>) {
         return;
     }
 
-    let (out_tx, mut out_rx) = mpsc::channel::<WsOutbound>(1024);
-    let writer_task = tokio::spawn(async move {
-        while let Some(item) = out_rx.recv().await {
-            let msg = match item {
-                WsOutbound::Text(frame) => {
-                    let Ok(text) = serde_json::to_string(&frame) else {
-                        continue;
-                    };
-                    Message::Text(text.into())
-                }
-                WsOutbound::Binary(bytes) => Message::Binary(bytes.into()),
-            };
-            if ws_sink.send(msg).await.is_err() {
-                break;
-            }
-        }
-        let _ = ws_sink.close().await;
-    });
+    let (out_tx, out_rx) = mpsc::channel::<WsOutbound>(WS_MAIN_OUTBOUND_CAPACITY);
+    let (pty_tx, pty_rx) = mpsc::channel::<WsOutbound>(WS_PTY_OUTBOUND_CAPACITY);
+    let writer_task = tokio::spawn(run_ws_writer(ws_sink, out_rx, pty_rx));
 
-    let subs = ConnectionSubscriptions::new();
+    let subs = ConnectionSubscriptions::with_pty_sender(pty_tx.downgrade());
     let mut next_req_seq: u64 = 0;
 
     while let Some(msg_res) = ws_stream.next().await {
@@ -780,6 +829,7 @@ async fn handle_ws_connection(socket: WebSocket, state: Arc<DaemonState>) {
 
     subs.clear_all(&state);
     drop(out_tx);
+    drop(pty_tx);
     let _ = writer_task.await;
 }
 
@@ -1519,7 +1569,7 @@ pub(crate) async fn dispatch_rpc(
             };
             let sub = match state
                 .store
-                .subscribe_thread(&parsed.thread_id, after_seq)
+                .subscribe_thread_window(&parsed.thread_id, after_seq, parsed.tail_turns)
                 .await
             {
                 Ok(s) => s,
@@ -1535,6 +1585,27 @@ pub(crate) async fn dispatch_rpc(
                 subs.set_thread_task(parsed.thread_id, handle, req_seq);
             }
             serialize_result(sub.initial)
+        }
+        "thread.history_page" => {
+            let parsed: ThreadHistoryPageParams = match parse_params(params) {
+                Ok(p) => p,
+                Err(e) => return Err(e),
+            };
+            if let Err(err) = state.store.get_thread(&parsed.thread_id).await {
+                return Err(map_core_error(err));
+            }
+            match state
+                .store
+                .read_thread_history_page(
+                    &parsed.thread_id,
+                    parsed.before_turn_index,
+                    parsed.turn_count,
+                )
+                .await
+            {
+                Ok(page) => serialize_result(page),
+                Err(err) => Err(map_core_error(err)),
+            }
         }
         "thread.unsubscribe" => {
             let parsed: ThreadUnsubscribeParams = match parse_params(params) {
@@ -3118,5 +3189,174 @@ mod merge_back_tests {
                 .provider_text
                 .is_some_and(|text| text.contains("User: try X"))
         );
+    }
+}
+
+#[cfg(test)]
+mod ws_writer_tests {
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::{Context, Poll};
+
+    use axum::extract::ws::Message;
+    use futures_util::Sink;
+    use kingscode_protocol::ServerFrame;
+    use tokio::sync::mpsc;
+
+    use super::{ConnectionSubscriptions, WsOutbound, run_ws_writer};
+
+    struct RecordingSink {
+        sent_tx: mpsc::UnboundedSender<Message>,
+        closed: Arc<AtomicBool>,
+    }
+
+    impl Sink<Message> for RecordingSink {
+        type Error = ();
+
+        fn poll_ready(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn start_send(self: Pin<&mut Self>, item: Message) -> Result<(), Self::Error> {
+            let _ = self.sent_tx.send(item);
+            Ok(())
+        }
+
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            self.closed.store(true, Ordering::SeqCst);
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn writer_prefers_main_channel_over_pty_binary_and_drains_pty_when_idle() {
+        let (out_tx, out_rx) = mpsc::channel::<WsOutbound>(16);
+        let (pty_tx, pty_rx) = mpsc::channel::<WsOutbound>(16);
+
+        for idx in 0..4u8 {
+            if pty_tx
+                .send(WsOutbound::Binary(vec![1, 1, idx]))
+                .await
+                .is_err()
+            {
+                panic!("failed to enqueue binary frame");
+            }
+        }
+        for id in ["main-1", "main-2"] {
+            let frame = WsOutbound::text(ServerFrame::Res {
+                id: id.to_string(),
+                ok: true,
+                result: None,
+                error: None,
+            });
+            if out_tx.send(frame).await.is_err() {
+                panic!("failed to enqueue text frame");
+            }
+        }
+
+        let (sent_tx, mut sent_rx) = mpsc::unbounded_channel();
+        let closed = Arc::new(AtomicBool::new(false));
+        let sink = RecordingSink {
+            sent_tx,
+            closed: Arc::clone(&closed),
+        };
+        let handle = tokio::spawn(run_ws_writer(sink, out_rx, pty_rx));
+
+        let mut received = Vec::with_capacity(6);
+        for _ in 0..6 {
+            match sent_rx.recv().await {
+                Some(msg) => received.push(msg),
+                None => panic!("writer closed before draining all frames"),
+            }
+        }
+
+        assert!(matches!(received.first(), Some(Message::Text(_))));
+        assert!(matches!(received.get(1), Some(Message::Text(_))));
+        for idx in 2..6 {
+            assert!(matches!(received.get(idx), Some(Message::Binary(_))));
+        }
+
+        drop(out_tx);
+        drop(pty_tx);
+        if handle.await.is_err() {
+            panic!("writer task panicked");
+        }
+        assert!(closed.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn writer_exits_when_main_channel_closes_even_if_pty_sender_is_open() {
+        let (out_tx, out_rx) = mpsc::channel::<WsOutbound>(8);
+        let (_pty_tx, pty_rx) = mpsc::channel::<WsOutbound>(8);
+        drop(out_tx);
+
+        let (sent_tx, _sent_rx) = mpsc::unbounded_channel();
+        let closed = Arc::new(AtomicBool::new(false));
+        let sink = RecordingSink {
+            sent_tx,
+            closed: Arc::clone(&closed),
+        };
+        run_ws_writer(sink, out_rx, pty_rx).await;
+
+        assert!(closed.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn writer_keeps_draining_main_channel_after_pty_channel_closes() {
+        let (out_tx, out_rx) = mpsc::channel::<WsOutbound>(8);
+        let (pty_tx, pty_rx) = mpsc::channel::<WsOutbound>(8);
+        drop(pty_tx);
+
+        let (sent_tx, mut sent_rx) = mpsc::unbounded_channel();
+        let closed = Arc::new(AtomicBool::new(false));
+        let sink = RecordingSink {
+            sent_tx,
+            closed: Arc::clone(&closed),
+        };
+        let handle = tokio::spawn(run_ws_writer(sink, out_rx, pty_rx));
+
+        let frame = WsOutbound::text(ServerFrame::Res {
+            id: "after-pty-close".to_string(),
+            ok: true,
+            result: None,
+            error: None,
+        });
+        if out_tx.send(frame).await.is_err() {
+            panic!("main channel should still be open");
+        }
+        drop(out_tx);
+
+        if handle.await.is_err() {
+            panic!("writer task panicked");
+        }
+
+        assert!(closed.load(Ordering::SeqCst));
+        assert!(matches!(sent_rx.recv().await, Some(Message::Text(_))));
+        assert!(sent_rx.recv().await.is_none());
+    }
+
+    #[test]
+    fn subscriptions_hold_weak_pty_binary_sender() {
+        let (pty_tx, pty_rx) = mpsc::channel::<WsOutbound>(8);
+        let subs = ConnectionSubscriptions::with_pty_sender(pty_tx.downgrade());
+        assert!(subs.upgrade_pty_sender().is_some());
+
+        drop(pty_tx);
+        assert!(subs.upgrade_pty_sender().is_none());
+        assert!(pty_rx.is_closed());
     }
 }

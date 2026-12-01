@@ -76,6 +76,7 @@ impl EventBus {
         thread_id: &str,
     ) -> broadcast::Receiver<ThreadBroadcastItem> {
         let mut guard = self.threads.lock();
+        prune_idle_thread_channels(&mut guard);
         let entry = guard
             .entry(thread_id.to_string())
             .or_insert_with(ThreadChannelState::new);
@@ -165,9 +166,17 @@ impl EventBus {
     pub fn publish_committed_thread_event(&self, record: ThreadEventRecord) {
         {
             let mut guard = self.threads.lock();
+            let thread_id = record.thread_id.clone();
             let entry = guard
-                .entry(record.thread_id.clone())
+                .entry(thread_id.clone())
                 .or_insert_with(ThreadChannelState::new);
+
+            let is_turn_terminal = matches!(
+                &record.event,
+                DurableEvent::TurnCompleted { .. }
+                    | DurableEvent::TurnInterrupted { .. }
+                    | DurableEvent::TurnFailed { .. }
+            );
 
             match &record.event {
                 DurableEvent::MessageCompleted {
@@ -207,6 +216,10 @@ impl EventBus {
             let _ = entry
                 .sender
                 .send(ThreadBroadcastItem::Durable(Box::new(record)));
+
+            if is_turn_terminal && is_thread_channel_idle(entry) {
+                guard.remove(&thread_id);
+            }
         }
     }
 
@@ -234,6 +247,14 @@ impl Default for EventBus {
     }
 }
 
+fn is_thread_channel_idle(state: &ThreadChannelState) -> bool {
+    state.sender.receiver_count() == 0 && state.in_flight.is_empty()
+}
+
+fn prune_idle_thread_channels(threads: &mut HashMap<String, ThreadChannelState>) {
+    threads.retain(|_, state| !is_thread_channel_idle(state));
+}
+
 fn append_in_flight(
     map: &mut HashMap<InFlightKey, InFlightMessage>,
     key: InFlightKey,
@@ -259,5 +280,61 @@ fn append_in_flight(
                 entry.text.push_str(prefix);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn turn_completed_record(thread_id: &str, turn_id: &str) -> ThreadEventRecord {
+        ThreadEventRecord {
+            thread_id: thread_id.to_string(),
+            seq: 1,
+            turn_id: Some(turn_id.to_string()),
+            event: DurableEvent::TurnCompleted {
+                thread_id: thread_id.to_string(),
+                turn_id: turn_id.to_string(),
+                stop_reason: "end_turn".to_string(),
+                finished_at_ms: 1_000,
+            },
+            created_at_ms: 1_000,
+        }
+    }
+
+    #[test]
+    fn prunes_idle_thread_channel_on_turn_completed_and_keeps_live_receivers() {
+        let bus = EventBus::new();
+
+        // Thread with receiver dropped before TurnCompleted is pruned after publish.
+        let rx_idle = bus.subscribe_thread_channel("thread-idle");
+        assert!(bus.threads.lock().contains_key("thread-idle"));
+        drop(rx_idle);
+        bus.publish_committed_thread_event(turn_completed_record("thread-idle", "turn-1"));
+        assert!(!bus.threads.lock().contains_key("thread-idle"));
+
+        // Thread with a live receiver is kept after TurnCompleted and receives the event.
+        let mut rx_live = bus.subscribe_thread_channel("thread-live");
+        bus.publish_committed_thread_event(turn_completed_record("thread-live", "turn-2"));
+        assert!(bus.threads.lock().contains_key("thread-live"));
+        assert!(matches!(
+            rx_live.try_recv(),
+            Ok(ThreadBroadcastItem::Durable(_))
+        ));
+
+        // Dropping the live receiver leaves it idle until a subscribe sweep prunes it.
+        drop(rx_live);
+        let _rx_other = bus.subscribe_thread_channel("thread-other");
+        assert!(!bus.threads.lock().contains_key("thread-live"));
+        assert!(bus.threads.lock().contains_key("thread-other"));
+
+        // Re-subscribing to the pruned thread recreates its entry cleanly.
+        let mut rx_recreated = bus.subscribe_thread_channel("thread-idle");
+        assert!(bus.threads.lock().contains_key("thread-idle"));
+        bus.publish_committed_thread_event(turn_completed_record("thread-idle", "turn-3"));
+        assert!(matches!(
+            rx_recreated.try_recv(),
+            Ok(ThreadBroadcastItem::Durable(_))
+        ));
     }
 }

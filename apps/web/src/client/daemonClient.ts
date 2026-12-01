@@ -63,9 +63,17 @@ interface ActiveThreadSubscription {
   readonly threadId: string;
   readonly batcher: DeltaBatcher;
   readonly listeners: Set<ThreadSubscriptionCallbacks>;
+  /** Turns of content the first subscribe replays; undefined replays the whole thread. */
+  readonly tailTurns: number | undefined;
   lastSeq: number;
   initialized: boolean;
+  /** What a listener joining later starts from: the first replay plus every event since. */
   latestSnapshot: ThreadSubscribeResult | null;
+}
+
+export interface ThreadSubscriptionOptions {
+  /** Replay only the newest this many turns' content; older turns come from `thread.history_page`. */
+  readonly tailTurns?: number;
 }
 
 interface GlobalSubscriptionEntry {
@@ -200,7 +208,11 @@ export class KingsCodeDaemonClient {
     };
   }
 
-  subscribeThread(threadId: string, callbacks: ThreadSubscriptionCallbacks): () => void {
+  subscribeThread(
+    threadId: string,
+    callbacks: ThreadSubscriptionCallbacks,
+    options: ThreadSubscriptionOptions = {},
+  ): () => void {
     let sub = this.threadSubs.get(threadId);
     const isNew = !sub;
     if (!sub) {
@@ -214,6 +226,7 @@ export class KingsCodeDaemonClient {
         threadId,
         batcher,
         listeners,
+        tailTurns: options.tailTurns,
         lastSeq: 0,
         initialized: false,
         latestSnapshot: null,
@@ -559,6 +572,22 @@ export class KingsCodeDaemonClient {
             return;
           }
           sub.lastSeq = frame.seq;
+          if (sub.latestSnapshot) {
+            sub.latestSnapshot = {
+              ...sub.latestSnapshot,
+              events: [
+                ...sub.latestSnapshot.events,
+                {
+                  threadId,
+                  seq: frame.seq,
+                  turnId: "turn_id" in frame.event ? frame.event.turn_id : null,
+                  event: frame.event,
+                  createdAtMs: Date.now(),
+                },
+              ],
+              lastReplayedSeq: frame.seq,
+            };
+          }
           for (const listener of sub.listeners) {
             listener.onEvent(frame.seq, frame.event);
           }
@@ -613,16 +642,28 @@ export class KingsCodeDaemonClient {
 
     try {
       await this.ensureConnected();
+      const resuming = sub.initialized;
       const result = await this.sendRpcOverOpenSocket<ThreadSubscribeResult>("thread.subscribe", {
         threadId,
-        afterSeq: sub.initialized ? sub.lastSeq : 0,
+        afterSeq: resuming ? sub.lastSeq : 0,
+        ...(!resuming && sub.tailTurns !== undefined ? { tailTurns: sub.tailTurns } : {}),
       });
       if (!this.threadSubs.has(threadId)) {
         return;
       }
       sub.lastSeq = Math.max(sub.lastSeq, result.lastReplayedSeq);
       sub.initialized = true;
-      sub.latestSnapshot = result;
+      // A resumed replay holds only newer events; keep the earlier ones and the history window
+      // for listeners that join later.
+      const previous = sub.latestSnapshot;
+      sub.latestSnapshot =
+        resuming && previous
+          ? {
+              ...result,
+              events: [...previous.events, ...result.events],
+              historyStartTurnIndex: previous.historyStartTurnIndex ?? null,
+            }
+          : result;
       for (const listener of sub.listeners) {
         listener.onInitialSnapshot(result);
       }

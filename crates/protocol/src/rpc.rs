@@ -571,6 +571,12 @@ pub struct ThreadSubscribeParams {
     #[serde(default)]
     #[ts(optional, type = "number | null")]
     pub after_seq: Option<i64>,
+    /// On a first subscribe (`after_seq` 0), replay only the content of the newest this many
+    /// turns; thread state such as the queue or mode is always replayed. Older turns come from
+    /// `thread.history_page`. Absent replays the whole thread.
+    #[serde(default)]
+    #[ts(optional, type = "number | null")]
+    pub tail_turns: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -582,6 +588,37 @@ pub struct ThreadSubscribeResult {
     pub in_flight: InFlightSnapshot,
     #[ts(type = "number")]
     pub last_replayed_seq: i64,
+    /// The oldest `turn_index` whose content `events` holds when older turns were left out;
+    /// absent when the replay covers the whole thread.
+    #[serde(default)]
+    #[ts(optional, type = "number | null")]
+    pub history_start_turn_index: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadHistoryPageParams {
+    pub thread_id: String,
+    /// Load turns older than this `turn_index` (a previous `history_start_turn_index`).
+    #[ts(type = "number")]
+    pub before_turn_index: i64,
+    /// How many turns to load, counting turns that were not rolled back; absent loads every
+    /// remaining turn.
+    #[serde(default)]
+    #[ts(optional, type = "number | null")]
+    pub turn_count: Option<u32>,
+}
+
+/// The content events of a range of older turns, oldest first.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadHistoryPageResult {
+    pub events: Vec<ThreadEventRecord>,
+    /// The oldest `turn_index` now loaded when still older turns remain; absent once the
+    /// thread is complete.
+    #[serde(default)]
+    #[ts(optional, type = "number | null")]
+    pub history_start_turn_index: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

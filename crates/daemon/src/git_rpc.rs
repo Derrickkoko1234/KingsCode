@@ -1517,6 +1517,9 @@ pub(crate) async fn dispatch_workspace_or_git_rpc(
                                     if changed_key != key_clone {
                                         continue;
                                     }
+                                    // Notifications that queued while the last refresh ran
+                                    // are covered by this one refresh.
+                                    while rx.try_recv().is_ok() {}
                                     let env_now = st_clone.env_resolver.current_env();
                                     match diff::status(
                                         &st_clone.git_runner,

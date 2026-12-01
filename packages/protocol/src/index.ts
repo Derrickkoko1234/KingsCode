@@ -199,6 +199,8 @@ export type { ThreadGenerateTitleParams } from "./generated/ThreadGenerateTitleP
 export type { ThreadGenerateTitleResult } from "./generated/ThreadGenerateTitleResult";
 export type { ThreadGetParams } from "./generated/ThreadGetParams";
 export type { ThreadGetResult } from "./generated/ThreadGetResult";
+export type { ThreadHistoryPageParams } from "./generated/ThreadHistoryPageParams";
+export type { ThreadHistoryPageResult } from "./generated/ThreadHistoryPageResult";
 export type { ThreadLimitRecoveryParams } from "./generated/ThreadLimitRecoveryParams";
 export type { ThreadLimitRecoveryResult } from "./generated/ThreadLimitRecoveryResult";
 export type { ThreadLinks } from "./generated/ThreadLinks";

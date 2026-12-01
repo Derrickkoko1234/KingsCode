@@ -9,6 +9,7 @@ import {
   OrchestrationV2CheckpointScope,
   OrchestrationV2ProviderThread,
   OrchestrationV2ProviderTurn,
+  OrchestrationV2ThreadHistoryPage,
   ProviderAuthState,
   ProviderDriverKind,
   ProviderInstallState,
@@ -21,6 +22,7 @@ import {
   type GitActionProgressEvent,
   type OrchestrationMessageContext,
   type OrchestrationV2Command,
+  type OrchestrationV2ThreadStreamItem,
   type ProviderInstanceConfig,
   type ProviderInstanceEnvironmentVariable,
   type ServerSettings,
@@ -84,6 +86,7 @@ import {
   getCachedKingsCodeEnvHealth,
   isUntouchedDaemonDefaultInstance,
   KINGSCODE_ENVIRONMENT_ID,
+  loadKingsCodeThreadHistoryPage,
   kingsCodeAuthenticatedSessionState,
   mapProjectToShell,
   MANUAL_CONTINUATION_PROMPT,
@@ -7517,5 +7520,230 @@ describe("usage limits", () => {
 
     expect(Exit.isFailure(exit)).toBe(true);
     expect(resetCalls).toBe(1);
+  });
+});
+
+describe("thread history paging", () => {
+  it("opens a thread on its recent turns and loads older ones through history pages", async () => {
+    const thread: Thread = {
+      id: "thread-paged",
+      projectId: "proj-paged",
+      title: "Paged",
+      provider: "acp",
+      providerAgentId: "opencode",
+      model: "opencode-acp",
+      providerSessionId: "sess-paged",
+      workspaceMode: "local",
+      runtimeMode: "approval-required",
+      interactionMode: "default",
+      branch: null,
+      baseRef: null,
+      worktreePath: null,
+      status: "idle",
+      archived: false,
+      lastSeq: 4,
+      createdAtMs: 1_700_000_000_000,
+      updatedAtMs: 1_700_000_020_000,
+      latestTurnId: null,
+      latestTurnStatus: null,
+      latestTurnStartedAtMs: null,
+      latestTurnFinishedAtMs: null,
+    };
+    const makeTurn = (index: number): Turn => ({
+      id: `turn-${index}`,
+      threadId: "thread-paged",
+      turnIndex: index,
+      status: "completed",
+      headSha: null,
+      preTurnCommitSha: null,
+      preTurnIndexSha: null,
+      preTurnRef: null,
+      postTurnCommitSha: null,
+      postTurnRef: null,
+      inputTokens: null,
+      outputTokens: null,
+      contextUsedTokens: null,
+      contextWindowTokens: null,
+      costUsd: null,
+      startedAtMs: 1_700_000_000_000 + index * 1000,
+      finishedAtMs: 1_700_000_000_500 + index * 1000,
+      checkpointStatus: null,
+      checkpointWarning: null,
+      checkpointFiles: [],
+    });
+    const userMessage = (index: number, seq: number): ThreadEventRecord => ({
+      threadId: "thread-paged",
+      seq,
+      turnId: `turn-${index}`,
+      createdAtMs: 1_700_000_000_000 + index * 1000,
+      event: {
+        kind: "user_message",
+        thread_id: "thread-paged",
+        turn_id: `turn-${index}`,
+        message_id: `message-${index}`,
+        text: `turn ${index}`,
+        attachments: [],
+      },
+    });
+
+    const subscribeOptions: unknown[] = [];
+    const historyRequests: unknown[] = [];
+    let capturedCallbacks: ThreadSubscriptionCallbacks | null = null;
+    const mockClient = {
+      ensureConnected: async () => undefined,
+      request: async <T>(method: string, params?: unknown): Promise<T> => {
+        if (method === "system.info") return sampleSystemInfo() as T;
+        if (method === "system.env_health") return sampleEnvHealth() as T;
+        if (method === "system.settings_get") {
+          return { settings: sampleAppSettings() } satisfies SystemSettingsGetResult as T;
+        }
+        if (method === "system.ui_settings_get") {
+          return { settings: null } satisfies SystemUiSettingsGetResult as T;
+        }
+        if (method === "thread.history_page") {
+          historyRequests.push(params);
+          // An older turn with each kind of timeline item, which must all encode for HTTP.
+          const olderTurn = (
+            seq: number,
+            event: ThreadEventRecord["event"],
+          ): ThreadEventRecord => ({
+            threadId: "thread-paged",
+            seq,
+            turnId: "turn-1",
+            createdAtMs: 1_700_000_001_000 + seq,
+            event,
+          });
+          const ids = { thread_id: "thread-paged", turn_id: "turn-1" };
+          return {
+            events: [
+              userMessage(1, 1),
+              olderTurn(5, {
+                kind: "thinking_completed",
+                ...ids,
+                message_id: "think-1",
+                content_index: 0,
+                text: "hmm",
+              }),
+              olderTurn(6, {
+                kind: "tool_call_started",
+                ...ids,
+                call_id: "call-1",
+                title: "ls",
+                tool_kind: "execute",
+                raw_input: { command: "ls" },
+              }),
+              olderTurn(7, {
+                kind: "tool_call_finished",
+                ...ids,
+                call_id: "call-1",
+                status: "completed",
+                output: "a\nb\n",
+                raw_output: null,
+              }),
+              olderTurn(8, {
+                kind: "plan_updated",
+                ...ids,
+                entries: [{ content: "step", priority: null, status: "completed" }],
+              }),
+              olderTurn(9, {
+                kind: "message_completed",
+                ...ids,
+                message_id: "reply-1",
+                content_index: 0,
+                text: "done",
+              }),
+            ],
+            historyStartTurnIndex: null,
+          } as T;
+        }
+        throw new Error(`Unexpected mock RPC: ${method}`);
+      },
+      subscribeThread: (
+        _threadId: string,
+        callbacks: ThreadSubscriptionCallbacks,
+        options?: unknown,
+      ) => {
+        capturedCallbacks = callbacks;
+        subscribeOptions.push(options);
+        // The daemon replays only turn 2; turn 1 is older history.
+        callbacks.onInitialSnapshot({
+          thread,
+          turns: [makeTurn(1), makeTurn(2)],
+          events: [userMessage(2, 2)],
+          inFlight: { messages: [], pendingApprovals: [] },
+          lastReplayedSeq: 2,
+          historyStartTurnIndex: 2,
+        });
+        return () => undefined;
+      },
+    } as unknown as KingsCodeDaemonClient;
+
+    const messageIdsOf = (item: OrchestrationV2ThreadStreamItem): string[] =>
+      item.kind === "snapshot"
+        ? item.projection.visibleTurnItems.flatMap((row) =>
+            row.item.type === "user_message" ? [String(row.item.messageId)] : [],
+          )
+        : [];
+    const snapshots: OrchestrationV2ThreadStreamItem[] = [];
+    let page: Awaited<ReturnType<typeof loadKingsCodeThreadHistoryPage>> = null;
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const factory = yield* RpcSessionFactory;
+          const session = yield* factory.connect(preparedKingsCodeConnection());
+          const stream = session.client[ORCHESTRATION_V2_WS_METHODS.subscribeThread]({
+            threadId: ThreadId.make("thread-paged"),
+            acceptBoundedSnapshot: true,
+          });
+          const fiber = yield* Stream.runForEach(Stream.take(stream, 3), (item) =>
+            Effect.sync(() => {
+              if (item.kind === "snapshot") snapshots.push(item);
+            }),
+          ).pipe(Effect.forkChild);
+          yield* Effect.sleep("10 millis");
+          const firstCursor = snapshots[0]?.kind === "snapshot" ? snapshots[0].historyCursor : null;
+          page = yield* Effect.promise(() =>
+            loadKingsCodeThreadHistoryPage({
+              threadId: "thread-paged",
+              cursor: firstCursor ?? "",
+            }),
+          );
+          // Any later change re-projects with the loaded turn still in place.
+          capturedCallbacks?.onEvent(3, {
+            kind: "mode_changed",
+            thread_id: "thread-paged",
+            mode_id: "default",
+          });
+          yield* Fiber.await(fiber);
+        }),
+      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+    );
+
+    expect(subscribeOptions).toEqual([{ tailTurns: 20 }]);
+    const first = snapshots[0];
+    expect(first?.kind === "snapshot" && first.hasMoreHistory).toBe(true);
+    expect(first?.kind === "snapshot" && first.historyCursor).toBe("turns-before:2");
+    expect(first ? messageIdsOf(first) : []).toEqual(["message-2"]);
+
+    expect(historyRequests).toEqual([
+      { threadId: "thread-paged", beforeTurnIndex: 2, turnCount: 20 },
+    ]);
+    expect(page).not.toBeNull();
+    // The page goes over the runtime's HTTP contract, so it must encode as one.
+    expect(() => Schema.encodeSync(OrchestrationV2ThreadHistoryPage)(page!)).not.toThrow();
+    expect(page?.hasMoreHistory).toBe(false);
+    expect(page?.nextCursor).toBeNull();
+    expect(
+      page?.items.flatMap((row) =>
+        row.item.type === "user_message" ? [String(row.item.messageId)] : [],
+      ),
+    ).toEqual(["message-1"]);
+    expect(new Set(page?.items.map((row) => row.item.type))).toEqual(
+      new Set(["user_message", "reasoning", "command_execution", "todo_list", "assistant_message"]),
+    );
+
+    const latest = snapshots.at(-1);
+    expect(latest ? messageIdsOf(latest) : []).toEqual(["message-1", "message-2"]);
+    expect(latest?.kind === "snapshot" && latest.hasMoreHistory).toBe(false);
   });
 });

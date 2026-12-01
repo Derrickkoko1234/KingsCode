@@ -6,14 +6,91 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use tokio::sync::{broadcast, mpsc};
 use tracing::debug;
 
 use crate::runner::{DEFAULT_GIT_READ_TIMEOUT, GitRunner};
 
 const DEBOUNCE_WINDOW: Duration = Duration::from_millis(200);
+/// Least time between two notifications for one worktree. Each notification makes every
+/// subscriber run a full status refresh (about ten `git` processes), so steady churn such as a
+/// build writing files must not trigger one per debounce window.
+const MIN_NOTIFY_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Ignore rules from the repository's root `.gitignore` and `info/exclude`, used to drop
+/// filesystem events for ignored paths (`node_modules`, `target`, build output) that cannot
+/// change `git status`. Nested `.gitignore` files are not read, which only lets more events
+/// through. Rebuilt when a `.gitignore` changes.
+struct IgnoreRules {
+    repo_root: PathBuf,
+    exclude_file: Option<PathBuf>,
+    matcher: RwLock<Gitignore>,
+}
+
+impl IgnoreRules {
+    fn new(repo_root: PathBuf, exclude_file: Option<PathBuf>) -> Self {
+        let matcher = build_ignore_matcher(&repo_root, exclude_file.as_deref());
+        Self {
+            repo_root,
+            exclude_file,
+            matcher: RwLock::new(matcher),
+        }
+    }
+
+    fn reload(&self) {
+        *self.matcher.write() = build_ignore_matcher(&self.repo_root, self.exclude_file.as_deref());
+    }
+
+    fn is_ignored(&self, path: &Path) -> bool {
+        let Ok(relative) = path.strip_prefix(&self.repo_root) else {
+            return false;
+        };
+        if relative.as_os_str().is_empty() {
+            return false;
+        }
+        // A deleted path reads as a file; its ignored parent directories still match.
+        self.matcher
+            .read()
+            .matched_path_or_any_parents(relative, path.is_dir())
+            .is_ignore()
+    }
+}
+
+fn build_ignore_matcher(repo_root: &Path, exclude_file: Option<&Path>) -> Gitignore {
+    let mut builder = GitignoreBuilder::new(repo_root);
+    // Errors only mean a missing or partly invalid file; whatever parsed still applies.
+    let _ = builder.add(repo_root.join(".gitignore"));
+    if let Some(exclude) = exclude_file {
+        let _ = builder.add(exclude);
+    }
+    match builder.build() {
+        Ok(matcher) => matcher,
+        Err(_) => Gitignore::empty(),
+    }
+}
+
+/// Whether a filesystem event for `path` can change what `git status` reports.
+fn is_relevant_event_path(
+    path: &Path,
+    git_dirs: &[PathBuf],
+    ignore_rules: Option<&IgnoreRules>,
+) -> bool {
+    let text = path.to_string_lossy();
+    // Object and pack writes churn during fetches and commits; HEAD, index and refs carry the change.
+    if text.contains("/.git/objects/") {
+        return false;
+    }
+    if git_dirs.iter().any(|dir| path.starts_with(dir)) {
+        return true;
+    }
+    match ignore_rules {
+        Some(rules) => !rules.is_ignored(path),
+        None => true,
+    }
+}
 
 struct WatchedEntry {
     _watcher: RecommendedWatcher,
@@ -164,6 +241,8 @@ impl WorkspaceWatcher {
                 }
             }
         }
+        // `info/exclude` lives in the common git dir, shared by linked worktrees.
+        let mut common_dir: Option<PathBuf> = None;
         if let Ok(common_out) = runner
             .run(
                 &canon,
@@ -187,8 +266,20 @@ impl WorkspaceWatcher {
                 if common_refs.exists() {
                     extra_dirs.push((common_refs, RecursiveMode::Recursive));
                 }
+                common_dir = Some(common_path);
             }
         }
+
+        let ignore_rules = match runner.repo_root(&canon, base_env).await {
+            Ok(repo_root) => {
+                let exclude_file = common_dir
+                    .as_ref()
+                    .map(|dir| dir.join("info").join("exclude"));
+                Some(Arc::new(IgnoreRules::new(repo_root, exclude_file)))
+            }
+            Err(_) => None,
+        };
+        let git_dirs: Vec<PathBuf> = extra_dirs.iter().map(|(dir, _)| dir.clone()).collect();
 
         let mut guard = self.watched.lock();
         if let Some(existing) = guard.get_mut(&key) {
@@ -200,11 +291,18 @@ impl WorkspaceWatcher {
         let mut watcher =
             match notify::recommended_watcher(move |res: Result<Event, notify::Error>| {
                 if let Ok(event) = res {
-                    let relevant = event.paths.iter().any(|p| {
-                        let s = p.to_string_lossy();
-                        // Ignore noisy git object pack temp churn unless inside HEAD/index/refs or worktree files.
-                        !s.contains("/.git/objects/")
-                    });
+                    if let Some(rules) = ignore_rules.as_deref()
+                        && event
+                            .paths
+                            .iter()
+                            .any(|p| p.file_name().is_some_and(|name| name == ".gitignore"))
+                    {
+                        rules.reload();
+                    }
+                    let relevant = event
+                        .paths
+                        .iter()
+                        .any(|p| is_relevant_event_path(p, &git_dirs, ignore_rules.as_deref()));
                     if relevant {
                         let _ = raw_tx.send(());
                     }
@@ -231,8 +329,12 @@ impl WorkspaceWatcher {
         let paused = Arc::clone(&self.paused);
         let watch_path = canon.clone();
         let debounce_task = tokio::spawn(async move {
+            let mut last_notified_at: Option<tokio::time::Instant> = None;
             while raw_rx.recv().await.is_some() {
                 tokio::time::sleep(DEBOUNCE_WINDOW).await;
+                if let Some(last) = last_notified_at {
+                    tokio::time::sleep_until(last + MIN_NOTIFY_INTERVAL).await;
+                }
                 while raw_rx.try_recv().is_ok() {}
                 // Hold notifications while a checkpoint/rollback pauses this worktree so clients
                 // never refresh mid-transaction; emit one coalesced refresh once it resumes.
@@ -240,6 +342,7 @@ impl WorkspaceWatcher {
                     tokio::time::sleep(DEBOUNCE_WINDOW).await;
                     while raw_rx.try_recv().is_ok() {}
                 }
+                last_notified_at = Some(tokio::time::Instant::now());
                 let _ = tx_out.send(notify_key.clone());
             }
         });
@@ -274,5 +377,55 @@ impl WorkspaceWatcher {
         for (_, entry) in guard.drain() {
             entry._debounce_task.abort();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ignored_paths_are_not_relevant_but_git_dir_and_tracked_paths_are() {
+        let repo = match tempfile::tempdir() {
+            Ok(dir) => dir,
+            Err(err) => panic!("tempdir: {err}"),
+        };
+        let root = repo.path().to_path_buf();
+        let git_dir = root.join(".git");
+        for dir in [
+            git_dir.join("info"),
+            root.join("node_modules/pkg"),
+            root.join("src"),
+        ] {
+            if let Err(err) = std::fs::create_dir_all(&dir) {
+                panic!("create {}: {err}", dir.display());
+            }
+        }
+        if let Err(err) = std::fs::write(root.join(".gitignore"), "node_modules/\n*.log\n") {
+            panic!("write .gitignore: {err}");
+        }
+        if let Err(err) = std::fs::write(git_dir.join("info/exclude"), "scratch/\n") {
+            panic!("write exclude: {err}");
+        }
+        let rules = IgnoreRules::new(root.clone(), Some(git_dir.join("info/exclude")));
+        let git_dirs = vec![git_dir.clone()];
+        let relevant = |path: PathBuf| is_relevant_event_path(&path, &git_dirs, Some(&rules));
+
+        assert!(!relevant(root.join("node_modules")));
+        assert!(!relevant(root.join("node_modules/pkg/index.js")));
+        assert!(!relevant(root.join("build.log")));
+        assert!(!relevant(root.join("scratch/notes.txt")));
+        assert!(!relevant(git_dir.join("objects/ab/cdef")));
+        assert!(relevant(root.join("src/main.rs")));
+        assert!(relevant(root.join(".gitignore")));
+        assert!(relevant(git_dir.join("index")));
+        assert!(relevant(git_dir.join("HEAD")));
+
+        // A new rule applies once the rules are reloaded after `.gitignore` changes.
+        if let Err(err) = std::fs::write(root.join(".gitignore"), "node_modules/\n*.log\nsrc/\n") {
+            panic!("rewrite .gitignore: {err}");
+        }
+        rules.reload();
+        assert!(!relevant(root.join("src/main.rs")));
     }
 }

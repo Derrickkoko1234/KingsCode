@@ -17,6 +17,7 @@ import {
   createKingsCodeRpcSessionLayer,
   kingsCodeAuthenticatedSessionState,
 } from "../client/kingsCodeAdapter";
+import { layerKingsCodeHistoryHttpClient } from "../client/kingsCodeHistoryHttp";
 import { isGuestPage } from "../guestPage";
 
 import * as Runtime from "../lib/runtime";
@@ -75,6 +76,11 @@ const layerConnection = BackgroundActivityReporter.layer.pipe(
   Layer.provideMerge(layerProvidedClientConnection),
 );
 
+/** The runtime, with "load earlier" thread history served by the KingsCode adapter. */
+const layerKingsCodeRuntime = layerKingsCodeHistoryHttpClient.pipe(
+  Layer.provideMerge(Runtime.layer),
+);
+
 const layerKingsCodeConnection = BackgroundActivityReporter.layer.pipe(
   Layer.provideMerge(
     layerKingsCodeSnapshotLoader.pipe(
@@ -83,7 +89,7 @@ const layerKingsCodeConnection = BackgroundActivityReporter.layer.pipe(
       ),
       Layer.provideMerge(
         Layer.mergeAll(
-          Runtime.layer,
+          layerKingsCodeRuntime,
           layerProvidedConnectionPlatform,
           BackgroundActivityReporter.layerObserver,
         ),

@@ -4,4 +4,9 @@ import type { Thread } from "./Thread";
 import type { ThreadEventRecord } from "./ThreadEventRecord";
 import type { Turn } from "./Turn";
 
-export type ThreadSubscribeResult = { thread: Thread, turns: Array<Turn>, events: Array<ThreadEventRecord>, inFlight: InFlightSnapshot, lastReplayedSeq: number, };
+export type ThreadSubscribeResult = { thread: Thread, turns: Array<Turn>, events: Array<ThreadEventRecord>, inFlight: InFlightSnapshot, lastReplayedSeq: number, 
+/**
+ * The oldest `turn_index` whose content `events` holds when older turns were left out;
+ * absent when the replay covers the whole thread.
+ */
+historyStartTurnIndex?: number | null, };

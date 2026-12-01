@@ -1,5 +1,5 @@
 import {
-  managedNightlyDeniedMessage,
+  managedBetaDeniedMessage,
   managedUpdatesDenial,
 } from "@t3tools/client-runtime/contract-labels";
 import type { ServerUpdateState } from "@t3tools/client-runtime/state/server";
@@ -127,8 +127,8 @@ export function collectServerUpdateTargets(
       continue;
     }
     const serverChannel = cliReleaseChannelOf(config.environment.serverVersion);
-    // A desktop app installs its own track's newest release. Nightly builds run ahead of Stable, so a
-    // Nightly host behind a Stable target has something newer; a Stable host may not.
+    // A desktop app installs its own track's newest release. Beta builds run ahead of Stable, so a
+    // Beta host behind a Stable target has something newer; a Stable host may not.
     if (
       serverChannel !== cliReleaseChannelOf(targetVersion) &&
       (selfUpdate !== "desktop-managed" || serverChannel === "stable")
@@ -181,11 +181,11 @@ export interface ChannelSwitchRelease {
 
 /** Components pass `useMessages()` so labels follow a language switch. */
 export const channelSwitchLabel = (channel: DesktopUpdateChannel, resolve: MessageResolver = m) =>
-  channel === "nightly"
-    ? resolve(msg("Nightly", { $context: "release track" }))
+  channel === "beta"
+    ? resolve(msg("Beta", { $context: "release track" }))
     : resolve(msg("Stable", { $context: "release track" }));
 
-/** Stable and Nightly each build their own commits, so either can hold migrations the other lacks.
+/** Stable and Beta each build their own commits, so either can hold migrations the other lacks.
  * Crossing tracks needs proof that the target release knows every migration the database holds. */
 const crossesTrack = (fromVersion: string, release: ChannelSwitchRelease) =>
   desktopUpdateChannelOf(fromVersion) !== release.channel;
@@ -316,10 +316,10 @@ function managedMachineUpdateDenial(
   return (
     managedUpdatesDenial(policy, resolve) ??
     (policy !== undefined &&
-    policy.limits?.updates?.allowNightly === false &&
+    policy.limits?.updates?.allowBeta === false &&
     targetVersion !== undefined &&
     cliReleaseChannelOf(targetVersion) !== "stable"
-      ? managedNightlyDeniedMessage(policy.organization, resolve)
+      ? managedBetaDeniedMessage(policy.organization, resolve)
       : undefined)
   );
 }
@@ -404,7 +404,7 @@ export function collectChannelSwitchTargets(
       skip(
         resolve(
           msg("run `{command}` there", {
-            command: `t3 update --channel ${release.channel === "nightly" ? "nightly" : "stable"} --allow-downgrade`,
+            command: `t3 update --channel ${release.channel} --allow-downgrade`,
           }),
         ),
       );

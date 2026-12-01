@@ -199,14 +199,14 @@ function AboutVersionSection() {
   const checkProviderUpdates = useCheckProviderUpdates();
 
   const hasDesktopBridge = typeof window !== "undefined" && Boolean(window.desktopBridge);
-  const selectedUpdateChannel = updateState?.channel ?? "latest";
+  const selectedUpdateChannel = updateState?.channel ?? "stable";
   // The desktop updates this machine, whose policy the primary environment reports.
   const primaryPolicy = usePrimaryManagedPolicy();
   const updatesDenial = hasDesktopBridge
     ? managedUpdatesDenial(primaryPolicy, messages)
     : undefined;
-  const nightlyDeniedBy =
-    hasDesktopBridge && primaryPolicy?.limits?.updates?.allowNightly === false
+  const betaDeniedBy =
+    hasDesktopBridge && primaryPolicy?.limits?.updates?.allowBeta === false
       ? primaryPolicy.organization
       : undefined;
   const selectedHostedAppChannel = hasDesktopBridge ? null : HOSTED_APP_CHANNEL;
@@ -381,15 +381,15 @@ function AboutVersionSection() {
         <SettingsRow
           {...setting("update-track")}
           description={
-            nightlyDeniedBy !== undefined ? (
-              selectedUpdateChannel === "nightly" ? (
+            betaDeniedBy !== undefined ? (
+              selectedUpdateChannel === "beta" ? (
                 gt(
-                  "{policy} Nightly builds are not available; switch to Stable to keep getting updates.",
-                  { policy: managedUpdatesMessage(nightlyDeniedBy, messages) },
+                  "{policy} Beta builds are not available; switch to Stable to keep getting updates.",
+                  { policy: managedUpdatesMessage(betaDeniedBy, messages) },
                 )
               ) : (
-                gt("{policy} Nightly builds are not available.", {
-                  policy: managedUpdatesMessage(nightlyDeniedBy, messages),
+                gt("{policy} Beta builds are not available.", {
+                  policy: managedUpdatesMessage(betaDeniedBy, messages),
                 })
               )
             ) : unswitchedMachines > 0 ? (
@@ -399,7 +399,7 @@ function AboutVersionSection() {
                   {
                     count: unswitchedMachines,
                     track: channelSwitchLabel(
-                      selectedUpdateChannel === "nightly" ? "latest" : "nightly",
+                      selectedUpdateChannel === "beta" ? "stable" : "beta",
                       messages,
                     ),
                   },
@@ -439,15 +439,15 @@ function AboutVersionSection() {
                 <SelectValue>{channelSwitchLabel(selectedUpdateChannel, messages)}</SelectValue>
               </SelectTrigger>
               <SelectPopup align="end" alignItemWithTrigger={false}>
-                <SelectItem hideIndicator value="latest">
+                <SelectItem hideIndicator value="stable">
                   <T>Stable</T>
                 </SelectItem>
                 <SelectItem
                   hideIndicator
-                  value="nightly"
-                  disabled={nightlyDeniedBy !== undefined && selectedUpdateChannel !== "nightly"}
+                  value="beta"
+                  disabled={betaDeniedBy !== undefined && selectedUpdateChannel !== "beta"}
                 >
-                  <T>Nightly</T>
+                  <T>Beta</T>
                 </SelectItem>
               </SelectPopup>
             </Select>
@@ -471,11 +471,11 @@ function AboutVersionSection() {
                 <SelectValue>{HOSTED_APP_CHANNEL_LABEL}</SelectValue>
               </SelectTrigger>
               <SelectPopup align="end" alignItemWithTrigger={false}>
-                <SelectItem hideIndicator value="latest">
-                  <T>Latest</T>
+                <SelectItem hideIndicator value="stable">
+                  <T>Stable</T>
                 </SelectItem>
-                <SelectItem hideIndicator value="nightly">
-                  <T>Nightly</T>
+                <SelectItem hideIndicator value="beta">
+                  <T>Beta</T>
                 </SelectItem>
               </SelectPopup>
             </Select>

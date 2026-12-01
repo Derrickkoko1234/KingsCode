@@ -67,7 +67,7 @@ function readUpdatesDenial(environmentId: EnvironmentId): string | undefined {
   );
 }
 
-/** Hosts refuse a Stable/Nightly crossing outside a track switch, which checks the database first. */
+/** Hosts refuse a Stable/Beta crossing outside a track switch, which checks the database first. */
 function refusedCrossing(
   target: {
     readonly selfUpdate: ServerSelfUpdateCapability | null;

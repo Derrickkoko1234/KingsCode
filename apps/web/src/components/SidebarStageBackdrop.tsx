@@ -6,8 +6,8 @@ import { APP_STAGE_LABEL } from "../branding";
 import { resolveServerBackedAppStageLabel } from "../branding.logic";
 import { primaryServerConfigAtom } from "../state/server";
 
-export type SidebarStageBackdropVariant = "nightly" | "dev";
-export type EnvironmentIdentificationPillLabel = "Dev" | "Nightly";
+export type SidebarStageBackdropVariant = "beta" | "dev";
+export type EnvironmentIdentificationPillLabel = "Dev" | "Beta";
 
 const STAGE_BACKDROP_VIEW_BOX = "0 0 8192 96";
 
@@ -15,11 +15,11 @@ export function resolveSidebarStageBackdropVariant(
   stageLabel: string,
   mode: EnvironmentIdentificationMode = "artwork",
 ): SidebarStageBackdropVariant | null {
-  if (mode === "nightly-artwork") return "nightly";
+  if (mode === "beta-artwork") return "beta";
   if (mode === "dev-artwork") return "dev";
   if (mode !== "artwork") return null;
   const normalized = stageLabel.trim().toLowerCase();
-  if (normalized === "nightly") return "nightly";
+  if (normalized === "beta") return "beta";
   if (normalized === "dev") return "dev";
   return null;
 }
@@ -31,7 +31,7 @@ export function resolveEnvironmentIdentificationPillLabel(
   // oxlint-disable-next-line t3code/no-untranslated-copy -- release channel names
   if (normalized === "dev") return "Dev";
   // oxlint-disable-next-line t3code/no-untranslated-copy -- release channel names
-  if (normalized === "nightly") return "Nightly";
+  if (normalized === "beta") return "Beta";
   return null;
 }
 
@@ -63,14 +63,14 @@ export function SidebarStageBackdrop({ variant }: { variant: SidebarStageBackdro
 }
 
 function StageBackdropArt({ variant }: { variant: SidebarStageBackdropVariant }) {
-  return variant === "nightly" ? <NightlySkyArt /> : <DevBlueprintArt />;
+  return variant === "beta" ? <BetaSkyArt /> : <DevBlueprintArt />;
 }
 
 export function StageBackdropButtonArt({ variant }: { variant: SidebarStageBackdropVariant }) {
-  return variant === "nightly" ? <NightlySkyArt compact /> : <DevBlueprintArt compact />;
+  return variant === "beta" ? <BetaSkyArt compact /> : <DevBlueprintArt compact />;
 }
 
-const NIGHTLY_STARS: ReadonlyArray<{
+const BETA_STARS: ReadonlyArray<{
   cx: number;
   cy: number;
   r: number;
@@ -95,13 +95,13 @@ const NIGHTLY_STARS: ReadonlyArray<{
   { cx: 268, cy: 34, r: 0.4, opacity: 0.45 },
 ];
 
-const NIGHTLY_SPARKLES: ReadonlyArray<{ x: number; y: number }> = [
+const BETA_SPARKLES: ReadonlyArray<{ x: number; y: number }> = [
   { x: 70, y: 28 },
   { x: 160, y: 36 },
   { x: 246, y: 26 },
 ];
 
-function NightlySkyArt({ compact = false }: { compact?: boolean }) {
+function BetaSkyArt({ compact = false }: { compact?: boolean }) {
   const idPrefix = useId().replaceAll(":", "");
   const skyId = `${idPrefix}-stage-night-sky`;
   const glowId = `${idPrefix}-stage-night-glow`;
@@ -112,7 +112,7 @@ function NightlySkyArt({ compact = false }: { compact?: boolean }) {
 
   return (
     <svg
-      data-stage-art="nightly"
+      data-stage-art="beta"
       className="h-full w-full"
       fill="none"
       preserveAspectRatio="xMinYMin slice"
@@ -163,7 +163,7 @@ function NightlySkyArt({ compact = false }: { compact?: boolean }) {
         </filter>
         <pattern id={starsId} width="288" height="96" patternUnits="userSpaceOnUse">
           <g style={{ fill: "var(--stage-night-line)" }}>
-            {NIGHTLY_STARS.map((star) => (
+            {BETA_STARS.map((star) => (
               <circle
                 key={`${star.cx}-${star.cy}`}
                 cx={star.cx}
@@ -179,7 +179,7 @@ function NightlySkyArt({ compact = false }: { compact?: boolean }) {
             strokeOpacity="0.7"
             strokeWidth="0.6"
           >
-            {NIGHTLY_SPARKLES.map((sparkle) => (
+            {BETA_SPARKLES.map((sparkle) => (
               <g key={`${sparkle.x}-${sparkle.y}`}>
                 <path d={`M${sparkle.x - 1.5} ${sparkle.y}H${sparkle.x + 1.5}`} />
                 <path d={`M${sparkle.x} ${sparkle.y - 1.5}V${sparkle.y + 1.5}`} />

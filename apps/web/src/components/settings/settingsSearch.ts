@@ -515,7 +515,7 @@ export const SETTINGS_SEARCH_ITEMS = [
     id: "environment-identification",
     title: msg("Environment identification"),
     to: "/settings/appearance",
-    searchTerms: [msg("dev nightly latest channel artwork pill label hide none")],
+    searchTerms: [msg("dev beta stable channel artwork pill label hide none")],
     targetId: "appearance-interface",
   },
   {
@@ -1084,7 +1084,7 @@ export const SETTINGS_SEARCH_ITEMS = [
     id: "update-track",
     title: msg("Update track"),
     to: "/settings/about",
-    searchTerms: [msg("release channel stable latest nightly prerelease")],
+    searchTerms: [msg("release channel stable beta prerelease")],
     releaseChannelOnly: true,
   },
   {

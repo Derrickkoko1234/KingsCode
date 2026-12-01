@@ -1059,7 +1059,7 @@ export type ServerStartupStatus = typeof ServerStartupStatus.Type;
 export const ServerNpmReleaseInput = Schema.Struct({
   spec: Schema.String.check(
     Schema.isMaxLength(64),
-    Schema.isPattern(/^(?:latest|nightly|\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$/),
+    Schema.isPattern(/^(?:stable|beta|\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$/),
   ),
 });
 export type ServerNpmReleaseInput = typeof ServerNpmReleaseInput.Type;
@@ -1084,7 +1084,7 @@ export const ServerSelfUpdateInput = Schema.Struct({
   targetVersion: TrimmedNonEmptyString,
   /** Desktop-managed hosts move their app to this update track first. Sent only for a track switch. */
   channel: Schema.optionalKey(DesktopUpdateChannelSchema),
-  /** The target release's highest migration; the host refuses to leave Nightly without it. */
+  /** The target release's highest migration; the host refuses to leave Beta without it. */
   targetDatabaseMigration: Schema.optionalKey(Schema.Int),
   stageOnly: Schema.optionalKey(Schema.Boolean),
 });

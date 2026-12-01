@@ -1,4 +1,4 @@
-const NIGHTLY_SERVER_VERSION_PATTERN = /^[^-+]+-(?:nightly|preview)\.\d{8}\.\d+$/;
+import { desktopUpdateChannelOf } from "@t3tools/shared/cliRelease";
 
 export function formatAppDisplayName(input: {
   readonly baseName: string;
@@ -14,17 +14,23 @@ export function formatAppDisplayName(input: {
 export function resolveHostedAppChannelLabel(channel: string | null | undefined): string | null {
   const normalized = channel?.trim().toLowerCase();
   // oxlint-disable-next-line t3code/no-untranslated-copy -- release channel name, part of the product name
-  return normalized === "nightly" ? "Nightly" : normalized === "latest" ? "Latest" : null;
+  return normalized === "beta" ? "Beta" : normalized === "stable" ? "Latest" : null;
 }
 
-/** Stage label of a web build. vite.config.ts stamps it into index.html's title too. */
+/** Stage label of a web build: Dev in development, otherwise the release track of its version
+ * ("Latest" for Stable, which the display name leaves out). vite.config.ts stamps it into
+ * index.html's title too. */
 export function resolveWebAppStageLabel(input: {
   readonly hostedAppChannel: string | null | undefined;
   readonly development: boolean;
+  readonly appVersion: string;
 }): string {
   return (
-    // oxlint-disable-next-line t3code/no-untranslated-copy -- release channel name, part of the product name
-    resolveHostedAppChannelLabel(input.hostedAppChannel) ?? (input.development ? "Dev" : "Beta")
+    resolveHostedAppChannelLabel(input.hostedAppChannel) ??
+    (input.development
+      ? // oxlint-disable-next-line t3code/no-untranslated-copy -- release channel name, part of the product name
+        "Dev"
+      : resolveHostedAppChannelLabel(desktopUpdateChannelOf(input.appVersion)) ?? "Latest")
   );
 }
 
@@ -33,9 +39,9 @@ export function resolveServerBackedAppStageLabel(input: {
   readonly fallbackStageLabel: string;
 }): string {
   return input.primaryServerVersion &&
-    NIGHTLY_SERVER_VERSION_PATTERN.test(input.primaryServerVersion)
+    desktopUpdateChannelOf(input.primaryServerVersion) === "beta"
     ? // oxlint-disable-next-line t3code/no-untranslated-copy -- release channel name, part of the product name
-      "Nightly"
+      "Beta"
     : input.fallbackStageLabel;
 }
 

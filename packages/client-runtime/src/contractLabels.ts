@@ -75,7 +75,7 @@ export function managedUpdatesMessage(
 }
 
 /** @public */
-export function managedNightlyDeniedMessage(
+export function managedBetaDeniedMessage(
   organization: string,
   resolve: MFunctionType = mFallback,
 ): string {

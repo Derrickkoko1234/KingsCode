@@ -406,7 +406,7 @@ export function desktopTrackMismatchText(mismatch: {
   readonly savedChannel: DesktopUpdateChannel;
 }): string {
   return msg(
-    "This {build, select, nightly {Nightly} other {Stable}} build can't update from the {saved, select, nightly {Nightly} other {Stable}} track on its own. Switch the update track back to {build, select, nightly {Nightly} other {Stable}}, or use Review beside Update track to retry the switch to {saved, select, nightly {Nightly} other {Stable}}.",
+    "This {build, select, beta {Beta} other {Stable}} build can't update from the {saved, select, beta {Beta} other {Stable}} track on its own. Switch the update track back to {build, select, beta {Beta} other {Stable}}, or use Review beside Update track to retry the switch to {saved, select, beta {Beta} other {Stable}}.",
     { build: mismatch.buildChannel, saved: mismatch.savedChannel },
   );
 }

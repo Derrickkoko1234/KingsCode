@@ -15,8 +15,8 @@ function fakeBridge(offer: string | null | Error) {
   const base: DesktopUpdateState = {
     enabled: true,
     status: "up-to-date",
-    channel: "nightly",
-    currentVersion: "0.1.4-nightly.20261027.3796",
+    channel: "beta",
+    currentVersion: "0.1.4-beta.3796",
     hostArch: "x64",
     appArch: "x64",
     runningUnderArm64Translation: false,
@@ -48,7 +48,7 @@ function fakeBridge(offer: string | null | Error) {
 }
 
 const prepare = (bridge: ReturnType<typeof fakeBridge>["bridge"], reinstall = true) =>
-  prepareLocalTrackSwitch(bridge, { channel: "latest", version: STABLE, reinstall });
+  prepareLocalTrackSwitch(bridge, { channel: "stable", version: STABLE, reinstall });
 
 describe("prepareLocalTrackSwitch", () => {
   it("installs the checked release or a newer one on the track, never an older one", async () => {
@@ -62,7 +62,7 @@ describe("prepareLocalTrackSwitch", () => {
       message: "This app found 0.1.2, which is older than 0.1.3. Try again in a few minutes.",
     });
     // The saved track is intent; "Switch them" retries without re-picking it.
-    expect(stale.saved).toEqual(["latest"]);
+    expect(stale.saved).toEqual(["stable"]);
   });
 
   it("reports a track that could not be saved", async () => {
@@ -75,18 +75,18 @@ describe("prepareLocalTrackSwitch", () => {
   it("only saves the track when this app is already on it", async () => {
     const undo = fakeBridge(null);
     expect(await prepare(undo.bridge, false)).toEqual({ ok: true, local: null });
-    expect(undo.saved).toEqual(["latest"]);
+    expect(undo.saved).toEqual(["stable"]);
   });
 });
 
 describe("nothingToMove", () => {
   const skippedRemote = {
-    skipped: "its server predates database checks; update it on Nightly first",
+    skipped: "its server predates database checks; update it on Beta first",
   };
   const stableSwitch = {
     label: "Stable",
-    channel: "latest" as const,
-    savedChannel: "latest" as const,
+    channel: "stable" as const,
+    savedChannel: "stable" as const,
     switchesLocal: false,
     crossesLocal: false,
     rows: [skippedRemote],
@@ -102,7 +102,7 @@ describe("nothingToMove", () => {
 
   it("says a switch only saves the track when no machine moves", () => {
     const onlySaves = { note: "No machine can switch to Stable now. This only saves the track." };
-    expect(nothingToMove({ ...stableSwitch, savedChannel: "nightly" })).toEqual({
+    expect(nothingToMove({ ...stableSwitch, savedChannel: "beta" })).toEqual({
       ...onlySaves,
       disabledReason: null,
     });
@@ -118,12 +118,12 @@ describe("nothingToMove", () => {
     });
     // With its updater off, this app stays on the other track.
     expect(
-      nothingToMove({ ...stableSwitch, rows: [], crossesLocal: true, savedChannel: "nightly" }),
+      nothingToMove({ ...stableSwitch, rows: [], crossesLocal: true, savedChannel: "beta" }),
     ).toEqual({
       ...onlySaves,
       disabledReason: null,
     });
-    expect(nothingToMove({ ...stableSwitch, rows: [], savedChannel: "nightly" })).toEqual({
+    expect(nothingToMove({ ...stableSwitch, rows: [], savedChannel: "beta" })).toEqual({
       note: "Every connected machine is already on Stable. This only saves the track.",
       disabledReason: null,
     });
@@ -141,12 +141,12 @@ describe("nothingToMove", () => {
 });
 
 describe("localUpdaterStaysPut", () => {
-  it("moves an app whose updater is off only because its policy rules out nightly", () => {
+  it("moves an app whose updater is off only because its policy rules out beta", () => {
     const blocked = { enabled: false, channelBlockedByPolicy: true as const };
-    expect(localUpdaterStaysPut(blocked, "latest")).toBe(false);
-    expect(localUpdaterStaysPut(blocked, "nightly")).toBe(true);
+    expect(localUpdaterStaysPut(blocked, "stable")).toBe(false);
+    expect(localUpdaterStaysPut(blocked, "beta")).toBe(true);
     // Off for another reason too, such as T3CODE_DISABLE_AUTO_UPDATE or a .deb install.
-    expect(localUpdaterStaysPut({ enabled: false }, "latest")).toBe(true);
-    expect(localUpdaterStaysPut({ enabled: true }, "nightly")).toBe(false);
+    expect(localUpdaterStaysPut({ enabled: false }, "stable")).toBe(true);
+    expect(localUpdaterStaysPut({ enabled: true }, "beta")).toBe(false);
   });
 });

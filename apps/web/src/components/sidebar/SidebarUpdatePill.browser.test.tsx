@@ -46,16 +46,16 @@ vi.mock("./useUpdateEverything", () => ({
   }),
 }));
 
-function nightlyUpdate(releaseNotes: DesktopUpdateState["releaseNotes"]): DesktopUpdateState {
+function betaUpdate(releaseNotes: DesktopUpdateState["releaseNotes"]): DesktopUpdateState {
   return {
     enabled: true,
     status: "available",
-    channel: "nightly",
-    currentVersion: "0.0.50-nightly.1",
+    channel: "beta",
+    currentVersion: "0.0.50-beta.1",
     hostArch: "arm64",
     appArch: "arm64",
     runningUnderArm64Translation: false,
-    availableVersion: "0.0.50-nightly.2",
+    availableVersion: "0.0.50-beta.2",
     downloadedVersion: null,
     releaseNotes,
     omittedReleaseCount: 0,
@@ -68,7 +68,7 @@ function nightlyUpdate(releaseNotes: DesktopUpdateState["releaseNotes"]): Deskto
 }
 
 const RELEASE_NOTES: DesktopUpdateState["releaseNotes"] = [
-  { version: "0.0.50-nightly.2", items: ["Faster sidebar."], totalItems: 1 },
+  { version: "0.0.50-beta.2", items: ["Faster sidebar."], totalItems: 1 },
 ];
 
 function setup(
@@ -94,25 +94,25 @@ const releaseNotes = () => document.querySelector('[aria-label="Update release n
 
 describe("SidebarUpdatePill release notes", () => {
   it("closes when the release notes stop applying", async () => {
-    setup(nightlyUpdate(RELEASE_NOTES));
+    setup(betaUpdate(RELEASE_NOTES));
     await using _screen = await render(<SidebarUpdatePill />);
     await userEvent.tab();
     await vi.waitFor(() => expect(releaseNotes()).not.toBeNull());
 
-    await publish(nightlyUpdate([]));
+    await publish(betaUpdate([]));
     await vi.waitFor(() => expect(releaseNotes()).toBeNull());
   });
 
   it("opens when release notes arrive while the trigger has keyboard focus", async () => {
-    setup(nightlyUpdate([]));
+    setup(betaUpdate([]));
     await using _screen = await render(<SidebarUpdatePill />);
     await userEvent.tab();
     expect(releaseNotes()).toBeNull();
 
     await publish(
-      nightlyUpdate([
+      betaUpdate([
         {
-          version: "0.0.50-nightly.2",
+          version: "0.0.50-beta.2",
           items: ["**One-time tasks.** Pick a date."],
           totalItems: 1,
           stats: "3 changes from 2 contributors",

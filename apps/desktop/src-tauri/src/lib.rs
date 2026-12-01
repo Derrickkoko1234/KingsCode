@@ -458,7 +458,7 @@ fn initial_update_state(configured: bool) -> DesktopUpdateState {
     DesktopUpdateState {
         enabled: configured,
         status: if configured { "idle" } else { "disabled" },
-        channel: "latest",
+        channel: "stable",
         current_version: env!("CARGO_PKG_VERSION").to_string(),
         host_arch: arch,
         app_arch: arch,
@@ -1479,7 +1479,7 @@ mod tests {
         let disabled = initial_update_state(false);
         assert!(!disabled.enabled);
         assert_eq!(disabled.status, "disabled");
-        assert_eq!(disabled.channel, "latest");
+        assert_eq!(disabled.channel, "stable");
         assert_eq!(disabled.current_version, env!("CARGO_PKG_VERSION"));
         assert_eq!(disabled.host_arch, current_runtime_arch());
         assert_eq!(disabled.app_arch, current_runtime_arch());

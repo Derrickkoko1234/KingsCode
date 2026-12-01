@@ -22,7 +22,7 @@ vi.mock("./primaryEnvironment", () => ({
   primaryEnvironmentIdAtom: Atom.make<EnvironmentId | null>(null),
 }));
 
-const version = "0.0.46-nightly.20261012.3021";
+const version = "0.0.46-beta.3021";
 const first = EnvironmentId.make("first");
 const second = EnvironmentId.make("second");
 const decodeServerConfig = Schema.decodeUnknownSync(ServerConfig);
@@ -78,7 +78,7 @@ it.effect(
         ),
       );
       const registry = AtomRegistry.make();
-      const release = npmReleaseAtom("nightly");
+      const release = npmReleaseAtom("beta");
       NodeAssert.ok(
         Atom.isWritable<EnvironmentId | null, EnvironmentId | null>(primaryEnvironmentIdAtom),
         "Expected the mocked primary environment atom to be writable.",
@@ -116,14 +116,14 @@ it.effect("resolves track metadata through a supporting server when there is no 
     );
     query.mockReturnValue(Atom.make(AsyncResult.success({ version })));
     const registry = AtomRegistry.make();
-    const release = npmReleaseAtom("nightly");
+    const release = npmReleaseAtom("beta");
     const unmount = registry.mount(release);
     try {
       expect(yield* AtomRegistry.getResult(registry, release, { suspendOnWaiting: true })).toEqual({
         version,
         databaseMigration: undefined,
       });
-      expect(query).toHaveBeenCalledWith({ environmentId: second, input: { spec: "nightly" } });
+      expect(query).toHaveBeenCalledWith({ environmentId: second, input: { spec: "beta" } });
     } finally {
       unmount();
       registry.dispose();
@@ -143,7 +143,7 @@ it.effect("does not call an unsupported RPC or fetch public npm for an older pri
       "Expected the mocked primary environment atom to be writable.",
     );
     registry.set(primaryEnvironmentIdAtom, first);
-    const release = npmReleaseAtom("latest");
+    const release = npmReleaseAtom("stable");
     const unmount = registry.mount(release);
     try {
       const error = yield* AtomRegistry.getResult(registry, release).pipe(Effect.flip);

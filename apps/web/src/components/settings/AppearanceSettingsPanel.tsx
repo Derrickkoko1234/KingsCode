@@ -42,28 +42,28 @@ import { KINGSCODE_SUPPORTS } from "../../kingsCodeFeatures";
 
 const ENVIRONMENT_IDENTIFICATION_LABELS: Record<EnvironmentIdentificationMode, string> = {
   artwork: msg("Artwork"),
-  "nightly-artwork": msg("Nightly artwork"),
+  "beta-artwork": msg("Beta artwork"),
   "dev-artwork": msg("Dev artwork"),
   pill: msg("Version pill"),
   none: msg("None"),
 };
 
 // The default "artwork" follows the running channel, so it is labeled as that channel's art,
-// or as "None" on Latest. The other channel's art is offered as a fixed choice.
+// or as "None" on Stable. The other channel's art is offered as a fixed choice.
 function environmentIdentificationOptions(
   stageVariant: SidebarStageBackdropVariant | null,
 ): ReadonlyArray<readonly [EnvironmentIdentificationMode, string]> {
   if (stageVariant === "dev") {
     return [
       ["artwork", msg("Dev artwork")],
-      ["nightly-artwork", msg("Nightly artwork")],
+      ["beta-artwork", msg("Beta artwork")],
       ["pill", msg("Version pill")],
       ["none", msg("None")],
     ];
   }
-  if (stageVariant === "nightly") {
+  if (stageVariant === "beta") {
     return [
-      ["artwork", msg("Nightly artwork")],
+      ["artwork", msg("Beta artwork")],
       ["dev-artwork", msg("Dev artwork")],
       ["pill", msg("Version pill")],
       ["none", msg("None")],
@@ -71,7 +71,7 @@ function environmentIdentificationOptions(
   }
   return [
     ["artwork", msg("None")],
-    ["nightly-artwork", msg("Nightly artwork")],
+    ["beta-artwork", msg("Beta artwork")],
     ["dev-artwork", msg("Dev artwork")],
   ];
 }
@@ -132,8 +132,8 @@ export function AppearanceSettingsPanel() {
       ? gt("Only built-in themes show artwork, so this theme shows the version pill.")
       : gt("Only built-in themes show artwork.")
     : environmentStageVariant
-      ? gt("Choose how Dev and Nightly environments are identified.")
-      : gt("Show Dev or Nightly artwork in the sidebar header.");
+      ? gt("Choose how Dev and Beta environments are identified.")
+      : gt("Show Dev or Beta artwork in the sidebar header.");
   const glassOpacityRatio =
     (settings.glassOpacity - MIN_GLASS_OPACITY) / (MAX_GLASS_OPACITY - MIN_GLASS_OPACITY);
   const glassOpacitySliderStyle = {

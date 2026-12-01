@@ -57,8 +57,8 @@ export const ManagedUpdatesPolicy = Schema.Struct({
   mode: ManagedUpdatesMode,
   /** A generic electron-updater feed the desktop app updates from instead of GitHub. */
   feedUrl: Schema.optionalKey(HttpsUrl),
-  /** `false` makes the nightly channel unavailable. */
-  allowNightly: Schema.optionalKey(Schema.Boolean),
+  /** `false` makes the beta channel unavailable. */
+  allowBeta: Schema.optionalKey(Schema.Boolean),
 });
 export type ManagedUpdatesPolicy = typeof ManagedUpdatesPolicy.Type;
 
@@ -153,7 +153,7 @@ export function managedUpdatesMessage(organization: string): string {
 }
 
 /** The message when the policy allows only stable releases. */
-export function managedNightlyDeniedMessage(organization: string): string {
+export function managedBetaDeniedMessage(organization: string): string {
   return `${managedUpdatesMessage(organization)} Only stable releases can be installed.`;
 }
 

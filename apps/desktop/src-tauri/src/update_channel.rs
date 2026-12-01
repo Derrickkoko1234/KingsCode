@@ -1,8 +1,8 @@
-//! Stable / nightly update tracks: which one the user picked (persisted in the app config
+//! Stable / beta update tracks: which one the user picked (persisted in the app config
 //! directory), which feed each one reads, and which releases a check may offer.
 //!
 //! Feeds are not hard-coded. For each track the endpoint comes from, in order:
-//! 1. the `KINGSCODE_UPDATE_ENDPOINT_STABLE` / `KINGSCODE_UPDATE_ENDPOINT_NIGHTLY` environment
+//! 1. the `KINGSCODE_UPDATE_ENDPOINT_STABLE` / `KINGSCODE_UPDATE_ENDPOINT_BETA` environment
 //!    variable at run time (testing and managed installs),
 //! 2. the same variable at build time (`option_env!`), which is how releases bake them in,
 //! 3. for the stable track only, `plugins.updater.endpoints` in `tauri.conf.json`.
@@ -17,35 +17,35 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 pub const STABLE_ENDPOINT_ENV: &str = "KINGSCODE_UPDATE_ENDPOINT_STABLE";
-pub const NIGHTLY_ENDPOINT_ENV: &str = "KINGSCODE_UPDATE_ENDPOINT_NIGHTLY";
+pub const BETA_ENDPOINT_ENV: &str = "KINGSCODE_UPDATE_ENDPOINT_BETA";
 const SETTINGS_FILE: &str = "update-channel.json";
 
 /// Baked in at build time; `None` unless the variable was set when compiling.
 const BUILD_STABLE_ENDPOINT: Option<&str> = option_env!("KINGSCODE_UPDATE_ENDPOINT_STABLE");
-const BUILD_NIGHTLY_ENDPOINT: Option<&str> = option_env!("KINGSCODE_UPDATE_ENDPOINT_NIGHTLY");
+const BUILD_BETA_ENDPOINT: Option<&str> = option_env!("KINGSCODE_UPDATE_ENDPOINT_BETA");
 
 /// An update track. The wire names match the web's `DesktopUpdateChannel`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum UpdateChannel {
     #[default]
-    #[serde(rename = "latest")]
-    Latest,
-    #[serde(rename = "nightly")]
-    Nightly,
+    #[serde(rename = "stable")]
+    Stable,
+    #[serde(rename = "beta")]
+    Beta,
 }
 
 impl UpdateChannel {
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Latest => "latest",
-            Self::Nightly => "nightly",
+            Self::Stable => "stable",
+            Self::Beta => "beta",
         }
     }
 
     pub fn parse(raw: &str) -> Option<Self> {
         match raw {
-            "latest" => Some(Self::Latest),
-            "nightly" => Some(Self::Nightly),
+            "stable" => Some(Self::Stable),
+            "beta" => Some(Self::Beta),
             _ => None,
         }
     }
@@ -53,15 +53,15 @@ impl UpdateChannel {
     /// The environment variable naming this track's feed.
     pub fn endpoint_env(self) -> &'static str {
         match self {
-            Self::Latest => STABLE_ENDPOINT_ENV,
-            Self::Nightly => NIGHTLY_ENDPOINT_ENV,
+            Self::Stable => STABLE_ENDPOINT_ENV,
+            Self::Beta => BETA_ENDPOINT_ENV,
         }
     }
 
     fn label(self) -> &'static str {
         match self {
-            Self::Latest => "Stable",
-            Self::Nightly => "Nightly",
+            Self::Stable => "Stable",
+            Self::Beta => "Beta",
         }
     }
 }
@@ -113,13 +113,13 @@ pub fn save_settings(dir: &Path, settings: &ChannelSettings) -> Result<(), Strin
     }
 }
 
-/// The track a build belongs to: nightly builds carry a `nightly` pre-release tag.
+/// The track a build belongs to: beta builds carry a `beta` pre-release tag (`0.2.0-beta.3`).
 pub fn build_channel_of_version(version: &str) -> UpdateChannel {
     match Version::parse(version) {
-        Ok(parsed) if parsed.pre.as_str().to_ascii_lowercase().contains("nightly") => {
-            UpdateChannel::Nightly
+        Ok(parsed) if parsed.pre.as_str().to_ascii_lowercase().starts_with("beta") => {
+            UpdateChannel::Beta
         }
-        _ => UpdateChannel::Latest,
+        _ => UpdateChannel::Stable,
     }
 }
 
@@ -165,7 +165,7 @@ pub fn resolve_endpoints(
             return vec![url];
         }
     }
-    if channel == UpdateChannel::Latest {
+    if channel == UpdateChannel::Stable {
         return config_endpoints
             .iter()
             .filter_map(|raw| parse_endpoint(raw))
@@ -178,8 +178,8 @@ pub fn resolve_endpoints(
 pub fn endpoints_for(channel: UpdateChannel, config_endpoints: &[String]) -> Vec<Url> {
     let runtime = std::env::var(channel.endpoint_env()).ok();
     let build_time = match channel {
-        UpdateChannel::Latest => BUILD_STABLE_ENDPOINT,
-        UpdateChannel::Nightly => BUILD_NIGHTLY_ENDPOINT,
+        UpdateChannel::Stable => BUILD_STABLE_ENDPOINT,
+        UpdateChannel::Beta => BUILD_BETA_ENDPOINT,
     };
     resolve_endpoints(channel, runtime.as_deref(), build_time, config_endpoints)
 }
@@ -206,13 +206,11 @@ mod tests {
 
     #[test]
     fn channel_names_round_trip() {
-        assert_eq!(UpdateChannel::parse("latest"), Some(UpdateChannel::Latest));
-        assert_eq!(
-            UpdateChannel::parse("nightly"),
-            Some(UpdateChannel::Nightly)
-        );
-        assert_eq!(UpdateChannel::parse("stable"), None);
-        assert_eq!(UpdateChannel::Nightly.as_str(), "nightly");
+        assert_eq!(UpdateChannel::parse("stable"), Some(UpdateChannel::Stable));
+        assert_eq!(UpdateChannel::parse("beta"), Some(UpdateChannel::Beta));
+        assert_eq!(UpdateChannel::parse("latest"), None);
+        assert_eq!(UpdateChannel::parse("nightly"), None);
+        assert_eq!(UpdateChannel::Beta.as_str(), "beta");
     }
 
     #[test]
@@ -223,8 +221,8 @@ mod tests {
         assert_eq!(load_settings(dir.path()), ChannelSettings::default());
 
         let saved = ChannelSettings {
-            channel: UpdateChannel::Nightly,
-            minimum_version: Some("0.3.0-nightly.1".to_string()),
+            channel: UpdateChannel::Beta,
+            minimum_version: Some("0.3.0-beta.1".to_string()),
         };
         assert_eq!(save_settings(dir.path(), &saved), Ok(()));
         assert_eq!(load_settings(dir.path()), saved);
@@ -239,7 +237,7 @@ mod tests {
             return;
         };
         let saved = ChannelSettings {
-            channel: UpdateChannel::Nightly,
+            channel: UpdateChannel::Beta,
             minimum_version: None,
         };
         assert_eq!(save_settings(dir.path(), &saved), Ok(()));
@@ -247,27 +245,31 @@ mod tests {
             Ok(raw) => raw,
             Err(_) => String::new(),
         };
-        assert!(raw.contains("\"channel\": \"nightly\""), "{raw}");
+        assert!(raw.contains("\"channel\": \"beta\""), "{raw}");
         assert!(!dir.path().join("update-channel.json.tmp").exists());
     }
 
     #[test]
     fn build_channel_reads_the_prerelease_tag() {
-        assert_eq!(build_channel_of_version("0.1.0"), UpdateChannel::Latest);
-        assert_eq!(
-            build_channel_of_version("0.2.0-nightly.20260101"),
-            UpdateChannel::Nightly
-        );
+        assert_eq!(build_channel_of_version("0.1.0"), UpdateChannel::Stable);
         assert_eq!(
             build_channel_of_version("0.2.0-beta.1"),
-            UpdateChannel::Latest
+            UpdateChannel::Beta
         );
-        assert_eq!(build_channel_of_version("garbage"), UpdateChannel::Latest);
+        assert_eq!(
+            build_channel_of_version("0.2.0-BETA.12"),
+            UpdateChannel::Beta
+        );
+        assert_eq!(
+            build_channel_of_version("0.2.0-rc.1"),
+            UpdateChannel::Stable
+        );
+        assert_eq!(build_channel_of_version("garbage"), UpdateChannel::Stable);
     }
 
     #[test]
     fn newer_releases_are_always_accepted_older_ones_only_after_a_guarded_switch() {
-        let current = version("0.3.0-nightly.5");
+        let current = version("0.3.0-beta.5");
         let stable_older = version("0.2.4");
         let stable_min = version("0.2.4");
 
@@ -275,34 +277,34 @@ mod tests {
         assert!(!accepts_release(
             &current,
             &stable_older,
-            UpdateChannel::Latest,
+            UpdateChannel::Stable,
             None
         ));
-        // Guarded switch from nightly to stable accepts the checked stable release.
+        // Guarded switch from beta to stable accepts the checked stable release.
         assert!(accepts_release(
             &current,
             &stable_older,
-            UpdateChannel::Latest,
+            UpdateChannel::Stable,
             Some(&stable_min)
         ));
         // ...but nothing older than the checked release.
         assert!(!accepts_release(
             &current,
             &version("0.2.3"),
-            UpdateChannel::Latest,
+            UpdateChannel::Stable,
             Some(&stable_min)
         ));
         // A build already on the selected track never downgrades, guard or not.
         assert!(!accepts_release(
             &version("0.2.5"),
             &version("0.2.4"),
-            UpdateChannel::Latest,
+            UpdateChannel::Stable,
             Some(&stable_min)
         ));
         assert!(accepts_release(
             &version("0.2.5"),
             &version("0.2.6"),
-            UpdateChannel::Latest,
+            UpdateChannel::Stable,
             None
         ));
     }
@@ -318,7 +320,7 @@ mod tests {
         };
         assert_eq!(
             urls(
-                UpdateChannel::Latest,
+                UpdateChannel::Stable,
                 Some("https://run.example/a.json"),
                 Some("https://build.example/a.json")
             ),
@@ -326,31 +328,31 @@ mod tests {
         );
         assert_eq!(
             urls(
-                UpdateChannel::Latest,
+                UpdateChannel::Stable,
                 None,
                 Some("https://build.example/a.json")
             ),
             vec!["https://build.example/a.json"]
         );
         assert_eq!(
-            urls(UpdateChannel::Latest, Some("  "), None),
+            urls(UpdateChannel::Stable, Some("  "), None),
             vec!["https://config.example/stable.json"]
         );
-        assert!(urls(UpdateChannel::Nightly, None, None).is_empty());
+        assert!(urls(UpdateChannel::Beta, None, None).is_empty());
         assert_eq!(
             urls(
-                UpdateChannel::Nightly,
+                UpdateChannel::Beta,
                 None,
-                Some("https://n.example/n.json")
+                Some("https://b.example/b.json")
             ),
-            vec!["https://n.example/n.json"]
+            vec!["https://b.example/b.json"]
         );
     }
 
     #[test]
     fn missing_endpoint_message_names_the_variable() {
-        let message = missing_endpoint_message(UpdateChannel::Nightly);
-        assert!(message.contains("Nightly"));
-        assert!(message.contains(NIGHTLY_ENDPOINT_ENV));
+        let message = missing_endpoint_message(UpdateChannel::Beta);
+        assert!(message.contains("Beta"));
+        assert!(message.contains(BETA_ENDPOINT_ENV));
     }
 }

@@ -26,7 +26,7 @@ export function V2EventTimelineRow({ row }: { row: Extract<TimelineRow, { kind: 
     return <V2SubagentGroup key={row.id} row={row} />;
   }
   const hasRequestCards = KINGSCODE_SUPPORTS.nativeAgentExtras;
-  if (item.type === "secret_request" && hasRequestCards) {
+  if (item.type === "secret_request" && KINGSCODE_SUPPORTS.agentSecretRequests) {
     return (
       <SecretRequestCard
         environmentId={ctx.activeThreadEnvironmentId}

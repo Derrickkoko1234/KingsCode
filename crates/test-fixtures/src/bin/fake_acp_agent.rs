@@ -13,6 +13,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::Duration;
 
+use kingscode_test_fixtures::TINY_PNG_BASE64;
 use serde_json::{Value, json};
 
 fn write_frame(frame: &Value) {
@@ -129,6 +130,8 @@ struct FakeSettings {
     no_plan_mode: bool,
     has_elicitation_form: bool,
     received: Vec<String>,
+    /// The `mcpServers` the client sent with `session/new` or `session/load`.
+    mcp_servers: Value,
 }
 
 impl FakeSettings {
@@ -201,6 +204,28 @@ fn handle_prompt(
     };
     let (prompt_text, image_count) = extract_prompt_text_and_images(params);
 
+    // Codex's usage-limit failure: a bare "Internal error" whose `data` names the limit.
+    if prompt_text.contains("trigger_usage_limit") {
+        write_frame(&json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {
+                "code": -32603,
+                "message": "Internal error",
+                "data": {
+                    "message": "You've hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits or try again later.",
+                    "codexErrorInfo": "usageLimitExceeded"
+                }
+            }
+        }));
+        return;
+    }
+    // An ordinary rate limit, which is not a usage limit.
+    if prompt_text.contains("trigger_plain_rate_limit") {
+        send_error(req_id, -32603, "Rate limit exceeded");
+        return;
+    }
+
     if prompt_text.contains("trigger_hang") {
         send_session_update(
             session_id,
@@ -243,6 +268,48 @@ fn handle_prompt(
             json!({
                 "sessionUpdate": "agent_message_chunk",
                 "content": { "type": "text", "text": report }
+            }),
+        );
+        send_result(req_id, json!({ "stopReason": "end_turn" }));
+        return;
+    }
+
+    // `report_mcp_servers` replies with the `mcpServers` the client sent when it opened the session.
+    if prompt_text.contains("report_mcp_servers") {
+        send_session_update(
+            session_id,
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": settings.mcp_servers.to_string() }
+            }),
+        );
+        send_result(req_id, json!({ "stopReason": "end_turn" }));
+        return;
+    }
+
+    // `kingscode_tool:<tool>:<json arguments>` calls the KingsCode MCP server the client offered
+    // (first `http` entry of `mcpServers`) and replies with the raw answer.
+    if let Some((_, tail)) = prompt_text.split_once("kingscode_tool:")
+        && let Some((tool, arguments)) = tail.split_once(':')
+    {
+        let server = settings.mcp_servers.get(0);
+        let url = server
+            .and_then(|server| server.get("url"))
+            .and_then(Value::as_str);
+        let authorization = server
+            .and_then(|server| server.pointer("/headers/0/value"))
+            .and_then(Value::as_str);
+        let reply = match (url, authorization) {
+            (Some(url), Some(authorization)) => {
+                kingscode_test_fixtures::call_mcp_tool(url, authorization, tool, arguments)
+            }
+            _ => "no kingscode mcp server offered".to_string(),
+        };
+        send_session_update(
+            session_id,
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": reply }
             }),
         );
         send_result(req_id, json!({ "stopReason": "end_turn" }));
@@ -459,6 +526,45 @@ fn handle_prompt(
             json!({
                 "sessionUpdate": "agent_message_chunk",
                 "content": { "type": "text", "text": format!("elicitation_reply:{summary}") }
+            }),
+        );
+        send_result(req_id, json!({ "stopReason": "end_turn" }));
+        return;
+    }
+
+    if prompt_text.contains("trigger_tool_images") {
+        // A screenshot tool: the call starts with no content, then completes with text and
+        // images in ACP content plus an MCP-style raw output that repeats the base64.
+        send_session_update(
+            session_id,
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call-img-1",
+                "title": "Take screenshot",
+                "kind": "other",
+                "status": "pending",
+                "rawInput": { "filename": "home.png" }
+            }),
+        );
+        send_session_update(
+            session_id,
+            json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "call-img-1",
+                "status": "completed",
+                "content": [
+                    { "type": "content", "content": { "type": "text", "text": "Took a screenshot" } },
+                    { "type": "content", "content": { "type": "image", "mimeType": "image/png", "data": TINY_PNG_BASE64 } },
+                    { "type": "content", "content": { "type": "image", "mimeType": "image/svg+xml", "data": "PHN2Zy8+" } }
+                ],
+                "rawOutput": { "content": [{ "type": "image", "mimeType": "image/png", "data": TINY_PNG_BASE64 }] }
+            }),
+        );
+        send_session_update(
+            session_id,
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "images_shown" }
             }),
         );
         send_result(req_id, json!({ "stopReason": "end_turn" }));
@@ -682,6 +788,7 @@ fn main() {
     let agent_auth_only = has_flag("--agent-auth-only");
     let stall_auth = has_flag("--stall-auth");
     let no_plan_mode = has_flag("--no-plan-mode");
+    let advertises_mcp_http = has_flag("--mcp-http");
     let mut settings = FakeSettings {
         model: "default".to_string(),
         effort: "medium".to_string(),
@@ -689,6 +796,7 @@ fn main() {
         no_plan_mode,
         has_elicitation_form: false,
         received: Vec::new(),
+        mcp_servers: Value::Null,
     };
     let mut next_agent_req_id: u64 = 0;
 
@@ -767,6 +875,7 @@ fn main() {
                         "agentCapabilities": {
                             "loadSession": true,
                             "promptCapabilities": { "embeddedContext": true, "image": true },
+                            "mcpCapabilities": { "http": advertises_mcp_http, "sse": false },
                             "auth": auth_capabilities,
                             "sessionCapabilities": { "close": {} }
                         },
@@ -818,6 +927,10 @@ fn main() {
                 }
             }
             "session/new" => {
+                settings.mcp_servers = match params.get("mcpServers") {
+                    Some(servers) => servers.clone(),
+                    None => Value::Null,
+                };
                 if is_signed_out {
                     send_error(&req_id, -32000, "Authentication required");
                 } else if uses_legacy_models {

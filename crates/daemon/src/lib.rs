@@ -7,13 +7,16 @@ pub mod background;
 pub mod git_rpc;
 pub mod http;
 pub mod keybindings_file;
+pub mod local_servers;
 pub mod lock;
+pub mod mcp;
 pub mod middleware;
 pub mod pr_rpc;
 pub mod project_folders;
 pub mod pty_rpc;
 mod scratch;
 pub mod storage_cleanup;
+pub mod usage_limit_resume;
 pub mod ws;
 
 use std::collections::{HashMap, HashSet};
@@ -110,6 +113,10 @@ pub struct DaemonState {
     pub sleep_inhibitor: Arc<background::SleepInhibitor>,
     /// Power state and pause reasons for background work.
     pub background: background::BackgroundState,
+    /// KingsCode's own MCP server: per-session tokens and open secret requests.
+    pub mcp: mcp::McpHub,
+    /// On-demand poller for local dev servers attributed to threads.
+    pub local_servers: Arc<local_servers::LocalServerMonitor>,
 }
 
 impl DaemonState {
@@ -186,6 +193,7 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
             "/api/assets/{token}/{filename}",
             get(http::asset_get_handler),
         )
+        .route("/mcp", mcp::route())
         .merge(root_bearer_router)
         .nest("/api", api_router);
 
@@ -287,6 +295,9 @@ impl DaemonHandle {
 
         let usage = UsageService::new(config.data_dir.clone());
 
+        let mcp = mcp::McpHub::new(port, &config.data_dir, store.clone());
+        agent_manager.set_mcp_provider(mcp.provider());
+
         let state = Arc::new(DaemonState {
             port,
             expected_host: format!("127.0.0.1:{port}"),
@@ -310,12 +321,17 @@ impl DaemonHandle {
             shutting_down: AtomicBool::new(false),
             sleep_inhibitor,
             background: background::BackgroundState::default(),
+            mcp,
+            local_servers: Arc::new(local_servers::LocalServerMonitor::new()),
         });
+        local_servers::spawn_local_server_poller(Arc::clone(&state));
+        mcp::spawn_turn_end_watcher(Arc::clone(&state));
         background::apply_ui_settings(&state).await;
         background::spawn_background_loops(Arc::clone(&state));
         background::spawn_idle_compaction_loop(Arc::clone(&state));
         storage_cleanup::spawn_daily_cleanup(Arc::clone(&state));
         background::spawn_restart_continuation(Arc::clone(&state), threads_to_continue);
+        usage_limit_resume::spawn_usage_limit_resume_loop(Arc::clone(&state));
 
         let router = build_router(Arc::clone(&state));
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
@@ -361,6 +377,7 @@ impl DaemonHandle {
         background::record_threads_to_continue(&self.state.store).await;
         self.state.pty_manager.shutdown_all().await;
         self.state.agent_manager.shutdown_all().await;
+        self.state.mcp.secrets.purge_files();
         self.state.sleep_inhibitor.set_active_turns(0);
         self.state.setup_runner.shutdown_all().await;
         self.state.clone_manager.shutdown_all().await;

@@ -11,12 +11,10 @@ import {
   type AgentSessionScanResult,
   type AuthAccessStreamEvent,
   type DeviceServiceState,
-  type DiscoveredLocalServerList,
   type IssueTrackerConnectionList,
   type OrchestrationV2OlderSettledThreadsPage,
   type PeerLinkName,
   type PeerLinkSummary,
-  type PreviewListResult,
   type ProviderRuntimeModeLimitsResult,
   type ScheduledTaskListResult,
   type ScheduledTaskListWebhookDeliveriesResult,
@@ -57,6 +55,7 @@ export const WIRED_RPC_METHODS: ReadonlySet<string> = new Set<string>([
   WS_METHODS.serverGetUsageSummary,
   WS_METHODS.serverRefreshUsageRates,
   WS_METHODS.serverUpdateSettings,
+  WS_METHODS.secretsAnswerRequest,
   WS_METHODS.providerAuthStart,
   WS_METHODS.providerAuthRespond,
   WS_METHODS.providerAuthCancel,
@@ -136,6 +135,16 @@ export const WIRED_RPC_METHODS: ReadonlySet<string> = new Set<string>([
   WS_METHODS.assetsPersistChatAttachments,
   WS_METHODS.attachmentsCreateUploadUrl,
   WS_METHODS.attachmentsDelete,
+  WS_METHODS.previewOpen,
+  WS_METHODS.previewResize,
+  WS_METHODS.previewAdjust,
+  WS_METHODS.previewClose,
+  WS_METHODS.previewList,
+  WS_METHODS.previewClearProfile,
+  WS_METHODS.previewReportProfiles,
+  WS_METHODS.previewReportStatus,
+  WS_METHODS.subscribePreviewEvents,
+  WS_METHODS.subscribeDiscoveredLocalServers,
 ]);
 
 /**
@@ -197,17 +206,7 @@ export const EMPTY_RPC_VALUES: ReadonlyMap<string, unknown> = new Map<string, un
     { trackers: [], bindings: {} } satisfies IssueTrackerConnectionList,
   ],
 
-  // Previews and devices
-  [
-    WS_METHODS.previewList,
-    { sessions: [], serverEpoch: "kingscode", revision: 0 } satisfies PreviewListResult,
-  ],
-  // Sent on load; KingsCode keeps no preview browser profiles to record.
-  [WS_METHODS.previewReportProfiles, undefined],
-  [
-    WS_METHODS.subscribeDiscoveredLocalServers,
-    { servers: [], scannedAt: NEVER_SCANNED_AT } satisfies DiscoveredLocalServerList,
-  ],
+  // Devices
   [
     WS_METHODS.subscribeDeviceState,
     {
@@ -330,12 +329,6 @@ export const UNAVAILABLE_RPC_FEATURES: ReadonlyMap<string, string> = new Map<str
   [WS_METHODS.issueTrackersBindProject, "Connecting issue trackers"],
 
   // Previews and devices
-  [WS_METHODS.previewOpen, "The browser preview"],
-  [WS_METHODS.previewResize, "The browser preview"],
-  [WS_METHODS.previewAdjust, "The browser preview"],
-  [WS_METHODS.previewClose, "The browser preview"],
-  [WS_METHODS.previewReportStatus, "The browser preview"],
-  [WS_METHODS.previewClearProfile, "Clearing preview browser data"],
   [WS_METHODS.previewStopLocalServer, "Stopping local servers"],
   [WS_METHODS.deviceConfigure, "Device support"],
   [WS_METHODS.deviceList, "Device support"],
@@ -362,14 +355,12 @@ export const UNAVAILABLE_RPC_FEATURES: ReadonlyMap<string, string> = new Map<str
   [WS_METHODS.scheduledTasksRunNow, "Running scheduled tasks"],
   [WS_METHODS.scheduledTasksRotateWebhookToken, "Scheduled task webhooks"],
   [WS_METHODS.scheduledTasksGetWebhookDelivery, "Scheduled task webhooks"],
-  [WS_METHODS.secretsAnswerRequest, "Answering secret requests"],
   [WS_METHODS.agentFeedbackAnswerRequest, "Answering agent feedback requests"],
 ]);
 
 /** Event feeds with nothing to report: they stay open and never emit. */
 export const IDLE_STREAM_RPC_METHODS: ReadonlySet<string> = new Set<string>([
   ORCHESTRATION_V2_WS_METHODS.subscribePromptSuggestion,
-  WS_METHODS.subscribePreviewEvents,
   WS_METHODS.pullRequestsSubscribeRefreshes,
   WS_METHODS.pullRequestsSubscribeLinkedThreadRefreshes,
 ]);

@@ -185,14 +185,18 @@ mod imp {
         Some(value.to_string())
     }
 
-    /// Brings the main window forward and tells the webview which thread was clicked.
+    /// Brings the main window forward and tells the main webview which thread was clicked.
     fn handle_click(app: &tauri::AppHandle, click: NotificationClick) {
-        if let Some(window) = app.get_webview_window("main") {
+        if let Some(window) = app.get_window("main") {
             let _ = window.unminimize();
             let _ = window.show();
             let _ = window.set_focus();
         }
-        let _ = app.emit(NOTIFICATION_CLICKED_EVENT, click);
+        let _ = app.emit_to(
+            tauri::EventTarget::webview("main"),
+            NOTIFICATION_CLICKED_EVENT,
+            click,
+        );
     }
 
     /// Whether this process runs from a `.app` bundle, which `UNUserNotificationCenter` requires.

@@ -6,10 +6,13 @@ pub mod claude;
 mod install;
 mod login;
 pub mod manager;
+pub mod mcp_access;
 pub mod probe;
 pub mod process;
 pub mod skills;
 pub mod text_generation;
+pub mod usage_limit;
+mod tool_images;
 
 use std::future::Future;
 use std::path::PathBuf;
@@ -22,6 +25,7 @@ use thiserror::Error;
 use tracing::warn;
 
 pub use manager::AgentManager;
+pub use mcp_access::{McpGrant, McpGrantFuture, McpLease, McpSessionProvider};
 pub use probe::probe_acp_agent;
 
 /// Errors returned by `kingscode-agents` orchestration operations.

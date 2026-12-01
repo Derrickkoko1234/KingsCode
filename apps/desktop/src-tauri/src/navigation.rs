@@ -57,9 +57,46 @@ pub fn validate_external_http_url(raw: &str) -> Result<Url, String> {
     Ok(parsed)
 }
 
+/// Checks whether a preview child webview may navigate to `url`.
+///
+/// Permits only `http:` and `https:` URLs with a host, plus exact `about:blank`.
+/// Blocks `file:`, `javascript:`, `data:`, `tauri:`, `kingscode:`, and every other scheme.
+pub fn is_allowed_preview_navigation_url(url: &Url) -> bool {
+    match url.scheme() {
+        "http" | "https" => url.has_host(),
+        "about" => url.path() == "blank" && url.query().is_none() && url.fragment().is_none(),
+        _ => false,
+    }
+}
+
+/// Parses and validates a URL requested for a preview child webview.
+pub fn validate_preview_url(raw: &str) -> Result<Url, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Preview URL cannot be empty".to_string());
+    }
+
+    let parsed = match Url::parse(trimmed) {
+        Ok(url) => url,
+        Err(err) => return Err(format!("Invalid preview URL: {err}")),
+    };
+
+    if !is_allowed_preview_navigation_url(&parsed) {
+        return Err(format!(
+            "Disallowed preview URL scheme '{}'; only http, https, and about:blank are permitted",
+            parsed.scheme()
+        ));
+    }
+
+    Ok(parsed)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{is_allowed_navigation_url, validate_external_http_url};
+    use super::{
+        is_allowed_navigation_url, is_allowed_preview_navigation_url, validate_external_http_url,
+        validate_preview_url,
+    };
     use url::Url;
 
     fn parse_test_url(raw: &str) -> Url {
@@ -130,5 +167,72 @@ mod tests {
         assert!(validate_external_http_url("javascript:alert(1)").is_err());
         assert!(validate_external_http_url("mailto:test@example.com").is_err());
         assert!(validate_external_http_url("   ").is_err());
+    }
+
+    #[test]
+    fn preview_navigation_allows_http_https_and_about_blank_only() {
+        assert!(is_allowed_preview_navigation_url(&parse_test_url(
+            "http://localhost:5173/dashboard?tab=1#top"
+        )));
+        assert!(is_allowed_preview_navigation_url(&parse_test_url(
+            "http://127.0.0.1:3000/"
+        )));
+        assert!(is_allowed_preview_navigation_url(&parse_test_url(
+            "https://example.com/path"
+        )));
+        assert!(is_allowed_preview_navigation_url(&parse_test_url(
+            "about:blank"
+        )));
+
+        assert!(!is_allowed_preview_navigation_url(&parse_test_url(
+            "file:///etc/passwd"
+        )));
+        assert!(!is_allowed_preview_navigation_url(&parse_test_url(
+            "javascript:alert(1)"
+        )));
+        assert!(!is_allowed_preview_navigation_url(&parse_test_url(
+            "data:text/html,<h1>x</h1>"
+        )));
+        assert!(!is_allowed_preview_navigation_url(&parse_test_url(
+            "tauri://localhost/index.html"
+        )));
+        assert!(!is_allowed_preview_navigation_url(&parse_test_url(
+            "kingscode://open"
+        )));
+        assert!(!is_allowed_preview_navigation_url(&parse_test_url(
+            "ipc://localhost/get_daemon_bootstrap"
+        )));
+        assert!(!is_allowed_preview_navigation_url(&parse_test_url(
+            "about:srcdoc"
+        )));
+        assert!(!is_allowed_preview_navigation_url(&parse_test_url(
+            "about:blank?x=1"
+        )));
+        assert!(!is_allowed_preview_navigation_url(&parse_test_url(
+            "blob:https://example.com/123"
+        )));
+        assert!(!is_allowed_preview_navigation_url(&parse_test_url(
+            "mailto:user@example.com"
+        )));
+    }
+
+    #[test]
+    fn validate_preview_url_rejects_disallowed_and_empty_inputs() {
+        match validate_preview_url("  https://example.com/hello  ") {
+            Ok(url) => assert_eq!(url.as_str(), "https://example.com/hello"),
+            Err(err) => panic!("expected valid preview https URL: {err}"),
+        }
+        match validate_preview_url("about:blank") {
+            Ok(url) => assert_eq!(url.as_str(), "about:blank"),
+            Err(err) => panic!("expected about:blank to be valid: {err}"),
+        }
+        assert!(validate_preview_url("").is_err());
+        assert!(validate_preview_url("   ").is_err());
+        assert!(validate_preview_url("FILE:///etc/hosts").is_err());
+        assert!(validate_preview_url("JAVASCRIPT:void(0)").is_err());
+        assert!(validate_preview_url("DATA:text/plain,hi").is_err());
+        assert!(validate_preview_url("tauri://localhost").is_err());
+        assert!(validate_preview_url("kingscode://thread/1").is_err());
+        assert!(validate_preview_url("not a url").is_err());
     }
 }

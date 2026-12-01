@@ -13,18 +13,22 @@ It pairs a Rust daemon with a Tauri v2 desktop shell, and its interface is forke
 - Real model lists, slash commands (`available_commands_update`), effort and mode options read from each agent, and persisted/applied to your turns
 - Sign-in status and in-app sign-in through each agent's own login command
 - Tool-call timeline (with full and live command output), approve/deny cards, and "always allow" rules
+- Images tools return (browser/MCP screenshots, image files the agent reads) show inline in the tool call, survive restarts and forks, and are stored per thread
 - Runtime modes per thread: Full access (the default), Auto-accept edits, or Supervised; edits inside `.git` always ask
 - Plan mode with a proposed-plan card, and answering questions agents ask mid-turn
+- A KingsCode MCP server every agent session can call (Claude Code, and ACP agents that support HTTP MCP): agents can ask you for a secret in a private card (saved to an owner-only file, never into chat or the log), send you messages, and list, read, start, message and interrupt other threads in their project; the agent's own MCP servers still load
 - Interrupting a running turn, force-stopping a stuck agent, queued and steered follow-ups, and checkpoint rollback
 - Forking a thread, switching it to another agent with the conversation carried over, AI-written thread titles, and pinning, settling and snoozing threads
 - Context-window meter, Claude subagent cards, and usage for Claude Code, Codex, OpenCode and Antigravity
+- Usage limits: when an agent stops because you hit a usage limit, the thread shows "limited" with the reset time, and you can snooze it until then or have KingsCode resume it automatically after the reset, even across a restart (per thread, or with "Resume after usage limits" in Settings)
 - Git status, branch switching, commit/push, live diffs, debounced workspace watchers, and locked managed worktrees under `~/.kingscode/worktrees`
-- Pull requests through the GitHub CLI: create a PR from your changes, see its status, and check out a PR into a thread; clone, create (`~/KingsCode Projects`) and publish repositories
+- Pull requests and issues through the GitHub CLI: create a PR from your changes, check out a PR into a thread, and a full review page (diffs, checks, activity, comments and review threads, reviews, labels, reviewers, merge/close); GitHub issues (list, read, create, comment, edit, close/reopen); clone, create (`~/KingsCode Projects`) and publish repositories
 - First-run setup that walks you through installing and signing in to an agent and opening a project
 - Confined workspace file viewing/editing and file/content search (`ignore` + `regex`)
 - Embedded PTY terminal drawer (`crates/pty` over binary WebSocket frames with credit flow control and scrollback replay)
+- In-app browser preview (native Tauri child webviews per thread with isolated IPC, URL bar, navigation/zoom/DevTools/color scheme/cache clearing, and automatic discovery of local dev servers started by a thread's terminals, project actions, or agents)
 
-Not yet available: the pull request review page and issue trackers, workflows, scheduled tasks, the in-app browser preview, voice input, and the cloud, mobile, and sharing features inherited from the T3 Code interface.
+Not yet available: pull request review guides and reactions, issue trackers other than GitHub (such as Linear), delegating tasks to other agents, workflows, scheduled tasks, simulator/emulator devices, voice input, and the cloud, mobile, and sharing features inherited from the T3 Code interface.
 
 ## Requirements
 

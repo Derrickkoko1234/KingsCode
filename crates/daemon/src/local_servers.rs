@@ -1,0 +1,816 @@
+//! Local dev-server discovery for the in-app browser preview (`local_servers.subscribe`).
+//!
+//! While at least one WebSocket client is subscribed, polls listening TCP sockets roughly every
+//! 2 seconds (`lsof -nP -iTCP -sTCP:LISTEN -F pcn` on macOS, with a bounded timeout), attributes
+//! each listener to its originating thread through PTY sessions, agent process groups, and
+//! worktree setup/project action processes (including descendants), and broadcasts updates only
+//! when the discovered set changes.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use kingscode_protocol::{
+    DiscoveredLocalServerInfo, LocalServerAgentAttribution, LocalServerTerminalAttribution,
+    LocalServersListResult,
+};
+use parking_lot::Mutex;
+use tokio::process::Command;
+use tokio::sync::{Notify, broadcast};
+use tracing::{debug, warn};
+
+use crate::{DaemonState, now_ms};
+
+/// KingsCode's own Vite dev UI port, never surfaced as a user dev server.
+pub const KINGSCODE_DEV_UI_PORT: u16 = 5733;
+
+const POLL_INTERVAL: Duration = Duration::from_secs(2);
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_ANCESTRY_DEPTH: usize = 64;
+
+/// Manages on-demand polling and change broadcasts for discovered local dev servers.
+pub struct LocalServerMonitor {
+    subscribers: Arc<AtomicUsize>,
+    wake: Arc<Notify>,
+    tx: broadcast::Sender<LocalServersListResult>,
+    latest: Arc<Mutex<LocalServersListResult>>,
+}
+
+impl Default for LocalServerMonitor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LocalServerMonitor {
+    pub fn new() -> Self {
+        let (tx, _) = broadcast::channel(32);
+        let initial = LocalServersListResult {
+            servers: Vec::new(),
+            scanned_at_ms: now_ms(),
+        };
+        Self {
+            subscribers: Arc::new(AtomicUsize::new(0)),
+            wake: Arc::new(Notify::new()),
+            tx,
+            latest: Arc::new(Mutex::new(initial)),
+        }
+    }
+
+    /// Registers a subscriber and wakes the background poller if it was idle.
+    pub fn subscribe(&self) -> (LocalServerSubscription, LocalServersListResult) {
+        let prev = self.subscribers.fetch_add(1, Ordering::SeqCst);
+        let rx = self.tx.subscribe();
+        if prev == 0 {
+            self.wake.notify_one();
+        }
+        let snapshot = self.latest.lock().clone();
+        (
+            LocalServerSubscription {
+                subscribers: Arc::clone(&self.subscribers),
+                rx,
+            },
+            snapshot,
+        )
+    }
+
+    /// Current active subscriber count (useful for diagnostics and tests).
+    pub fn subscriber_count(&self) -> usize {
+        self.subscribers.load(Ordering::SeqCst)
+    }
+
+    /// Runs one immediate scan and publishes the updated snapshot if the server list changed.
+    pub async fn poll_once(&self, state: &DaemonState) -> LocalServersListResult {
+        let servers = scan_attributed_local_servers(state).await;
+        let snapshot = LocalServersListResult {
+            servers,
+            scanned_at_ms: now_ms(),
+        };
+        let changed = {
+            let mut guard = self.latest.lock();
+            if guard.servers == snapshot.servers {
+                false
+            } else {
+                *guard = snapshot.clone();
+                true
+            }
+        };
+        if changed {
+            let _ = self.tx.send(snapshot.clone());
+        }
+        snapshot
+    }
+}
+
+/// RAII handle for a single client's local-server subscription; dropping decrements the count.
+pub struct LocalServerSubscription {
+    subscribers: Arc<AtomicUsize>,
+    pub rx: broadcast::Receiver<LocalServersListResult>,
+}
+
+impl Drop for LocalServerSubscription {
+    fn drop(&mut self) {
+        let _ = self
+            .subscribers
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |count| {
+                Some(count.saturating_sub(1))
+            });
+    }
+}
+
+/// Spawns the on-demand local-server discovery loop. Sleeps with zero polling while idle.
+pub fn spawn_local_server_poller(state: Arc<DaemonState>) {
+    tokio::spawn(async move {
+        let monitor = Arc::clone(&state.local_servers);
+        loop {
+            if state.shutting_down.load(Ordering::SeqCst) {
+                break;
+            }
+            if monitor.subscribers.load(Ordering::SeqCst) == 0 {
+                monitor.wake.notified().await;
+                continue;
+            }
+            let _ = monitor.poll_once(&state).await;
+            tokio::select! {
+                _ = tokio::time::sleep(POLL_INTERVAL) => {}
+                _ = monitor.wake.notified() => {}
+            }
+        }
+    });
+}
+
+/// One raw listening TCP socket parsed from `lsof -nP -iTCP -sTCP:LISTEN -F pcn`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawTcpListener {
+    pub pid: u32,
+    pub process_name: Option<String>,
+    pub address: String,
+    pub port: u16,
+}
+
+/// Parent and process-group link for a running OS process parsed from `ps`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProcessLink {
+    pub ppid: u32,
+    pub pgid: u32,
+}
+
+/// Tracked KingsCode roots that own child processes eligible for local-server attribution.
+#[derive(Debug, Default, Clone)]
+pub struct AttributionRoots {
+    /// PTY leader PID -> `(thread_id, terminal_id)`.
+    pub pty_by_pid: HashMap<u32, (String, String)>,
+    /// Agent leader PID -> `thread_id`.
+    pub agent_by_leader_pid: HashMap<u32, String>,
+    /// Agent process group ID -> `(leader_pid, thread_id)`.
+    pub agent_by_pgid: HashMap<u32, (u32, String)>,
+    /// Setup script / project action process group ID -> `thread_id`.
+    pub setup_by_pgid: HashMap<u32, String>,
+}
+
+impl AttributionRoots {
+    fn is_empty(&self) -> bool {
+        self.pty_by_pid.is_empty()
+            && self.agent_by_leader_pid.is_empty()
+            && self.agent_by_pgid.is_empty()
+            && self.setup_by_pgid.is_empty()
+    }
+}
+
+/// Decodes `\xHH` escapes that `lsof -F c` emits for whitespace or non-ASCII bytes.
+pub fn unescape_lsof_command(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut idx = 0;
+    while idx < bytes.len() {
+        let Some(&byte) = bytes.get(idx) else {
+            break;
+        };
+        if byte == b'\\'
+            && bytes.get(idx + 1) == Some(&b'x')
+            && let (Some(&h1), Some(&h2)) = (bytes.get(idx + 2), bytes.get(idx + 3))
+            && let (Some(n1), Some(n2)) = (hex_nibble(h1), hex_nibble(h2))
+        {
+            out.push((n1 << 4) | n2);
+            idx += 4;
+            continue;
+        }
+        out.push(byte);
+        idx += 1;
+    }
+    String::from_utf8_lossy(&out).trim().to_string()
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Splits an `lsof` `n` field like `127.0.0.1:5173`, `[::1]:3000`, or `*:8080` into `(address, port)`.
+fn parse_lsof_network_name(raw: &str) -> Option<(String, u16)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Strip any trailing annotations (for example `127.0.0.1:3000 (LISTEN)`).
+    let endpoint = match trimmed.split_whitespace().next() {
+        Some(part) => part,
+        None => return None,
+    };
+    let (host, port_str) = match endpoint.rsplit_once(':') {
+        Some(parts) => parts,
+        None => return None,
+    };
+    let port = match port_str.parse::<u16>() {
+        Ok(port) if port > 0 => port,
+        _ => return None,
+    };
+    let clean_host = host.trim();
+    if clean_host.is_empty() {
+        return None;
+    }
+    Some((clean_host.to_string(), port))
+}
+
+/// Parses the field-oriented output of `lsof -nP -iTCP -sTCP:LISTEN -F pcn`.
+pub fn parse_lsof_tcp_listeners(stdout: &str) -> Vec<RawTcpListener> {
+    let mut listeners = Vec::new();
+    let mut current_pid: Option<u32> = None;
+    let mut current_command: Option<String> = None;
+
+    for line in stdout.lines() {
+        let mut chars = line.chars();
+        let Some(tag) = chars.next() else {
+            continue;
+        };
+        let value = chars.as_str();
+        match tag {
+            'p' => {
+                current_pid = value.trim().parse::<u32>().ok().filter(|pid| *pid > 0);
+                current_command = None;
+            }
+            'c' => {
+                let unescaped = unescape_lsof_command(value);
+                current_command = if unescaped.is_empty() {
+                    None
+                } else {
+                    Some(unescaped)
+                };
+            }
+            'n' => {
+                if let Some(pid) = current_pid
+                    && let Some((address, port)) = parse_lsof_network_name(value)
+                {
+                    listeners.push(RawTcpListener {
+                        pid,
+                        process_name: current_command.clone(),
+                        address,
+                        port,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    listeners
+}
+
+/// Parses `ps -ax -o pid=,ppid=,pgid=` output into a lookup map keyed by PID.
+pub fn parse_ps_table(stdout: &str) -> HashMap<u32, ProcessLink> {
+    let mut table = HashMap::new();
+    for line in stdout.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(pid_str), Some(ppid_str), Some(pgid_str)) =
+            (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if let (Ok(pid), Ok(ppid), Ok(pgid)) = (
+            pid_str.parse::<u32>(),
+            ppid_str.parse::<u32>(),
+            pgid_str.parse::<u32>(),
+        ) && pid > 0
+        {
+            table.insert(pid, ProcessLink { ppid, pgid });
+        }
+    }
+    table
+}
+
+/// Normalizes a listener's bind address to a locally reachable host, or `None` for non-local binds.
+fn normalize_local_host(address: &str) -> Option<&'static str> {
+    let lower = address.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "127.0.0.1" | "::1" | "[::1]" | "localhost" | "*" | "0.0.0.0" | "::" | "[::]" => {
+            Some("localhost")
+        }
+        _ => None,
+    }
+}
+
+enum AttributionMatch {
+    Terminal {
+        thread_id: String,
+        terminal_id: String,
+    },
+    Agent {
+        thread_id: String,
+    },
+    /// The agent CLI binary itself (not a child dev server) is listening on an internal port.
+    AgentLeaderSelf,
+}
+
+fn attribute_pid(
+    listener_pid: u32,
+    ps_table: &HashMap<u32, ProcessLink>,
+    roots: &AttributionRoots,
+    daemon_pid: u32,
+) -> Option<AttributionMatch> {
+    if listener_pid == daemon_pid {
+        return None;
+    }
+
+    // Never attribute an agent CLI binary's own internal IPC/RPC listening socket.
+    if roots.agent_by_leader_pid.contains_key(&listener_pid) {
+        return Some(AttributionMatch::AgentLeaderSelf);
+    }
+
+    let listener_pgid = ps_table.get(&listener_pid).map(|link| link.pgid);
+
+    // 1. Walk parent chain up to daemon_pid / init, preferring PTY attribution over agent.
+    let mut cursor = listener_pid;
+    let mut visited = HashSet::new();
+    for _ in 0..MAX_ANCESTRY_DEPTH {
+        if cursor == 0 || cursor == daemon_pid || !visited.insert(cursor) {
+            break;
+        }
+        if let Some((thread_id, terminal_id)) = roots.pty_by_pid.get(&cursor) {
+            return Some(AttributionMatch::Terminal {
+                thread_id: thread_id.clone(),
+                terminal_id: terminal_id.clone(),
+            });
+        }
+        if cursor != listener_pid
+            && let Some(thread_id) = roots.agent_by_leader_pid.get(&cursor)
+        {
+            return Some(AttributionMatch::Agent {
+                thread_id: thread_id.clone(),
+            });
+        }
+        if let Some(thread_id) = roots.setup_by_pgid.get(&cursor) {
+            return Some(AttributionMatch::Agent {
+                thread_id: thread_id.clone(),
+            });
+        }
+        let Some(link) = ps_table.get(&cursor) else {
+            break;
+        };
+        if link.ppid <= 1 || link.ppid == cursor {
+            break;
+        }
+        cursor = link.ppid;
+    }
+
+    // 2. Fallback to process-group attribution for reparented / double-forked children.
+    if let Some(pgid) = listener_pgid {
+        if let Some((thread_id, terminal_id)) = roots.pty_by_pid.get(&pgid) {
+            return Some(AttributionMatch::Terminal {
+                thread_id: thread_id.clone(),
+                terminal_id: terminal_id.clone(),
+            });
+        }
+        if let Some((leader_pid, thread_id)) = roots.agent_by_pgid.get(&pgid)
+            && listener_pid != *leader_pid
+        {
+            return Some(AttributionMatch::Agent {
+                thread_id: thread_id.clone(),
+            });
+        }
+        if let Some(thread_id) = roots.setup_by_pgid.get(&pgid) {
+            return Some(AttributionMatch::Agent {
+                thread_id: thread_id.clone(),
+            });
+        }
+    }
+
+    None
+}
+
+/// Attributes, filters, deduplicates, and sorts listening TCP sockets into the wire contract shape.
+pub fn attribute_listeners(
+    listeners: &[RawTcpListener],
+    ps_table: &HashMap<u32, ProcessLink>,
+    roots: &AttributionRoots,
+    excluded_ports: &HashSet<u16>,
+    daemon_pid: u32,
+) -> Vec<DiscoveredLocalServerInfo> {
+    if roots.is_empty() {
+        return Vec::new();
+    }
+
+    let mut by_port: BTreeMap<u16, DiscoveredLocalServerInfo> = BTreeMap::new();
+
+    for listener in listeners {
+        if excluded_ports.contains(&listener.port) {
+            continue;
+        }
+        let Some(host) = normalize_local_host(&listener.address) else {
+            continue;
+        };
+        let attribution = match attribute_pid(listener.pid, ps_table, roots, daemon_pid) {
+            Some(AttributionMatch::Terminal {
+                thread_id,
+                terminal_id,
+            }) => (
+                Some(LocalServerTerminalAttribution {
+                    thread_id,
+                    terminal_id,
+                }),
+                None,
+            ),
+            Some(AttributionMatch::Agent { thread_id }) => {
+                (None, Some(LocalServerAgentAttribution { thread_id }))
+            }
+            Some(AttributionMatch::AgentLeaderSelf) | None => continue,
+        };
+
+        let candidate = DiscoveredLocalServerInfo {
+            host: host.to_string(),
+            port: listener.port,
+            url: format!("http://{host}:{}", listener.port),
+            process_name: listener.process_name.clone(),
+            pid: Some(listener.pid),
+            terminal: attribution.0,
+            agent: attribution.1,
+        };
+
+        // Deduplicate dual-stack (IPv4 + IPv6) listeners on the same port; prefer terminal attribution.
+        let should_replace = match by_port.get(&listener.port) {
+            None => true,
+            Some(existing) => {
+                (existing.terminal.is_none() && candidate.terminal.is_some())
+                    || (existing.terminal.is_some() == candidate.terminal.is_some()
+                        && candidate.pid < existing.pid)
+            }
+        };
+        if should_replace {
+            by_port.insert(listener.port, candidate);
+        }
+    }
+
+    by_port.into_values().collect()
+}
+
+async fn run_command_with_timeout(program: &str, args: &[&str]) -> Option<String> {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let output = match tokio::time::timeout(COMMAND_TIMEOUT, cmd.output()).await {
+        Ok(Ok(output)) => output,
+        Ok(Err(err)) => {
+            debug!(program, error = %err, "local server discovery command failed");
+            return None;
+        }
+        Err(_) => {
+            warn!(program, "local server discovery command timed out");
+            return None;
+        }
+    };
+    // `lsof` exits 1 when no sockets match; still parse stdout if present.
+    if output.stdout.is_empty() && !output.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+async fn collect_attribution_roots(state: &DaemonState) -> AttributionRoots {
+    let mut roots = AttributionRoots::default();
+
+    for summary in state.pty_manager.list_summaries() {
+        if let Some(pid) = summary.pid
+            && pid > 0
+        {
+            roots
+                .pty_by_pid
+                .insert(pid, (summary.thread_id, summary.terminal_id));
+        }
+    }
+
+    if let Ok(processes) = state.store.list_processes().await {
+        for row in processes {
+            if row.kind != "agent" {
+                continue;
+            }
+            let Some(thread_id) = row.thread_id else {
+                continue;
+            };
+            let Ok(leader_pid) = u32::try_from(row.leader_pid) else {
+                continue;
+            };
+            if leader_pid > 0 {
+                roots
+                    .agent_by_leader_pid
+                    .insert(leader_pid, thread_id.clone());
+            }
+            if let Ok(pgid) = u32::try_from(row.pgid)
+                && pgid > 0
+            {
+                roots.agent_by_pgid.insert(pgid, (leader_pid, thread_id));
+            }
+        }
+    }
+
+    for (thread_id, pgid) in state.setup_runner.active_process_groups() {
+        roots.setup_by_pgid.insert(pgid, thread_id);
+    }
+
+    roots
+}
+
+async fn scan_attributed_local_servers(state: &DaemonState) -> Vec<DiscoveredLocalServerInfo> {
+    let roots = collect_attribution_roots(state).await;
+    if roots.is_empty() {
+        return Vec::new();
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let (lsof_out, ps_out) = tokio::join!(
+            run_command_with_timeout("lsof", &["-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pcn"]),
+            run_command_with_timeout("ps", &["-ax", "-o", "pid=,ppid=,pgid="]),
+        );
+        let Some(lsof_stdout) = lsof_out else {
+            return Vec::new();
+        };
+        let ps_table = match ps_out {
+            Some(stdout) => parse_ps_table(&stdout),
+            None => HashMap::new(),
+        };
+        let listeners = parse_lsof_tcp_listeners(&lsof_stdout);
+        let mut excluded_ports = HashSet::new();
+        excluded_ports.insert(KINGSCODE_DEV_UI_PORT);
+        excluded_ports.insert(state.port);
+        attribute_listeners(
+            &listeners,
+            &ps_table,
+            &roots,
+            &excluded_ports,
+            std::process::id(),
+        )
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (state, roots);
+        Vec::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{HashMap, HashSet};
+
+    use super::{
+        AttributionRoots, KINGSCODE_DEV_UI_PORT, ProcessLink, RawTcpListener, attribute_listeners,
+        parse_lsof_tcp_listeners, parse_ps_table, unescape_lsof_command,
+    };
+
+    #[test]
+    fn parses_macos_lsof_pcn_output_with_fd_lines_and_ipv6() {
+        let sample = "\
+p1234
+cnode
+f12
+n127.0.0.1:5173
+f13
+n[::1]:5173
+p2345
+cPython\\x20Server
+f5
+n*:8000
+p999
+cbad
+nnot-a-port
+";
+        let parsed = parse_lsof_tcp_listeners(sample);
+        assert_eq!(
+            parsed,
+            vec![
+                RawTcpListener {
+                    pid: 1234,
+                    process_name: Some("node".to_string()),
+                    address: "127.0.0.1".to_string(),
+                    port: 5173,
+                },
+                RawTcpListener {
+                    pid: 1234,
+                    process_name: Some("node".to_string()),
+                    address: "[::1]".to_string(),
+                    port: 5173,
+                },
+                RawTcpListener {
+                    pid: 2345,
+                    process_name: Some("Python Server".to_string()),
+                    address: "*".to_string(),
+                    port: 8000,
+                },
+            ]
+        );
+        assert_eq!(unescape_lsof_command(r"Next\x20Dev"), "Next Dev");
+    }
+
+    #[test]
+    fn parses_ps_table_and_attributes_pty_agent_setup_descendants() {
+        let ps_stdout = "\
+  100     1   100
+  200   100   200
+  201   200   201
+  202   201   201
+  300   100   300
+  301   300   300
+  302   301   300
+  400   100   400
+  401     1   400
+  500   100   500
+  900     1   900
+";
+        let ps_table = parse_ps_table(ps_stdout);
+        assert_eq!(
+            ps_table.get(&202),
+            Some(&ProcessLink {
+                ppid: 201,
+                pgid: 201,
+            })
+        );
+
+        let mut roots = AttributionRoots::default();
+        roots
+            .pty_by_pid
+            .insert(200, ("thread-pty".to_string(), "term-1".to_string()));
+        roots
+            .agent_by_leader_pid
+            .insert(300, "thread-agent".to_string());
+        roots
+            .agent_by_pgid
+            .insert(300, (300, "thread-agent".to_string()));
+        roots.setup_by_pgid.insert(400, "thread-setup".to_string());
+
+        let listeners = vec![
+            // Daemon itself -> excluded
+            RawTcpListener {
+                pid: 100,
+                process_name: Some("kingscode".to_string()),
+                address: "127.0.0.1".to_string(),
+                port: 49999,
+            },
+            // Unrelated daemon child (e.g. helper / MCP) -> excluded
+            RawTcpListener {
+                pid: 500,
+                process_name: Some("helper".to_string()),
+                address: "127.0.0.1".to_string(),
+                port: 48888,
+            },
+            // Unrelated system process -> excluded
+            RawTcpListener {
+                pid: 900,
+                process_name: Some("ControlCenter".to_string()),
+                address: "*".to_string(),
+                port: 7000,
+            },
+            // KingsCode dev UI port 5733 even if inside PTY -> excluded
+            RawTcpListener {
+                pid: 202,
+                process_name: Some("vite".to_string()),
+                address: "127.0.0.1".to_string(),
+                port: KINGSCODE_DEV_UI_PORT,
+            },
+            // Dual-stack dev server inside PTY grandchild -> attributed once to terminal
+            RawTcpListener {
+                pid: 202,
+                process_name: Some("node".to_string()),
+                address: "127.0.0.1".to_string(),
+                port: 5173,
+            },
+            RawTcpListener {
+                pid: 202,
+                process_name: Some("node".to_string()),
+                address: "[::1]".to_string(),
+                port: 5173,
+            },
+            // Agent leader CLI's own internal socket -> excluded
+            RawTcpListener {
+                pid: 300,
+                process_name: Some("agy".to_string()),
+                address: "127.0.0.1".to_string(),
+                port: 50202,
+            },
+            // Dev server spawned by agent grandchild -> attributed to agent
+            RawTcpListener {
+                pid: 302,
+                process_name: Some("next-server".to_string()),
+                address: "0.0.0.0".to_string(),
+                port: 3000,
+            },
+            // Reparented child sharing setup PGID -> attributed to setup thread
+            RawTcpListener {
+                pid: 401,
+                process_name: Some("uvicorn".to_string()),
+                address: "127.0.0.1".to_string(),
+                port: 8000,
+            },
+            // Non-loopback specific IP -> excluded
+            RawTcpListener {
+                pid: 202,
+                process_name: Some("node".to_string()),
+                address: "192.168.1.20".to_string(),
+                port: 4000,
+            },
+        ];
+
+        let mut excluded = HashSet::new();
+        excluded.insert(KINGSCODE_DEV_UI_PORT);
+        excluded.insert(49999);
+
+        let attributed = attribute_listeners(&listeners, &ps_table, &roots, &excluded, 100);
+        assert_eq!(attributed.len(), 3);
+
+        let first = match attributed.first() {
+            Some(item) => item,
+            None => panic!("expected first server"),
+        };
+        assert_eq!(first.port, 3000);
+        assert_eq!(first.host, "localhost");
+        assert_eq!(first.url, "http://localhost:3000");
+        assert_eq!(first.terminal, None);
+        assert_eq!(
+            first.agent.as_ref().map(|a| a.thread_id.as_str()),
+            Some("thread-agent")
+        );
+
+        let second = match attributed.get(1) {
+            Some(item) => item,
+            None => panic!("expected second server"),
+        };
+        assert_eq!(second.port, 5173);
+        assert_eq!(
+            second
+                .terminal
+                .as_ref()
+                .map(|t| (t.thread_id.as_str(), t.terminal_id.as_str())),
+            Some(("thread-pty", "term-1"))
+        );
+        assert_eq!(second.agent, None);
+
+        let third = match attributed.get(2) {
+            Some(item) => item,
+            None => panic!("expected third server"),
+        };
+        assert_eq!(third.port, 8000);
+        assert_eq!(
+            third.agent.as_ref().map(|a| a.thread_id.as_str()),
+            Some("thread-setup")
+        );
+    }
+
+    #[test]
+    fn empty_roots_yields_no_servers() {
+        let listeners = vec![RawTcpListener {
+            pid: 999,
+            process_name: Some("node".to_string()),
+            address: "127.0.0.1".to_string(),
+            port: 3000,
+        }];
+        let attributed = attribute_listeners(
+            &listeners,
+            &HashMap::new(),
+            &AttributionRoots::default(),
+            &HashSet::new(),
+            100,
+        );
+        assert!(attributed.is_empty());
+    }
+
+    #[test]
+    fn subscriber_refcount_tracks_subscribe_and_drop() {
+        let monitor = super::LocalServerMonitor::new();
+        assert_eq!(monitor.subscriber_count(), 0);
+        let (sub_one, _) = monitor.subscribe();
+        assert_eq!(monitor.subscriber_count(), 1);
+        let (sub_two, _) = monitor.subscribe();
+        assert_eq!(monitor.subscriber_count(), 2);
+        drop(sub_one);
+        assert_eq!(monitor.subscriber_count(), 1);
+        drop(sub_two);
+        assert_eq!(monitor.subscriber_count(), 0);
+    }
+}

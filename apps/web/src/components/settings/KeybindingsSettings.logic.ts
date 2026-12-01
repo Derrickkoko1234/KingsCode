@@ -443,6 +443,7 @@ export function buildWhenVariableOptions(): ReadonlyArray<WhenVariableOption> {
 
 /** Whether a command's feature is available, so its shortcut can do something. */
 export function isKeybindingCommandOffered(command: KeybindingCommand): boolean {
+  if (command === "preview.find") return false;
   if (command.startsWith("preview.")) return KINGSCODE_SUPPORTS.preview;
   if (command === "composer.dictation") return KINGSCODE_SUPPORTS.voice;
   if (command === "pullRequest.copyNumber" || command === "thread.copyReference") {

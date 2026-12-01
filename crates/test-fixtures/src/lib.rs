@@ -4,6 +4,9 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::OnceLock;
 
+/// A valid 1x1 PNG, base64-encoded: the image the fake agents return from `trigger_tool_images`.
+pub const TINY_PNG_BASE64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
 static ACP_BUILD_ONCE: OnceLock<Result<PathBuf, String>> = OnceLock::new();
 static CLAUDE_BUILD_ONCE: OnceLock<Result<PathBuf, String>> = OnceLock::new();
 
@@ -59,4 +62,47 @@ pub fn fake_acp_agent_bin_path() -> Result<PathBuf, String> {
 /// and returns its executable path.
 pub fn fake_claude_cli_bin_path() -> Result<PathBuf, String> {
     build_fixture_bin(&CLAUDE_BUILD_ONCE, "fake-claude-cli")
+}
+
+/// Calls `tool` on a KingsCode MCP server over plain HTTP, as an agent would, and returns
+/// `"<http status> <response body>"` (or a short failure note). `authorization` is the full
+/// header value (`Bearer ...`); `arguments` is a JSON object as text.
+pub fn call_mcp_tool(url: &str, authorization: &str, tool: &str, arguments: &str) -> String {
+    use std::io::{Read, Write};
+
+    let Some((host, path)) = url
+        .strip_prefix("http://")
+        .and_then(|rest| rest.split_once('/'))
+    else {
+        return "unsupported mcp url".to_string();
+    };
+    let arguments: serde_json::Value = match serde_json::from_str(arguments) {
+        Ok(value) => value,
+        Err(_) => serde_json::Value::Null,
+    };
+    let body = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": { "name": tool, "arguments": arguments }
+    })
+    .to_string();
+    let request = format!(
+        "POST /{path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nAuthorization: {authorization}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let Ok(mut stream) = std::net::TcpStream::connect(host) else {
+        return "could not connect".to_string();
+    };
+    if stream.write_all(request.as_bytes()).is_err() {
+        return "could not send".to_string();
+    }
+    let mut response = String::new();
+    if stream.read_to_string(&mut response).is_err() {
+        return "could not read".to_string();
+    }
+    let status = response
+        .split_whitespace()
+        .nth(1)
+        .map_or("?", |status| status);
+    let body = response.split_once("\r\n\r\n").map_or("", |(_, body)| body);
+    format!("{status} {body}")
 }

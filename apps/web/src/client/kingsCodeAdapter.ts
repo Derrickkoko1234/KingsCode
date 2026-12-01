@@ -34,6 +34,7 @@ import type {
   AttachmentPersistInlineResult as DaemonAttachmentPersistInlineResult,
   AttachmentRef as DaemonAttachmentRef,
   DurableEvent,
+  ToolOutputImageRef,
   EnvHealth,
   EphemeralDelta,
   GitBranchCommitsResult as DaemonGitBranchCommitsResult,
@@ -69,6 +70,7 @@ import type {
   GitTurnDiffResult as DaemonGitTurnDiffResult,
   InFlightSnapshot,
   JsonValue,
+  LocalServersListResult,
   Project as DaemonProject,
   ProjectAddResult,
   ProjectEnsureScratchResult as DaemonProjectEnsureScratchResult,
@@ -97,6 +99,8 @@ import type {
   ThreadCreateResult,
   ThreadForkResult,
   ThreadGenerateBranchNameParams,
+  ThreadLimitRecoveryParams,
+  ThreadLimitRecoveryResult,
   ThreadOrganizeAction,
   ThreadOrganizeResult,
   ThreadUpdateWorkspaceParams,
@@ -175,6 +179,7 @@ import {
   type ChatAttachment,
   type ChatFileAttachment,
   type ChatImageAttachment,
+  type DiscoveredLocalServerList,
   type EditorId,
   type ExecutionEnvironmentDescriptor,
   type FilesystemBrowseResult,
@@ -264,6 +269,14 @@ import {
   type OrchestrationV2WorktreeThreadIds,
   type PersistChatAttachmentsInput,
   type PersistChatAttachmentsResult,
+  type PreviewAdjustInput,
+  type PreviewClearProfileInput,
+  type PreviewCloseInput,
+  type PreviewListInput,
+  type PreviewOpenInput,
+  type PreviewReportProfilesInput,
+  type PreviewReportStatusInput,
+  type PreviewResizeInput,
   type Project as ContractProject,
   type ProjectEnsureScratchResult,
   type ProjectListEntriesInput,
@@ -387,6 +400,23 @@ import {
   settleActionTerminalId,
 } from "./kingsCodeProjectSetup";
 import { threadsDueForAutoSettle } from "./kingsCodeAutoSettle";
+import {
+  replaceToolOutputText,
+  resolveToolOutputImage,
+  toDynamicToolItemWithImages,
+  toolCallIdFromItemId,
+} from "./kingsCodeToolImages";
+import {
+  buildSecretRequestItem,
+  presentKingsCodeToolItem,
+  readSecretCard,
+  resolveSecretRequestItem,
+  secretAnswerToDaemonParams,
+  secretRequestErrorFrom,
+  secretRequestItemId,
+  type SecretAnswerPayload,
+} from "./kingsCodeAgentTools";
+import { createKingsCodePreviewRegistry } from "./kingsCodePreview";
 import {
   KINGSCODE_PULL_REQUEST_METHODS,
   PULL_REQUEST_SYNC_INTERVAL_MS,
@@ -652,6 +682,23 @@ function daemonMethodForDispatch(cmd: {
         ? "turn.steer"
         : "turn.send";
   }
+}
+
+/** What the composer's Resume sends: it asks to continue a run and has no text of its own. */
+export const MANUAL_CONTINUATION_PROMPT = "Continue where you left off.";
+
+/**
+ * The text a dispatch sends the agent. A continuation (Resume after an interrupt or a usage
+ * limit) carries no text, but the agent needs a prompt to continue from.
+ */
+export function continuationDispatchText(cmd: {
+  readonly text: string;
+  readonly manualContinuationOfRunId?: unknown;
+  readonly usageLimitContinuationOfRunId?: unknown;
+}): string {
+  const isContinuation =
+    cmd.manualContinuationOfRunId !== undefined || cmd.usageLimitContinuationOfRunId !== undefined;
+  return isContinuation && cmd.text.trim() === "" ? MANUAL_CONTINUATION_PROMPT : cmd.text;
 }
 
 function mapPlanStepStatus(status: string): OrchestrationV2PlanStep["status"] {
@@ -2125,11 +2172,15 @@ export function mapSystemToServerConfig(
 
     const managedVersion = trimInstallString(install?.installedVersion);
     const latestVersion = latestVersionsByAgentId.get(agent.id) ?? null;
+    // The accent color lives only in the UI overlay; the picker and composer read it from here.
+    const accentColor =
+      serverSettings.providerInstances[instanceIdForAgentId(agent.id)]?.accentColor;
     return {
       instanceId: instanceIdForAgentId(agent.id),
       driver,
       displayName:
         customDisplayName(agent, driver) ?? PROVIDER_DISPLAY_NAMES[driver] ?? agent.displayName,
+      ...(accentColor ? { accentColor } : {}),
       enabled: agent.enabled,
       installed: found,
       version,
@@ -2356,6 +2407,7 @@ function resolveThreadShellStatus(thread: DaemonThread): OrchestrationV2ShellThr
 export function mapThreadToShell(
   thread: DaemonThread,
   pendingApprovalsCount: number = 0,
+  autoResumeLimitedThreads: boolean = false,
 ): OrchestrationV2ThreadShell {
   const threadId = ThreadId.make(thread.id);
   const instanceId = instanceIdForAgentId(thread.providerAgentId || "opencode");
@@ -2423,7 +2475,40 @@ export function mapThreadToShell(
     updatedAt,
     archivedAt: thread.archived ? updatedAt : null,
     ...mapThreadOrganization(thread),
+    ...mapThreadUsageLimit(thread, autoResumeLimitedThreads),
     deletedAt: null,
+  };
+}
+
+/**
+ * A thread's usage limit as shell fields: the sidebar reads `lastErrorClass` to show "limited",
+ * and the recovery banner reads `limitRecovery` (with `snoozedUntil`, which the thread's
+ * organization supplies). With no choice of its own, a thread follows the global
+ * "Resume after usage limits" setting, as the daemon's auto-resume does.
+ */
+export function mapThreadUsageLimit(
+  thread: Pick<DaemonThread, "usageLimit">,
+  autoResumeLimitedThreads: boolean,
+): Pick<
+  OrchestrationV2ThreadShell,
+  "lastErrorClass" | "lastErrorCode" | "usageLimitResetAt" | "limitRecovery"
+> {
+  const limit = thread.usageLimit;
+  if (limit === undefined) return {};
+  const resetAt = limit.resetAtMs === null ? null : isoFromMs(limit.resetAtMs);
+  return {
+    lastErrorClass: "usage_limit",
+    lastErrorCode: null,
+    usageLimitResetAt: resetAt,
+    limitRecovery:
+      resetAt === null
+        ? null
+        : {
+            runId: RunId.make(limit.turnId),
+            resetAt,
+            autoResume: limit.autoResume ?? autoResumeLimitedThreads,
+            ...(limit.snooze ? { snooze: true } : {}),
+          },
   };
 }
 
@@ -3172,6 +3257,11 @@ interface ToolAccumulator {
   inputIsTitle: boolean;
   rawOutput: string;
   spilledToBlob: boolean;
+  /** The daemon's tool kind and raw input, to present the call once it returns images. */
+  toolKind: string;
+  rawInput: unknown;
+  /** The images from the latest event that carried any, in daemon order. */
+  images: ReadonlyArray<ToolOutputImageRef>;
   status: OrchestrationV2TurnItemStatus;
   outputIndicatesFailure: boolean;
   startedAt: DateTime.Utc;
@@ -3363,6 +3453,23 @@ function buildThreadProjectionWithClipping(
   // Claude Task/Agent calls (by call id) and, for calls a subagent made, the Task call that ran it.
   const subagentPromptsByCallId = new Map<string, string>();
   const parentCallIdByCallId = new Map<string, string>();
+  // A call that returned images is shown as a `dynamic_tool` item, the only item the UI reads
+  // output images from. A subagent's Task call stays a subagent card, which has none.
+  const imageWorkspaceRoot = thread.worktreePath?.trim() || projectRootPath?.trim() || undefined;
+  const presentToolItemWithImages = (
+    item: OrchestrationV2TurnItem,
+    acc: ToolAccumulator,
+  ): OrchestrationV2TurnItem =>
+    item.type === "command_execution" &&
+    acc.images.length > 0 &&
+    !subagentPromptsByCallId.has(acc.callId)
+      ? toDynamicToolItemWithImages(item, {
+          toolKind: acc.toolKind,
+          rawInput: acc.rawInput,
+          images: acc.images,
+          workspaceRoot: imageWorkspaceRoot,
+        })
+      : presentKingsCodeToolItem(item, acc.rawInput);
   const runtimeRequestsById = new Map<string, OrchestrationV2RuntimeRequest>();
   const approvalItemIndexById = new Map<string, number>();
   const userInputItemIndexById = new Map<string, number>();
@@ -3526,6 +3633,9 @@ function buildThreadProjectionWithClipping(
           inputIsTitle: input === (evt.title || "tool_call"),
           rawOutput: "",
           spilledToBlob: false,
+          toolKind: evt.tool_kind,
+          rawInput: evt.raw_input,
+          images: [],
           status: "running",
           outputIndicatesFailure: false,
           startedAt: evtTimestamp,
@@ -3551,13 +3661,23 @@ function buildThreadProjectionWithClipping(
           type: "command_execution",
           input: acc.input,
         });
+        // Calls to KingsCode's own tools are shown as the `dynamic_tool` items T3's UI presents.
+        const startedItem = rawItems.at(-1);
+        if (startedItem !== undefined) {
+          rawItems[rawItems.length - 1] = presentKingsCodeToolItem(startedItem, evt.raw_input);
+        }
         break;
       }
 
       case "tool_call_updated":
       case "tool_call_finished": {
         const existing = toolAccumulators.get(evt.call_id);
-        const nextOutput = extractRawOutputText(evt.output, evt.raw_output);
+        const eventImages = evt.images ?? [];
+        // An image result's text is only its output text: its raw output holds image stubs.
+        const nextOutput =
+          eventImages.length > 0 || (existing?.images.length ?? 0) > 0
+            ? (evt.output ?? "")
+            : extractRawOutputText(evt.output, evt.raw_output);
         const defaultStatus: OrchestrationV2TurnItemStatus =
           evt.kind === "tool_call_finished" ? "completed" : "running";
         const mappedStatus = mapToolStatus(evt.status, defaultStatus);
@@ -3573,6 +3693,7 @@ function buildThreadProjectionWithClipping(
             existing.rawOutput = nextOutput;
             existing.spilledToBlob = isSpilledBlobPayload(evt.output, evt.raw_output);
           }
+          if (eventImages.length > 0) existing.images = eventImages;
           existing.status = mappedStatus;
           existing.outputIndicatesFailure = failed;
           existing.updatedAt = evtTimestamp;
@@ -3586,7 +3707,7 @@ function buildThreadProjectionWithClipping(
               existing.spilledToBlob,
               clipToolOutputs,
             );
-            rawItems[idx] = {
+            const toolItem: OrchestrationV2TurnItem = {
               id: itemId,
               threadId,
               runId: existing.runId,
@@ -3606,6 +3727,7 @@ function buildThreadProjectionWithClipping(
               ...outputFields,
               outputIndicatesFailure: existing.outputIndicatesFailure,
             };
+            rawItems[idx] = presentToolItemWithImages(toolItem, existing);
           }
         } else {
           const spilledToBlob = isSpilledBlobPayload(evt.output, evt.raw_output);
@@ -3622,6 +3744,9 @@ function buildThreadProjectionWithClipping(
             inputIsTitle: true,
             rawOutput: nextOutput,
             spilledToBlob,
+            toolKind: "other",
+            rawInput: undefined,
+            images: eventImages,
             status: mappedStatus,
             outputIndicatesFailure: failed,
             startedAt: evtTimestamp,
@@ -3629,7 +3754,7 @@ function buildThreadProjectionWithClipping(
             updatedAt: evtTimestamp,
           };
           toolAccumulators.set(evt.call_id, acc);
-          rawItems.push({
+          const orphanToolItem: OrchestrationV2TurnItem = {
             id: itemId,
             threadId,
             runId,
@@ -3648,7 +3773,8 @@ function buildThreadProjectionWithClipping(
             input: acc.input,
             ...outputFields,
             outputIndicatesFailure: acc.outputIndicatesFailure,
-          });
+          };
+          rawItems.push(presentToolItemWithImages(orphanToolItem, acc));
         }
         break;
       }
@@ -3839,6 +3965,33 @@ function buildThreadProjectionWithClipping(
       }
 
       case "user_input_requested": {
+        // A secret card (from the `request_secret` tool) is a `secret_request` item, not a question.
+        const secretCard = readSecretCard(evt.requested_schema);
+        if (secretCard !== null) {
+          const secretIdx = rawItems.length;
+          userInputItemIndexById.set(evt.request_id, secretIdx);
+          rawItems.push(
+            buildSecretRequestItem(
+              {
+                id: TurnItemId.make(secretRequestItemId(evt.request_id)),
+                threadId,
+                runId: toRunId(evt.turn_id),
+                nodeId: NodeId.make(`node-secret-${evt.request_id}`),
+                providerThreadId: appThread.activeProviderThreadId,
+                providerTurnId: null,
+                nativeItemRef: null,
+                parentItemId: null,
+                ordinal: secretIdx,
+                title: null,
+                startedAt: evtTimestamp,
+                completedAt: null,
+                updatedAt: evtTimestamp,
+              },
+              secretCard,
+            ),
+          );
+          break;
+        }
         const requestId = RuntimeRequestId.make(evt.request_id);
         const runId = toRunId(evt.turn_id);
         const nodeId = NodeId.make(`node-user-input-${evt.request_id}`);
@@ -3885,6 +4038,12 @@ function buildThreadProjectionWithClipping(
       }
 
       case "user_input_resolved": {
+        const secretIdx = userInputItemIndexById.get(evt.request_id);
+        const secretItem = secretIdx === undefined ? undefined : rawItems[secretIdx];
+        if (secretIdx !== undefined && secretItem?.type === "secret_request") {
+          rawItems[secretIdx] = resolveSecretRequestItem(secretItem, evt.status, evtTimestamp);
+          break;
+        }
         const existingReq = runtimeRequestsById.get(evt.request_id);
         const nextReqStatus: OrchestrationV2RuntimeRequest["status"] =
           evt.status === "expired"
@@ -3928,7 +4087,12 @@ function buildThreadProjectionWithClipping(
           id: TurnItemId.make(`item-error-${evt.turn_id}-${record.seq}`),
           threadId,
           runId,
-          nodeId: NodeId.make(`node-error-${evt.turn_id}`),
+          // The recovery banner and the sidebar's "limited" read the run's root failure.
+          nodeId: NodeId.make(
+            evt.failure_class === "usage_limit"
+              ? `root-${evt.turn_id}`
+              : `node-error-${evt.turn_id}`,
+          ),
           providerThreadId: appThread.activeProviderThreadId,
           providerTurnId: null,
           nativeItemRef: null,
@@ -3940,12 +4104,23 @@ function buildThreadProjectionWithClipping(
           completedAt: utcFromMs(evt.finished_at_ms),
           updatedAt: utcFromMs(evt.finished_at_ms),
           type: "error",
-          failure: {
-            class: "provider_error",
-            message: evt.message.trim() || "Turn failed",
-            code: evt.auth_required ? "auth_required" : null,
-            retryable: false,
-          },
+          failure:
+            evt.failure_class === "usage_limit"
+              ? {
+                  class: "usage_limit",
+                  message: evt.message.trim() || "Usage limit reached",
+                  code: null,
+                  retryable: true,
+                  ...(typeof evt.usage_limit_reset_at_ms === "number"
+                    ? { resetAt: isoFromMs(evt.usage_limit_reset_at_ms) }
+                    : {}),
+                }
+              : {
+                  class: "provider_error",
+                  message: evt.message.trim() || "Turn failed",
+                  code: evt.auth_required ? "auth_required" : null,
+                  retryable: false,
+                },
         });
         break;
       }
@@ -4285,7 +4460,11 @@ function buildThreadProjectionWithClipping(
   }
 
   for (const pending of inFlight?.pendingUserInputs ?? []) {
-    if (pending.status !== "pending" || runtimeRequestsById.has(pending.id)) {
+    if (
+      pending.status !== "pending" ||
+      runtimeRequestsById.has(pending.id) ||
+      userInputItemIndexById.has(pending.id)
+    ) {
       continue;
     }
     const requestId = RuntimeRequestId.make(pending.id);
@@ -5814,6 +5993,41 @@ export function createKingsCodeRpcSessionLayer(
         });
         setActiveKingsCodePullRequests(pullRequests);
         yield* Effect.addFinalizer(() => Effect.sync(() => setActiveKingsCodePullRequests(null)));
+        const previewRegistry = createKingsCodePreviewRegistry();
+        const localServerSubscribers = new Set<(list: DiscoveredLocalServerList) => void>();
+        let latestLocalServers: DiscoveredLocalServerList | null = null;
+        let localServerTopicUnlisten: (() => void) | null = null;
+        const mapDaemonLocalServers = (
+          result: LocalServersListResult,
+        ): DiscoveredLocalServerList => ({
+          servers: result.servers.map((server) => ({
+            host: server.host,
+            port: server.port,
+            url: server.url,
+            processName: server.processName,
+            pid: server.pid,
+            terminal: server.terminal
+              ? {
+                  threadId: ThreadId.make(server.terminal.threadId),
+                  terminalId: server.terminal.terminalId,
+                }
+              : null,
+            agent: server.agent ? { threadId: ThreadId.make(server.agent.threadId) } : null,
+          })),
+          scannedAt: new Date(
+            Number.isFinite(result.scannedAtMs) ? result.scannedAtMs : Date.now(),
+          ).toISOString(),
+        });
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => {
+            localServerSubscribers.clear();
+            latestLocalServers = null;
+            if (localServerTopicUnlisten) {
+              localServerTopicUnlisten();
+              localServerTopicUnlisten = null;
+            }
+          }),
+        );
         yield* Effect.forkIn(
           Effect.sleep(AUTO_SETTLE_FIRST_SWEEP_DELAY).pipe(
             Effect.andThen(
@@ -6575,6 +6789,21 @@ export function createKingsCodeRpcSessionLayer(
               return { sequence: created.thread.lastSeq };
             }
             case "thread.metadata.update": {
+              // The recovery banner's "resume at reset" and "snooze until reset" (and Wake now)
+              // are the daemon's: it keeps the choice, snoozes the thread and resumes it.
+              if (cmd.limitRecovery !== undefined && cmd.limitRecovery !== null) {
+                await daemonClient.request<ThreadLimitRecoveryResult>("thread.limit_recovery", {
+                  threadId: cmd.threadId,
+                  turnId: cmd.limitRecovery.runId,
+                  resetAtMs: Date.parse(cmd.limitRecovery.resetAt),
+                  ...(cmd.limitRecovery.autoResume !== undefined
+                    ? { autoResume: cmd.limitRecovery.autoResume }
+                    : {}),
+                  ...(cmd.limitRecovery.snooze !== undefined
+                    ? { snooze: cmd.limitRecovery.snooze }
+                    : {}),
+                } satisfies ThreadLimitRecoveryParams);
+              }
               if (cmd.title !== undefined) {
                 await daemonClient.request("thread.rename", {
                   threadId: cmd.threadId,
@@ -6619,7 +6848,7 @@ export function createKingsCodeRpcSessionLayer(
                 !changedSomething &&
                 (cmd.linkedPullRequest !== undefined ||
                   cmd.regenerateTitle !== undefined ||
-                  cmd.limitRecovery !== undefined)
+                  cmd.limitRecovery === null)
               ) {
                 throw new Error("Updating that thread metadata isn't available in KingsCode yet.");
               }
@@ -6648,6 +6877,7 @@ export function createKingsCodeRpcSessionLayer(
               await daemonClient.request("thread.delete", {
                 threadId: cmd.threadId,
               });
+              previewRegistry.closeThread(cmd.threadId);
               return { sequence: 0 };
             }
             case "message.dispatch": {
@@ -6664,7 +6894,7 @@ export function createKingsCodeRpcSessionLayer(
               const dispatchMethod = daemonMethodForDispatch(cmd);
               await daemonClient.request(dispatchMethod, {
                 threadId: cmd.threadId,
-                text: cmd.text,
+                text: continuationDispatchText(cmd),
                 ...(daemonAttachments.length > 0 ? { attachments: daemonAttachments } : {}),
                 // The UI shows its own copy under this id until the stored message replaces it.
                 messageId: cmd.messageId,
@@ -7015,6 +7245,7 @@ export function createKingsCodeRpcSessionLayer(
                       const mapped = mapThreadToShell(
                         t,
                         t.status === "waiting_approval" ? snapshot.pendingApprovalsCount : 0,
+                        cachedServerSettings.autoResumeLimitedThreads,
                       );
                       if (t.archived) {
                         archivedThreads.push(mapped);
@@ -7063,7 +7294,11 @@ export function createKingsCodeRpcSessionLayer(
                         kind: "thread.updated",
                         sequence: shellSeq,
                         location: event.thread.archived ? "archive" : "active",
-                        thread: mapThreadToShell(event.thread),
+                        thread: mapThreadToShell(
+                          event.thread,
+                          0,
+                          cachedServerSettings.autoResumeLimitedThreads,
+                        ),
                       });
                     } else if (event.kind === "thread_deleted") {
                       cachedThreadsById.delete(event.thread_id);
@@ -7435,7 +7670,11 @@ export function createKingsCodeRpcSessionLayer(
           if (!item) {
             return { item: null };
           }
-          if (item.type === "command_execution" && input.itemId.startsWith("item-tool-")) {
+          // An image-bearing call is a `dynamic_tool` item whose text can still be spilled.
+          if (
+            (item.type === "command_execution" || item.type === "dynamic_tool") &&
+            input.itemId.startsWith("item-tool-")
+          ) {
             const callId = input.itemId.slice("item-tool-".length);
             const hasSpilled = state.events.some(
               (record) =>
@@ -7452,11 +7691,12 @@ export function createKingsCodeRpcSessionLayer(
               if (resolved.found) {
                 const fullText = extractRawOutputText(resolved.output, resolved.rawOutput);
                 if (fullText.length > 0) {
+                  const cappedText = capFullTurnItemOutput(fullText);
                   return {
-                    item: {
-                      ...item,
-                      output: capFullTurnItemOutput(fullText),
-                    },
+                    item:
+                      item.type === "dynamic_tool"
+                        ? { ...item, output: replaceToolOutputText(item.output, cappedText) }
+                        : { ...item, output: cappedText },
                   };
                 }
               }
@@ -8455,6 +8695,17 @@ export function createKingsCodeRpcSessionLayer(
                 Effect.mapError((error) => updateFailure(error.message)),
               );
             }
+            case WS_METHODS.secretsAnswerRequest:
+              // The value goes to the daemon and the waiting agent tool only, never the log.
+              return Effect.tryPromise({
+                try: async () => {
+                  await daemonClient.request(
+                    "secret_request.respond",
+                    secretAnswerToDaemonParams(payload as SecretAnswerPayload),
+                  );
+                },
+                catch: secretRequestErrorFrom,
+              });
             case WS_METHODS.projectsMutate:
               return Effect.tryPromise({
                 try: () => handleProjectMutation(payload as ProjectMutation),
@@ -8716,7 +8967,11 @@ export function createKingsCodeRpcSessionLayer(
                     threads: threadList.threads
                       .filter((thread) => thread.archived)
                       .map((thread) =>
-                        mapThreadToShell(thread, thread.status === "waiting_approval" ? 1 : 0),
+                        mapThreadToShell(
+                          thread,
+                          thread.status === "waiting_approval" ? 1 : 0,
+                          cachedServerSettings.autoResumeLimitedThreads,
+                        ),
                       ),
                   };
                 }),
@@ -8781,7 +9036,11 @@ export function createKingsCodeRpcSessionLayer(
                     ...(match.messageId ? { messageId: MessageId.make(match.messageId) } : {}),
                   }));
                   const threads = res.threads.map((thread) =>
-                    mapThreadToShell(thread, thread.status === "waiting_approval" ? 1 : 0),
+                    mapThreadToShell(
+                      thread,
+                      thread.status === "waiting_approval" ? 1 : 0,
+                      cachedServerSettings.autoResumeLimitedThreads,
+                    ),
                   );
                   return { matches, threads };
                 }),
@@ -9781,6 +10040,34 @@ export function createKingsCodeRpcSessionLayer(
                 });
               }
 
+              if (resource._tag === "tool-output-image") {
+                return Effect.gen(function* () {
+                  const callId = toolCallIdFromItemId(resource.itemId);
+                  if (callId === null) {
+                    return yield* Effect.fail(
+                      new Error(`Item '${resource.itemId}' is not a tool call.`),
+                    );
+                  }
+                  const output = yield* runDaemonRpc<ThreadToolOutputResult>("thread.tool_output", {
+                    threadId: resource.threadId,
+                    callId,
+                  });
+                  if (!output.found) {
+                    return yield* Effect.fail(new Error(`Tool call '${callId}' was not found.`));
+                  }
+                  const image = yield* Effect.try({
+                    try: () => resolveToolOutputImage(output.images, resource.index),
+                    catch: (cause) => (cause instanceof Error ? cause : new Error(String(cause))),
+                  });
+                  // The blob itself is served by the daemon's authenticated asset route.
+                  const res = yield* runDaemonRpc<DaemonAttachmentCreateAssetUrlResult>(
+                    "attachment.create_asset_url",
+                    { attachmentId: image.blobId, disposition: "inline" },
+                  );
+                  return mapAssetUrlResult(res);
+                });
+              }
+
               if (resource._tag === "project-favicon") {
                 return Effect.gen(function* () {
                   const path =
@@ -9826,8 +10113,96 @@ export function createKingsCodeRpcSessionLayer(
               }
 
               return Effect.fail(
-                new Error(
-                  "Loading external or tool-output assets isn't available in KingsCode yet.",
+                new Error("Loading external assets isn't available in KingsCode yet."),
+              );
+            }
+            case WS_METHODS.previewOpen: {
+              return previewRegistry.open(payload as PreviewOpenInput);
+            }
+            case WS_METHODS.previewResize: {
+              return previewRegistry.resize(payload as PreviewResizeInput);
+            }
+            case WS_METHODS.previewAdjust: {
+              return previewRegistry.adjust(payload as PreviewAdjustInput);
+            }
+            case WS_METHODS.previewClose: {
+              return previewRegistry.close(payload as PreviewCloseInput);
+            }
+            case WS_METHODS.previewList: {
+              return previewRegistry.list(payload as PreviewListInput);
+            }
+            case WS_METHODS.previewClearProfile: {
+              return previewRegistry.clearProfile(payload as PreviewClearProfileInput);
+            }
+            case WS_METHODS.previewReportProfiles: {
+              return previewRegistry.reportProfiles(payload as PreviewReportProfilesInput);
+            }
+            case WS_METHODS.previewReportStatus: {
+              return previewRegistry.reportStatus(payload as PreviewReportStatusInput);
+            }
+            case WS_METHODS.subscribePreviewEvents: {
+              return previewRegistry.subscribeEvents();
+            }
+            case WS_METHODS.subscribeDiscoveredLocalServers: {
+              return Stream.callback<DiscoveredLocalServerList, Error>((queue) =>
+                Effect.acquireRelease(
+                  Effect.sync(() => {
+                    let active = true;
+                    const listener = (list: DiscoveredLocalServerList) => {
+                      if (!active) return;
+                      Queue.offerUnsafe(queue, list);
+                    };
+                    const wasEmpty = localServerSubscribers.size === 0;
+                    localServerSubscribers.add(listener);
+                    if (latestLocalServers !== null) {
+                      Queue.offerUnsafe(queue, latestLocalServers);
+                    }
+                    if (wasEmpty) {
+                      localServerTopicUnlisten = daemonClient.subscribeTopic(
+                        "local_servers",
+                        (raw) => {
+                          const mapped = mapDaemonLocalServers(raw as LocalServersListResult);
+                          latestLocalServers = mapped;
+                          for (const sub of localServerSubscribers) {
+                            sub(mapped);
+                          }
+                        },
+                      );
+                      void daemonClient
+                        .request<LocalServersListResult>("local_servers.subscribe", {})
+                        .then((res) => {
+                          if (localServerSubscribers.size === 0) return;
+                          const mapped = mapDaemonLocalServers(res);
+                          latestLocalServers = mapped;
+                          for (const sub of localServerSubscribers) {
+                            sub(mapped);
+                          }
+                        })
+                        .catch((err) => {
+                          if (active) {
+                            Queue.failCauseUnsafe(
+                              queue,
+                              Cause.fail(err instanceof Error ? err : new Error(String(err))),
+                            );
+                          }
+                        });
+                    }
+                    return () => {
+                      active = false;
+                      localServerSubscribers.delete(listener);
+                      if (localServerSubscribers.size === 0) {
+                        latestLocalServers = null;
+                        if (localServerTopicUnlisten) {
+                          localServerTopicUnlisten();
+                          localServerTopicUnlisten = null;
+                        }
+                        void daemonClient
+                          .request("local_servers.unsubscribe", {})
+                          .catch(() => undefined);
+                      }
+                    };
+                  }),
+                  (cleanup) => Effect.sync(cleanup),
                 ),
               );
             }

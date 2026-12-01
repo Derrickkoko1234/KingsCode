@@ -4,6 +4,7 @@ mod local_fs;
 mod native_io;
 mod navigation;
 mod notifications;
+mod preview;
 mod update_channel;
 
 use std::path::{Path, PathBuf};
@@ -542,7 +543,11 @@ fn build_release_notes(version: &str, body: Option<&str>) -> Vec<DesktopUpdateRe
 }
 
 fn emit_update_state(app: &tauri::AppHandle, state: &DesktopUpdateState) {
-    let _ = app.emit(UPDATE_STATE_EVENT, state);
+    let _ = app.emit_to(
+        tauri::EventTarget::webview(preview::MAIN_WEBVIEW_LABEL),
+        UPDATE_STATE_EVENT,
+        state,
+    );
 }
 
 #[tauri::command]
@@ -1157,6 +1162,21 @@ fn base_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Se
         notifications::close_thread_notification,
         native_io::start_file_drag,
         native_io::read_clipboard_text,
+        preview::preview_create_tab,
+        preview::preview_close_tab,
+        preview::preview_set_bounds,
+        preview::preview_set_visible,
+        preview::preview_navigate,
+        preview::preview_go_back,
+        preview::preview_go_forward,
+        preview::preview_reload,
+        preview::preview_hard_reload,
+        preview::preview_stop_loading,
+        preview::preview_set_zoom,
+        preview::preview_set_color_scheme,
+        preview::preview_open_devtools,
+        preview::preview_focus,
+        preview::preview_clear_browsing_data,
     ]
 }
 
@@ -1186,7 +1206,7 @@ pub fn run() {
     let setup_runtime = runtime_handle.clone();
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            if let Some(win) = app.get_webview_window("main") {
+            if let Some(win) = app.get_window("main") {
                 let _ = win.unminimize();
                 let _ = win.show();
                 let _ = win.set_focus();
@@ -1196,7 +1216,16 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
-        .invoke_handler(move |invoke| match invoke.message.command() {
+        .invoke_handler(move |invoke| {
+            // Defense in depth alongside webview-scoped capabilities: preview child webviews
+            // may never invoke any KingsCode command, even in debug builds.
+            if invoke.message.webview().label() != preview::MAIN_WEBVIEW_LABEL {
+                invoke
+                    .resolver
+                    .reject("IPC commands are restricted to the main webview");
+                return true;
+            }
+            match invoke.message.command() {
             "check_desktop_update" => {
                 let app = invoke.message.webview().app_handle().clone();
                 invoke.resolver.respond_async_serialized(async move {
@@ -1234,7 +1263,7 @@ pub fn run() {
                 true
             }
             _ => base_handler(invoke),
-        })
+        }})
         .setup(move |app| {
             let data_dir = match resolve_data_dir(app) {
                 Ok(dir) => dir,
@@ -1321,6 +1350,7 @@ pub fn run() {
                 operation_lock: tokio::sync::Mutex::new(()),
             });
 
+            app.manage(preview::PreviewManager::default());
             notifications::install(app.handle());
 
             #[cfg(target_os = "macos")]
@@ -1339,11 +1369,23 @@ pub fn run() {
                         let hung = app
                             .try_state::<QuitPresses>()
                             .is_some_and(|presses| presses.record(std::time::Instant::now()));
-                        if hung || app.emit(QUIT_REQUESTED_EVENT, ()).is_err() {
+                        if hung
+                            || app
+                                .emit_to(
+                                    tauri::EventTarget::webview(preview::MAIN_WEBVIEW_LABEL),
+                                    QUIT_REQUESTED_EVENT,
+                                    (),
+                                )
+                                .is_err()
+                        {
                             app.exit(0);
                         }
                     } else if let Some(action) = id.strip_prefix(MENU_ACTION_PREFIX) {
-                        let _ = app.emit(MENU_ACTION_EVENT, action);
+                        let _ = app.emit_to(
+                            tauri::EventTarget::webview(preview::MAIN_WEBVIEW_LABEL),
+                            MENU_ACTION_EVENT,
+                            action,
+                        );
                     }
                 });
             }
@@ -1394,6 +1436,7 @@ pub fn run() {
             api.prevent_exit();
 
             if !state.shutdown_started.swap(true, Ordering::SeqCst) {
+                preview::close_all_preview_tabs(app_handle);
                 let daemon = Arc::clone(&state.daemon);
                 let app_nap = Arc::clone(&state.app_nap);
                 let handle_clone = app_handle.clone();

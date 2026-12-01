@@ -7,6 +7,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use kingscode_test_fixtures::TINY_PNG_BASE64;
 use serde_json::{Value, json};
 
 #[derive(Debug, Default)]
@@ -22,6 +23,7 @@ struct CliOptions {
     permission_mode: Option<String>,
     permission_prompt_tool: Option<String>,
     has_system_note: bool,
+    mcp_config: Option<String>,
 }
 
 fn parse_flag_value(
@@ -77,6 +79,10 @@ fn parse_cli_options() -> CliOptions {
         }
         if let Some(val) = parse_flag_value(&arg, "--permission-prompt-tool", &mut args) {
             opts.permission_prompt_tool = val;
+            continue;
+        }
+        if let Some(val) = parse_flag_value(&arg, "--mcp-config", &mut args) {
+            opts.mcp_config = val;
             continue;
         }
         if let Some(val) = parse_flag_value(&arg, "--append-system-prompt", &mut args) {
@@ -335,6 +341,8 @@ struct SessionState {
     permission_mode: String,
     permission_prompt_tool: Option<String>,
     has_system_note: bool,
+    /// Path given with `--mcp-config` (KingsCode's MCP server config file).
+    mcp_config: Option<String>,
     emitted_init: bool,
     signed_out: bool,
 }
@@ -555,6 +563,51 @@ fn handle_user_turn(msg: &Value, rx: &Receiver<Value>, state: &mut SessionState)
         return;
     }
 
+    // The account's usage limit refuses the request: a rejected `rate_limit_event` (reset 2100),
+    // the CLI's notice, and a typed `result` error.
+    // A `.fake-still-limited` file in the working directory keeps the account limited, so a
+    // resume after the reset hits the limit again.
+    let still_limited = prompt_text.contains("usage limit has reset")
+        && std::path::Path::new(".fake-still-limited").exists();
+    if prompt_text.contains("trigger_usage_limit") || still_limited {
+        let notice = "You've hit your 5-hour limit \u{b7} resets 3pm (UTC)";
+        write_frame(&json!({
+            "type": "rate_limit_event",
+            "rate_limit_info": {
+                "status": "rejected",
+                "resetsAt": 4_102_444_800_i64,
+                "rateLimitType": "five_hour",
+                "isUsingOverage": false
+            },
+            "uuid": "rate-limit-1",
+            "session_id": state.session_id
+        }));
+        send_assistant_text(&state.session_id, notice);
+        write_frame(&json!({
+            "type": "result",
+            "subtype": "success",
+            "is_error": true,
+            "api_error": "usage_limit_reached",
+            "session_id": state.session_id,
+            "result": notice
+        }));
+        return;
+    }
+
+    // An ordinary 429, which is not a usage limit.
+    if prompt_text.contains("trigger_plain_rate_limit") {
+        let err_msg = "API Error: 429 rate_limit_error: This request would exceed the rate limit for your organization";
+        send_assistant_text(&state.session_id, err_msg);
+        write_frame(&json!({
+            "type": "result",
+            "subtype": "success",
+            "is_error": true,
+            "session_id": state.session_id,
+            "result": err_msg
+        }));
+        return;
+    }
+
     if prompt_text.contains("trigger_malformed") {
         write_raw_line("{not valid json");
         write_frame(&json!({
@@ -689,6 +742,50 @@ fn handle_user_turn(msg: &Value, rx: &Receiver<Value>, state: &mut SessionState)
             send_assistant_text(&state.session_id, "ask_user_denied");
             send_result_success(&state.session_id);
         }
+        return;
+    }
+
+    if prompt_text.contains("trigger_tool_images") {
+        // An MCP screenshot: text, a PNG, an SVG the daemon must refuse, and a PNG nested in
+        // an inner content array.
+        write_frame(&json!({
+            "type": "assistant",
+            "session_id": state.session_id,
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "toolu_img_1",
+                        "name": "mcp__playwright__browser_take_screenshot",
+                        "input": { "filename": "home.png" }
+                    }
+                ]
+            }
+        }));
+        write_frame(&json!({
+            "type": "user",
+            "session_id": state.session_id,
+            "message": {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_img_1",
+                        "content": [
+                            { "type": "text", "text": "Took a screenshot" },
+                            { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": TINY_PNG_BASE64 } },
+                            { "type": "image", "source": { "type": "base64", "media_type": "image/svg+xml", "data": "PHN2Zy8+" } },
+                            { "content": [
+                                { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": TINY_PNG_BASE64 } }
+                            ] }
+                        ]
+                    }
+                ]
+            }
+        }));
+        send_assistant_text(&state.session_id, "images_shown");
+        send_result_success(&state.session_id);
         return;
     }
 
@@ -878,9 +975,21 @@ fn handle_user_turn(msg: &Value, rx: &Receiver<Value>, state: &mut SessionState)
             "fork_session": state.fork_session,
             "permission_mode": state.permission_mode,
             "permission_prompt_tool": state.permission_prompt_tool,
+            "mcp_config": state.mcp_config,
             "note_seen": format!("note_seen:{}", state.has_system_note)
         });
         send_assistant_text(&state.session_id, &report.to_string());
+        send_result_success(&state.session_id);
+        return;
+    }
+
+    // `kingscode_tool:<tool>:<json arguments>` calls KingsCode's MCP server the way Claude Code
+    // would (read the `--mcp-config` file, POST `tools/call`) and replies with the raw answer.
+    if let Some((_, tail)) = prompt_text.split_once("kingscode_tool:")
+        && let Some((tool, arguments)) = tail.split_once(':')
+    {
+        let reply = call_kingscode_tool(state.mcp_config.as_deref(), tool, arguments);
+        send_assistant_text(&state.session_id, &reply);
         send_result_success(&state.session_id);
         return;
     }
@@ -895,6 +1004,30 @@ fn handle_user_turn(msg: &Value, rx: &Receiver<Value>, state: &mut SessionState)
     send_stream_block_stop(&state.session_id, 1);
     send_assistant_text(&state.session_id, &reply);
     send_result_success(&state.session_id);
+}
+
+/// Calls `tool` on the MCP server named in `config_path` and returns `"<status> <body>"`.
+fn call_kingscode_tool(config_path: Option<&str>, tool: &str, arguments: &str) -> String {
+    let Some(config_path) = config_path else {
+        return "no --mcp-config".to_string();
+    };
+    let Ok(text) = std::fs::read_to_string(config_path) else {
+        return "unreadable mcp config".to_string();
+    };
+    let Ok(config) = serde_json::from_str::<Value>(&text) else {
+        return "invalid mcp config".to_string();
+    };
+    let server = config.pointer("/mcpServers/kingscode");
+    let url = server
+        .and_then(|server| server.get("url"))
+        .and_then(Value::as_str);
+    let auth = server
+        .and_then(|server| server.pointer("/headers/Authorization"))
+        .and_then(Value::as_str);
+    let (Some(url), Some(auth)) = (url, auth) else {
+        return "mcp config has no kingscode server".to_string();
+    };
+    kingscode_test_fixtures::call_mcp_tool(url, auth, tool, arguments)
 }
 
 fn main() {
@@ -971,6 +1104,7 @@ fn main() {
         permission_mode: initial_permission_mode,
         permission_prompt_tool: opts.permission_prompt_tool,
         has_system_note: opts.has_system_note,
+        mcp_config: opts.mcp_config,
         emitted_init: false,
         signed_out,
     };

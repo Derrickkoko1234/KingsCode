@@ -11,6 +11,7 @@ workspace = true
 [dependencies]
 base64.workspace = true
 futures-util.workspace = true
+jiff.workspace = true
 kingscode-core = { path = "../core" }
 kingscode-env = { path = "../env" }
 kingscode-protocol = { path = "../protocol" }

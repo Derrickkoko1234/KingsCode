@@ -6,7 +6,8 @@ use ts_rs::TS;
 
 use crate::domain::{
     ApprovalDecision, ApprovalRuleCandidate, ApprovalStatus, AttachmentRef, CheckpointFileSummary,
-    PlanEntry, Project, QueuedMessage, Thread, ThreadStatus, UserInputStatus,
+    PlanEntry, Project, QueuedMessage, Thread, ThreadStatus, ToolOutputImageRef, TurnFailureClass,
+    UserInputStatus,
 };
 use crate::rpc::AgentSlashCommand;
 
@@ -84,6 +85,10 @@ pub enum DurableEvent {
         title: Option<String>,
         output: Option<String>,
         raw_output: Option<serde_json::Value>,
+        /// Images the tool returned, in display order; replaces any earlier list for the call.
+        #[serde(default)]
+        #[ts(optional, as = "Option<Vec<ToolOutputImageRef>>")]
+        images: Vec<ToolOutputImageRef>,
     },
     ToolCallFinished {
         thread_id: String,
@@ -92,6 +97,10 @@ pub enum DurableEvent {
         status: String,
         output: Option<String>,
         raw_output: Option<serde_json::Value>,
+        /// Images the tool returned, in display order; replaces any earlier list for the call.
+        #[serde(default)]
+        #[ts(optional, as = "Option<Vec<ToolOutputImageRef>>")]
+        images: Vec<ToolOutputImageRef>,
     },
     PermissionRequested {
         thread_id: String,
@@ -178,6 +187,15 @@ pub enum DurableEvent {
         turn_id: String,
         message: String,
         auth_required: bool,
+        /// Why the turn failed when the agent said so; `None` for an ordinary error. Missing in
+        /// events stored before failure classes existed.
+        #[serde(default)]
+        #[ts(optional = nullable)]
+        failure_class: Option<TurnFailureClass>,
+        /// When a `usage_limit` failure's limit resets, if known (epoch ms).
+        #[serde(default)]
+        #[ts(optional = nullable, type = "number")]
+        usage_limit_reset_at_ms: Option<i64>,
         #[ts(type = "number")]
         finished_at_ms: i64,
     },

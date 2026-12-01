@@ -214,6 +214,37 @@ pub struct Thread {
     #[serde(default)]
     #[ts(optional)]
     pub links: Option<Box<ThreadLinks>>,
+    /// Set while the thread's latest turn is stopped by an agent usage limit; cleared when a
+    /// new turn starts. Boxed for the same reason as `organization`.
+    #[serde(default)]
+    #[ts(optional)]
+    pub usage_limit: Option<Box<ThreadUsageLimit>>,
+}
+
+/// Why an agent turn failed, when the agent said so (`DurableEvent::TurnFailed`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnFailureClass {
+    /// The user's usage or rate limit ran out; the agent works again after it resets.
+    UsageLimit,
+}
+
+/// A turn stopped by an agent usage limit, and what the user chose to do about it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadUsageLimit {
+    /// The failed turn the limit stopped.
+    pub turn_id: String,
+    /// When the limit resets, if the agent (or its usage data) said.
+    #[ts(type = "number | null")]
+    pub reset_at_ms: Option<i64>,
+    /// The user's choice to resume when the limit resets; `None` leaves it to the
+    /// `autoResumeLimitedThreads` setting.
+    pub auto_resume: Option<bool>,
+    /// The user snoozed the thread until the reset.
+    pub snooze: bool,
+    /// Automatic resumes in a row that ended in a limit again; stops auto-resume at a cap.
+    pub resume_attempts: u32,
 }
 
 /// Pull requests and issues linked to a thread. Each entry is stored as the client sent it
@@ -382,6 +413,18 @@ pub struct AttachmentRef {
     #[ts(type = "number")]
     pub size_bytes: u64,
     pub path: Option<String>,
+}
+
+/// An image a tool call returned (a screenshot, an image file the agent read, an MCP image
+/// result). The bytes live in a thread blob; events carry only this reference.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolOutputImageRef {
+    pub blob_id: String,
+    /// One of `image/png`, `image/jpeg`, `image/gif`, `image/webp`.
+    pub mime_type: String,
+    #[ts(type = "number")]
+    pub byte_size: u64,
 }
 
 /// A follow-up message waiting to start its own turn once the thread's active turn ends.

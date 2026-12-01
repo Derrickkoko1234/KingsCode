@@ -668,6 +668,7 @@ async fn stress_10k_line_diff_and_50k_line_blob_spill() {
                     status: "completed".to_string(),
                     output: Some(big_output.clone()),
                     raw_output: Some(json!({ "payload": big_output.clone() })),
+                    images: Vec::new(),
                 },
             )
             .await,

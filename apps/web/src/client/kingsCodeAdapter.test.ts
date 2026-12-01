@@ -23,6 +23,7 @@ import {
   type OrchestrationV2Command,
   type ProviderInstanceConfig,
   type ProviderInstanceEnvironmentVariable,
+  type ServerSettings,
 } from "@t3tools/contracts";
 import {
   deriveLatestContextWindowSnapshot,
@@ -36,6 +37,7 @@ import {
 } from "@t3tools/client-runtime/connection";
 import { RpcSessionFactory } from "@t3tools/client-runtime/rpc";
 import { presentThreadShell } from "@t3tools/client-runtime/state/models";
+import { deriveThreadStructureRuntime } from "@t3tools/client-runtime/state/thread-execution";
 import { asLaunchingThread, isThreadWorking } from "@t3tools/client-runtime/state/thread-inbox";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
@@ -71,6 +73,7 @@ import {
   agentIdForInstanceId,
   applyProviderInstanceMutationToAgents,
   buildThreadProjection,
+  continuationDispatchText,
   createKingsCodeRpcSessionLayer,
   decodeUsageSummary,
   formatLaunchArgs,
@@ -79,8 +82,10 @@ import {
   KINGSCODE_ENVIRONMENT_ID,
   kingsCodeAuthenticatedSessionState,
   mapProjectToShell,
+  MANUAL_CONTINUATION_PROMPT,
   mapSystemToServerConfig,
   mapThreadToShell,
+  mapThreadUsageLimit,
   modelsForAgent,
   providerInstanceOverlay,
   providerInstancesFromAgents,
@@ -349,6 +354,31 @@ describe("modelsForAgent", () => {
     expect(mine?.capabilities).toEqual(own);
     expect(plain?.capabilities?.optionDescriptors?.length).toBeGreaterThan(0);
     expect(plain?.capabilities).not.toEqual(own);
+  });
+});
+
+describe("mapSystemToServerConfig accent color", () => {
+  it("puts the overlay's accent color on the provider snapshot the model picker reads", () => {
+    const claudeInstanceId = ProviderInstanceId.make("claude-agent-acp");
+    const config = mapSystemToServerConfig(
+      sampleSystemInfo(),
+      sampleEnvHealth(),
+      sampleAppSettings(),
+      {
+        ...DEFAULT_SERVER_SETTINGS,
+        providerInstances: {
+          [claudeInstanceId]: {
+            driver: ProviderDriverKind.make("claudeAgent"),
+            accentColor: "#dc2626",
+          },
+        } as ServerSettings["providerInstances"],
+      },
+    );
+    const claude = config.providers.find((provider) => provider.instanceId === claudeInstanceId);
+    const others = config.providers.filter((provider) => provider.instanceId !== claudeInstanceId);
+    expect(claude?.accentColor).toBe("#dc2626");
+    expect(others.length).toBeGreaterThan(0);
+    expect(others.every((provider) => provider.accentColor === undefined)).toBe(true);
   });
 });
 
@@ -6993,5 +7023,293 @@ describe("idleCompactionFieldOf", () => {
     expect(idleCompactionFieldOf({ records: [] })).toEqual({});
     expect(idleCompactionFieldOf(null)).toEqual({});
     expect(idleCompactionFieldOf(undefined)).toEqual({});
+  });
+});
+
+describe("usage limits", () => {
+  const RESET_AT_MS = 1_800_000_000_000;
+  const RESET_AT = new Date(RESET_AT_MS).toISOString();
+
+  function limitedThread(overrides: Partial<Thread> = {}): Thread {
+    return {
+      id: "thread-limited",
+      projectId: "proj-1",
+      title: "Limited",
+      provider: "claude_code",
+      providerAgentId: "claude-code",
+      model: null,
+      providerSessionId: null,
+      workspaceMode: "local",
+      runtimeMode: "approval-required",
+      interactionMode: "default",
+      branch: null,
+      baseRef: null,
+      worktreePath: null,
+      status: "error",
+      archived: false,
+      lastSeq: 3,
+      createdAtMs: 1_700_000_000_000,
+      updatedAtMs: 1_700_000_001_000,
+      latestTurnId: "turn-1",
+      latestTurnStatus: "failed",
+      latestTurnStartedAtMs: 1_700_000_000_000,
+      latestTurnFinishedAtMs: 1_700_000_001_000,
+      usageLimit: {
+        turnId: "turn-1",
+        resetAtMs: RESET_AT_MS,
+        autoResume: null,
+        snooze: false,
+        resumeAttempts: 0,
+      },
+      ...overrides,
+    };
+  }
+
+  it("shows a limited thread as a usage-limit failure with its reset and recovery", () => {
+    const shell = mapThreadToShell(limitedThread());
+    expect(shell.status).toBe("failed");
+    expect(shell.lastErrorClass).toBe("usage_limit");
+    expect(shell.usageLimitResetAt).toBe(RESET_AT);
+    expect(shell.limitRecovery).toEqual({
+      runId: "turn-1",
+      resetAt: RESET_AT,
+      autoResume: false,
+    });
+
+    // The sidebar row reads the runtime the shell presents.
+    const presented = presentThreadShell(EnvironmentId.make("env"), shell);
+    expect(resolveSidebarRowStatus(presented)).toBe("limited");
+  });
+
+  it("leaves a thread that is not limited without limit fields", () => {
+    const shell = mapThreadToShell(limitedThread({ usageLimit: undefined }));
+    expect(shell.lastErrorClass).toBeUndefined();
+    expect(shell.usageLimitResetAt).toBeUndefined();
+    expect(shell.limitRecovery).toBeUndefined();
+    expect(mapThreadUsageLimit({ usageLimit: undefined }, true)).toEqual({});
+  });
+
+  it("follows the global auto-resume setting until the user chooses", () => {
+    const usageLimit = limitedThread().usageLimit;
+    if (usageLimit === undefined) throw new Error("fixture");
+    expect(mapThreadUsageLimit({ usageLimit }, true).limitRecovery?.autoResume).toBe(true);
+    expect(
+      mapThreadUsageLimit({ usageLimit: { ...usageLimit, autoResume: false } }, true).limitRecovery
+        ?.autoResume,
+    ).toBe(false);
+    expect(
+      mapThreadUsageLimit({ usageLimit: { ...usageLimit, autoResume: true } }, false).limitRecovery
+        ?.autoResume,
+    ).toBe(true);
+  });
+
+  it("carries the recovery's snooze and its snoozedUntil, and has no recovery without a reset", () => {
+    const usageLimit = limitedThread().usageLimit;
+    if (usageLimit === undefined) throw new Error("fixture");
+    const snoozed = mapThreadToShell(
+      limitedThread({
+        usageLimit: { ...usageLimit, snooze: true },
+        organization: {
+          pinnedAtMs: null,
+          pinOrderKey: null,
+          activeOrderKey: null,
+          settledOverride: null,
+          settledAtMs: null,
+          unsettledAtMs: null,
+          snoozedUntilMs: RESET_AT_MS,
+          snoozedAtMs: 1_700_000_002_000,
+          autoSettleDisabledAtMs: null,
+        },
+      }),
+    );
+    expect(snoozed.limitRecovery?.snooze).toBe(true);
+    expect(snoozed.snoozedUntil ? DateTime.toEpochMillis(snoozed.snoozedUntil) : null).toBe(
+      RESET_AT_MS,
+    );
+
+    const noReset = mapThreadUsageLimit({ usageLimit: { ...usageLimit, resetAtMs: null } }, true);
+    expect(noReset.lastErrorClass).toBe("usage_limit");
+    expect(noReset.usageLimitResetAt).toBeNull();
+    expect(noReset.limitRecovery).toBeNull();
+  });
+
+  it("records a usage-limit turn failure as a usage_limit run failure with its reset time", () => {
+    const thread = limitedThread();
+    const failedAtMs = 1_700_000_001_000;
+    const failedTurn = {
+      id: "turn-1",
+      threadId: thread.id,
+      turnIndex: 1,
+      status: "failed",
+      headSha: null,
+      preTurnCommitSha: null,
+      preTurnIndexSha: null,
+      preTurnRef: null,
+      postTurnCommitSha: null,
+      postTurnRef: null,
+      inputTokens: null,
+      outputTokens: null,
+      contextUsedTokens: null,
+      contextWindowTokens: null,
+      costUsd: null,
+      startedAtMs: 1_700_000_000_000,
+      finishedAtMs: failedAtMs,
+    };
+    const projection = buildThreadProjection({
+      thread,
+      turns: [failedTurn],
+      events: [
+        {
+          threadId: thread.id,
+          seq: 1,
+          turnId: "turn-1",
+          createdAtMs: failedAtMs,
+          event: {
+            kind: "turn_failed",
+            thread_id: thread.id,
+            turn_id: "turn-1",
+            message: "You've hit your 5-hour limit",
+            auth_required: false,
+            failure_class: "usage_limit",
+            usage_limit_reset_at_ms: RESET_AT_MS,
+            finished_at_ms: failedAtMs,
+          },
+        },
+      ],
+      inFlight: { messages: [], pendingApprovals: [] },
+    });
+    const failures = projection.turnItems.flatMap((item) =>
+      item.type === "error" ? [item.failure] : [],
+    );
+    expect(failures).toEqual([
+      {
+        class: "usage_limit",
+        message: "You've hit your 5-hour limit",
+        code: null,
+        retryable: true,
+        resetAt: RESET_AT,
+      },
+    ]);
+    // The recovery banner reads the runtime derived from that failure.
+    const runtime = deriveThreadStructureRuntime(projection);
+    expect(runtime?.status).toBe("failed");
+    expect(runtime?.lastErrorClass).toBe("usage_limit");
+    expect(runtime?.usageLimitResetAt).toBe(RESET_AT);
+
+    // An ordinary failure stays an ordinary error.
+    const plain = buildThreadProjection({
+      thread: limitedThread({ usageLimit: undefined }),
+      turns: [failedTurn],
+      events: [
+        {
+          threadId: thread.id,
+          seq: 1,
+          turnId: "turn-1",
+          createdAtMs: failedAtMs,
+          event: {
+            kind: "turn_failed",
+            thread_id: thread.id,
+            turn_id: "turn-1",
+            message: "Rate limit exceeded",
+            auth_required: false,
+            finished_at_ms: failedAtMs,
+          },
+        },
+      ],
+      inFlight: { messages: [], pendingApprovals: [] },
+    });
+    expect(
+      plain.turnItems.flatMap((item) => (item.type === "error" ? [item.failure.class] : [])),
+    ).toEqual(["provider_error"]);
+  });
+
+  it("sends the banner's choices to thread.limit_recovery and a continuation prompt for Resume", async () => {
+    const requests: Array<[string, unknown]> = [];
+    const mockClient = {
+      ensureConnected: async () => undefined,
+      request: async <T>(method: string, params?: unknown): Promise<T> => {
+        if (method === "system.info") return sampleSystemInfo() as T;
+        if (method === "system.env_health") return sampleEnvHealth() as T;
+        if (method === "system.settings_get") {
+          return { settings: sampleAppSettings() } satisfies SystemSettingsGetResult as T;
+        }
+        if (method === "system.ui_settings_get") {
+          return { settings: null } satisfies SystemUiSettingsGetResult as T;
+        }
+        if (method === "system.keybindings_get") return { rules: [] } as T;
+        requests.push([method, params]);
+        return {} as T;
+      },
+    } as unknown as KingsCodeDaemonClient;
+
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const factory = yield* RpcSessionFactory;
+          const session = yield* factory.connect(preparedKingsCodeConnection());
+          const dispatch = (command: Record<string, unknown>) =>
+            session.client[ORCHESTRATION_V2_WS_METHODS.dispatchCommand]({
+              threadId: "thread-limited",
+              ...command,
+            } as unknown as OrchestrationV2Command);
+          const recovery = { runId: "turn-1", resetAt: RESET_AT };
+          // Resume at reset (and Resume now, once the reset has passed), then Cancel auto-resume.
+          yield* dispatch({
+            type: "thread.metadata.update",
+            commandId: "c1",
+            limitRecovery: { ...recovery, autoResume: true },
+          });
+          yield* dispatch({
+            type: "thread.metadata.update",
+            commandId: "c2",
+            limitRecovery: { ...recovery, autoResume: false },
+          });
+          // Snooze until reset, then Wake now.
+          yield* dispatch({
+            type: "thread.metadata.update",
+            commandId: "c3",
+            limitRecovery: { ...recovery, snooze: true },
+          });
+          yield* dispatch({
+            type: "thread.metadata.update",
+            commandId: "c4",
+            limitRecovery: { ...recovery, snooze: false },
+          });
+          // The composer's Resume has no text of its own.
+          yield* dispatch({
+            type: "message.dispatch",
+            messageId: "m1",
+            text: "",
+            manualContinuationOfRunId: "turn-1",
+            dispatchMode: { type: "start_immediately" },
+          });
+        }),
+      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+    );
+
+    const base = { threadId: "thread-limited", turnId: "turn-1", resetAtMs: RESET_AT_MS };
+    expect(requests.filter(([method]) => method !== "thread.get")).toEqual([
+      ["thread.limit_recovery", { ...base, autoResume: true }],
+      ["thread.limit_recovery", { ...base, autoResume: false }],
+      ["thread.limit_recovery", { ...base, snooze: true }],
+      ["thread.limit_recovery", { ...base, snooze: false }],
+      [
+        "turn.send",
+        { threadId: "thread-limited", text: MANUAL_CONTINUATION_PROMPT, messageId: "m1" },
+      ],
+    ]);
+  });
+
+  it("only substitutes the continuation prompt for an empty continuation", () => {
+    expect(continuationDispatchText({ text: "" })).toBe("");
+    expect(continuationDispatchText({ text: "  ", manualContinuationOfRunId: "r" })).toBe(
+      MANUAL_CONTINUATION_PROMPT,
+    );
+    expect(continuationDispatchText({ text: "", usageLimitContinuationOfRunId: "r" })).toBe(
+      MANUAL_CONTINUATION_PROMPT,
+    );
+    expect(continuationDispatchText({ text: "keep going", manualContinuationOfRunId: "r" })).toBe(
+      "keep going",
+    );
   });
 });

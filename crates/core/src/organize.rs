@@ -259,6 +259,7 @@ mod tests {
             side_chat: false,
             organization: None,
             links: None,
+            usage_limit: None,
         }
     }
 

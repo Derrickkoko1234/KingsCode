@@ -16,7 +16,9 @@ export const KINGSCODE_SUPPORTS: Readonly<
     | "scheduledTasks"
     | "usage"
     | "usageLimitExtras"
+    | "usageLimitRecovery"
     | "preview"
+    | "devices"
     | "welcomeSetup"
     | "t3Services"
     | "voice"
@@ -31,6 +33,7 @@ export const KINGSCODE_SUPPORTS: Readonly<
     | "managedChatGpt"
     | "skills"
     | "nativeAgentExtras"
+    | "agentSecretRequests"
     | "settleActions"
     | "projectIcons"
     | "projectRepositories"
@@ -71,10 +74,18 @@ export const KINGSCODE_SUPPORTS: Readonly<
   scheduledTasks: false,
   /** The usage page, provider usage limits, and usage limits in thread details. */
   usage: true,
-  /** Usage limit hubs in Settings → Providers, and resuming or snoozing threads when limits reset. */
+  /** Usage limit hubs (CLIProxy/HTTP sources) in Settings → Providers, and usage reset credits. */
   usageLimitExtras: false,
-  /** The in-app browser preview and simulator or emulator devices. */
-  preview: false,
+  /**
+   * Snoozing or resuming a thread when its usage limit resets: the recovery banner's actions and
+   * the Settings → General "Usage limits" rows. The daemon records the limit and its reset time
+   * and resumes the thread (`crates/daemon/src/usage_limit_resume.rs`).
+   */
+  usageLimitRecovery: true,
+  /** The in-app browser preview and local dev-server discovery. */
+  preview: true,
+  /** Simulator and emulator devices, `/settings/devices`, and Simlock hosts. */
+  devices: false,
   /** KingsCode first-run onboarding (welcome, agent install/sign-in, open project folder). */
   welcomeSetup: true,
   /** Prompts for T3 Code's own repository and GitHub app. */
@@ -101,8 +112,10 @@ export const KINGSCODE_SUPPORTS: Readonly<
   managedChatGpt: true,
   /** Composer `$` and `/skill:` skills and "Skills in slash menu", from `agent.list_skills` (SKILL.md folders). */
   skills: true,
-  /** Antigravity "Subagent work", MCP sign-in and app frames, merge back and stop subagent, failed workspace-prep Retry, and secret, feedback and link request cards (the daemon emits nothing for them and rejects their commands). */
+  /** Antigravity "Subagent work", MCP sign-in and app frames, merge back and stop subagent, failed workspace-prep Retry, and feedback and link request cards (the daemon emits nothing for them and rejects their commands). */
   nativeAgentExtras: false,
+  /** The secret request card, from the daemon's `request_secret` agent tool (`secrets.answerRequest`). */
+  agentSecretRequests: true,
   /** Project actions that run or stop when a thread settles (nothing in the client or daemon runs them). */
   settleActions: true,
   /** The project icon row and automatic project favicons in Settings → Projects. */

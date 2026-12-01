@@ -71,3 +71,26 @@ describe("resolveT3McpSummaryAction", () => {
     expect(resolveT3McpSummaryAction("delegate_task", { task: "x" })).toBe("delegate");
   });
 });
+
+describe("KingsCode's own MCP server", () => {
+  it("presents the tools of the `kingscode` server like T3's", () => {
+    expect(resolveT3McpToolPresentation("mcp__kingscode__request_secret")?.displayName).toBe(
+      "Ask for a secret",
+    );
+    expect(resolveT3McpToolPresentation("kingscode.send_to_user completed")?.displayName).toBe(
+      "Send a message",
+    );
+    expect(resolveT3McpSummaryAction("mcp__kingscode__thread_read", {})).toBe("thread-read");
+    expect(resolveT3McpToolDefinition("mcp__kingscode__thread_launch")?.summaryAction).toBe(
+      "thread-create",
+    );
+    expect(resolveT3McpToolDefinition("mcp__kingscode__thread_interrupt")?.summaryAction).toBe(
+      "thread-interrupt",
+    );
+  });
+
+  it("ignores unknown tools and other servers", () => {
+    expect(resolveT3McpToolPresentation("mcp__kingscode__not_a_tool")).toBeNull();
+    expect(resolveT3McpToolPresentation("mcp__kingscode-other__request_secret")).toBeNull();
+  });
+});

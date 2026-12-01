@@ -36,6 +36,7 @@ import {
   type PreviewAppearancePreference,
   type PreviewViewportSetting,
 } from "@t3tools/contracts";
+import { isTauriRuntime } from "~/bridge/tauriNative";
 import { usePrimaryManagedPolicy } from "~/state/managedPolicy";
 import { isValidSearchUrlTemplate } from "@t3tools/shared/preview";
 import { PREVIEW_VIEWPORT_PRESETS } from "@t3tools/shared/previewViewport";
@@ -1387,6 +1388,7 @@ function BrowserProfilesSetting({ disabled }: { readonly disabled: boolean }) {
 
   const atProfileLimit = userProfiles.length >= BROWSER_PROFILE_MAX_COUNT;
 
+  const showCookieImport = !isTauriRuntime();
   return (
     <SettingsRow
       {...searchableSetting("browser-profiles")}
@@ -1394,7 +1396,7 @@ function BrowserProfilesSetting({ disabled }: { readonly disabled: boolean }) {
         "Profiles separate cookies and logins. Incognito data is cleared when the app closes.",
       )}
       control={
-        <Menu onOpenChange={(open) => open && loadSources()}>
+        <Menu onOpenChange={(open) => open && showCookieImport && loadSources()}>
           <MenuTrigger
             render={
               <Button
@@ -1419,51 +1421,55 @@ function BrowserProfilesSetting({ disabled }: { readonly disabled: boolean }) {
                 <T>You&rsquo;ve reached the profile limit</T>
               </MenuItem>
             ) : null}
-            <MenuSeparator />
-            <MenuGroup>
-              <MenuGroupLabel>
-                <T>Import from</T>
-              </MenuGroupLabel>
-              {cookieImportDenial !== undefined ? (
-                <MenuItem disabled>{cookieImportDenial}</MenuItem>
-              ) : sources === null ? (
-                <MenuItem disabled>
-                  <T>Looking for browsers…</T>
-                </MenuItem>
-              ) : importableSources.length === 0 ? (
-                <MenuItem disabled>
-                  <T>No supported browsers found</T>
-                </MenuItem>
-              ) : (
-                <>
-                  {importableSources.map((source) => (
-                    <MenuItem
-                      key={source.id}
-                      disabled={!settingsHydrated || primaryEnvironment == null}
-                      onClick={() => {
-                        if (!settingsHydrated || primaryEnvironment == null) return;
-                        setImportSession({
-                          source,
-                          environmentId: primaryEnvironment.environmentId,
-                          environmentName: resolveEnvironmentOptionLabel({
-                            isPrimary: true,
-                            environmentId: primaryEnvironment.environmentId,
-                            runtimeLabel: primaryEnvironment.label,
-                          }),
-                        });
-                      }}
-                    >
-                      {source.name}
-                    </MenuItem>
-                  ))}
-                  {primaryEnvironment == null ? (
+            {showCookieImport ? (
+              <>
+                <MenuSeparator />
+                <MenuGroup>
+                  <MenuGroupLabel>
+                    <T>Import from</T>
+                  </MenuGroupLabel>
+                  {cookieImportDenial !== undefined ? (
+                    <MenuItem disabled>{cookieImportDenial}</MenuItem>
+                  ) : sources === null ? (
                     <MenuItem disabled>
-                      <T>Connect to an environment to import cookies</T>
+                      <T>Looking for browsers…</T>
                     </MenuItem>
-                  ) : null}
-                </>
-              )}
-            </MenuGroup>
+                  ) : importableSources.length === 0 ? (
+                    <MenuItem disabled>
+                      <T>No supported browsers found</T>
+                    </MenuItem>
+                  ) : (
+                    <>
+                      {importableSources.map((source) => (
+                        <MenuItem
+                          key={source.id}
+                          disabled={!settingsHydrated || primaryEnvironment == null}
+                          onClick={() => {
+                            if (!settingsHydrated || primaryEnvironment == null) return;
+                            setImportSession({
+                              source,
+                              environmentId: primaryEnvironment.environmentId,
+                              environmentName: resolveEnvironmentOptionLabel({
+                                isPrimary: true,
+                                environmentId: primaryEnvironment.environmentId,
+                                runtimeLabel: primaryEnvironment.label,
+                              }),
+                            });
+                          }}
+                        >
+                          {source.name}
+                        </MenuItem>
+                      ))}
+                      {primaryEnvironment == null ? (
+                        <MenuItem disabled>
+                          <T>Connect to an environment to import cookies</T>
+                        </MenuItem>
+                      ) : null}
+                    </>
+                  )}
+                </MenuGroup>
+              </>
+            ) : null}
           </MenuPopup>
         </Menu>
       }
@@ -1695,19 +1701,22 @@ function BrowserProfilesSetting({ disabled }: { readonly disabled: boolean }) {
 export function BrowserSettingsPanel() {
   const searchableSetting = useSearchableSetting();
   const gt = useGT();
+  const isTauriPreview = isTauriRuntime();
   const desktopOnly = !isElectron;
   const desktopOnlyMessage = desktopOnly ? gt("Only available in the desktop app.") : undefined;
 
   return (
     <SettingsPageContainer>
-      <SettingsSection id="browser-agent-access" title={gt("Agent access")}>
-        <AgentBrowserAccessSetting />
-      </SettingsSection>
+      {!isTauriPreview ? (
+        <SettingsSection id="browser-agent-access" title={gt("Agent access")}>
+          <AgentBrowserAccessSetting />
+        </SettingsSection>
+      ) : null}
       <SettingsSection id="browser" title={gt("Browsing")}>
         <SettingsUnavailableGroup message={desktopOnlyMessage}>
           <BrowserProfilesSetting disabled={desktopOnly} />
           <BrowserLinkTargetSetting disabled={desktopOnly} />
-          <BrowserAutoShowFloatingPreviewSetting disabled={desktopOnly} />
+          {!isTauriPreview ? <BrowserAutoShowFloatingPreviewSetting disabled={desktopOnly} /> : null}
         </SettingsUnavailableGroup>
         {/* Not desktop-only: web clients search from server-run browser tabs too. */}
         <BrowserSearchEngineSetting />
@@ -1725,12 +1734,14 @@ export function BrowserSettingsPanel() {
           </SettingsUnavailableGroup>
         </AdvancedSettings>
       </SettingsSection>
-      <SettingsSection id="browser-recordings" title={gt("Recordings")}>
-        <SettingsUnavailableGroup message={desktopOnlyMessage}>
-          <BrowserRecordingFrameRateSetting disabled={desktopOnly} />
-          <BrowserRecordingInputSettings disabled={desktopOnly} />
-        </SettingsUnavailableGroup>
-      </SettingsSection>
+      {!isTauriPreview ? (
+        <SettingsSection id="browser-recordings" title={gt("Recordings")}>
+          <SettingsUnavailableGroup message={desktopOnlyMessage}>
+            <BrowserRecordingFrameRateSetting disabled={desktopOnly} />
+            <BrowserRecordingInputSettings disabled={desktopOnly} />
+          </SettingsUnavailableGroup>
+        </SettingsSection>
+      ) : null}
     </SettingsPageContainer>
   );
 }

@@ -761,6 +761,7 @@ async fn append_durable_event_spills_large_tool_payloads_to_blobs() {
                     status: "completed".to_string(),
                     output: Some(big_output.clone()),
                     raw_output: Some(serde_json::json!({ "payload": big_output })),
+                    images: Vec::new(),
                 },
             )
             .await,
@@ -2743,6 +2744,7 @@ async fn fork_thread_copies_history_through_a_turn_with_its_blobs() {
                 status: "completed".to_string(),
                 output: Some("x".repeat(70 * 1024)),
                 raw_output: None,
+                images: Vec::new(),
             },
             DurableEvent::MessageCompleted {
                 thread_id: source.id.clone(),

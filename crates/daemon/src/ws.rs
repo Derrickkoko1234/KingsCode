@@ -39,7 +39,8 @@ use kingscode_protocol::{
     ThreadDeleteParams, ThreadDeleteResult, ThreadForkParams, ThreadForkResult,
     ThreadGenerateBranchNameParams, ThreadGenerateBranchNameResult, ThreadGenerateTitleParams,
     ThreadGenerateTitleResult, ThreadGetParams, ThreadGetResult, ThreadListParams,
-    ThreadListResult, ThreadOrganizeParams, ThreadOrganizeResult, ThreadRenameParams,
+    ThreadLimitRecoveryParams, ThreadLimitRecoveryResult, ThreadListResult, ThreadOrganizeParams,
+    ThreadOrganizeResult, ThreadRenameParams,
     ThreadRenameResult, ThreadSearchMessagesParams, ThreadSetInteractionModeParams,
     ThreadSetInteractionModeResult, ThreadSetRuntimeModeParams, ThreadSetRuntimeModeResult,
     ThreadStatus, ThreadSubscribeParams, ThreadToolOutputParams, ThreadUnsubscribeParams,
@@ -341,10 +342,11 @@ pub(crate) struct ConnectionSubscriptions {
     pub(crate) clone_task: Option<JoinHandle<()>>,
     pub(crate) pty_subs: HashMap<(String, u64), PtySubHandles>,
     pub(crate) pty_metadata_task: Option<JoinHandle<()>>,
+    pub(crate) local_servers_task: Option<JoinHandle<()>>,
 }
 
 impl ConnectionSubscriptions {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             thread_tasks: HashMap::new(),
             global_task: None,
@@ -353,6 +355,7 @@ impl ConnectionSubscriptions {
             clone_task: None,
             pty_subs: HashMap::new(),
             pty_metadata_task: None,
+            local_servers_task: None,
         }
     }
 
@@ -381,6 +384,9 @@ impl ConnectionSubscriptions {
                 .detach(&pty_id, subscriber_id, sub.is_attached);
         }
         if let Some(handle) = self.pty_metadata_task.take() {
+            handle.abort();
+        }
+        if let Some(handle) = self.local_servers_task.take() {
             handle.abort();
         }
     }
@@ -540,7 +546,7 @@ async fn handle_ws_connection(socket: WebSocket, state: Arc<DaemonState>) {
     let _ = writer_task.await;
 }
 
-async fn dispatch_rpc(
+pub(crate) async fn dispatch_rpc(
     state: &Arc<DaemonState>,
     method: &str,
     params: Value,
@@ -984,6 +990,26 @@ async fn dispatch_rpc(
                 .await
             {
                 Ok(thread) => serialize_result(ThreadOrganizeResult { thread }),
+                Err(err) => Err(map_core_error(err)),
+            }
+        }
+        "thread.limit_recovery" => {
+            let parsed: ThreadLimitRecoveryParams = match parse_params(params) {
+                Ok(p) => p,
+                Err(e) => return Err(e),
+            };
+            match state
+                .store
+                .set_limit_recovery(
+                    &parsed.thread_id,
+                    &parsed.turn_id,
+                    parsed.reset_at_ms,
+                    parsed.auto_resume,
+                    parsed.snooze,
+                )
+                .await
+            {
+                Ok(thread) => serialize_result(ThreadLimitRecoveryResult { thread }),
                 Err(err) => Err(map_core_error(err)),
             }
         }
@@ -1499,6 +1525,7 @@ async fn dispatch_rpc(
                 already_resolved: res.already_resolved,
             })
         }
+        "secret_request.respond" => crate::mcp::respond_secret_rpc(state, params).await,
         "user_input.respond" => {
             let parsed: UserInputRespondParams = match parse_params(params) {
                 Ok(p) => p,
@@ -1878,6 +1905,43 @@ async fn dispatch_rpc(
                 expires_at_ms,
                 source_path,
             })
+        }
+        "local_servers.subscribe" => {
+            if let Some(old_handle) = subs.local_servers_task.take() {
+                old_handle.abort();
+            }
+            let snapshot = state.local_servers.poll_once(state).await;
+            let (mut sub, _) = state.local_servers.subscribe();
+            let tx_clone = out_tx.clone();
+            let handle = tokio::spawn(async move {
+                loop {
+                    match sub.rx.recv().await {
+                        Ok(update) => {
+                            if let Ok(payload) = serde_json::to_value(update)
+                                && tx_clone
+                                    .send(WsOutbound::text(ServerFrame::TopicEvent {
+                                        topic: "local_servers".to_string(),
+                                        payload,
+                                    }))
+                                    .await
+                                    .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            });
+            subs.local_servers_task = Some(handle);
+            serialize_result(snapshot)
+        }
+        "local_servers.unsubscribe" => {
+            if let Some(handle) = subs.local_servers_task.take() {
+                handle.abort();
+            }
+            Ok(serde_json::json!({ "unsubscribed": true }))
         }
         "gh.run" | "thread.set_links" => {
             crate::pr_rpc::dispatch_pr_rpc(state, method, params).await

@@ -6,7 +6,6 @@ import type { DaemonBootstrap } from "@kingscode/protocol";
 import {
   PRIMARY_LOCAL_ENVIRONMENT_ID,
   type DesktopBridge,
-  type DesktopPreviewBridge,
   type DesktopUpdateActionResult,
   type DesktopUpdateCheckResult,
   type DesktopUpdateState,
@@ -30,6 +29,7 @@ import {
   routeNotificationClick,
 } from "./nativeNotifications";
 import { createDocumentPasteTarget, pastePlainText, readClipboardText } from "./pasteAsText";
+import { createTauriPreviewBridge } from "./tauriPreviewBridge";
 
 const KINGSCODE_LOCAL_ENVIRONMENT_ID = "kingscode-local";
 
@@ -127,91 +127,6 @@ function createDisabledUpdateState(): DesktopUpdateState {
     message: null,
     errorContext: null,
     canRetry: false,
-  };
-}
-
-function createDisabledPreviewBridge(): DesktopPreviewBridge {
-  return {
-    setForwardedShortcuts: noopAsync,
-    createTab: noopAsync,
-    closeTab: noopAsync,
-    registerWebview: noopAsync,
-    navigate: noopAsync,
-    goBack: noopAsync,
-    goForward: noopAsync,
-    refresh: noopAsync,
-    stopLoading: noopAsync,
-    zoomIn: noopAsync,
-    zoomOut: noopAsync,
-    resetZoom: noopAsync,
-    setZoomFactor: noopAsync,
-    hardReload: noopAsync,
-    setColorScheme: noopAsync,
-    setAudioMuted: noopAsync,
-    findInPage: noopAsync,
-    stopFindInPage: noopAsync,
-    setShown: noopAsync,
-    setCaptureDrawn: noopAsync,
-    openDevTools: noopAsync,
-    clearCookies: noopAsync,
-    clearCache: noopAsync,
-    getPreviewConfig: async () => ({
-      partition: "default",
-      webPreferences: "",
-      preloadUrl: null,
-    }),
-    onTunnelAccessRequest: noopUnsubscribe,
-    resolveTunnelAccess: noopAsync,
-    forwardPort: async (_environmentId, remotePort) => ({
-      environmentId: _environmentId,
-      remotePort,
-      localPort: remotePort,
-    }),
-    stopPortForward: noopAsync,
-    listPortForwards: async () => [],
-    sharesLoopback: async () => true,
-    onPortForwards: noopUnsubscribe,
-    listBrowserImportSources: async () => [],
-    importBrowserCookies: async () => ({
-      importedCount: 0,
-      skippedCount: 0,
-      failures: [],
-    }),
-    setAnnotationTheme: noopAsync,
-    setAnnotationSendEnabled: noopAsync,
-    annotationVoice: {
-      onEvent: noopUnsubscribe,
-      update: noopAsync,
-    },
-    pickElement: async () => null,
-    cancelPickElement: noopAsync,
-    captureScreenshot: async () => ({
-      ok: false,
-      code: "capture-unavailable",
-      message: "Embedded browser preview is deferred to post-v1.",
-    }),
-    revealArtifact: noopAsync,
-    copyArtifactToClipboard: noopAsync,
-    pictureInPicture: {
-      open: noopAsync,
-      close: noopAsync,
-    },
-    recording: {
-      onInput: noopUnsubscribe,
-      startScreencast: async () => ({
-        ok: false,
-        code: "capture-unavailable",
-        message: "Embedded browser preview recording is deferred to post-v1.",
-      }),
-      stopScreencast: noopAsync,
-      save: async () => {
-        throw new Error("Embedded browser preview is deferred to post-v1.");
-      },
-    },
-    onStateChange: noopUnsubscribe,
-    onPointerEvent: noopUnsubscribe,
-    onOpenLink: noopUnsubscribe,
-    onFindResult: noopUnsubscribe,
   };
 }
 
@@ -862,7 +777,7 @@ export async function installTauriDesktopBridge(): Promise<void> {
       complete: noopAsync,
       onRequest: noopUnsubscribe,
     },
-    preview: createDisabledPreviewBridge(),
+    preview: createTauriPreviewBridge(),
   };
 
   if (platform !== "darwin") {

@@ -464,7 +464,9 @@ macro_rules! select_threads {
              t.forked_from_thread_id, t.forked_from_turn_id, t.side_chat, \
              t.pinned_at_ms, t.pin_order_key, t.active_order_key, t.settled_override, t.settled_at_ms, \
              t.unsettled_at_ms, t.snoozed_until_ms, t.snoozed_at_ms, t.auto_settle_disabled_at_ms, \
-             t.pull_requests_json, t.issues_json, t.status, t.archived, t.last_seq, t.created_at_ms, t.updated_at_ms, \
+             t.pull_requests_json, t.issues_json, \
+             t.usage_limit_turn_id, t.usage_limit_reset_at_ms, t.limit_auto_resume, t.limit_snooze, \
+             t.limit_resume_attempts, t.status, t.archived, t.last_seq, t.created_at_ms, t.updated_at_ms, \
              turn.id AS latest_turn_id, turn.status AS latest_turn_status, \
              turn.started_at_ms AS latest_turn_started_at_ms, \
              turn.finished_at_ms AS latest_turn_finished_at_ms, \
@@ -625,6 +627,10 @@ fn row_to_thread(row: &SqliteRow) -> Result<Thread, CoreError> {
             Err(e) => return Err(e),
         },
         links: match crate::thread_links::row_to_thread_links(row) {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        },
+        usage_limit: match crate::usage_limit::row_to_thread_usage_limit(row) {
             Ok(v) => v,
             Err(e) => return Err(e),
         },
@@ -1929,6 +1935,7 @@ impl CoreStore {
             side_chat: false,
             organization: None,
             links: None,
+            usage_limit: None,
         };
 
         self.bus.publish_global(DurableEvent::ThreadUpdated {
@@ -2536,6 +2543,14 @@ impl CoreStore {
             return Err(db_err("wake thread for new turn", err));
         }
 
+        if let Err(err) = sqlx::query(crate::usage_limit::CLEAR_LIMIT_FOR_NEW_TURN_SQL)
+            .bind(thread_id)
+            .execute(&mut *tx)
+            .await
+        {
+            return Err(db_err("clear usage limit for new turn", err));
+        }
+
         if let Err(err) = tx.commit().await {
             return Err(db_err("commit create_turn tx", err));
         }
@@ -2920,6 +2935,7 @@ impl CoreStore {
                 title,
                 output,
                 raw_output,
+                images,
             } => {
                 let output = match output {
                     Some(text) => {
@@ -2950,6 +2966,7 @@ impl CoreStore {
                     title,
                     output,
                     raw_output,
+                    images,
                 })
             }
             DurableEvent::ToolCallFinished {
@@ -2959,6 +2976,7 @@ impl CoreStore {
                 status,
                 output,
                 raw_output,
+                images,
             } => {
                 let output = match output {
                     Some(text) => {
@@ -2988,6 +3006,7 @@ impl CoreStore {
                     status,
                     output,
                     raw_output,
+                    images,
                 })
             }
             other => Ok(other),
@@ -3088,6 +3107,12 @@ impl CoreStore {
             }
         }
 
+        let became_limited =
+            match crate::usage_limit::project_turn_end(&mut tx, thread_id, &event).await {
+                Ok(limited) => limited,
+                Err(err) => return Err(err),
+            };
+
         if let Err(err) = tx.commit().await {
             return Err(db_err("commit append_durable_event tx", err));
         }
@@ -3103,6 +3128,9 @@ impl CoreStore {
         self.bus.publish_committed_thread_event(record.clone());
         if let DurableEvent::ThreadStatusChanged { .. } = event {
             self.bus.publish_global(event);
+        }
+        if became_limited {
+            self.after_usage_limit_recorded(thread_id).await;
         }
 
         Ok(record)
@@ -3216,6 +3244,7 @@ impl CoreStore {
         let mut found = false;
         let mut latest_output: Option<String> = None;
         let mut latest_raw_output: Option<serde_json::Value> = None;
+        let mut latest_images: Vec<kingscode_protocol::ToolOutputImageRef> = Vec::new();
 
         for row in &rows {
             let record = match row_to_event_record(row) {
@@ -3233,15 +3262,20 @@ impl CoreStore {
                     call_id: ev_call_id,
                     output,
                     raw_output,
+                    images,
                     ..
                 }
                 | DurableEvent::ToolCallFinished {
                     call_id: ev_call_id,
                     output,
                     raw_output,
+                    images,
                     ..
                 } if ev_call_id == call_id => {
                     found = true;
+                    if !images.is_empty() {
+                        latest_images = images;
+                    }
                     if output.as_ref().is_some_and(|text| !text.is_empty()) {
                         latest_output = output;
                         latest_raw_output = raw_output;
@@ -3260,6 +3294,7 @@ impl CoreStore {
                 output: None,
                 raw_output: None,
                 truncated: false,
+                images: Vec::new(),
             });
         }
 
@@ -3336,6 +3371,7 @@ impl CoreStore {
             output: resolved_output,
             raw_output: resolved_raw_output,
             truncated,
+            images: latest_images,
         })
     }
 

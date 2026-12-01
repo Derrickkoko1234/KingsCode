@@ -13,8 +13,8 @@ use kingscode_core::CoreStore;
 use kingscode_core::rules::{RuleVerdict, permission_subject, rule_candidate};
 use kingscode_protocol::{
     AgentConfigOption, AgentConfigValue, ApprovalDecision, ApprovalStatus, AttachmentRef,
-    DurableEvent, EphemeralDelta, InteractionMode, PlanEntry, ThreadStatus, TurnStatus,
-    UserInputAction, UserInputStatus,
+    DurableEvent, EphemeralDelta, InteractionMode, PlanEntry, ThreadStatus, TurnFailureClass,
+    TurnStatus, UserInputAction, UserInputStatus,
 };
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -26,10 +26,15 @@ use tokio_util::codec::{FramedRead, LinesCodec};
 use tracing::{debug, warn};
 use uuid::Uuid;
 
+use crate::mcp_access::{McpLease, McpSessionProvider, lease_for_acp};
 use crate::probe::{
     SessionConfig, parse_available_commands, parse_config_options, parse_session_config,
 };
 use crate::process::{capture_leader_start_time, escalate_and_reap, truncate_to_tail};
+use crate::tool_images::{
+    collect_acp_update_images, output_with_notes, store_tool_images, strip_image_data,
+};
+use crate::usage_limit::{acp_error_usage_limit, codex_reset_fallback_ms};
 use crate::{TurnCheckpointHook, record_post_checkpoint};
 
 const MAX_NDJSON_LINE_BYTES: usize = 16 * 1024 * 1024;
@@ -305,6 +310,8 @@ pub(crate) struct RunningProcess {
     pub(crate) stdin_tx: Option<mpsc::Sender<String>>,
     pub(crate) stdout_rx: mpsc::Receiver<Result<String, String>>,
     pub(crate) stderr_tail: Arc<Mutex<String>>,
+    /// Access to KingsCode's MCP server; revoked when the process is dropped.
+    pub(crate) mcp_lease: Option<McpLease>,
 }
 
 impl RunningProcess {
@@ -435,7 +442,8 @@ pub(crate) fn extract_chunk_text(update: &Value) -> Option<String> {
     None
 }
 
-fn extract_tool_output_text(update: &Value) -> Option<String> {
+/// Text of a tool call update: its text content, else `raw_output` pretty-printed.
+fn extract_tool_output_text(update: &Value, raw_output: Option<&Value>) -> Option<String> {
     let mut collected = String::new();
     if let Some(items) = update.get("content").and_then(Value::as_array) {
         for item in items {
@@ -451,9 +459,7 @@ fn extract_tool_output_text(update: &Value) -> Option<String> {
     if !collected.is_empty() {
         return Some(collected);
     }
-    update
-        .get("rawOutput")
-        .and_then(|v| serde_json::to_string_pretty(v).ok())
+    raw_output.and_then(|v| serde_json::to_string_pretty(v).ok())
 }
 
 fn pick_permission_options(params: &Value) -> (String, String) {
@@ -605,6 +611,7 @@ pub(crate) async fn spawn_acp_process(
         stdin_tx: Some(stdin_tx),
         stdout_rx,
         stderr_tail,
+        mcp_lease: None,
     })
 }
 
@@ -628,6 +635,7 @@ pub fn spawn_acp_session_actor(
     active_turns_hook: Option<Arc<dyn Fn(usize) + Send + Sync>>,
     turn_ended_hook: Option<TurnEndedHook>,
     checkpoint_hook: Option<Arc<dyn TurnCheckpointHook>>,
+    mcp_provider: Option<Arc<dyn McpSessionProvider>>,
 ) -> mpsc::Sender<SessionCommand> {
     let (cmd_tx, cmd_rx) = mpsc::channel::<SessionCommand>(64);
     tokio::spawn(async move {
@@ -638,10 +646,12 @@ pub fn spawn_acp_session_actor(
             active_turns_hook,
             turn_ended_hook,
             checkpoint_hook,
+            mcp_provider,
             process: None,
             acp_session_id: None,
             supports_load: false,
             supports_resume: false,
+            supports_mcp_http: false,
             supports_image_prompts: false,
             is_replaying_load: false,
             next_rpc_id: 0,
@@ -684,10 +694,14 @@ struct AcpActor {
     active_turns_hook: Option<Arc<dyn Fn(usize) + Send + Sync>>,
     turn_ended_hook: Option<TurnEndedHook>,
     checkpoint_hook: Option<Arc<dyn TurnCheckpointHook>>,
+    /// Gives each session a token for KingsCode's MCP server, when the agent can reach it.
+    mcp_provider: Option<Arc<dyn McpSessionProvider>>,
     process: Option<RunningProcess>,
     acp_session_id: Option<String>,
     supports_load: bool,
     supports_resume: bool,
+    /// The agent advertised `mcpCapabilities.http` in `initialize`.
+    supports_mcp_http: bool,
     supports_image_prompts: bool,
     is_replaying_load: bool,
     next_rpc_id: u64,
@@ -826,6 +840,19 @@ impl AcpActor {
     }
 
     async fn fail_active_turn(&mut self, message: String, auth_required: bool) {
+        self.fail_active_turn_with(message, auth_required, None, None)
+            .await;
+    }
+
+    /// Fails the active turn, recording the agent's `failure_class` (and, for a usage limit, when
+    /// it resets) when it said why.
+    async fn fail_active_turn_with(
+        &mut self,
+        message: String,
+        auth_required: bool,
+        failure_class: Option<TurnFailureClass>,
+        usage_limit_reset_at_ms: Option<i64>,
+    ) {
         self.queued_prompt = None;
         if let Some(mut turn) = self.active_turn.take() {
             self.flush_open_buffers(&mut turn).await;
@@ -860,6 +887,8 @@ impl AcpActor {
                         turn_id: turn.turn_id.clone(),
                         message,
                         auth_required,
+                        failure_class,
+                        usage_limit_reset_at_ms,
                         finished_at_ms,
                     },
                 )
@@ -1820,6 +1849,7 @@ impl AcpActor {
                     .filter(|id| !id.is_empty())
                     .map(str::to_string);
                 turn.tool_calls.insert(call_id.clone(), title.clone());
+                let started_call_id = call_id.clone();
                 let _ = self
                     .store
                     .append_durable_event(
@@ -1836,6 +1866,32 @@ impl AcpActor {
                         },
                     )
                     .await;
+                // The start event has no image field, so images sent with it follow as an update.
+                let stored = store_tool_images(
+                    &self.store,
+                    &self.config.thread_id,
+                    collect_acp_update_images(update),
+                )
+                .await;
+                if !stored.refs.is_empty() || !stored.notes.is_empty() {
+                    let _ = self
+                        .store
+                        .append_durable_event(
+                            &self.config.thread_id,
+                            Some(&turn.turn_id),
+                            DurableEvent::ToolCallUpdated {
+                                thread_id: self.config.thread_id.clone(),
+                                turn_id: turn.turn_id.clone(),
+                                call_id: started_call_id,
+                                status: "in_progress".to_string(),
+                                title: None,
+                                output: output_with_notes(None, &stored.notes),
+                                raw_output: None,
+                                images: stored.refs,
+                            },
+                        )
+                        .await;
+                }
             }
             "tool_call_update" => {
                 let call_id = match update.get("toolCallId").and_then(Value::as_str) {
@@ -1850,8 +1906,27 @@ impl AcpActor {
                     .get("title")
                     .and_then(Value::as_str)
                     .map(str::to_string);
-                let output = extract_tool_output_text(update);
-                let raw_output = update.get("rawOutput").cloned();
+                // Images go to blobs and out of the raw output; a result that is only an image
+                // has no text worth pretty-printing from its raw output.
+                let found = collect_acp_update_images(update);
+                let has_images = !found.is_empty();
+                let stored = store_tool_images(&self.store, &self.config.thread_id, found).await;
+                let mut raw_output = update.get("rawOutput").cloned();
+                if let Some(raw_output) = raw_output.as_mut() {
+                    strip_image_data(raw_output);
+                }
+                let output = output_with_notes(
+                    extract_tool_output_text(
+                        update,
+                        if has_images {
+                            None
+                        } else {
+                            raw_output.as_ref()
+                        },
+                    ),
+                    &stored.notes,
+                );
+                let images = stored.refs;
 
                 let durable =
                     if status == "completed" || status == "failed" || status == "cancelled" {
@@ -1862,6 +1937,7 @@ impl AcpActor {
                             status,
                             output,
                             raw_output,
+                            images,
                         }
                     } else {
                         DurableEvent::ToolCallUpdated {
@@ -1872,6 +1948,7 @@ impl AcpActor {
                             title,
                             output,
                             raw_output,
+                            images,
                         }
                     };
                 let _ = self
@@ -1957,17 +2034,44 @@ impl AcpActor {
         self.active_turn = Some(turn);
     }
 
+    /// The `mcpServers` list for `session/new|load|resume`: KingsCode's own server, only when
+    /// the agent advertised HTTP MCP support. The agent's own configured servers are untouched;
+    /// this list only adds ours. The lease goes on the process so the token ends with it.
+    async fn kingscode_mcp_servers(&mut self) -> Value {
+        let (Some(provider), true) = (self.mcp_provider.as_ref(), self.supports_mcp_http) else {
+            return json!([]);
+        };
+        let Some((lease, server)) = lease_for_acp(
+            provider,
+            &self.config.thread_id,
+            &self.config.provider_agent_id,
+        )
+        .await
+        else {
+            return json!([]);
+        };
+        match self.process.as_mut() {
+            Some(process) => {
+                process.mcp_lease = Some(lease);
+                json!([server])
+            }
+            // No process to hold the lease: dropping it revokes the token again.
+            None => json!([]),
+        }
+    }
+
     /// Resumes, loads or creates the ACP session once the agent is initialized (and
     /// authenticated, when its config asks for that).
     async fn open_session(&mut self) {
         let existing_sid = self.config.existing_session_id.clone();
         let cwd_str = self.config.cwd.to_string_lossy().into_owned();
+        let mcp_servers = self.kingscode_mcp_servers().await;
         if let Some(sid) = existing_sid {
             if self.supports_resume {
                 if let Err(err) = self
                     .send_request(
                         "session/resume",
-                        json!({ "sessionId": sid, "cwd": cwd_str, "mcpServers": [] }),
+                        json!({ "sessionId": sid, "cwd": cwd_str, "mcpServers": mcp_servers }),
                         OutgoingRpcKind::SessionResume { session_id: sid },
                     )
                     .await
@@ -1981,7 +2085,7 @@ impl AcpActor {
                 if let Err(err) = self
                     .send_request(
                         "session/load",
-                        json!({ "sessionId": sid, "cwd": cwd_str, "mcpServers": [] }),
+                        json!({ "sessionId": sid, "cwd": cwd_str, "mcpServers": mcp_servers }),
                         OutgoingRpcKind::SessionLoad { session_id: sid },
                     )
                     .await
@@ -1996,7 +2100,7 @@ impl AcpActor {
         if let Err(err) = self
             .send_request(
                 "session/new",
-                json!({ "cwd": cwd_str, "mcpServers": [] }),
+                json!({ "cwd": cwd_str, "mcpServers": mcp_servers }),
                 OutgoingRpcKind::SessionNew,
             )
             .await
@@ -2052,6 +2156,32 @@ impl AcpActor {
                 Some(m) => m.to_string(),
                 None => "ACP request failed".to_string(),
             };
+            // A turn the account's usage limit stopped: Codex's error carries no reset time, so
+            // its session files supply it.
+            if matches!(kind, OutgoingRpcKind::SessionPrompt { .. })
+                && let Some(limit) =
+                    acp_error_usage_limit(&message, error_obj.get("data"), now_epoch_ms())
+            {
+                let reset_at_ms = match limit.reset_at_ms {
+                    Some(reset_at_ms) => Some(reset_at_ms),
+                    None => {
+                        codex_reset_fallback_ms(
+                            &self.config.command,
+                            &self.config.env,
+                            now_epoch_ms(),
+                        )
+                        .await
+                    }
+                };
+                self.fail_active_turn_with(
+                    limit.message,
+                    false,
+                    Some(TurnFailureClass::UsageLimit),
+                    reset_at_ms,
+                )
+                .await;
+                return;
+            }
             // A rejected `authenticate` means the configured sign-in did not work either.
             let auth_required = code == -32000 || matches!(kind, OutgoingRpcKind::Authenticate);
             self.fail_active_turn(message, auth_required).await;
@@ -2079,6 +2209,10 @@ impl AcpActor {
                     .is_some();
                 self.supports_image_prompts = result
                     .pointer("/agentCapabilities/promptCapabilities/image")
+                    .and_then(Value::as_bool)
+                    == Some(true);
+                self.supports_mcp_http = result
+                    .pointer("/agentCapabilities/mcpCapabilities/http")
                     .and_then(Value::as_bool)
                     == Some(true);
 

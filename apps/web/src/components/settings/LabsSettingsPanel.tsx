@@ -54,7 +54,7 @@ export function LabsSettingsPanel() {
           </>
         ) : null}
         {KINGSCODE_SUPPORTS.promptSuggestions ? <PromptSuggestionsRow /> : null}
-        {KINGSCODE_SUPPORTS.preview ? <SimlockHostsRow /> : null}
+        {KINGSCODE_SUPPORTS.devices ? <SimlockHostsRow /> : null}
         {KINGSCODE_SUPPORTS.worktrees ? <FastWorktreeCheckoutRow /> : null}
         <AgentFeedbackRow />
       </SettingsSection>

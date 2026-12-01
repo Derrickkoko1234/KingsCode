@@ -30,6 +30,7 @@ use crate::claude::{
 };
 use crate::install::{InstallEffects, InstallManager};
 use crate::login::{LoginLaunch, LoginManager};
+use crate::mcp_access::McpSessionProvider;
 use crate::probe::{
     ProbeCache, logout_until_cancelled, probe_until_cancelled, prompt_once_until_cancelled,
 };
@@ -96,6 +97,8 @@ pub struct AgentManager {
     pending_steers: Mutex<HashMap<String, String>>,
     /// Snapshots the workspace before and after each turn; set once by the daemon.
     checkpoint_hook: OnceLock<Arc<dyn TurnCheckpointHook>>,
+    /// Gives each session a token for KingsCode's own MCP server; set once by the daemon.
+    mcp_provider: OnceLock<Arc<dyn McpSessionProvider>>,
     /// Threads with a rollback in progress; no turn may start on them meanwhile.
     rolling_back_threads: Arc<Mutex<HashSet<String>>>,
 }
@@ -166,6 +169,7 @@ impl AgentManager {
             turn_ended_tx,
             pending_steers: Mutex::new(HashMap::new()),
             checkpoint_hook: OnceLock::new(),
+            mcp_provider: OnceLock::new(),
             rolling_back_threads: Arc::new(Mutex::new(HashSet::new())),
         });
         // Runs apart from the actors so a finished turn can start the next one without an
@@ -189,6 +193,14 @@ impl AgentManager {
             warn!("checkpoint hook already set; keeping the first one");
         }
         self
+    }
+
+    /// Installs the provider that gives every Claude Code and ACP session the KingsCode MCP
+    /// server. Only the first provider set is kept; sessions started earlier run without it.
+    pub fn set_mcp_provider(&self, provider: Arc<dyn McpSessionProvider>) {
+        if self.mcp_provider.set(provider).is_err() {
+            warn!("MCP provider already set; keeping the first one");
+        }
     }
 
     /// Registers an explicit command/args override for a `provider_agent_id` (useful for
@@ -1032,6 +1044,7 @@ impl AgentManager {
                         self.active_turns_hook.clone(),
                         Some(turn_ended_hook),
                         checkpoint_hook,
+                        self.mcp_provider.get().cloned(),
                     );
                 SessionHandle {
                     tx,
@@ -1053,6 +1066,7 @@ impl AgentManager {
                     self.active_turns_hook.clone(),
                     Some(turn_ended_hook),
                     checkpoint_hook,
+                    self.mcp_provider.get().cloned(),
                 );
                 SessionHandle {
                     tx,

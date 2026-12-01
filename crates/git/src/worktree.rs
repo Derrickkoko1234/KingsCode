@@ -95,6 +95,21 @@ impl SetupScriptRunner {
         self.snapshots.lock().get(thread_id).cloned()
     }
 
+    /// Returns `(thread_id, pgid)` for every currently running setup script process group.
+    pub fn active_process_groups(&self) -> Vec<(String, u32)> {
+        let guard = self.active.lock();
+        let mut groups = Vec::with_capacity(guard.len());
+        for (thread_id, handle) in guard.iter() {
+            if let Some(pgid) = *handle.pgid.lock()
+                && let Ok(pgid_u32) = u32::try_from(pgid)
+                && pgid_u32 > 0
+            {
+                groups.push((thread_id.clone(), pgid_u32));
+            }
+        }
+        groups
+    }
+
     fn publish(&self, snap: SetupSnapshotUpdate) {
         self.snapshots
             .lock()

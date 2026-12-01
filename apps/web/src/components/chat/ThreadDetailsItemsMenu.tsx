@@ -18,9 +18,8 @@ import {
 /** Items whose card section KingsCode never shows, so they are not offered as choices. */
 export function isThreadDetailsItemOffered(id: ThreadDetailsItemId): boolean {
   switch (id) {
-    // No running dev servers are reported to the card.
     case "servers":
-      return false;
+      return KINGSCODE_SUPPORTS.preview;
     case "sideChats":
       return KINGSCODE_SUPPORTS.sideChats;
     case "branch":

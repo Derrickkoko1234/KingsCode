@@ -2556,6 +2556,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "futures-util",
+ "jiff 0.2.46",
  "kingscode-core",
  "kingscode-env",
  "kingscode-protocol",

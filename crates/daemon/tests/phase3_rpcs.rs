@@ -786,6 +786,7 @@ async fn thread_tool_output_resolves_spilled_blobs_and_context_usage_updates_tur
                     status: "completed".to_string(),
                     output: Some(big_output.clone()),
                     raw_output: None,
+                    images: Vec::new(),
                 },
             )
             .await,
@@ -824,6 +825,7 @@ async fn thread_tool_output_resolves_spilled_blobs_and_context_usage_updates_tur
                     status: "completed".to_string(),
                     output: None,
                     raw_output: Some(json!({ "payload": big_raw_payload })),
+                    images: Vec::new(),
                 },
             )
             .await,
@@ -921,4 +923,82 @@ async fn install_latest_and_agent_env_settings_rpcs() {
         Err((code, _)) => assert_eq!(code, "invalid_params"),
         Ok(saved) => panic!("expected invalid_params, got {saved}"),
     }
+}
+
+/// A screenshot returned by a tool reaches the client through `thread.tool_output` as blob
+/// references, mints an authenticated asset URL, forks with the thread and goes with it.
+#[tokio::test]
+async fn tool_output_images_resolve_through_rpcs_fork_and_delete_with_the_thread() {
+    let (_data_dir, proj_dir, handle) = start_daemon().await;
+    let mut ws = connect(&handle).await;
+    let (_project_id, thread_id) = create_claude_thread(&mut ws, proj_dir.path()).await;
+    send_and_wait(&mut ws, &handle, &thread_id, "trigger_tool_images").await;
+
+    let output = call_ok(
+        &mut ws,
+        "thread.tool_output",
+        json!({ "threadId": thread_id, "callId": "toolu_img_1" }),
+    )
+    .await;
+    assert_eq!(output.get("found"), Some(&json!(true)));
+    let images = some_or_panic(output.get("images").and_then(Value::as_array), "images");
+    assert_eq!(images.len(), 2);
+    let blob_id = some_or_panic(
+        images
+            .first()
+            .and_then(|image| image.get("blobId"))
+            .and_then(Value::as_str),
+        "first image blob id",
+    )
+    .to_string();
+    assert_eq!(
+        images.first().and_then(|image| image.get("mimeType")),
+        Some(&json!("image/png"))
+    );
+
+    // The blob id mints an asset URL served inline by the daemon's asset route.
+    let asset = call_ok(
+        &mut ws,
+        "attachment.create_asset_url",
+        json!({ "attachmentId": blob_id, "disposition": "inline" }),
+    )
+    .await;
+    let relative_url = some_or_panic(
+        asset.get("relativeUrl").and_then(Value::as_str),
+        "relativeUrl",
+    );
+    assert!(relative_url.starts_with("/api/assets/"), "{relative_url}");
+
+    // A fork copies the image into its own blob.
+    let forked = call_ok(
+        &mut ws,
+        "thread.fork",
+        json!({ "sourceThreadId": thread_id }),
+    )
+    .await;
+    let fork_id = some_or_panic(
+        forked.pointer("/thread/id").and_then(Value::as_str),
+        "fork thread id",
+    )
+    .to_string();
+    let fork_output = call_ok(
+        &mut ws,
+        "thread.tool_output",
+        json!({ "threadId": fork_id, "callId": "toolu_img_1" }),
+    )
+    .await;
+    let fork_blob_id = some_or_panic(
+        fork_output
+            .pointer("/images/0/blobId")
+            .and_then(Value::as_str),
+        "fork image blob id",
+    )
+    .to_string();
+    assert_ne!(fork_blob_id, blob_id);
+
+    // Deleting the source thread removes its images and leaves the fork's.
+    call_ok(&mut ws, "thread.delete", json!({ "threadId": thread_id })).await;
+    assert!(handle.state().store.get_blob(&blob_id).await.is_err());
+    assert!(handle.state().store.get_blob(&fork_blob_id).await.is_ok());
+    handle.shutdown().await;
 }

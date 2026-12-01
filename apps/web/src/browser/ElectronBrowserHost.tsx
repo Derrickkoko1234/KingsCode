@@ -12,6 +12,7 @@ import { type ComponentProps, useState } from "react";
 
 import { primaryEnvironmentIdAtom } from "~/state/primaryEnvironment";
 
+import { isTauriRuntime } from "~/bridge/tauriNative";
 import { isElectron } from "~/env";
 import { useClientSettingsHydrated } from "~/hooks/useSettings";
 import { useDesktopHostedPreviewSessions } from "~/components/preview/usePreviewSession";
@@ -32,6 +33,7 @@ import { HostedBrowserWebview } from "./HostedBrowserWebview";
 import { openUrlInPreview } from "./openFileInPreview";
 import { rendersServerTabNatively } from "./previewRuntime";
 import { previewRuntimeTabId } from "./previewRuntimeTabId";
+import { TauriBrowserWebview } from "./TauriBrowserWebview";
 
 /** Every session this window renders as a hosted webview, in a fixed (non-display) order. */
 function hostedBrowserSessions(
@@ -115,7 +117,7 @@ export function startElectronBrowserHost(): () => void {
   const preview = window.desktopBridge?.preview;
   if (!preview) return () => {};
   const disposers = [
-    startAnnotationThemeSync(preview),
+    ...(isTauriRuntime() ? [] : [startAnnotationThemeSync(preview)]),
     preview.onPointerEvent((event) => {
       useBrowserPointerStore.getState().apply(event);
     }),
@@ -175,7 +177,12 @@ function AuthorizedBrowserWebview(props: ComponentProps<typeof HostedBrowserWebv
     AuthPreviewOperateScope,
   );
   const profileId = useTabProfileId(props.profileId);
-  return canOperatePreview ? <HostedBrowserWebview {...props} profileId={profileId} /> : null;
+  if (!canOperatePreview) return null;
+  return isTauriRuntime() ? (
+    <TauriBrowserWebview {...props} profileId={profileId} />
+  ) : (
+    <HostedBrowserWebview {...props} profileId={profileId} />
+  );
 }
 
 // Latch after hydration: Electron fixes the partition when the guest attaches.

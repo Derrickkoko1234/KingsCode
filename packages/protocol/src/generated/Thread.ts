@@ -6,6 +6,7 @@ import type { RuntimeMode } from "./RuntimeMode";
 import type { ThreadLinks } from "./ThreadLinks";
 import type { ThreadOrganization } from "./ThreadOrganization";
 import type { ThreadStatus } from "./ThreadStatus";
+import type { ThreadUsageLimit } from "./ThreadUsageLimit";
 import type { TurnStatus } from "./TurnStatus";
 import type { WorkspaceMode } from "./WorkspaceMode";
 
@@ -45,4 +46,9 @@ organization?: ThreadOrganization,
  * Pull requests and issues linked to the thread; `None` until one is linked.
  * Boxed for the same reason as `organization`.
  */
-links?: ThreadLinks, };
+links?: ThreadLinks, 
+/**
+ * Set while the thread's latest turn is stopped by an agent usage limit; cleared when a
+ * new turn starts. Boxed for the same reason as `organization`.
+ */
+usageLimit?: ThreadUsageLimit, };

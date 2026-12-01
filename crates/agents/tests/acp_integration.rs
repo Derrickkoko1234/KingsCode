@@ -2067,3 +2067,80 @@ async fn force_stop_kills_a_hung_agent_and_interrupts_its_turn() {
     assert_eq!(stopped.status, ThreadStatus::Idle);
     manager.shutdown_all().await;
 }
+
+/// An ACP tool call's image content becomes thread blobs referenced from the finished call; the
+/// base64 is stripped from the raw output and the SVG is refused with a note in the output.
+#[tokio::test]
+async fn acp_tool_call_images_are_stored_as_blobs_and_stripped_from_raw_output() {
+    use base64::Engine;
+
+    let (_data_dir, proj_dir, store, manager) = setup_manager().await;
+    let thread_id = create_thread_in(&store, &proj_dir).await;
+    let mut sub = ok_or_panic(store.subscribe_thread(&thread_id, 0).await, "subscribe");
+    ok_or_panic(
+        manager
+            .send_turn(
+                &thread_id,
+                "trigger_tool_images".to_string(),
+                Vec::new(),
+                None,
+                Vec::new(),
+                None,
+                None,
+                None,
+            )
+            .await,
+        "send_turn",
+    );
+    wait_for_event(&mut sub.live_rx, |ev| {
+        matches!(ev, DurableEvent::TurnCompleted { .. })
+    })
+    .await;
+
+    let replay = ok_or_panic(store.subscribe_thread(&thread_id, 0).await, "replay");
+    let png = ok_or_panic(
+        base64::engine::general_purpose::STANDARD.decode(kingscode_test_fixtures::TINY_PNG_BASE64),
+        "decode fixture png",
+    );
+    let Some((output, raw_output, images)) =
+        replay
+            .initial
+            .events
+            .iter()
+            .find_map(|rec| match &rec.event {
+                DurableEvent::ToolCallFinished {
+                    call_id,
+                    output,
+                    raw_output,
+                    images,
+                    ..
+                } if call_id == "call-img-1" => {
+                    Some((output.clone(), raw_output.clone(), images.clone()))
+                }
+                _ => None,
+            })
+    else {
+        panic!("no finished screenshot call: {:#?}", replay.initial.events);
+    };
+    assert_eq!(images.len(), 1);
+    assert_eq!(
+        output.as_deref(),
+        Some("Took a screenshot\n[image skipped: image/svg+xml is not a supported image type]")
+    );
+    assert_eq!(
+        raw_output,
+        Some(serde_json::json!({
+            "content": [{ "type": "image", "mimeType": "image/png", "dataOmitted": true }]
+        }))
+    );
+    for image in &images {
+        assert_eq!(image.mime_type, "image/png");
+        let (record, bytes) = ok_or_panic(store.read_blob_bytes(&image.blob_id).await, "blob");
+        assert_eq!(record.thread_id.as_deref(), Some(thread_id.as_str()));
+        assert_eq!(bytes, png);
+    }
+    let stored_events = ok_or_panic(serde_json::to_string(&replay.initial.events), "to json");
+    assert!(!stored_events.contains(kingscode_test_fixtures::TINY_PNG_BASE64));
+
+    manager.shutdown_all().await;
+}

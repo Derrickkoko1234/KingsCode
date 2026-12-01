@@ -88,6 +88,7 @@ import {
   WorkflowIcon,
 } from "lucide-react";
 import { openThreadFind } from "./chat/threadFindStore";
+import { isTauriRuntime } from "../bridge/tauriNative";
 import { dispatchPreviewAction } from "./preview/previewActionBus";
 import { previewBridge } from "./preview/previewBridge";
 import {
@@ -1463,7 +1464,7 @@ function OpenCommandPaletteDialog(props: {
     });
   }
 
-  if (activeThreadPreviewOpen && previewBridge) {
+  if (activeThreadPreviewOpen && previewBridge && !isTauriRuntime()) {
     actionItems.push({
       kind: "action",
       value: "find-in-browser-page",

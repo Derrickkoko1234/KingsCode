@@ -5,7 +5,9 @@
 
 use std::collections::HashMap;
 
-use kingscode_protocol::{DurableEvent, Thread, ThreadCreateParams, Turn, TurnStatus};
+use kingscode_protocol::{
+    DurableEvent, Thread, ThreadCreateParams, ToolOutputImageRef, Turn, TurnStatus,
+};
 use uuid::Uuid;
 
 use crate::CoreError;
@@ -360,6 +362,7 @@ impl CoreStore {
                 title,
                 output,
                 raw_output,
+                images,
             } => DurableEvent::ToolCallUpdated {
                 thread_id,
                 turn_id,
@@ -370,6 +373,7 @@ impl CoreStore {
                 raw_output: self
                     .copy_optional_json_blob(raw_output, target_thread_id)
                     .await,
+                images: self.copy_image_blobs(images, target_thread_id).await,
             },
             DurableEvent::ToolCallFinished {
                 thread_id,
@@ -378,6 +382,7 @@ impl CoreStore {
                 status,
                 output,
                 raw_output,
+                images,
             } => DurableEvent::ToolCallFinished {
                 thread_id,
                 turn_id,
@@ -387,6 +392,7 @@ impl CoreStore {
                 raw_output: self
                     .copy_optional_json_blob(raw_output, target_thread_id)
                     .await,
+                images: self.copy_image_blobs(images, target_thread_id).await,
             },
             other => other,
         }
@@ -409,6 +415,20 @@ impl CoreStore {
             Ok(copy) => Some(copy.id),
             Err(_) => None,
         }
+    }
+
+    /// Copies a tool call's image blobs; an image that cannot be copied keeps its old reference.
+    async fn copy_image_blobs(
+        &self,
+        mut images: Vec<ToolOutputImageRef>,
+        target_thread_id: &str,
+    ) -> Vec<ToolOutputImageRef> {
+        for image in &mut images {
+            if let Some(new_id) = self.copy_blob(&image.blob_id, target_thread_id).await {
+                image.blob_id = new_id;
+            }
+        }
+        images
     }
 
     async fn copy_text_blob(&self, text: Option<String>, target_thread_id: &str) -> Option<String> {
@@ -558,6 +578,7 @@ fn retarget_event(event: DurableEvent, thread_id: &str, turn_id: &str) -> Option
             title,
             output,
             raw_output,
+            images,
             ..
         } => Some(DurableEvent::ToolCallUpdated {
             thread_id,
@@ -567,12 +588,14 @@ fn retarget_event(event: DurableEvent, thread_id: &str, turn_id: &str) -> Option
             title,
             output,
             raw_output,
+            images,
         }),
         DurableEvent::ToolCallFinished {
             call_id,
             status,
             output,
             raw_output,
+            images,
             ..
         } => Some(DurableEvent::ToolCallFinished {
             thread_id,
@@ -581,6 +604,7 @@ fn retarget_event(event: DurableEvent, thread_id: &str, turn_id: &str) -> Option
             status,
             output,
             raw_output,
+            images,
         }),
         DurableEvent::PlanUpdated { entries, .. } => Some(DurableEvent::PlanUpdated {
             thread_id,
@@ -635,6 +659,9 @@ fn retarget_event(event: DurableEvent, thread_id: &str, turn_id: &str) -> Option
             turn_id,
             message,
             auth_required,
+            // A fork is not limited itself, so its copy of the failure is an ordinary error.
+            failure_class: None,
+            usage_limit_reset_at_ms: None,
             finished_at_ms,
         }),
         _ => None,

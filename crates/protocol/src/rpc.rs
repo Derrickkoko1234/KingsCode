@@ -308,6 +308,31 @@ pub struct ThreadOrganizeResult {
     pub thread: Thread,
 }
 
+/// `thread.limit_recovery`: what to do about a thread stopped by a usage limit. Rejected as
+/// stale when `turn_id` or `reset_at_ms` no longer matches the thread's current limit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadLimitRecoveryParams {
+    pub thread_id: String,
+    pub turn_id: String,
+    #[ts(type = "number")]
+    pub reset_at_ms: i64,
+    /// Resume the thread when the limit resets (or now, once it has).
+    #[serde(default)]
+    #[ts(optional)]
+    pub auto_resume: Option<bool>,
+    /// Snooze the thread until the limit resets (`false` wakes it).
+    #[serde(default)]
+    #[ts(optional)]
+    pub snooze: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadLimitRecoveryResult {
+    pub thread: Thread,
+}
+
 /// `thread.fork`: a new thread with a copy of the source's conversation up to a turn.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -632,6 +657,10 @@ pub struct ThreadToolOutputResult {
     #[ts(type = "unknown | null")]
     pub raw_output: Option<serde_json::Value>,
     pub truncated: bool,
+    /// The images the call returned (from its latest event that carried any), in display order.
+    #[serde(default)]
+    #[ts(optional, as = "Option<Vec<crate::domain::ToolOutputImageRef>>")]
+    pub images: Vec<crate::domain::ToolOutputImageRef>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -2694,4 +2723,41 @@ pub struct AgentRegistryAgent {
 #[serde(rename_all = "camelCase")]
 pub struct AgentRegistrySearchResult {
     pub agents: Vec<AgentRegistryAgent>,
+}
+
+/// Terminal attribution for a listening local dev server (`local_servers.subscribe`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalServerTerminalAttribution {
+    pub thread_id: String,
+    pub terminal_id: String,
+}
+
+/// Agent attribution for a listening local dev server (`local_servers.subscribe`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalServerAgentAttribution {
+    pub thread_id: String,
+}
+
+/// A local TCP server started by a KingsCode thread's terminal, project action, or agent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscoveredLocalServerInfo {
+    pub host: String,
+    pub port: u16,
+    pub url: String,
+    pub process_name: Option<String>,
+    pub pid: Option<u32>,
+    pub terminal: Option<LocalServerTerminalAttribution>,
+    pub agent: Option<LocalServerAgentAttribution>,
+}
+
+/// Snapshot and topic payload for `local_servers.subscribe`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalServersListResult {
+    pub servers: Vec<DiscoveredLocalServerInfo>,
+    #[ts(type = "number")]
+    pub scanned_at_ms: i64,
 }

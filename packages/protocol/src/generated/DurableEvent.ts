@@ -11,6 +11,8 @@ import type { Project } from "./Project";
 import type { QueuedMessage } from "./QueuedMessage";
 import type { Thread } from "./Thread";
 import type { ThreadStatus } from "./ThreadStatus";
+import type { ToolOutputImageRef } from "./ToolOutputImageRef";
+import type { TurnFailureClass } from "./TurnFailureClass";
 import type { UserInputStatus } from "./UserInputStatus";
 
 /**
@@ -29,11 +31,28 @@ context_json?: JsonValue | null, } | { "kind": "message_completed", thread_id: s
  * The tool call (a Claude Task/Agent call) whose subagent made this call; `None` for
  * the main agent's own calls.
  */
-parent_call_id?: string | null, } | { "kind": "tool_call_updated", thread_id: string, turn_id: string, call_id: string, status: string, title: string | null, output: string | null, raw_output: JsonValue | null, } | { "kind": "tool_call_finished", thread_id: string, turn_id: string, call_id: string, status: string, output: string | null, raw_output: JsonValue | null, } | { "kind": "permission_requested", thread_id: string, turn_id: string | null, approval_id: string, tool_name: string, summary: string, payload: JsonValue, 
+parent_call_id?: string | null, } | { "kind": "tool_call_updated", thread_id: string, turn_id: string, call_id: string, status: string, title: string | null, output: string | null, raw_output: JsonValue | null, 
+/**
+ * Images the tool returned, in display order; replaces any earlier list for the call.
+ */
+images?: Array<ToolOutputImageRef>, } | { "kind": "tool_call_finished", thread_id: string, turn_id: string, call_id: string, status: string, output: string | null, raw_output: JsonValue | null, 
+/**
+ * Images the tool returned, in display order; replaces any earlier list for the call.
+ */
+images?: Array<ToolOutputImageRef>, } | { "kind": "permission_requested", thread_id: string, turn_id: string | null, approval_id: string, tool_name: string, summary: string, payload: JsonValue, 
 /**
  * Missing in events stored before approval rules existed.
  */
-rule_candidate: ApprovalRuleCandidate | null, } | { "kind": "permission_resolved", thread_id: string, turn_id: string | null, approval_id: string, status: ApprovalStatus, decision: ApprovalDecision | null, } | { "kind": "user_input_requested", thread_id: string, turn_id: string | null, request_id: string, message: string, requested_schema: JsonValue, } | { "kind": "user_input_resolved", thread_id: string, turn_id: string | null, request_id: string, status: UserInputStatus, content: JsonValue | null, } | { "kind": "queue_updated", thread_id: string, queued: Array<QueuedMessage>, } | { "kind": "plan_updated", thread_id: string, turn_id: string, entries: Array<PlanEntry>, } | { "kind": "proposed_plan", thread_id: string, turn_id: string, plan_id: string, markdown: string, } | { "kind": "mode_changed", thread_id: string, mode_id: string, } | { "kind": "available_commands_updated", thread_id: string, commands: Array<AgentSlashCommand>, } | { "kind": "context_usage", thread_id: string, turn_id: string, used: number, size: number, cost_usd: number | null, } | { "kind": "turn_completed", thread_id: string, turn_id: string, stop_reason: string, finished_at_ms: number, } | { "kind": "turn_interrupted", thread_id: string, turn_id: string, reason: string, finished_at_ms: number, } | { "kind": "turn_failed", thread_id: string, turn_id: string, message: string, auth_required: boolean, finished_at_ms: number, } | { "kind": "session_exited", thread_id: string, code: number | null, stderr_tail: string, } | { "kind": "thread_status_changed", thread_id: string, status: ThreadStatus, message: string | null, } | { "kind": "project_updated", project: Project, } | { "kind": "project_removed", project_id: string, } | { "kind": "thread_updated", thread: Thread, } | { "kind": "thread_deleted", thread_id: string, } | { "kind": "checkpoint_captured", thread_id: string, turn_id: string, 
+rule_candidate: ApprovalRuleCandidate | null, } | { "kind": "permission_resolved", thread_id: string, turn_id: string | null, approval_id: string, status: ApprovalStatus, decision: ApprovalDecision | null, } | { "kind": "user_input_requested", thread_id: string, turn_id: string | null, request_id: string, message: string, requested_schema: JsonValue, } | { "kind": "user_input_resolved", thread_id: string, turn_id: string | null, request_id: string, status: UserInputStatus, content: JsonValue | null, } | { "kind": "queue_updated", thread_id: string, queued: Array<QueuedMessage>, } | { "kind": "plan_updated", thread_id: string, turn_id: string, entries: Array<PlanEntry>, } | { "kind": "proposed_plan", thread_id: string, turn_id: string, plan_id: string, markdown: string, } | { "kind": "mode_changed", thread_id: string, mode_id: string, } | { "kind": "available_commands_updated", thread_id: string, commands: Array<AgentSlashCommand>, } | { "kind": "context_usage", thread_id: string, turn_id: string, used: number, size: number, cost_usd: number | null, } | { "kind": "turn_completed", thread_id: string, turn_id: string, stop_reason: string, finished_at_ms: number, } | { "kind": "turn_interrupted", thread_id: string, turn_id: string, reason: string, finished_at_ms: number, } | { "kind": "turn_failed", thread_id: string, turn_id: string, message: string, auth_required: boolean, 
+/**
+ * Why the turn failed when the agent said so; `None` for an ordinary error. Missing in
+ * events stored before failure classes existed.
+ */
+failure_class?: TurnFailureClass | null, 
+/**
+ * When a `usage_limit` failure's limit resets, if known (epoch ms).
+ */
+usage_limit_reset_at_ms?: number, finished_at_ms: number, } | { "kind": "session_exited", thread_id: string, code: number | null, stderr_tail: string, } | { "kind": "thread_status_changed", thread_id: string, status: ThreadStatus, message: string | null, } | { "kind": "project_updated", project: Project, } | { "kind": "project_removed", project_id: string, } | { "kind": "thread_updated", thread: Thread, } | { "kind": "thread_deleted", thread_id: string, } | { "kind": "checkpoint_captured", thread_id: string, turn_id: string, 
 /**
  * `pre` or `post`.
  */

@@ -1,8 +1,8 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Minimal KingsCode main window capabilities",
-  "windows": ["main"],
+  "description": "Minimal KingsCode main webview capabilities (preview child webviews get none)",
+  "webviews": ["main"],
   "permissions": [
     "core:default",
     "core:window:allow-start-dragging",

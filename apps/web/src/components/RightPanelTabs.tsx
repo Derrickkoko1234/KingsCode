@@ -116,6 +116,7 @@ import { PullRequestGlyph } from "~/components/pullRequest/pullRequestIcons";
 import { observeResize } from "~/lib/observeResize";
 import { surfaceShortcutKey } from "~/lib/surfaceShortcutKey";
 import { SharedTooltipTrigger } from "~/components/ui/shared-tooltip";
+import { isTauriRuntime } from "~/bridge/tauriNative";
 import { KINGSCODE_SUPPORTS } from "~/kingsCodeFeatures";
 
 export interface RightPanelTabsProps {
@@ -334,8 +335,9 @@ function SurfaceMenuItem(props: {
 function isSurfaceSupported(action: { readonly label: string }): boolean {
   switch (action.label) {
     case "Browser":
-    case "Device":
       return KINGSCODE_SUPPORTS.preview;
+    case "Device":
+      return KINGSCODE_SUPPORTS.devices;
     case "Diff":
       return KINGSCODE_SUPPORTS.git;
     case "Pull request":
@@ -1319,16 +1321,18 @@ export function RightPanelTabs(props: RightPanelTabsProps) {
         label: gt("Duplicate"),
         disabled: !props.browserAvailable || !menuPreviewTabId || !props.onDuplicateBrowser,
       });
-      items.push({
-        id: "toggle-mute",
-        ...tabMuteMenuItem(
-          {
-            overlay: menuOverlay,
-            canResolveRuntimeTabId: props.previewRuntimeTabId !== undefined,
-          },
-          messages,
-        ),
-      });
+      if (!isTauriRuntime()) {
+        items.push({
+          id: "toggle-mute",
+          ...tabMuteMenuItem(
+            {
+              overlay: menuOverlay,
+              canResolveRuntimeTabId: props.previewRuntimeTabId !== undefined,
+            },
+            messages,
+          ),
+        });
+      }
     }
     items.push(
       { id: "close", label: gt("Close") },

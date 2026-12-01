@@ -17,6 +17,7 @@ describe("KingsCode feature gating", () => {
       "/settings/keybindings",
       "/settings/providers",
       "/settings/threads",
+      "/settings/browser",
       "/settings/projects",
       "/settings/source-control",
       "/settings/worktrees",
@@ -102,20 +103,59 @@ describe("KingsCode feature gating", () => {
   });
 
   it("keeps settings rows that the daemon cannot back out of search", () => {
-    const hiddenIds = ["html-preview-width", "privacy-policy"];
+    const hiddenIds = [
+      "html-preview-width",
+      "privacy-policy",
+      "simlock-hosts",
+      "agent-browser-access",
+      "browser-recording-frame-rate",
+      "browser-auto-show-floating-preview",
+    ];
     const foundIds = [
       "auto-settle inactive",
       "days before auto-settle",
       "html preview width",
       "privacy policy",
+      "simlock",
+      "agent browser access",
+      "recording frame rate",
+      "floating preview",
     ].flatMap((query) => searchSettings(query));
     const ids = foundIds.map((item) => item.id);
 
     expect(ids.filter((id) => hiddenIds.includes(id))).toEqual([]);
     expect(KINGSCODE_SUPPORTS.projectRepositories).toBe(true);
-    expect(isKeybindingCommandOffered("preview.toggle")).toBe(false);
+    expect(KINGSCODE_SUPPORTS.preview).toBe(true);
+    expect(KINGSCODE_SUPPORTS.devices).toBe(false);
+    expect(searchSettings("browser profiles").some((item) => item.id === "browser-profiles")).toBe(
+      true,
+    );
+    expect(searchSettings("open links in").some((item) => item.id === "browser-link-target")).toBe(
+      true,
+    );
+    expect(isKeybindingCommandOffered("preview.toggle")).toBe(true);
+    expect(isKeybindingCommandOffered("preview.find")).toBe(false);
     expect(isKeybindingCommandOffered("composer.dictation")).toBe(false);
     expect(isKeybindingCommandOffered("thread.steerQueuedMessage")).toBe(true);
+  });
+
+  it("offers resuming and snoozing limited threads while keeping the usage limit hubs hidden", () => {
+    expect(KINGSCODE_SUPPORTS.usageLimitRecovery).toBe(true);
+    expect(KINGSCODE_SUPPORTS.usageLimitExtras).toBe(false);
+    for (const [query, id] of [
+      ["resume after usage limits", "auto-resume-limited-threads"],
+      ["snooze until limits reset", "snooze-limited-threads"],
+    ] as const) {
+      expect(searchSettings(query).some((item) => item.id === id)).toBe(true);
+    }
+    expect(searchSettings("usage providers").some((item) => item.id === "usage-providers")).toBe(
+      false,
+    );
+  });
+
+  it("shows secret request cards from agent tools without the other native agent extras", () => {
+    expect(KINGSCODE_SUPPORTS.agentSecretRequests).toBe(true);
+    expect(KINGSCODE_SUPPORTS.nativeAgentExtras).toBe(false);
   });
 
   it("enables the welcome setup page and keeps its About settings search entry", () => {

@@ -106,13 +106,15 @@ function tool(
   return { displayName, labels, icon, summaryAction };
 }
 
-// Codex registers "t3-code-direct" for T3 tools kept out of Code Mode.
+// Codex registers "t3-code-direct" for T3 tools kept out of Code Mode. "kingscode" is the MCP
+// server KingsCode's daemon gives every agent session; its tools reuse these presentations.
 const T3_MCP_SERVER_ALIASES = new Set([
   "t3-code",
   "t3_code",
   "t3code",
   "t3-code-direct",
   "t3_code_direct",
+  "kingscode",
 ]);
 
 const T3_MCP_TOOLS: Readonly<Record<string, T3McpToolDefinition>> = {
@@ -228,6 +230,15 @@ const T3_MCP_TOOLS: Readonly<Record<string, T3McpToolDefinition>> = {
   request_secret: tool(["Ask for", "Asking for", "Asked for", "a secret"], "secret-request"),
   create_threads: tool(["Create", "Creating", "Created", "KingsCode threads"], "thread-create"),
   t3_thread_start: tool(["Start", "Starting", "Started", "a KingsCode thread"], "thread-create"),
+  // KingsCode's own thread tools (the `kingscode` MCP server) share the thread presentations.
+  thread_list: tool(["List", "Listing", "Listed", "KingsCode threads"], "thread-list"),
+  thread_read: tool(["Read", "Reading", "Read", "a KingsCode thread"], "thread-read"),
+  thread_launch: tool(["Launch", "Launching", "Launched", "a project thread"], "thread-create"),
+  thread_send: tool(["Send", "Sending", "Sent", "to a KingsCode thread"], "thread-send"),
+  thread_interrupt: tool(
+    ["Interrupt", "Interrupting", "Requested an interrupt of", "a KingsCode thread"],
+    "thread-interrupt",
+  ),
   t3_thread_list: tool(["List", "Listing", "Listed", "KingsCode threads"], "thread-list"),
   t3_thread_read: tool(["Read", "Reading", "Read", "a KingsCode thread"], "thread-read"),
   t3_thread_send: tool(["Send", "Sending", "Sent", "to a KingsCode thread"], "thread-send"),
@@ -482,7 +493,7 @@ function parseT3McpToolName(value: string): string | null {
   }
 
   const namespaceMatch =
-    /^(?<server>t3[-_]code[-_]direct|t3-code|t3_code|t3code)(?:[.:/]|\s*·\s*)(?<tool>.+)$/i.exec(
+    /^(?<server>t3[-_]code[-_]direct|t3-code|t3_code|t3code|kingscode)(?:[.:/]|\s*·\s*)(?<tool>.+)$/i.exec(
       label,
     );
   if (namespaceMatch?.groups) {

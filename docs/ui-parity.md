@@ -6,9 +6,9 @@ KingsCode runs the T3 Code web UI against its own Rust daemon. `apps/web/src/cli
 
 | Status | Meaning | Count |
 | --- | --- | --- |
-| **wired** | The adapter does the work, through the daemon or Tauri. It may cover only part of what T3's server does. | 84 |
-| **empty** | Returns a schema-correct empty value because "there is nothing" is true. A subscription sends it once and stays open. Three background reports with no result (`server.reportClientActivity`, `preview.reportProfiles`, `pullRequests.invalidate`) are accepted, since KingsCode has nothing to do for them. | 33 |
-| **unavailable** | Fails with "&lt;Feature&gt; isn't available in KingsCode yet." Used for actions, and for reads where an empty answer would be false (a diff, a search, a usage total). | 140 |
+| **wired** | The adapter does the work, through the daemon or Tauri. It may cover only part of what T3's server does. | 85 |
+| **empty** | Returns a schema-correct empty value because "there is nothing" is true. A subscription sends it once and stays open. Two background reports with no result (`server.reportClientActivity`, `pullRequests.invalidate`) are accepted, since KingsCode has nothing to do for them. | 33 |
+| **unavailable** | Fails with "&lt;Feature&gt; isn't available in KingsCode yet." Used for actions, and for reads where an empty answer would be false (a diff, a search, a usage total). | 139 |
 | **stream-idle** | An event feed with nothing to report: it stays open and never emits. | 4 |
 
 Total: 261 methods (`WS_METHODS` and `ORCHESTRATION_V2_WS_METHODS`).
@@ -21,11 +21,13 @@ To wire a method: add its case to `invokeRpcMethod`, move it to `WIRED_RPC_METHO
 
 This table is per method, so it doesn't show these:
 
-- `orchestration.dispatchCommand`: unsupported command types fail loudly (`isn't available in KingsCode yet.`), while UI-local read watermarks (`thread.visit`, `thread.mark-unread`) stay quiet until a server store exists, `runtime-request.respond` and `thread.user-input.dismiss` support both approvals (`approval.respond`) and interactive question prompts (`user_input.respond`), `thread.runtime-mode.set` updates the thread's persisted approval mode (`thread.set_runtime_mode`), `thread.interaction-mode.set` updates the thread's persisted interaction mode (`thread.set_interaction_mode`, switching ACP/Claude into plan mode for turns and emitting `proposed_plan` items/artifacts), and `thread.metadata.update` applies `title` (`thread.rename`) and `regenerateTitle` (`thread.generate_title`), rejecting other fields.
+- `orchestration.dispatchCommand`: unsupported command types fail loudly (`isn't available in KingsCode yet.`), while UI-local read watermarks (`thread.visit`, `thread.mark-unread`) stay quiet until a server store exists, `runtime-request.respond` and `thread.user-input.dismiss` support both approvals (`approval.respond`) and interactive question prompts (`user_input.respond`), `thread.runtime-mode.set` updates the thread's persisted approval mode (`thread.set_runtime_mode`), `thread.interaction-mode.set` updates the thread's persisted interaction mode (`thread.set_interaction_mode`, switching ACP/Claude into plan mode for turns and emitting `proposed_plan` items/artifacts), and `thread.metadata.update` applies `title` (`thread.rename`), `regenerateTitle` (`thread.generate_title`) and `limitRecovery` (`thread.limit_recovery`: the usage-limit banner's resume-at-reset and snooze-until-reset choices, with Wake now), rejecting other fields.
 - `thread.fork` (`thread.fork` daemon RPC): copies the source thread's finished turns up to the chosen run or checkpoint (with their spilled outputs and attachments) into a new thread in the same workspace. Native Claude Code resumes the source session with `--fork-session` when the fork holds the whole conversation; other agents start a fresh session and receive the copied conversation with the first prompt. Side chats (`sideChat`) are created as ordinary visible forks, and `thread.merge_back` is not available.
-- Sidebar filing commands (`thread.pin`, `thread.unpin`, `thread.pin.reorder`, `thread.active.reorder`, `thread.settle`, `thread.auto-settle`, `thread.unsettle`, `thread.auto-settle.set`, `thread.snooze`, `thread.unsnooze`) go to the `thread.organize` daemon RPC and persist on the thread row. Starting a new turn clears a settle or snooze. Snoozes expire on the client clock (no server wake-up event). Thread tags (`thread.tag.set`) are still unavailable.
+- Sidebar filing commands (`thread.pin`, `thread.unpin`, `thread.pin.reorder`, `thread.active.reorder`, `thread.settle`, `thread.auto-settle`, `thread.unsettle`, `thread.auto-settle.set`, `thread.snooze`, `thread.unsnooze`) go to the `thread.organize` daemon RPC and persist on the thread row. Starting a new turn clears a settle or snooze. A thread stopped by a usage limit carries its reset time and recovery choice (`usageLimit` on the thread); the daemon resumes it after the reset (`message.dispatch` with `manualContinuationOfRunId` and no text sends "Continue where you left off."). Snoozes expire on the client clock (no server wake-up event). Thread tags (`thread.tag.set`) are still unavailable.
 - `git.runStackedAction`: `commit`, `push`, `commit_push`, `create_pr` and `commit_push_pr` are wired (with optional `featureBranch`). The PR actions push the branch, then run `gh pr create` against the default branch with a title and description written by the Source Control writer model (falling back to `gh pr create --fill`), or return the PR the branch already has. A blank commit message is written like T3 does it: by the Source Control writer model (or the text generation model), in the Source Control writing style. The feature branch is still named `feat/<id>` rather than generated.
 - `shell.openInEditor`: outside the Tauri app it succeeds without opening anything.
+- KingsCode agent tools (the daemon's `kingscode` MCP server): a call to one of its tools (`mcp__kingscode__<tool>`, or an ACP agent's own wording of it) is shown as a `dynamic_tool` item, which the timeline presents with T3's tool names and summaries (`resolveT3McpToolDefinition` accepts the `kingscode` server) and, for `send_to_user`, as the agent's own words. `request_secret` is stored as a user-input request whose schema carries an `x-kingscode-secret` card; the adapter shows it as a `secret_request` item (`item-secret-<request id>`) that `secrets.answerRequest` answers. The `agentSecretRequests` feature turns that card on without the rest of `nativeAgentExtras`.
+- Tool output images: the adapter shows a tool call that returned images as a `dynamic_tool` item (title, status and text output unchanged) whose `output` lists one image block per stored blob; calls without images stay `command_execution` items and a subagent's Task call stays a subagent card (its images are stored but not shown). A Claude `Read` (or ACP `read`) of an image file inside the workspace also sets `viewedImagePath`, which the timeline renders as a read of that workspace file; a read outside the workspace has no tool name, so the stored images show instead.
 
 ## Threads and orchestration
 
@@ -158,7 +160,7 @@ This table is per method, so it doesn't show these:
 | `workspace.approveLayoutCommands` | mutation | **unavailable** | Approving those commands. Fails as "Approving worktree layout commands" |
 | `agentSessions.scan` | query | **empty** | Onboarding: projects found in past agent sessions |
 | `agentSessions.import` | mutation | **unavailable** | Onboarding: importing those sessions. Fails as "Importing agent sessions" |
-| `assets.createUrl` | query | **wired** | URLs for attachments, workspace images and files |
+| `assets.createUrl` | query | **wired** | URLs for attachments, workspace images and files, and tool output images (`tool-output-image`, resolved to the call's stored image blob; an unknown index fails as "Tool output image N was not found"). Other external assets are not loaded |
 | `assets.persistChatAttachments` | mutation | **wired** | Saving message attachments |
 | `attachments.createUploadUrl` | mutation | **wired** | Uploading attachments |
 | `attachments.delete` | mutation | **wired** | Deleting uploads |
@@ -281,17 +283,17 @@ This table is per method, so it doesn't show these:
 
 | Method | Kind | Status | UI use |
 | --- | --- | --- | --- |
-| `preview.open` | mutation | **unavailable** | Open a browser preview. Fails as "The browser preview" |
-| `preview.resize` | mutation | **unavailable** | Resize. Fails as "The browser preview" |
-| `preview.adjust` | mutation | **unavailable** | Adjust viewport. Fails as "The browser preview" |
-| `preview.close` | mutation | **unavailable** | Close. Fails as "The browser preview" |
-| `preview.list` | query | **empty** | A thread's open previews |
-| `preview.clearProfile` | mutation | **unavailable** | Clear browser data. Fails as "Clearing preview browser data" |
-| `preview.reportProfiles` | mutation | **empty** | Report browser profiles on load |
-| `preview.reportStatus` | mutation | **unavailable** | Report preview status. Fails as "The browser preview" |
+| `preview.open` | mutation | **wired** | Open a browser preview tab (in-memory per-thread registry in `kingsCodePreview.ts`, backed by Tauri child webviews) |
+| `preview.resize` | mutation | **wired** | Update preview viewport setting |
+| `preview.adjust` | mutation | **wired** | Update preview zoom/appearance |
+| `preview.close` | mutation | **wired** | Close one preview tab or all tabs for a thread |
+| `preview.list` | query | **wired** | A thread's open previews |
+| `preview.clearProfile` | mutation | **wired** | Clear a preview profile's cookies and cache via Tauri `preview_clear_browsing_data` |
+| `preview.reportProfiles` | mutation | **wired** | Record browser profiles reported on load |
+| `preview.reportStatus` | mutation | **wired** | Report preview navigation/load status from the Tauri webview host |
 | `preview.stopLocalServer` | mutation | **unavailable** | Stop a local server. Fails as "Stopping local servers" |
-| `subscribePreviewEvents` | stream | **stream-idle** | Preview events |
-| `subscribeDiscoveredLocalServers` | stream | **empty** | Detected local servers |
+| `subscribePreviewEvents` | stream | **wired** | Preview tab lifecycle and navigation events |
+| `subscribeDiscoveredLocalServers` | stream | **wired** | Detected local dev servers attributed to threads (`crates/daemon/src/local_servers.rs`, `local_servers.subscribe`) |
 | `device.configure` | mutation | **unavailable** | Device setup. Fails as "Device support" |
 | `device.list` | query | **unavailable** | Device panel and settings. Fails as "Device support" |
 | `device.testHost` | mutation | **unavailable** | Test a device host. Fails as "Device support" |
@@ -345,5 +347,5 @@ This table is per method, so it doesn't show these:
 | `scheduledTasks.rotateWebhookToken` | mutation | **unavailable** | Rotate a webhook token. Fails as "Scheduled task webhooks" |
 | `scheduledTasks.listWebhookDeliveries` | query | **empty** | Webhook delivery list |
 | `scheduledTasks.getWebhookDelivery` | query | **unavailable** | One webhook delivery. Fails as "Scheduled task webhooks" |
-| `secrets.answerRequest` | mutation | **unavailable** | Answer an agent's secret request. Fails as "Answering secret requests" |
+| `secrets.answerRequest` | mutation | **wired** | Answer a secret card from an agent's `request_secret` tool (KingsCode MCP server). `save` and `decline` go to the daemon's `secret_request.respond`; the value reaches only the waiting tool call, which writes it to an owner-only file. A `reference` answer (secret providers) fails as "secret provider unreadable" |
 | `agentFeedback.answerRequest` | mutation | **unavailable** | Answer an agent's feedback request. Fails as "Answering agent feedback requests" |

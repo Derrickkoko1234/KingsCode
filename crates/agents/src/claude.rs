@@ -21,7 +21,7 @@ use kingscode_protocol::{
     AgentConfigChoice, AgentConfigOption, AgentConfigValue, AgentProbe, AgentSlashCommand,
     AgentUsageLimits, AgentUsageLimitsUnavailableReason, AgentUsageWindow, AgentUsageWindowKind,
     ApprovalDecision, ApprovalStatus, AttachmentRef, DurableEvent, EphemeralDelta, InteractionMode,
-    ThreadStatus, TurnStatus, UserInputAction, UserInputStatus,
+    ThreadStatus, TurnFailureClass, TurnStatus, UserInputAction, UserInputStatus,
 };
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
@@ -35,7 +35,10 @@ use crate::acp::{
     RunningProcess, SessionCommand, TurnEndedHook, TurnOutcome, format_prompt_with_attachments,
     now_epoch_ms, spawn_acp_process,
 };
+use crate::mcp_access::{McpSessionProvider, lease_for_claude, push_claude_mcp_args};
 use crate::probe::wait_for_cancel;
+use crate::tool_images::{ToolImages, collect_tool_images, output_with_notes, store_tool_images};
+use crate::usage_limit::{claude_rate_limit_event_reset_ms, claude_result_usage_limit};
 use crate::{TurnCheckpointHook, record_post_checkpoint};
 
 /// Request id of the `initialize` control request sent right after spawn.
@@ -188,6 +191,8 @@ struct ClaudeTurn {
     last_context_used: Option<i64>,
     last_context_size: Option<i64>,
     last_cost_usd: Option<f64>,
+    /// The reset time of a `rate_limit_event` that refused a request this turn (epoch ms).
+    rate_limit_reset_at_ms: Option<i64>,
 }
 
 impl ClaudeTurn {
@@ -210,6 +215,7 @@ impl ClaudeTurn {
             last_context_used: None,
             last_context_size: None,
             last_cost_usd: None,
+            rate_limit_reset_at_ms: None,
         }
     }
 
@@ -506,6 +512,11 @@ enum TurnEnd {
         message: String,
         auth_required: bool,
     },
+    /// The account's usage limit stopped the turn; `reset_at_ms` is when it resets, if known.
+    UsageLimited {
+        message: String,
+        reset_at_ms: Option<i64>,
+    },
 }
 
 /// Escalation step armed by an interrupt.
@@ -523,6 +534,7 @@ pub fn spawn_claude_session_actor(
     active_turns_hook: Option<Arc<dyn Fn(usize) + Send + Sync>>,
     turn_ended_hook: Option<TurnEndedHook>,
     checkpoint_hook: Option<Arc<dyn TurnCheckpointHook>>,
+    mcp_provider: Option<Arc<dyn McpSessionProvider>>,
 ) -> mpsc::Sender<SessionCommand> {
     let (cmd_tx, cmd_rx) = mpsc::channel::<SessionCommand>(64);
     tokio::spawn(async move {
@@ -537,6 +549,7 @@ pub fn spawn_claude_session_actor(
             active_turns_hook,
             turn_ended_hook,
             checkpoint_hook,
+            mcp_provider,
             process: None,
             launched_settings: None,
             current_permission_mode: "default".to_string(),
@@ -560,6 +573,8 @@ struct ClaudeActor {
     active_turns_hook: Option<Arc<dyn Fn(usize) + Send + Sync>>,
     turn_ended_hook: Option<TurnEndedHook>,
     checkpoint_hook: Option<Arc<dyn TurnCheckpointHook>>,
+    /// Gives each spawned CLI a token for KingsCode's MCP server (`--mcp-config` file).
+    mcp_provider: Option<Arc<dyn McpSessionProvider>>,
     process: Option<RunningProcess>,
     /// Newest session id reported by `system/init` or `result`.
     session_id: Option<String>,
@@ -709,7 +724,7 @@ impl ClaudeActor {
     async fn spawn_process(&mut self) -> Result<(), String> {
         let resume = self.session_id.clone();
         let fork = self.fork_next_spawn && resume.is_some();
-        let args = claude_session_args(
+        let mut args = claude_session_args(
             resume.as_deref(),
             fork,
             self.model.as_deref(),
@@ -717,7 +732,23 @@ impl ClaudeActor {
             &self.config.extra_args,
             self.config.trust_claude_settings,
         );
-        let process = match spawn_acp_process(
+        // The lease ends with the process (or here, if it never starts). The CLI reads the token
+        // from a private file, so it is never on the command line.
+        let mcp_lease = match self.mcp_provider {
+            Some(ref provider) => {
+                lease_for_claude(
+                    provider,
+                    &self.config.thread_id,
+                    &self.config.provider_agent_id,
+                )
+                .await
+            }
+            None => None,
+        };
+        if let Some(path) = mcp_lease.as_ref().and_then(|lease| lease.config_path()) {
+            push_claude_mcp_args(&mut args, path);
+        }
+        let mut process = match spawn_acp_process(
             &self.config.command,
             &args,
             &self.config.cwd,
@@ -730,6 +761,7 @@ impl ClaudeActor {
             Ok(process) => process,
             Err(err) => return Err(err),
         };
+        process.mcp_lease = mcp_lease;
         self.process = Some(process);
         self.fork_next_spawn = false;
         self.initialized = false;
@@ -871,7 +903,7 @@ impl ClaudeActor {
                 None,
                 TurnOutcome::Interrupted,
             ),
-            TurnEnd::Failed { message, .. } => (
+            TurnEnd::Failed { message, .. } | TurnEnd::UsageLimited { message, .. } => (
                 TurnStatus::Failed,
                 ThreadStatus::Error,
                 Some(message.clone()),
@@ -923,6 +955,20 @@ impl ClaudeActor {
                 turn_id,
                 message,
                 auth_required,
+                failure_class: None,
+                usage_limit_reset_at_ms: None,
+                finished_at_ms,
+            },
+            TurnEnd::UsageLimited {
+                message,
+                reset_at_ms,
+            } => DurableEvent::TurnFailed {
+                thread_id,
+                turn_id,
+                message,
+                auth_required: false,
+                failure_class: Some(TurnFailureClass::UsageLimit),
+                usage_limit_reset_at_ms: reset_at_ms,
                 finished_at_ms,
             },
         };
@@ -1064,6 +1110,8 @@ impl ClaudeActor {
                     turn_id: turn_id.clone(),
                     message: "Another turn is still running".to_string(),
                     auth_required: false,
+                    failure_class: None,
+                    usage_limit_reset_at_ms: None,
                     finished_at_ms: now_epoch_ms(),
                 },
             )
@@ -1398,6 +1446,13 @@ impl ClaudeActor {
             "assistant" => self.handle_assistant(&frame).await,
             "user" => self.handle_user(&frame).await,
             "result" => self.handle_result(&frame).await,
+            "rate_limit_event" => {
+                if let Some(reset_at_ms) = claude_rate_limit_event_reset_ms(&frame)
+                    && let Some(turn) = self.active_turn.as_mut()
+                {
+                    turn.rate_limit_reset_at_ms = Some(reset_at_ms);
+                }
+            }
             "control_request" => self.handle_control_request(&frame).await,
             "control_response" => self.handle_control_response(&frame).await,
             other => debug!(frame_type = %other, "skipping unknown Claude Code frame"),
@@ -1956,7 +2011,13 @@ impl ClaudeActor {
                 None => continue,
             };
             let is_error = item.get("is_error").and_then(Value::as_bool) == Some(true);
-            let output = tool_result_text(item.get("content"));
+            let content = item.get("content");
+            let found = match content {
+                Some(content) => collect_tool_images(content),
+                None => ToolImages::default(),
+            };
+            let stored = store_tool_images(&self.store, &self.config.thread_id, found).await;
+            let output = output_with_notes(tool_result_text(content), &stored.notes);
             self.append_event(
                 Some(&turn_id),
                 DurableEvent::ToolCallFinished {
@@ -1966,6 +2027,7 @@ impl ClaudeActor {
                     status: if is_error { "failed" } else { "completed" }.to_string(),
                     output,
                     raw_output: None,
+                    images: stored.refs,
                 },
             )
             .await;
@@ -1981,6 +2043,7 @@ impl ClaudeActor {
         let usage = parse_result_usage(frame);
         let turn_id = turn.turn_id.clone();
         let is_interrupting = turn.is_interrupting;
+        let rate_limit_reset_at_ms = turn.rate_limit_reset_at_ms;
         if let Some((used, size, cost_usd)) = usage {
             turn.last_context_used = i64::try_from(used).ok();
             turn.last_context_size = if size > 0 {
@@ -2014,10 +2077,23 @@ impl ClaudeActor {
                 }
             } else if frame.get("is_error").and_then(Value::as_bool) == Some(true) {
                 let message = result_error_message(frame, subtype);
-                let auth_required = is_auth_error(&message);
-                TurnEnd::Failed {
-                    message,
-                    auth_required,
+                let limit = claude_result_usage_limit(
+                    frame,
+                    &message,
+                    rate_limit_reset_at_ms,
+                    now_epoch_ms(),
+                );
+                if let Some(limit) = limit {
+                    TurnEnd::UsageLimited {
+                        message,
+                        reset_at_ms: limit.reset_at_ms,
+                    }
+                } else {
+                    let auth_required = is_auth_error(&message);
+                    TurnEnd::Failed {
+                        message,
+                        auth_required,
+                    }
                 }
             } else {
                 TurnEnd::Completed {

@@ -10,6 +10,8 @@ pub mod reconcile;
 pub mod rules;
 pub mod store;
 pub mod thread_links;
+pub mod thread_messages;
+pub mod usage_limit;
 
 use thiserror::Error;
 
@@ -21,6 +23,7 @@ pub use reconcile::{ReconcileReport, reconcile_on_startup};
 pub use store::{
     ApprovalResolution, CoreStore, ThreadSubscription, TrackedProcess, UserInputResolution,
 };
+pub use thread_messages::ThreadMessage;
 
 /// Errors returned by `kingscode-core` persistence and event-bus operations.
 #[derive(Debug, Error)]

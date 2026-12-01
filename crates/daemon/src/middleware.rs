@@ -144,6 +144,17 @@ pub async fn host_and_origin_guard(
         return next.run(request).await;
     }
 
+    // MCP clients (agents) are not browsers and send no `Origin`; they authenticate with a
+    // per-session token inside the handler. Any `Origin` on `/mcp` marks a browser: refuse it,
+    // even an allowlisted one, so a web page can never reach the agent tools.
+    if request.uri().path() == "/mcp" {
+        if headers.contains_key(header::ORIGIN) {
+            warn!(origin = ?headers.get(header::ORIGIN), "rejected browser request to /mcp");
+            return (StatusCode::FORBIDDEN, "Browser origins may not use MCP").into_response();
+        }
+        return next.run(request).await;
+    }
+
     let Some(allowed_origin) = validated_origin_header(headers, &state.allowed_origins) else {
         warn!(
             origin = ?headers.get(header::ORIGIN),

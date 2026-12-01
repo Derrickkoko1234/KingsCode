@@ -191,8 +191,9 @@ export function isSettingsPathSupported(pathname: string): boolean {
     case "/settings/snap-shot":
       return KINGSCODE_SUPPORTS.snapShots;
     case "/settings/browser":
-    case "/settings/devices":
       return KINGSCODE_SUPPORTS.preview;
+    case "/settings/devices":
+      return KINGSCODE_SUPPORTS.devices;
     case "/settings/scheduled-tasks":
       return KINGSCODE_SUPPORTS.scheduledTasks;
     case "/settings/source-control":
@@ -241,8 +242,9 @@ const FEATURE_SETTING_IDS: Readonly<
   ],
   remoteAccess: ["guest-links", "linked-environments-beta", "mobile-app"],
   workflows: ["workflows-beta", "workflow-skipped-runs"],
-  usageLimitExtras: ["snooze-limited-threads", "auto-resume-limited-threads", "usage-providers"],
-  preview: ["simlock-hosts"],
+  usageLimitExtras: ["usage-providers"],
+  usageLimitRecovery: ["snooze-limited-threads", "auto-resume-limited-threads"],
+  devices: ["simlock-hosts"],
   welcomeSetup: ["welcome-page"],
   promptSuggestions: ["prompt-suggestions-beta"],
   textGeneration: ["text-generation-model", "thread-title-instructions"],
@@ -255,7 +257,14 @@ const FEATURE_SETTING_IDS: Readonly<
  * Rows that never appear in search. These belong to features whose settings are not behind a flag
  * above (their backing daemon or desktop behavior is missing), so the id list is the gate.
  */
-const ALWAYS_HIDDEN_SETTING_IDS: ReadonlySet<string> = new Set(["privacy-policy"]);
+const ALWAYS_HIDDEN_SETTING_IDS: ReadonlySet<string> = new Set([
+  "privacy-policy",
+  "agent-browser-access",
+  "browser-auto-show-floating-preview",
+  "browser-recording-frame-rate",
+  "browser-recording-key-presses",
+  "browser-recording-mouse-presses",
+]);
 
 function isSettingSupported(item: SettingsSearchItem): boolean {
   return (

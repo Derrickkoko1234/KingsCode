@@ -105,6 +105,11 @@ pub async fn reconcile_on_startup(store: &CoreStore) -> Result<ReconcileReport, 
         Ok(count) => count,
         Err(err) => return Err(err),
     };
+    // A usage-limit resume the crash cut short never started its turn; the limit stays recorded
+    // and the daemon's auto-resume decides again.
+    if let Err(err) = store.reset_usage_limit_resume_pending().await {
+        return Err(err);
+    }
 
     let threads = match store.list_threads(None, true).await {
         Ok(list) => list,

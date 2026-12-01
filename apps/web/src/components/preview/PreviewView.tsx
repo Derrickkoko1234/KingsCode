@@ -71,6 +71,8 @@ import { effectiveShortcutsForCommand, shortcutLabelForCommand } from "~/keybind
 import { randomUUID } from "~/lib/utils";
 import { primaryServerKeybindingsAtom } from "~/state/server";
 import { PreviewAnnotationSpeech } from "./PreviewAnnotationSpeech";
+import { isTauriRuntime } from "~/bridge/tauriNative";
+import { focusTauriPreviewTab } from "~/bridge/tauriPreviewBridge";
 import { previewBridge } from "./previewBridge";
 import { subscribePreviewAction } from "./previewActionBus";
 import { closePreviewSession } from "./closePreviewSession";
@@ -162,6 +164,10 @@ function ServerTabFileNotShown(props: {
 }
 
 function focusPreviewWebview(runtimeTabId: string) {
+  if (isTauriRuntime()) {
+    void focusTauriPreviewTab(runtimeTabId).catch(() => undefined);
+    return;
+  }
   document
     .querySelector<HTMLElement>(`[data-preview-viewport="${CSS.escape(runtimeTabId)}"] webview`)
     ?.focus();
@@ -396,7 +402,9 @@ export function PreviewView({
     if (next !== serverZoomFactor) void adjustServerTab({ zoomFactor: next });
   };
 
+  const isTauriPreview = isTauriRuntime();
   const canFindInPage =
+    !isTauriPreview &&
     previewBridge !== null &&
     runtimeTabId !== null &&
     desktopOverlay !== null &&
@@ -563,7 +571,9 @@ export function PreviewView({
               ?.clearCache(threadRef.environmentId, activeProfileId)
               .catch(() => undefined),
           openDevTools: desktopCall(previewBridge.openDevTools),
-          toggleNativePictureInPicture: () => handleNativePictureInPicture(),
+          ...(!isTauriPreview
+            ? { toggleNativePictureInPicture: () => handleNativePictureInPicture() }
+            : {}),
           ...(canFindInPage ? { find: handleFind } : {}),
         }
       : null;
@@ -1052,17 +1062,23 @@ export function PreviewView({
         onStopLoading={handleStopLoading}
         onSubmit={(next) => void handleSubmitUrl(next)}
         onOpenInBrowser={tabId ? handleOpenInBrowser : undefined}
-        onCapture={previewBridge && tabId && !isServerTab ? handleCapture : undefined}
+        onCapture={
+          !isTauriPreview && previewBridge && tabId && !isServerTab ? handleCapture : undefined
+        }
         captureDisabled={!desktopOverlay || isUnreachable}
         recording={recordingRuntimeTabId !== null}
         onPictureInPicture={
-          tabId && (isServerTab || previewBridge) ? handlePictureInPicture : undefined
+          !isTauriPreview && tabId && (isServerTab || previewBridge)
+            ? handlePictureInPicture
+            : undefined
         }
         pictureInPicture={miniPlayerTabId === tabId}
         pictureInPictureDisabled={
           isUnreachable || (!isServerTab && !desktopOverlay?.hasWebContents)
         }
-        onPickElement={previewBridge && tabId && !isServerTab ? handlePickElement : undefined}
+        onPickElement={
+          !isTauriPreview && previewBridge && tabId && !isServerTab ? handlePickElement : undefined
+        }
         pickActive={pickActive}
         pickDisabled={!tabId || isUnreachable}
         pickDisabledReason={

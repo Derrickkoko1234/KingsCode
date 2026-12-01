@@ -1295,3 +1295,58 @@ async fn claude_ask_user_question_prompts_even_under_full_access_and_populates_a
 
     fx.manager.shutdown_all().await;
 }
+
+/// An MCP screenshot's images become thread blobs, referenced from the finished call; the
+/// base64 never reaches an event, and the SVG is refused with a note in the output.
+#[tokio::test]
+async fn claude_tool_result_images_are_stored_as_blobs_and_referenced_by_the_event() {
+    use base64::Engine;
+
+    let fx = setup(None).await;
+    let mut sub = ok_or_panic(
+        fx.store.subscribe_thread(&fx.thread_id, 0).await,
+        "subscribe",
+    );
+    fx.send("trigger_tool_images").await;
+    collect_until(&mut sub.live_rx, is_turn_end).await;
+
+    let replay = ok_or_panic(fx.store.subscribe_thread(&fx.thread_id, 0).await, "replay");
+    let png = ok_or_panic(
+        base64::engine::general_purpose::STANDARD.decode(kingscode_test_fixtures::TINY_PNG_BASE64),
+        "decode fixture png",
+    );
+    let Some((output, images)) = replay
+        .initial
+        .events
+        .iter()
+        .find_map(|rec| match &rec.event {
+            DurableEvent::ToolCallFinished {
+                call_id,
+                output,
+                images,
+                ..
+            } if call_id == "toolu_img_1" => Some((output.clone(), images.clone())),
+            _ => None,
+        })
+    else {
+        panic!("no finished screenshot call: {:#?}", replay.initial.events);
+    };
+    // The top-level PNG and the PNG nested in an inner content array; not the SVG.
+    assert_eq!(images.len(), 2);
+    assert_eq!(
+        output.as_deref(),
+        Some("Took a screenshot\n[image skipped: image/svg+xml is not a supported image type]")
+    );
+    for image in &images {
+        assert_eq!(image.mime_type, "image/png");
+        assert_eq!(image.byte_size, png.len() as u64);
+        let (record, bytes) = ok_or_panic(fx.store.read_blob_bytes(&image.blob_id).await, "blob");
+        assert_eq!(record.thread_id.as_deref(), Some(fx.thread_id.as_str()));
+        assert_eq!(record.mime_type, "image/png");
+        assert_eq!(bytes, png);
+    }
+    let stored_events = ok_or_panic(serde_json::to_string(&replay.initial.events), "to json");
+    assert!(!stored_events.contains(kingscode_test_fixtures::TINY_PNG_BASE64));
+
+    fx.manager.shutdown_all().await;
+}

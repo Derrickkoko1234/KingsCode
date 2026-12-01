@@ -412,14 +412,17 @@ pub async fn probe_environment(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::collections::BTreeMap;
     use std::fs;
 
     use kingscode_protocol::ClaudeSettingsSource;
 
+    #[cfg(unix)]
+    use super::probe_environment;
     use super::{
         MIN_CLAUDE_VERSION, inspect_claude_settings_sources, meets_claude_minimum,
-        meets_git_minimum, parse_git_version, probe_environment,
+        meets_git_minimum, parse_git_version,
     };
 
     #[test]

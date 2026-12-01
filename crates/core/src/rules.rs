@@ -926,6 +926,7 @@ mod tests {
     fn claude_file_tools_never_match_git_or_escapes() {
         let main_repo = tempdir();
         let worktree = tempdir();
+        #[cfg(unix)]
         let outside = tempdir();
         let root = worktree.path();
         let gitdir = main_repo.path().join(".git/worktrees/feature");
@@ -1069,6 +1070,7 @@ mod tests {
             Ok(dir) => dir,
             Err(err) => panic!("tempdir: {err}"),
         };
+        #[cfg(unix)]
         let outside = match tempfile::tempdir() {
             Ok(dir) => dir,
             Err(err) => panic!("tempdir: {err}"),

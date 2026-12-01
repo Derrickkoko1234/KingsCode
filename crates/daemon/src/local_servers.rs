@@ -21,6 +21,7 @@ use parking_lot::Mutex;
 #[cfg(target_os = "macos")]
 use tokio::process::Command;
 use tokio::sync::{Notify, broadcast};
+#[cfg(target_os = "macos")]
 use tracing::{debug, warn};
 
 use crate::{DaemonState, now_ms};

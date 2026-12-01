@@ -1,25 +1,31 @@
 //! Integration tests for per-turn checkpoints, safe rollback, checkpoint diffs, watcher
 //! pausing, the common-dir repository mutex, and PR status parsing/caching.
 
+#[cfg(unix)]
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+#[cfg(unix)]
+use kingscode_git::checkpoint::worktree_entry_matches_blob;
 use kingscode_git::checkpoint::{
     DEFAULT_CHECKPOINT_DIFF_MAX_BYTES, MAX_UNTRACKED_FILE_COUNT, ROLLBACK_DELETE_CONFIRM_THRESHOLD,
-    TRASH_RETENTION_MS, worktree_entry_matches_blob,
+    TRASH_RETENTION_MS,
 };
+#[cfg(unix)]
+use kingscode_git::fetch_pr_status;
 use kingscode_git::pr::{PR_FORCE_REFRESH_COOLDOWN, PR_STATUS_TTL};
 use kingscode_git::{
     CheckpointCaptureResult, GitError, GitPullRequestInfo, GitRunner, PrStatusCache,
     RollbackConfirmationReason, RollbackOutcome, RollbackRequest, WorkspaceWatcher,
     capture_checkpoint, compute_checkpoint_files, compute_checkpoint_unified_diff,
-    delete_thread_checkpoint_refs, fetch_pr_status, gc_expired_trash, parse_gh_pr_json,
-    rollback_to_checkpoint,
+    delete_thread_checkpoint_refs, gc_expired_trash, parse_gh_pr_json, rollback_to_checkpoint,
 };
 
 const THREAD: &str = "thread-1";

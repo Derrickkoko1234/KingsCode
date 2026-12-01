@@ -12,7 +12,8 @@ use crate::CoreError;
 use crate::store::{CoreStore, db_err, now_epoch_ms, row_i64, row_opt_str, row_str};
 
 const QUEUE_COLUMNS: &str = "id, thread_id, position, prompt_text, attachments_json, message_id, \
-                             model, config_values_json, created_at_ms, provider_text, context_json";
+                             model, config_values_json, created_at_ms, provider_text, context_json, \
+                             provider_agent_id";
 
 /// The content of a message to queue.
 #[derive(Debug, Clone, Default)]
@@ -26,6 +27,8 @@ pub struct NewQueuedMessage {
     pub provider_text: Option<String>,
     /// Structured client context (for example inline diff comments).
     pub context_json: Option<serde_json::Value>,
+    /// The agent to run this message on when it differs from the thread's.
+    pub provider_agent_id: Option<String>,
 }
 
 fn decode_json<T: serde::de::DeserializeOwned>(raw: &str, what: &str) -> Result<T, CoreError> {
@@ -97,6 +100,10 @@ fn row_to_queued_message(row: &SqliteRow) -> Result<QueuedMessage, CoreError> {
             Err(err) => return Err(err),
         },
         context_json,
+        provider_agent_id: match row_opt_str(row, "provider_agent_id") {
+            Ok(v) => v,
+            Err(err) => return Err(err),
+        },
         created_at_ms: match row_i64(row, "created_at_ms") {
             Ok(v) => v,
             Err(err) => return Err(err),
@@ -188,7 +195,7 @@ impl CoreStore {
             "(SELECT COALESCE(MAX(position), 0) + 1 FROM queued_messages WHERE thread_id = ?)"
         };
         if let Err(err) = sqlx::query(&format!(
-            "INSERT INTO queued_messages ({QUEUE_COLUMNS}) VALUES (?, ?, {position_sql}, ?, ?, ?, ?, ?, ?, ?, ?)"
+            "INSERT INTO queued_messages ({QUEUE_COLUMNS}) VALUES (?, ?, {position_sql}, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
         ))
         .bind(&id)
         .bind(thread_id)
@@ -201,6 +208,7 @@ impl CoreStore {
         .bind(now_epoch_ms())
         .bind(&message.provider_text)
         .bind(&context_json)
+        .bind(&message.provider_agent_id)
         .execute(self.db().writer())
         .await
         {

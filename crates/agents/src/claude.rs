@@ -21,7 +21,8 @@ use kingscode_protocol::{
     AgentConfigChoice, AgentConfigOption, AgentConfigValue, AgentProbe, AgentSlashCommand,
     AgentUsageLimits, AgentUsageLimitsUnavailableReason, AgentUsageWindow, AgentUsageWindowKind,
     ApprovalDecision, ApprovalStatus, AttachmentRef, DurableEvent, EphemeralDelta, InteractionMode,
-    ThreadStatus, TurnFailureClass, TurnStatus, UserInputAction, UserInputStatus,
+    ProviderRetryStatus, ThreadStatus, TurnFailureClass, TurnStatus, UserInputAction,
+    UserInputStatus,
 };
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
@@ -36,6 +37,10 @@ use crate::acp::{
     now_epoch_ms, spawn_acp_process,
 };
 use crate::mcp_access::{McpSessionProvider, lease_for_claude, push_claude_mcp_args};
+use crate::network_retry::{
+    NETWORK_RETRY_CONTINUATION_PROMPT, NetworkRetryPolicy, is_transient_network_error,
+    parse_claude_api_retry,
+};
 use crate::probe::wait_for_cancel;
 use crate::tool_images::{ToolImages, collect_tool_images, output_with_notes, store_tool_images};
 use crate::usage_limit::{claude_rate_limit_event_reset_ms, claude_result_usage_limit};
@@ -95,6 +100,7 @@ pub struct ClaudeLaunchConfig {
     /// Whether repository `.claude/settings*.json` files (`project`, `local`) are trusted
     /// for this project's sessions.
     pub trust_claude_settings: bool,
+    pub retry_policy: NetworkRetryPolicy,
 }
 
 /// CLI arguments for a session process. `--fork-session` is only meaningful with `--resume`,
@@ -175,10 +181,26 @@ struct ClaudePromptRequest {
     pre_commit_sha: Option<String>,
 }
 
+struct ClaudeRetryState {
+    attempt: u32,
+    max_attempts: Option<u32>,
+    message: String,
+    started_at: Instant,
+    is_daemon_managed: bool,
+}
+
+struct PendingClaudeRetry {
+    deadline: Instant,
+}
+
 struct ClaudeTurn {
     turn_id: String,
     pre_commit_sha: Option<String>,
+    original_text: String,
+    original_attachments: Vec<AttachmentRef>,
     interaction_mode: InteractionMode,
+    has_progress: bool,
+    active_retry: Option<ClaudeRetryState>,
     produced_proposed_plan: bool,
     last_assistant_message: Option<String>,
     is_interrupting: bool,
@@ -199,12 +221,18 @@ impl ClaudeTurn {
     fn new(
         turn_id: String,
         pre_commit_sha: Option<String>,
+        original_text: String,
+        original_attachments: Vec<AttachmentRef>,
         interaction_mode: InteractionMode,
     ) -> Self {
         Self {
             turn_id,
             pre_commit_sha,
+            original_text,
+            original_attachments,
             interaction_mode,
+            has_progress: false,
+            active_retry: None,
             produced_proposed_plan: false,
             last_assistant_message: None,
             is_interrupting: false,
@@ -559,6 +587,7 @@ pub fn spawn_claude_session_actor(
             active_turn: None,
             pending_approvals: HashMap::new(),
             pending_user_inputs: HashMap::new(),
+            pending_retry: None,
             interrupt_stage: None,
         };
         actor.run(cmd_rx).await;
@@ -594,6 +623,7 @@ struct ClaudeActor {
     active_turn: Option<ClaudeTurn>,
     pending_approvals: HashMap<String, PendingClaudeApproval>,
     pending_user_inputs: HashMap<String, PendingClaudeUserInput>,
+    pending_retry: Option<PendingClaudeRetry>,
     interrupt_stage: Option<(Instant, InterruptStage)>,
 }
 
@@ -816,10 +846,196 @@ impl ClaudeActor {
 
     // ----- turn lifecycle ----------------------------------------------------------------
 
+    async fn emit_retry_status(
+        &self,
+        turn_id: &str,
+        status: ProviderRetryStatus,
+        message: String,
+        attempt: u32,
+        max_attempts: Option<u32>,
+        retry_delay_ms: Option<u64>,
+    ) {
+        self.append_event(
+            Some(turn_id),
+            DurableEvent::ProviderRetryUpdated {
+                thread_id: self.config.thread_id.clone(),
+                turn_id: turn_id.to_string(),
+                status,
+                message,
+                attempt,
+                max_attempts,
+                retry_delay_ms,
+                updated_at_ms: now_epoch_ms(),
+            },
+        )
+        .await;
+    }
+
+    async fn resolve_active_retry(&self, turn: &mut ClaudeTurn, status: ProviderRetryStatus) {
+        if let Some(retry) = turn.active_retry.take() {
+            self.emit_retry_status(
+                &turn.turn_id,
+                status,
+                retry.message,
+                retry.attempt,
+                retry.max_attempts,
+                None,
+            )
+            .await;
+        }
+    }
+
+    async fn schedule_network_retry(&mut self, error_message: String) -> bool {
+        let Some(mut turn) = self.active_turn.take() else {
+            return false;
+        };
+        let now = Instant::now();
+        let (attempt, started_at) = match turn.active_retry.as_ref() {
+            Some(prev) if prev.is_daemon_managed => (prev.attempt.saturating_add(1), prev.started_at),
+            _ => (1, now),
+        };
+        let elapsed = now.saturating_duration_since(started_at);
+        let cleaned_message = {
+            let trimmed = error_message.trim();
+            if trimmed.is_empty() {
+                "Network connection lost.".to_string()
+            } else {
+                trimmed.to_string()
+            }
+        };
+        let policy = self.config.retry_policy;
+        let Some(delay) = policy.next_delay(attempt, elapsed) else {
+            if let Some(ref mut prev) = turn.active_retry {
+                prev.message = cleaned_message;
+            }
+            self.active_turn = Some(turn);
+            self.pending_retry = None;
+            return false;
+        };
+        let delay_ms = match u64::try_from(delay.as_millis()) {
+            Ok(ms) => ms,
+            Err(_) => u64::MAX,
+        };
+        let max_attempts = Some(policy.max_attempts);
+        turn.active_retry = Some(ClaudeRetryState {
+            attempt,
+            max_attempts,
+            message: cleaned_message.clone(),
+            started_at,
+            is_daemon_managed: true,
+        });
+        let turn_id = turn.turn_id.clone();
+        self.active_turn = Some(turn);
+        self.emit_retry_status(
+            &turn_id,
+            ProviderRetryStatus::Running,
+            cleaned_message,
+            attempt,
+            max_attempts,
+            Some(delay_ms),
+        )
+        .await;
+        self.pending_retry = Some(PendingClaudeRetry {
+            deadline: now + delay,
+        });
+        true
+    }
+
+    async fn execute_pending_retry(&mut self) {
+        let Some(_) = self.pending_retry.take() else {
+            return;
+        };
+        let (text, attachments, interaction_mode) = {
+            let Some(turn) = self.active_turn.as_ref() else {
+                return;
+            };
+            let use_continuation =
+                turn.has_progress && (self.process.is_some() || self.session_id.is_some());
+            if use_continuation {
+                (
+                    NETWORK_RETRY_CONTINUATION_PROMPT.to_string(),
+                    Vec::new(),
+                    turn.interaction_mode,
+                )
+            } else {
+                (
+                    turn.original_text.clone(),
+                    turn.original_attachments.clone(),
+                    turn.interaction_mode,
+                )
+            }
+        };
+        let frame = user_frame(&text, &attachments).await;
+        let desired = (self.model.clone(), self.effort.clone());
+        if self.process.is_some() && self.launched_settings.as_ref() != Some(&desired) {
+            self.stop_process(false, false).await;
+        }
+        if self.process.is_none()
+            && let Err(err) = self.spawn_process().await
+        {
+            self.stop_process(false, true).await;
+            if is_transient_network_error(&err) && self.schedule_network_retry(err.clone()).await {
+                return;
+            }
+            let auth_required = is_auth_error(&err);
+            self.end_turn(TurnEnd::Failed {
+                message: err,
+                auth_required,
+            })
+            .await;
+            return;
+        }
+        let desired_permission_mode = match interaction_mode {
+            InteractionMode::Plan => "plan",
+            InteractionMode::Default => "default",
+        };
+        if self.current_permission_mode != desired_permission_mode {
+            self.next_request_seq += 1;
+            let mode_frame = json!({
+                "type": "control_request",
+                "request_id": format!("kingscode_mode_{}", self.next_request_seq),
+                "request": {
+                    "subtype": "set_permission_mode",
+                    "mode": desired_permission_mode,
+                },
+            });
+            if !self.initialized {
+                self.pending_frames.push(mode_frame);
+            } else if let Err(err) = self.send_json(&mode_frame).await {
+                self.stop_process(false, true).await;
+                if is_transient_network_error(&err) && self.schedule_network_retry(err.clone()).await
+                {
+                    return;
+                }
+                let auth_required = is_auth_error(&err);
+                self.end_turn(TurnEnd::Failed {
+                    message: err,
+                    auth_required,
+                })
+                .await;
+                return;
+            }
+            self.current_permission_mode = desired_permission_mode.to_string();
+        }
+        if let Err(err) = self.send_user_frame(frame).await {
+            self.stop_process(false, true).await;
+            if is_transient_network_error(&err) && self.schedule_network_retry(err.clone()).await {
+                return;
+            }
+            let auth_required = is_auth_error(&err);
+            self.end_turn(TurnEnd::Failed {
+                message: err,
+                auth_required,
+            })
+            .await;
+        }
+    }
+
     async fn flush_open_buffers(&self, turn: &mut ClaudeTurn) {
         if let Some(block) = turn.thinking_block.take()
             && !block.text.is_empty()
         {
+            turn.has_progress = true;
             self.append_event(
                 Some(&turn.turn_id),
                 DurableEvent::ThinkingCompleted {
@@ -835,6 +1051,7 @@ impl ClaudeActor {
         if let Some(block) = turn.text_block.take()
             && !block.text.is_empty()
         {
+            turn.has_progress = true;
             if !block.text.trim().is_empty() {
                 turn.last_assistant_message = Some(block.text.clone());
             }
@@ -856,12 +1073,19 @@ impl ClaudeActor {
     /// stores the final status and event, then reports the outcome (in that order, so the next
     /// queued turn starts only after the checkpoint is stored).
     async fn end_turn(&mut self, end: TurnEnd) {
+        self.pending_retry = None;
         self.interrupt_stage = None;
         self.cancel_all_pending_approvals(false).await;
         self.cancel_all_pending_user_inputs(false).await;
         let Some(mut turn) = self.active_turn.take() else {
             return;
         };
+        let retry_status = match &end {
+            TurnEnd::Completed { .. } => ProviderRetryStatus::Completed,
+            TurnEnd::Interrupted { .. } => ProviderRetryStatus::Interrupted,
+            TurnEnd::Failed { .. } | TurnEnd::UsageLimited { .. } => ProviderRetryStatus::Failed,
+        };
+        self.resolve_active_retry(&mut turn, retry_status).await;
         self.flush_open_buffers(&mut turn).await;
         if matches!(end, TurnEnd::Completed { .. })
             && turn.interaction_mode == InteractionMode::Plan
@@ -1129,8 +1353,15 @@ impl ClaudeActor {
             }
         }
 
+        self.pending_retry = None;
         self.increment_active_turns();
-        self.active_turn = Some(ClaudeTurn::new(turn_id, pre_commit_sha, interaction_mode));
+        self.active_turn = Some(ClaudeTurn::new(
+            turn_id,
+            pre_commit_sha,
+            text.clone(),
+            attachments.clone(),
+            interaction_mode,
+        ));
         let frame = user_frame(&text, &attachments).await;
 
         // Model and effort are launch flags; changing them restarts the CLI on the same session.
@@ -1219,8 +1450,8 @@ impl ClaudeActor {
                 if reply.is_closed() {
                     return None;
                 }
-                let active_turn_id = match (&self.active_turn, &self.process) {
-                    (Some(turn), Some(_)) => Some(turn.turn_id.clone()),
+                let active_turn_id = match (&self.active_turn, &self.process, &self.pending_retry) {
+                    (Some(turn), Some(_), None) => Some(turn.turn_id.clone()),
                     _ => None,
                 };
                 let Some(active_turn_id) = active_turn_id else {
@@ -1366,13 +1597,14 @@ impl ClaudeActor {
     }
 
     async fn interrupt(&mut self) {
+        let was_waiting_retry = self.pending_retry.take().is_some();
         self.cancel_all_pending_approvals(true).await;
         self.cancel_all_pending_user_inputs(true).await;
         let Some(turn) = self.active_turn.as_mut() else {
             return;
         };
         turn.is_interrupting = true;
-        if self.process.is_none() {
+        if was_waiting_retry || self.process.is_none() {
             self.end_turn(TurnEnd::Interrupted {
                 reason: "cancelled".to_string(),
             })
@@ -1447,6 +1679,30 @@ impl ClaudeActor {
             "system" => {
                 if frame.get("subtype").and_then(Value::as_str) == Some("init") {
                     self.record_session_id(&frame).await;
+                } else if let Some(notice) = parse_claude_api_retry(&frame)
+                    && let Some(mut turn) = self.active_turn.take()
+                {
+                    let started_at = match turn.active_retry.as_ref() {
+                        Some(retry) => retry.started_at,
+                        None => Instant::now(),
+                    };
+                    turn.active_retry = Some(ClaudeRetryState {
+                        attempt: notice.attempt,
+                        max_attempts: notice.max_attempts,
+                        message: notice.message.clone(),
+                        started_at,
+                        is_daemon_managed: false,
+                    });
+                    self.emit_retry_status(
+                        &turn.turn_id,
+                        ProviderRetryStatus::Running,
+                        notice.message,
+                        notice.attempt,
+                        notice.max_attempts,
+                        notice.retry_delay_ms,
+                    )
+                    .await;
+                    self.active_turn = Some(turn);
                 }
             }
             "stream_event" => self.handle_stream_event(&frame).await,
@@ -1502,6 +1758,12 @@ impl ClaudeActor {
     }
 
     async fn handle_control_request(&mut self, frame: &Value) {
+        if let Some(mut turn) = self.active_turn.take() {
+            self.resolve_active_retry(&mut turn, ProviderRetryStatus::Completed)
+                .await;
+            turn.has_progress = true;
+            self.active_turn = Some(turn);
+        }
         let request_id = match frame.get("request_id").and_then(Value::as_str) {
             Some(id) => id.to_string(),
             None => {
@@ -1783,9 +2045,15 @@ impl ClaudeActor {
             Some("content_block_start") => {
                 match event.pointer("/content_block/type").and_then(Value::as_str) {
                     Some("text") if turn.text_block.is_none() => {
+                        self.resolve_active_retry(&mut turn, ProviderRetryStatus::Completed)
+                            .await;
+                        turn.has_progress = true;
                         turn.text_block = Some(turn.new_block());
                     }
                     Some("thinking") if turn.thinking_block.is_none() => {
+                        self.resolve_active_retry(&mut turn, ProviderRetryStatus::Completed)
+                            .await;
+                        turn.has_progress = true;
                         turn.thinking_block = Some(turn.new_block());
                     }
                     _ => {}
@@ -1798,6 +2066,11 @@ impl ClaudeActor {
                         if let Some(text) =
                             delta.and_then(|d| d.get("text")).and_then(Value::as_str)
                         {
+                            if !text.is_empty() {
+                                self.resolve_active_retry(&mut turn, ProviderRetryStatus::Completed)
+                                    .await;
+                                turn.has_progress = true;
+                            }
                             self.push_delta(&mut turn, text, false);
                         }
                     }
@@ -1806,6 +2079,11 @@ impl ClaudeActor {
                             .and_then(|d| d.get("thinking"))
                             .and_then(Value::as_str)
                         {
+                            if !text.is_empty() {
+                                self.resolve_active_retry(&mut turn, ProviderRetryStatus::Completed)
+                                    .await;
+                                turn.has_progress = true;
+                            }
                             self.push_delta(&mut turn, text, true);
                         }
                     }
@@ -1893,6 +2171,12 @@ impl ClaudeActor {
         let Some(mut turn) = self.active_turn.take() else {
             return;
         };
+        let has_frame_error = frame.get("error").is_some_and(|v| !v.is_null());
+        if !has_frame_error && !items.is_empty() {
+            self.resolve_active_retry(&mut turn, ProviderRetryStatus::Completed)
+                .await;
+            turn.has_progress = true;
+        }
         // Set on messages a subagent (Task/Agent tool) produced, naming that tool call.
         let parent_call_id = frame
             .get("parent_tool_use_id")
@@ -2009,9 +2293,19 @@ impl ClaudeActor {
         let Some(turn_id) = self.active_turn.as_ref().map(|turn| turn.turn_id.clone()) else {
             return;
         };
+        let mut resolved_in_user = false;
         for item in items {
             if item.get("type").and_then(Value::as_str) != Some("tool_result") {
                 continue;
+            }
+            if !resolved_in_user {
+                if let Some(mut turn) = self.active_turn.take() {
+                    self.resolve_active_retry(&mut turn, ProviderRetryStatus::Completed)
+                        .await;
+                    turn.has_progress = true;
+                    self.active_turn = Some(turn);
+                }
+                resolved_in_user = true;
             }
             let call_id = match item.get("tool_use_id").and_then(Value::as_str) {
                 Some(id) => id.to_string(),
@@ -2077,10 +2371,24 @@ impl ClaudeActor {
             None => "",
         };
         let stop_reason = frame.get("stop_reason").and_then(Value::as_str);
-        let end = if subtype == "interrupted"
-            || stop_reason == Some("interrupted")
-            || is_interrupting
-        {
+        let is_interrupted =
+            subtype == "interrupted" || stop_reason == Some("interrupted") || is_interrupting;
+        if !is_interrupted && frame.get("is_error").and_then(Value::as_bool) == Some(true) {
+            let message = result_error_message(frame, subtype);
+            let limit =
+                claude_result_usage_limit(frame, &message, rate_limit_reset_at_ms, now_epoch_ms());
+            if limit.is_none() && !is_auth_error(&message) && is_transient_network_error(&message)
+            {
+                if let Some(mut turn) = self.active_turn.take() {
+                    self.flush_open_buffers(&mut turn).await;
+                    self.active_turn = Some(turn);
+                }
+                if self.schedule_network_retry(message.clone()).await {
+                    return;
+                }
+            }
+        }
+        let end = if is_interrupted {
             TurnEnd::Interrupted {
                 reason: "cancelled".to_string(),
             }
@@ -2115,17 +2423,40 @@ impl ClaudeActor {
     async fn on_process_exited(&mut self) {
         self.cancel_orphaned_approvals().await;
         self.cancel_orphaned_user_inputs().await;
-        if let Some(turn) = self.active_turn.as_ref() {
-            let end = if turn.is_interrupting {
+        if self.pending_retry.is_some() {
+            self.stop_process(true, false).await;
+            return;
+        }
+        let stderr = self.stderr_summary();
+        if self.active_turn.is_some() {
+            let is_interrupting = self
+                .active_turn
+                .as_ref()
+                .is_some_and(|turn| turn.is_interrupting);
+            let can_retry = !is_interrupting
+                && is_transient_network_error(&stderr)
+                && (self.active_turn.as_ref().is_some_and(|turn| !turn.has_progress)
+                    || self.session_id.is_some());
+            if can_retry {
+                if let Some(mut turn) = self.active_turn.take() {
+                    self.flush_open_buffers(&mut turn).await;
+                    self.active_turn = Some(turn);
+                }
+                self.stop_process(true, false).await;
+                if self.schedule_network_retry(stderr.clone()).await {
+                    return;
+                }
+            }
+            let end = if is_interrupting {
                 TurnEnd::Interrupted {
                     reason: "process exited during interrupt".to_string(),
                 }
             } else {
-                let stderr = self.stderr_summary();
-                let message = if stderr.is_empty() {
+                let trimmed = stderr.trim();
+                let message = if trimmed.is_empty() {
                     "Claude Code exited unexpectedly".to_string()
                 } else {
-                    format!("Claude Code exited unexpectedly: {stderr}")
+                    format!("Claude Code exited unexpectedly: {trimmed}")
                 };
                 let auth_required = is_auth_error(&message);
                 TurnEnd::Failed {
@@ -2139,12 +2470,14 @@ impl ClaudeActor {
     }
 
     async fn shutdown(&mut self) {
+        self.pending_retry = None;
         if self.active_turn.is_some() {
             self.cancel_all_pending_approvals(true).await;
             self.cancel_all_pending_user_inputs(true).await;
-            if let Err(err) = self
-                .send_control_request("int", json!({ "subtype": "interrupt" }))
-                .await
+            if self.process.is_some()
+                && let Err(err) = self
+                    .send_control_request("int", json!({ "subtype": "interrupt" }))
+                    .await
             {
                 debug!(error = %err, "failed to send interrupt during shutdown");
             }
@@ -2159,6 +2492,7 @@ impl ClaudeActor {
     async fn run(mut self, mut cmd_rx: mpsc::Receiver<SessionCommand>) {
         loop {
             let timer = self.interrupt_stage;
+            let pending_retry_deadline = self.pending_retry.as_ref().map(|retry| retry.deadline);
             let has_process = self.process.is_some();
             tokio::select! {
                 cmd_opt = cmd_rx.recv() => {
@@ -2196,6 +2530,14 @@ impl ClaudeActor {
                     if let Some((_, stage)) = timer {
                         self.on_interrupt_timer(stage).await;
                     }
+                }
+                _ = async {
+                    match pending_retry_deadline {
+                        Some(deadline) => tokio::time::sleep_until(deadline).await,
+                        None => std::future::pending().await,
+                    }
+                }, if pending_retry_deadline.is_some() => {
+                    self.execute_pending_retry().await;
                 }
             }
         }

@@ -20,4 +20,10 @@ providerText?: string | null,
 /**
  * Structured client context sent with the message (for example inline diff comments).
  */
-contextJson?: JsonValue | null, };
+contextJson?: JsonValue | null, 
+/**
+ * The agent to run this message on. When it differs from the thread's agent, the thread is
+ * handed to it (with the conversation so far) before the message starts; a steer or queued
+ * message waits for the running turn to end first.
+ */
+providerAgentId?: string | null, };

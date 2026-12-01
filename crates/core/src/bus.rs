@@ -4,13 +4,14 @@ use std::collections::HashMap;
 
 use kingscode_protocol::{
     DurableEvent, EphemeralDelta, InFlightMessage, InFlightSnapshot, PendingApproval,
-    PendingUserInput, ThreadEventRecord,
+    PendingUserInput, ProviderRetryStatus, ThreadEventRecord,
 };
 use parking_lot::Mutex;
 use tokio::sync::broadcast;
 
 const THREAD_CHANNEL_CAPACITY: usize = 1024;
 const GLOBAL_CHANNEL_CAPACITY: usize = 1024;
+const TURN_END_CHANNEL_CAPACITY: usize = 256;
 const MAX_IN_FLIGHT_BYTES: usize = 256 * 1024;
 
 /// Items transmitted over a live thread subscription channel.
@@ -56,15 +57,18 @@ impl ThreadChannelState {
 pub struct EventBus {
     threads: Mutex<HashMap<String, ThreadChannelState>>,
     global_sender: broadcast::Sender<GlobalBroadcastItem>,
+    turn_end_sender: broadcast::Sender<ThreadEventRecord>,
     global_seq: Mutex<i64>,
 }
 
 impl EventBus {
     pub fn new() -> Self {
         let (global_sender, _rx) = broadcast::channel(GLOBAL_CHANNEL_CAPACITY);
+        let (turn_end_sender, _turn_rx) = broadcast::channel(TURN_END_CHANNEL_CAPACITY);
         Self {
             threads: Mutex::new(HashMap::new()),
             global_sender,
+            turn_end_sender,
             global_seq: Mutex::new(0),
         }
     }
@@ -86,6 +90,11 @@ impl EventBus {
     /// Subscribes to the global `threads` status stream.
     pub fn subscribe_global(&self) -> broadcast::Receiver<GlobalBroadcastItem> {
         self.global_sender.subscribe()
+    }
+
+    /// Subscribes to committed terminal turn events (`TurnCompleted`, `TurnInterrupted`, `TurnFailed`).
+    pub fn subscribe_turn_ends(&self) -> broadcast::Receiver<ThreadEventRecord> {
+        self.turn_end_sender.subscribe()
     }
 
     /// Captures currently buffered ephemeral messages alongside pending approvals and user inputs.
@@ -207,10 +216,19 @@ impl EventBus {
                 }
                 DurableEvent::TurnCompleted { turn_id, .. }
                 | DurableEvent::TurnInterrupted { turn_id, .. }
-                | DurableEvent::TurnFailed { turn_id, .. } => {
+                | DurableEvent::TurnFailed { turn_id, .. }
+                | DurableEvent::ProviderRetryUpdated {
+                    turn_id,
+                    status: ProviderRetryStatus::Running,
+                    ..
+                } => {
                     entry.in_flight.retain(|key, _| key.turn_id != *turn_id);
                 }
                 _ => {}
+            }
+
+            if is_turn_terminal {
+                let _ = self.turn_end_sender.send(record.clone());
             }
 
             let _ = entry
@@ -336,5 +354,78 @@ mod tests {
             rx_recreated.try_recv(),
             Ok(ThreadBroadcastItem::Durable(_))
         ));
+    }
+
+    #[test]
+    fn subscribe_turn_ends_receives_only_terminal_turn_events() {
+        let bus = EventBus::new();
+        let mut rx = bus.subscribe_turn_ends();
+
+        bus.publish_committed_thread_event(ThreadEventRecord {
+            thread_id: "thread-1".to_string(),
+            seq: 1,
+            turn_id: Some("turn-1".to_string()),
+            event: DurableEvent::MessageCompleted {
+                thread_id: "thread-1".to_string(),
+                turn_id: "turn-1".to_string(),
+                message_id: "msg-1".to_string(),
+                content_index: 0,
+                text: "hello".to_string(),
+            },
+            created_at_ms: 900,
+        });
+        assert!(rx.try_recv().is_err());
+
+        bus.publish_committed_thread_event(turn_completed_record("thread-1", "turn-1"));
+        bus.publish_committed_thread_event(ThreadEventRecord {
+            thread_id: "thread-1".to_string(),
+            seq: 3,
+            turn_id: Some("turn-2".to_string()),
+            event: DurableEvent::TurnInterrupted {
+                thread_id: "thread-1".to_string(),
+                turn_id: "turn-2".to_string(),
+                reason: "cancelled".to_string(),
+                finished_at_ms: 1_100,
+            },
+            created_at_ms: 1_100,
+        });
+        bus.publish_committed_thread_event(ThreadEventRecord {
+            thread_id: "thread-1".to_string(),
+            seq: 4,
+            turn_id: Some("turn-3".to_string()),
+            event: DurableEvent::TurnFailed {
+                thread_id: "thread-1".to_string(),
+                turn_id: "turn-3".to_string(),
+                message: "error".to_string(),
+                auth_required: false,
+                failure_class: None,
+                usage_limit_reset_at_ms: None,
+                finished_at_ms: 1_200,
+            },
+            created_at_ms: 1_200,
+        });
+
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ThreadEventRecord {
+                event: DurableEvent::TurnCompleted { .. },
+                ..
+            })
+        ));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ThreadEventRecord {
+                event: DurableEvent::TurnInterrupted { .. },
+                ..
+            })
+        ));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ThreadEventRecord {
+                event: DurableEvent::TurnFailed { .. },
+                ..
+            })
+        ));
+        assert!(rx.try_recv().is_err());
     }
 }

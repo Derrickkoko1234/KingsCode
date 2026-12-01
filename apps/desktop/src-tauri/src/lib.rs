@@ -5,6 +5,7 @@ mod native_io;
 mod navigation;
 mod notifications;
 mod preview;
+mod runtime_watchdog;
 mod update_channel;
 
 use std::path::{Path, PathBuf};
@@ -1271,6 +1272,7 @@ pub fn run() {
                 Err(err) => return Err(err),
             };
             let data_dir_fallback = data_dir.clone();
+            runtime_watchdog::spawn(setup_runtime.clone(), data_dir.clone());
 
             // Zero-race bootstrap: bind loopback synchronously BEFORE creating the WebView window.
             let std_listener = match std::net::TcpListener::bind("127.0.0.1:0") {

@@ -32,8 +32,11 @@ kingscode-protocol = { path = "../protocol" }
 kingscode-pty = { path = "../pty" }
 kingscode-usage = { path = "../usage" }
 parking_lot.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 subtle.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

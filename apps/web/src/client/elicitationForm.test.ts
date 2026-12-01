@@ -265,4 +265,28 @@ describe("withOptionalChoices", () => {
       content: { answered: ["tier"] },
     });
   });
+
+  it("asks a title-only question and shows a chosen option by its label", () => {
+    // Antigravity puts each question in the field title and answers with the option's const.
+    const schema = {
+      properties: {
+        q1: {
+          type: "string",
+          title: "Where should the worker live?",
+          oneOf: [
+            { const: "1", title: "In this repo" },
+            { const: "2", title: "In a separate folder" },
+          ],
+        },
+      },
+    };
+    const form = parseElicitationForm(schema, "The agent has 1 question.");
+    expect(form?.questions[0]).toMatchObject({
+      header: "Question 1",
+      question: "Where should the worker live?",
+    });
+    expect(answersFromElicitationContent(schema, "The agent has 1 question.", { q1: "2" })).toEqual(
+      { q1: "In a separate folder" },
+    );
+  });
 });

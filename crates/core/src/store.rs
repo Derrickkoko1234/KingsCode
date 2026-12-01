@@ -955,7 +955,7 @@ const TURN_CONTENT_EVENT_KINDS_SQL: &str = "('turn_started', 'user_message', 'me
      'thinking_completed', 'tool_call_started', 'tool_call_updated', 'tool_call_finished', \
      'permission_requested', 'permission_resolved', 'user_input_requested', 'user_input_resolved', \
      'plan_updated', 'proposed_plan', 'context_usage', 'turn_completed', 'turn_interrupted', \
-     'turn_failed', 'checkpoint_captured')";
+     'turn_failed', 'provider_retry_updated', 'checkpoint_captured', 'agent_handed_off')";
 
 fn durable_event_kind(event: &DurableEvent) -> &'static str {
     match event {
@@ -979,6 +979,7 @@ fn durable_event_kind(event: &DurableEvent) -> &'static str {
         DurableEvent::TurnCompleted { .. } => "turn_completed",
         DurableEvent::TurnInterrupted { .. } => "turn_interrupted",
         DurableEvent::TurnFailed { .. } => "turn_failed",
+        DurableEvent::ProviderRetryUpdated { .. } => "provider_retry_updated",
         DurableEvent::SessionExited { .. } => "session_exited",
         DurableEvent::ThreadStatusChanged { .. } => "thread_status_changed",
         DurableEvent::ProjectUpdated { .. } => "project_updated",
@@ -987,6 +988,7 @@ fn durable_event_kind(event: &DurableEvent) -> &'static str {
         DurableEvent::ThreadDeleted { .. } => "thread_deleted",
         DurableEvent::CheckpointCaptured { .. } => "checkpoint_captured",
         DurableEvent::ThreadRolledBack { .. } => "thread_rolled_back",
+        DurableEvent::AgentHandedOff { .. } => "agent_handed_off",
     }
 }
 
@@ -1070,6 +1072,21 @@ impl CoreStore {
 
     pub fn subscribe_global_threads(&self) -> broadcast::Receiver<GlobalBroadcastItem> {
         self.bus.subscribe_global()
+    }
+
+    pub fn subscribe_turn_ends(&self) -> broadcast::Receiver<ThreadEventRecord> {
+        self.bus.subscribe_turn_ends()
+    }
+
+    pub async fn count_projects(&self) -> Result<i64, CoreError> {
+        let row = match sqlx::query("SELECT COUNT(*) AS count FROM projects")
+            .fetch_one(self.db.reader())
+            .await
+        {
+            Ok(row) => row,
+            Err(err) => return Err(db_err("count_projects", err)),
+        };
+        row_i64(&row, "count")
     }
 
     pub async fn list_projects(&self) -> Result<Vec<Project>, CoreError> {
@@ -2613,6 +2630,27 @@ impl CoreStore {
             },
             None => Ok(None),
         }
+    }
+
+    /// Counts committed `tool_call_started` events recorded for `turn_id`.
+    pub async fn count_turn_tool_calls(
+        &self,
+        thread_id: &str,
+        turn_id: &str,
+    ) -> Result<i64, CoreError> {
+        let row = match sqlx::query(
+            "SELECT COUNT(*) AS count FROM thread_events \
+             WHERE thread_id = ? AND turn_id = ? AND kind = 'tool_call_started'",
+        )
+        .bind(thread_id)
+        .bind(turn_id)
+        .fetch_one(self.db.reader())
+        .await
+        {
+            Ok(row) => row,
+            Err(err) => return Err(db_err("count_turn_tool_calls", err)),
+        };
+        row_i64(&row, "count")
     }
 
     /// Records a turn's pre-turn checkpoint (or why none was captured, via `status` and

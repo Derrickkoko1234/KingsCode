@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use kingscode_agents::network_retry::NetworkRetryPolicy;
 use kingscode_agents::{
     AgentManager, CheckpointFuture, PostCheckpointOutcome, PreCheckpointOutcome, TurnCheckpointHook,
 };
@@ -15,8 +16,8 @@ use kingscode_protocol::{
     AgentAuthMethodKind, AgentAuthState, AgentConfigValue, AppSettings, ApprovalDecision,
     ApprovalRuleDecision, ApprovalRulesUpsertParams, ApprovalStatus, CheckpointFileSummary,
     DurableEvent, EphemeralDelta, InteractionMode, PendingRequestKind, ProjectAddParams,
-    ProjectUpdateParams, ProviderKind, RuntimeMode, ThreadCreateParams, ThreadStatus, TurnStatus,
-    UserInputAction, UserInputStatus,
+    ProjectUpdateParams, ProviderKind, ProviderRetryStatus, RuntimeMode, ThreadCreateParams,
+    ThreadStatus, TurnStatus, UserInputAction, UserInputStatus,
 };
 use kingscode_test_fixtures::fake_claude_cli_bin_path;
 use parking_lot::Mutex;
@@ -1347,6 +1348,167 @@ async fn claude_tool_result_images_are_stored_as_blobs_and_referenced_by_the_eve
     }
     let stored_events = ok_or_panic(serde_json::to_string(&replay.initial.events), "to json");
     assert!(!stored_events.contains(kingscode_test_fixtures::TINY_PNG_BASE64));
+
+    fx.manager.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn claude_forwards_api_retry_system_event() {
+    let fx = setup(None).await;
+    let mut sub = ok_or_panic(
+        fx.store.subscribe_thread(&fx.thread_id, 0).await,
+        "subscribe",
+    );
+    fx.send("trigger_api_retry").await;
+    let items = collect_until(&mut sub.live_rx, is_turn_end).await;
+    let events = durable_events(&items);
+    assert!(matches!(
+        events.last(),
+        Some(DurableEvent::TurnCompleted { .. })
+    ));
+
+    let retry_events: Vec<_> = events
+        .iter()
+        .filter_map(|ev| match ev {
+            DurableEvent::ProviderRetryUpdated {
+                status,
+                attempt,
+                max_attempts,
+                retry_delay_ms,
+                message,
+                ..
+            } => Some((
+                *status,
+                *attempt,
+                *max_attempts,
+                *retry_delay_ms,
+                message.clone(),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        retry_events,
+        vec![
+            (
+                ProviderRetryStatus::Running,
+                1,
+                Some(5),
+                Some(500),
+                "Connection error (HTTP 503)".to_string(),
+            ),
+            (
+                ProviderRetryStatus::Completed,
+                1,
+                Some(5),
+                None,
+                "Connection error (HTTP 503)".to_string(),
+            ),
+        ]
+    );
+    let completed: Vec<&str> = events.iter().filter_map(|ev| completed_text(ev)).collect();
+    assert_eq!(completed, vec!["Recovered after api_retry."]);
+
+    fx.manager.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn claude_retries_transient_network_result_and_recovers() {
+    let fx = setup(None).await;
+    fx.manager.set_network_retry_policy(NetworkRetryPolicy {
+        max_attempts: 3,
+        initial_delay: Duration::from_millis(20),
+        max_delay: Duration::from_millis(40),
+        max_elapsed: Duration::from_secs(5),
+    });
+    let mut sub = ok_or_panic(
+        fx.store.subscribe_thread(&fx.thread_id, 0).await,
+        "subscribe",
+    );
+    fx.send("trigger_transient_network_result_once").await;
+    let items = collect_until(&mut sub.live_rx, is_turn_end).await;
+    let events = durable_events(&items);
+    assert!(matches!(
+        events.last(),
+        Some(DurableEvent::TurnCompleted { .. })
+    ));
+
+    let retry_statuses: Vec<ProviderRetryStatus> = events
+        .iter()
+        .filter_map(|ev| match ev {
+            DurableEvent::ProviderRetryUpdated { status, .. } => Some(*status),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        retry_statuses,
+        vec![
+            ProviderRetryStatus::Running,
+            ProviderRetryStatus::Completed
+        ]
+    );
+    let completed: Vec<&str> = events.iter().filter_map(|ev| completed_text(ev)).collect();
+    assert_eq!(completed, vec!["Recovered after transient result."]);
+
+    fx.manager.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn claude_interrupt_cancels_pending_network_retry_immediately() {
+    let fx = setup(None).await;
+    fx.manager.set_network_retry_policy(NetworkRetryPolicy {
+        max_attempts: 5,
+        initial_delay: Duration::from_secs(30),
+        max_delay: Duration::from_secs(30),
+        max_elapsed: Duration::from_secs(120),
+    });
+    let mut sub = ok_or_panic(
+        fx.store.subscribe_thread(&fx.thread_id, 0).await,
+        "subscribe",
+    );
+    fx.send("trigger_transient_network_result_always").await;
+    wait_for_event(&mut sub.live_rx, |ev| {
+        matches!(
+            ev,
+            DurableEvent::ProviderRetryUpdated {
+                status: ProviderRetryStatus::Running,
+                ..
+            }
+        )
+    })
+    .await;
+
+    let started = std::time::Instant::now();
+    ok_or_panic(fx.manager.interrupt_turn(&fx.thread_id).await, "interrupt");
+    let items = collect_until(&mut sub.live_rx, is_turn_end).await;
+    let live_events = durable_events(&items);
+    assert!(matches!(
+        live_events.last(),
+        Some(DurableEvent::TurnInterrupted { .. })
+    ));
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "interrupt during retry wait took too long: {:?}",
+        started.elapsed()
+    );
+
+    let replay = ok_or_panic(fx.store.subscribe_thread(&fx.thread_id, 0).await, "replay");
+    let retry_statuses: Vec<ProviderRetryStatus> = replay
+        .initial
+        .events
+        .iter()
+        .filter_map(|rec| match rec.event {
+            DurableEvent::ProviderRetryUpdated { status, .. } => Some(status),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        retry_statuses,
+        vec![
+            ProviderRetryStatus::Running,
+            ProviderRetryStatus::Interrupted
+        ]
+    );
 
     fx.manager.shutdown_all().await;
 }

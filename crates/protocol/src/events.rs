@@ -6,8 +6,8 @@ use ts_rs::TS;
 
 use crate::domain::{
     ApprovalDecision, ApprovalRuleCandidate, ApprovalStatus, AttachmentRef, CheckpointFileSummary,
-    PlanEntry, Project, QueuedMessage, Thread, ThreadStatus, ToolOutputImageRef, TurnFailureClass,
-    UserInputStatus,
+    PlanEntry, Project, ProviderRetryStatus, QueuedMessage, Thread, ThreadStatus,
+    ToolOutputImageRef, TurnFailureClass, UserInputStatus,
 };
 use crate::rpc::AgentSlashCommand;
 
@@ -199,6 +199,24 @@ pub enum DurableEvent {
         #[ts(type = "number")]
         finished_at_ms: i64,
     },
+    /// Provider-level retry state within an active turn (transient network cutout or provider
+    /// backoff). Repeated updates for the same turn replace the single retry item.
+    ProviderRetryUpdated {
+        thread_id: String,
+        turn_id: String,
+        status: ProviderRetryStatus,
+        message: String,
+        #[ts(type = "number")]
+        attempt: u32,
+        #[serde(default)]
+        #[ts(optional = nullable, type = "number")]
+        max_attempts: Option<u32>,
+        #[serde(default)]
+        #[ts(optional = nullable, type = "number")]
+        retry_delay_ms: Option<u64>,
+        #[ts(type = "number")]
+        updated_at_ms: i64,
+    },
     SessionExited {
         thread_id: String,
         code: Option<i32>,
@@ -241,6 +259,16 @@ pub enum DurableEvent {
         restore_files: bool,
         head_drifted: bool,
         warning: Option<String>,
+    },
+    /// The thread moved to another agent at the start of `turn_id`, which receives the
+    /// conversation so far as context.
+    AgentHandedOff {
+        thread_id: String,
+        turn_id: String,
+        from_agent_id: String,
+        from_model: Option<String>,
+        to_agent_id: String,
+        to_model: Option<String>,
     },
 }
 

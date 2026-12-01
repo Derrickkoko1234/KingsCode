@@ -345,6 +345,7 @@ struct SessionState {
     mcp_config: Option<String>,
     emitted_init: bool,
     signed_out: bool,
+    transient_result_failed: bool,
 }
 
 impl SessionState {
@@ -590,6 +591,51 @@ fn handle_user_turn(msg: &Value, rx: &Receiver<Value>, state: &mut SessionState)
             "api_error": "usage_limit_reached",
             "session_id": state.session_id,
             "result": notice
+        }));
+        return;
+    }
+
+    if prompt_text.contains("trigger_api_retry") {
+        write_frame(&json!({
+            "type": "system",
+            "subtype": "api_retry",
+            "session_id": state.session_id,
+            "attempt": 1,
+            "max_retries": 5,
+            "retry_delay_ms": 500,
+            "error": "Connection error",
+            "error_status": 503
+        }));
+        send_assistant_text(&state.session_id, "Recovered after api_retry.");
+        send_result_success(&state.session_id);
+        return;
+    }
+
+    if prompt_text.contains("trigger_transient_network_result_once") {
+        if !state.transient_result_failed {
+            state.transient_result_failed = true;
+            write_frame(&json!({
+                "type": "result",
+                "subtype": "error_during_execution",
+                "is_error": true,
+                "session_id": state.session_id,
+                "result": "Connection error: ECONNRESET"
+            }));
+        } else {
+            state.transient_result_failed = false;
+            send_assistant_text(&state.session_id, "Recovered after transient result.");
+            send_result_success(&state.session_id);
+        }
+        return;
+    }
+
+    if prompt_text.contains("trigger_transient_network_result_always") {
+        write_frame(&json!({
+            "type": "result",
+            "subtype": "error_during_execution",
+            "is_error": true,
+            "session_id": state.session_id,
+            "result": "Connection error: ECONNRESET"
         }));
         return;
     }
@@ -1107,6 +1153,7 @@ fn main() {
         mcp_config: opts.mcp_config,
         emitted_init: false,
         signed_out,
+        transient_result_failed: false,
     };
 
     let (tx, rx) = mpsc::channel::<Value>();

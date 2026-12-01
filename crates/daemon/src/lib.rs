@@ -16,6 +16,7 @@ pub mod project_folders;
 pub mod pty_rpc;
 mod scratch;
 pub mod storage_cleanup;
+pub mod telemetry;
 pub mod usage_limit_resume;
 pub mod ws;
 
@@ -117,6 +118,8 @@ pub struct DaemonState {
     pub mcp: mcp::McpHub,
     /// On-demand poller for local dev servers attributed to threads.
     pub local_servers: Arc<local_servers::LocalServerMonitor>,
+    /// Anonymous opt-in telemetry service (strictly off until opted in).
+    pub telemetry: Arc<telemetry::TelemetryService>,
 }
 
 impl DaemonState {
@@ -298,6 +301,8 @@ impl DaemonHandle {
         let mcp = mcp::McpHub::new(port, &config.data_dir, store.clone());
         agent_manager.set_mcp_provider(mcp.provider());
 
+        let telemetry = Arc::new(telemetry::TelemetryService::init(&store, &config.app_version).await);
+
         let state = Arc::new(DaemonState {
             port,
             expected_host: format!("127.0.0.1:{port}"),
@@ -323,9 +328,12 @@ impl DaemonHandle {
             background: background::BackgroundState::default(),
             mcp,
             local_servers: Arc::new(local_servers::LocalServerMonitor::new()),
+            telemetry,
         });
         local_servers::spawn_local_server_poller(Arc::clone(&state));
         mcp::spawn_turn_end_watcher(Arc::clone(&state));
+        telemetry::spawn_turn_telemetry_watcher(Arc::clone(&state));
+        telemetry::spawn_app_started_event(Arc::clone(&state));
         background::apply_ui_settings(&state).await;
         background::spawn_background_loops(Arc::clone(&state));
         background::spawn_idle_compaction_loop(Arc::clone(&state));
@@ -382,6 +390,7 @@ impl DaemonHandle {
         self.state.setup_runner.shutdown_all().await;
         self.state.clone_manager.shutdown_all().await;
         self.state.workspace_watcher.shutdown_all();
+        self.state.telemetry.flush_and_shutdown().await;
 
         let tx_opt = self.shutdown_tx.lock().take();
         if let Some(tx) = tx_opt {

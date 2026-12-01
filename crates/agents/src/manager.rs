@@ -31,6 +31,7 @@ use crate::claude::{
 use crate::install::{InstallEffects, InstallManager};
 use crate::login::{LoginLaunch, LoginManager};
 use crate::mcp_access::McpSessionProvider;
+use crate::network_retry::NetworkRetryPolicy;
 use crate::probe::{
     ProbeCache, logout_until_cancelled, probe_until_cancelled, prompt_once_until_cancelled,
 };
@@ -106,6 +107,8 @@ pub struct AgentManager {
     mcp_provider: OnceLock<Arc<dyn McpSessionProvider>>,
     /// Threads with a rollback in progress; no turn may start on them meanwhile.
     rolling_back_threads: Arc<Mutex<HashSet<String>>>,
+    /// Policy governing automatic in-turn retries on transient network cutouts.
+    network_retry_policy: Mutex<NetworkRetryPolicy>,
 }
 
 /// Marks a thread as rolling back until dropped; see [`AgentManager::begin_rollback`].
@@ -176,6 +179,7 @@ impl AgentManager {
             checkpoint_hook: OnceLock::new(),
             mcp_provider: OnceLock::new(),
             rolling_back_threads: Arc::new(Mutex::new(HashSet::new())),
+            network_retry_policy: Mutex::new(NetworkRetryPolicy::default()),
         });
         // Runs apart from the actors so a finished turn can start the next one without an
         // actor waiting on itself; holds only a weak reference so the manager can drop.
@@ -213,6 +217,11 @@ impl AgentManager {
     pub fn set_agent_override(&self, agent_id: &str, command: String, args: Vec<String>) {
         let mut guard = self.agent_overrides.lock();
         guard.insert(agent_id.to_string(), (command, args));
+    }
+
+    /// Overrides the in-turn network-retry policy for future session actors (useful in tests).
+    pub fn set_network_retry_policy(&self, policy: NetworkRetryPolicy) {
+        *self.network_retry_policy.lock() = policy;
     }
 
     /// Marks `thread_id` as rolling back until the returned guard drops. While it is held,
@@ -850,6 +859,37 @@ impl AgentManager {
         provider_text: Option<String>,
         context_json: Option<serde_json::Value>,
     ) -> Result<Turn, AgentError> {
+        self.send_turn_on_agent(
+            thread_id,
+            text,
+            attachments,
+            model,
+            config_values,
+            message_id,
+            provider_text,
+            context_json,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::send_turn`] on `provider_agent_id` when given. When it differs from the thread's
+    /// agent, the thread is handed to it first: the old agent's session stops, the new agent
+    /// gets the conversation so far with this prompt, and the turn opens with an
+    /// `AgentHandedOff` event.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_turn_on_agent(
+        &self,
+        thread_id: &str,
+        text: String,
+        attachments: Vec<AttachmentRef>,
+        model: Option<String>,
+        config_values: Vec<AgentConfigValue>,
+        message_id: Option<String>,
+        provider_text: Option<String>,
+        context_json: Option<serde_json::Value>,
+        provider_agent_id: Option<String>,
+    ) -> Result<Turn, AgentError> {
         if self.shutting_down.load(Ordering::SeqCst) {
             return Err(AgentError::ShuttingDown);
         }
@@ -874,6 +914,28 @@ impl AgentManager {
                 Ok(None) => {}
                 Err(err) => return Err(AgentError::Core(err)),
             }
+        }
+
+        let mut thread = thread;
+        let mut handed_off_from: Option<(String, Option<String>)> = None;
+        if let Some(target) = other_agent_id(&thread, provider_agent_id.as_deref()) {
+            // Resolve first, so an unknown agent leaves the thread where it was.
+            if let Err(err) = self.resolve_acp_agent(&target).await {
+                return Err(err);
+            }
+            let from = (thread.provider_agent_id.clone(), thread.model.clone());
+            thread = match self
+                .store
+                .update_thread_model_selection(thread_id, model.as_deref(), Some(&target))
+                .await
+            {
+                Ok(t) => t,
+                Err(err) => return Err(AgentError::Core(err)),
+            };
+            if let Err(err) = self.hand_off_conversation(thread_id).await {
+                return Err(err);
+            }
+            handed_off_from = Some(from);
         }
 
         let project = match self.store.get_project(&thread.project_id).await {
@@ -935,6 +997,26 @@ impl AgentManager {
                 },
             )
             .await
+        {
+            return Err(AgentError::Core(err));
+        }
+
+        if let Some((from_agent_id, from_model)) = handed_off_from
+            && let Err(err) = self
+                .store
+                .append_durable_event(
+                    thread_id,
+                    Some(&turn.id),
+                    DurableEvent::AgentHandedOff {
+                        thread_id: thread_id.to_string(),
+                        turn_id: turn.id.clone(),
+                        from_agent_id,
+                        from_model,
+                        to_agent_id: thread.provider_agent_id.clone(),
+                        to_model: thread.model.clone(),
+                    },
+                )
+                .await
         {
             return Err(AgentError::Core(err));
         }
@@ -1019,6 +1101,7 @@ impl AgentManager {
         });
         let checkpoint_hook = self.checkpoint_hook.get().cloned();
         let env = self.agent_env(&agent);
+        let retry_policy = *self.network_retry_policy.lock();
         let handle =
             if is_claude {
                 let tx =
@@ -1043,6 +1126,7 @@ impl AgentManager {
                                 .collect(),
                             env,
                             trust_claude_settings: project.trust_claude_settings,
+                            retry_policy,
                         },
                         self.store.clone(),
                         Arc::clone(&self.active_turns),
@@ -1065,6 +1149,7 @@ impl AgentManager {
                         command: agent.command,
                         args: agent.args,
                         env,
+                        retry_policy,
                     },
                     self.store.clone(),
                     Arc::clone(&self.active_turns),
@@ -1171,7 +1256,12 @@ impl AgentManager {
             return self.start_message_now(thread_id, message).await;
         }
         let live = self.sessions.lock().get(thread_id).cloned();
+        // A message for another agent can't go into this agent's turn: it interrupts the turn
+        // and starts on the new agent once the interruption lands.
+        let switches_agent =
+            other_agent_id(&thread, message.provider_agent_id.as_deref()).is_some();
         if thread.status == ThreadStatus::Running
+            && !switches_agent
             && let Some(handle) = live.filter(|handle| handle.supports_mid_turn_input)
             && let Some(turn_id) = thread.latest_turn_id.clone()
         {
@@ -1327,7 +1417,7 @@ impl AgentManager {
         }
 
         let turn = match self
-            .send_turn(
+            .send_turn_on_agent(
                 thread_id,
                 queued.text.clone(),
                 queued.attachments.clone(),
@@ -1336,6 +1426,7 @@ impl AgentManager {
                 queued.message_id.clone(),
                 queued.provider_text.clone(),
                 queued.context_json.clone(),
+                queued.provider_agent_id.clone(),
             )
             .await
         {
@@ -1431,7 +1522,7 @@ impl AgentManager {
         message: NewQueuedMessage,
     ) -> Result<TurnFollowUpResult, AgentError> {
         match self
-            .send_turn(
+            .send_turn_on_agent(
                 thread_id,
                 message.text,
                 message.attachments,
@@ -1440,6 +1531,7 @@ impl AgentManager {
                 message.message_id,
                 message.provider_text,
                 message.context_json,
+                message.provider_agent_id,
             )
             .await
         {
@@ -1665,6 +1757,30 @@ impl AgentManager {
 
     /// Stops the thread's live session (if any) and waits, bounded, for its process to exit,
     /// so the next turn starts a fresh process (after a rollback, or to fork the session).
+    /// Gives the thread's agent the conversation so far after the thread moved to it from
+    /// another agent: the old agent's session stops, and the next prompt carries the transcript.
+    pub async fn hand_off_conversation(&self, thread_id: &str) -> Result<(), AgentError> {
+        self.evict_session(thread_id).await;
+        let transcript = match self.store.conversation_transcript(thread_id).await {
+            Ok(text) => text,
+            Err(err) => return Err(AgentError::Core(err)),
+        };
+        if transcript.is_empty() {
+            return Ok(());
+        }
+        let note = format!(
+            "This conversation was moved to you from another coding agent. The conversation so far was:\n\n{transcript}\n\nContinue from there."
+        );
+        match self
+            .store
+            .set_thread_rollback_state(thread_id, Some(&note), false)
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(err) => Err(AgentError::Core(err)),
+        }
+    }
+
     pub async fn evict_session(&self, thread_id: &str) {
         let handle_opt = self.sessions.lock().remove(thread_id);
         let Some(handle) = handle_opt else {
@@ -1850,6 +1966,14 @@ fn is_thread_busy(thread: &Thread) -> bool {
     thread.status == ThreadStatus::Running || thread.status == ThreadStatus::WaitingApproval
 }
 
+/// The agent a message asks for, when it is set and differs from the thread's own.
+fn other_agent_id(thread: &Thread, requested: Option<&str>) -> Option<String> {
+    match requested.map(str::trim) {
+        Some(id) if !id.is_empty() && id != thread.provider_agent_id => Some(id.to_string()),
+        _ => None,
+    }
+}
+
 enum TextGenerationReply {
     Json(serde_json::Value),
     Text(String),
@@ -1999,6 +2123,7 @@ mod tests {
             config_values: Vec::new(),
             provider_text: None,
             context_json: None,
+            provider_agent_id: None,
         };
 
         let result = manager

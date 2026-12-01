@@ -229,6 +229,20 @@ pub enum TurnFailureClass {
     UsageLimit,
 }
 
+/// Lifecycle state of an in-turn provider retry (`DurableEvent::ProviderRetryUpdated`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderRetryStatus {
+    /// Waiting to retry or re-attempting the provider request.
+    Running,
+    /// A retry succeeded and the provider resumed producing output.
+    Completed,
+    /// Retries were exhausted or ended in a non-retryable failure.
+    Failed,
+    /// The user or daemon interrupted the turn while retrying.
+    Interrupted,
+}
+
 /// A turn stopped by an agent usage limit, and what the user chose to do about it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -451,6 +465,11 @@ pub struct QueuedMessage {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub context_json: Option<serde_json::Value>,
+    /// The agent this message is for when it differs from the thread's: starting it hands the
+    /// thread to that agent.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub provider_agent_id: Option<String>,
     #[ts(type = "number")]
     pub created_at_ms: i64,
 }

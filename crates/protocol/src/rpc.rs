@@ -728,6 +728,12 @@ pub struct TurnSendParams {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub context_json: Option<serde_json::Value>,
+    /// The agent to run this message on. When it differs from the thread's agent, the thread is
+    /// handed to it (with the conversation so far) before the message starts; a steer or queued
+    /// message waits for the running turn to end first.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub provider_agent_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -2797,4 +2803,82 @@ pub struct LocalServersListResult {
     pub servers: Vec<DiscoveredLocalServerInfo>,
     #[ts(type = "number")]
     pub scanned_at_ms: i64,
+}
+
+/// User consent preference for anonymous product telemetry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum TelemetryConsent {
+    Unset,
+    OptedIn,
+    OptedOut,
+}
+
+/// Reason anonymous telemetry emission is currently inactive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum TelemetryDisabledReason {
+    EnvDoNotTrack,
+    EnvDisabled,
+    CiEnvironment,
+    NotConfigured,
+    ConsentUnset,
+    ConsentOptedOut,
+}
+
+/// Current telemetry consent and effective delivery state (`telemetry.status`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct TelemetryStatusResult {
+    pub consent: TelemetryConsent,
+    pub effective_enabled: bool,
+    pub disabled_reason: Option<TelemetryDisabledReason>,
+    pub install_id_hash: String,
+    pub endpoint_configured: bool,
+}
+
+/// Params for `telemetry.set_consent`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct TelemetrySetConsentParams {
+    pub consent: TelemetryConsent,
+}
+
+/// Response for `telemetry.set_consent`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct TelemetrySetConsentResult {
+    pub status: TelemetryStatusResult,
+}
+
+/// Closed allowlist of UI-originated telemetry events (`telemetry.track`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum TelemetryUiEventKind {
+    OnboardingStarted,
+    OnboardingStepViewed,
+    OnboardingCompleted,
+    OnboardingSkipped,
+    PreviewOpened,
+    TerminalOpened,
+}
+
+/// Params for `telemetry.track`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct TelemetryTrackParams {
+    pub event: TelemetryUiEventKind,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub step: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub mode: Option<String>,
+}
+
+/// Response for `telemetry.track`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct TelemetryTrackResult {
+    pub accepted: bool,
 }

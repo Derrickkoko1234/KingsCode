@@ -40,7 +40,10 @@ import {
 } from "@t3tools/client-runtime/connection";
 import { RpcSessionFactory } from "@t3tools/client-runtime/rpc";
 import { presentThreadShell } from "@t3tools/client-runtime/state/models";
-import { deriveThreadStructureRuntime } from "@t3tools/client-runtime/state/thread-execution";
+import {
+  deriveLatestThreadRun,
+  deriveThreadStructureRuntime,
+} from "@t3tools/client-runtime/state/thread-execution";
 import { asLaunchingThread, isThreadWorking } from "@t3tools/client-runtime/state/thread-inbox";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
@@ -69,6 +72,7 @@ import type {
 
 import { resolveSidebarRowStatus } from "../components/Sidebar.logic";
 import { parsePrimaryBearerTokenOption } from "../connection/platform";
+import { providerErrorPresentation } from "../session-logic";
 import type {
   DaemonConnectionState,
   GlobalThreadsCallbacks,
@@ -88,11 +92,13 @@ import {
   KINGSCODE_ENVIRONMENT_ID,
   loadKingsCodeThreadHistoryPage,
   kingsCodeAuthenticatedSessionState,
+  kingsCodeProviderSessions,
   mapProjectToShell,
   MANUAL_CONTINUATION_PROMPT,
   mapSystemToServerConfig,
   mapThreadToShell,
   mapThreadUsageLimit,
+  mergeAgentProbe,
   modelsForAgent,
   providerInstanceOverlay,
   providerInstancesFromAgents,
@@ -1027,6 +1033,8 @@ describe("kingsCodeAdapter", () => {
         text: "Hello",
         messageId: "message-1",
         model: "opus",
+        // The daemon hands the thread to this agent when it is not the thread's own.
+        providerAgentId: "claude-code",
         configValues: [{ configId: "effort", value: "high" }],
       },
     ]);
@@ -7745,5 +7753,431 @@ describe("thread history paging", () => {
     const latest = snapshots.at(-1);
     expect(latest ? messageIdsOf(latest) : []).toEqual(["message-1", "message-2"]);
     expect(latest?.kind === "snapshot" && latest.hasMoreHistory).toBe(false);
+  });
+});
+
+describe("network retry, connecting startupPhase, and mergeAgentProbe", () => {
+  function baseRetryThread(overrides: Partial<Thread> = {}): Thread {
+    return {
+      id: "thread-retry",
+      projectId: "proj-1",
+      title: "Retry Thread",
+      provider: "acp",
+      providerAgentId: "antigravity-acp",
+      model: "gemini-pro-orchestrator-neon",
+      providerSessionId: "session-agy-1",
+      workspaceMode: "local",
+      runtimeMode: "approval-required",
+      interactionMode: "default",
+      branch: null,
+      baseRef: null,
+      worktreePath: null,
+      status: "running",
+      archived: false,
+      lastSeq: 1,
+      createdAtMs: 1_700_000_000_000,
+      updatedAtMs: 1_700_000_001_000,
+      latestTurnId: "turn-1",
+      latestTurnStatus: "running",
+      latestTurnStartedAtMs: 1_700_000_000_000,
+      latestTurnFinishedAtMs: null,
+      ...overrides,
+    };
+  }
+
+  function baseRunningTurn(overrides: Partial<Turn> = {}): Turn {
+    return {
+      id: "turn-1",
+      threadId: "thread-retry",
+      turnIndex: 1,
+      status: "running",
+      headSha: null,
+      preTurnCommitSha: null,
+      preTurnIndexSha: null,
+      preTurnRef: null,
+      postTurnCommitSha: null,
+      postTurnRef: null,
+      inputTokens: null,
+      outputTokens: null,
+      contextUsedTokens: null,
+      contextWindowTokens: null,
+      costUsd: null,
+      startedAtMs: 1_700_000_000_000,
+      finishedAtMs: null,
+      ...overrides,
+    };
+  }
+
+  it("projects provider_retry_updated into retry error items and merges turn_failed without duplicates", () => {
+    const thread = baseRetryThread();
+    const startedMs = 1_700_000_001_000;
+    const recoveredMs = 1_700_000_004_000;
+
+    // 1. Running retry row
+    const runningProjection = buildThreadProjection({
+      thread,
+      turns: [baseRunningTurn()],
+      events: [
+        {
+          threadId: thread.id,
+          seq: 1,
+          turnId: "turn-1",
+          createdAtMs: startedMs,
+          event: {
+            kind: "provider_retry_updated",
+            thread_id: thread.id,
+            turn_id: "turn-1",
+            status: "running",
+            message: "There was a network issue connecting to the server, please try again.",
+            attempt: 1,
+            max_attempts: 10,
+            retry_delay_ms: 2_000,
+            updated_at_ms: startedMs,
+          },
+        },
+      ],
+      inFlight: { messages: [], pendingApprovals: [] },
+    });
+    const runningErrors = runningProjection.turnItems.filter((item) => item.type === "error");
+    expect(runningErrors).toHaveLength(1);
+    expect(providerErrorPresentation(runningErrors[0]!)).toEqual({
+      label: "Retrying provider (1/10)",
+      detail:
+        "There was a network issue connecting to the server, please try again. Retrying in 2s.",
+    });
+
+    // 2. Recovered retry updates same item in-place and preserves startedAt
+    const recoveredProjection = buildThreadProjection({
+      thread: baseRetryThread({ status: "idle", latestTurnStatus: "completed" }),
+      turns: [baseRunningTurn({ status: "completed", finishedAtMs: recoveredMs })],
+      events: [
+        {
+          threadId: thread.id,
+          seq: 1,
+          turnId: "turn-1",
+          createdAtMs: startedMs,
+          event: {
+            kind: "provider_retry_updated",
+            thread_id: thread.id,
+            turn_id: "turn-1",
+            status: "running",
+            message: "There was a network issue connecting to the server, please try again.",
+            attempt: 1,
+            max_attempts: 10,
+            retry_delay_ms: 2_000,
+            updated_at_ms: startedMs,
+          },
+        },
+        {
+          threadId: thread.id,
+          seq: 2,
+          turnId: "turn-1",
+          createdAtMs: recoveredMs,
+          event: {
+            kind: "provider_retry_updated",
+            thread_id: thread.id,
+            turn_id: "turn-1",
+            status: "completed",
+            message: "There was a network issue connecting to the server, please try again.",
+            attempt: 1,
+            max_attempts: 10,
+            updated_at_ms: recoveredMs,
+          },
+        },
+      ],
+      inFlight: { messages: [], pendingApprovals: [] },
+    });
+    const recoveredErrors = recoveredProjection.turnItems.filter((item) => item.type === "error");
+    expect(recoveredErrors).toHaveLength(1);
+    expect(DateTime.toEpochMillis(recoveredErrors[0]!.startedAt!)).toBe(startedMs);
+    expect(providerErrorPresentation(recoveredErrors[0]!)).toEqual({
+      label: "Provider recovered (1/10 retries)",
+      detail: "There was a network issue connecting to the server, please try again.",
+    });
+
+    // 3. Exhausted retry merged into turn_failed keeps a single error card
+    const failedProjection = buildThreadProjection({
+      thread: baseRetryThread({ status: "error", latestTurnStatus: "failed" }),
+      turns: [baseRunningTurn({ status: "failed", finishedAtMs: recoveredMs })],
+      events: [
+        {
+          threadId: thread.id,
+          seq: 1,
+          turnId: "turn-1",
+          createdAtMs: startedMs,
+          event: {
+            kind: "provider_retry_updated",
+            thread_id: thread.id,
+            turn_id: "turn-1",
+            status: "running",
+            message: "fetch failed: ECONNRESET",
+            attempt: 2,
+            max_attempts: 10,
+            retry_delay_ms: 4_000,
+            updated_at_ms: startedMs,
+          },
+        },
+        {
+          threadId: thread.id,
+          seq: 2,
+          turnId: "turn-1",
+          createdAtMs: recoveredMs,
+          event: {
+            kind: "turn_failed",
+            thread_id: thread.id,
+            turn_id: "turn-1",
+            message: "fetch failed: ECONNRESET",
+            auth_required: false,
+            finished_at_ms: recoveredMs,
+          },
+        },
+      ],
+      inFlight: { messages: [], pendingApprovals: [] },
+    });
+    const failedErrors = failedProjection.turnItems.filter((item) => item.type === "error");
+    expect(failedErrors).toHaveLength(1);
+    expect(failedErrors[0]!.retry?.retryDelayMs).toBeNull();
+    expect(providerErrorPresentation(failedErrors[0]!)).toEqual({
+      label: "Provider error after 2/10 retries",
+      detail: "fetch failed: ECONNRESET",
+    });
+
+    // 4. Interrupted retry via provider_retry_updated
+    const interruptedProjection = buildThreadProjection({
+      thread: baseRetryThread({ status: "idle", latestTurnStatus: "interrupted" }),
+      turns: [baseRunningTurn({ status: "interrupted", finishedAtMs: recoveredMs })],
+      events: [
+        {
+          threadId: thread.id,
+          seq: 1,
+          turnId: "turn-1",
+          createdAtMs: startedMs,
+          event: {
+            kind: "provider_retry_updated",
+            thread_id: thread.id,
+            turn_id: "turn-1",
+            status: "interrupted",
+            message: "fetch failed: ECONNRESET",
+            attempt: 1,
+            max_attempts: 10,
+            updated_at_ms: recoveredMs,
+          },
+        },
+      ],
+      inFlight: { messages: [], pendingApprovals: [] },
+    });
+    const interruptedErrors = interruptedProjection.turnItems.filter(
+      (item) => item.type === "error",
+    );
+    expect(interruptedErrors).toHaveLength(1);
+    expect(providerErrorPresentation(interruptedErrors[0]!)).toEqual({
+      label: "Provider retry stopped (1/10)",
+      detail: "fetch failed: ECONNRESET",
+    });
+
+    // 5. Safety net closes still-running retry items on turn_completed and turn_interrupted
+    const safetyCompleted = buildThreadProjection({
+      thread: baseRetryThread({ status: "idle", latestTurnStatus: "completed" }),
+      turns: [baseRunningTurn({ status: "completed", finishedAtMs: recoveredMs })],
+      events: [
+        {
+          threadId: thread.id,
+          seq: 1,
+          turnId: "turn-1",
+          createdAtMs: startedMs,
+          event: {
+            kind: "provider_retry_updated",
+            thread_id: thread.id,
+            turn_id: "turn-1",
+            status: "running",
+            message: "Socket disconnected",
+            attempt: 1,
+            max_attempts: 10,
+            retry_delay_ms: 2_000,
+            updated_at_ms: startedMs,
+          },
+        },
+        {
+          threadId: thread.id,
+          seq: 2,
+          turnId: "turn-1",
+          createdAtMs: recoveredMs,
+          event: {
+            kind: "turn_completed",
+            thread_id: thread.id,
+            turn_id: "turn-1",
+            stop_reason: "end_turn",
+            finished_at_ms: recoveredMs,
+          },
+        },
+      ],
+      inFlight: { messages: [], pendingApprovals: [] },
+    });
+    const safetyErrors = safetyCompleted.turnItems.filter((item) => item.type === "error");
+    expect(safetyErrors).toHaveLength(1);
+    expect(safetyErrors[0]!.status).toBe("completed");
+    expect(safetyErrors[0]!.retry?.retryDelayMs).toBeNull();
+  });
+
+  it("sets startupPhase='connecting' on active session only before output or retry items", () => {
+    const thread = baseRetryThread();
+    const ts = DateTime.makeUnsafe(1_700_000_000_000);
+    const instanceId = ProviderInstanceId.make("antigravity");
+
+    const connectingSessions = kingsCodeProviderSessions(
+      thread,
+      instanceId,
+      "/tmp/repo",
+      thread.model,
+      ts,
+      ts,
+      true,
+    );
+    expect(connectingSessions[0]?.startupPhase).toBe("connecting");
+
+    const plainSessions = kingsCodeProviderSessions(
+      thread,
+      instanceId,
+      "/tmp/repo",
+      thread.model,
+      ts,
+      ts,
+      false,
+    );
+    expect(plainSessions[0]).toBeDefined();
+    expect("startupPhase" in plainSessions[0]!).toBe(false);
+
+    // Before first output or retry on an active running turn
+    const connectingProjection = buildThreadProjection({
+      thread,
+      turns: [baseRunningTurn()],
+      events: [
+        {
+          threadId: thread.id,
+          seq: 1,
+          turnId: "turn-1",
+          createdAtMs: 1_700_000_000_100,
+          event: {
+            kind: "user_message",
+            thread_id: thread.id,
+            turn_id: "turn-1",
+            message_id: "msg-user-1",
+            text: "Hello",
+            attachments: [],
+          },
+        },
+      ],
+      inFlight: { messages: [], pendingApprovals: [] },
+    });
+    expect(connectingProjection.providerSessions[0]?.startupPhase).toBe("connecting");
+    expect(deriveLatestThreadRun(connectingProjection)?.providerStartingLabel).toBe(
+      "Connecting to Antigravity",
+    );
+
+    // Once provider_retry_updated arrives, startupPhase is cleared
+    const retryingProjection = buildThreadProjection({
+      thread,
+      turns: [baseRunningTurn()],
+      events: [
+        {
+          threadId: thread.id,
+          seq: 1,
+          turnId: "turn-1",
+          createdAtMs: 1_700_000_000_100,
+          event: {
+            kind: "user_message",
+            thread_id: thread.id,
+            turn_id: "turn-1",
+            message_id: "msg-user-1",
+            text: "Hello",
+            attachments: [],
+          },
+        },
+        {
+          threadId: thread.id,
+          seq: 2,
+          turnId: "turn-1",
+          createdAtMs: 1_700_000_001_000,
+          event: {
+            kind: "provider_retry_updated",
+            thread_id: thread.id,
+            turn_id: "turn-1",
+            status: "running",
+            message: "Retrying connection",
+            attempt: 1,
+            max_attempts: 10,
+            retry_delay_ms: 2_000,
+            updated_at_ms: 1_700_000_001_000,
+          },
+        },
+      ],
+      inFlight: { messages: [], pendingApprovals: [] },
+    });
+    expect("startupPhase" in (retryingProjection.providerSessions[0] ?? {})).toBe(false);
+    expect(deriveLatestThreadRun(retryingProjection)?.providerStartingLabel).toBeUndefined();
+  });
+
+  it("preserves cached models and auth across transient probe failures in mergeAgentProbe", () => {
+    const previous: AgentProbe = {
+      ...sampleClaudeProbe({
+        agentId: "antigravity-acp",
+        agentName: "Antigravity",
+        agentVersion: "1.5.13",
+        slashCommands: [{ name: "plan", description: "Plan", inputHint: null }],
+        usageLimits: {
+          planName: "Pro",
+          primary: null,
+          secondary: null,
+          extraUsage: null,
+          unavailableReason: null,
+          updatedAtMs: 1_700_000_000_000,
+        },
+      }),
+    };
+
+    const offlineProbe: AgentProbe = {
+      agentId: "antigravity-acp",
+      probedAtMs: 1_700_000_060_000,
+      agentName: null,
+      agentVersion: null,
+      configOptions: [],
+      slashCommands: [],
+      authState: "unknown",
+      account: null,
+      authMethods: [],
+      canLogout: false,
+      error: "Timed out after 20s waiting for agent handshake",
+      usageLimits: null,
+    };
+
+    const merged = mergeAgentProbe(previous, offlineProbe);
+    expect(merged.error).toBe(offlineProbe.error);
+    expect(merged.probedAtMs).toBe(offlineProbe.probedAtMs);
+    expect(merged.agentName).toBe(previous.agentName);
+    expect(merged.agentVersion).toBe(previous.agentVersion);
+    expect(merged.configOptions).toEqual(previous.configOptions);
+    expect(merged.slashCommands).toEqual(previous.slashCommands);
+    expect(merged.authState).toBe("authenticated");
+    expect(merged.account).toEqual(previous.account);
+    expect(merged.authMethods).toEqual(previous.authMethods);
+    expect(merged.canLogout).toBe(true);
+    expect(merged.usageLimits).toEqual(previous.usageLimits);
+
+    // Explicit unauthenticated state is never overwritten by cached auth/models
+    const signedOutProbe: AgentProbe = {
+      ...offlineProbe,
+      authState: "unauthenticated",
+      error: "Authentication required",
+    };
+    expect(mergeAgentProbe(previous, signedOutProbe)).toEqual(signedOutProbe);
+
+    // Healthy probe replaces cached data cleanly
+    const recoveredProbe: AgentProbe = {
+      ...offlineProbe,
+      agentName: "Antigravity",
+      agentVersion: "1.5.14",
+      error: null,
+    };
+    expect(mergeAgentProbe(previous, recoveredProbe)).toEqual(recoveredProbe);
   });
 });

@@ -132,6 +132,8 @@ struct FakeSettings {
     received: Vec<String>,
     /// The `mcpServers` the client sent with `session/new` or `session/load`.
     mcp_servers: Value,
+    inline_network_failed: bool,
+    transient_error_once_failed: bool,
 }
 
 impl FakeSettings {
@@ -220,6 +222,103 @@ fn handle_prompt(
         }));
         return;
     }
+    if prompt_text.contains("trigger_inline_network_retry") {
+        settings.inline_network_failed = true;
+        send_session_update(
+            session_id,
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call-inline-net-1",
+                "title": "Read file",
+                "kind": "read",
+                "status": "pending",
+                "rawInput": { "path": "README.md" }
+            }),
+        );
+        send_session_update(
+            session_id,
+            json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "call-inline-net-1",
+                "status": "completed",
+                "content": [{ "type": "content", "content": { "type": "text", "text": "ok" } }],
+                "rawOutput": { "bytes": 2 }
+            }),
+        );
+        send_session_update(
+            session_id,
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": {
+                    "type": "text",
+                    "text": "\n\u{26A0} There was a network issue connecting to the server, please try again.\n"
+                }
+            }),
+        );
+        send_result(req_id, json!({ "stopReason": "end_turn" }));
+        return;
+    }
+
+    if settings.inline_network_failed && prompt_text.contains("network interruption") {
+        settings.inline_network_failed = false;
+        send_session_update(
+            session_id,
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Recovered after inline network warning." }
+            }),
+        );
+        send_result(req_id, json!({ "stopReason": "end_turn" }));
+        return;
+    }
+
+    if prompt_text.contains("trigger_transient_prompt_error_once") {
+        if !settings.transient_error_once_failed {
+            settings.transient_error_once_failed = true;
+            send_error(req_id, -32603, "fetch failed: ECONNRESET");
+        } else {
+            settings.transient_error_once_failed = false;
+            send_session_update(
+                session_id,
+                json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "Recovered after prompt error." }
+                }),
+            );
+            send_result(req_id, json!({ "stopReason": "end_turn" }));
+        }
+        return;
+    }
+
+    if prompt_text.contains("trigger_transient_prompt_error_always") {
+        send_error(req_id, -32603, "fetch failed: ECONNRESET");
+        return;
+    }
+
+    if prompt_text.contains("trigger_retrying_notification") {
+        write_frame(&json!({
+            "jsonrpc": "2.0",
+            "method": "_session/retrying",
+            "params": {
+                "sessionId": session_id,
+                "attempt": 1,
+                "maxAttempts": 5,
+                "retryDelayMs": 250,
+                "category": "connection",
+                "detail": "Temporary socket disconnect"
+            }
+        }));
+        send_session_update(
+            session_id,
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Back online." }
+            }),
+        );
+        send_result(req_id, json!({ "stopReason": "end_turn" }));
+        return;
+    }
+
     // An ordinary rate limit, which is not a usage limit.
     if prompt_text.contains("trigger_plain_rate_limit") {
         send_error(req_id, -32603, "Rate limit exceeded");
@@ -797,6 +896,8 @@ fn main() {
         has_elicitation_form: false,
         received: Vec::new(),
         mcp_servers: Value::Null,
+        inline_network_failed: false,
+        transient_error_once_failed: false,
     };
     let mut next_agent_req_id: u64 = 0;
 

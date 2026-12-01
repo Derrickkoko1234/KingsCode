@@ -8,6 +8,7 @@ import type { CheckpointFileSummary } from "./CheckpointFileSummary";
 import type { JsonValue } from "./serde_json/JsonValue";
 import type { PlanEntry } from "./PlanEntry";
 import type { Project } from "./Project";
+import type { ProviderRetryStatus } from "./ProviderRetryStatus";
 import type { QueuedMessage } from "./QueuedMessage";
 import type { Thread } from "./Thread";
 import type { ThreadStatus } from "./ThreadStatus";
@@ -52,8 +53,8 @@ failure_class?: TurnFailureClass | null,
 /**
  * When a `usage_limit` failure's limit resets, if known (epoch ms).
  */
-usage_limit_reset_at_ms?: number, finished_at_ms: number, } | { "kind": "session_exited", thread_id: string, code: number | null, stderr_tail: string, } | { "kind": "thread_status_changed", thread_id: string, status: ThreadStatus, message: string | null, } | { "kind": "project_updated", project: Project, } | { "kind": "project_removed", project_id: string, } | { "kind": "thread_updated", thread: Thread, } | { "kind": "thread_deleted", thread_id: string, } | { "kind": "checkpoint_captured", thread_id: string, turn_id: string, 
+usage_limit_reset_at_ms?: number, finished_at_ms: number, } | { "kind": "provider_retry_updated", thread_id: string, turn_id: string, status: ProviderRetryStatus, message: string, attempt: number, max_attempts?: number, retry_delay_ms?: number, updated_at_ms: number, } | { "kind": "session_exited", thread_id: string, code: number | null, stderr_tail: string, } | { "kind": "thread_status_changed", thread_id: string, status: ThreadStatus, message: string | null, } | { "kind": "project_updated", project: Project, } | { "kind": "project_removed", project_id: string, } | { "kind": "thread_updated", thread: Thread, } | { "kind": "thread_deleted", thread_id: string, } | { "kind": "checkpoint_captured", thread_id: string, turn_id: string, 
 /**
  * `pre` or `post`.
  */
-stage: string, commit_sha: string | null, ref_name: string | null, files: Array<CheckpointFileSummary>, warning: string | null, } | { "kind": "thread_rolled_back", thread_id: string, target_turn_index: number, superseded_turn_ids: Array<string>, restore_files: boolean, head_drifted: boolean, warning: string | null, };
+stage: string, commit_sha: string | null, ref_name: string | null, files: Array<CheckpointFileSummary>, warning: string | null, } | { "kind": "thread_rolled_back", thread_id: string, target_turn_index: number, superseded_turn_ids: Array<string>, restore_files: boolean, head_drifted: boolean, warning: string | null, } | { "kind": "agent_handed_off", thread_id: string, turn_id: string, from_agent_id: string, from_model: string | null, to_agent_id: string, to_model: string | null, };

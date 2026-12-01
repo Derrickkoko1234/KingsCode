@@ -205,10 +205,11 @@ describe("tool output images in the thread projection", () => {
         images: [],
       }),
     ];
-    for (const id of ["item-tool-ls", "item-tool-grep"]) {
-      const item = itemById(events, id);
-      expect(item?.type).toBe("command_execution");
-    }
+    expect(itemById(events, "item-tool-ls")?.type).toBe("command_execution");
+    // A search is not a command: it shows as T3 Code's search row, not as a shell command.
+    const grep = itemById(events, "item-tool-grep");
+    expect(grep?.type).toBe("dynamic_tool");
+    expect(grep?.title).toBe("Searched foo");
   });
 
   it("shows a Read of an image inside the workspace through viewedImagePath", () => {

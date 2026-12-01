@@ -3,7 +3,7 @@ import { useAtomValue } from "@effect/atom-react";
 import { useLocation, useNavigate } from "@tanstack/react-router";
 import { Atom } from "effect/reactivity";
 import { useGT } from "gt-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { isKingsCodeDaemonActive } from "../../client/daemonBootstrap";
 import {
@@ -12,6 +12,7 @@ import {
   useClientSettingsHydrationStatus,
 } from "../../hooks/useSettings";
 import { completeOnboarding } from "../../onboarding/firstRun";
+import { openOnboardingModal } from "../../onboarding/onboardingModalStore";
 import {
   isFirstRunWorkspaceProvenanceAuthoritative,
   isFreshFirstRunWorkspace,
@@ -164,17 +165,28 @@ export function FirstRunGate({
   // Setup opens by itself only from the home route. A direct link, such as
   // Settings, opens as asked so setup can never lock a user out of the app.
   const wizardOwnsRoute = pathname === "/";
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- navigates from the home route to /welcome when the gate decides on the wizard
+  const daemonActive = isKingsCodeDaemonActive();
+  const autoOpenedModalRef = useRef(false);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- opens the animated onboarding popup (when the daemon is active) or navigates to /welcome when the gate decides on the wizard
   useEffect(() => {
-    if (decision === "wizard" && wizardOwnsRoute) {
-      void navigate({ to: "/welcome", replace: true });
+    if (decision !== "wizard" || !wizardOwnsRoute) {
+      autoOpenedModalRef.current = false;
+      return;
     }
-  }, [decision, navigate, wizardOwnsRoute]);
+    if (daemonActive) {
+      if (!autoOpenedModalRef.current) {
+        autoOpenedModalRef.current = true;
+        openOnboardingModal({ mode: "first_run" });
+      }
+      return;
+    }
+    void navigate({ to: "/welcome", replace: true });
+  }, [daemonActive, decision, navigate, wizardOwnsRoute]);
 
   if (settingsReadFailed) {
     return <FirstRunRecovery reason="settings" retrying={hydrationStatus === "retrying"} />;
   }
-  if (decision === "wizard" && !wizardOwnsRoute) {
+  if (decision === "wizard" && (!wizardOwnsRoute || daemonActive)) {
     return children;
   }
   if (decision !== "app") {

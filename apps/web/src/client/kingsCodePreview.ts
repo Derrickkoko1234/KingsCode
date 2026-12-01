@@ -30,6 +30,7 @@ import * as Stream from "effect/Stream";
 
 import { clearTauriPreviewProfileData } from "~/bridge/tauriPreviewBridge";
 import { randomUUID } from "~/lib/utils";
+import { trackTelemetryEvent } from "./telemetryClient";
 
 export interface KingsCodePreviewRegistryOptions {
   readonly clearProfileData?: (profileId: string) => Promise<void>;
@@ -179,6 +180,7 @@ export function createKingsCodePreviewRegistry(
           revision: nextRevision(),
           snapshot,
         });
+        trackTelemetryEvent({ event: "preview_opened" });
 
         return Effect.succeed(snapshot);
       }),

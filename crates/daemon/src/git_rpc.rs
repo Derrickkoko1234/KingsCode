@@ -1364,6 +1364,27 @@ pub(crate) async fn dispatch_workspace_or_git_rpc(
                 }
                 None => ("skipped_not_requested", None),
             };
+            if outcome.commit_status == "created" {
+                let _ = state
+                    .telemetry
+                    .track(crate::telemetry::TelemetryEvent::FeatureUsed {
+                        feature: "git_commit",
+                    });
+            }
+            if outcome.push_status == "pushed" {
+                let _ = state
+                    .telemetry
+                    .track(crate::telemetry::TelemetryEvent::FeatureUsed {
+                        feature: "git_push",
+                    });
+            }
+            if pr_status == "created" {
+                let _ = state
+                    .telemetry
+                    .track(crate::telemetry::TelemetryEvent::FeatureUsed {
+                        feature: "pr_created",
+                    });
+            }
             serialize_result(GitRunStackedActionResult {
                 action: parsed.action,
                 branch_created: outcome.branch_created,
@@ -1480,6 +1501,11 @@ pub(crate) async fn dispatch_workspace_or_git_rpc(
                 }
                 (fetched.branch, None)
             };
+            let _ = state
+                .telemetry
+                .track(crate::telemetry::TelemetryEvent::FeatureUsed {
+                    feature: "pr_checkout",
+                });
             serialize_result(GitPreparePullRequestThreadResult {
                 pull_request: pull_request_status(info),
                 branch,

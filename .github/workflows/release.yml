@@ -118,6 +118,9 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          KINGSCODE_TELEMETRY_ENDPOINT: ${{ secrets.KINGSCODE_TELEMETRY_ENDPOINT }}
+          KINGSCODE_POSTHOG_HOST: ${{ secrets.KINGSCODE_POSTHOG_HOST }}
+          KINGSCODE_POSTHOG_API_KEY: ${{ secrets.KINGSCODE_POSTHOG_API_KEY }}
         with:
           projectPath: apps/desktop
           tagName: ${{ inputs.tag || github.ref_name }}

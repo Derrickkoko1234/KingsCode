@@ -4,7 +4,7 @@ import { useAtomValue } from "@effect/atom-react";
 import { NotificationSettings } from "./NotificationSettings";
 import { isTauriRuntime } from "../../bridge/tauriNative";
 import { PRIVACY_POLICY_URL } from "../../legalLinks";
-import { CheckIcon } from "lucide-react";
+import { CheckIcon, LockIcon, ShieldCheckIcon } from "lucide-react";
 import { msg, T, useGT, useMessages } from "gt-react";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { useRef, useState } from "react";
@@ -136,7 +136,15 @@ import { useUpdateEverythingRun } from "../sidebar/updateEverythingRun";
 import { awaitsTrackSwitch, channelSwitchLabel } from "../sidebar/updateEverything.logic";
 import { isHostedByThisApp } from "../sidebar/useUpdateEverything";
 import { isKingsCodeDaemonActive } from "../../client/daemonBootstrap";
+import { useTelemetryStatus } from "../../client/telemetryClient";
 import { KINGSCODE_SUPPORTS } from "../../kingsCodeFeatures";
+import { openOnboardingModal } from "../../onboarding/onboardingModalStore";
+import {
+  classifyTelemetryOverride,
+  isTelemetryLockedByEnvironment,
+} from "../onboarding/onboardingModal.logic";
+import { useCloseAppModal } from "../sidebar/mainAppLocation";
+import { Badge } from "../ui/badge";
 
 const RESPONSE_STREAMING_MODE_LABELS: Record<ResponseStreamingMode, string> = {
   turn: msg("Wait for the full response"),
@@ -2570,6 +2578,138 @@ export function MaintenanceSettingsPanel() {
   );
 }
 
+function AnonymousTelemetrySettingsSection() {
+  const setting = useSearchableSetting();
+  const gt = useGT();
+  const { status, loading, error, setConsent } = useTelemetryStatus();
+  const [updating, setUpdating] = useState(false);
+
+  const classification = classifyTelemetryOverride(status);
+  const lockedByEnv = isTelemetryLockedByEnvironment(status);
+  const checked = !lockedByEnv && status?.consent === "opted_in";
+
+  const envLockBadgeLabel =
+    classification === "env_do_not_track"
+      ? gt("Off via DO_NOT_TRACK")
+      : classification === "env_disabled"
+        ? gt("Off via env var")
+        : classification === "ci_environment"
+          ? gt("Off in CI")
+          : null;
+
+  const rowDescription = lockedByEnv
+    ? gt(
+        "Disabled by your environment ({reason}). Environment overrides always prevent telemetry from being sent.",
+        {
+          reason:
+            classification === "env_do_not_track"
+              ? "DO_NOT_TRACK=1"
+              : classification === "ci_environment"
+                ? "CI"
+                : "KINGSCODE_TELEMETRY_ENABLED=false",
+        },
+      )
+    : status?.consent === "opted_in"
+      ? gt("Sharing anonymous app version, agent/model metrics, and high-level feature counts.")
+      : gt(
+          "Strict opt-in: KingsCode sends zero telemetry unless you turn this on. Prompts, code, and paths are never collected.",
+        );
+
+  const handleToggle = async (nextChecked: boolean) => {
+    if (updating || lockedByEnv) return;
+    setUpdating(true);
+    try {
+      const updated = await setConsent(nextChecked ? "opted_in" : "opted_out");
+      if (updated === null) {
+        toastManager.add({
+          type: "error",
+          title: gt("Could not update telemetry preference"),
+        });
+      }
+    } catch {
+      toastManager.add({
+        type: "error",
+        title: gt("Could not update telemetry preference"),
+      });
+    }
+    setUpdating(false);
+  };
+
+  return (
+    <SettingsSection
+      id="privacy-telemetry"
+      title={gt("Privacy & Telemetry")}
+      icon={<ShieldCheckIcon className="size-4 text-muted-foreground" />}
+      headerAction={
+        envLockBadgeLabel ? (
+          <Badge size="sm" variant="secondary" className="gap-1">
+            <LockIcon className="size-3" aria-hidden />
+            {envLockBadgeLabel}
+          </Badge>
+        ) : null
+      }
+    >
+      <SettingsRow
+        {...setting("anonymous-telemetry")}
+        description={rowDescription}
+        status={
+          error ? (
+            <span className="text-xs text-destructive-foreground">{error}</span>
+          ) : status?.installIdHash ? (
+            <span className="text-2xs text-muted-foreground/80">
+              {gt("Anonymous install ID: {hash}", {
+                hash: `${status.installIdHash.slice(0, 12)}…`,
+              })}
+            </span>
+          ) : null
+        }
+        control={
+          <Switch
+            aria-label={gt("Anonymous telemetry")}
+            checked={checked}
+            disabled={loading || updating || lockedByEnv || status === null}
+            onCheckedChange={(nextChecked) => void handleToggle(nextChecked)}
+          />
+        }
+      />
+      <div className="grid gap-3 px-4 py-3.5 text-xs sm:grid-cols-2 sm:px-5">
+        <div className="space-y-1.5 rounded-lg border border-border/60 bg-background/40 p-3">
+          <p className="font-medium text-foreground">
+            <T>Shared when opted in</T>
+          </p>
+          <ul className="space-y-1 text-muted-foreground">
+            <li>
+              <T>• App version, OS, and architecture</T>
+            </li>
+            <li>
+              <T>• Agent & catalog model name, turn outcome, duration, and token totals</T>
+            </li>
+            <li>
+              <T>• High-level feature usage (e.g. git, previews, terminals)</T>
+            </li>
+          </ul>
+        </div>
+        <div className="space-y-1.5 rounded-lg border border-border/60 bg-background/40 p-3">
+          <p className="font-medium text-foreground">
+            <T>Never collected</T>
+          </p>
+          <ul className="space-y-1 text-muted-foreground">
+            <li>
+              <T>• Prompts, replies, code, diffs, or terminal output</T>
+            </li>
+            <li>
+              <T>• File paths, repository or branch names, or custom binary names</T>
+            </li>
+            <li>
+              <T>• Secrets, tokens, or raw error messages</T>
+            </li>
+          </ul>
+        </div>
+      </div>
+    </SettingsSection>
+  );
+}
+
 export function AboutSettingsPanel() {
   const setting = useSearchableSetting();
   const gt = useGT();
@@ -2578,6 +2718,8 @@ export function AboutSettingsPanel() {
   // The Welcome page sets up this computer, so it needs one.
   const primaryEnvironmentId = usePrimaryEnvironmentId();
   const telemetryOff = managedTelemetryOffMessage(primaryPolicy, messages);
+  const closeAppModal = useCloseAppModal();
+  const daemonActive = isKingsCodeDaemonActive();
   return (
     <SettingsPageContainer>
       <SettingsSection id="about" title={gt("App")}>
@@ -2620,13 +2762,28 @@ export function AboutSettingsPanel() {
             {...setting("welcome-page")}
             description={gt("See your agents, open a project folder, and get started.")}
             control={
-              <Button size="sm" variant="outline" render={<Link to="/welcome" />}>
-                <T context="verb, opens a page">Open</T>
-              </Button>
+              daemonActive ? (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => {
+                    void closeAppModal();
+                    openOnboardingModal({ mode: "replay" });
+                  }}
+                >
+                  <T context="verb, opens a page">Open</T>
+                </Button>
+              ) : (
+                <Button size="sm" variant="outline" render={<Link to="/welcome" />}>
+                  <T context="verb, opens a page">Open</T>
+                </Button>
+              )
             }
           />
         )}
       </SettingsSection>
+
+      {daemonActive ? <AnonymousTelemetrySettingsSection /> : null}
 
       <SettingsSection id="legal" title={gt("Legal")}>
         {PRIVACY_POLICY_URL ? (

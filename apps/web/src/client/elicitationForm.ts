@@ -292,10 +292,14 @@ export function parseElicitationForm(
     if (folded.has(id)) continue;
     const field = fields.get(id);
     const kind = field?.kind;
+    // A field's title labels its prompt, but agents such as Antigravity put the whole question in
+    // the title and leave the prompt out: ask the title then, not the form's generic message.
+    const title = text(property.title);
+    const description = text(property.description);
     questions.push({
       id,
-      header: text(property.title) ?? `Question ${questions.length + 1}`,
-      question: text(property.description) ?? fallbackMessage,
+      header: (description !== undefined ? title : undefined) ?? `Question ${questions.length + 1}`,
+      question: description ?? title ?? fallbackMessage,
       options,
       ...(kind === "text" ||
       kind === "number" ||
@@ -343,6 +347,15 @@ export function parseElicitationForm(
  * Maps stored ACP `content` back onto UI question ids so folded companion answers (e.g.
  * `question_0_custom`) attach to their parent question id (`question_0`) in timeline history.
  */
+/** A chosen option shows as its label: `oneOf` choices answer with a `const` such as "1". */
+function answerLabels(question: OrchestrationV2UserInputQuestion, answer: unknown): unknown {
+  const labelOf = (value: unknown) =>
+    typeof value === "string"
+      ? (question.options.find((option) => option.value === value)?.label ?? value)
+      : value;
+  return Array.isArray(answer) ? answer.map(labelOf) : labelOf(answer);
+}
+
 export function answersFromElicitationContent(
   requestedSchema: unknown,
   message: string,
@@ -369,7 +382,7 @@ export function answersFromElicitationContent(
   const entries: Array<[string, unknown]> = [];
   for (const question of form.questions) {
     if (Object.hasOwn(record, question.id)) {
-      entries.push([question.id, record[question.id]]);
+      entries.push([question.id, answerLabels(question, record[question.id])]);
       continue;
     }
     const companionId = companions.get(question.id);

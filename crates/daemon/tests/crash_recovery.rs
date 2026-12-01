@@ -292,6 +292,7 @@ async fn three_parallel_worktrees_crash_recovery_reaps_orphans_and_preserves_sta
                                 config_values: Vec::new(),
                                 provider_text: None,
                                 context_json: None,
+                                provider_agent_id: None,
                             },
                             false,
                         )

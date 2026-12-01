@@ -23,4 +23,9 @@ providerText?: string | null,
 /**
  * Structured client context attached to the message (for example inline diff comments).
  */
-contextJson?: JsonValue | null, createdAtMs: number, };
+contextJson?: JsonValue | null, 
+/**
+ * The agent this message is for when it differs from the thread's: starting it hands the
+ * thread to that agent.
+ */
+providerAgentId?: string | null, createdAtMs: number, };

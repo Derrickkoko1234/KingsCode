@@ -347,6 +347,11 @@ pub(crate) async fn dispatch_pty_rpc(
                 Ok(s) => s,
                 Err(err) => return Err(map_pty_error(err)),
             };
+            let _ = state
+                .telemetry
+                .track(crate::telemetry::TelemetryEvent::FeatureUsed {
+                    feature: "terminal_opened",
+                });
             serialize_result(snapshot_to_protocol(snap))
         }
         "pty.attach" => {

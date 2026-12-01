@@ -1,0 +1,20 @@
+name = "kingscode-telemetry-ingest"
+main = "src/index.mjs"
+compatibility_date = "2026-01-01"
+
+# PostHog ingest host (use "https://eu.i.posthog.com" for EU Cloud).
+# Secrets to configure via `npx wrangler secret put <NAME>`:
+#   INGEST_TOKEN     - Token baked into KingsCode as KINGSCODE_POSTHOG_API_KEY
+#   POSTHOG_API_KEY  - Optional real PostHog project API key (phc_...)
+#   EXPORT_TOKEN     - Optional Bearer token enabling GET /export from D1
+[vars]
+POSTHOG_HOST = "https://us.i.posthog.com"
+
+# After running `npx wrangler d1 create kingscode-telemetry`, paste the
+# returned `database_id` below and apply migrations with:
+#   npx wrangler d1 migrations apply kingscode-telemetry --remote
+[[d1_databases]]
+binding = "DB"
+database_name = "kingscode-telemetry"
+database_id = "b6f113fa-54d9-4771-ac39-bc3122130821"
+migrations_dir = "migrations"

@@ -13,8 +13,8 @@ use kingscode_core::CoreStore;
 use kingscode_core::rules::{RuleVerdict, permission_subject, rule_candidate};
 use kingscode_protocol::{
     AgentConfigOption, AgentConfigValue, ApprovalDecision, ApprovalStatus, AttachmentRef,
-    DurableEvent, EphemeralDelta, InteractionMode, PlanEntry, ThreadStatus, TurnFailureClass,
-    TurnStatus, UserInputAction, UserInputStatus,
+    DurableEvent, EphemeralDelta, InteractionMode, PlanEntry, ProviderRetryStatus, ThreadStatus,
+    TurnFailureClass, TurnStatus, UserInputAction, UserInputStatus,
 };
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -27,6 +27,11 @@ use tracing::{debug, warn};
 use uuid::Uuid;
 
 use crate::mcp_access::{McpLease, McpSessionProvider, lease_for_acp};
+use crate::network_retry::{
+    NETWORK_RETRY_CONTINUATION_PROMPT, NetworkRetryPolicy, detect_inline_network_error,
+    is_transient_network_error, parse_acp_retrying_notification,
+    split_trailing_inline_network_error,
+};
 use crate::probe::{
     SessionConfig, parse_available_commands, parse_config_options, parse_session_config,
 };
@@ -96,6 +101,7 @@ pub struct AcpLaunchConfig {
     pub command: String,
     pub args: Vec<String>,
     pub env: std::collections::BTreeMap<String, String>,
+    pub retry_policy: NetworkRetryPolicy,
 }
 
 enum OutgoingRpcKind {
@@ -368,10 +374,30 @@ fn keep_held_title(held: DurableEvent, next: DurableEvent) -> DurableEvent {
     }
 }
 
+struct ActiveRetryState {
+    attempt: u32,
+    max_attempts: Option<u32>,
+    message: String,
+    started_at: Instant,
+    is_daemon_managed: bool,
+}
+
+struct PendingAcpRetry {
+    deadline: Instant,
+    needs_respawn: bool,
+}
+
 struct ActiveTurnState {
     turn_id: String,
     pre_commit_sha: Option<String>,
+    original_text: String,
+    original_attachments: Vec<AttachmentRef>,
+    requested_model: Option<String>,
+    requested_config_values: Vec<AgentConfigValue>,
     interaction_mode: InteractionMode,
+    has_progress: bool,
+    pending_inline_network_error: Option<(String, String)>,
+    active_retry: Option<ActiveRetryState>,
     produced_proposed_plan: bool,
     last_assistant_message: Option<String>,
     message_id: String,
@@ -392,12 +418,23 @@ impl ActiveTurnState {
     fn new(
         turn_id: String,
         pre_commit_sha: Option<String>,
+        original_text: String,
+        original_attachments: Vec<AttachmentRef>,
+        requested_model: Option<String>,
+        requested_config_values: Vec<AgentConfigValue>,
         interaction_mode: InteractionMode,
     ) -> Self {
         Self {
             turn_id,
             pre_commit_sha,
+            original_text,
+            original_attachments,
+            requested_model,
+            requested_config_values,
             interaction_mode,
+            has_progress: false,
+            pending_inline_network_error: None,
+            active_retry: None,
             produced_proposed_plan: false,
             last_assistant_message: None,
             message_id: Uuid::new_v4().to_string(),
@@ -781,6 +818,7 @@ pub fn spawn_acp_session_actor(
             pending_user_inputs: HashMap::new(),
             active_turn: None,
             queued_prompt: None,
+            pending_retry: None,
             interrupt_deadline: None,
             session_config: SessionConfig::default(),
             session_modes: SessionModes::default(),
@@ -803,6 +841,8 @@ struct QueuedPrompt {
     pre_commit_sha: Option<String>,
     text: String,
     attachments: Vec<AttachmentRef>,
+    requested_model: Option<String>,
+    requested_config_values: Vec<AgentConfigValue>,
     interaction_mode: InteractionMode,
     pending_settings: VecDeque<RequestedSetting>,
     interaction_mode_applied: bool,
@@ -831,6 +871,7 @@ struct AcpActor {
     pending_user_inputs: HashMap<String, PendingUserInputEntry>,
     active_turn: Option<ActiveTurnState>,
     queued_prompt: Option<QueuedPrompt>,
+    pending_retry: Option<PendingAcpRetry>,
     interrupt_deadline: Option<Instant>,
     /// Config options of the live ACP session, used to apply only changed values.
     session_config: SessionConfig,
@@ -932,6 +973,7 @@ impl AcpActor {
     async fn flush_open_buffers(&self, turn: &mut ActiveTurnState) {
         self.persist_held_tool_updates(turn, None).await;
         if !turn.thinking_buf.is_empty() {
+            turn.has_progress = true;
             let text = std::mem::take(&mut turn.thinking_buf);
             let thinking_id = std::mem::replace(&mut turn.thinking_id, Uuid::new_v4().to_string());
             let idx = turn.content_index;
@@ -952,6 +994,7 @@ impl AcpActor {
         if !turn.message_buf.is_empty() {
             let text = std::mem::take(&mut turn.message_buf);
             if !text.trim().is_empty() {
+                turn.has_progress = true;
                 turn.last_assistant_message = Some(text.clone());
             }
             let message_id = std::mem::replace(&mut turn.message_id, Uuid::new_v4().to_string());
@@ -972,6 +1015,246 @@ impl AcpActor {
         }
     }
 
+    async fn emit_retry_status(
+        &self,
+        turn_id: &str,
+        status: ProviderRetryStatus,
+        message: String,
+        attempt: u32,
+        max_attempts: Option<u32>,
+        retry_delay_ms: Option<u64>,
+    ) {
+        self.append_event(
+            Some(turn_id),
+            DurableEvent::ProviderRetryUpdated {
+                thread_id: self.config.thread_id.clone(),
+                turn_id: turn_id.to_string(),
+                status,
+                message,
+                attempt,
+                max_attempts,
+                retry_delay_ms,
+                updated_at_ms: now_epoch_ms(),
+            },
+        )
+        .await;
+    }
+
+    async fn resolve_active_retry(&self, turn: &mut ActiveTurnState, status: ProviderRetryStatus) {
+        if let Some(retry) = turn.active_retry.take() {
+            self.emit_retry_status(
+                &turn.turn_id,
+                status,
+                retry.message,
+                retry.attempt,
+                retry.max_attempts,
+                None,
+            )
+            .await;
+        }
+    }
+
+    /// Re-emits a held inline warning chunk as normal assistant text when subsequent real output
+    /// shows it was part of the message rather than a terminal network cutout.
+    async fn flush_pending_inline_warning_as_text(&self, turn: &mut ActiveTurnState) {
+        let Some((raw_chunk, _)) = turn.pending_inline_network_error.take() else {
+            return;
+        };
+        if !turn.thinking_buf.is_empty() {
+            turn.has_progress = true;
+            let text = std::mem::take(&mut turn.thinking_buf);
+            let thinking_id = std::mem::replace(&mut turn.thinking_id, Uuid::new_v4().to_string());
+            let idx = turn.content_index;
+            turn.content_index += 1;
+            turn.thinking_offset = 0;
+            self.append_event(
+                Some(&turn.turn_id),
+                DurableEvent::ThinkingCompleted {
+                    thread_id: self.config.thread_id.clone(),
+                    turn_id: turn.turn_id.clone(),
+                    message_id: thinking_id,
+                    content_index: idx,
+                    text,
+                },
+            )
+            .await;
+        }
+        let offset = turn.message_offset;
+        let chunk_len = match u64::try_from(raw_chunk.len()) {
+            Ok(len) => len,
+            Err(_) => 0,
+        };
+        turn.message_offset += chunk_len;
+        turn.message_buf.push_str(&raw_chunk);
+        turn.has_progress = true;
+        self.store.publish_ephemeral_delta(
+            &self.config.thread_id,
+            EphemeralDelta::TextDelta {
+                thread_id: self.config.thread_id.clone(),
+                turn_id: turn.turn_id.clone(),
+                message_id: turn.message_id.clone(),
+                content_index: turn.content_index,
+                offset,
+                text: raw_chunk,
+            },
+        );
+    }
+
+    async fn schedule_network_retry(&mut self, error_message: String, needs_respawn: bool) -> bool {
+        let Some(mut turn) = self.active_turn.take() else {
+            return false;
+        };
+        self.queued_prompt = None;
+        let now = Instant::now();
+        let (attempt, started_at) = match turn.active_retry.as_ref() {
+            Some(prev) if prev.is_daemon_managed => (prev.attempt.saturating_add(1), prev.started_at),
+            _ => (1, now),
+        };
+        let elapsed = now.saturating_duration_since(started_at);
+        let cleaned_message = {
+            let trimmed = error_message.trim();
+            if trimmed.is_empty() {
+                "Network connection lost.".to_string()
+            } else {
+                trimmed.to_string()
+            }
+        };
+        let policy = self.config.retry_policy;
+        let Some(delay) = policy.next_delay(attempt, elapsed) else {
+            if let Some(ref mut prev) = turn.active_retry {
+                prev.message = cleaned_message;
+            }
+            self.active_turn = Some(turn);
+            self.pending_retry = None;
+            return false;
+        };
+        let delay_ms = match u64::try_from(delay.as_millis()) {
+            Ok(ms) => ms,
+            Err(_) => u64::MAX,
+        };
+        let max_attempts = Some(policy.max_attempts);
+        turn.active_retry = Some(ActiveRetryState {
+            attempt,
+            max_attempts,
+            message: cleaned_message.clone(),
+            started_at,
+            is_daemon_managed: true,
+        });
+        let turn_id = turn.turn_id.clone();
+        self.active_turn = Some(turn);
+        self.emit_retry_status(
+            &turn_id,
+            ProviderRetryStatus::Running,
+            cleaned_message,
+            attempt,
+            max_attempts,
+            Some(delay_ms),
+        )
+        .await;
+        self.pending_retry = Some(PendingAcpRetry {
+            deadline: now + delay,
+            needs_respawn,
+        });
+        true
+    }
+
+    async fn execute_pending_retry(&mut self) {
+        let Some(pending) = self.pending_retry.take() else {
+            return;
+        };
+        let Some(turn) = self.active_turn.as_ref() else {
+            return;
+        };
+        let can_continue_session =
+            !pending.needs_respawn || self.config.existing_session_id.is_some();
+        let (text, attachments) = if turn.has_progress && can_continue_session {
+            (NETWORK_RETRY_CONTINUATION_PROMPT.to_string(), Vec::new())
+        } else {
+            (turn.original_text.clone(), turn.original_attachments.clone())
+        };
+        let pending_settings = turn
+            .requested_model
+            .iter()
+            .cloned()
+            .map(RequestedSetting::Model)
+            .chain(
+                turn.requested_config_values
+                    .iter()
+                    .cloned()
+                    .map(RequestedSetting::Config),
+            )
+            .collect();
+        let turn_id = turn.turn_id.clone();
+        let pre_commit_sha = turn.pre_commit_sha.clone();
+        let requested_model = turn.requested_model.clone();
+        let requested_config_values = turn.requested_config_values.clone();
+        let interaction_mode = turn.interaction_mode;
+
+        if pending.needs_respawn || self.process.is_none() || self.acp_session_id.is_none() {
+            self.shutdown_process(false).await;
+            self.queued_prompt = Some(QueuedPrompt {
+                turn_id,
+                pre_commit_sha,
+                text,
+                attachments,
+                requested_model,
+                requested_config_values,
+                interaction_mode,
+                pending_settings,
+                interaction_mode_applied: false,
+            });
+            match spawn_acp_process(
+                &self.config.command,
+                &self.config.args,
+                &self.config.cwd,
+                &self.config.env,
+                Some(&self.config.thread_id),
+                &self.store,
+            )
+            .await
+            {
+                Ok(proc_state) => {
+                    self.process = Some(proc_state);
+                    if let Err(err) = self
+                        .send_request(
+                            "initialize",
+                            initialize_params(),
+                            OutgoingRpcKind::Initialize,
+                        )
+                        .await
+                    {
+                        self.shutdown_process(false).await;
+                        if !(is_transient_network_error(&err)
+                            && self.schedule_network_retry(err.clone(), true).await)
+                        {
+                            self.fail_active_turn(err, false).await;
+                        }
+                    }
+                }
+                Err(err) => {
+                    if !(is_transient_network_error(&err)
+                        && self.schedule_network_retry(err.clone(), true).await)
+                    {
+                        self.fail_active_turn(err, false).await;
+                    }
+                }
+            }
+        } else {
+            self.queued_prompt = Some(QueuedPrompt {
+                turn_id,
+                pre_commit_sha,
+                text,
+                attachments,
+                requested_model,
+                requested_config_values,
+                interaction_mode,
+                pending_settings: VecDeque::new(),
+                interaction_mode_applied: true,
+            });
+            self.send_queued_prompt().await;
+        }
+    }
+
     async fn fail_active_turn(&mut self, message: String, auth_required: bool) {
         self.fail_active_turn_with(message, auth_required, None, None)
             .await;
@@ -986,8 +1269,12 @@ impl AcpActor {
         failure_class: Option<TurnFailureClass>,
         usage_limit_reset_at_ms: Option<i64>,
     ) {
+        self.pending_retry = None;
         self.queued_prompt = None;
         if let Some(mut turn) = self.active_turn.take() {
+            turn.pending_inline_network_error = None;
+            self.resolve_active_retry(&mut turn, ProviderRetryStatus::Failed)
+                .await;
             self.flush_open_buffers(&mut turn).await;
             self.capture_post_checkpoint(&mut turn).await;
             let finished_at_ms = now_epoch_ms();
@@ -1029,8 +1316,12 @@ impl AcpActor {
     }
 
     async fn interrupt_active_turn(&mut self, reason: &str) {
+        self.pending_retry = None;
         self.queued_prompt = None;
         if let Some(mut turn) = self.active_turn.take() {
+            self.flush_pending_inline_warning_as_text(&mut turn).await;
+            self.resolve_active_retry(&mut turn, ProviderRetryStatus::Interrupted)
+                .await;
             self.flush_open_buffers(&mut turn).await;
             self.capture_post_checkpoint(&mut turn).await;
             let finished_at_ms = now_epoch_ms();
@@ -1123,10 +1414,15 @@ impl AcpActor {
     }
 
     async fn start_or_send_prompt(&mut self, prompt: QueuedPrompt) {
+        self.pending_retry = None;
         self.increment_active_turns();
         self.active_turn = Some(ActiveTurnState::new(
             prompt.turn_id.clone(),
             prompt.pre_commit_sha.clone(),
+            prompt.text.clone(),
+            prompt.attachments.clone(),
+            prompt.requested_model.clone(),
+            prompt.requested_config_values.clone(),
             prompt.interaction_mode,
         ));
         self.queued_prompt = Some(prompt);
@@ -1546,6 +1842,13 @@ impl AcpActor {
         };
 
         if method == "session/request_permission" {
+            if let Some(mut turn) = self.active_turn.take() {
+                self.flush_pending_inline_warning_as_text(&mut turn).await;
+                self.resolve_active_retry(&mut turn, ProviderRetryStatus::Completed)
+                    .await;
+                turn.has_progress = true;
+                self.active_turn = Some(turn);
+            }
             let tool_call = params.get("toolCall");
             let tool_name = match tool_call
                 .and_then(|tc| tc.get("kind").or_else(|| tc.get("title")))
@@ -1692,6 +1995,13 @@ impl AcpActor {
         if method == "elicitation/create"
             && params.get("mode").and_then(Value::as_str) == Some("form")
         {
+            if let Some(mut turn) = self.active_turn.take() {
+                self.flush_pending_inline_warning_as_text(&mut turn).await;
+                self.resolve_active_retry(&mut turn, ProviderRetryStatus::Completed)
+                    .await;
+                turn.has_progress = true;
+                self.active_turn = Some(turn);
+            }
             let message = match params.get("message").and_then(Value::as_str) {
                 Some(text) => text,
                 None => "Please provide input.",
@@ -1780,6 +2090,47 @@ impl AcpActor {
     }
 
     async fn handle_agent_notification(&mut self, msg: &Value) {
+        if msg.get("method").and_then(Value::as_str) == Some("_session/retrying") {
+            if let Some(params) = msg.get("params") {
+                let matches_session = match (
+                    params.get("sessionId").and_then(Value::as_str),
+                    self.acp_session_id.as_deref(),
+                ) {
+                    (Some(sid), Some(current)) => sid == current,
+                    _ => true,
+                };
+                if matches_session && let Some(mut turn) = self.active_turn.take() {
+                    let prev_attempt = match turn.active_retry.as_ref() {
+                        Some(retry) => retry.attempt,
+                        None => 0,
+                    };
+                    if let Some(notice) = parse_acp_retrying_notification(params, prev_attempt) {
+                        let started_at = match turn.active_retry.as_ref() {
+                            Some(retry) => retry.started_at,
+                            None => Instant::now(),
+                        };
+                        turn.active_retry = Some(ActiveRetryState {
+                            attempt: notice.attempt,
+                            max_attempts: notice.max_attempts,
+                            message: notice.message.clone(),
+                            started_at,
+                            is_daemon_managed: false,
+                        });
+                        self.emit_retry_status(
+                            &turn.turn_id,
+                            ProviderRetryStatus::Running,
+                            notice.message,
+                            notice.attempt,
+                            notice.max_attempts,
+                            notice.retry_delay_ms,
+                        )
+                        .await;
+                    }
+                    self.active_turn = Some(turn);
+                }
+            }
+            return;
+        }
         if msg.get("method").and_then(Value::as_str) != Some("session/update") {
             debug!(method = ?msg.get("method"), "ignoring unknown ACP notification");
             return;
@@ -1860,47 +2211,64 @@ impl AcpActor {
         match kind {
             "agent_message_chunk" => {
                 if let Some(chunk) = extract_chunk_text(update) {
-                    if !turn.thinking_buf.is_empty() {
-                        let text = std::mem::take(&mut turn.thinking_buf);
-                        let thinking_id =
-                            std::mem::replace(&mut turn.thinking_id, Uuid::new_v4().to_string());
-                        let idx = turn.content_index;
-                        turn.content_index += 1;
-                        turn.thinking_offset = 0;
-                        self.append_event(
-                            Some(&turn.turn_id),
-                            DurableEvent::ThinkingCompleted {
+                    if let Some(err_msg) = detect_inline_network_error(&chunk) {
+                        if turn.pending_inline_network_error.is_some() {
+                            self.flush_pending_inline_warning_as_text(&mut turn).await;
+                            self.resolve_active_retry(&mut turn, ProviderRetryStatus::Completed)
+                                .await;
+                        }
+                        turn.pending_inline_network_error = Some((chunk, err_msg));
+                    } else {
+                        self.flush_pending_inline_warning_as_text(&mut turn).await;
+                        self.resolve_active_retry(&mut turn, ProviderRetryStatus::Completed)
+                            .await;
+                        turn.has_progress = true;
+                        if !turn.thinking_buf.is_empty() {
+                            let text = std::mem::take(&mut turn.thinking_buf);
+                            let thinking_id =
+                                std::mem::replace(&mut turn.thinking_id, Uuid::new_v4().to_string());
+                            let idx = turn.content_index;
+                            turn.content_index += 1;
+                            turn.thinking_offset = 0;
+                            self.append_event(
+                                Some(&turn.turn_id),
+                                DurableEvent::ThinkingCompleted {
+                                    thread_id: self.config.thread_id.clone(),
+                                    turn_id: turn.turn_id.clone(),
+                                    message_id: thinking_id,
+                                    content_index: idx,
+                                    text,
+                                },
+                            )
+                            .await;
+                        }
+                        let offset = turn.message_offset;
+                        let chunk_len = match u64::try_from(chunk.len()) {
+                            Ok(len) => len,
+                            Err(_) => 0,
+                        };
+                        turn.message_offset += chunk_len;
+                        turn.message_buf.push_str(&chunk);
+                        self.store.publish_ephemeral_delta(
+                            &self.config.thread_id,
+                            EphemeralDelta::TextDelta {
                                 thread_id: self.config.thread_id.clone(),
                                 turn_id: turn.turn_id.clone(),
-                                message_id: thinking_id,
-                                content_index: idx,
-                                text,
+                                message_id: turn.message_id.clone(),
+                                content_index: turn.content_index,
+                                offset,
+                                text: chunk,
                             },
-                        )
-                        .await;
+                        );
                     }
-                    let offset = turn.message_offset;
-                    let chunk_len = match u64::try_from(chunk.len()) {
-                        Ok(len) => len,
-                        Err(_) => 0,
-                    };
-                    turn.message_offset += chunk_len;
-                    turn.message_buf.push_str(&chunk);
-                    self.store.publish_ephemeral_delta(
-                        &self.config.thread_id,
-                        EphemeralDelta::TextDelta {
-                            thread_id: self.config.thread_id.clone(),
-                            turn_id: turn.turn_id.clone(),
-                            message_id: turn.message_id.clone(),
-                            content_index: turn.content_index,
-                            offset,
-                            text: chunk,
-                        },
-                    );
                 }
             }
             "agent_thought_chunk" => {
                 if let Some(chunk) = extract_chunk_text(update) {
+                    self.flush_pending_inline_warning_as_text(&mut turn).await;
+                    self.resolve_active_retry(&mut turn, ProviderRetryStatus::Completed)
+                        .await;
+                    turn.has_progress = true;
                     let offset = turn.thinking_offset;
                     let chunk_len = match u64::try_from(chunk.len()) {
                         Ok(len) => len,
@@ -1922,6 +2290,10 @@ impl AcpActor {
                 }
             }
             "tool_call" => {
+                self.flush_pending_inline_warning_as_text(&mut turn).await;
+                self.resolve_active_retry(&mut turn, ProviderRetryStatus::Completed)
+                    .await;
+                turn.has_progress = true;
                 self.flush_open_buffers(&mut turn).await;
                 let call_id = match update.get("toolCallId").and_then(Value::as_str) {
                     Some(id) => id.to_string(),
@@ -1985,6 +2357,10 @@ impl AcpActor {
                 }
             }
             "tool_call_update" => {
+                self.flush_pending_inline_warning_as_text(&mut turn).await;
+                self.resolve_active_retry(&mut turn, ProviderRetryStatus::Completed)
+                    .await;
+                turn.has_progress = true;
                 let call_id = match update.get("toolCallId").and_then(Value::as_str) {
                     Some(id) => id.to_string(),
                     None => Uuid::new_v4().to_string(),
@@ -2070,6 +2446,10 @@ impl AcpActor {
                 }
             }
             "plan" => {
+                self.flush_pending_inline_warning_as_text(&mut turn).await;
+                self.resolve_active_retry(&mut turn, ProviderRetryStatus::Completed)
+                    .await;
+                turn.has_progress = true;
                 let mut entries = Vec::new();
                 if let Some(arr) = update.get("entries").and_then(Value::as_array) {
                     for item in arr {
@@ -2263,6 +2643,16 @@ impl AcpActor {
                 Some(m) => m.to_string(),
                 None => "ACP request failed".to_string(),
             };
+            let data_message = error_obj
+                .pointer("/data/message")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let best_message = match data_message {
+                Some(detail) if !message.contains(detail) => format!("{message}: {detail}"),
+                Some(detail) => detail.to_string(),
+                None => message.clone(),
+            };
             // A turn the account's usage limit stopped: Codex's error carries no reset time, so
             // its session files supply it.
             if matches!(kind, OutgoingRpcKind::SessionPrompt { .. })
@@ -2289,9 +2679,38 @@ impl AcpActor {
                 .await;
                 return;
             }
+            if matches!(kind, OutgoingRpcKind::SessionPrompt { .. })
+                && code != -32000
+                && self.interrupt_deadline.is_none()
+                && is_transient_network_error(&best_message)
+            {
+                if let Some(mut turn) = self.active_turn.take() {
+                    turn.pending_inline_network_error = None;
+                    self.flush_open_buffers(&mut turn).await;
+                    self.active_turn = Some(turn);
+                }
+                if self.schedule_network_retry(best_message.clone(), false).await {
+                    return;
+                }
+                self.fail_active_turn(best_message, false).await;
+                return;
+            }
+            if !matches!(kind, OutgoingRpcKind::SessionPrompt { .. })
+                && !matches!(kind, OutgoingRpcKind::Authenticate)
+                && code != -32000
+                && self.interrupt_deadline.is_none()
+                && is_transient_network_error(&best_message)
+            {
+                self.shutdown_process(false).await;
+                if self.schedule_network_retry(best_message.clone(), true).await {
+                    return;
+                }
+                self.fail_active_turn(best_message, false).await;
+                return;
+            }
             // A rejected `authenticate` means the configured sign-in did not work either.
             let auth_required = code == -32000 || matches!(kind, OutgoingRpcKind::Authenticate);
-            self.fail_active_turn(message, auth_required).await;
+            self.fail_active_turn(best_message, auth_required).await;
             // A failed handshake leaves a process with no session; stop it so the
             // next turn (for example after signing in) starts fresh.
             if !matches!(kind, OutgoingRpcKind::SessionPrompt { .. }) {
@@ -2372,17 +2791,24 @@ impl AcpActor {
                     Some(s) => s.to_string(),
                     None => "end_turn".to_string(),
                 };
-                self.interrupt_deadline = None;
+                let was_interrupting = self.interrupt_deadline.take().is_some();
                 self.cancel_all_pending_permissions().await;
                 self.cancel_all_pending_user_inputs().await;
 
-                if let Some(mut turn) = self.active_turn.take()
-                    && turn.turn_id == turn_id
+                if self
+                    .active_turn
+                    .as_ref()
+                    .is_some_and(|turn| turn.turn_id == turn_id)
+                    && let Some(mut turn) = self.active_turn.take()
                 {
-                    self.flush_open_buffers(&mut turn).await;
-                    self.capture_post_checkpoint(&mut turn).await;
-                    let finished_at_ms = now_epoch_ms();
-                    if stop_reason == "cancelled" {
+                    if stop_reason == "cancelled" || was_interrupting {
+                        self.pending_retry = None;
+                        self.flush_pending_inline_warning_as_text(&mut turn).await;
+                        self.resolve_active_retry(&mut turn, ProviderRetryStatus::Interrupted)
+                            .await;
+                        self.flush_open_buffers(&mut turn).await;
+                        self.capture_post_checkpoint(&mut turn).await;
+                        let finished_at_ms = now_epoch_ms();
                         let _ = self
                             .store
                             .finish_turn(
@@ -2409,7 +2835,100 @@ impl AcpActor {
                         )
                         .await;
                         self.notify_turn_ended(TurnOutcome::Interrupted);
+                    } else if stop_reason == "error" {
+                        let explicit_err = result
+                            .get("error")
+                            .and_then(|v| {
+                                v.as_str()
+                                    .or_else(|| v.get("message").and_then(Value::as_str))
+                            })
+                            .or_else(|| result.get("message").and_then(Value::as_str))
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        let err_message = match explicit_err {
+                            Some(msg) => {
+                                turn.pending_inline_network_error = None;
+                                msg
+                            }
+                            None => match turn.pending_inline_network_error.take() {
+                                Some((_, err)) => err,
+                                None => match split_trailing_inline_network_error(&turn.message_buf) {
+                                    Some((prefix, err)) => {
+                                        let trimmed = prefix.trim_end();
+                                        if trimmed.trim().is_empty() {
+                                            turn.message_buf.clear();
+                                        } else {
+                                            turn.message_buf = trimmed.to_string();
+                                        }
+                                        err
+                                    }
+                                    None => "ACP prompt ended with error".to_string(),
+                                },
+                            },
+                        };
+                        if let Some(limit) =
+                            acp_error_usage_limit(&err_message, result.get("error"), now_epoch_ms())
+                        {
+                            self.active_turn = Some(turn);
+                            self.fail_active_turn_with(
+                                limit.message,
+                                false,
+                                Some(TurnFailureClass::UsageLimit),
+                                limit.reset_at_ms,
+                            )
+                            .await;
+                            return;
+                        }
+                        if is_transient_network_error(&err_message) {
+                            self.flush_open_buffers(&mut turn).await;
+                            self.active_turn = Some(turn);
+                            if self.schedule_network_retry(err_message.clone(), false).await {
+                                return;
+                            }
+                        } else {
+                            self.active_turn = Some(turn);
+                        }
+                        self.fail_active_turn(err_message, false).await;
                     } else {
+                        let inline_error = match turn.pending_inline_network_error.take() {
+                            Some((_, err)) => {
+                                let trimmed = turn.message_buf.trim_end();
+                                if trimmed.trim().is_empty() {
+                                    turn.message_buf.clear();
+                                } else {
+                                    turn.message_buf = trimmed.to_string();
+                                }
+                                Some(err)
+                            }
+                            None => match split_trailing_inline_network_error(&turn.message_buf) {
+                                Some((prefix, err)) => {
+                                    let trimmed = prefix.trim_end();
+                                    if trimmed.trim().is_empty() {
+                                        turn.message_buf.clear();
+                                    } else {
+                                        turn.message_buf = trimmed.to_string();
+                                    }
+                                    Some(err)
+                                }
+                                None => None,
+                            },
+                        };
+                        if let Some(err_msg) = inline_error {
+                            self.flush_open_buffers(&mut turn).await;
+                            self.active_turn = Some(turn);
+                            if self.schedule_network_retry(err_msg.clone(), false).await {
+                                return;
+                            }
+                            self.fail_active_turn(err_msg, false).await;
+                            return;
+                        }
+                        self.pending_retry = None;
+                        self.resolve_active_retry(&mut turn, ProviderRetryStatus::Completed)
+                            .await;
+                        self.flush_open_buffers(&mut turn).await;
+                        self.capture_post_checkpoint(&mut turn).await;
+                        let finished_at_ms = now_epoch_ms();
                         if turn.interaction_mode == InteractionMode::Plan
                             && !turn.produced_proposed_plan
                             && let Some(markdown) = turn.last_assistant_message.take()
@@ -2472,6 +2991,7 @@ impl AcpActor {
 
     async fn on_session_ready(&mut self, session_id: String, result: &Value) {
         self.acp_session_id = Some(session_id.clone());
+        self.config.existing_session_id = Some(session_id.clone());
         self.session_config = parse_session_config(result);
         self.session_modes = parse_session_modes(result);
         let _ = self
@@ -2494,15 +3014,18 @@ impl AcpActor {
                 pre_commit_sha,
             } => {
                 let pending_settings = model
-                    .into_iter()
+                    .iter()
+                    .cloned()
                     .map(RequestedSetting::Model)
-                    .chain(config_values.into_iter().map(RequestedSetting::Config))
+                    .chain(config_values.iter().cloned().map(RequestedSetting::Config))
                     .collect();
                 self.start_or_send_prompt(QueuedPrompt {
                     turn_id,
                     pre_commit_sha,
                     text,
                     attachments,
+                    requested_model: model,
+                    requested_config_values: config_values,
                     interaction_mode,
                     pending_settings,
                     interaction_mode_applied: false,
@@ -2622,7 +3145,8 @@ impl AcpActor {
             SessionCommand::Interrupt => {
                 self.cancel_all_pending_permissions().await;
                 self.cancel_all_pending_user_inputs().await;
-                if let Some(ref session_id) = self.acp_session_id {
+                let was_waiting_retry = self.pending_retry.take().is_some();
+                if !was_waiting_retry && let Some(ref session_id) = self.acp_session_id {
                     let _ = self
                         .send_json(&json!({
                             "jsonrpc": "2.0",
@@ -2631,9 +3155,9 @@ impl AcpActor {
                         }))
                         .await;
                 }
-                if self.acp_session_id.is_some() && self.queued_prompt.is_some() {
-                    // The prompt is still waiting on a setting change, so the agent
-                    // has no prompt to cancel and would never answer it.
+                if was_waiting_retry || (self.acp_session_id.is_some() && self.queued_prompt.is_some()) {
+                    // Either waiting on a network retry timer or on a setting change, so no
+                    // prompt is running on the agent to answer `session/cancel`.
                     self.interrupt_active_turn("cancelled").await;
                 } else if self.active_turn.is_some() {
                     self.interrupt_deadline = Some(Instant::now() + INTERRUPT_GRACE);
@@ -2654,6 +3178,7 @@ impl AcpActor {
 
     async fn shutdown_process(&mut self, cancel_running: bool) {
         if cancel_running {
+            self.pending_retry = None;
             self.cancel_all_pending_permissions().await;
             self.cancel_all_pending_user_inputs().await;
             if let Some(ref session_id) = self.acp_session_id {
@@ -2668,6 +3193,9 @@ impl AcpActor {
         }
 
         let Some(mut proc_state) = self.process.take() else {
+            if cancel_running && self.active_turn.is_some() {
+                self.interrupt_active_turn("shutdown").await;
+            }
             return;
         };
 
@@ -2696,6 +3224,7 @@ impl AcpActor {
     async fn run(mut self, mut cmd_rx: mpsc::Receiver<SessionCommand>) {
         loop {
             let sleep_until = self.interrupt_deadline;
+            let pending_retry_deadline = self.pending_retry.as_ref().map(|retry| retry.deadline);
             let has_process = self.process.is_some();
             let held_tool_updates_due_at = self
                 .active_turn
@@ -2735,14 +3264,41 @@ impl AcpActor {
                             // stdout closed (process exited).
                             self.cancel_all_pending_permissions().await;
                             self.cancel_all_pending_user_inputs().await;
-                            if self.active_turn.is_some() {
+                            let stderr_tail = match self.process.as_ref() {
+                                Some(proc_state) => proc_state.stderr_tail.lock().clone(),
+                                None => String::new(),
+                            };
+                            if let Some(ref mut pending) = self.pending_retry {
+                                pending.needs_respawn = true;
+                                self.shutdown_process(false).await;
+                            } else if let Some(mut turn) = self.active_turn.take() {
                                 if self.interrupt_deadline.is_some() {
+                                    self.active_turn = Some(turn);
                                     self.interrupt_active_turn("process exited during interrupt").await;
+                                    self.shutdown_process(false).await;
                                 } else {
-                                    self.fail_active_turn("ACP agent exited unexpectedly".to_string(), false).await;
+                                    self.flush_open_buffers(&mut turn).await;
+                                    let can_retry = is_transient_network_error(&stderr_tail)
+                                        && (!turn.has_progress
+                                            || (self.config.existing_session_id.is_some()
+                                                && (self.supports_resume || self.supports_load)));
+                                    self.active_turn = Some(turn);
+                                    self.shutdown_process(false).await;
+                                    if !(can_retry
+                                        && self.schedule_network_retry(stderr_tail.clone(), true).await)
+                                    {
+                                        let trimmed_stderr = stderr_tail.trim();
+                                        let message = if trimmed_stderr.is_empty() {
+                                            "ACP agent exited unexpectedly".to_string()
+                                        } else {
+                                            format!("ACP agent exited unexpectedly: {trimmed_stderr}")
+                                        };
+                                        self.fail_active_turn(message, false).await;
+                                    }
                                 }
+                            } else {
+                                self.shutdown_process(false).await;
                             }
-                            self.shutdown_process(false).await;
                         }
                     }
                 }
@@ -2757,6 +3313,14 @@ impl AcpActor {
                         warn!(thread_id = %self.config.thread_id, "ACP interrupt timed out; escalating process group kill");
                         self.shutdown_process(true).await;
                     }
+                }
+                _ = async {
+                    match pending_retry_deadline {
+                        Some(deadline) => tokio::time::sleep_until(deadline).await,
+                        None => std::future::pending().await,
+                    }
+                }, if pending_retry_deadline.is_some() => {
+                    self.execute_pending_retry().await;
                 }
                 _ = async {
                     match held_tool_updates_due_at {

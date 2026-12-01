@@ -147,6 +147,7 @@ import {
   KeybindingRule,
   MAX_KEYBINDINGS_COUNT,
   MessageId,
+  ContextHandoffId,
   NodeId,
   ORCHESTRATION_PROTOCOL_VERSION,
   ORCHESTRATION_V2_WS_METHODS,
@@ -409,6 +410,7 @@ import {
   toDynamicToolItemWithImages,
   toolCallIdFromItemId,
 } from "./kingsCodeToolImages";
+import { acpToolCallInputSummary, presentAcpToolItem } from "./kingsCodeToolPresentation";
 import {
   buildSecretRequestItem,
   presentKingsCodeToolItem,
@@ -738,27 +740,6 @@ function mapToolStatus(
     return "running";
   }
   return fallback;
-}
-
-function formatRawInputSummary(title: string, rawInput: unknown): string {
-  if (typeof rawInput === "string" && rawInput.trim().length > 0) {
-    return rawInput;
-  }
-  if (rawInput !== null && typeof rawInput === "object") {
-    const obj = rawInput as Record<string, unknown>;
-    if (typeof obj.command === "string" && obj.command.trim().length > 0) {
-      return obj.command;
-    }
-    try {
-      const json = JSON.stringify(rawInput);
-      if (json && json !== "{}" && json !== "null") {
-        return `${title} ${json}`;
-      }
-    } catch {
-      // Fall back to title only when rawInput is non-serializable.
-    }
-  }
-  return title || "tool_call";
 }
 
 const SPILLED_TEXT_MARKER = "\n...[truncated; full output in blob ";
@@ -3615,10 +3596,31 @@ function buildThreadProjectionWithClipping(
           images: acc.images,
           workspaceRoot: imageWorkspaceRoot,
         })
-      : presentKingsCodeToolItem(item, acc.rawInput);
+      : presentToolItem(item, acc);
+  /** KingsCode's own tools first; any other call as T3 Code's ACP runtime presents it. */
+  const presentToolItem = (
+    item: OrchestrationV2TurnItem,
+    acc: ToolAccumulator,
+  ): OrchestrationV2TurnItem => {
+    const presented = presentKingsCodeToolItem(item, acc.rawInput);
+    // Subagent cards are built from the Task call's command row.
+    if (
+      presented !== item ||
+      item.type !== "command_execution" ||
+      subagentPromptsByCallId.has(acc.callId)
+    ) {
+      return presented;
+    }
+    return presentAcpToolItem(
+      item,
+      { title: acc.title, toolKind: acc.toolKind, rawInput: acc.rawInput },
+      imageWorkspaceRoot,
+    );
+  };
   const runtimeRequestsById = new Map<string, OrchestrationV2RuntimeRequest>();
   const approvalItemIndexById = new Map<string, number>();
   const userInputItemIndexById = new Map<string, number>();
+  const providerRetryItemIndexByTurnId = new Map<string, number>();
   const userInputSpecsById = new Map<string, UserInputPromptSpec>();
   const contextUsageByTurnId = new Map<
     string,
@@ -3737,6 +3739,40 @@ function buildThreadProjectionWithClipping(
         break;
       }
 
+      case "agent_handed_off": {
+        // The thread moved to another agent at the start of this turn; shown as T3's handoff row.
+        const fromInstanceId = instanceIdForAgentId(evt.from_agent_id);
+        const toInstanceId = instanceIdForAgentId(evt.to_agent_id);
+        const fromModel = evt.from_model?.trim() || evt.from_agent_id;
+        const toModel = evt.to_model?.trim();
+        rawItems.push({
+          id: TurnItemId.make(`item-handoff-${evt.turn_id}`),
+          threadId,
+          runId: toRunId(evt.turn_id),
+          nodeId: NodeId.make(`node-handoff-${evt.turn_id}`),
+          providerThreadId: appThread.activeProviderThreadId,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: rawItems.length,
+          status: "completed",
+          title: null,
+          startedAt: evtTimestamp,
+          completedAt: evtTimestamp,
+          updatedAt: evtTimestamp,
+          type: "handoff",
+          contextHandoffId: ContextHandoffId.make(`handoff-${evt.turn_id}`),
+          fromProviderThreadIds: [],
+          toProviderThreadId: ProviderThreadId.make(`session-${thread.id}`),
+          fromProviderInstanceIds: [fromInstanceId],
+          toProviderInstanceId: toInstanceId,
+          fromModelSelections: [{ instanceId: fromInstanceId, model: fromModel }],
+          ...(toModel ? { toModel } : {}),
+          strategy: "full_thread_summary",
+        });
+        break;
+      }
+
       case "thinking_completed": {
         const runId = toRunId(evt.turn_id);
         const nodeId = NodeId.make(`node-thinking-${evt.message_id}-${evt.content_index}`);
@@ -3765,7 +3801,11 @@ function buildThreadProjectionWithClipping(
       case "tool_call_started": {
         const runId = toRunId(evt.turn_id);
         const nodeId = NodeId.make(`node-tool-${evt.call_id}`);
-        const input = formatRawInputSummary(evt.title, evt.raw_input);
+        const input = acpToolCallInputSummary({
+          title: evt.title,
+          toolKind: evt.tool_kind,
+          rawInput: evt.raw_input,
+        });
         const subagentPrompt = readSubagentPrompt(evt.raw_input);
         if (subagentPrompt !== null) subagentPromptsByCallId.set(evt.call_id, subagentPrompt);
         if (evt.parent_call_id) parentCallIdByCallId.set(evt.call_id, evt.parent_call_id);
@@ -3811,7 +3851,7 @@ function buildThreadProjectionWithClipping(
         // Calls to KingsCode's own tools are shown as the `dynamic_tool` items T3's UI presents.
         const startedItem = rawItems.at(-1);
         if (startedItem !== undefined) {
-          rawItems[rawItems.length - 1] = presentKingsCodeToolItem(startedItem, evt.raw_input);
+          rawItems[rawItems.length - 1] = presentToolItem(startedItem, acc);
         }
         break;
       }
@@ -4236,47 +4276,146 @@ function buildThreadProjectionWithClipping(
         break;
       }
 
+      case "provider_retry_updated": {
+        const runId = toRunId(evt.turn_id);
+        const updatedAt = utcFromMs(evt.updated_at_ms);
+        const itemStatus: OrchestrationV2TurnItem["status"] =
+          evt.status === "completed"
+            ? "completed"
+            : evt.status === "failed"
+              ? "failed"
+              : evt.status === "interrupted"
+                ? "interrupted"
+                : "running";
+        const itemTitle =
+          evt.status === "completed"
+            ? "Provider recovered"
+            : evt.status === "failed"
+              ? "Provider error"
+              : evt.status === "interrupted"
+                ? "Provider retry stopped"
+                : "Provider retry";
+        const failureMessage =
+          evt.message.trim().slice(0, 4_096).trim() || "Network connection lost.";
+        const retry = {
+          attempt: Math.max(1, Math.trunc(evt.attempt)),
+          maxAttempts:
+            typeof evt.max_attempts === "number" && evt.max_attempts >= 1
+              ? Math.trunc(evt.max_attempts)
+              : null,
+          retryDelayMs:
+            evt.status === "running" && typeof evt.retry_delay_ms === "number"
+              ? Math.max(0, Math.trunc(evt.retry_delay_ms))
+              : null,
+        };
+        const failure = {
+          class: "transport_error" as const,
+          message: failureMessage,
+          code: null,
+          retryable: evt.status === "running",
+        };
+        const existingIdx = providerRetryItemIndexByTurnId.get(evt.turn_id);
+        const prevItem = existingIdx !== undefined ? rawItems[existingIdx] : undefined;
+        if (existingIdx !== undefined && prevItem && prevItem.type === "error") {
+          rawItems[existingIdx] = {
+            ...prevItem,
+            status: itemStatus,
+            title: itemTitle,
+            completedAt: evt.status === "running" ? null : updatedAt,
+            updatedAt,
+            failure,
+            retry,
+          };
+        } else {
+          providerRetryItemIndexByTurnId.set(evt.turn_id, rawItems.length);
+          rawItems.push({
+            id: TurnItemId.make(`item-error-${evt.turn_id}`),
+            threadId,
+            runId,
+            nodeId: NodeId.make(`node-error-${evt.turn_id}`),
+            providerThreadId: appThread.activeProviderThreadId,
+            providerTurnId: ProviderTurnId.make(`provider-turn-${evt.turn_id}`),
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: rawItems.length,
+            status: itemStatus,
+            title: itemTitle,
+            startedAt: updatedAt,
+            completedAt: evt.status === "running" ? null : updatedAt,
+            updatedAt,
+            type: "error",
+            failure,
+            retry,
+          });
+        }
+        break;
+      }
+
       case "turn_failed": {
         const runId = toRunId(evt.turn_id);
-        rawItems.push({
-          id: TurnItemId.make(`item-error-${evt.turn_id}-${record.seq}`),
-          threadId,
-          runId,
-          // The recovery banner and the sidebar's "limited" read the run's root failure.
-          nodeId: NodeId.make(
-            evt.failure_class === "usage_limit"
-              ? `root-${evt.turn_id}`
-              : `node-error-${evt.turn_id}`,
-          ),
-          providerThreadId: appThread.activeProviderThreadId,
-          providerTurnId: null,
-          nativeItemRef: null,
-          parentItemId: null,
-          ordinal: rawItems.length,
-          status: "failed",
-          title: "Turn failed",
-          startedAt: utcFromMs(evt.finished_at_ms),
-          completedAt: utcFromMs(evt.finished_at_ms),
-          updatedAt: utcFromMs(evt.finished_at_ms),
-          type: "error",
-          failure:
-            evt.failure_class === "usage_limit"
-              ? {
-                  class: "usage_limit",
-                  message: evt.message.trim() || "Usage limit reached",
-                  code: null,
-                  retryable: true,
-                  ...(typeof evt.usage_limit_reset_at_ms === "number"
-                    ? { resetAt: isoFromMs(evt.usage_limit_reset_at_ms) }
-                    : {}),
-                }
-              : {
-                  class: "provider_error",
-                  message: evt.message.trim() || "Turn failed",
-                  code: evt.auth_required ? "auth_required" : null,
-                  retryable: false,
-                },
-        });
+        const finishedAt = utcFromMs(evt.finished_at_ms);
+        const failure =
+          evt.failure_class === "usage_limit"
+            ? {
+                class: "usage_limit" as const,
+                message: evt.message.trim().slice(0, 4_096).trim() || "Usage limit reached",
+                code: null,
+                retryable: true,
+                ...(typeof evt.usage_limit_reset_at_ms === "number"
+                  ? { resetAt: isoFromMs(evt.usage_limit_reset_at_ms) }
+                  : {}),
+              }
+            : {
+                class: "provider_error" as const,
+                message: evt.message.trim().slice(0, 4_096).trim() || "Turn failed",
+                code: evt.auth_required ? "auth_required" : null,
+                retryable: false,
+              };
+        const existingIdx = providerRetryItemIndexByTurnId.get(evt.turn_id);
+        const prevItem = existingIdx !== undefined ? rawItems[existingIdx] : undefined;
+        if (existingIdx !== undefined && prevItem && prevItem.type === "error") {
+          rawItems[existingIdx] = {
+            ...prevItem,
+            // The recovery banner and the sidebar's "limited" read the run's root failure.
+            nodeId: NodeId.make(
+              evt.failure_class === "usage_limit"
+                ? `root-${evt.turn_id}`
+                : `node-error-${evt.turn_id}`,
+            ),
+            status: "failed",
+            title: prevItem.retry !== undefined ? "Provider error" : "Turn failed",
+            completedAt: finishedAt,
+            updatedAt: finishedAt,
+            failure,
+            ...(prevItem.retry !== undefined
+              ? { retry: { ...prevItem.retry, retryDelayMs: null } }
+              : {}),
+          };
+        } else {
+          rawItems.push({
+            id: TurnItemId.make(`item-error-${evt.turn_id}-${record.seq}`),
+            threadId,
+            runId,
+            // The recovery banner and the sidebar's "limited" read the run's root failure.
+            nodeId: NodeId.make(
+              evt.failure_class === "usage_limit"
+                ? `root-${evt.turn_id}`
+                : `node-error-${evt.turn_id}`,
+            ),
+            providerThreadId: appThread.activeProviderThreadId,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: rawItems.length,
+            status: "failed",
+            title: "Turn failed",
+            startedAt: finishedAt,
+            completedAt: finishedAt,
+            updatedAt: finishedAt,
+            type: "error",
+            failure,
+          });
+        }
         break;
       }
 
@@ -4293,10 +4432,34 @@ function buildThreadProjectionWithClipping(
         break;
       }
 
+      case "turn_completed":
+      case "turn_interrupted": {
+        const existingIdx = providerRetryItemIndexByTurnId.get(evt.turn_id);
+        const prevItem = existingIdx !== undefined ? rawItems[existingIdx] : undefined;
+        if (
+          existingIdx !== undefined &&
+          prevItem &&
+          prevItem.type === "error" &&
+          prevItem.status === "running"
+        ) {
+          const finishedAt = utcFromMs(evt.finished_at_ms);
+          rawItems[existingIdx] = {
+            ...prevItem,
+            status: evt.kind === "turn_completed" ? "completed" : "interrupted",
+            title: evt.kind === "turn_completed" ? "Provider recovered" : "Provider retry stopped",
+            completedAt: finishedAt,
+            updatedAt: finishedAt,
+            ...(prevItem.retry !== undefined
+              ? { retry: { ...prevItem.retry, retryDelayMs: null } }
+              : {}),
+          };
+        }
+        setupFailure = null;
+        break;
+      }
+
       case "turn_started":
       case "mode_changed":
-      case "turn_completed":
-      case "turn_interrupted":
       case "session_exited":
       case "thread_status_changed":
         setupFailure =
@@ -4751,6 +4914,15 @@ function buildThreadProjectionWithClipping(
           },
         ];
 
+  const isConnecting =
+    thread.status === "running" &&
+    runs.some(
+      (run) =>
+        run.status === "running" &&
+        !answeringRunIds.has(run.id) &&
+        !contextUsageByTurnId.has(run.id),
+    );
+
   return {
     thread: appThread,
     runs: presentedRuns,
@@ -4764,6 +4936,7 @@ function buildThreadProjectionWithClipping(
       modelSelection.model,
       createdAt,
       updatedAt,
+      isConnecting,
     ),
     providerThreads,
     providerTurns,
@@ -4890,6 +5063,7 @@ export function kingsCodeProviderSessions(
   model: string | null,
   createdAt: DateTime.Utc,
   updatedAt: DateTime.Utc,
+  isConnecting = false,
 ): Array<OrchestrationV2ProviderSession> {
   const sessionId = thread.providerSessionId?.trim();
   if (!sessionId) return [];
@@ -4908,11 +5082,40 @@ export function kingsCodeProviderSessions(
       model,
       capabilities: KINGSCODE_SESSION_CAPABILITIES,
       extensionStatuses: [],
+      ...(isConnecting ? { startupPhase: "connecting" } : {}),
       createdAt,
       updatedAt,
       lastError: null,
     },
   ];
+}
+
+/**
+ * Merges a newly received `AgentProbe` onto the previous cached probe so transient offline or
+ * timeout probe failures preserve already-known models, config options, and sign-in state
+ * unless the provider explicitly reports `"unauthenticated"`.
+ */
+export function mergeAgentProbe(
+  previous: AgentProbe | undefined,
+  incoming: AgentProbe,
+): AgentProbe {
+  if (!previous || !incoming.error?.trim() || incoming.authState === "unauthenticated") {
+    return incoming;
+  }
+  return {
+    ...incoming,
+    agentName: incoming.agentName ?? previous.agentName,
+    agentVersion: incoming.agentVersion ?? previous.agentVersion,
+    configOptions:
+      incoming.configOptions.length > 0 ? incoming.configOptions : previous.configOptions,
+    slashCommands:
+      incoming.slashCommands.length > 0 ? incoming.slashCommands : previous.slashCommands,
+    authState: incoming.authState === "unknown" ? previous.authState : incoming.authState,
+    account: incoming.account ?? previous.account,
+    authMethods: incoming.authMethods.length > 0 ? incoming.authMethods : previous.authMethods,
+    canLogout: incoming.canLogout || previous.canLogout,
+    usageLimits: incoming.usageLimits ?? previous.usageLimits,
+  };
 }
 
 /** The provider health check interval in milliseconds; 0 turns the checks off. */
@@ -6014,7 +6217,7 @@ export function createKingsCodeRpcSessionLayer(
         const storeProbe = (probe: AgentProbe): boolean => {
           const stored = probesByAgentId.get(probe.agentId);
           if (stored && stored.probedAtMs > probe.probedAtMs) return false;
-          probesByAgentId.set(probe.agentId, probe);
+          probesByAgentId.set(probe.agentId, mergeAgentProbe(stored, probe));
           signIn.notifyListeners(instanceIdForAgentId(probe.agentId));
           return true;
         };
@@ -6077,6 +6280,19 @@ export function createKingsCodeRpcSessionLayer(
           selectConfiguredAgents(cachedAppSettings, cachedEnvHealth)
             .filter((agent) => agent.enabled)
             .map((agent) => agent.id);
+        if (typeof window !== "undefined") {
+          const reprobeErroredAgentsOnOnline = () => {
+            for (const agentId of enabledAgentIds()) {
+              if (probesByAgentId.get(agentId)?.error?.trim()) {
+                void Effect.runPromise(probeAgentInBackground(agentId, true)).catch(() => {});
+              }
+            }
+          };
+          window.addEventListener("online", reprobeErroredAgentsOnOnline);
+          yield* Effect.addFinalizer(() =>
+            Effect.sync(() => window.removeEventListener("online", reprobeErroredAgentsOnOnline)),
+          );
+        }
         const installs = createProviderInstallController({
           runDaemonRpc,
           sessionScope,
@@ -7106,6 +7322,12 @@ export function createKingsCodeRpcSessionLayer(
                 // The UI shows its own copy under this id until the stored message replaces it.
                 messageId: cmd.messageId,
                 ...(cmd.modelSelection?.model ? { model: cmd.modelSelection.model } : {}),
+                // A pick from another provider moves the thread to that agent: the daemon hands
+                // it the conversation before this message starts (after the running turn, when
+                // there is one).
+                ...(cmd.modelSelection
+                  ? { providerAgentId: agentIdForInstanceId(cmd.modelSelection.instanceId) }
+                  : {}),
                 ...(configValues.length > 0 ? { configValues } : {}),
                 ...contextPayload,
               } satisfies TurnSendParams);
@@ -7920,6 +8142,24 @@ export function createKingsCodeRpcSessionLayer(
                                 costUsd: event.cost_usd ?? t.costUsd,
                               }
                             : t,
+                        );
+                      } else if (
+                        event.kind === "provider_retry_updated" &&
+                        event.status === "running"
+                      ) {
+                        currentInFlight = {
+                          messages: currentInFlight.messages.filter(
+                            (m) => m.turnId !== event.turn_id,
+                          ),
+                          pendingApprovals: currentInFlight.pendingApprovals,
+                          ...(currentInFlight.pendingUserInputs !== undefined
+                            ? { pendingUserInputs: currentInFlight.pendingUserInputs }
+                            : {}),
+                        };
+                        setLiveDeltas(
+                          currentLiveDeltas.filter(
+                            (d) => d.kind === "tool_output_delta" || d.turn_id !== event.turn_id,
+                          ),
                         );
                       } else if (
                         event.kind === "message_completed" ||

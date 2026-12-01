@@ -4,6 +4,7 @@ use std::fmt::Debug;
 use std::time::Duration;
 
 use kingscode_agents::AgentManager;
+use kingscode_agents::network_retry::NetworkRetryPolicy;
 use kingscode_agents::text_generation::{CommitStyle, commit_message_prompt};
 use kingscode_core::queue::NewQueuedMessage;
 use kingscode_core::{CoreDb, CoreStore, ThreadBroadcastItem};
@@ -11,8 +12,8 @@ use kingscode_env::EnvResolver;
 use kingscode_protocol::{
     AgentAuthMethodKind, AgentAuthState, AgentConfigValue, AgentLogin, AgentLoginPhase,
     AppSettings, ApprovalDecision, ApprovalStatus, DurableEvent, InteractionMode,
-    PendingRequestKind, ProjectAddParams, RuntimeMode, ThreadCreateParams, ThreadStatus,
-    TurnStatus, UserInputAction, UserInputStatus,
+    PendingRequestKind, ProjectAddParams, ProviderRetryStatus, RuntimeMode, ThreadCreateParams,
+    ThreadStatus, TurnStatus, UserInputAction, UserInputStatus,
 };
 use kingscode_test_fixtures::fake_acp_agent_bin_path;
 
@@ -2141,6 +2142,510 @@ async fn acp_tool_call_images_are_stored_as_blobs_and_stripped_from_raw_output()
     }
     let stored_events = ok_or_panic(serde_json::to_string(&replay.initial.events), "to json");
     assert!(!stored_events.contains(kingscode_test_fixtures::TINY_PNG_BASE64));
+
+    manager.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn acp_retries_inline_network_warning_and_recovers() {
+    let (_data_dir, proj_dir, store, manager) = setup_manager().await;
+    manager.set_network_retry_policy(NetworkRetryPolicy {
+        max_attempts: 3,
+        initial_delay: Duration::from_millis(20),
+        max_delay: Duration::from_millis(40),
+        max_elapsed: Duration::from_secs(5),
+    });
+    let thread_id = create_thread_in(&store, &proj_dir).await;
+    let mut sub = ok_or_panic(store.subscribe_thread(&thread_id, 0).await, "subscribe");
+
+    ok_or_panic(
+        manager
+            .send_turn(
+                &thread_id,
+                "trigger_inline_network_retry".to_string(),
+                Vec::new(),
+                None,
+                Vec::new(),
+                None,
+                None,
+                None,
+            )
+            .await,
+        "send_turn",
+    );
+    wait_for_event(&mut sub.live_rx, |ev| {
+        matches!(ev, DurableEvent::TurnCompleted { .. })
+    })
+    .await;
+
+    let replay = ok_or_panic(store.subscribe_thread(&thread_id, 0).await, "replay");
+    let events: Vec<&DurableEvent> = replay
+        .initial
+        .events
+        .iter()
+        .map(|rec| &rec.event)
+        .collect();
+    let retry_statuses: Vec<ProviderRetryStatus> = events
+        .iter()
+        .filter_map(|ev| match ev {
+            DurableEvent::ProviderRetryUpdated { status, .. } => Some(*status),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        retry_statuses,
+        vec![
+            ProviderRetryStatus::Running,
+            ProviderRetryStatus::Completed
+        ],
+        "expected Running then Completed retry updates: {events:#?}"
+    );
+    let completed_messages: Vec<&str> = events
+        .iter()
+        .filter_map(|ev| match ev {
+            DurableEvent::MessageCompleted { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        completed_messages
+            .iter()
+            .all(|text| !text.contains("network issue") && !text.contains('\u{26A0}')),
+        "inline network warning must not persist into assistant messages: {completed_messages:#?}"
+    );
+    assert_eq!(
+        completed_messages,
+        vec!["Recovered after inline network warning."]
+    );
+
+    manager.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn acp_retries_transient_prompt_error_and_recovers() {
+    let (_data_dir, proj_dir, store, manager) = setup_manager().await;
+    manager.set_network_retry_policy(NetworkRetryPolicy {
+        max_attempts: 3,
+        initial_delay: Duration::from_millis(20),
+        max_delay: Duration::from_millis(40),
+        max_elapsed: Duration::from_secs(5),
+    });
+    let thread_id = create_thread_in(&store, &proj_dir).await;
+    let mut sub = ok_or_panic(store.subscribe_thread(&thread_id, 0).await, "subscribe");
+
+    ok_or_panic(
+        manager
+            .send_turn(
+                &thread_id,
+                "trigger_transient_prompt_error_once".to_string(),
+                Vec::new(),
+                None,
+                Vec::new(),
+                None,
+                None,
+                None,
+            )
+            .await,
+        "send_turn",
+    );
+    wait_for_event(&mut sub.live_rx, |ev| {
+        matches!(ev, DurableEvent::TurnCompleted { .. })
+    })
+    .await;
+
+    let replay = ok_or_panic(store.subscribe_thread(&thread_id, 0).await, "replay");
+    let retry_statuses: Vec<ProviderRetryStatus> = replay
+        .initial
+        .events
+        .iter()
+        .filter_map(|rec| match rec.event {
+            DurableEvent::ProviderRetryUpdated { status, .. } => Some(status),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        retry_statuses,
+        vec![
+            ProviderRetryStatus::Running,
+            ProviderRetryStatus::Completed
+        ]
+    );
+    let completed_messages: Vec<&str> = replay
+        .initial
+        .events
+        .iter()
+        .filter_map(|rec| match &rec.event {
+            DurableEvent::MessageCompleted { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(completed_messages, vec!["Recovered after prompt error."]);
+
+    manager.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn acp_retries_transient_prompt_error_and_exhausts() {
+    let (_data_dir, proj_dir, store, manager) = setup_manager().await;
+    manager.set_network_retry_policy(NetworkRetryPolicy {
+        max_attempts: 2,
+        initial_delay: Duration::from_millis(15),
+        max_delay: Duration::from_millis(30),
+        max_elapsed: Duration::from_secs(5),
+    });
+    let thread_id = create_thread_in(&store, &proj_dir).await;
+    let mut sub = ok_or_panic(store.subscribe_thread(&thread_id, 0).await, "subscribe");
+
+    ok_or_panic(
+        manager
+            .send_turn(
+                &thread_id,
+                "trigger_transient_prompt_error_always".to_string(),
+                Vec::new(),
+                None,
+                Vec::new(),
+                None,
+                None,
+                None,
+            )
+            .await,
+        "send_turn",
+    );
+    let failed = wait_for_event(&mut sub.live_rx, |ev| {
+        matches!(ev, DurableEvent::TurnFailed { .. })
+    })
+    .await;
+    assert!(matches!(failed, DurableEvent::TurnFailed { .. }));
+
+    let replay = ok_or_panic(store.subscribe_thread(&thread_id, 0).await, "replay");
+    let retry_events: Vec<(ProviderRetryStatus, u32, Option<u32>)> = replay
+        .initial
+        .events
+        .iter()
+        .filter_map(|rec| match rec.event {
+            DurableEvent::ProviderRetryUpdated {
+                status,
+                attempt,
+                max_attempts,
+                ..
+            } => Some((status, attempt, max_attempts)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        retry_events,
+        vec![
+            (ProviderRetryStatus::Running, 1, Some(2)),
+            (ProviderRetryStatus::Running, 2, Some(2)),
+            (ProviderRetryStatus::Failed, 2, Some(2)),
+        ]
+    );
+
+    manager.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn acp_interrupt_cancels_pending_network_retry_immediately() {
+    let (_data_dir, proj_dir, store, manager) = setup_manager().await;
+    manager.set_network_retry_policy(NetworkRetryPolicy {
+        max_attempts: 5,
+        initial_delay: Duration::from_secs(30),
+        max_delay: Duration::from_secs(30),
+        max_elapsed: Duration::from_secs(120),
+    });
+    let thread_id = create_thread_in(&store, &proj_dir).await;
+    let mut sub = ok_or_panic(store.subscribe_thread(&thread_id, 0).await, "subscribe");
+
+    ok_or_panic(
+        manager
+            .send_turn(
+                &thread_id,
+                "trigger_transient_prompt_error_always".to_string(),
+                Vec::new(),
+                None,
+                Vec::new(),
+                None,
+                None,
+                None,
+            )
+            .await,
+        "send_turn",
+    );
+    wait_for_event(&mut sub.live_rx, |ev| {
+        matches!(
+            ev,
+            DurableEvent::ProviderRetryUpdated {
+                status: ProviderRetryStatus::Running,
+                ..
+            }
+        )
+    })
+    .await;
+
+    let started = std::time::Instant::now();
+    ok_or_panic(manager.interrupt_turn(&thread_id).await, "interrupt_turn");
+    wait_for_event(&mut sub.live_rx, |ev| {
+        matches!(ev, DurableEvent::TurnInterrupted { .. })
+    })
+    .await;
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "interrupt during retry wait took too long: {:?}",
+        started.elapsed()
+    );
+
+    let replay = ok_or_panic(store.subscribe_thread(&thread_id, 0).await, "replay");
+    let retry_statuses: Vec<ProviderRetryStatus> = replay
+        .initial
+        .events
+        .iter()
+        .filter_map(|rec| match rec.event {
+            DurableEvent::ProviderRetryUpdated { status, .. } => Some(status),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        retry_statuses,
+        vec![
+            ProviderRetryStatus::Running,
+            ProviderRetryStatus::Interrupted
+        ]
+    );
+
+    manager.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn acp_forwards_session_retrying_notification() {
+    let (_data_dir, proj_dir, store, manager) = setup_manager().await;
+    let thread_id = create_thread_in(&store, &proj_dir).await;
+    let mut sub = ok_or_panic(store.subscribe_thread(&thread_id, 0).await, "subscribe");
+
+    ok_or_panic(
+        manager
+            .send_turn(
+                &thread_id,
+                "trigger_retrying_notification".to_string(),
+                Vec::new(),
+                None,
+                Vec::new(),
+                None,
+                None,
+                None,
+            )
+            .await,
+        "send_turn",
+    );
+    wait_for_event(&mut sub.live_rx, |ev| {
+        matches!(ev, DurableEvent::TurnCompleted { .. })
+    })
+    .await;
+
+    let replay = ok_or_panic(store.subscribe_thread(&thread_id, 0).await, "replay");
+    let retry_events: Vec<_> = replay
+        .initial
+        .events
+        .iter()
+        .filter_map(|rec| match &rec.event {
+            DurableEvent::ProviderRetryUpdated {
+                status,
+                attempt,
+                max_attempts,
+                retry_delay_ms,
+                message,
+                ..
+            } => Some((
+                *status,
+                *attempt,
+                *max_attempts,
+                *retry_delay_ms,
+                message.clone(),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        retry_events,
+        vec![
+            (
+                ProviderRetryStatus::Running,
+                1,
+                Some(5),
+                Some(250),
+                "Temporary socket disconnect".to_string(),
+            ),
+            (
+                ProviderRetryStatus::Completed,
+                1,
+                Some(5),
+                None,
+                "Temporary socket disconnect".to_string(),
+            ),
+        ]
+    );
+
+    manager.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn a_message_for_another_agent_hands_the_thread_over() {
+    let (_data_dir, proj_dir, store, manager) = setup_manager().await;
+    let fake_bin = ok_or_panic(fake_acp_agent_bin_path(), "build fake-acp-agent");
+    manager.set_agent_override("codex", fake_bin.to_string_lossy().into_owned(), Vec::new());
+    let project = ok_or_panic(
+        store
+            .add_project(ProjectAddParams {
+                id: None,
+                root_path: proj_dir.path().to_string_lossy().into_owned(),
+                name: Some("HandoffRepo".to_string()),
+                setup_script: None,
+            })
+            .await,
+        "add_project",
+    );
+    let thread = ok_or_panic(
+        store
+            .create_thread(
+                ThreadCreateParams {
+                    id: None,
+                    project_id: project.id.clone(),
+                    title: Some("Handoff".to_string()),
+                    provider: None,
+                    provider_agent_id: None,
+                    model: None,
+                    workspace_mode: None,
+                    runtime_mode: None,
+                    interaction_mode: None,
+                    branch: None,
+                    base_ref: None,
+                    worktree_path: None,
+                    start_from_origin: None,
+                    initial_message: None,
+                    worktree_submodules: None,
+                },
+                "opencode",
+            )
+            .await,
+        "create_thread",
+    );
+    let mut sub = ok_or_panic(store.subscribe_thread(&thread.id, 0).await, "subscribe");
+
+    ok_or_panic(
+        manager
+            .send_turn(
+                &thread.id,
+                "remember the word pineapple".to_string(),
+                Vec::new(),
+                None,
+                Vec::new(),
+                None,
+                None,
+                None,
+            )
+            .await,
+        "first turn",
+    );
+    wait_for_event(&mut sub.live_rx, |ev| {
+        matches!(ev, DurableEvent::TurnCompleted { .. })
+    })
+    .await;
+
+    // 1. A send for another agent moves the thread and gives it the conversation so far.
+    ok_or_panic(
+        manager
+            .send_turn_on_agent(
+                &thread.id,
+                "report_prompt_text".to_string(),
+                Vec::new(),
+                Some("other-model".to_string()),
+                Vec::new(),
+                None,
+                None,
+                None,
+                Some("codex".to_string()),
+            )
+            .await,
+        "handoff turn",
+    );
+    let handed = wait_for_event(&mut sub.live_rx, |ev| {
+        matches!(ev, DurableEvent::AgentHandedOff { .. })
+    })
+    .await;
+    if let DurableEvent::AgentHandedOff {
+        from_agent_id,
+        to_agent_id,
+        to_model,
+        ..
+    } = handed
+    {
+        assert_eq!(from_agent_id, "opencode");
+        assert_eq!(to_agent_id, "codex");
+        assert_eq!(to_model.as_deref(), Some("other-model"));
+    }
+    let reply = wait_for_event(&mut sub.live_rx, |ev| {
+        matches!(ev, DurableEvent::MessageCompleted { text, .. } if text.contains("report_prompt_text"))
+    })
+    .await;
+    if let DurableEvent::MessageCompleted { text, .. } = reply {
+        assert!(text.contains("moved to you from another coding agent"), "{text}");
+        assert!(text.contains("pineapple"), "{text}");
+    }
+    wait_for_event(&mut sub.live_rx, |ev| {
+        matches!(ev, DurableEvent::TurnCompleted { .. })
+    })
+    .await;
+    let moved = ok_or_panic(store.get_thread(&thread.id).await, "get thread");
+    assert_eq!(moved.provider_agent_id, "codex");
+
+    // 2. A steer for another agent interrupts the running turn, then starts on that agent.
+    ok_or_panic(
+        manager
+            .send_turn(
+                &thread.id,
+                "trigger_slow".to_string(),
+                Vec::new(),
+                None,
+                Vec::new(),
+                None,
+                None,
+                None,
+            )
+            .await,
+        "slow turn",
+    );
+    wait_for_event(&mut sub.live_rx, |ev| {
+        matches!(ev, DurableEvent::TurnStarted { .. })
+    })
+    .await;
+    let steered = ok_or_panic(
+        manager
+            .steer(
+                &thread.id,
+                NewQueuedMessage {
+                    text: "back to you".to_string(),
+                    provider_agent_id: Some("opencode".to_string()),
+                    ..NewQueuedMessage::default()
+                },
+            )
+            .await,
+        "steer to another agent",
+    );
+    assert!(steered.queued.is_some());
+    wait_for_event(&mut sub.live_rx, |ev| {
+        matches!(ev, DurableEvent::TurnInterrupted { .. })
+    })
+    .await;
+    wait_for_event(&mut sub.live_rx, |ev| {
+        matches!(ev, DurableEvent::AgentHandedOff { to_agent_id, .. } if to_agent_id == "opencode")
+    })
+    .await;
+    wait_for_event(&mut sub.live_rx, |ev| is_user_message(ev, "back to you")).await;
+    wait_for_event(&mut sub.live_rx, |ev| {
+        matches!(ev, DurableEvent::TurnCompleted { .. })
+    })
+    .await;
+    let back = ok_or_panic(store.get_thread(&thread.id).await, "get thread");
+    assert_eq!(back.provider_agent_id, "opencode");
 
     manager.shutdown_all().await;
 }

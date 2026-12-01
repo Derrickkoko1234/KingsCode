@@ -35,7 +35,9 @@ use kingscode_protocol::{
     SystemKeybindingsSetParams, SystemKeybindingsSetResult, SystemSettingsGetResult,
     SystemSettingsSetParams, SystemSettingsSetResult, SystemSourceControlDiscoveryResult,
     SystemUiSettingsGetResult, SystemUiSettingsSetParams, SystemUiSettingsSetResult,
-    ThreadArchiveParams, ThreadArchiveResult, ThreadCreateParams, ThreadCreateResult,
+    TelemetryConsent, TelemetrySetConsentParams, TelemetrySetConsentResult, TelemetryTrackParams,
+    TelemetryTrackResult, ThreadArchiveParams, ThreadArchiveResult, ThreadCreateParams,
+    ThreadCreateResult,
     ThreadDeleteParams, ThreadDeleteResult, ThreadForkParams, ThreadForkResult,
     ThreadGenerateBranchNameParams, ThreadGenerateBranchNameResult, ThreadGenerateTitleParams,
     ThreadGenerateTitleResult, ThreadGetParams, ThreadGetResult, ThreadHistoryPageParams,
@@ -117,24 +119,9 @@ async fn hand_thread_to_new_agent(
     state: &Arc<DaemonState>,
     thread: &kingscode_protocol::Thread,
 ) -> Result<(), RpcError> {
-    state.agent_manager.evict_session(&thread.id).await;
-    let transcript = match state.store.conversation_transcript(&thread.id).await {
-        Ok(text) => text,
-        Err(err) => return Err(map_core_error(err)),
-    };
-    if transcript.is_empty() {
-        return Ok(());
-    }
-    let note = format!(
-        "This conversation was moved to you from another coding agent. The conversation so far was:\n\n{transcript}\n\nContinue from there."
-    );
-    match state
-        .store
-        .set_thread_rollback_state(&thread.id, Some(&note), false)
-        .await
-    {
+    match state.agent_manager.hand_off_conversation(&thread.id).await {
         Ok(()) => Ok(()),
-        Err(err) => Err(map_core_error(err)),
+        Err(err) => Err(map_agent_error(err)),
     }
 }
 
@@ -974,6 +961,40 @@ pub(crate) async fn dispatch_rpc(
                 .background_policy();
             serialize_result(state.background.status(&policy, &state.sleep_inhibitor))
         }
+        "telemetry.status" => serialize_result(state.telemetry.status()),
+        "telemetry.set_consent" => {
+            let parsed: TelemetrySetConsentParams = match parse_params(params) {
+                Ok(p) => p,
+                Err(e) => return Err(e),
+            };
+            if matches!(parsed.consent, TelemetryConsent::Unset) {
+                return Err(RpcError {
+                    code: "invalid_params".to_string(),
+                    message: "Telemetry consent must be opted_in or opted_out.".to_string(),
+                });
+            }
+            let status = match state
+                .telemetry
+                .set_consent(&state.store, parsed.consent)
+                .await
+            {
+                Ok(status) => status,
+                Err(err) => return Err(map_core_error(err)),
+            };
+            serialize_result(TelemetrySetConsentResult { status })
+        }
+        "telemetry.track" => {
+            let parsed: TelemetryTrackParams = match parse_params(params) {
+                Ok(p) => p,
+                Err(e) => return Err(e),
+            };
+            let accepted = state.telemetry.track_ui_event(
+                parsed.event,
+                parsed.step.as_deref(),
+                parsed.mode.as_deref(),
+            );
+            serialize_result(TelemetryTrackResult { accepted })
+        }
         "system.keybindings_get" => {
             let rules =
                 match crate::keybindings_file::sync_rules(&state.store, &state.data_dir).await {
@@ -1150,6 +1171,15 @@ pub(crate) async fn dispatch_rpc(
                     submodules,
                 );
             }
+            let _ = state
+                .telemetry
+                .track(crate::telemetry::TelemetryEvent::ThreadCreated {
+                    workspace_mode: crate::telemetry::workspace_mode_str(thread.workspace_mode),
+                    provider_kind: crate::telemetry::provider_kind_str(thread.provider),
+                    agent_id: crate::telemetry::sanitize_agent_id(&thread.provider_agent_id),
+                    is_fork: false,
+                    is_side_chat: thread.side_chat,
+                });
             serialize_result(ThreadCreateResult { thread })
         }
         "thread.merge_back" => {
@@ -1368,6 +1398,17 @@ pub(crate) async fn dispatch_rpc(
             if let Err(err) = context_result {
                 return Err(map_core_error(err));
             }
+            let _ = state
+                .telemetry
+                .track(crate::telemetry::TelemetryEvent::ThreadCreated {
+                    workspace_mode: crate::telemetry::workspace_mode_str(
+                        forked.thread.workspace_mode,
+                    ),
+                    provider_kind: crate::telemetry::provider_kind_str(forked.thread.provider),
+                    agent_id: crate::telemetry::sanitize_agent_id(&forked.thread.provider_agent_id),
+                    is_fork: true,
+                    is_side_chat: forked.thread.side_chat,
+                });
             serialize_result(ThreadForkResult {
                 thread: forked.thread,
             })
@@ -1658,7 +1699,7 @@ pub(crate) async fn dispatch_rpc(
             };
             let turn = match state
                 .agent_manager
-                .send_turn(
+                .send_turn_on_agent(
                     &parsed.thread_id,
                     parsed.text,
                     attachments,
@@ -1667,6 +1708,7 @@ pub(crate) async fn dispatch_rpc(
                     parsed.message_id,
                     parsed.provider_text,
                     parsed.context_json,
+                    parsed.provider_agent_id,
                 )
                 .await
             {
@@ -1695,6 +1737,7 @@ pub(crate) async fn dispatch_rpc(
                 },
                 provider_text: parsed.provider_text,
                 context_json: parsed.context_json,
+                provider_agent_id: parsed.provider_agent_id,
             };
             let result = if method == "turn.steer" {
                 state.agent_manager.steer(&thread_id, message).await
@@ -1779,7 +1822,14 @@ pub(crate) async fn dispatch_rpc(
                 Err(e) => return Err(e),
             };
             match rollback_thread(state, parsed).await {
-                Ok(result) => serialize_result(result),
+                Ok(result) => {
+                    let _ = state
+                        .telemetry
+                        .track(crate::telemetry::TelemetryEvent::FeatureUsed {
+                            feature: "checkpoint_rollback",
+                        });
+                    serialize_result(result)
+                }
                 Err(e) => Err(e),
             }
         }
@@ -3164,6 +3214,7 @@ pub(crate) fn merge_back_message(title: &str, transcript: &str) -> Option<NewQue
              it asks you to.\n\n{transcript}"
         )),
         context_json: None,
+        provider_agent_id: None,
     })
 }
 

@@ -113,6 +113,7 @@ pub fn resume_due_at_ms(
 pub struct ResumeScheduler {
     store: CoreStore,
     agents: Arc<AgentManager>,
+    telemetry: Option<Arc<crate::telemetry::TelemetryService>>,
     timing: ResumeTiming,
     started_at_ms: i64,
     held_until_ms: HashMap<String, i64>,
@@ -128,10 +129,16 @@ impl ResumeScheduler {
         Self {
             store,
             agents,
+            telemetry: None,
             timing,
             started_at_ms,
             held_until_ms: HashMap::new(),
         }
+    }
+
+    pub fn with_telemetry(mut self, telemetry: Arc<crate::telemetry::TelemetryService>) -> Self {
+        self.telemetry = Some(telemetry);
+        self
     }
 
     /// Resumes every limited thread due at `now_ms` and returns when the next one is due (epoch
@@ -204,6 +211,11 @@ impl ResumeScheduler {
         match started {
             Ok(_) => {
                 self.held_until_ms.remove(&thread.id);
+                if let Some(telemetry) = self.telemetry.as_ref() {
+                    let _ = telemetry.track(crate::telemetry::TelemetryEvent::FeatureUsed {
+                        feature: "usage_limit_auto_resume",
+                    });
+                }
                 info!(thread_id = %thread.id, "resumed thread after its usage limit reset");
             }
             Err(err) => {
@@ -242,7 +254,8 @@ pub fn spawn_usage_limit_resume_loop(state: Arc<DaemonState>) {
             Arc::clone(&state.agent_manager),
             timing,
             crate::now_ms(),
-        );
+        )
+        .with_telemetry(Arc::clone(&state.telemetry));
         let mut updates = state.store.bus().subscribe_global();
         loop {
             if state.shutting_down.load(Ordering::SeqCst) {

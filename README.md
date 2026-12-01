@@ -4,7 +4,30 @@
 
 It pairs a Rust daemon with a Tauri v2 desktop shell, and its interface is forked from the MIT-licensed [T3 Code](https://github.com/pingdotgg/t3code). See [NOTICE.md](./NOTICE.md) for attribution.
 
-> **Status: early alpha.** KingsCode is under active development and macOS-first. Expect rough edges, and parts of the interface that are not wired to the daemon yet (see [What works today](#what-works-today)).
+> **Status: early alpha.** KingsCode is under active development. Expect rough edges, and parts of the interface that are not wired to the daemon yet (see [What works today](#what-works-today)).
+
+## Download
+
+Get the latest build from GitHub Releases:
+
+- **Stable:** [latest release](https://github.com/Derrickkoko1234/KingsCode/releases/latest)
+- **Beta:** [all releases](https://github.com/Derrickkoko1234/KingsCode/releases) (pick the newest `v…-beta.N` release, marked "Pre-release")
+
+| Platform | File |
+| --- | --- |
+| macOS, Apple Silicon | `KingsCode-<version>-macos-arm64.dmg` |
+| macOS, Intel | `KingsCode-<version>-macos-x64.dmg` |
+| Windows (x64) | `KingsCode-<version>-windows-x64-setup.exe` |
+| Linux (x64) | `KingsCode-<version>-linux-x64.AppImage`, `.deb` or `.rpm` |
+
+Checksums for every file are in `SHA256SUMS.txt` on each release.
+
+**Stable vs Beta.** Stable releases are the tested builds. Beta releases are prerelease builds from `main`, versioned like `0.2.0-beta.3`, and may be rougher. KingsCode checks for updates automatically; switch tracks in **Settings → Update track**.
+
+**Unsigned builds.** The macOS and Windows builds are not code-signed yet, so your OS may warn on first launch:
+
+- **macOS (Gatekeeper):** right-click the app and choose **Open**, or run `xattr -dr com.apple.quarantine /Applications/KingsCode.app`.
+- **Windows (SmartScreen):** click **More info**, then **Run anyway**.
 
 ## What works today
 
@@ -32,8 +55,10 @@ Not yet available: pull request review guides and reactions, issue trackers othe
 
 ## Requirements
 
-- macOS 13.3 or later (Linux and Windows are not supported yet)
-- [Rust](https://rustup.rs) stable (edition 2024, Rust 1.85 or later) and Xcode Command Line Tools
+These are for building from source; the [downloads](#download) only need an agent on your `PATH`.
+
+- macOS 13.3 or later, Windows x64, or Linux x64
+- [Rust](https://rustup.rs) stable (edition 2024, Rust 1.85 or later), plus Xcode Command Line Tools on macOS or the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/) on Linux and Windows
 - [Node.js](https://nodejs.org) 22 or later and [pnpm](https://pnpm.io) 12 (`corepack enable`)
 - At least one agent on your `PATH`:
   - **Claude Code:** install the [Claude Code CLI](https://docs.anthropic.com/en/docs/claude-code) and sign in. KingsCode runs `claude` directly; no ACP adapter is needed.
@@ -98,6 +123,10 @@ crates/
 packages/       TypeScript workspace packages forked from T3 Code
 docs/           Design notes
 ```
+
+## Contributing
+
+See [CONTRIBUTING.md](./CONTRIBUTING.md). Please read the [Code of Conduct](./CODE_OF_CONDUCT.md), and report vulnerabilities privately as described in [SECURITY.md](./SECURITY.md).
 
 ## Acknowledgements
 

@@ -1,0 +1,64 @@
+name: Bug report
+description: Something in KingsCode isn't working as expected
+labels: ["bug"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: KingsCode version
+      description: Shown in Settings, e.g. 0.2.0 or 0.2.0-beta.3
+    validations:
+      required: true
+  - type: dropdown
+    id: track
+    attributes:
+      label: Update track
+      options:
+        - Stable
+        - Beta
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: OS and architecture
+      options:
+        - macOS (Apple Silicon)
+        - macOS (Intel)
+        - Windows x64
+        - Linux x64
+    validations:
+      required: true
+  - type: input
+    id: provider
+    attributes:
+      label: Agent / provider in use
+      description: e.g. Claude Code, Codex, Antigravity, OpenCode, or a custom ACP command
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. ...
+        2. ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: Screenshots are welcome.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Relevant log output or error text. Remove secrets and private paths.
+      render: shell

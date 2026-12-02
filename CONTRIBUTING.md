@@ -64,3 +64,12 @@ There is a single `main` branch. Branch from `main`, and open all PRs against `m
 PR titles (and commits) follow [Conventional Commits](https://www.conventionalcommits.org): `feat:`, `fix:`, `perf:`, `docs:`, `refactor:`, `chore:`, optionally scoped, e.g. `fix(daemon): reconnect after sleep`. Release notes are generated from these titles and from PR labels, so keep the title accurate and user-readable.
 
 Keep PRs focused, add or update tests for behavior changes, and include screenshots for UI changes. For large changes, open an issue first to discuss the approach.
+
+## AI code review
+
+Two AI reviewers, both free for open-source projects, comment on pull requests. Their comments are suggestions: a maintainer still reviews and merges.
+
+- **[CodeRabbit](https://coderabbit.ai)** posts a summary and inline comments. Its settings, including the files it skips and the repo rules it checks, are in [`.coderabbit.yaml`](./.coderabbit.yaml). Comment `@coderabbitai review` to ask for a review again, or `@coderabbitai help` for its other commands.
+- **[Diffray](https://diffray.ai)** posts a second, independent review.
+
+Reply to a bot comment to discuss it, and resolve the thread once it is addressed or deliberately declined.

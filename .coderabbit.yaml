@@ -1,0 +1,58 @@
+# CodeRabbit AI review settings. Docs: https://docs.coderabbit.ai/reference/configuration
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+language: en-US
+early_access: false
+
+reviews:
+  # "chill" flags real problems and skips most style nitpicks.
+  profile: chill
+  request_changes_workflow: false
+  high_level_summary: true
+  review_status: true
+  collapse_walkthrough: true
+  poem: false
+  auto_review:
+    enabled: true
+    drafts: false
+    base_branches:
+      - main
+  # Generated, vendored and binary files: reviewing them only adds noise.
+  path_filters:
+    - "!**/pnpm-lock.yaml"
+    - "!Cargo.lock"
+    - "!third-party-licenses/**"
+    - "!packages/protocol/src/generated/**"
+    - "!apps/web/src/generated/**"
+    - "!**/*.png"
+    - "!**/*.ico"
+    - "!**/*.icns"
+  path_instructions:
+    - path: "**/*.rs"
+      instructions: |
+        Clippy denies unwrap_used, expect_used, question_mark_used and indexing_slicing
+        (CONTRIBUTING.md "Rust rules"), tests included. Flag any `.unwrap()`, `.expect()`,
+        `unwrap_or*`, `?` operator, or direct indexing/slicing; suggest `match`/`if let`
+        and `.get(..)` instead. Focus on correctness, races, deadlocks (locks held across
+        `.await`) and Windows/macOS/Linux differences.
+    - path: "crates/protocol/**"
+      instructions: |
+        Wire types shared with the TypeScript client. If a type changes, the regenerated
+        bindings in packages/protocol/src/generated must be committed (`pnpm protocol:generate`).
+    - path: "apps/web/src/**"
+      instructions: |
+        React UI and the KingsCode adapter. Check that behavior changes have unit tests and
+        that user-visible strings stay plain and readable.
+    - path: ".github/workflows/**"
+      instructions: |
+        Check for script injection from untrusted inputs (PR titles, branch names) and that
+        secrets are only exposed to the steps that need them.
+    - path: "scripts/release/**"
+      instructions: |
+        Release tooling; see docs/releasing.md. A mistake here can publish a broken release
+        or wrong update feed, so check edge cases (first release, no previous tag, betas).
+  tools:
+    github-checks:
+      enabled: true
+
+chat:
+  auto_reply: true

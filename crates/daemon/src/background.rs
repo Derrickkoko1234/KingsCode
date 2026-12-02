@@ -363,16 +363,21 @@ impl BackgroundState {
         inhibitor: &SleepInhibitor,
     ) -> SystemBackgroundStatus {
         let power = *self.power.lock();
+        // Copy each mutex-protected field before building the struct: temporary guards inside a
+        // struct literal live until the end of the expression, so locking `paused_reasons` twice
+        // inline self-deadlocks the caller's Tokio worker thread.
+        let pause_reasons = self.paused_reasons.lock().clone();
+        let last_git_fetch_at_ms = *self.last_fetch_ms.lock();
         SystemBackgroundStatus {
-            paused: !self.paused_reasons.lock().is_empty(),
-            pause_reasons: self.paused_reasons.lock().clone(),
+            paused: !pause_reasons.is_empty(),
+            pause_reasons,
             on_battery: power.on_battery,
             low_power: power.low_power,
             locked: power.locked,
             keeping_awake: inhibitor.is_holding(),
             git_fetch_interval_ms: duration_ms(policy.git_fetch_interval),
             provider_health_interval_ms: duration_ms(policy.provider_health_interval),
-            last_git_fetch_at_ms: *self.last_fetch_ms.lock(),
+            last_git_fetch_at_ms,
         }
     }
 }
@@ -861,5 +866,33 @@ mod tests {
         let view = UiSettingsView::new(Some(json!({ "keepAwakeWhileAgentsWork": false })));
         assert!(!view.bool("keepAwakeWhileAgentsWork", true));
         assert!(view.bool("continueThreadsAfterServerUpdate", true));
+    }
+
+    #[test]
+    fn status_snapshot_reads_state_without_deadlocking() {
+        let state = BackgroundState::default();
+        let policy = BackgroundPolicy::preset("balanced");
+        let inhibitor = SleepInhibitor::new();
+
+        let initial = state.status(&policy, &inhibitor);
+        assert!(!initial.paused);
+        assert!(initial.pause_reasons.is_empty());
+        assert_eq!(initial.last_git_fetch_at_ms, None);
+
+        *state.power.lock() = PowerState {
+            on_battery: true,
+            low_power: true,
+            locked: false,
+        };
+        *state.paused_reasons.lock() = vec!["low_power".to_string()];
+        *state.last_fetch_ms.lock() = Some(1_700_000_000_000);
+
+        let updated = state.status(&policy, &inhibitor);
+        assert!(updated.paused);
+        assert_eq!(updated.pause_reasons, vec!["low_power"]);
+        assert!(updated.on_battery);
+        assert!(updated.low_power);
+        assert!(!updated.locked);
+        assert_eq!(updated.last_git_fetch_at_ms, Some(1_700_000_000_000));
     }
 }

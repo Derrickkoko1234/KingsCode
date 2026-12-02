@@ -7,6 +7,8 @@
   "scripts": {
     "dev:web": "pnpm --filter @kingscode/web dev",
     "build:web": "pnpm --filter @kingscode/web build",
+    "dev:marketing": "pnpm --dir apps/marketing dev",
+    "build:marketing": "pnpm --dir apps/marketing build",
     "tauri:dev": "pnpm --dir apps/desktop exec tauri dev",
     "tauri:build": "pnpm --dir apps/desktop exec tauri build",
     "protocol:generate": "cargo run -p kingscode-protocol --bin export_ts",

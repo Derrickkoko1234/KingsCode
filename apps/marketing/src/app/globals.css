@@ -1,0 +1,351 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme inline {
+  --font-sans: var(--font-sans), "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: var(--font-mono), "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+:root {
+  --page-bg: #f6f5f1;
+  --surface: #ffffff;
+  --surface-subtle: #eeede7;
+  --surface-hover: #e7e5de;
+  --text-primary: #141413;
+  --text-secondary: #5a5955;
+  --text-muted: #8a8881;
+  --border: rgba(20, 20, 18, 0.09);
+  --border-strong: rgba(20, 20, 18, 0.16);
+  --accent: #4353e8;
+  --accent-soft: rgba(67, 83, 232, 0.09);
+  --cta-bg: #141413;
+  --cta-fg: #faf9f6;
+  --cta-hover: #292926;
+  --stage-shadow: 0 32px 90px -28px rgba(18, 22, 34, 0.28), 0 8px 24px -10px rgba(18, 22, 34, 0.14);
+}
+
+.dark {
+  --page-bg: #0c0c0e;
+  --surface: #141417;
+  --surface-subtle: #1a1a1f;
+  --surface-hover: #222229;
+  --text-primary: #f5f4f0;
+  --text-secondary: #a1a09a;
+  --text-muted: #6f6e69;
+  --border: rgba(255, 255, 255, 0.09);
+  --border-strong: rgba(255, 255, 255, 0.17);
+  --accent: #7c8cff;
+  --accent-soft: rgba(124, 140, 255, 0.13);
+  --cta-bg: #f5f4f0;
+  --cta-fg: #0c0c0e;
+  --cta-hover: #ffffff;
+  --stage-shadow: 0 40px 110px -26px rgba(0, 0, 0, 0.85), 0 12px 32px -12px rgba(0, 0, 0, 0.65);
+}
+
+@layer base {
+  html {
+    background-color: var(--page-bg);
+    color: var(--text-primary);
+    scroll-behavior: smooth;
+  }
+
+  body {
+    overflow-x: hidden;
+  }
+
+  * {
+    border-color: var(--border);
+  }
+}
+
+/* Realistic multi-layered macOS desktop window elevation floating over wallpaper */
+.macos-window-elevation {
+  box-shadow:
+    0 0 0 1px rgba(255, 255, 255, 0.16),
+    0 42px 100px -18px rgba(0, 0, 0, 0.72),
+    0 16px 36px -12px rgba(0, 0, 0, 0.48);
+}
+
+.macos-window-elevation-light {
+  box-shadow:
+    0 0 0 1px rgba(20, 20, 18, 0.12),
+    0 42px 100px -18px rgba(15, 18, 28, 0.38),
+    0 16px 36px -12px rgba(15, 18, 28, 0.24);
+}
+
+/* Tactile editorial card with subtle specular rim */
+.editorial-card {
+  background-color: var(--surface);
+  border: 1px solid var(--border);
+  box-shadow:
+    0 1px 2px rgba(0, 0, 0, 0.03),
+    0 12px 32px -24px rgba(0, 0, 0, 0.12);
+  transition:
+    border-color 0.25s ease,
+    box-shadow 0.3s ease,
+    transform 0.3s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.editorial-card:hover {
+  border-color: var(--border-strong);
+}
+
+.dark .editorial-card {
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.05),
+    0 16px 40px -28px rgba(0, 0, 0, 0.7);
+}
+
+/* Organic slow atmospheric light drift for the alpine sky */
+@keyframes sky-drift-warm {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  50% {
+    transform: translate3d(3%, 2.5%, 0) scale(1.06);
+  }
+}
+
+@keyframes sky-drift-cool {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  50% {
+    transform: translate3d(-3.5%, -2%, 0) scale(1.05);
+  }
+}
+
+@keyframes beam-travel {
+  0% {
+    transform: translateX(-120%);
+    opacity: 0;
+  }
+  18% {
+    opacity: 1;
+  }
+  82% {
+    opacity: 1;
+  }
+  100% {
+    transform: translateX(260%);
+    opacity: 0;
+  }
+}
+
+.animate-sky-warm {
+  animation: sky-drift-warm 22s ease-in-out infinite;
+}
+
+.animate-sky-cool {
+  animation: sky-drift-cool 26s ease-in-out infinite;
+}
+
+.animate-beam-travel {
+  animation: beam-travel 2.4s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+/* Specular sweep on primary CTA hover */
+.btn-sheen {
+  position: relative;
+  overflow: hidden;
+}
+
+.btn-sheen::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  transform: translateX(-110%) skewX(-18deg);
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(255, 255, 255, 0.36) 50%,
+    transparent 100%
+  );
+  transition: transform 0.65s cubic-bezier(0.22, 1, 0.36, 1);
+  pointer-events: none;
+}
+
+.btn-sheen:hover::after {
+  transform: translateX(120%) skewX(-18deg);
+}
+
+/* ---------- Cursor spotlight (cards) ----------
+   --mx / --my are written by <SpotlightTracker />; only the hovered card repaints. */
+@layer components {
+  .editorial-card,
+  .spotlight {
+    position: relative;
+    isolation: isolate;
+  }
+
+  .editorial-card::after,
+  .spotlight::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: 0;
+    border-radius: inherit;
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity 0.35s ease;
+    background:
+      radial-gradient(
+        420px circle at var(--mx, 50%) var(--my, 50%),
+        color-mix(in oklab, var(--accent) 13%, transparent),
+        transparent 46%
+      );
+  }
+
+  .editorial-card::before,
+  .spotlight::before {
+    content: "";
+    position: absolute;
+    inset: -1px;
+    z-index: 1;
+    border-radius: inherit;
+    padding: 1px;
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity 0.35s ease;
+    background: radial-gradient(
+      260px circle at var(--mx, 50%) var(--my, 50%),
+      color-mix(in oklab, var(--accent) 70%, transparent),
+      transparent 60%
+    );
+    -webkit-mask:
+      linear-gradient(#000 0 0) content-box,
+      linear-gradient(#000 0 0);
+    -webkit-mask-composite: xor;
+    mask-composite: exclude;
+  }
+
+  .editorial-card.spot-on::after,
+  .editorial-card.spot-on::before,
+  .spotlight.spot-on::after,
+  .spotlight.spot-on::before {
+    opacity: 1;
+  }
+
+  .editorial-card > *,
+  .spotlight > * {
+    position: relative;
+    z-index: 2;
+  }
+}
+
+/* ---------- Hero headline tint ----------
+   Static on purpose: animating background-position on background-clip:text
+   repaints the whole headline every frame and flickers in Safari. */
+.text-sheen {
+  background-image: linear-gradient(100deg, #ffffff 0%, #c7d2ff 48%, #ffd6b3 100%);
+  /* Extend the paint box so descenders (g, y) are inside the clipped gradient. */
+  padding-bottom: 0.18em;
+  margin-bottom: -0.18em;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+.text-gradient-accent {
+  background-image: linear-gradient(100deg, var(--text-primary) 10%, var(--accent) 60%, #b07cff 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+/* ---------- Infinite marquee ---------- */
+@keyframes marquee {
+  from {
+    transform: translate3d(0, 0, 0);
+  }
+  to {
+    transform: translate3d(-50%, 0, 0);
+  }
+}
+
+.animate-marquee {
+  animation: marquee 38s linear infinite;
+}
+
+.marquee-mask {
+  -webkit-mask-image: linear-gradient(90deg, transparent, #000 12%, #000 88%, transparent);
+  mask-image: linear-gradient(90deg, transparent, #000 12%, #000 88%, transparent);
+}
+
+.marquee-mask:hover .animate-marquee {
+  animation-play-state: paused;
+}
+
+/* ---------- Gentle float + twinkle + halo ---------- */
+@keyframes float-y {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 0);
+  }
+  50% {
+    transform: translate3d(0, -9px, 0);
+  }
+}
+
+.animate-float {
+  animation: float-y 6s ease-in-out infinite;
+}
+
+.animate-float-slow {
+  animation: float-y 8s ease-in-out infinite;
+}
+
+@keyframes twinkle {
+  0%,
+  100% {
+    opacity: 0.25;
+  }
+  50% {
+    opacity: 0.85;
+  }
+}
+
+.animate-twinkle {
+  animation: twinkle 4s ease-in-out infinite;
+}
+
+@keyframes spin-slow {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.animate-spin-slow {
+  animation: spin-slow 9s linear infinite;
+}
+
+/* Giant footer wordmark */
+.wordmark-outline {
+  color: transparent;
+  background-image: linear-gradient(
+    180deg,
+    color-mix(in oklab, var(--text-primary) 16%, transparent) 0%,
+    color-mix(in oklab, var(--text-primary) 2%, transparent) 88%
+  );
+  -webkit-background-clip: text;
+  background-clip: text;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-sky-warm,
+  .animate-sky-cool,
+  .animate-beam-travel,
+  .animate-marquee,
+  .animate-float,
+  .animate-float-slow,
+  .animate-twinkle,
+  .animate-spin-slow {
+    animation: none;
+  }
+  .btn-sheen::after {
+    display: none;
+  }
+}

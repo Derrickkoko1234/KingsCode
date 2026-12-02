@@ -323,11 +323,48 @@ pub async fn probe_environment(
     from_cache: bool,
     refreshed_at_ms: Option<i64>,
 ) -> EnvHealth {
-    let (git, mut claude, gh, node) = tokio::join!(
+    let mut acp_join_set = tokio::task::JoinSet::new();
+    let mut probed_acp_indexed: Vec<(usize, ToolProbeStatus)> = Vec::with_capacity(acp_agents.len());
+    for (idx, agent) in acp_agents.iter().enumerate() {
+        if !agent.enabled {
+            probed_acp_indexed.push((
+                idx,
+                ToolProbeStatus {
+                    name: agent.display_name.clone(),
+                    command: agent.command.clone(),
+                    found: false,
+                    path: None,
+                    version: None,
+                    meets_minimum: false,
+                    error: Some("Disabled in settings".to_string()),
+                },
+            ));
+            continue;
+        }
+        let display_name = agent.display_name.clone();
+        let command = agent.command.clone();
+        let env_clone = env_map.clone();
+        acp_join_set.spawn(async move {
+            let status =
+                probe_tool(&display_name, &command, &["--version"], &env_clone, false).await;
+            (idx, status)
+        });
+    }
+
+    let (git, mut claude, gh, node, acp_results) = tokio::join!(
         probe_tool("Git", "git", &["--version"], env_map, true),
         probe_tool("Claude Code", "claude", &["--version"], env_map, false),
         probe_tool("GitHub CLI", "gh", &["--version"], env_map, false),
         probe_tool("Node.js", "node", &["--version"], env_map, false),
+        async move {
+            let mut results = Vec::new();
+            while let Some(joined) = acp_join_set.join_next().await {
+                if let Ok(item) = joined {
+                    results.push(item);
+                }
+            }
+            results
+        },
     );
 
     if claude.found && claude.error.is_none() {
@@ -349,30 +386,12 @@ pub async fn probe_environment(
         }
     }
 
-    let mut probed_acp = Vec::with_capacity(acp_agents.len());
-    for agent in acp_agents {
-        if !agent.enabled {
-            probed_acp.push(ToolProbeStatus {
-                name: agent.display_name.clone(),
-                command: agent.command.clone(),
-                found: false,
-                path: None,
-                version: None,
-                meets_minimum: false,
-                error: Some("Disabled in settings".to_string()),
-            });
-            continue;
-        }
-        let status = probe_tool(
-            &agent.display_name,
-            &agent.command,
-            &["--version"],
-            env_map,
-            false,
-        )
-        .await;
-        probed_acp.push(status);
-    }
+    probed_acp_indexed.extend(acp_results);
+    probed_acp_indexed.sort_by_key(|(idx, _)| *idx);
+    let probed_acp: Vec<ToolProbeStatus> = probed_acp_indexed
+        .into_iter()
+        .map(|(_, status)| status)
+        .collect();
 
     let anthropic_api_key_set = env_map
         .get("ANTHROPIC_API_KEY")

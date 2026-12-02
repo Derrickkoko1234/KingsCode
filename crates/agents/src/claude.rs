@@ -26,7 +26,7 @@ use kingscode_protocol::{
 };
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
-use tokio::process::Command;
+use kingscode_env::shell::resolved_tokio_command;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
 use tracing::{debug, warn};
@@ -2953,7 +2953,7 @@ pub(crate) async fn run_claude_json_until_cancelled(
     if let Some(effort) = effort.map(str::trim).filter(|effort| !effort.is_empty()) {
         args.extend(["--effort", effort]);
     }
-    let mut cmd = Command::new(&agent.command);
+    let mut cmd = resolved_tokio_command(&agent.command, env);
     cmd.args(&agent.args)
         .args(&args)
         .current_dir(cwd)
@@ -3030,7 +3030,7 @@ async fn run_auth_command(
     cwd: &Path,
     subcommand: &[&str],
 ) -> Result<(String, String, bool), String> {
-    let mut cmd = Command::new(&agent.command);
+    let mut cmd = resolved_tokio_command(&agent.command, env);
     cmd.args(&agent.args)
         .arg("auth")
         .args(subcommand)

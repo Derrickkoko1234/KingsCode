@@ -1144,12 +1144,6 @@ export const SETTINGS_SEARCH_ITEMS = [
     ],
   },
   {
-    id: "built-on-t3-code",
-    title: msg("Built on T3 Code"),
-    to: "/settings/about",
-    searchTerms: [msg("credits attribution fork upstream acknowledgements")],
-  },
-  {
     id: "open-source-licenses",
     title: msg("Open source licenses"),
     to: "/settings/about",

@@ -85,6 +85,60 @@ export function acpToolCallIsCommand(call: AcpToolCall): boolean {
   return !NON_COMMAND_KINDS.has(call.toolKind) && acpToolCallCommand(call) !== undefined;
 }
 
+const TOOLS_USED_BLOCK = /<tools-used-before-summary>[\s\S]*?<\/tools-used-before-summary>/gu;
+const HARNESS_NOTE_PREFIX = "[Harness note, not part of the agent's report:";
+
+/**
+ * A Claude Code subagent's report without the markup Claude Code adds for the calling model:
+ * the `<tools-used-before-summary>` block and any `[Harness note, …]`. A note whose brackets
+ * never close runs to the end of the report.
+ */
+export function stripClaudeAgentReportMarkup(report: string): string {
+  let text = report.replace(TOOLS_USED_BLOCK, "");
+  for (
+    let start = text.indexOf(HARNESS_NOTE_PREFIX);
+    start !== -1;
+    start = text.indexOf(HARNESS_NOTE_PREFIX, start)
+  ) {
+    let depth = 0;
+    let end = text.length;
+    for (let index = start; index < text.length; index += 1) {
+      if (text[index] === "[") depth += 1;
+      else if (text[index] === "]" && --depth === 0) {
+        end = index + 1;
+        break;
+      }
+    }
+    text = text.slice(0, start) + text.slice(end);
+  }
+  return text.trim();
+}
+
+/** Claude Code's agent type that fetches pages when the model has no WebFetch tool of its own. */
+const WEB_FETCH_SUBAGENT_TYPE = "web-fetch";
+
+/** Whether a call starts Claude Code's `web-fetch` agent: a page fetch, not a real subagent. */
+export function isWebFetchAgentCall(rawInput: unknown): boolean {
+  return isRecord(rawInput) && trimmed(rawInput.subagent_type) === WEB_FETCH_SUBAGENT_TYPE;
+}
+
+const URL_PATTERN = /https?:\/\/[^\s<>"'`)\]]+/u;
+
+/**
+ * A `web-fetch` agent call as the fetch it stands in for: a `fetch` call whose input also names
+ * the first URL in the agent's task, so its row reads "Fetched <url>".
+ */
+export function webFetchAgentToolCall(call: AcpToolCall): AcpToolCall {
+  const input = isRecord(call.rawInput) ? call.rawInput : {};
+  const task = [input.prompt, input.description].find((value) => typeof value === "string");
+  const url = typeof task === "string" ? URL_PATTERN.exec(task)?.[0] : undefined;
+  return {
+    title: call.title,
+    toolKind: "fetch",
+    rawInput: url === undefined ? input : { ...input, url: url.replace(/[.,;:!?]+$/u, "") },
+  };
+}
+
 /**
  * What a call's row shows before it is presented: its command, else its title. Never the raw
  * input as JSON; that stays on the item for the expanded view.

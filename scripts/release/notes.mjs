@@ -1,8 +1,8 @@
 #!/usr/bin/env node
-// Writes a release's notes: a headline with change and
-// contributor counts, up to seven user-facing highlights, the contributors, and GitHub's generated
-// changelog folded into a <details> block. Also writes the highlights alone, which become the
-// in-app update notes (latest.json).
+// Writes a release's notes: a tag headline with change and contributor counts, up to seven
+// user-facing highlights, a remaining-changes summary, and the full changelog folded into a
+// <details> block (GitHub's native Contributors strip handles contributor avatars). Also writes
+// the highlights alone, which become the in-app update notes (latest.json).
 //
 // Highlights come from, in order: a checked-in `release-notes/<version>.md` (bullet lines, written
 // ahead of the release, e.g. with Claude in a local session); DeepSeek via DEEPSEEK_API_KEY; or the
@@ -19,7 +19,7 @@ import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 
-import { parseAiHighlightsResponse } from "./lib.mjs";
+import { buildFullChangelog, formatReleaseNotes, parseAiHighlightsResponse } from "./lib.mjs";
 
 const MAX_HIGHLIGHTS = 7;
 const DEEPSEEK_API_URL = "https://api.deepseek.com/chat/completions";
@@ -63,21 +63,32 @@ function readCommits() {
     });
 }
 
-/** GitHub logins of the commit authors in this release (bots excluded). */
-function readContributors() {
+/** GitHub logins of the commit authors in this release (bots excluded), keyed by commit SHA. */
+function readCommitAuthors() {
   const endpoint = previousTag
     ? `repos/${args.repo}/compare/${previousTag}...${args.sha}?per_page=100`
     : `repos/${args.repo}/commits?sha=${args.sha}&per_page=100`;
-  const jq = previousTag ? ".commits[].author.login // empty" : ".[].author.login // empty";
+  const jq = previousTag
+    ? '.commits[] | "\\(.sha)\\t\\(.author.login // "")"'
+    : '.[] | "\\(.sha)\\t\\(.author.login // "")"';
   try {
-    const logins = run("gh", ["api", "--paginate", endpoint, "--jq", jq])
-      .split("\n")
-      .map((login) => login.trim())
-      .filter((login) => login !== "" && !login.endsWith("[bot]"));
-    return [...new Set(logins)].sort((left, right) => left.localeCompare(right));
+    const commitAuthors = new Map();
+    const logins = new Set();
+    for (const line of run("gh", ["api", "--paginate", endpoint, "--jq", jq]).split("\n")) {
+      if (line.trim() === "") continue;
+      const [sha = "", rawLogin = ""] = line.split("\t");
+      const login = rawLogin.trim();
+      if (login === "" || login.endsWith("[bot]")) continue;
+      if (sha.trim() !== "") commitAuthors.set(sha.trim(), login);
+      logins.add(login);
+    }
+    return {
+      contributors: [...logins].sort((left, right) => left.localeCompare(right)),
+      commitAuthors,
+    };
   } catch (error) {
     console.log(`::warning::Could not list contributors: ${error instanceof Error ? error.message : error}`);
-    return [];
+    return { contributors: [], commitAuthors: new Map() };
   }
 }
 
@@ -100,6 +111,7 @@ function readGeneratedNotes() {
 async function writeHighlightsWithDeepSeek(commits) {
   const apiKey = process.env.DEEPSEEK_API_KEY?.trim() ?? "";
   if (apiKey === "" || commits.length === 0) return null;
+  const maxForRelease = Math.min(MAX_HIGHLIGHTS, commits.length);
   const changes = commits
     .map((commit) => {
       const body = commit.body.length > 600 ? `${commit.body.slice(0, 600)}…` : commit.body;
@@ -126,12 +138,13 @@ async function writeHighlightsWithDeepSeek(commits) {
             content:
               "You write release notes for KingsCode, a desktop app for running AI coding agents. " +
               "Given the commits in a release, pick the changes a user would notice and describe each as " +
-              "a highlight: a short feature name (2-6 words, no trailing period) and one plain sentence " +
-              "about the user-visible outcome. Merge related commits into one highlight. Skip internal " +
-              `refactors, tests, CI and dependency bumps. Return at most ${MAX_HIGHLIGHTS} highlights, ` +
+              "a highlight: a short feature name (2-4 words, no trailing period) and one brief, plain-English " +
+              "sentence (10-20 words) about the user-visible outcome—avoid code identifiers, file paths, " +
+              "and multi-clause explanations. Merge related commits into one highlight. Skip internal " +
+              `refactors, tests, CI and dependency bumps. Return at most ${maxForRelease} highlights, ` +
               "most important first; return fewer when the release is small. Do not invent features that " +
               "the commits do not describe. Respond with a JSON object matching " +
-              '{"highlights":[{"title":"Short feature name","description":"One sentence about the user-visible outcome."}]}.',
+              '{"highlights":[{"title":"Short feature name","description":"One brief sentence about the user-visible outcome."}]}.',
           },
           {
             role: "user",
@@ -156,7 +169,7 @@ async function writeHighlightsWithDeepSeek(commits) {
       );
       return null;
     }
-    const highlights = parseAiHighlightsResponse(choice?.message?.content, MAX_HIGHLIGHTS);
+    const highlights = parseAiHighlightsResponse(choice?.message?.content, maxForRelease);
     if (highlights === null) {
       console.log("::warning::DeepSeek returned no valid highlights; using commit subjects as highlights.");
       return null;
@@ -200,42 +213,27 @@ function highlightsFromCommits(commits) {
   }));
 }
 
-function formatHighlight({ title, description }) {
-  const sentence = description.trim().replace(/\.?$/, ".");
-  return title.trim() ? `- **${title.trim().replace(/\.$/, "")}.** ${sentence}` : `- ${sentence}`;
-}
-
 const commits = readCommits();
-const contributors = readContributors();
+const { contributors, commitAuthors } = readCommitAuthors();
 const generatedNotes = readGeneratedNotes();
 const highlights =
   readHighlightsFile() ?? (await writeHighlightsWithDeepSeek(commits)) ?? highlightsFromCommits(commits);
-const highlightLines = highlights.map(formatHighlight);
-const remaining = Math.max(0, commits.length - highlights.length);
+const fullChangelog = buildFullChangelog({
+  repo: args.repo,
+  tag: args.tag,
+  previousTag,
+  generatedNotes,
+  commits,
+  commitAuthors,
+});
+const { body, highlightsText } = formatReleaseNotes({
+  tag: args.tag,
+  commitsCount: commits.length,
+  contributorsCount: contributors.length,
+  highlights,
+  fullChangelog,
+});
 
-const plural = (count, word) => `${count} ${word}${count === 1 ? "" : "s"}`;
-const sections = [
-  `**KingsCode ${args.version}** · ${plural(commits.length, "change")}` +
-    (contributors.length > 0 ? ` from ${plural(contributors.length, "contributor")}` : ""),
-];
-if (args.channel === "beta") {
-  sections.push(
-    "> [!NOTE]\n> This is a **Beta** release built from `main`. Choose **Beta** in Settings → Update track to get these builds automatically.",
-  );
-}
-if (highlightLines.length > 0) {
-  sections.push(`## Highlights\n\n${highlightLines.join("\n")}`);
-}
-if (remaining > 0) {
-  sections.push(`Plus ${plural(remaining, "more change")}.`);
-}
-if (contributors.length > 0) {
-  sections.push(`## Contributors\n\n${contributors.map((login) => `@${login}`).join(" ")}`);
-}
-if (generatedNotes) {
-  sections.push(`<details>\n<summary>Full changelog</summary>\n\n${generatedNotes}\n\n</details>`);
-}
-
-fs.writeFileSync(args.out, `${sections.join("\n\n")}\n`);
-fs.writeFileSync(args["highlights-out"], `${highlightLines.join("\n")}\n`);
-console.log(fs.readFileSync(args.out, "utf8"));
+fs.writeFileSync(args.out, body);
+fs.writeFileSync(args["highlights-out"], highlightsText);
+console.log(body);

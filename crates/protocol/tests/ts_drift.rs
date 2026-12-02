@@ -29,8 +29,12 @@ fn generated_typescript_bindings_match_committed_files() {
         Ok(tree) => tree,
         Err(err) => panic!("failed to read generated bindings: {err}"),
     };
-    let actual = match snapshot_ts_tree(&committed_dir) {
-        Ok(tree) => tree,
+    // Git on Windows may check the committed bindings out with CRLF line endings.
+    let actual: Vec<(PathBuf, String)> = match snapshot_ts_tree(&committed_dir) {
+        Ok(tree) => tree
+            .into_iter()
+            .map(|(path, text)| (path, text.replace("\r\n", "\n")))
+            .collect(),
         Err(err) => panic!(
             "failed to read committed bindings in {}: {err}",
             committed_dir.display()

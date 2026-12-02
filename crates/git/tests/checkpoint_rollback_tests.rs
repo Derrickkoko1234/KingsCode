@@ -80,6 +80,8 @@ fn read(path: &Path) -> String {
 fn init_repo() -> tempfile::TempDir {
     let dir = ok_or_panic(tempfile::tempdir(), "repo tempdir");
     git(dir.path(), &["init", "-q", "-b", "main"]);
+    // Windows runners set core.autocrlf=true globally, which would rewrite these LF fixtures.
+    git(dir.path(), &["config", "core.autocrlf", "false"]);
     write(&dir.path().join("README.md"), "# Hello\n");
     git(dir.path(), &["add", "."]);
     git(dir.path(), &["commit", "-q", "-m", "initial"]);
@@ -598,6 +600,8 @@ async fn non_utf8_filenames_survive_capture_trash_and_restore() {
     assert_eq!(read(&trash.path().join("rb-u").join(&added)), "added\n");
 }
 
+// `*`, `:` and `?` are not allowed in Windows filenames.
+#[cfg(unix)]
 #[tokio::test]
 async fn pathspec_magic_filenames_are_literal() {
     let repo = init_repo();

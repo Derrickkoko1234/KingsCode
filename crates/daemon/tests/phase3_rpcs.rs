@@ -277,6 +277,8 @@ async fn rollback_turn_diff_env_health_pr_status_and_ref_cleanup() {
     let (_data_dir, proj_dir, handle) = start_daemon().await;
     let root = proj_dir.path();
     git(root, &["init", "-q", "-b", "main"]);
+    // Windows runners set core.autocrlf=true globally, which would rewrite these LF fixtures.
+    git(root, &["config", "core.autocrlf", "false"]);
     ok_or_panic(std::fs::write(root.join("a.txt"), "v1\n"), "write a.txt");
     git(root, &["add", "a.txt"]);
     git(root, &["commit", "-q", "-m", "init"]);

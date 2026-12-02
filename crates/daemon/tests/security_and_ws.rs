@@ -1136,26 +1136,31 @@ async fn pty_binary_websocket_frames_and_lifecycle_rpcs_work_end_to_end() {
     )
     .to_string();
 
-    // Send `[1][pty_id_len][pty_id][bytes]` binary input frame.
-    let cmd = b"echo KINGSCODE_WS_PTY_OK\n";
+    // Send `[1][pty_id_len][pty_id][bytes]` binary input frames.
+    let cmd: &[u8] = if cfg!(windows) {
+        b"echo KINGSCODE_WS_PTY_OK\r\n"
+    } else {
+        b"echo KINGSCODE_WS_PTY_OK\n"
+    };
     let pty_bytes = pty_id.as_bytes();
     let len_byte = match u8::try_from(pty_bytes.len()) {
         Ok(b) => b,
         Err(_) => panic!("pty_id too long"),
     };
-    let mut bin_in = Vec::with_capacity(2 + pty_bytes.len() + cmd.len());
-    bin_in.push(1u8);
-    bin_in.push(len_byte);
-    bin_in.extend_from_slice(pty_bytes);
-    bin_in.extend_from_slice(cmd);
-    ok_or_panic(
-        ws.send(WsMessage::Binary(bin_in.into())).await,
-        "send binary frame",
-    );
+    let input_frame = |bytes: &[u8]| {
+        let mut frame = Vec::with_capacity(2 + pty_bytes.len() + bytes.len());
+        frame.push(1u8);
+        frame.push(len_byte);
+        frame.extend_from_slice(pty_bytes);
+        frame.extend_from_slice(bytes);
+        WsMessage::Binary(frame.into())
+    };
+    ok_or_panic(ws.send(input_frame(cmd)).await, "send binary frame");
 
     // Read binary output frames until echo marker is observed.
     let mut out_text = String::new();
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut answered_query = false;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
     while tokio::time::Instant::now() < deadline {
         match tokio::time::timeout(std::time::Duration::from_millis(200), ws.next()).await {
             Ok(Some(Ok(WsMessage::Binary(buf)))) => {
@@ -1166,7 +1171,19 @@ async fn pty_binary_websocket_frames_and_lifecycle_rpcs_work_end_to_end() {
                     if buf.get(2..start) == Some(pty_bytes)
                         && let Some(payload) = buf.get(start..)
                     {
-                        out_text.push_str(&String::from_utf8_lossy(payload));
+                        let text = String::from_utf8_lossy(payload).into_owned();
+                        // Windows' ConPTY asks for the cursor position (`ESC[6n`) and holds the
+                        // shell until it gets an answer, which the app's terminal normally sends.
+                        // Answer it, then resend the command the held shell never saw.
+                        if !answered_query && text.contains("\u{1b}[6n") {
+                            answered_query = true;
+                            ok_or_panic(
+                                ws.send(input_frame(b"\x1b[1;1R")).await,
+                                "answer cursor position query",
+                            );
+                            ok_or_panic(ws.send(input_frame(cmd)).await, "resend binary frame");
+                        }
+                        out_text.push_str(&text);
                         if out_text.contains("KINGSCODE_WS_PTY_OK") {
                             break;
                         }
@@ -1265,7 +1282,10 @@ async fn ws_slow_rpc_does_not_block_concurrent_rpcs() {
         }),
         "serialize slow req",
     );
-    ok_or_panic(ws.send(WsMessage::Text(slow_req.into())).await, "send slow req");
+    ok_or_panic(
+        ws.send(WsMessage::Text(slow_req.into())).await,
+        "send slow req",
+    );
 
     let fast_req = ok_or_panic(
         serde_json::to_string(&ClientFrame::Req {
@@ -1275,7 +1295,10 @@ async fn ws_slow_rpc_does_not_block_concurrent_rpcs() {
         }),
         "serialize fast req",
     );
-    ok_or_panic(ws.send(WsMessage::Text(fast_req.into())).await, "send fast req");
+    ok_or_panic(
+        ws.send(WsMessage::Text(fast_req.into())).await,
+        "send fast req",
+    );
 
     let mut fast_done = false;
     let fast_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);

@@ -608,10 +608,13 @@ pub fn canonical_workspace_path(canonical_root: &Path, raw: &str) -> Option<Stri
     } else {
         canonical_root.join(raw_path)
     };
-    if joined
-        .components()
-        .any(|component| matches!(component, Component::ParentDir))
-    {
+    // Check the raw input as well: under a Windows verbatim root (`\\?\C:\…`) the joined path
+    // treats `/` and `..` literally, so its components alone would not show the `..`.
+    let has_parent_dir = |path: &Path| {
+        path.components()
+            .any(|component| matches!(component, Component::ParentDir))
+    };
+    if has_parent_dir(raw_path) || has_parent_dir(&joined) {
         return None;
     }
 

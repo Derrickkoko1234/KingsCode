@@ -78,9 +78,16 @@ fn is_relevant_event_path(
     git_dirs: &[PathBuf],
     ignore_rules: Option<&IgnoreRules>,
 ) -> bool {
-    let text = path.to_string_lossy();
     // Object and pack writes churn during fetches and commits; HEAD, index and refs carry the change.
-    if text.contains("/.git/objects/") {
+    // Compare components, not text, so Windows `\` separators match too.
+    let in_objects_dir = path
+        .components()
+        .zip(path.components().skip(1))
+        .any(|(parent, child)| parent.as_os_str() == ".git" && child.as_os_str() == "objects")
+        || git_dirs
+            .iter()
+            .any(|dir| path.starts_with(dir.join("objects")));
+    if in_objects_dir {
         return false;
     }
     if git_dirs.iter().any(|dir| path.starts_with(dir)) {

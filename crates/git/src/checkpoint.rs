@@ -150,7 +150,10 @@ impl TempIndexFile {
                 .join(format!("kingscode-tmp-index-{}", Uuid::new_v4())),
         };
         match fs::copy(&ctx.index_path, &temp.path) {
-            Ok(_) => Ok((temp, true)),
+            Ok(_) => {
+                keep_modified_time(&ctx.index_path, &temp.path);
+                Ok((temp, true))
+            }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok((temp, false)),
             Err(err) => Err(GitError::Io(format!(
                 "copy index '{}': {err}",
@@ -161,6 +164,28 @@ impl TempIndexFile {
 
     pub(crate) fn env(&self) -> [(&'static str, &OsStr); 1] {
         [("GIT_INDEX_FILE", self.path.as_os_str())]
+    }
+}
+
+/// Gives the temp index the real index's modification time.
+///
+/// Git trusts an entry's cached stat data unless the entry is at least as new as the index file
+/// ("racy git"), in which case it re-reads the content. A fresh copy is newer than every entry, so
+/// a same-size edit made within the timestamp granularity of the last index write (one second for
+/// git builds without nanosecond stat checks, as on Linux) would be skipped by `git add -u`.
+/// Best effort: if the time can't be copied, staging still works with git's usual stat checks.
+fn keep_modified_time(source: &Path, target: &Path) {
+    let Ok(metadata) = fs::metadata(source) else {
+        return;
+    };
+    let Ok(modified) = metadata.modified() else {
+        return;
+    };
+    let Ok(file) = fs::OpenOptions::new().write(true).open(target) else {
+        return;
+    };
+    if let Err(err) = file.set_modified(modified) {
+        tracing::debug!(error = %err, "could not keep the index time on the checkpoint temp index");
     }
 }
 

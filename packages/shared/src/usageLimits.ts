@@ -59,6 +59,11 @@ export function exhaustedUsageWindow(
       return exhausted.find(
         (window) => !window.id.startsWith("go_") || model.startsWith("opencode-go/"),
       );
+    case "antigravity": {
+      // Gemini models (including the Orchestrators) share the `gemini-*` windows; Claude and GPT the rest.
+      const gemini = model.startsWith("gemini-");
+      return exhausted.find((window) => window.id.startsWith("gemini-") === gemini);
+    }
     default:
       return exhausted[0];
   }

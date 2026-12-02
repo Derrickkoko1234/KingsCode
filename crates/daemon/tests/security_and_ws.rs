@@ -1160,7 +1160,9 @@ async fn pty_binary_websocket_frames_and_lifecycle_rpcs_work_end_to_end() {
     // Read binary output frames until echo marker is observed.
     let mut out_text = String::new();
     let mut answered_query = false;
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    // PowerShell can take well over 10 seconds to start on a busy Windows CI runner.
+    let wait_secs = if cfg!(windows) { 45 } else { 10 };
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(wait_secs);
     while tokio::time::Instant::now() < deadline {
         match tokio::time::timeout(std::time::Duration::from_millis(200), ws.next()).await {
             Ok(Some(Ok(WsMessage::Binary(buf)))) => {

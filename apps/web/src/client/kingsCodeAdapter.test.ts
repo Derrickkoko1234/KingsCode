@@ -5109,6 +5109,112 @@ describe("usage mapping", () => {
     expect(mainCall?.parentItemId).toBeNull();
   });
 
+  it("shows a Claude web-fetch agent call as a page fetch and strips report markup", () => {
+    const thread: Thread = {
+      id: "thread-fetch",
+      projectId: "proj-1",
+      title: "Fetch",
+      sideChat: false,
+      provider: "acp",
+      providerAgentId: "claude-agent-acp",
+      model: null,
+      providerSessionId: "session-1",
+      workspaceMode: "local",
+      runtimeMode: "approval-required",
+      interactionMode: "default",
+      branch: null,
+      baseRef: null,
+      worktreePath: null,
+      status: "running",
+      archived: false,
+      lastSeq: 6,
+      createdAtMs: 1_700_000_000_000,
+      updatedAtMs: 1_700_000_000_000,
+      latestTurnId: "turn-1",
+      latestTurnStatus: "running",
+      latestTurnStartedAtMs: 1_700_000_000_000,
+      latestTurnFinishedAtMs: null,
+    };
+    const base = { threadId: "thread-fetch", turnId: "turn-1" } as const;
+    const started = (
+      seq: number,
+      callId: string,
+      title: string,
+      toolKind: string,
+      rawInput: Record<string, string>,
+      parentCallId: string | null,
+    ): ThreadEventRecord => ({
+      ...base,
+      seq,
+      createdAtMs: 1_700_000_000_000 + seq,
+      event: {
+        kind: "tool_call_started",
+        thread_id: "thread-fetch",
+        turn_id: "turn-1",
+        call_id: callId,
+        title,
+        tool_kind: toolKind,
+        raw_input: rawInput,
+        parent_call_id: parentCallId,
+      },
+    });
+    const finished = (seq: number, callId: string, output: string): ThreadEventRecord => ({
+      ...base,
+      seq,
+      createdAtMs: 1_700_000_000_000 + seq,
+      event: {
+        kind: "tool_call_finished",
+        thread_id: "thread-fetch",
+        turn_id: "turn-1",
+        call_id: callId,
+        status: "completed",
+        output,
+        raw_output: null,
+      },
+    });
+    const markup =
+      "<tools-used-before-summary>WebFetch</tools-used-before-summary> " +
+      "[Harness note, not part of the agent's report: saved [1] file]";
+    const events: ThreadEventRecord[] = [
+      started(
+        1,
+        "fetch-1",
+        "Read SubQ docs",
+        "think",
+        {
+          subagent_type: "web-fetch",
+          description: "Read SubQ docs",
+          prompt: "Read https://docs.subq.ai/. Which models does it list?",
+        },
+        null,
+      ),
+      started(2, "child-1", "WebFetch", "fetch", { url: "https://docs.subq.ai/" }, "fetch-1"),
+      finished(3, "child-1", "page text"),
+      finished(4, "fetch-1", `SubQ lists Savant.\n\n${markup}`),
+      started(5, "task-1", "Explore", "think", { subagent_type: "Explore", prompt: "Look" }, null),
+      finished(6, "task-1", `${markup}\nFound it.`),
+    ];
+    const projection = buildThreadProjection({
+      thread,
+      turns: [],
+      events,
+      inFlight: { messages: [], pendingApprovals: [] },
+    });
+
+    const fetch = projection.turnItems.find((item) => item.id === "item-tool-fetch-1");
+    expect(fetch?.type).toBe("dynamic_tool");
+    if (fetch?.type !== "dynamic_tool") throw new Error("expected a tool row");
+    expect(fetch.title).toBe("Fetched https://docs.subq.ai/");
+    expect(fetch.output).toBe("SubQ lists Savant.");
+    // The agent's own fetch is the same page: only the agent's row shows it.
+    expect(projection.turnItems.some((item) => item.id === "item-tool-child-1")).toBe(false);
+
+    const card = projection.turnItems.find((item) => item.id === "item-tool-task-1");
+    expect(card?.type).toBe("subagent");
+    if (card?.type !== "subagent") throw new Error("expected a subagent card");
+    expect(card.result).toBe("Found it.");
+  });
+
   it("discovers GitHub, creates and clones projects, and streams clone progress", async () => {
     const calls: Array<[string, unknown]> = [];
     const cloneSnapshot = {

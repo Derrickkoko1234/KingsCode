@@ -6,7 +6,10 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   acpToolCallInputSummary,
   acpToolNameFromTitle,
+  isWebFetchAgentCall,
   presentAcpToolItem,
+  stripClaudeAgentReportMarkup,
+  webFetchAgentToolCall,
   type AcpToolCall,
 } from "./kingsCodeToolPresentation";
 
@@ -78,7 +81,11 @@ describe("ACP tool call presentation", () => {
 
   it("shows a read as Read <workspace-relative path>", () => {
     const rawInput = { Path: `${WORKSPACE}/.github/workflows/release.yml`, StartLine: 1 };
-    const item = present({ title: "File .github/workflows/release.yml", toolKind: "read", rawInput });
+    const item = present({
+      title: "File .github/workflows/release.yml",
+      toolKind: "read",
+      rawInput,
+    });
     expect(item.type).toBe("dynamic_tool");
     if (item.type !== "dynamic_tool") return;
     expect(item.title).toBe("Read .github/workflows/release.yml");
@@ -144,5 +151,50 @@ describe("ACP tool call presentation", () => {
     expect(acpToolNameFromTitle("Read: /a.ts")).toBe("Read");
     expect(acpToolNameFromTitle("Running manage_task")).toBe("manage_task");
     expect(acpToolNameFromTitle("File docs/a.md")).toBeNull();
+  });
+});
+
+describe("Claude web-fetch agent calls", () => {
+  it("recognizes only the web-fetch agent type", () => {
+    expect(isWebFetchAgentCall({ subagent_type: "web-fetch", prompt: "x" })).toBe(true);
+    expect(isWebFetchAgentCall({ subagent_type: "Explore", prompt: "x" })).toBe(false);
+    expect(isWebFetchAgentCall({ url: "https://a.dev" })).toBe(false);
+    expect(isWebFetchAgentCall("web-fetch")).toBe(false);
+  });
+
+  it("names the first URL in the agent's task, without trailing punctuation", () => {
+    const call = webFetchAgentToolCall({
+      title: "Read docs",
+      toolKind: "think",
+      rawInput: { subagent_type: "web-fetch", prompt: "Read https://a.dev/x. Then https://b.dev" },
+    });
+    expect(call.toolKind).toBe("fetch");
+    expect(call.rawInput).toMatchObject({ url: "https://a.dev/x" });
+  });
+
+  it("keeps the input as is when the task names no URL", () => {
+    const rawInput = { subagent_type: "web-fetch", prompt: "Read the docs" };
+    const call = webFetchAgentToolCall({ title: "Read docs", toolKind: "think", rawInput });
+    expect(call.rawInput).toEqual(rawInput);
+    const item = presentAcpToolItem(commandItem(call), call, WORKSPACE);
+    expect(item.title).toBe("Read docs");
+  });
+});
+
+describe("stripClaudeAgentReportMarkup", () => {
+  it("drops the tools-used block and harness notes, nested brackets included", () => {
+    expect(
+      stripClaudeAgentReportMarkup(
+        "<tools-used-before-summary>WebFetch, Read</tools-used-before-summary> The answer [1]." +
+          "\n[Harness note, not part of the agent's report: saved to [tool-results] dir]",
+      ),
+    ).toBe("The answer [1].");
+  });
+
+  it("drops an unclosed harness note to the end and leaves plain reports alone", () => {
+    expect(
+      stripClaudeAgentReportMarkup("Done.\n[Harness note, not part of the agent's report: x"),
+    ).toBe("Done.");
+    expect(stripClaudeAgentReportMarkup("Plain [report]")).toBe("Plain [report]");
   });
 });

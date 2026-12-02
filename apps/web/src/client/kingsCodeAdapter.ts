@@ -410,7 +410,13 @@ import {
   toDynamicToolItemWithImages,
   toolCallIdFromItemId,
 } from "./kingsCodeToolImages";
-import { acpToolCallInputSummary, presentAcpToolItem } from "./kingsCodeToolPresentation";
+import {
+  acpToolCallInputSummary,
+  isWebFetchAgentCall,
+  presentAcpToolItem,
+  stripClaudeAgentReportMarkup,
+  webFetchAgentToolCall,
+} from "./kingsCodeToolPresentation";
 import {
   buildSecretRequestItem,
   presentKingsCodeToolItem,
@@ -3245,10 +3251,12 @@ function resolveCloneSource(input: { remoteUrl?: string; repository?: string }):
 
 /**
  * The task a Claude Task/Agent tool call hands its subagent (`rawInput.prompt`, else its
- * `description`), or null for any other tool call. Spilled inputs are not subagent calls.
+ * `description`), or null for any other tool call. Spilled inputs are not subagent calls, and
+ * neither is a `web-fetch` agent call, which is shown as the page fetch it stands in for.
  */
 function readSubagentPrompt(rawInput: JsonValue): string | null {
   if (rawInput === null || typeof rawInput !== "object" || Array.isArray(rawInput)) return null;
+  if (isWebFetchAgentCall(rawInput)) return null;
   const subagentType = rawInput["subagent_type"];
   if (typeof subagentType !== "string" || !subagentType.trim()) return null;
   const prompt = rawInput["prompt"];
@@ -3261,12 +3269,14 @@ function readSubagentPrompt(rawInput: JsonValue): string | null {
 /**
  * Shows Claude subagents as T3 subagent cards: each Task/Agent tool call becomes a `subagent`
  * item (its prompt, the latest step its subagent took while running, and its result), and every
- * call the subagent made points at that card through `parentItemId`.
+ * call the subagent made points at that card through `parentItemId`. The calls a `web-fetch`
+ * agent made are dropped: its own row already shows the fetch.
  */
 function presentSubagentWork(
   items: Array<OrchestrationV2TurnItem>,
   subagentPromptsByCallId: ReadonlyMap<string, string>,
   parentCallIdByCallId: ReadonlyMap<string, string>,
+  webFetchAgentCallIds: ReadonlySet<string>,
   provider: {
     readonly driver: ProviderDriverKind;
     readonly providerInstanceId: OrchestrationV2AppThread["providerInstanceId"];
@@ -3275,7 +3285,12 @@ function presentSubagentWork(
   if (subagentPromptsByCallId.size === 0 && parentCallIdByCallId.size === 0) return;
   const toolItemId = (callId: string) => TurnItemId.make(`item-tool-${callId}`);
   const latestStepByParent = new Map<string, string>();
+  const droppedItemIds = new Set<string>();
   for (const [callId, parentCallId] of parentCallIdByCallId) {
+    if (webFetchAgentCallIds.has(parentCallId)) {
+      droppedItemIds.add(toolItemId(callId));
+      continue;
+    }
     const index = items.findIndex((item) => item.id === toolItemId(callId));
     const child = items[index];
     if (child === undefined) continue;
@@ -3311,9 +3326,16 @@ function presentSubagentWork(
       childThreadId: null,
       prompt,
       ...(isRunning && latestStep !== undefined ? { progress: latestStep } : {}),
-      result: call.output?.trim() ? call.output : null,
+      result: stripClaudeAgentReportMarkup(call.output ?? "") || null,
     };
   }
+  if (droppedItemIds.size === 0) return;
+  // Ordinals are renumbered from item positions once every item is in place.
+  let kept = 0;
+  for (const item of items) {
+    if (!droppedItemIds.has(item.id)) items[kept++] = item;
+  }
+  items.length = kept;
 }
 
 function parseCheckpointTurnIndex(checkpointId: string): number | null {
@@ -3580,6 +3602,8 @@ function buildThreadProjectionWithClipping(
   // Claude Task/Agent calls (by call id) and, for calls a subagent made, the Task call that ran it.
   const subagentPromptsByCallId = new Map<string, string>();
   const parentCallIdByCallId = new Map<string, string>();
+  // Calls that start Claude Code's `web-fetch` agent, shown as the page fetch they stand in for.
+  const webFetchAgentCallIds = new Set<string>();
   // A call that returned images is shown as a `dynamic_tool` item, the only item the UI reads
   // output images from. A subagent's Task call stays a subagent card, which has none.
   const imageWorkspaceRoot = thread.worktreePath?.trim() || projectRootPath?.trim() || undefined;
@@ -3602,6 +3626,15 @@ function buildThreadProjectionWithClipping(
     item: OrchestrationV2TurnItem,
     acc: ToolAccumulator,
   ): OrchestrationV2TurnItem => {
+    if (item.type === "command_execution" && webFetchAgentCallIds.has(acc.callId)) {
+      const report = stripClaudeAgentReportMarkup(item.output ?? "");
+      const { output: _output, ...rest } = item;
+      return presentAcpToolItem(
+        report ? { ...rest, output: report } : rest,
+        webFetchAgentToolCall({ title: acc.title, toolKind: acc.toolKind, rawInput: acc.rawInput }),
+        imageWorkspaceRoot,
+      );
+    }
     const presented = presentKingsCodeToolItem(item, acc.rawInput);
     // Subagent cards are built from the Task call's command row.
     if (
@@ -3808,6 +3841,7 @@ function buildThreadProjectionWithClipping(
         });
         const subagentPrompt = readSubagentPrompt(evt.raw_input);
         if (subagentPrompt !== null) subagentPromptsByCallId.set(evt.call_id, subagentPrompt);
+        if (isWebFetchAgentCall(evt.raw_input)) webFetchAgentCallIds.add(evt.call_id);
         if (evt.parent_call_id) parentCallIdByCallId.set(evt.call_id, evt.parent_call_id);
         const acc: ToolAccumulator = {
           callId: evt.call_id,
@@ -4477,10 +4511,16 @@ function buildThreadProjectionWithClipping(
     }
   }
 
-  presentSubagentWork(rawItems, subagentPromptsByCallId, parentCallIdByCallId, {
-    driver: driverForAgentId(thread.providerAgentId),
-    providerInstanceId: appThread.providerInstanceId,
-  });
+  presentSubagentWork(
+    rawItems,
+    subagentPromptsByCallId,
+    parentCallIdByCallId,
+    webFetchAgentCallIds,
+    {
+      driver: driverForAgentId(thread.providerAgentId),
+      providerInstanceId: appThread.providerInstanceId,
+    },
+  );
 
   // The daemon records a failed setup on the thread, not a run; the UI offers "Retry" on a
   // failed run that prepared a workspace, which `prepared-run.retry` maps to `thread.retry_setup`.

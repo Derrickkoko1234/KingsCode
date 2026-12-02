@@ -13,11 +13,12 @@ macOS Intel, Windows x64 and Linux x64. Nothing is built on a developer machine.
 ## Cutting a release
 
 1. Make sure CI is green on `main`.
-2. GitHub → **Actions** → **Release** → **Run workflow** on `main`:
+2. Optionally commit `release-notes/<version>.md` with the highlights (see below).
+3. GitHub → **Actions** → **Release** → **Run workflow** on `main`:
    - **channel** `beta` for a prerelease, `stable` for a release.
    - **version**: leave empty in the normal flow. Fill in `X.Y.Z` only to start a new version
      (for example `0.2.0` to begin the 0.2.0 betas).
-3. The workflow then:
+4. The workflow then:
    1. works out the version and tag from the existing tags (`scripts/release/lib.mjs`):
       - beta: continues the current beta series (`0.2.0-beta.3` → `0.2.0-beta.4`), or starts the
         next patch after the latest stable;
@@ -53,9 +54,11 @@ The `*.app.tar.gz`, `*.sig` and `latest.json` files are for the in-app updater.
 `scripts/release/notes.mjs` writes notes in the same shape as T3 Code's releases:
 
 - a headline: `KingsCode 0.2.0 · 42 changes from 3 contributors`;
-- **Highlights**: up to seven user-facing changes. With the `ANTHROPIC_API_KEY` secret set, Claude
-  writes them from the commits; without it (or if the call fails) the newest commit subjects are
-  used, so a release never waits on it;
+- **Highlights**: up to seven user-facing changes, taken from `release-notes/<version>.md` when it
+  exists (its `- ` bullet lines; write it before running the workflow, e.g. by asking Claude in a
+  local session to draft it from the commits). Otherwise Claude writes them when the
+  `ANTHROPIC_API_KEY` secret is set, else the newest commit subjects are used, so a release never
+  waits on it;
 - **Contributors** (GitHub accounts of the commit authors);
 - GitHub's generated changelog (merged PRs grouped by label, per `.github/release.yml`, plus new
   contributors and the compare link) folded into a "Full changelog" section.

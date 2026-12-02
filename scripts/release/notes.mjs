@@ -4,8 +4,9 @@
 // changelog folded into a <details> block. Also writes the highlights alone, which become the
 // in-app update notes (latest.json).
 //
-// Highlights are written by Claude when ANTHROPIC_API_KEY is set; otherwise (or if that call fails)
-// they fall back to the newest commit subjects, so a release is never blocked on it.
+// Highlights come from, in order: a checked-in `release-notes/<version>.md` (bullet lines, written
+// ahead of the release, e.g. with Claude in a local session); Claude via ANTHROPIC_API_KEY; or the
+// newest commit subjects, so a release is never blocked on either.
 //
 //   node notes.mjs --repo owner/name --sha <commit> --tag v1.2.3 [--previous-tag v1.2.2]
 //     --version 1.2.3 --channel stable|beta --out notes.md --highlights-out highlights.md
@@ -14,6 +15,8 @@
 
 import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
+import * as path from "node:path";
+import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 
 import Anthropic from "@anthropic-ai/sdk";
@@ -149,6 +152,30 @@ async function writeHighlightsWithClaude(commits) {
   }
 }
 
+/**
+ * Highlights written ahead of time in `release-notes/<version>.md`: its `- ` bullet lines, as
+ * `**Title.** Description.` or plain text. Null when the file doesn't exist or has no bullets.
+ */
+function readHighlightsFile() {
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
+  const file = path.join(repoRoot, "release-notes", `${args.version}.md`);
+  if (!fs.existsSync(file)) return null;
+  const highlights = fs
+    .readFileSync(file, "utf8")
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.startsWith("- "))
+    .map((line) => {
+      const bullet = line.slice(2).trim();
+      const titled = /^\*\*(.+?)\.?\*\*\s*(.*)$/.exec(bullet);
+      return titled ? { title: titled[1], description: titled[2] } : { title: "", description: bullet };
+    })
+    .slice(0, MAX_HIGHLIGHTS);
+  if (highlights.length === 0) return null;
+  console.log(`Using highlights from ${path.relative(repoRoot, file)}`);
+  return highlights;
+}
+
 /** Fallback highlights: the newest commit subjects, Conventional Commit prefixes removed. */
 function highlightsFromCommits(commits) {
   return commits.slice(0, MAX_HIGHLIGHTS).map((commit) => ({
@@ -165,7 +192,8 @@ function formatHighlight({ title, description }) {
 const commits = readCommits();
 const contributors = readContributors();
 const generatedNotes = readGeneratedNotes();
-const highlights = (await writeHighlightsWithClaude(commits)) ?? highlightsFromCommits(commits);
+const highlights =
+  readHighlightsFile() ?? (await writeHighlightsWithClaude(commits)) ?? highlightsFromCommits(commits);
 const highlightLines = highlights.map(formatHighlight);
 const remaining = Math.max(0, commits.length - highlights.length);
 

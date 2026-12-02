@@ -219,14 +219,9 @@ impl ResumeScheduler {
                 info!(thread_id = %thread.id, "resumed thread after its usage limit reset");
             }
             Err(err) => {
-                // A busy thread or workspace, or a daemon shutting down, says nothing about the
-                // limit, so the attempt is given back; any other failure counts toward the cap.
-                let refund = matches!(
-                    err,
-                    AgentError::ThreadBusy
-                        | AgentError::LocalWorkspaceBusy { .. }
-                        | AgentError::ShuttingDown
-                );
+                // A busy thread or a daemon shutting down says nothing about the limit, so the
+                // attempt is given back; any other failure counts toward the cap.
+                let refund = matches!(err, AgentError::ThreadBusy | AgentError::ShuttingDown);
                 if let Err(abort_err) = self
                     .store
                     .abort_usage_limit_resume(&thread.id, refund)

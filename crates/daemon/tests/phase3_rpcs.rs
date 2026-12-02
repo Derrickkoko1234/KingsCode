@@ -480,8 +480,8 @@ async fn rollback_turn_diff_env_health_pr_status_and_ref_cleanup() {
 }
 
 /// M4: while a rollback holds the thread, `turn.send`, `turn.queue_add` and a second
-/// `turn.rollback` are rejected; a rollback is also refused while another thread in the same
-/// workspace is active (here: running its setup script).
+/// `turn.rollback` are rejected; a file restore is also refused while another thread in the same
+/// workspace is active (here: running its setup script), though a conversation rewind is not.
 #[tokio::test]
 async fn rollback_guard_rejects_concurrent_turns_and_shared_workspace_activity() {
     let (_data_dir, proj_dir, handle) = start_daemon().await;
@@ -538,27 +538,20 @@ async fn rollback_guard_rejects_concurrent_turns_and_shared_workspace_activity()
             .await,
         "mark setup running",
     );
+    // Restoring files would rewrite the folder under it; rewinding the conversation would not.
     match call(
         &mut ws,
         "turn.rollback",
-        json!({ "threadId": thread_id, "targetTurnIndex": 0, "restoreFiles": false }),
+        json!({ "threadId": thread_id, "targetTurnIndex": 0, "restoreFiles": true }),
     )
     .await
     {
         Err((code, message)) => {
             assert_eq!(code, "thread_busy");
-            assert!(message.contains(&other_id), "{message}");
+            assert!(message.contains("\"Other\""), "{message}");
         }
-        Ok(value) => panic!("rollback should be refused while {other_id} is active: {value}"),
+        Ok(value) => panic!("file restore should be refused while {other_id} is active: {value}"),
     }
-    ok_or_panic(
-        handle
-            .state()
-            .store
-            .update_thread_status(&other_id, ThreadStatus::Idle, None)
-            .await,
-        "mark idle",
-    );
     let rolled = call_ok(
         &mut ws,
         "turn.rollback",
@@ -1003,4 +996,104 @@ async fn tool_output_images_resolve_through_rpcs_fork_and_delete_with_the_thread
     assert!(handle.state().store.get_blob(&blob_id).await.is_err());
     assert!(handle.state().store.get_blob(&fork_blob_id).await.is_ok());
     handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn local_threads_share_the_project_folder_and_restores_protect_each_others_work() {
+    let (_data_dir, proj_dir, handle) = start_daemon().await;
+    let root = proj_dir.path();
+    git(root, &["init", "-q", "-b", "main"]);
+    git(root, &["config", "core.autocrlf", "false"]);
+    ok_or_panic(std::fs::write(root.join("a.txt"), "v1\n"), "write a.txt");
+    git(root, &["add", "a.txt"]);
+    git(root, &["commit", "-q", "-m", "init"]);
+
+    let mut ws = connect(&handle).await;
+    let (project_id, thread_a) = create_claude_thread(&mut ws, root).await;
+    let created = call_ok(
+        &mut ws,
+        "thread.create",
+        json!({ "projectId": project_id, "providerAgentId": "claude-code", "title": "Other" }),
+    )
+    .await;
+    let thread_b = some_or_panic(
+        created.pointer("/thread/id").and_then(Value::as_str),
+        "thread b id",
+    )
+    .to_string();
+
+    send_and_wait(&mut ws, &handle, &thread_a, "first").await;
+
+    // A second local thread runs in the same folder, and the first keeps working meanwhile.
+    call_ok(
+        &mut ws,
+        "turn.send",
+        json!({ "threadId": thread_b, "text": "trigger_slow" }),
+    )
+    .await;
+    send_and_wait(&mut ws, &handle, &thread_a, "second").await;
+
+    // Restoring files under a running thread is refused; rewinding the conversation is not.
+    let busy = call(
+        &mut ws,
+        "turn.rollback",
+        json!({ "threadId": thread_a, "targetTurnIndex": 1, "restoreFiles": true }),
+    )
+    .await;
+    assert!(
+        matches!(busy, Err((ref code, _)) if code == "thread_busy"),
+        "{busy:?}"
+    );
+
+    call_ok(&mut ws, "turn.interrupt", json!({ "threadId": thread_b })).await;
+    assert_eq!(
+        wait_for_turn_end(&handle, &thread_b).await,
+        TurnStatus::Interrupted
+    );
+
+    // The other thread worked in the folder after turn 1, so restoring to it would undo that.
+    let shared = call(
+        &mut ws,
+        "turn.rollback",
+        json!({ "threadId": thread_a, "targetTurnIndex": 1, "restoreFiles": true }),
+    )
+    .await;
+    assert!(
+        matches!(shared, Err((ref code, ref message)) if code == "shared_workspace" && message.contains("\"Other\"")),
+        "{shared:?}"
+    );
+    let rewound = call_ok(
+        &mut ws,
+        "turn.rollback",
+        json!({ "threadId": thread_a, "targetTurnIndex": 1, "restoreFiles": false }),
+    )
+    .await;
+    assert_eq!(rewound.get("status"), Some(&json!("completed")));
+
+    // A checkpoint taken after the other thread's last turn can still be restored.
+    send_and_wait(&mut ws, &handle, &thread_a, "third").await;
+    let got = call_ok(&mut ws, "thread.get", json!({ "threadId": thread_a })).await;
+    let latest_index = some_or_panic(
+        got.get("turns")
+            .and_then(Value::as_array)
+            .and_then(|turns| {
+                turns
+                    .iter()
+                    .filter(|turn| turn.get("status") != Some(&json!("superseded")))
+                    .filter_map(|turn| turn.get("turnIndex").and_then(Value::as_i64))
+                    .max()
+            }),
+        "latest turn index",
+    );
+    let restored = call_ok(
+        &mut ws,
+        "turn.rollback",
+        json!({ "threadId": thread_a, "targetTurnIndex": latest_index, "restoreFiles": true }),
+    )
+    .await;
+    assert_eq!(
+        restored.get("status"),
+        Some(&json!("completed")),
+        "{restored:?}"
+    );
 }

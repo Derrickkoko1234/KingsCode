@@ -37,8 +37,7 @@ use kingscode_protocol::{
     SystemUiSettingsGetResult, SystemUiSettingsSetParams, SystemUiSettingsSetResult,
     TelemetryConsent, TelemetrySetConsentParams, TelemetrySetConsentResult, TelemetryTrackParams,
     TelemetryTrackResult, ThreadArchiveParams, ThreadArchiveResult, ThreadCreateParams,
-    ThreadCreateResult,
-    ThreadDeleteParams, ThreadDeleteResult, ThreadForkParams, ThreadForkResult,
+    ThreadCreateResult, ThreadDeleteParams, ThreadDeleteResult, ThreadForkParams, ThreadForkResult,
     ThreadGenerateBranchNameParams, ThreadGenerateBranchNameResult, ThreadGenerateTitleParams,
     ThreadGenerateTitleResult, ThreadGetParams, ThreadGetResult, ThreadHistoryPageParams,
     ThreadLimitRecoveryParams, ThreadLimitRecoveryResult, ThreadListParams, ThreadListResult,
@@ -129,7 +128,6 @@ pub(crate) fn map_agent_error(err: AgentError) -> RpcError {
     let code = match err {
         AgentError::Core(core_err) => return map_core_error(core_err),
         AgentError::ThreadBusy => "thread_busy",
-        AgentError::LocalWorkspaceBusy { .. } => "local_workspace_busy",
         AgentError::ShuttingDown => "shutting_down",
         AgentError::ActorUnavailable
         | AgentError::InvalidState(_)
@@ -2496,19 +2494,6 @@ async fn rollback_thread(
             "Stop the running turn before rolling back this thread",
         ));
     }
-    if thread.workspace_mode == WorkspaceMode::Local {
-        match state
-            .store
-            .find_other_active_local_thread(&thread.project_id, &thread.id)
-            .await
-        {
-            Ok(Some(busy)) => {
-                return Err(map_agent_error(AgentError::local_workspace_busy(&busy)));
-            }
-            Ok(None) => {}
-            Err(err) => return Err(map_core_error(err)),
-        }
-    }
     if params.target_turn_index < 0 {
         return Err(rpc_error(
             "invalid_params",
@@ -2539,18 +2524,49 @@ async fn rollback_thread(
         Some(ref path) => std::path::PathBuf::from(path),
         None => std::path::PathBuf::from(&project.root_path),
     };
-    match other_active_thread_in_workspace(state, &thread.id, &cwd).await {
-        Ok(Some(other_id)) => {
+    // Rewinding only the conversation touches nothing other threads share. Restoring files
+    // rewrites the whole folder, so it holds the folder against turns starting there and
+    // refuses when it would undo another thread's work.
+    let _restore_reservation = if params.restore_files {
+        let reservation = state.agent_manager.reserve_workspace_restore(&cwd).await;
+        let sharing = match threads_sharing_workspace(state, &thread.id, &cwd).await {
+            Ok(list) => list,
+            Err(err) => return Err(err),
+        };
+        if let Some(active) = sharing.iter().find(|other| {
+            matches!(
+                other.status,
+                ThreadStatus::Running | ThreadStatus::WaitingApproval | ThreadStatus::SetupRunning
+            )
+        }) {
             return Err(rpc_error(
                 "thread_busy",
                 format!(
-                    "Thread {other_id} is running in the same workspace; stop it before rolling back"
+                    "\"{}\" is working in the same folder. Stop it before restoring files, or rewind the conversation without restoring files.",
+                    active.title
                 ),
             ));
         }
-        Ok(None) => {}
-        Err(err) => return Err(err),
-    }
+        let since_ms = checkpoint_taken_at_ms(&turns, params.target_turn_index);
+        for other in &sharing {
+            let other_turns = match state.store.list_turns(&other.id).await {
+                Ok(list) => list,
+                Err(err) => return Err(map_core_error(err)),
+            };
+            if worked_since(&other_turns, since_ms) {
+                return Err(rpc_error(
+                    "shared_workspace",
+                    format!(
+                        "\"{}\" has worked in this folder since that point, so restoring files would undo its changes too. Rewind the conversation without restoring files instead.",
+                        other.title
+                    ),
+                ));
+            }
+        }
+        Some(reservation)
+    } else {
+        None
+    };
 
     state.agent_manager.evict_session(&thread.id).await;
 
@@ -2683,28 +2699,23 @@ async fn rollback_thread(
     })
 }
 
-/// Returns the id of another non-archived thread whose workspace directory resolves to the
-/// same place as `cwd` (shared worktrees included) and that is running, waiting on an
-/// approval, or running setup.
-async fn other_active_thread_in_workspace(
+/// Every other thread, archived ones included, whose workspace directory resolves to the same
+/// place as `cwd`: local threads of a project sharing its folder, and shared worktrees.
+async fn threads_sharing_workspace(
     state: &Arc<DaemonState>,
     thread_id: &str,
     cwd: &std::path::Path,
-) -> Result<Option<String>, RpcError> {
+) -> Result<Vec<kingscode_protocol::Thread>, RpcError> {
     let target = canonical_or_raw(cwd);
-    let threads = match state.store.list_threads(None, false).await {
+    let threads = match state.store.list_threads(None, true).await {
         Ok(list) => list,
         Err(err) => return Err(map_core_error(err)),
     };
     let mut project_roots: std::collections::HashMap<String, std::path::PathBuf> =
         std::collections::HashMap::new();
+    let mut sharing = Vec::new();
     for other in threads {
-        if other.id == thread_id
-            || !matches!(
-                other.status,
-                ThreadStatus::Running | ThreadStatus::WaitingApproval | ThreadStatus::SetupRunning
-            )
-        {
+        if other.id == thread_id {
             continue;
         }
         let other_cwd = match other.worktree_path {
@@ -2722,10 +2733,41 @@ async fn other_active_thread_in_workspace(
             },
         };
         if canonical_or_raw(&other_cwd) == target {
-            return Ok(Some(other.id));
+            sharing.push(other);
         }
     }
-    Ok(None)
+    Ok(sharing)
+}
+
+/// When the checkpoint a rollback to `target_turn_index` restores was taken: before the first
+/// turn for index 0, otherwise when that turn finished (or started, if it never finished).
+fn checkpoint_taken_at_ms(turns: &[kingscode_protocol::Turn], target_turn_index: i64) -> i64 {
+    if target_turn_index == 0 {
+        return match turns.first() {
+            Some(first) => first.started_at_ms,
+            None => 0,
+        };
+    }
+    match turns
+        .iter()
+        .find(|turn| turn.turn_index == target_turn_index)
+    {
+        Some(turn) => match turn.finished_at_ms {
+            Some(finished) => finished,
+            None => turn.started_at_ms,
+        },
+        None => 0,
+    }
+}
+
+/// True when any of `turns` was still running at or after `since_ms`, so it may have changed
+/// files a restore to that point would overwrite. Superseded turns count: a rewind that kept
+/// files left their changes in place.
+fn worked_since(turns: &[kingscode_protocol::Turn], since_ms: i64) -> bool {
+    turns.iter().any(|turn| match turn.finished_at_ms {
+        Some(finished) => finished >= since_ms,
+        None => true,
+    })
 }
 
 /// `path` with symlinks resolved, or as given when it cannot be resolved (e.g. missing).

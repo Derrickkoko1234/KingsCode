@@ -1,7 +1,6 @@
 import { T, useGT, useLocale, useMessages } from "gt-react";
 import { useLegendListRef } from "~/hooks/useLegendListRef";
 import {
-  ANTIGRAVITY_DEFAULT_MODEL,
   type ProviderInstanceId,
   type EnvironmentId,
   type ProviderDriverKind,
@@ -73,7 +72,7 @@ import {
   type ProviderInstanceEntry,
 } from "../../providerInstances";
 import { providerModelKey, sortProviderModelItems } from "../../modelOrdering";
-import { hasRuntimeModelCatalog } from "../../providerModels";
+import { hasRuntimeModelCatalog, isRuntimeModelDefaultAlias } from "../../providerModels";
 
 type ModelPickerItem = {
   slug: string;
@@ -97,12 +96,13 @@ export function resolveModelPickerSelectedModel(input: {
   model: string;
   options: ReadonlyArray<ModelEsque>;
 }) {
-  if (input.driverKind === "antigravity" && input.model === ANTIGRAVITY_DEFAULT_MODEL) {
+  if (isRuntimeModelDefaultAlias(input.driverKind, input.model)) {
     const availableModels = input.options.filter(
-      (option) => option.slug !== ANTIGRAVITY_DEFAULT_MODEL && !option.isUnavailable,
+      (option) =>
+        !isRuntimeModelDefaultAlias(input.driverKind, option.slug) && !option.isUnavailable,
     );
     return (
-      availableModels.find((option) => option.aliases?.includes(ANTIGRAVITY_DEFAULT_MODEL)) ??
+      availableModels.find((option) => option.aliases?.includes(input.model)) ??
       availableModels.find((option) => option.isDefault)
     );
   }
@@ -115,7 +115,7 @@ function shouldIncludeModelPickerOption(input: {
   readonly activeInstanceId: ProviderInstanceId;
   readonly activeModel: string;
 }): boolean {
-  if (input.entry.driverKind === "antigravity" && input.option.slug === ANTIGRAVITY_DEFAULT_MODEL) {
+  if (isRuntimeModelDefaultAlias(input.entry.driverKind, input.option.slug)) {
     return false;
   }
   if (isProviderInstancePickerReady(input.entry)) return true;
@@ -400,7 +400,8 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
     options: modelOptionsByInstance.get(props.activeInstanceId) ?? [],
   });
   const activeModelSlug =
-    activeModel?.slug ?? (props.model === ANTIGRAVITY_DEFAULT_MODEL ? "" : props.model);
+    activeModel?.slug ??
+    (isRuntimeModelDefaultAlias(activeEntry?.driverKind, props.model) ? "" : props.model);
   const activeModelKey = activeModelSlug
     ? modelPickerModelKey(props.activeInstanceId, activeModelSlug)
     : null;

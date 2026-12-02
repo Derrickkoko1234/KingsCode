@@ -5,7 +5,11 @@ import {
 } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
-import { getProviderModelCapabilities } from "./providerModels";
+import {
+  getProviderModelCapabilities,
+  isRuntimeModelDefaultAlias,
+  OPENCODE_FALLBACK_MODEL,
+} from "./providerModels";
 
 const PROVIDER = ProviderDriverKind.make("claudeAgent");
 
@@ -60,5 +64,14 @@ describe("getProviderModelCapabilities", () => {
     expect(getProviderModelCapabilities(models, " custom-model ", PROVIDER)).toEqual(
       customCapabilities,
     );
+  });
+});
+
+describe("isRuntimeModelDefaultAlias", () => {
+  it("treats the OpenCode adapter fallback slug as a runtime default alias", () => {
+    const opencode = ProviderDriverKind.make("opencode");
+    expect(isRuntimeModelDefaultAlias(opencode, OPENCODE_FALLBACK_MODEL)).toBe(true);
+    expect(isRuntimeModelDefaultAlias(opencode, "openai/gpt-5")).toBe(false);
+    expect(isRuntimeModelDefaultAlias(PROVIDER, OPENCODE_FALLBACK_MODEL)).toBe(false);
   });
 });

@@ -749,11 +749,12 @@ pub(crate) async fn spawn_acp_process(
                 let Ok(line) = item else {
                     break;
                 };
+                let clean_line = crate::process::strip_ansi_escapes(&line);
                 let mut guard = tail_ref.lock();
                 if !guard.is_empty() {
                     guard.push('\n');
                 }
-                guard.push_str(&line);
+                guard.push_str(&clean_line);
                 truncate_to_tail(&mut guard, STDERR_TAIL_MAX_BYTES);
             }
         });

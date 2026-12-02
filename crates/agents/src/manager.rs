@@ -115,6 +115,9 @@ pub struct AgentManager {
     workspace_reservations: Arc<WorkspaceReservations>,
     /// Policy governing automatic in-turn retries on transient network cutouts.
     network_retry_policy: Mutex<NetworkRetryPolicy>,
+    /// Serializes concurrent probes for the same agent id so two probes cannot race on
+    /// agent-owned state (such as OpenCode's first-run SQLite migration) or spawn duplicates.
+    probe_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 /// Marks a thread as rolling back until dropped; see [`AgentManager::begin_rollback`].
@@ -187,6 +190,7 @@ impl AgentManager {
             rolling_back_threads: Arc::new(Mutex::new(HashSet::new())),
             workspace_reservations: Arc::new(WorkspaceReservations::default()),
             network_retry_policy: Mutex::new(NetworkRetryPolicy::default()),
+            probe_locks: Mutex::new(HashMap::new()),
         });
         // Runs apart from the actors so a finished turn can start the next one without an
         // actor waiting on itself; holds only a weak reference so the manager can drop.
@@ -352,6 +356,15 @@ impl AgentManager {
         merge_agent_env(self.env_resolver.current_env(), &agent.env)
     }
 
+    fn probe_lock_for(&self, agent_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.probe_locks.lock();
+        Arc::clone(
+            locks
+                .entry(agent_id.to_string())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    }
+
     /// Returns what a short handshake with the agent reports. Successful probes
     /// are cached until `refresh`, a sign-in, a sign-out, or a settings change.
     /// Handshake failures are returned in `AgentProbe::error` and not cached.
@@ -363,6 +376,12 @@ impl AgentManager {
             Ok(agent) => agent,
             Err(err) => return Err(err),
         };
+        if !refresh && let Some(cached) = self.probe_cache.get(agent_id) {
+            return Ok(cached);
+        }
+
+        let probe_lock = self.probe_lock_for(agent_id);
+        let _probe_guard = probe_lock.lock().await;
         if !refresh && let Some(cached) = self.probe_cache.get(agent_id) {
             return Ok(cached);
         }

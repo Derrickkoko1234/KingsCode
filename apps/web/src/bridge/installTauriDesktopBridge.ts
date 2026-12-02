@@ -19,7 +19,12 @@ import {
 import { getKingsCodeDaemonClient } from "../client/daemonClient";
 import { readBrowserClientSettings, writeBrowserClientSettings } from "../clientPersistenceStorage";
 import { showContextMenuFallback } from "../contextMenuFallback";
-import { createDroppedFilePathResolver, isTauriRuntime, pickThemeFilesNative } from "./tauriNative";
+import {
+  createDroppedFilePathResolver,
+  isTauriRuntime,
+  listAvailableEditorsNative,
+  pickThemeFilesNative,
+} from "./tauriNative";
 import { createQuitShortcutController, isNonMacQuitShortcut } from "./quitShortcut";
 import {
   NOTIFICATION_CLICKED_EVENT,
@@ -632,7 +637,7 @@ export async function installTauriDesktopBridge(): Promise<void> {
     readMedia: async () => null,
     openSystemSettings: async () => false,
     checkSystemPermission: async () => false,
-    probeRemoteEditors: async () => [],
+    probeRemoteEditors: listAvailableEditorsNative,
     pasteAsText: async () => {
       const text = await readClipboardText({
         readNative: () => invoke<string | null>("read_clipboard_text"),

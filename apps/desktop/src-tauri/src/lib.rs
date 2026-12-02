@@ -247,6 +247,14 @@ fn get_daemon_bootstrap(
 }
 
 #[tauri::command]
+fn list_available_editors(
+    state: tauri::State<'_, DesktopDaemonState>,
+) -> Vec<editor::ExternalEditor> {
+    let env = state.daemon.state().env_resolver.current_env();
+    editor::detect_installed_editors(&env)
+}
+
+#[tauri::command]
 fn open_in_editor(
     state: tauri::State<'_, DesktopDaemonState>,
     editor_id: editor::ExternalEditor,
@@ -282,7 +290,8 @@ fn open_in_editor(
         &state.daemon.state().data_dir,
     ));
 
-    editor::open_in_editor(editor_id, Path::new(&path), &roots)
+    let env = state.daemon.state().env_resolver.current_env();
+    editor::open_in_editor(editor_id, Path::new(&path), &roots, &env)
 }
 
 fn registered_workspace_roots(state: &DesktopDaemonState) -> Result<Vec<String>, String> {
@@ -1216,6 +1225,7 @@ fn base_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Se
         save_text_file,
         get_drag_pasteboard_paths,
         get_daemon_bootstrap,
+        list_available_editors,
         open_in_editor,
         filesystem_browse,
         projects_list_entries,

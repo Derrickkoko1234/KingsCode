@@ -422,6 +422,7 @@ import {
   type SecretAnswerPayload,
 } from "./kingsCodeAgentTools";
 import { createKingsCodePreviewRegistry } from "./kingsCodePreview";
+import { listAvailableEditorsNative } from "../bridge/tauriNative";
 import {
   KINGSCODE_PULL_REQUEST_METHODS,
   PULL_REQUEST_SYNC_INTERVAL_MS,
@@ -505,12 +506,14 @@ const KINGSCODE_AUTH_DESCRIPTOR: ServerAuthDescriptor = {
   sessionCookieName: "kingscode_session",
 };
 
-const VALID_AVAILABLE_EDITORS: ReadonlyArray<EditorId> = [
-  "vscode",
-  "cursor",
-  "zed",
-  "file-manager",
-];
+function sameEditorList(
+  previous: ReadonlyArray<EditorId>,
+  next: ReadonlyArray<EditorId>,
+): boolean {
+  return (
+    previous.length === next.length && previous.every((editor, index) => editor === next[index])
+  );
+}
 
 function utcFromMs(ms: number): DateTime.Utc {
   return DateTime.makeUnsafe(Number.isFinite(ms) ? ms : Date.now());
@@ -2238,6 +2241,7 @@ export function mapSystemToServerConfig(
   issues: ReadonlyArray<ServerConfigIssue> = [],
   latestVersionsByAgentId: ReadonlyMap<string, string> = new Map(),
   skills: KingsCodeSkillCatalog = EMPTY_SKILL_CATALOG,
+  availableEditors: ReadonlyArray<EditorId> = [],
 ): ServerConfig {
   const environmentId = EnvironmentId.make(info.environmentId || KINGSCODE_ENVIRONMENT_ID);
   const dataDir = info.dataDir.trim() || "/";
@@ -2380,7 +2384,7 @@ export function mapSystemToServerConfig(
     keybindings: [...keybindings],
     issues: [...issues],
     providers,
-    availableEditors: [...VALID_AVAILABLE_EDITORS],
+    availableEditors: [...availableEditors],
     threadFind: true,
     threadFindProgressive: true,
     scratchWorkspaceRoot: `${dataDir}/scratch`,
@@ -5885,6 +5889,7 @@ export function createKingsCodeRpcSessionLayer(
         let cachedKeybindingRules: KeybindingRule[] = [];
         let cachedKeybindings: ResolvedKeybindingsConfig = [];
         let cachedKeybindingIssues: ServerConfigIssue[] = [];
+        let cachedAvailableEditors: ReadonlyArray<EditorId> = [];
         const probesByAgentId = new Map<string, AgentProbe>();
         const installsByAgentId = new Map<string, AgentInstall>();
         // Newest registry release per agent with a managed install, for the update advisory.
@@ -6048,25 +6053,27 @@ export function createKingsCodeRpcSessionLayer(
           });
         };
 
-        const [info, envHealth, settingsRes, uiSettingsRes, keybindingsRes] = yield* Effect.all([
-          runDaemonRpc<SystemInfo>("system.info"),
-          runDaemonRpc<EnvHealth>("system.env_health", { refresh: false }),
-          runDaemonRpc<SystemSettingsGetResult>("system.settings_get"),
-          runDaemonRpc<SystemUiSettingsGetResult>("system.ui_settings_get"),
-          runDaemonRpc<SystemKeybindingsGetResult>("system.keybindings_get").pipe(
-            Effect.catch(() => Effect.succeed<SystemKeybindingsGetResult>({ rules: [] })),
-          ),
-        ]).pipe(
-          Effect.mapError(
-            (cause) =>
-              new ConnectionTransientError({
-                reason: "remote-unavailable",
-                detail: cause.message,
-                hop: "server",
-                via: "direct",
-              }),
-          ),
-        );
+        const [info, envHealth, settingsRes, uiSettingsRes, keybindingsRes, detectedEditors] =
+          yield* Effect.all([
+            runDaemonRpc<SystemInfo>("system.info"),
+            runDaemonRpc<EnvHealth>("system.env_health", { refresh: false }),
+            runDaemonRpc<SystemSettingsGetResult>("system.settings_get"),
+            runDaemonRpc<SystemUiSettingsGetResult>("system.ui_settings_get"),
+            runDaemonRpc<SystemKeybindingsGetResult>("system.keybindings_get").pipe(
+              Effect.catch(() => Effect.succeed<SystemKeybindingsGetResult>({ rules: [] })),
+            ),
+            Effect.promise(() => listAvailableEditorsNative()),
+          ]).pipe(
+            Effect.mapError(
+              (cause) =>
+                new ConnectionTransientError({
+                  reason: "remote-unavailable",
+                  detail: cause.message,
+                  hop: "server",
+                  via: "direct",
+                }),
+            ),
+          );
 
         cachedInfo = info;
         cachedEnvHealth = envHealth;
@@ -6077,6 +6084,7 @@ export function createKingsCodeRpcSessionLayer(
         cachedKeybindingRules = compiledInitialKeybindings.rules;
         cachedKeybindings = compiledInitialKeybindings.keybindings;
         cachedKeybindingIssues = compiledInitialKeybindings.issues;
+        cachedAvailableEditors = detectedEditors;
         const skillCatalog = {
           global: new Map<string, ReadonlyArray<AgentSkill>>(),
           workspaces: new Map<
@@ -6144,6 +6152,7 @@ export function createKingsCodeRpcSessionLayer(
             cachedKeybindingIssues,
             latestVersionsByAgentId,
             skillCatalog,
+            cachedAvailableEditors,
           );
         let latestServerConfig = buildServerConfig();
         // Every open server-config stream, so settings and provider changes reach the UI live.
@@ -6180,20 +6189,44 @@ export function createKingsCodeRpcSessionLayer(
             listener(event);
           }
         };
+        const updateAvailableEditors = (nextEditors: ReadonlyArray<EditorId>) => {
+          if (sameEditorList(cachedAvailableEditors, nextEditors)) return;
+          cachedAvailableEditors = nextEditors;
+          latestServerConfig = buildServerConfig();
+          const event: ServerConfigStreamEvent = {
+            version: 1,
+            type: "snapshot",
+            config: latestServerConfig,
+          };
+          for (const listener of serverConfigListeners) {
+            listener(event);
+          }
+        };
+        const refreshAvailableEditors = () => {
+          void listAvailableEditorsNative()
+            .then(updateAvailableEditors)
+            .catch(() => {});
+        };
         const refreshEnvHealth = runDaemonRpc<EnvHealth>("system.env_health", {
           refresh: true,
         }).pipe(
-          Effect.map((refreshedHealth) => {
-            cachedEnvHealth = refreshedHealth;
-            setCachedKingsCodeEnvHealth(refreshedHealth);
-          }),
+          Effect.andThen((refreshedHealth) =>
+            Effect.promise(() => listAvailableEditorsNative()).pipe(
+              Effect.map((nextEditors) => {
+                cachedEnvHealth = refreshedHealth;
+                setCachedKingsCodeEnvHealth(refreshedHealth);
+                updateAvailableEditors(nextEditors);
+              }),
+            ),
+          ),
         );
 
         const sessionScope = yield* Effect.scope;
 
         // "Open keybindings.json" edits the daemon's file in an editor; reading the keybindings
         // when the window regains focus imports those edits (`system.keybindings_get` syncs them).
-        const refreshKeybindingsFromFile = () => {
+        const refreshOnWindowFocus = () => {
+          refreshAvailableEditors();
           void daemonClient
             .request<SystemKeybindingsGetResult>("system.keybindings_get", {})
             .then((res) => {
@@ -6207,9 +6240,9 @@ export function createKingsCodeRpcSessionLayer(
             .catch(() => {});
         };
         if (typeof window !== "undefined") {
-          window.addEventListener("focus", refreshKeybindingsFromFile);
+          window.addEventListener("focus", refreshOnWindowFocus);
           yield* Effect.addFinalizer(() =>
-            Effect.sync(() => window.removeEventListener("focus", refreshKeybindingsFromFile)),
+            Effect.sync(() => window.removeEventListener("focus", refreshOnWindowFocus)),
           );
         }
 
@@ -9489,12 +9522,11 @@ export function createKingsCodeRpcSessionLayer(
                 readonly cwd: string;
                 readonly editor: string;
               };
-              const mappedEditor = editor === "file-manager" ? "finder" : editor;
               if (!isTauriEnvironment()) {
                 return Effect.void;
               }
               return Effect.tryPromise({
-                try: () => invoke<void>("open_in_editor", { editorId: mappedEditor, path: cwd }),
+                try: () => invoke<void>("open_in_editor", { editorId: editor, path: cwd }),
                 catch: (cause) => (cause instanceof Error ? cause : new Error(String(cause))),
               });
             }

@@ -1126,11 +1126,26 @@ describe("kingsCodeAdapter", () => {
     ]);
   });
 
-  it("maps SystemInfo, EnvHealth, and AppSettings to ServerConfig with valid EditorId entries", () => {
+  it("maps SystemInfo, EnvHealth, and AppSettings to ServerConfig with detected EditorId entries", () => {
+    const configWithoutEditors = mapSystemToServerConfig(
+      sampleSystemInfo(),
+      sampleEnvHealth(),
+      sampleAppSettings(),
+    );
+    expect(configWithoutEditors.availableEditors).toEqual([]);
+
     const config = mapSystemToServerConfig(
       sampleSystemInfo(),
       sampleEnvHealth(),
       sampleAppSettings(),
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      ["antigravity", "file-manager"],
     );
 
     expect(config.environment.environmentId).toBe(KINGSCODE_ENVIRONMENT_ID);
@@ -1141,7 +1156,7 @@ describe("kingsCodeAdapter", () => {
     });
 
     const isValidEditor = Schema.is(EditorId);
-    expect(config.availableEditors.length).toBeGreaterThan(0);
+    expect(config.availableEditors).toEqual(["antigravity", "file-manager"]);
     for (const editor of config.availableEditors) {
       expect(isValidEditor(editor)).toBe(true);
     }

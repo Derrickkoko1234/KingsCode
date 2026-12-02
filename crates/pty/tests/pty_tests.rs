@@ -129,15 +129,15 @@ async fn credit_backpressure_stalls_without_dropping_bytes_until_replenished() {
         "attach credit pty",
     );
 
-    // Emit ~4 KiB of numbered lines so output exceeds 256-byte initial credit.
+    // Emit ~90 KiB of numbered lines: more than one coalesced batch (32 KiB) can carry, so the
+    // batch that spends the 256-byte credit can never contain the last line, however the OS
+    // happens to split the output (Linux PTYs often deliver the echo and a small burst together).
     let newline = if cfg!(windows) { "\r\n" } else { "\n" };
-    let cmd = format!(
-        "python3 -c 'for i in range(120): print(f\"LINE_{{i:03d}}_END\")'{newline}"
-    );
+    let cmd = format!("python3 -c 'for i in range(6000): print(f\"LINE_{{i:04d}}_END\")'{newline}");
     let fallback_cmd = if cfg!(windows) {
-        "0..119 | ForEach-Object { 'LINE_{0:D3}_END' -f $_ }\r\n"
+        "0..5999 | ForEach-Object { 'LINE_{0:D4}_END' -f $_ }\r\n"
     } else {
-        "i=0; while [ $i -lt 120 ]; do printf 'LINE_%03d_END\\n' $i; i=$((i+1)); done\n"
+        "i=0; while [ $i -lt 6000 ]; do printf 'LINE_%04d_END\\n' $i; i=$((i+1)); done\n"
     };
     let script = if std::process::Command::new("python3")
         .arg("--version")
@@ -168,13 +168,13 @@ async fn credit_backpressure_stalls_without_dropping_bytes_until_replenished() {
         }
     }
     assert!(
-        !total.contains("LINE_119_END"),
+        !total.contains("LINE_5999_END"),
         "stream should pause on zero credit"
     );
 
-    // Replenish credit until all 120 lines arrive intact.
+    // Replenish credit until all 6000 lines arrive intact.
     let resume_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
-    while tokio::time::Instant::now() < resume_deadline && !total.contains("LINE_119_END") {
+    while tokio::time::Instant::now() < resume_deadline && !total.contains("LINE_5999_END") {
         let _ = mgr.credit(&handle.pty_id, 2048);
         match tokio::time::timeout(Duration::from_millis(200), handle.output_rx.recv()).await {
             Ok(Some(chunk)) => total.push_str(&String::from_utf8_lossy(&chunk)),
@@ -184,8 +184,8 @@ async fn credit_backpressure_stalls_without_dropping_bytes_until_replenished() {
     }
 
     assert!(
-        total.contains("LINE_000_END") && total.contains("LINE_119_END"),
-        "expected intact output from LINE_000_END to LINE_119_END, got tail: {:?}",
+        total.contains("LINE_0000_END") && total.contains("LINE_5999_END"),
+        "expected intact output from LINE_0000_END to LINE_5999_END, got tail: {:?}",
         total.get(total.len().saturating_sub(200)..)
     );
 

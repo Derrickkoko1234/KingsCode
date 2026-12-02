@@ -39,6 +39,7 @@ use crate::text_generation::{
     CommitMessage, CommitStyle, commit_message_from_json, commit_message_from_text,
     commit_message_schema, thread_title_from_json, thread_title_from_text, thread_title_schema,
 };
+use crate::workspace_reservation::{ReservationKind, WorkspaceReservation, WorkspaceReservations};
 use crate::{AgentError, TurnCheckpointHook, record_pre_checkpoint};
 
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -110,6 +111,8 @@ pub struct AgentManager {
     mcp_provider: OnceLock<Arc<dyn McpSessionProvider>>,
     /// Threads with a rollback in progress; no turn may start on them meanwhile.
     rolling_back_threads: Arc<Mutex<HashSet<String>>>,
+    /// Keeps checkpoint restores apart from turns starting in the same folder.
+    workspace_reservations: Arc<WorkspaceReservations>,
     /// Policy governing automatic in-turn retries on transient network cutouts.
     network_retry_policy: Mutex<NetworkRetryPolicy>,
 }
@@ -182,6 +185,7 @@ impl AgentManager {
             checkpoint_hook: OnceLock::new(),
             mcp_provider: OnceLock::new(),
             rolling_back_threads: Arc::new(Mutex::new(HashSet::new())),
+            workspace_reservations: Arc::new(WorkspaceReservations::default()),
             network_retry_policy: Mutex::new(NetworkRetryPolicy::default()),
         });
         // Runs apart from the actors so a finished turn can start the next one without an
@@ -245,6 +249,14 @@ impl AgentManager {
             rolling_back_threads: Arc::clone(&self.rolling_back_threads),
             thread_id: thread_id.to_string(),
         })
+    }
+
+    /// Reserves `cwd` for a checkpoint file restore. Waits for turns already starting in an
+    /// overlapping folder; until the reservation drops, turns starting there wait for it.
+    pub async fn reserve_workspace_restore(&self, cwd: &std::path::Path) -> WorkspaceReservation {
+        self.workspace_reservations
+            .reserve(cwd, ReservationKind::Restore)
+            .await
     }
 
     fn is_rolling_back(&self, thread_id: &str) -> bool {
@@ -907,17 +919,6 @@ impl AgentManager {
         if is_thread_busy(&thread) {
             return Err(AgentError::ThreadBusy);
         }
-        if thread.workspace_mode == kingscode_protocol::WorkspaceMode::Local {
-            match self
-                .store
-                .find_other_active_local_thread(&thread.project_id, thread_id)
-                .await
-            {
-                Ok(Some(busy)) => return Err(AgentError::local_workspace_busy(&busy)),
-                Ok(None) => {}
-                Err(err) => return Err(AgentError::Core(err)),
-            }
-        }
 
         let mut thread = thread;
         let mut handed_off_from: Option<(String, Option<String>)> = None;
@@ -961,6 +962,13 @@ impl AgentManager {
                 cwd.display()
             )));
         }
+        // Other threads may work in this folder at the same time. Held until the turn is
+        // running and its session launched, so a checkpoint restore into the folder neither
+        // overlaps this start nor misses it when checking for running threads.
+        let _turn_start = self
+            .workspace_reservations
+            .reserve(&cwd, ReservationKind::TurnStart)
+            .await;
 
         let resolved_attachments = match self.resolve_attachments(thread_id, attachments).await {
             Ok(list) => list,

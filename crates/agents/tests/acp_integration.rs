@@ -1062,7 +1062,7 @@ async fn acp_binds_uploaded_attachment_and_sends_image_content_block() {
 }
 
 #[tokio::test]
-async fn local_mode_rejects_concurrent_turns_on_same_project_while_worktree_succeeds() {
+async fn local_and_worktree_threads_run_concurrently_in_one_project() {
     let (_data_dir, proj_dir, store, manager) = setup_manager().await;
     let wt_dir = ok_or_panic(tempfile::tempdir(), "wt tempdir");
     let fake_bin = ok_or_panic(fake_acp_agent_bin_path(), "fake-acp-agent");
@@ -1177,25 +1177,29 @@ async fn local_mode_rejects_concurrent_turns_on_same_project_while_worktree_succ
         "start local_a slow turn",
     );
 
-    // Wait briefly until local_a is actively running.
-    let second_local = manager
-        .send_turn(
-            &local_b.id,
-            "hello".to_string(),
-            Vec::new(),
-            None,
-            Vec::new(),
-            None,
-            None,
-            None,
-        )
-        .await;
-    assert!(
-        matches!(second_local, Err(kingscode_agents::AgentError::LocalWorkspaceBusy { ref thread_id, .. }) if thread_id == &local_a.id),
-        "expected LocalWorkspaceBusy referencing local_a, got: {second_local:?}"
+    // A second local thread works in the same project folder while local_a is running.
+    let mut sub_b = ok_or_panic(store.subscribe_thread(&local_b.id, 0).await, "sub local_b");
+    ok_or_panic(
+        manager
+            .send_turn(
+                &local_b.id,
+                "hello".to_string(),
+                Vec::new(),
+                None,
+                Vec::new(),
+                None,
+                None,
+                None,
+            )
+            .await,
+        "second local turn",
     );
+    let _ = wait_for_event(&mut sub_b.live_rx, |ev| {
+        matches!(ev, DurableEvent::TurnCompleted { .. })
+    })
+    .await;
 
-    // Worktree-mode thread in the same project can run concurrently!
+    // So does a worktree-mode thread in the same project.
     let mut sub_c = ok_or_panic(
         store.subscribe_thread(&worktree_c.id, 0).await,
         "sub worktree_c",
@@ -2184,12 +2188,7 @@ async fn acp_retries_inline_network_warning_and_recovers() {
     .await;
 
     let replay = ok_or_panic(store.subscribe_thread(&thread_id, 0).await, "replay");
-    let events: Vec<&DurableEvent> = replay
-        .initial
-        .events
-        .iter()
-        .map(|rec| &rec.event)
-        .collect();
+    let events: Vec<&DurableEvent> = replay.initial.events.iter().map(|rec| &rec.event).collect();
     let retry_statuses: Vec<ProviderRetryStatus> = events
         .iter()
         .filter_map(|ev| match ev {
@@ -2199,10 +2198,7 @@ async fn acp_retries_inline_network_warning_and_recovers() {
         .collect();
     assert_eq!(
         retry_statuses,
-        vec![
-            ProviderRetryStatus::Running,
-            ProviderRetryStatus::Completed
-        ],
+        vec![ProviderRetryStatus::Running, ProviderRetryStatus::Completed],
         "expected Running then Completed retry updates: {events:#?}"
     );
     let completed_messages: Vec<&str> = events
@@ -2270,10 +2266,7 @@ async fn acp_retries_transient_prompt_error_and_recovers() {
         .collect();
     assert_eq!(
         retry_statuses,
-        vec![
-            ProviderRetryStatus::Running,
-            ProviderRetryStatus::Completed
-        ]
+        vec![ProviderRetryStatus::Running, ProviderRetryStatus::Completed]
     );
     let completed_messages: Vec<&str> = replay
         .initial
@@ -2592,7 +2585,10 @@ async fn a_message_for_another_agent_hands_the_thread_over() {
     })
     .await;
     if let DurableEvent::MessageCompleted { text, .. } = reply {
-        assert!(text.contains("moved to you from another coding agent"), "{text}");
+        assert!(
+            text.contains("moved to you from another coding agent"),
+            "{text}"
+        );
         assert!(text.contains("pineapple"), "{text}");
     }
     wait_for_event(&mut sub.live_rx, |ev| {

@@ -2021,37 +2021,6 @@ impl CoreStore {
         Ok(ids)
     }
 
-    /// The project's local (non-worktree) thread, other than `exclude_thread_id`, that is
-    /// running or waiting on the user. Only one may work in the project folder at a time.
-    pub async fn find_other_active_local_thread(
-        &self,
-        project_id: &str,
-        exclude_thread_id: &str,
-    ) -> Result<Option<Thread>, CoreError> {
-        let row = match sqlx::query(
-            "SELECT id FROM threads WHERE project_id = ? AND id != ? AND workspace_mode = 'local' \
-             AND status IN ('running', 'waiting_approval') LIMIT 1",
-        )
-        .bind(project_id)
-        .bind(exclude_thread_id)
-        .fetch_optional(self.db.reader())
-        .await
-        {
-            Ok(row) => row,
-            Err(err) => return Err(db_err("find_other_active_local_thread", err)),
-        };
-        match row {
-            Some(r) => match r.try_get::<String, _>("id") {
-                Ok(id) => match self.get_thread(&id).await {
-                    Ok(thread) => Ok(Some(thread)),
-                    Err(err) => Err(err),
-                },
-                Err(err) => Err(db_err("read active local thread id", err)),
-            },
-            None => Ok(None),
-        }
-    }
-
     pub async fn rename_thread(&self, thread_id: &str, title: &str) -> Result<Thread, CoreError> {
         let trimmed = title.trim();
         if trimmed.is_empty() {

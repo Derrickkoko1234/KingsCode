@@ -66,7 +66,7 @@ pub(super) fn specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "thread_launch",
-            description: "Start a new thread in this project with a prompt, optionally on another agent or model. It never has more permissions than this thread. If this thread works in the project folder itself, set worktree to true so the two can run side by side.",
+            description: "Start a new thread in this project with a prompt, optionally on another agent or model. It never has more permissions than this thread. Without worktree it works in the project folder alongside other threads there; set worktree to true to keep its changes apart.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -299,22 +299,6 @@ pub(super) async fn thread_launch(ctx: &ToolContext, args: &Value) -> ToolResult
         };
         if !known {
             return ToolResult::Err(format!("`{agent_id}` is not an enabled agent"));
-        }
-    }
-    // A local thread works in the project folder itself, and only one may run there at a time.
-    if !worktree {
-        match state
-            .store
-            .find_other_active_local_thread(&parent.project_id, "")
-            .await
-        {
-            Ok(Some(_)) => {
-                return ToolResult::Err(
-                    "A thread is already working in the project folder; set `worktree` to true to launch in its own git worktree".to_string(),
-                );
-            }
-            Ok(None) => {}
-            Err(err) => return ToolResult::Err(format!("Could not check the project: {err}")),
         }
     }
     let base_ref = if worktree { base_ref } else { None };

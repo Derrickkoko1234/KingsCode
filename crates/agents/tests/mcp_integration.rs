@@ -3,7 +3,9 @@
 //! only when they advertise HTTP MCP support, and every grant ends with the agent process.
 
 use std::fmt::Debug;
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,7 +13,9 @@ use kingscode_agents::{AgentManager, McpGrant, McpGrantFuture, McpSessionProvide
 use kingscode_core::{CoreDb, CoreStore, ThreadBroadcastItem};
 use kingscode_env::EnvResolver;
 use kingscode_protocol::{AppSettings, DurableEvent, ProjectAddParams, ThreadCreateParams};
-use kingscode_test_fixtures::{fake_acp_agent_bin_path, fake_claude_cli_bin_path};
+use kingscode_test_fixtures::fake_acp_agent_bin_path;
+#[cfg(unix)]
+use kingscode_test_fixtures::fake_claude_cli_bin_path;
 use parking_lot::Mutex;
 use serde_json::Value;
 

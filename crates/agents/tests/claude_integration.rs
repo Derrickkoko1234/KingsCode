@@ -12,12 +12,14 @@ use kingscode_agents::{
 use kingscode_core::queue::NewQueuedMessage;
 use kingscode_core::{CoreDb, CoreStore, ThreadBroadcastItem};
 use kingscode_env::EnvResolver;
+#[cfg(unix)]
+use kingscode_protocol::ProjectUpdateParams;
 use kingscode_protocol::{
     AgentAuthMethodKind, AgentAuthState, AgentConfigValue, AppSettings, ApprovalDecision,
     ApprovalRuleDecision, ApprovalRulesUpsertParams, ApprovalStatus, CheckpointFileSummary,
     DurableEvent, EphemeralDelta, InteractionMode, PendingRequestKind, ProjectAddParams,
-    ProjectUpdateParams, ProviderKind, ProviderRetryStatus, RuntimeMode, ThreadCreateParams,
-    ThreadStatus, TurnStatus, UserInputAction, UserInputStatus,
+    ProviderKind, ProviderRetryStatus, RuntimeMode, ThreadCreateParams, ThreadStatus, TurnStatus,
+    UserInputAction, UserInputStatus,
 };
 use kingscode_test_fixtures::fake_claude_cli_bin_path;
 use parking_lot::Mutex;
@@ -1442,10 +1444,7 @@ async fn claude_retries_transient_network_result_and_recovers() {
         .collect();
     assert_eq!(
         retry_statuses,
-        vec![
-            ProviderRetryStatus::Running,
-            ProviderRetryStatus::Completed
-        ]
+        vec![ProviderRetryStatus::Running, ProviderRetryStatus::Completed]
     );
     let completed: Vec<&str> = events.iter().filter_map(|ev| completed_text(ev)).collect();
     assert_eq!(completed, vec!["Recovered after transient result."]);

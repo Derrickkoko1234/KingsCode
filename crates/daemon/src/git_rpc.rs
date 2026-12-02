@@ -2155,8 +2155,8 @@ mod tests {
 
     #[test]
     fn repository_instructions_stay_inside_the_repository() {
-        let (Ok(repo), Ok(outside)) = (tempfile::tempdir(), tempfile::tempdir()) else {
-            panic!("temp dirs");
+        let Ok(repo) = tempfile::tempdir() else {
+            panic!("temp dir");
         };
         let write = |path: &Path, text: &str| {
             if let Err(err) = std::fs::write(path, text) {
@@ -2176,6 +2176,9 @@ mod tests {
 
         #[cfg(unix)]
         {
+            let Ok(outside) = tempfile::tempdir() else {
+                panic!("temp dir");
+            };
             let secret = outside.path().join("secret.md");
             write(&secret, "secret");
             if let Err(err) = std::fs::remove_file(repo.path().join("CLAUDE.md")) {

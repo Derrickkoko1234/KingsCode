@@ -6,9 +6,11 @@ target/
 apps/desktop/src-tauri/gen/
 apps/desktop/src-tauri/target/
 
-# Node / pnpm / Vite
+# Node / pnpm / Vite / Next.js
 node_modules/
 dist/
+.next/
+out/
 .vite/
 *.tsbuildinfo
 

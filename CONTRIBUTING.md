@@ -40,10 +40,10 @@ If you change types in `crates/protocol`, run `pnpm protocol:generate` and commi
 
 ```
 apps/desktop/   Tauri v2 shell (window, menus, daemon bootstrap)
-apps/web/       React UI (forked from T3 Code) + KingsCode adapter in src/client
+apps/web/       React UI + KingsCode adapter in src/client
 crates/         Rust daemon and libraries: daemon, agents, core (SQLite, event bus),
                 git, pty, env, protocol (wire types), usage, test-fixtures
-packages/       TypeScript workspace packages (forked from T3 Code)
+packages/       TypeScript workspace packages
 docs/           Design notes
 ```
 

@@ -1,6 +1,6 @@
 /**
- * What KingsCode can back today. The UI is forked from T3 Code, whose screens also cover features
- * and hosted services the KingsCode daemon lacks. Each `false` hides that feature's entry points
+ * What KingsCode can back today. The UI's screens also cover features and hosted services the
+ * KingsCode daemon lacks. Each `false` hides that feature's entry points
  * (navigation, settings, menus, shortcuts, routes); set it to `true` once the daemon supports it.
  * docs/feature-restoration.md tracks what each flag hides and what it needs to come back.
  */
@@ -20,7 +20,7 @@ export const KINGSCODE_SUPPORTS: Readonly<
     | "preview"
     | "devices"
     | "welcomeSetup"
-    | "t3Services"
+    | "githubStarPrompt"
     | "voice"
     | "snapShots"
     | "promptSuggestions"
@@ -88,8 +88,8 @@ export const KINGSCODE_SUPPORTS: Readonly<
   devices: false,
   /** KingsCode first-run onboarding (welcome, agent install/sign-in, open project folder). */
   welcomeSetup: true,
-  /** Prompts for T3 Code's own repository and GitHub app. */
-  t3Services: false,
+  /** Asks people who use KingsCode regularly to star its GitHub repository. */
+  githubStarPrompt: false,
   /** Voice transcription and Voice settings. */
   voice: false,
   /** Electron-only SnapShots capture settings. */
@@ -150,7 +150,7 @@ export const KINGSCODE_SUPPORTED_PROVIDER_DRIVERS: ReadonlySet<string> = new Set
   "opencode",
   "antigravity",
   // ACP entrypoints from the ACP registry (`cursor-agent acp`, `grok agent stdio`, `kiro-cli acp`,
-  // `muse acp` with MUSE_EXPERIMENTAL_ACP, `pi-acp`) and T3 Code's fx driver (`fx acp`).
+  // `muse acp` with MUSE_EXPERIMENTAL_ACP, `pi-acp`) and the fx driver (`fx acp`).
   "cursor",
   "grok",
   "kiro",
@@ -160,14 +160,14 @@ export const KINGSCODE_SUPPORTED_PROVIDER_DRIVERS: ReadonlySet<string> = new Set
 ]);
 
 /**
- * Provider settings fields (`<driver>.<field>`) that only T3 Code's server applies. The KingsCode
+ * Provider settings fields (`<driver>.<field>`) that only a Node app server applies. The KingsCode
  * daemon launches agents itself and has no equivalent, so the settings form leaves them out
  * rather than offer a value that would change nothing.
  */
 export const KINGSCODE_UNSUPPORTED_PROVIDER_SETTINGS: ReadonlySet<string> = new Set([
   // Separate auth.json per account on a shared CODEX_HOME.
   "codex.shadowHomePath",
-  // Claude Code's auto-compact window is set by T3 Code's server when it launches Claude.
+  // Claude Code's auto-compact window is set by a Node app server when it launches Claude.
   "claudeAgent.autoCompactWindow",
   // KingsCode runs `opencode acp`, not an OpenCode server.
   "opencode.serverUrl",

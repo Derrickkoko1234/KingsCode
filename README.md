@@ -2,7 +2,7 @@
 
 **A fast, local desktop app for working with AI coding agents.** KingsCode runs agents such as Claude Code, Codex, Antigravity and OpenCode on your own machine through the [Agent Client Protocol (ACP)](https://agentclientprotocol.com), and gives you a focused place to chat with them, review their tool calls, and approve or deny what they do.
 
-It pairs a Rust daemon with a Tauri v2 desktop shell, and its interface is forked from the MIT-licensed [T3 Code](https://github.com/pingdotgg/t3code). See [NOTICE.md](./NOTICE.md) for attribution.
+It pairs a Rust daemon with a Tauri v2 desktop shell.
 
 > **Status: early alpha.** KingsCode is under active development. Expect rough edges, and parts of the interface that are not wired to the daemon yet (see [What works today](#what-works-today)).
 
@@ -32,7 +32,7 @@ Checksums for every file are in `SHA256SUMS.txt` on each release.
 ## What works today
 
 - Projects and threads stored locally in SQLite (with >64 KiB payload spilling & message attachments in an atomic blob store), live streaming replies, archived threads list, and reconnect replay
-- Agents: **Claude Code** (run natively over the `claude` CLI's stream-json protocol, as T3 Code does), and over ACP **Codex** (through `codex-acp`), **Antigravity** (through `agy acp`) and **OpenCode**, plus any local ACP command you add
+- Agents: **Claude Code** (run natively over the `claude` CLI's stream-json protocol), and over ACP **Codex** (through `codex-acp`), **Antigravity** (through `agy acp`) and **OpenCode**, plus any local ACP command you add
 - Real model lists, slash commands (`available_commands_update`), effort and mode options read from each agent, and persisted/applied to your turns
 - Sign-in status and in-app sign-in through each agent's own login command
 - Tool-call timeline (with full and live command output), approve/deny cards, and "always allow" rules
@@ -51,7 +51,7 @@ Checksums for every file are in `SHA256SUMS.txt` on each release.
 - Embedded PTY terminal drawer (`crates/pty` over binary WebSocket frames with credit flow control and scrollback replay)
 - In-app browser preview (native Tauri child webviews per thread with isolated IPC, URL bar, navigation/zoom/DevTools/color scheme/cache clearing, and automatic discovery of local dev servers started by a thread's terminals, project actions, or agents)
 
-Not yet available: pull request review guides and reactions, issue trackers other than GitHub (such as Linear), delegating tasks to other agents, workflows, scheduled tasks, simulator/emulator devices, voice input, and the cloud, mobile, and sharing features inherited from the T3 Code interface.
+Not yet available: pull request review guides and reactions, issue trackers other than GitHub (such as Linear), delegating tasks to other agents, workflows, scheduled tasks, simulator/emulator devices, voice input, and the cloud, mobile, and sharing features.
 
 ## Requirements
 
@@ -111,7 +111,7 @@ Rust code avoids `unwrap`, `expect`, and `?`; Clippy enforces this (see `Cargo.t
 ```
 apps/
   desktop/      Tauri v2 shell (window, native menus, daemon bootstrap)
-  web/          React UI forked from T3 Code, plus the KingsCode adapter in src/client
+  web/          React UI, plus the KingsCode adapter in src/client
 crates/
   daemon/       Local WebSocket/HTTP server with token auth & binary PTY transport
   agents/       ACP agent sessions, probing, and sign-in
@@ -120,7 +120,7 @@ crates/
   pty/          OS-thread portable-pty sessions, 512 KiB scrollback buffer, and PGID teardown
   env/          Login-shell environment and CLI detection
   protocol/     Wire types shared with the UI (exported to packages/protocol)
-packages/       TypeScript workspace packages forked from T3 Code
+packages/       TypeScript workspace packages
 docs/           Design notes
 ```
 

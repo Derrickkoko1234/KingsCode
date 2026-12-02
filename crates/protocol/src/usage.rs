@@ -1,6 +1,6 @@
 //! Usage tracking schemas: token and cost totals scanned from local agent transcripts
 //! (`usage.summary`), model price status (`usage.refresh_rates`), and account usage limits
-//! that agent probes report. Field names and shapes mirror T3 Code's `UsageSummary` contract
+//! that agent probes report. Field names and shapes mirror the web client's `UsageSummary` contract
 //! so the web client passes them through unchanged.
 
 use std::collections::BTreeMap;
@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-/// Bumped by T3 Code for incompatible `UsageSummary` changes; the web client checks it.
+/// Bumped for incompatible `UsageSummary` changes; the web client checks it.
 pub const USAGE_CONTRACT_VERSION: u32 = 6;
 
 /// Agents whose local transcripts KingsCode reads for usage.

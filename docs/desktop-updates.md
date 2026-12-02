@@ -9,7 +9,16 @@ The desktop app has two tracks, **Stable** (`stable`) and **Beta** (`beta`).
 
 - The saved track is stored in `<app config dir>/update-channel.json`
   (`~/Library/Application Support/com.kingscode.app/update-channel.json` on macOS):
-  `{ "channel": "stable" | "beta", "minimumVersion": "x.y.z" | null }`.
+  `{ "channel": "stable" | "beta", "minimumVersion": "x.y.z" | null }`. With no saved file (or an
+  unreadable one), a build follows its own track: a beta build reads the Beta feed.
+- In the desktop app, switching tracks in Settings saves the track and checks its feed. It needs
+  no npm lookup, so it works whether or not any release has been published on that track yet.
+- The app checks the saved track's feed by itself 20 seconds after launch and every 4 hours, so a
+  new release shows as "Update available". These checks never install anything, and a failed one
+  only logs; it never shows an error. A check while a download is in progress or waiting for
+  restart is skipped.
+- A track whose feed holds no release yet (for example Stable before its first release) reports
+  "No Stable release has been published yet" on a manual check.
 - `setUpdateChannel(channel, minimumVersion?)` calls the `set_desktop_update_channel` command. It
   persists the track, drops any pending update from the old feed, and — when `minimumVersion` is
   given (a guarded track switch that reinstalls) — immediately re-checks the new track's feed so

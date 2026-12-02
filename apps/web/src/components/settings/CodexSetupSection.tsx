@@ -15,8 +15,6 @@ import type {
   ProviderInstanceId,
   ServerProvider,
 } from "@t3tools/contracts";
-import { codexAuthHandoffUrl } from "@t3tools/shared/codexAuthHandoff";
-import { providerAuthReturnUrl } from "@t3tools/shared/providerAuthReturnUrl";
 import { isLoopbackHost } from "@t3tools/shared/preview";
 import { CheckIcon, ChevronRightIcon, ExternalLinkIcon } from "lucide-react";
 import {
@@ -686,19 +684,6 @@ function ManagedCodexSetup({
     (reconnectEmail ?? gt("Use your ChatGPT subscription."))
   );
 
-  const handoffUrl =
-    needsManualCallback && url && auth?.flowId && providerAuthReturnUrl(returnUrl.toString())
-      ? codexAuthHandoffUrl(
-          {
-            authorizationUrl: url,
-            returnUrl: returnUrl.toString(),
-            environmentId,
-            instanceId,
-            flowId: auth.flowId,
-          },
-          import.meta.env.DEV,
-        )
-      : null;
   const waitingControl = (
     <Button
       size="sm"
@@ -788,16 +773,6 @@ function ManagedCodexSetup({
               <ExternalLinkIcon className="size-3.5" />
             </Button>
           </div>
-        ) : null}
-        {handoffUrl ? (
-          <details>
-            <summary className="cursor-pointer">
-              <T>Other ways to connect</T>
-            </summary>
-            <Button className="mt-2" size="sm" variant="outline" render={<a href={handoffUrl} />}>
-              <T>Use KingsCode desktop for automatic return</T>
-            </Button>
-          </details>
         ) : null}
       </div>
     ) : null;

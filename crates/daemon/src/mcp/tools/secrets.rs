@@ -2,8 +2,8 @@
 //!
 //! The value never reaches the agent, the event log or SQLite. The user's answer arrives over
 //! the `secret_request.respond` RPC straight into memory, is written to an owner-only (`0600`)
-//! file under the app data dir, and the tool returns that file's path. Like T3 Code's file
-//! delivery, the files stay readable for 24 hours so later turns can reuse them, and are deleted
+//! file under the app data dir, and the tool returns that file's path. The files
+//! stay readable for 24 hours so later turns can reuse them, and are deleted
 //! sooner when the thread is deleted or the daemon stops. Only the card (label,
 //! reason, field names) is stored, as a user-input request marked with `x-kingscode-secret`.
 

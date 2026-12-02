@@ -390,7 +390,7 @@ function installWindowTitleSync(): void {
 
 /**
  * Installs a Tauri v2 `window.desktopBridge` shim before `main.tsx` loads so the
- * forked T3 Code UI activates desktop layout, dialogs, external links, and theming,
+ * web UI activates desktop layout, dialogs, external links, and theming,
  * and retrieves the in-memory `DaemonBootstrap` over Tauri IPC.
  */
 export async function installTauriDesktopBridge(): Promise<void> {

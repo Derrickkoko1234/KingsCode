@@ -10,6 +10,7 @@ import { useState } from "react";
 import { AsyncResult } from "effect/reactivity";
 
 import { APP_VERSION } from "~/branding";
+import { isTauriRuntime } from "~/bridge/tauriNative";
 import { isLocalEnvironmentDisabled } from "~/localEnvironment";
 import { useDesktopUpdateState } from "~/state/desktopUpdate";
 import { useEnvironments } from "~/state/environments";
@@ -39,8 +40,86 @@ import {
 import { Button } from "../ui/button";
 import { stackedThreadToast, toastManager } from "../ui/toast";
 
-/** Moves this app and every connected machine to `channel`. */
-export function UpdateTrackSwitchDialog({
+/** Moves this app (and, outside the desktop app, every connected machine) to `channel`. */
+export function UpdateTrackSwitchDialog(props: {
+  readonly channel: DesktopUpdateChannel;
+  readonly onClose: () => void;
+}) {
+  // The desktop app updates from its GitHub feeds, so it needs no npm lookup to switch tracks.
+  return isTauriRuntime() ? (
+    <DesktopTrackSwitchDialog {...props} />
+  ) : (
+    <NpmTrackSwitchDialog {...props} />
+  );
+}
+
+/** Saves the track, then checks its feed: a newer release on it shows as "Update available". */
+function DesktopTrackSwitchDialog({
+  channel,
+  onClose,
+}: {
+  readonly channel: DesktopUpdateChannel;
+  readonly onClose: () => void;
+}) {
+  const gt = useGT();
+  const m = useMessages();
+  const [saving, setSaving] = useState(false);
+  const label = channelSwitchLabel(channel, m);
+  const ownTrack = desktopUpdateChannelOf(APP_VERSION) === channel;
+
+  const confirm = async () => {
+    const bridge = window.desktopBridge;
+    if (!bridge) return;
+    setSaving(true);
+    try {
+      await bridge.setUpdateChannel(channel);
+    } catch (error) {
+      setSaving(false);
+      onClose();
+      toastManager.add(
+        stackedThreadToast({
+          type: "error",
+          title: gt("Could not switch to {label}", { label }),
+          description:
+            error instanceof Error
+              ? (thrownErrorMessage(error, resolveMessage) ?? error.message)
+              : gt("The update track did not change."),
+        }),
+      );
+      return;
+    }
+    onClose();
+    void bridge.checkForUpdate().catch(() => undefined);
+  };
+
+  return (
+    <AlertDialog open onOpenChange={(open) => !open && !saving && onClose()}>
+      <AlertDialogPopup>
+        <AlertDialogHeader>
+          <AlertDialogTitle>{gt("Switch to {label}?", { label })}</AlertDialogTitle>
+          <AlertDialogDescription>
+            {ownTrack
+              ? gt("KingsCode will follow {label} and offer each new {label} release.", { label })
+              : gt(
+                  "KingsCode will offer the next {label} release newer than {version}. Until one is published, you stay on this build.",
+                  { label, version: APP_VERSION },
+                )}
+          </AlertDialogDescription>
+        </AlertDialogHeader>
+        <AlertDialogFooter>
+          <AlertDialogClose render={<Button variant="outline" disabled={saving} />}>
+            <T>Cancel</T>
+          </AlertDialogClose>
+          <Button disabled={saving} onClick={() => void confirm()}>
+            {saving ? gt("Switching…") : gt("Switch to {label}", { label })}
+          </Button>
+        </AlertDialogFooter>
+      </AlertDialogPopup>
+    </AlertDialog>
+  );
+}
+
+function NpmTrackSwitchDialog({
   channel,
   onClose,
 }: {

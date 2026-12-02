@@ -166,7 +166,7 @@ pub(crate) async fn authorize_cwd(
 }
 
 /// Writes the commit message with the chosen text generation agent when a commit is requested
-/// without one, as T3 Code does. `Ok(None)` when a message was given, no commit was asked for,
+/// without one. `Ok(None)` when a message was given, no commit was asked for,
 /// or there is nothing to commit (the action then reports that itself).
 async fn generate_missing_commit_message(
     state: &Arc<DaemonState>,
@@ -230,7 +230,7 @@ async fn generate_missing_commit_message(
     }
 }
 
-/// Largest `AGENTS.md` or `CLAUDE.md` passed to the model as style examples, as in T3 Code.
+/// Largest `AGENTS.md` or `CLAUDE.md` passed to the model as style examples.
 const MAX_REPOSITORY_INSTRUCTIONS_BYTES: u64 = 20_000;
 
 /// The Source Control writing style for a generated commit message. Repository conventions,

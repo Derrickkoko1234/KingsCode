@@ -1,4 +1,4 @@
-//! Commit messages written by a provider: the prompt T3 Code sends, the reply schema, and
+//! Commit messages written by a provider: the prompt sent, the reply schema, and
 //! reading the `{subject, body}` object a provider returns.
 
 use serde_json::{Value, json};
@@ -13,9 +13,9 @@ const MAX_THREAD_TITLE_CHARS: usize = 60;
 const MAX_THREAD_TITLE_USER_MESSAGE_CHARS: usize = 4_000;
 const MAX_THREAD_TITLE_ASSISTANT_REPLY_CHARS: usize = 4_000;
 
-/// T3 Code's instructions for the Conventional Commits writing style.
+/// Instructions for the Conventional Commits writing style.
 const CONVENTIONAL_COMMITS_INSTRUCTIONS: &str = "Use Conventional Commits when generating commit subjects. Prefer the narrowest accurate type and include a scope only when it is obvious from the diff. Start the description after the colon with a lowercase word, never a proper noun or acronym, because commitlint rejects a capitalized description.";
-/// T3 Code's instructions for the repository conventions writing style (the default).
+/// Instructions for the repository conventions writing style (the default).
 const REPO_CONVENTIONS_INSTRUCTIONS: &str =
     "Follow the repository's established commit message style when examples are available.";
 

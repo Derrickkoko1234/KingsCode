@@ -62,7 +62,7 @@ export interface ThreadPendingApproval {
   readonly ruleCandidate?: { readonly toolKind: string; readonly pattern: string };
   readonly fullAccessOverride?: ProviderApprovalFullAccessOverride;
   readonly appName?: string;
-  /** Set when T3 Code itself asks to run a repository's push hooks; `detail` is the same in one sentence. */
+  /** Set when KingsCode itself asks to run a repository's push hooks; `detail` is the same in one sentence. */
   readonly pushHooks?: ProviderApprovalPushHooks;
   readonly options?: ReadonlyArray<ProviderApprovalOption>;
   readonly responseCapability: "live" | "not_resumable";

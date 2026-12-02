@@ -2563,7 +2563,7 @@ impl CoreStore {
             return Err(db_err("insert turn", err));
         }
 
-        // New work brings a settled or snoozed thread back to Active, as in T3 Code. A user's
+        // New work brings a settled or snoozed thread back to Active. A user's
         // explicit "keep active" choice stays.
         if let Err(err) = sqlx::query(
             "UPDATE threads SET settled_at_ms = NULL, snoozed_until_ms = NULL, snoozed_at_ms = NULL, \

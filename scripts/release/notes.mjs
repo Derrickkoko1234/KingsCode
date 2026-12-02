@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Writes a release's notes in the style of T3 Code's releases: a headline with change and
+// Writes a release's notes: a headline with change and
 // contributor counts, up to seven user-facing highlights, the contributors, and GitHub's generated
 // changelog folded into a <details> block. Also writes the highlights alone, which become the
 // in-app update notes (latest.json).

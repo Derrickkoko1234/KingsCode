@@ -10,6 +10,11 @@ export interface HostedPairingRequest {
 
 export type HostedAppChannel = "stable" | "beta";
 
+/** The hosted app copied thread links open in, when this build is configured with one. */
+export function hostedThreadLinkOrigin(): string | undefined {
+  return import.meta.env.VITE_HOSTED_APP_URL?.trim() || undefined;
+}
+
 export function configuredHostedAppUrl(): string {
   return import.meta.env.VITE_HOSTED_APP_URL?.trim() || DEFAULT_HOSTED_APP_URL;
 }

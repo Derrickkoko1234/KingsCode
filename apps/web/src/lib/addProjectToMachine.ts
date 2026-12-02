@@ -16,7 +16,6 @@ import { create } from "zustand";
 
 import { m } from "../i18n/messages";
 import { appAtomRegistry } from "../rpc/atomRegistry";
-import { suggestAppAccessForRemote } from "../components/sourceControlAppAccessToast";
 import { environmentProjectClonesAtom } from "../state/projectClones";
 import { projectEnvironment } from "../state/projects";
 import { sourceControlEnvironment } from "../state/sourceControl";
@@ -162,7 +161,6 @@ export async function addProjectToMachine(input: AddProjectToMachineInput): Prom
       setFileCopy(requestedKey, null);
     }
   }
-  void suggestAppAccessForRemote(input.target.environmentId, input.remoteUrl);
   if (reads.length === 0) return projectId;
 
   void (async () => {

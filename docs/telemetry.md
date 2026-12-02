@@ -1,6 +1,6 @@
 # KingsCode Telemetry & Privacy
 
-KingsCode includes **strictly opt-in**, daemon-owned anonymous product telemetry modeled after Orca and T3 Code. Nothing is sent unless you explicitly choose to opt in during first-run onboarding or in **Settings → About → Privacy & Telemetry**.
+KingsCode includes **strictly opt-in**, daemon-owned anonymous product telemetry. Nothing is sent unless you explicitly choose to opt in during first-run onboarding or in **Settings → About → Privacy & Telemetry**.
 
 ## Summary
 

@@ -381,8 +381,8 @@ impl AgentManager {
     }
 
     /// Asks `agent_id` (with `model`, when it offers it) for the commit message `prompt` requests
-    /// (see [`commit_message_prompt`](crate::text_generation::commit_message_prompt)), the way
-    /// T3 Code's text generation does, and cleans the reply up for `style`. The provider runs
+    /// (see [`commit_message_prompt`](crate::text_generation::commit_message_prompt)), and cleans
+    /// the reply up for `style`. The provider runs
     /// in `cwd` without tools, so it can only answer from what the prompt gives it.
     ///
     /// # Errors

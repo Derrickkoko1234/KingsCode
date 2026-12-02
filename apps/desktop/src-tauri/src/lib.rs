@@ -674,8 +674,44 @@ async fn set_desktop_update_channel(
 }
 
 async fn check_desktop_update(app: tauri::AppHandle) -> DesktopUpdateCheckResult {
+    run_desktop_update_check(app, false).await
+}
+
+/// First automatic check after launch, then one every few hours while the app stays open.
+const BACKGROUND_UPDATE_CHECK_DELAY: std::time::Duration = std::time::Duration::from_secs(20);
+const BACKGROUND_UPDATE_CHECK_INTERVAL: std::time::Duration =
+    std::time::Duration::from_secs(4 * 60 * 60);
+
+/// Checks the saved track's feed on a timer, so a new release shows as "Update available" without
+/// anyone asking. It only finds and offers updates; installing still waits for the user.
+fn spawn_background_update_checks(app: tauri::AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(BACKGROUND_UPDATE_CHECK_DELAY).await;
+        loop {
+            run_desktop_update_check(app.clone(), true).await;
+            tokio::time::sleep(BACKGROUND_UPDATE_CHECK_INTERVAL).await;
+        }
+    });
+}
+
+/// A `quiet` check is an automatic one: it leaves a download in progress or waiting for restart
+/// alone, shows no "checking" state, and on failure keeps the previous state and only logs, so a
+/// flaky network never surfaces as an error nobody asked about.
+async fn run_desktop_update_check(app: tauri::AppHandle, quiet: bool) -> DesktopUpdateCheckResult {
     let updater_state = app.state::<DesktopUpdaterState>();
     let _guard = updater_state.operation_lock.lock().await;
+
+    if quiet {
+        let current = updater_state.state.lock().clone();
+        if !updater_state.configured
+            || matches!(current.status, "checking" | "downloading" | "downloaded")
+        {
+            return DesktopUpdateCheckResult {
+                checked: false,
+                state: current,
+            };
+        }
+    }
 
     if !updater_state.configured {
         let snapshot = {
@@ -689,18 +725,27 @@ async fn check_desktop_update(app: tauri::AppHandle) -> DesktopUpdateCheckResult
         };
     }
 
-    let checking_snapshot = {
-        let mut guard = updater_state.state.lock();
-        guard.status = "checking";
-        guard.message = None;
-        guard.error_context = None;
-        guard.can_retry = false;
-        guard.clone()
-    };
-    emit_update_state(&app, &checking_snapshot);
+    if !quiet {
+        let checking_snapshot = {
+            let mut guard = updater_state.state.lock();
+            guard.status = "checking";
+            guard.message = None;
+            guard.error_context = None;
+            guard.can_retry = false;
+            guard.clone()
+        };
+        emit_update_state(&app, &checking_snapshot);
+    }
 
     let updater = match build_channel_updater(&app, &updater_state) {
         Ok(instance) => instance,
+        Err((message, _)) if quiet => {
+            tracing::info!(%message, "Automatic update check skipped");
+            return DesktopUpdateCheckResult {
+                checked: false,
+                state: updater_state.state.lock().clone(),
+            };
+        }
         Err((message, can_retry)) => {
             let snapshot = {
                 let mut guard = updater_state.state.lock();
@@ -765,11 +810,25 @@ async fn check_desktop_update(app: tauri::AppHandle) -> DesktopUpdateCheckResult
             }
         }
         Err(err) => {
+            let message = match err {
+                // Every feed URL answered without a release, e.g. the track has none yet.
+                tauri_plugin_updater::Error::ReleaseNotFound => {
+                    update_channel::no_release_message(updater_state.settings.lock().channel)
+                }
+                other => other.to_string(),
+            };
+            if quiet {
+                tracing::info!(%message, "Automatic update check failed");
+                return DesktopUpdateCheckResult {
+                    checked: false,
+                    state: updater_state.state.lock().clone(),
+                };
+            }
             let snapshot = {
                 let mut guard = updater_state.state.lock();
                 guard.status = "error";
                 guard.checked_at = Some(now_iso8601_utc());
-                guard.message = Some(err.to_string());
+                guard.message = Some(message);
                 guard.error_context = Some("check");
                 guard.can_retry = true;
                 guard.clone()
@@ -1345,7 +1404,8 @@ pub fn run() {
                 Ok(dir) => dir,
                 Err(_) => data_dir_fallback.clone(),
             };
-            let channel_settings = update_channel::load_settings(&update_config_dir);
+            let channel_settings =
+                update_channel::load_settings(&update_config_dir, env!("CARGO_PKG_VERSION"));
             let mut initial_state = initial_update_state(updater_configured);
             initial_state.channel = channel_settings.channel.as_str();
             app.manage(DesktopUpdaterState {
@@ -1356,6 +1416,9 @@ pub fn run() {
                 pending_update: parking_lot::Mutex::new(None),
                 operation_lock: tokio::sync::Mutex::new(()),
             });
+            if updater_configured {
+                spawn_background_update_checks(app.handle().clone());
+            }
 
             app.manage(preview::PreviewManager::default());
             notifications::install(app.handle());

@@ -1052,7 +1052,7 @@ const DRIVER_ACP_AGENTS: ReadonlyArray<{
   readonly isDaemonDefault?: true;
 }> = [
   {
-    // Native Claude Code over the CLI's stream-json protocol, as T3 Code runs Claude.
+    // Native Claude Code over the CLI's stream-json protocol, the way Claude Code is meant to be embedded.
     driver: ProviderDriverKind.make("claudeAgent"),
     defaults: {
       id: "claude-code",
@@ -1138,7 +1138,7 @@ const DRIVER_ACP_AGENTS: ReadonlyArray<{
   },
   {
     // Kiro's default engine is a v2 server; V3 speaks ACP. `--auth-method=cli` keeps tokens in
-    // Kiro (as T3 Code's Kiro driver does). Installed from the registry's `kiro` entry.
+    // Kiro. Installed from the registry's `kiro` entry.
     driver: ProviderDriverKind.make("kiro"),
     defaults: {
       id: "kiro-acp",
@@ -1217,7 +1217,7 @@ export function agentIdForInstanceId(instanceId: string): string {
 /**
  * Whether `instance` is the default slot of an agent the daemon always keeps (Claude, OpenCode,
  * Codex, Antigravity) with nothing changed except, possibly, its on/off state. Settings →
- * Providers treats such a slot as unconfigured, as T3 Code does: turned off, it leaves the list
+ * Providers treats such a slot as unconfigured: turned off, it leaves the list
  * and Add provider can bring it back.
  */
 export function isUntouchedDaemonDefaultInstance(
@@ -1448,7 +1448,7 @@ function envBackedConfigFields(
     case "claudeAgent":
       return [{ key: "homePath", name: "CLAUDE_CONFIG_DIR" }];
     case "antigravity":
-      // Matches T3 Code's Antigravity driver: the key's variable depends on the sign-in method,
+      // The key's variable depends on the sign-in method,
       // and the daemon authenticates with the method before each session (agy picks its
       // credential source from it).
       return [
@@ -3597,7 +3597,7 @@ function buildThreadProjectionWithClipping(
           workspaceRoot: imageWorkspaceRoot,
         })
       : presentToolItem(item, acc);
-  /** KingsCode's own tools first; any other call as T3 Code's ACP runtime presents it. */
+  /** KingsCode's own tools first; any other call as a generic ACP tool call. */
   const presentToolItem = (
     item: OrchestrationV2TurnItem,
     acc: ToolAccumulator,
@@ -7033,7 +7033,7 @@ export function createKingsCodeRpcSessionLayer(
               if (strategy.startFromOrigin !== undefined) {
                 createParams.startFromOrigin = strategy.startFromOrigin;
               }
-              // Unset means recursive, as in T3 Code.
+              // Unset means recursive.
               createParams.worktreeSubmodules =
                 resolveProjectSettings(cachedServerSettings, ProjectId.make(input.projectId))
                   .settings.worktreeSubmodules ?? "recursive";

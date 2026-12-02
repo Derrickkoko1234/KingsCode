@@ -51,7 +51,7 @@ The `*.app.tar.gz`, `*.sig` and `latest.json` files are for the in-app updater.
 
 ## Release notes
 
-`scripts/release/notes.mjs` writes notes in the same shape as T3 Code's releases:
+`scripts/release/notes.mjs` writes notes in this shape:
 
 - a headline: `KingsCode 0.2.0 · 42 changes from 3 contributors`;
 - **Highlights**: up to seven user-facing changes, taken from `release-notes/<version>.md` when it

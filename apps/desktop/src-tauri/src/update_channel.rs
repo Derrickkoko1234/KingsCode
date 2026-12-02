@@ -81,15 +81,20 @@ fn settings_path(dir: &Path) -> PathBuf {
     dir.join(SETTINGS_FILE)
 }
 
-/// Reads the saved settings; a missing or unreadable file means the stable default.
-pub fn load_settings(dir: &Path) -> ChannelSettings {
+/// Reads the saved settings. A missing or unreadable file means the track `build_version` belongs
+/// to, so a beta build follows the Beta feed until someone picks a track.
+pub fn load_settings(dir: &Path, build_version: &str) -> ChannelSettings {
+    let unsaved = || ChannelSettings {
+        channel: build_channel_of_version(build_version),
+        minimum_version: None,
+    };
     let raw = match std::fs::read_to_string(settings_path(dir)) {
         Ok(raw) => raw,
-        Err(_) => return ChannelSettings::default(),
+        Err(_) => return unsaved(),
     };
     match serde_json::from_str(&raw) {
         Ok(settings) => settings,
-        Err(_) => ChannelSettings::default(),
+        Err(_) => unsaved(),
     }
 }
 
@@ -185,6 +190,14 @@ pub fn endpoints_for(channel: UpdateChannel, config_endpoints: &[String]) -> Vec
 }
 
 /// Message shown when a track has no feed.
+/// Shown when the track's feed answers but holds no release, e.g. before its first one ships.
+pub fn no_release_message(channel: UpdateChannel) -> String {
+    format!(
+        "No {} release has been published yet. Check again later.",
+        channel.label()
+    )
+}
+
 pub fn missing_endpoint_message(channel: UpdateChannel) -> String {
     format!(
         "No update feed is configured for the {} track. Build KingsCode with {} set, or see docs/desktop-updates.md.",
@@ -218,17 +231,36 @@ mod tests {
         let Ok(dir) = tempfile::tempdir() else {
             return;
         };
-        assert_eq!(load_settings(dir.path()), ChannelSettings::default());
+        assert_eq!(load_settings(dir.path(), "0.1.0"), ChannelSettings::default());
 
         let saved = ChannelSettings {
             channel: UpdateChannel::Beta,
             minimum_version: Some("0.3.0-beta.1".to_string()),
         };
         assert_eq!(save_settings(dir.path(), &saved), Ok(()));
-        assert_eq!(load_settings(dir.path()), saved);
+        assert_eq!(load_settings(dir.path(), "0.1.0"), saved);
 
         assert!(std::fs::write(dir.path().join(SETTINGS_FILE), "{not json").is_ok());
-        assert_eq!(load_settings(dir.path()), ChannelSettings::default());
+        assert_eq!(load_settings(dir.path(), "0.1.0"), ChannelSettings::default());
+    }
+
+    #[test]
+    fn unsaved_track_follows_the_build() {
+        let Ok(dir) = tempfile::tempdir() else {
+            return;
+        };
+        let beta = ChannelSettings {
+            channel: UpdateChannel::Beta,
+            minimum_version: None,
+        };
+        assert_eq!(load_settings(dir.path(), "0.1.0-beta.2"), beta);
+        assert!(std::fs::write(dir.path().join(SETTINGS_FILE), "{not json").is_ok());
+        assert_eq!(load_settings(dir.path(), "0.1.0-beta.2"), beta);
+
+        // A saved track wins over the build's own.
+        let stable = ChannelSettings::default();
+        assert_eq!(save_settings(dir.path(), &stable), Ok(()));
+        assert_eq!(load_settings(dir.path(), "0.1.0-beta.2"), stable);
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! Per-thread folders for "No project" threads. Like T3 Code, every thread started in the
+//! Per-thread folders for "No project" threads. Every thread started in the
 //! scratch project works in its own new folder, `<scratch>/<date>-<first words>-<id>`, so
 //! unrelated chats never share files.
 

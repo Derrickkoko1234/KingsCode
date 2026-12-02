@@ -1,9 +1,9 @@
 /**
  * How a daemon tool call shows in the timeline, from its ACP `kind`, title and raw input.
  *
- * T3 Code's ACP runtime normalizes every call before the UI sees it: the kind picks the item
+ * Every ACP call is normalized before the UI sees it: the kind picks the item
  * type, a command is taken only from a call that runs one, and the label is a short summary.
- * The daemon passes calls through unchanged, so this does the same on the client. Agents name
+ * The daemon passes calls through unchanged, so this does it on the client. Agents name
  * their inputs differently (Claude Code `file_path`, Antigravity `Path` and `CommandLine`), so
  * PascalCase keys are read as their camelCase forms.
  */
@@ -160,7 +160,7 @@ function textField(input: Record<string, unknown> | undefined, keys: readonly st
 }
 
 /**
- * Presents a tool call's `command_execution` item as T3 Code does: a command stays a command
+ * Presents a tool call's `command_execution` item: a command stays a command
  * row showing its command; a file edit becomes a `file_change` row; a read, search, fetch or
  * other tool becomes a `dynamic_tool` row labelled with a short summary, its raw input kept for
  * the expanded view.
@@ -209,7 +209,7 @@ export function presentAcpToolItem(
       fileName: shownPath,
       ...(oldStr === undefined ? {} : { oldStr }),
       ...(newStr === undefined ? {} : { newStr }),
-      // A failed edit's diffStr holds the agent's error, as T3 Code shows it.
+      // A failed edit's diffStr holds the agent's error.
       ...(item.status === "failed" && output?.trim() ? { diffStr: output } : {}),
     };
   }

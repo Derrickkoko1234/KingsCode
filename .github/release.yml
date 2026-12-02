@@ -1,4 +1,4 @@
-# Groups the "Full changelog" section of release notes (GitHub's generated notes) by PR label.
+# Configures GitHub's generated "What's Changed" list for the "Full changelog" section.
 changelog:
   exclude:
     labels:
@@ -6,18 +6,3 @@ changelog:
     authors:
       - dependabot
       - renovate
-  categories:
-    - title: New features
-      labels:
-        - feature
-        - enhancement
-    - title: Bug fixes
-      labels:
-        - bug
-        - fix
-    - title: Performance
-      labels:
-        - performance
-    - title: Other changes
-      labels:
-        - "*"

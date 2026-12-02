@@ -258,3 +258,82 @@ export function parseAiHighlightsResponse(rawContent, maxHighlights = 7) {
     .slice(0, maxHighlights);
   return highlights.length > 0 ? highlights : null;
 }
+
+/**
+ * Formats a single release highlight bullet (`- **Title.** Description.` or `- Description.`).
+ * @param {{ title: string, description: string }} highlight
+ */
+function formatHighlight({ title, description }) {
+  const sentence = description.trim().replace(/\.?$/, ".");
+  return title.trim() ? `- **${title.trim().replace(/\.$/, "")}.** ${sentence}` : `- ${sentence}`;
+}
+
+/**
+ * Builds the markdown body inside `<details><summary>Full changelog</summary>`.
+ * Keeps GitHub's generated PR notes when they include bullet entries; otherwise falls back to a
+ * chronological `## What's Changed` commit list so direct-to-main releases still show changes.
+ *
+ * @param {{
+ *   repo: string,
+ *   tag: string,
+ *   previousTag: string | null,
+ *   generatedNotes: string,
+ *   commits: Array<{ hash: string, subject: string }>,
+ *   commitAuthors?: Map<string, string>,
+ * }} input
+ */
+export function buildFullChangelog({ repo, tag, previousTag, generatedNotes, commits, commitAuthors }) {
+  const trimmed = generatedNotes.trim();
+  if (/^[-*]\s+/m.test(trimmed)) return trimmed;
+  if (commits.length === 0) return trimmed;
+
+  const commitLines = [...commits].reverse().map((commit) => {
+    const login = commitAuthors?.get(commit.hash) ?? "";
+    const authorSuffix = login && !login.endsWith("[bot]") ? ` by @${login}` : "";
+    return `- ${commit.subject}${authorSuffix} in https://github.com/${repo}/commit/${commit.hash}`;
+  });
+  const sections = [`## What's Changed\n\n${commitLines.join("\n")}`];
+  if (trimmed !== "") {
+    sections.push(trimmed);
+  } else if (previousTag) {
+    sections.push(`**Full Changelog**: https://github.com/${repo}/compare/${previousTag}...${tag}`);
+  }
+  return sections.join("\n\n");
+}
+
+/**
+ * Formats the GitHub release body and the standalone highlights markdown (used for in-app updates).
+ *
+ * @param {{
+ *   tag: string,
+ *   commitsCount: number,
+ *   contributorsCount: number,
+ *   highlights: Array<{ title: string, description: string }>,
+ *   fullChangelog: string,
+ * }} input
+ * @returns {{ body: string, highlightsText: string }}
+ */
+export function formatReleaseNotes({ tag, commitsCount, contributorsCount, highlights, fullChangelog }) {
+  const plural = (count, word) => `${count} ${word}${count === 1 ? "" : "s"}`;
+  const highlightLines = highlights.map(formatHighlight);
+  const remaining = Math.max(0, commitsCount - highlightLines.length);
+
+  const sections = [
+    `**${tag}** · ${plural(commitsCount, "change")}` +
+      (contributorsCount > 0 ? ` from ${plural(contributorsCount, "contributor")}` : ""),
+  ];
+  if (highlightLines.length > 0) {
+    sections.push(highlightLines.join("\n"));
+  }
+  if (remaining > 0) {
+    sections.push(`### Plus ${plural(remaining, "more change")}.`);
+  }
+  if (fullChangelog.trim() !== "") {
+    sections.push(`<details>\n<summary>Full changelog</summary>\n\n${fullChangelog.trim()}\n\n</details>`);
+  }
+
+  return {
+    body: `${sections.join("\n\n")}\n`,
+    highlightsText: highlightLines.length > 0 ? `${highlightLines.join("\n")}\n` : "",
+  };
+}

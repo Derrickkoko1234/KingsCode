@@ -53,15 +53,15 @@ The `*.app.tar.gz`, `*.sig` and `latest.json` files are for the in-app updater.
 
 `scripts/release/notes.mjs` writes notes in this shape:
 
-- a headline: `KingsCode 0.2.0 · 42 changes from 3 contributors`;
-- **Highlights**: up to seven user-facing changes, taken from `release-notes/<version>.md` when it
-  exists (its `- ` bullet lines; write it before running the workflow, e.g. by asking Claude in a
-  local session to draft it from the commits). Otherwise DeepSeek writes them when the
-  `DEEPSEEK_API_KEY` secret is set, else the newest commit subjects are used, so a release never
-  waits on it;
-- **Contributors** (GitHub accounts of the commit authors);
-- GitHub's generated changelog (merged PRs grouped by label, per `.github/release.yml`, plus new
-  contributors and the compare link) folded into a "Full changelog" section.
+- a headline: `v0.2.0 · 42 changes from 3 contributors`;
+- up to seven crisp, single-line highlights, taken from `release-notes/<version>.md` when it exists
+  (its `- ` bullet lines; write it before running the workflow, e.g. by asking Claude in a local
+  session to draft it from the commits). Otherwise DeepSeek writes them when the `DEEPSEEK_API_KEY`
+  secret is set, else the newest commit subjects are used, so a release never waits on it;
+- a `Plus N more changes.` line when the release contains additional commits beyond the highlights;
+- a collapsible **Full changelog** containing GitHub's flat `What's Changed` list (falling back to
+  commits in the tag range when changes were pushed directly to `main`) and the compare link.
+  GitHub renders the contributor avatar strip natively at the bottom.
 
 The highlights alone are also what the app shows in its update popover. You can edit the notes on
 the release page after publishing.

@@ -100,7 +100,13 @@ jobs:
           if [ "$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null)" = "true" ]; then
             gh release delete "$TAG" --yes
           fi
-          flags=(--draft --target "$SHA" --title "KingsCode $VERSION" --notes-file "$RUNNER_TEMP/notes.md")
+          short_sha="${SHA:0:12}"
+          if [ "$PRERELEASE" = "true" ]; then
+            title="KingsCode Beta $VERSION ($short_sha)"
+          else
+            title="KingsCode $VERSION ($short_sha)"
+          fi
+          flags=(--draft --target "$SHA" --title "$title" --notes-file "$RUNNER_TEMP/notes.md")
           if [ "$PRERELEASE" = "true" ]; then flags+=(--prerelease); fi
           gh release create "$TAG" "${flags[@]}"
 

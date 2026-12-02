@@ -3,8 +3,10 @@ import { describe, it } from "node:test";
 
 import {
   assetFileName,
+  buildFullChangelog,
   buildUpdaterManifest,
   formatChecksums,
+  formatReleaseNotes,
   parseAiHighlightsResponse,
   parseVersion,
   planRelease,
@@ -201,5 +203,113 @@ describe("parseAiHighlightsResponse", () => {
       highlights: [{ title: "Only title" }, { description: "  " }, "string-item"],
     });
     assert.equal(parseAiHighlightsResponse(empty), null);
+  });
+});
+
+describe("buildFullChangelog", () => {
+  it("preserves GitHub's generated PR list unchanged when it already has bullets", () => {
+    const generated = "## What's Changed\n* fix: thing by @alice in https://github.com/o/r/pull/1\n";
+    assert.equal(
+      buildFullChangelog({
+        repo: "o/r",
+        tag: "v0.2.0",
+        previousTag: "v0.1.0",
+        generatedNotes: generated,
+        commits: [{ hash: "abc123", subject: "direct commit" }],
+      }),
+      generated.trim(),
+    );
+  });
+
+  it("falls back to a chronological commit list when GitHub generated only a compare link", () => {
+    const compareOnly = "**Full Changelog**: https://github.com/o/r/compare/v0.1.0...v0.2.0";
+    const result = buildFullChangelog({
+      repo: "o/r",
+      tag: "v0.2.0",
+      previousTag: "v0.1.0",
+      generatedNotes: compareOnly,
+      commits: [
+        { hash: "2222", subject: "fix: second commit" },
+        { hash: "1111", subject: "feat: first commit" },
+      ],
+      commitAuthors: new Map([
+        ["1111", "alice"],
+        ["2222", "dependabot[bot]"],
+      ]),
+    });
+    assert.equal(
+      result,
+      [
+        "## What's Changed",
+        "",
+        "- feat: first commit by @alice in https://github.com/o/r/commit/1111",
+        "- fix: second commit in https://github.com/o/r/commit/2222",
+        "",
+        compareOnly,
+      ].join("\n"),
+    );
+  });
+
+  it("synthesizes a Full Changelog link when generatedNotes is empty and previousTag exists", () => {
+    const result = buildFullChangelog({
+      repo: "o/r",
+      tag: "v0.2.0",
+      previousTag: "v0.1.0",
+      generatedNotes: "",
+      commits: [{ hash: "1111", subject: "fix: patch" }],
+    });
+    assert.match(result, /\*\*Full Changelog\*\*: https:\/\/github\.com\/o\/r\/compare\/v0\.1\.0\.\.\.v0\.2\.0$/);
+  });
+});
+
+describe("formatReleaseNotes", () => {
+  it("formats compact T3-style notes without extra headings or duplicate contributors", () => {
+    const { body, highlightsText } = formatReleaseNotes({
+      tag: "v0.1.0-beta.2",
+      commitsCount: 10,
+      contributorsCount: 2,
+      highlights: [
+        { title: "Faster rewinds.", description: "Rewinding no longer waits for checkpoints" },
+        { title: "", description: "Minor polish." },
+      ],
+      fullChangelog: "## What's Changed\n\n- fix: thing",
+    });
+
+    assert.equal(
+      highlightsText,
+      "- **Faster rewinds.** Rewinding no longer waits for checkpoints.\n- Minor polish.\n",
+    );
+    assert.equal(
+      body,
+      [
+        "**v0.1.0-beta.2** · 10 changes from 2 contributors",
+        "",
+        "- **Faster rewinds.** Rewinding no longer waits for checkpoints.",
+        "- Minor polish.",
+        "",
+        "### Plus 8 more changes.",
+        "",
+        "<details>",
+        "<summary>Full changelog</summary>",
+        "",
+        "## What's Changed",
+        "",
+        "- fix: thing",
+        "",
+        "</details>",
+        "",
+      ].join("\n"),
+    );
+  });
+
+  it("omits the remaining line and details block when empty", () => {
+    const { body } = formatReleaseNotes({
+      tag: "v0.1.0",
+      commitsCount: 1,
+      contributorsCount: 0,
+      highlights: [{ title: "Initial release", description: "First build." }],
+      fullChangelog: "",
+    });
+    assert.equal(body, "**v0.1.0** · 1 change\n\n- **Initial release.** First build.\n");
   });
 });

@@ -994,7 +994,9 @@ fn durable_event_kind(event: &DurableEvent) -> &'static str {
 
 async fn detect_default_branch(root_path: &Path) -> String {
     let root_str = root_path.to_string_lossy().into_owned();
-    let sym = Command::new("git")
+    let mut sym_cmd = Command::new("git");
+    kingscode_git::runner::hide_console_window(&mut sym_cmd);
+    let sym = sym_cmd
         .args([
             "-C",
             &root_str,
@@ -1023,7 +1025,9 @@ async fn detect_default_branch(root_path: &Path) -> String {
         }
     }
 
-    let current = Command::new("git")
+    let mut current_cmd = Command::new("git");
+    kingscode_git::runner::hide_console_window(&mut current_cmd);
+    let current = current_cmd
         .args([
             "-C",
             &root_str,

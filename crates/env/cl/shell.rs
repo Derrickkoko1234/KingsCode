@@ -93,6 +93,31 @@ pub fn extract_sentinel_env(bytes: &[u8]) -> Option<BTreeMap<String, String>> {
     Some(parse_nul_env(slice))
 }
 
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Prevents Windows from opening a visible console window when a GUI-subsystem
+/// process spawns a console executable or `.cmd`/`.bat` shim. No-op elsewhere.
+pub fn hide_console_window(command: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    {
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
+/// Same as [`hide_console_window`] for [`std::process::Command`].
+pub fn hide_std_console_window(
+    command: &mut std::process::Command,
+) -> &mut std::process::Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
 /// Strips transient/hazardous variables and ensures standard user tool directories
 /// exist on `PATH`, with `managed_bin_dir` (agents KingsCode installed) last so the
 /// user's own installs win.

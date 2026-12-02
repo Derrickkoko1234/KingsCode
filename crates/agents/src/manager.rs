@@ -2040,13 +2040,7 @@ async fn kill_thread_agent_processes(store: &CoreStore, thread_id: &str) -> usiz
         }
         #[cfg(windows)]
         if is_same_process {
-            let _ = tokio::process::Command::new("taskkill")
-                .args(["/PID", &pid.to_string(), "/T", "/F"])
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-                .await;
+            crate::process::kill_windows_process_tree(pid).await;
             killed += 1;
         }
         #[cfg(not(any(unix, windows)))]

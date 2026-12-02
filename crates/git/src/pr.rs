@@ -218,6 +218,7 @@ pub(crate) async fn run_gh(
     timeout: Duration,
 ) -> Result<GhOutput, GitError> {
     let mut cmd = Command::new("gh");
+    crate::runner::hide_console_window(&mut cmd);
     cmd.args(args)
         .current_dir(cwd)
         .env_clear()
@@ -270,7 +271,11 @@ pub(crate) async fn run_gh(
                     nix::sys::signal::Signal::SIGKILL,
                 );
             }
-            #[cfg(not(unix))]
+            #[cfg(windows)]
+            if let Some(pid) = pid {
+                crate::runner::kill_windows_process_tree(pid).await;
+            }
+            #[cfg(not(any(unix, windows)))]
             let _ = pid;
             Err(GitError::Timeout(format!(
                 "gh {} timed out after {}ms",

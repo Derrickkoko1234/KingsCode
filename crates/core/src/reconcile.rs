@@ -79,13 +79,7 @@ pub async fn reconcile_on_startup(store: &CoreStore) -> Result<ReconcileReport, 
                 }
                 #[cfg(windows)]
                 {
-                    let _ = tokio::process::Command::new("taskkill")
-                        .args(["/PID", &pid_u32.to_string(), "/T", "/F"])
-                        .stdin(std::process::Stdio::null())
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .status()
-                        .await;
+                    kingscode_git::runner::kill_windows_process_tree(pid_u32).await;
                     report.reaped_processes += 1;
                 }
             } else {

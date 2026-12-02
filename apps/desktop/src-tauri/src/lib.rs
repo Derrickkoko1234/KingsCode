@@ -1397,7 +1397,7 @@ pub fn run() {
                 });
             }
 
-            let mut window_builder = WebviewWindowBuilder::new(
+            let window_builder = WebviewWindowBuilder::new(
                 app,
                 "main",
                 WebviewUrl::App(PathBuf::from("index.html")),
@@ -1413,11 +1413,9 @@ pub fn run() {
             .disable_drag_drop_handler();
 
             #[cfg(target_os = "macos")]
-            {
-                window_builder = window_builder
-                    .title_bar_style(TitleBarStyle::Overlay)
-                    .hidden_title(true);
-            }
+            let window_builder = window_builder
+                .title_bar_style(TitleBarStyle::Overlay)
+                .hidden_title(true);
 
             match window_builder.build() {
                 Ok(_window) => Ok(()),

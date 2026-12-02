@@ -301,7 +301,15 @@ fn detect_foreground_subprocess(mutable: &SessionMutable) -> bool {
     let Some(master) = mutable.master.as_ref() else {
         return false;
     };
-    let Some(fg_pgid) = master.process_group_leader() else {
+    // portable_pty reports the foreground process group on unix only; Windows has none.
+    #[cfg(unix)]
+    let foreground_group = master.process_group_leader();
+    #[cfg(not(unix))]
+    let foreground_group: Option<i32> = {
+        let _ = master;
+        None
+    };
+    let Some(fg_pgid) = foreground_group else {
         return false;
     };
     let Some(leader) = mutable.leader_pid else {
@@ -937,10 +945,11 @@ impl PtyManager {
         };
 
         let leader_pid = child.process_id();
-        let pgid = pair
-            .master
-            .process_group_leader()
-            .or_else(|| leader_pid.and_then(|p| i32::try_from(p).ok()));
+        #[cfg(unix)]
+        let master_group = pair.master.process_group_leader();
+        #[cfg(not(unix))]
+        let master_group: Option<i32> = None;
+        let pgid = master_group.or_else(|| leader_pid.and_then(|p| i32::try_from(p).ok()));
 
         let proc_record_id = if let Some(pid) = leader_pid {
             let start_time = lookup_process_start_time(pid);

@@ -5,7 +5,9 @@ use std::time::Duration;
 use kingscode_core::CoreStore;
 use sysinfo::{Pid, ProcessesToUpdate, System};
 use tokio::process::Child;
-use tracing::{debug, warn};
+#[cfg(unix)]
+use tracing::debug;
+use tracing::warn;
 
 /// Captures the OS process start time for `leader_pid` to guard against PID reuse.
 pub fn capture_leader_start_time(leader_pid: u32) -> i64 {

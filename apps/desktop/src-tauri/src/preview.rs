@@ -1153,6 +1153,9 @@ pub fn preview_set_color_scheme(
             return Err(format!("Failed to set preview color scheme: {err}"));
         }
     }
+    // Only macOS applies the scheme natively; elsewhere the lookup just validates the tab.
+    #[cfg(not(target_os = "macos"))]
+    let _ = webview;
     let payload_opt = {
         let mut guard = manager.tabs.lock();
         guard.get_mut(&tab_id).map(|record| {

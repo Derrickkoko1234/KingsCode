@@ -340,11 +340,7 @@ mod tests {
         );
         assert!(urls(UpdateChannel::Beta, None, None).is_empty());
         assert_eq!(
-            urls(
-                UpdateChannel::Beta,
-                None,
-                Some("https://b.example/b.json")
-            ),
+            urls(UpdateChannel::Beta, None, Some("https://b.example/b.json")),
             vec!["https://b.example/b.json"]
         );
     }

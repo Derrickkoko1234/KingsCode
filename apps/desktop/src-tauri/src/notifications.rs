@@ -11,18 +11,22 @@
 use serde::{Deserialize, Serialize};
 
 /// Event emitted to the webview when the user clicks a notification posted by this module.
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub const NOTIFICATION_CLICKED_EVENT: &str = "kingscode://notification-clicked";
 
 /// `userInfo` keys carried by every notification, read back when it is clicked.
 #[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const USER_INFO_TAG: &str = "tag";
 #[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const USER_INFO_THREAD_ID: &str = "threadId";
 #[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const USER_INFO_ENVIRONMENT_ID: &str = "environmentId";
 
-/// Arguments of the `show_thread_notification` command.
+/// Arguments of the `show_thread_notification` command. Only macOS reads every field.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadNotificationInput {
@@ -35,7 +39,7 @@ pub struct ThreadNotificationInput {
 }
 
 /// Payload of [`NOTIFICATION_CLICKED_EVENT`].
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct NotificationClick {
@@ -57,6 +61,7 @@ pub fn notification_identifier(thread_id: &str, environment_id: Option<&str>) ->
 
 /// Rebuilds a click from the `userInfo` strings of a notification; `None` when it has no thread.
 #[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn click_from_user_info(
     thread_id: Option<String>,
     environment_id: Option<String>,

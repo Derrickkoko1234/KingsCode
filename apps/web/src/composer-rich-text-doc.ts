@@ -654,9 +654,6 @@ type ListNormalizationUndo = {
   readonly docs: readonly ProseMirrorNode[];
 };
 
-const listNormalizationKey = new PluginKey<ListNormalizationUndo | null>(
-  "composerListNormalization",
-);
 const LIST_NORMALIZATION_UNDO_META = "composerListNormalizationUndo";
 
 /** A transaction group that is exactly one typed character, however Tiptap or ProseMirror made it. */
@@ -678,7 +675,14 @@ function isTypedCharacter(transactions: readonly Transaction[]): boolean {
  * it runs a rule, so list normalization converts the prefix first and no input rule is left to undo.
  */
 function undoListNormalization(editor: Editor): boolean {
-  const undo = listNormalizationKey.getState(editor.state);
+  // Each plugin instance has its own key (a shared key throws once an editor holds two instances),
+  // so find the undo state through the spec marker instead.
+  let undo: ListNormalizationUndo | null = null;
+  for (const plugin of editor.state.plugins) {
+    if (plugin.spec.isComposerListNormalization !== true) continue;
+    undo = (plugin.getState(editor.state) as ListNormalizationUndo | null | undefined) ?? null;
+    if (undo) break;
+  }
   if (!undo) return false;
   const tr = editor.state.tr;
   for (let index = undo.steps.length - 1; index >= 0; index -= 1) {
@@ -692,9 +696,10 @@ function undoListNormalization(editor: Editor): boolean {
 /** Only changed top-level paragraphs can acquire a literal list prefix outside an input rule. */
 function listNormalizationPlugin(isComposing: () => boolean) {
   let pending = new Set<number>();
-  const key = listNormalizationKey;
+  const key = new PluginKey<ListNormalizationUndo | null>("composerListNormalization");
   return new Plugin({
     key,
+    isComposerListNormalization: true,
     state: {
       init: () => null,
       apply(tr, previous) {

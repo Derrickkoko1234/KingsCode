@@ -427,16 +427,8 @@ async function main() {
       throw new Error("Terminal drawer did not open a running PTY session");
     }
 
-    const box = await canvas.boundingBox();
-    if (!box) {
-      throw new Error("Terminal canvas has no bounding box");
-    }
-    await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
-    await page.keyboard.type("echo KINGSCODE_E2E_OK", { delay: 15 });
-    await page.keyboard.press("Enter");
-
-    let sawMarker = false;
-    for (let attempt = 0; attempt < 40; attempt += 1) {
+    // Reads the PTY scrollback through a short-lived observer.
+    const readScrollback = async () => {
       const obs = await daemonWsRpcFromBrowser(page, ready, "pty.observe", {
         threadId: activePty.threadId,
         terminalId: activePty.terminalId,
@@ -446,12 +438,37 @@ async function main() {
         subscriberId: obs.subscriberId,
         isAttached: false,
       });
-      const decoded = Buffer.from(obs.snapshot.historyBase64, "base64").toString("utf8");
-      if (decoded.includes("KINGSCODE_E2E_OK")) {
-        sawMarker = true;
-        break;
+      return Buffer.from(obs.snapshot.historyBase64, "base64").toString("utf8");
+    };
+
+    // "running" only means the process exists: wait for the shell's first output (its prompt),
+    // since a shell still starting up can drop keystrokes typed before it reads input.
+    for (let attempt = 0; attempt < 60; attempt += 1) {
+      if ((await readScrollback()).trim().length > 0) break;
+      await new Promise((r) => setTimeout(r, 250));
+    }
+
+    const box = await canvas.boundingBox();
+    if (!box) {
+      throw new Error("Terminal canvas has no bounding box");
+    }
+
+    // Retype if a busy CI runner lost the first attempt (focus or keystrokes not landing).
+    let sawMarker = false;
+    for (let typingAttempt = 0; typingAttempt < 3 && !sawMarker; typingAttempt += 1) {
+      await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+      await page.keyboard.type("echo KINGSCODE_E2E_OK", { delay: 15 });
+      await page.keyboard.press("Enter");
+      for (let attempt = 0; attempt < 40; attempt += 1) {
+        if ((await readScrollback()).includes("KINGSCODE_E2E_OK")) {
+          sawMarker = true;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 250));
       }
-      await new Promise((r) => setTimeout(r, 150));
+      if (!sawMarker) {
+        console.log(`[e2e] Terminal marker not seen after typing attempt ${typingAttempt + 1}`);
+      }
     }
     if (!sawMarker) {
       throw new Error(

@@ -6,6 +6,7 @@ import type { RuntimeMode } from "./RuntimeMode";
 import type { ThreadLinks } from "./ThreadLinks";
 import type { ThreadOrganization } from "./ThreadOrganization";
 import type { ThreadStatus } from "./ThreadStatus";
+import type { ThreadSubagentMeta } from "./ThreadSubagentMeta";
 import type { ThreadUsageLimit } from "./ThreadUsageLimit";
 import type { TurnStatus } from "./TurnStatus";
 import type { WorkspaceMode } from "./WorkspaceMode";
@@ -51,4 +52,9 @@ links?: ThreadLinks | null,
  * Set while the thread's latest turn is stopped by an agent usage limit; cleared when a
  * new turn starts. Boxed for the same reason as `organization`.
  */
-usageLimit?: ThreadUsageLimit | null, };
+usageLimit?: ThreadUsageLimit | null, 
+/**
+ * Set when this thread is an app-owned subagent child delegated from another thread.
+ * Boxed to keep `Thread` (and every event that carries one) small.
+ */
+subagent?: ThreadSubagentMeta | null, };

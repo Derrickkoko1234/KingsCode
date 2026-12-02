@@ -6,9 +6,9 @@ KingsCode runs the T3 Code web UI against its own Rust daemon. `apps/web/src/cli
 
 | Status | Meaning | Count |
 | --- | --- | --- |
-| **wired** | The adapter does the work, through the daemon or Tauri. It may cover only part of what T3's server does. | 85 |
+| **wired** | The adapter does the work, through the daemon or Tauri. It may cover only part of what T3's server does. | 87 |
 | **empty** | Returns a schema-correct empty value because "there is nothing" is true. A subscription sends it once and stays open. Two background reports with no result (`server.reportClientActivity`, `pullRequests.invalidate`) are accepted, since KingsCode has nothing to do for them. | 33 |
-| **unavailable** | Fails with "&lt;Feature&gt; isn't available in KingsCode yet." Used for actions, and for reads where an empty answer would be false (a diff, a search, a usage total). | 139 |
+| **unavailable** | Fails with "&lt;Feature&gt; isn't available in KingsCode yet." Used for actions, and for reads where an empty answer would be false (a diff, a search, a usage total). | 137 |
 | **stream-idle** | An event feed with nothing to report: it stays open and never emits. | 4 |
 
 Total: 261 methods (`WS_METHODS` and `ORCHESTRATION_V2_WS_METHODS`).
@@ -44,14 +44,14 @@ This table is per method, so it doesn't show these:
 | `orchestration.searchThread` | query | **wired** | Find in thread |
 | `orchestration.searchThreadStream` | stream | **wired** | Find in thread, progressive results |
 | `orchestration.getArchivedShellSnapshot` | query | **wired** | Archived threads settings page and related-thread menu |
-| `orchestration.getThreadFamily` | query | **unavailable** | Related threads when deleting (only if the server advertises thread families). Fails as "Loading related threads" |
+| `orchestration.getThreadFamily` | query | **wired** | Related threads (persisted forks/subagents plus synthetic provider-native subagent shells) |
 | `orchestration.getThreadTitles` | query | **empty** | Titles for thread links |
 | `orchestration.getThreadLinkMetadata` | query | **unavailable** | Thread link details (only if the server advertises it). Fails as "Loading thread link details" |
 | `orchestration.getWorktreeThreadIds` | query | **wired** | Checking a worktree is unused before deleting it |
 | `orchestration.getOlderSettledThreads` | query | **empty** | Older settled threads in the sidebar |
 | `orchestration.getTurnItem` | query | **wired** | Full content of a shortened timeline entry (`thread.tool_output` when spilled to blob) |
 | `orchestration.getWorkflowScript` | query | **unavailable** | Workflow script viewer. Fails as "Viewing workflow scripts" |
-| `orchestration.getNativeChildWork` | query | **unavailable** | Subagent inspector. Fails as "Viewing subagent activity" |
+| `orchestration.getNativeChildWork` | query | **wired** | Subagent inspector (`thread.native_child_work` reading Antigravity CLI transcripts) |
 | `orchestration.stopWorkflow` | mutation | **unavailable** | Stop a thread's workflow. Fails as "Stopping workflows" |
 | `orchestration.forceStopThread` | mutation | **wired** | Force stop a stuck thread (`turn.force_stop`: SIGKILLs the thread's agent process groups and ends the turn as interrupted) |
 | `orchestration.subscribeCommandOutput` | stream | **wired** | Expanded command row output (live deltas + durable updates + final `running: false` frame) |

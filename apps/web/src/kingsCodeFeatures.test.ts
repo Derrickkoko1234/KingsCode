@@ -153,8 +153,9 @@ describe("KingsCode feature gating", () => {
     );
   });
 
-  it("shows secret request cards from agent tools without the other native agent extras", () => {
+  it("shows secret request cards and subagents without the other native agent extras", () => {
     expect(KINGSCODE_SUPPORTS.agentSecretRequests).toBe(true);
+    expect(KINGSCODE_SUPPORTS.subagents).toBe(true);
     expect(KINGSCODE_SUPPORTS.nativeAgentExtras).toBe(false);
   });
 

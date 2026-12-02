@@ -1130,54 +1130,37 @@ pub(crate) async fn dispatch_rpc(
             };
             serialize_result(result)
         }
-        "thread.create" => {
-            let mut parsed: ThreadCreateParams = match parse_params(params) {
+        "thread.native_child_work" => {
+            let parsed: kingscode_protocol::ThreadNativeChildWorkParams = match parse_params(params)
+            {
                 Ok(p) => p,
                 Err(e) => return Err(e),
             };
-            let settings = match state.store.get_settings().await {
-                Ok(s) => s,
-                Err(err) => return Err(map_core_error(err)),
+            let result = match crate::native_child_work::read_native_child_work(
+                &state.store,
+                &parsed,
+            )
+            .await
+            {
+                Ok(res) => res,
+                Err(message) => {
+                    return Err(RpcError {
+                        code: "internal_error".to_string(),
+                        message,
+                    });
+                }
             };
-            if let Err(e) =
-                crate::scratch::prepare_scratch_folder_for_thread(state, &mut parsed).await
-            {
-                return Err(e);
-            }
-            let submodules = parsed.worktree_submodules;
-            let (proj_opt, wt_tid_opt) =
-                match crate::git_rpc::prepare_worktree_for_thread(state, &mut parsed).await {
-                    Ok(pair) => pair,
-                    Err(e) => return Err(e),
-                };
-            let thread = match state
-                .store
-                .create_thread(parsed, &settings.default_agent_id)
-                .await
-            {
+            serialize_result(result)
+        }
+        "thread.create" => {
+            let parsed: ThreadCreateParams = match parse_params(params) {
+                Ok(p) => p,
+                Err(e) => return Err(e),
+            };
+            let thread = match create_thread_internal(state, parsed, None).await {
                 Ok(t) => t,
-                Err(err) => return Err(map_core_error(err)),
+                Err(e) => return Err(e),
             };
-            if let (Some(project), Some(tid)) = (proj_opt, wt_tid_opt) {
-                crate::git_rpc::maybe_start_worktree_setup(
-                    state,
-                    project,
-                    tid,
-                    thread.worktree_path.clone(),
-                    thread.branch.clone(),
-                    thread.base_ref.clone(),
-                    submodules,
-                );
-            }
-            let _ = state
-                .telemetry
-                .track(crate::telemetry::TelemetryEvent::ThreadCreated {
-                    workspace_mode: crate::telemetry::workspace_mode_str(thread.workspace_mode),
-                    provider_kind: crate::telemetry::provider_kind_str(thread.provider),
-                    agent_id: crate::telemetry::sanitize_agent_id(&thread.provider_agent_id),
-                    is_fork: false,
-                    is_side_chat: thread.side_chat,
-                });
             serialize_result(ThreadCreateResult { thread })
         }
         "thread.merge_back" => {
@@ -3229,6 +3212,57 @@ mod branch_naming_tests {
         assert!(!is_temporary_thread_branch("feat/add-search", "t-1"));
         assert!(!is_temporary_thread_branch("kc/t-1", "t-1"));
     }
+}
+
+/// Creates a thread (preparing scratch folder / managed worktree when requested), optionally
+/// attaching persisted delegated subagent metadata from creation time.
+pub(crate) async fn create_thread_internal(
+    state: &Arc<DaemonState>,
+    mut parsed: ThreadCreateParams,
+    subagent: Option<kingscode_protocol::ThreadSubagentMeta>,
+) -> Result<kingscode_protocol::Thread, RpcError> {
+    let settings = match state.store.get_settings().await {
+        Ok(s) => s,
+        Err(err) => return Err(map_core_error(err)),
+    };
+    if let Err(e) = crate::scratch::prepare_scratch_folder_for_thread(state, &mut parsed).await {
+        return Err(e);
+    }
+    let submodules = parsed.worktree_submodules;
+    let (proj_opt, wt_tid_opt) =
+        match crate::git_rpc::prepare_worktree_for_thread(state, &mut parsed).await {
+            Ok(pair) => pair,
+            Err(e) => return Err(e),
+        };
+    let thread = match state
+        .store
+        .create_thread_with_subagent(parsed, &settings.default_agent_id, subagent)
+        .await
+    {
+        Ok(t) => t,
+        Err(err) => return Err(map_core_error(err)),
+    };
+    if let (Some(project), Some(tid)) = (proj_opt, wt_tid_opt) {
+        crate::git_rpc::maybe_start_worktree_setup(
+            state,
+            project,
+            tid,
+            thread.worktree_path.clone(),
+            thread.branch.clone(),
+            thread.base_ref.clone(),
+            submodules,
+        );
+    }
+    let _ = state
+        .telemetry
+        .track(crate::telemetry::TelemetryEvent::ThreadCreated {
+            workspace_mode: crate::telemetry::workspace_mode_str(thread.workspace_mode),
+            provider_kind: crate::telemetry::provider_kind_str(thread.provider),
+            agent_id: crate::telemetry::sanitize_agent_id(&thread.provider_agent_id),
+            is_fork: false,
+            is_side_chat: thread.side_chat,
+        });
+    Ok(thread)
 }
 
 /// The message `thread.merge_back` sends the target thread: the side chat's conversation, shown

@@ -72,6 +72,8 @@ export const WIRED_RPC_METHODS: ReadonlySet<string> = new Set<string>([
   WS_METHODS.shellOpenInEditor,
   ORCHESTRATION_V2_WS_METHODS.dispatchCommand,
   ORCHESTRATION_V2_WS_METHODS.getThreadProjection,
+  ORCHESTRATION_V2_WS_METHODS.getThreadFamily,
+  ORCHESTRATION_V2_WS_METHODS.getNativeChildWork,
   ORCHESTRATION_V2_WS_METHODS.getTurnDiff,
   ORCHESTRATION_V2_WS_METHODS.getFullThreadDiff,
   ORCHESTRATION_V2_WS_METHODS.getArchivedShellSnapshot,
@@ -254,10 +256,8 @@ export const UNAVAILABLE_RPC_FEATURES: ReadonlyMap<string, string> = new Map<str
   [WS_METHODS.mcpAppsUpdateModelContext, "Sharing MCP app context with the agent"],
 
   // Threads
-  [ORCHESTRATION_V2_WS_METHODS.getThreadFamily, "Loading related threads"],
   [ORCHESTRATION_V2_WS_METHODS.getThreadLinkMetadata, "Loading thread link details"],
   [ORCHESTRATION_V2_WS_METHODS.getWorkflowScript, "Viewing workflow scripts"],
-  [ORCHESTRATION_V2_WS_METHODS.getNativeChildWork, "Viewing subagent activity"],
   [ORCHESTRATION_V2_WS_METHODS.stopWorkflow, "Stopping workflows"],
 
   // Providers

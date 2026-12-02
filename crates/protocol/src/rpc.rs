@@ -410,6 +410,59 @@ pub struct ThreadGetResult {
     pub pending_user_inputs: Option<Vec<PendingUserInput>>,
 }
 
+/// `thread.native_child_work`: reads provider-native subagent transcripts on disk
+/// (such as Antigravity CLI `brain/<conversationId>/.system_generated/logs/transcript.jsonl`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadNativeChildWorkParams {
+    /// Parent thread id to inspect for native subagent calls when `conversation_ids` is empty.
+    pub thread_id: String,
+    /// Optional explicit native conversation ids (for example from `invoke_subagent` output).
+    #[serde(default)]
+    #[ts(optional)]
+    pub conversation_ids: Option<Vec<String>>,
+}
+
+/// One tool call inside a provider-native subagent transcript step.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeChildToolCall {
+    pub name: String,
+    pub input: String,
+}
+
+/// One step from a provider-native subagent transcript.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeChildStep {
+    #[ts(type = "number")]
+    pub index: u32,
+    pub r#type: String,
+    pub status: Option<String>,
+    pub text: Option<String>,
+    pub tool_calls: Vec<NativeChildToolCall>,
+}
+
+/// Parsed transcript summary for one provider-native subagent conversation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeChildWork {
+    pub conversation_id: String,
+    pub role: String,
+    pub prompt: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub model: Option<String>,
+    pub steps: Option<Vec<NativeChildStep>>,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadNativeChildWorkResult {
+    pub children: Vec<NativeChildWork>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadRenameParams {

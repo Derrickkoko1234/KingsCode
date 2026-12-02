@@ -71,6 +71,7 @@ import type {
   InFlightSnapshot,
   JsonValue,
   LocalServersListResult,
+  NativeChildWork,
   Project as DaemonProject,
   ProjectAddResult,
   ProjectEnsureScratchResult as DaemonProjectEnsureScratchResult,
@@ -111,6 +112,8 @@ import type {
   ThreadGetResult,
   ThreadHistoryPageResult,
   ThreadListResult,
+  ThreadNativeChildWorkParams,
+  ThreadNativeChildWorkResult,
   ThreadSearchMessagesParams,
   ThreadSearchMessagesResult,
   ThreadSubscribeResult,
@@ -232,6 +235,8 @@ import {
   type OrchestrationV2Command,
   type OrchestrationV2CommandOutputFrame,
   type OrchestrationV2ConversationMessage,
+  type OrchestrationV2GetNativeChildWorkInput,
+  type OrchestrationV2GetNativeChildWorkResult,
   type OrchestrationV2GetTurnItemInput,
   type OrchestrationV2GetTurnItemResult,
   type OrchestrationV2GetWorktreeThreadIdsInput,
@@ -260,7 +265,9 @@ import {
   type OrchestrationV2ShellSnapshot,
   type OrchestrationV2ShellStreamItem,
   type OrchestrationV2ShellThreadStatus,
+  type OrchestrationV2Subagent,
   type OrchestrationV2SubscribeCommandOutputInput,
+  type OrchestrationV2ThreadFamily,
   type OrchestrationV2ThreadLaunchInput,
   type OrchestrationV2ThreadLaunchResult,
   type OrchestrationV2ThreadHistoryPage,
@@ -427,6 +434,18 @@ import {
   secretRequestItemId,
   type SecretAnswerPayload,
 } from "./kingsCodeAgentTools";
+import {
+  buildAppOwnedSubagentProjection,
+  buildNativeSubagentChildShell,
+  buildProviderNativeSubagentRecord,
+  buildTurnItemsFromNativeChildWork,
+  cleanNativeSubagentResult,
+  extractNativeConversationId,
+  makeNativeSubagentThreadId,
+  parseNativeSubagentThreadId,
+  readNativeSubagentCall,
+  type NativeSubagentCallInfo,
+} from "./kingsCodeSubagents";
 import { createKingsCodePreviewRegistry } from "./kingsCodePreview";
 import { listAvailableEditorsNative } from "../bridge/tauriNative";
 import {
@@ -2393,6 +2412,7 @@ export function mapSystemToServerConfig(
     availableEditors: [...availableEditors],
     threadFind: true,
     threadFindProgressive: true,
+    shellThreadFamilies: true,
     scratchWorkspaceRoot: `${dataDir}/scratch`,
     ...(info.newProjectsRoot ? { newProjectsRoot: info.newProjectsRoot } : {}),
     observability: {
@@ -2548,9 +2568,10 @@ export function mapThreadToShell(
         }
       : null;
 
+  const isDelegatedSubagent = Boolean(thread.subagent);
   return {
-    createdBy: "user",
-    creationSource: "web",
+    createdBy: isDelegatedSubagent ? "agent" : "user",
+    creationSource: isDelegatedSubagent ? "agent" : "web",
     id: threadId,
     projectId: ProjectId.make(thread.projectId),
     title: thread.title.trim() || "New Thread",
@@ -2928,6 +2949,7 @@ export interface BuildThreadProjectionInput {
   readonly inFlight?: InFlightSnapshot;
   readonly liveDeltas?: ReadonlyArray<EphemeralDelta>;
   readonly projectRootPath?: string | null;
+  readonly subagentChildren?: ReadonlyArray<DaemonThread>;
 }
 
 const decodeMessageContextOption = Schema.decodeUnknownOption(OrchestrationMessageContext);
@@ -3010,13 +3032,21 @@ function mapCheckpointFiles(
 }
 
 /**
- * A forked thread's lineage: its source as the parent. The source may since have been deleted,
- * and the daemon does not track deeper ancestry, so the parent also stands in as the root.
+ * A thread's lineage: delegated subagent child (`thread.subagent`) or forked thread
+ * (`forkedFromThreadId`). Kept even if the parent/source has since been deleted.
  */
 function mapThreadForkLineage(
   thread: DaemonThread,
   threadId: ThreadId,
 ): OrchestrationV2AppThread["lineage"] {
+  const subagentParent = thread.subagent?.parentThreadId?.trim();
+  if (subagentParent) {
+    return {
+      parentThreadId: ThreadId.make(subagentParent),
+      relationshipToParent: "subagent",
+      rootThreadId: ThreadId.make(subagentParent),
+    };
+  }
   const parent = thread.forkedFromThreadId?.trim();
   return parent
     ? {
@@ -3254,39 +3284,27 @@ function resolveCloneSource(input: { remoteUrl?: string; repository?: string }):
 }
 
 /**
- * The task a Claude Task/Agent tool call hands its subagent (`rawInput.prompt`, else its
- * `description`), or null for any other tool call. Spilled inputs are not subagent calls, and
- * neither is a `web-fetch` agent call, which is shown as the page fetch it stands in for.
- */
-function readSubagentPrompt(rawInput: JsonValue): string | null {
-  if (rawInput === null || typeof rawInput !== "object" || Array.isArray(rawInput)) return null;
-  if (isWebFetchAgentCall(rawInput)) return null;
-  const subagentType = rawInput["subagent_type"];
-  if (typeof subagentType !== "string" || !subagentType.trim()) return null;
-  const prompt = rawInput["prompt"];
-  const description = rawInput["description"];
-  if (typeof prompt === "string" && prompt.trim()) return prompt;
-  if (typeof description === "string" && description.trim()) return description;
-  return subagentType;
-}
-
-/**
- * Shows Claude subagents as T3 subagent cards: each Task/Agent tool call becomes a `subagent`
- * item (its prompt, the latest step its subagent took while running, and its result), and every
- * call the subagent made points at that card through `parentItemId`. The calls a `web-fetch`
- * agent made are dropped: its own row already shows the fetch.
+ * Shows provider-native subagents (Claude Task/Agent, Antigravity `invoke_subagent`, Codex
+ * `spawn_agent`) as T3 subagent cards and builds matching `OrchestrationV2Subagent` records with
+ * deterministic synthetic child thread IDs so they appear in Lineage and open read-only in the
+ * side panel. Calls a `web-fetch` agent made are dropped: its own row already shows the fetch.
  */
 function presentSubagentWork(
   items: Array<OrchestrationV2TurnItem>,
-  subagentPromptsByCallId: ReadonlyMap<string, string>,
+  nativeSubagentInfoByCallId: ReadonlyMap<string, NativeSubagentCallInfo>,
+  nativeConversationIdByCallId: ReadonlyMap<string, string>,
   parentCallIdByCallId: ReadonlyMap<string, string>,
   webFetchAgentCallIds: ReadonlySet<string>,
   provider: {
+    readonly threadId: ThreadId;
     readonly driver: ProviderDriverKind;
     readonly providerInstanceId: OrchestrationV2AppThread["providerInstanceId"];
   },
-): void {
-  if (subagentPromptsByCallId.size === 0 && parentCallIdByCallId.size === 0) return;
+): OrchestrationV2Subagent[] {
+  const projectedSubagents: OrchestrationV2Subagent[] = [];
+  if (nativeSubagentInfoByCallId.size === 0 && parentCallIdByCallId.size === 0) {
+    return projectedSubagents;
+  }
   const toolItemId = (callId: string) => TurnItemId.make(`item-tool-${callId}`);
   const latestStepByParent = new Map<string, string>();
   const droppedItemIds = new Set<string>();
@@ -3301,24 +3319,31 @@ function presentSubagentWork(
     items[index] = { ...child, parentItemId: toolItemId(parentCallId) };
     if (child.title) latestStepByParent.set(parentCallId, child.title);
   }
-  for (const [callId, prompt] of subagentPromptsByCallId) {
+  for (const [callId, info] of nativeSubagentInfoByCallId) {
     const index = items.findIndex((item) => item.id === toolItemId(callId));
     const call = items[index];
     if (call === undefined || call.type !== "command_execution") continue;
     const latestStep = latestStepByParent.get(callId);
     const isRunning = call.status === "running" || call.status === "waiting";
-    items[index] = {
+    const nativeConversationId =
+      nativeConversationIdByCallId.get(callId) ??
+      extractNativeConversationId(call.output, undefined);
+    const childThreadId = makeNativeSubagentThreadId(provider.threadId, callId);
+    const subagentItem: Extract<OrchestrationV2TurnItem, { readonly type: "subagent" }> = {
       id: call.id,
       threadId: call.threadId,
       runId: call.runId,
       nodeId: call.nodeId,
-      providerThreadId: call.providerThreadId,
+      providerThreadId:
+        nativeConversationId !== null
+          ? ProviderThreadId.make(nativeConversationId)
+          : call.providerThreadId,
       providerTurnId: call.providerTurnId,
       nativeItemRef: call.nativeItemRef,
       parentItemId: call.parentItemId,
       ordinal: call.ordinal,
       status: call.status,
-      title: call.title,
+      title: info.title || call.title,
       startedAt: call.startedAt,
       completedAt: call.completedAt,
       updatedAt: call.updatedAt,
@@ -3327,19 +3352,29 @@ function presentSubagentWork(
       origin: "provider_native",
       driver: provider.driver,
       providerInstanceId: provider.providerInstanceId,
-      childThreadId: null,
-      prompt,
+      childThreadId,
+      prompt: info.prompt,
       ...(isRunning && latestStep !== undefined ? { progress: latestStep } : {}),
-      result: stripClaudeAgentReportMarkup(call.output ?? "") || null,
+      result: cleanNativeSubagentResult(call.output, info.isAntigravity),
     };
+    items[index] = subagentItem;
+    projectedSubagents.push(
+      buildProviderNativeSubagentRecord({
+        item: subagentItem,
+        info,
+        nativeConversationId,
+      }),
+    );
   }
-  if (droppedItemIds.size === 0) return;
-  // Ordinals are renumbered from item positions once every item is in place.
-  let kept = 0;
-  for (const item of items) {
-    if (!droppedItemIds.has(item.id)) items[kept++] = item;
+  if (droppedItemIds.size > 0) {
+    // Ordinals are renumbered from item positions once every item is in place.
+    let kept = 0;
+    for (const item of items) {
+      if (!droppedItemIds.has(item.id)) items[kept++] = item;
+    }
+    items.length = kept;
   }
-  items.length = kept;
+  return projectedSubagents;
 }
 
 function parseCheckpointTurnIndex(checkpointId: string): number | null {
@@ -3417,7 +3452,15 @@ function buildThreadProjectionWithClipping(
   input: BuildThreadProjectionInput,
   clipToolOutputs: boolean,
 ): OrchestrationV2ThreadProjection {
-  const { thread, turns, events, inFlight, liveDeltas = [], projectRootPath } = input;
+  const {
+    thread,
+    turns,
+    events,
+    inFlight,
+    liveDeltas = [],
+    projectRootPath,
+    subagentChildren = [],
+  } = input;
   const threadId = ThreadId.make(thread.id);
   const instanceId = instanceIdForAgentId(thread.providerAgentId || "opencode");
   const modelSelection: ModelSelection = {
@@ -3431,9 +3474,10 @@ function buildThreadProjectionWithClipping(
       ? ProviderThreadId.make(thread.providerSessionId || `session-${thread.id}`)
       : null;
 
+  const isDelegatedSubagent = Boolean(thread.subagent);
   const appThread: OrchestrationV2AppThread = {
-    createdBy: "user",
-    creationSource: "web",
+    createdBy: isDelegatedSubagent ? "agent" : "user",
+    creationSource: isDelegatedSubagent ? "agent" : "web",
     id: threadId,
     projectId: ProjectId.make(thread.projectId),
     title: thread.title.trim() || "New Thread",
@@ -3603,8 +3647,10 @@ function buildThreadProjectionWithClipping(
   };
   const plansById = new Map<string, OrchestrationV2PlanArtifact>();
   const toolAccumulators = new Map<string, ToolAccumulator>();
-  // Claude Task/Agent calls (by call id) and, for calls a subagent made, the Task call that ran it.
-  const subagentPromptsByCallId = new Map<string, string>();
+  // Provider-native subagent calls (Claude Task/Agent, Antigravity invoke_subagent, Codex
+  // spawn_agent) and, for calls a subagent made, the parent call that ran it.
+  const nativeSubagentInfoByCallId = new Map<string, NativeSubagentCallInfo>();
+  const nativeConversationIdByCallId = new Map<string, string>();
   const parentCallIdByCallId = new Map<string, string>();
   // Calls that start Claude Code's `web-fetch` agent, shown as the page fetch they stand in for.
   const webFetchAgentCallIds = new Set<string>();
@@ -3617,7 +3663,7 @@ function buildThreadProjectionWithClipping(
   ): OrchestrationV2TurnItem =>
     item.type === "command_execution" &&
     acc.images.length > 0 &&
-    !subagentPromptsByCallId.has(acc.callId)
+    !nativeSubagentInfoByCallId.has(acc.callId)
       ? toDynamicToolItemWithImages(item, {
           toolKind: acc.toolKind,
           rawInput: acc.rawInput,
@@ -3640,11 +3686,11 @@ function buildThreadProjectionWithClipping(
       );
     }
     const presented = presentKingsCodeToolItem(item, acc.rawInput);
-    // Subagent cards are built from the Task call's command row.
+    // Subagent cards are built from the native subagent call's command row.
     if (
       presented !== item ||
       item.type !== "command_execution" ||
-      subagentPromptsByCallId.has(acc.callId)
+      nativeSubagentInfoByCallId.has(acc.callId)
     ) {
       return presented;
     }
@@ -3843,8 +3889,10 @@ function buildThreadProjectionWithClipping(
           toolKind: evt.tool_kind,
           rawInput: evt.raw_input,
         });
-        const subagentPrompt = readSubagentPrompt(evt.raw_input);
-        if (subagentPrompt !== null) subagentPromptsByCallId.set(evt.call_id, subagentPrompt);
+        const nativeSubagentInfo = readNativeSubagentCall(evt.title, evt.raw_input);
+        if (nativeSubagentInfo !== null) {
+          nativeSubagentInfoByCallId.set(evt.call_id, nativeSubagentInfo);
+        }
         if (isWebFetchAgentCall(evt.raw_input)) webFetchAgentCallIds.add(evt.call_id);
         if (evt.parent_call_id) parentCallIdByCallId.set(evt.call_id, evt.parent_call_id);
         const acc: ToolAccumulator = {
@@ -3908,6 +3956,12 @@ function buildThreadProjectionWithClipping(
         const mappedStatus = mapToolStatus(evt.status, defaultStatus);
         const failed = mappedStatus === "failed";
         const itemId = TurnItemId.make(`item-tool-${evt.call_id}`);
+        if (nativeSubagentInfoByCallId.has(evt.call_id)) {
+          const detectedConvId = extractNativeConversationId(evt.output, evt.raw_output);
+          if (detectedConvId !== null) {
+            nativeConversationIdByCallId.set(evt.call_id, detectedConvId);
+          }
+        }
 
         if (existing) {
           if (evt.kind === "tool_call_updated" && evt.title) {
@@ -4515,16 +4569,58 @@ function buildThreadProjectionWithClipping(
     }
   }
 
-  presentSubagentWork(
+  const projectedSubagents = presentSubagentWork(
     rawItems,
-    subagentPromptsByCallId,
+    nativeSubagentInfoByCallId,
+    nativeConversationIdByCallId,
     parentCallIdByCallId,
     webFetchAgentCallIds,
     {
+      threadId,
       driver: driverForAgentId(thread.providerAgentId),
       providerInstanceId: appThread.providerInstanceId,
     },
   );
+
+  // Project persisted `app_owned` delegated subagent children into both `projection.subagents`
+  // and durable `subagent` timeline items (which `withoutSubagentDelegationRows` pairs with the
+  // `delegate_task` tool row in the same run).
+  if (subagentChildren.length > 0) {
+    const fallbackRunId = runs.at(-1)?.id ?? null;
+    for (const child of subagentChildren) {
+      if (child.subagent?.parentThreadId !== thread.id) continue;
+      const built = buildAppOwnedSubagentProjection({
+        parentThreadId: threadId,
+        fallbackRunId,
+        child,
+        driver: driverForAgentId(child.providerAgentId),
+        providerInstanceId: instanceIdForAgentId(child.providerAgentId || "opencode"),
+        ordinal: rawItems.length,
+        utcFromMs,
+      });
+      if (built === null) continue;
+      projectedSubagents.push(built.subagent);
+      // Place the card right after its `delegate_task` tool call in the timeline when present.
+      const taskIdStr = child.subagent.taskId;
+      let insertAt = -1;
+      for (let i = rawItems.length - 1; i >= 0; i -= 1) {
+        const candidate = rawItems[i];
+        if (
+          candidate?.type === "dynamic_tool" &&
+          typeof candidate.output === "string" &&
+          candidate.output.includes(taskIdStr)
+        ) {
+          insertAt = i + 1;
+          break;
+        }
+      }
+      if (insertAt !== -1) {
+        rawItems.splice(insertAt, 0, built.item);
+      } else {
+        rawItems.push(built.item);
+      }
+    }
+  }
 
   // The daemon records a failed setup on the thread, not a run; the UI offers "Retry" on a
   // failed run that prepared a workspace, which `prepared-run.retry` maps to `thread.retry_setup`.
@@ -4972,7 +5068,7 @@ function buildThreadProjectionWithClipping(
     runs: presentedRuns,
     attempts: [],
     nodes: [],
-    subagents: [],
+    subagents: projectedSubagents,
     providerSessions: kingsCodeProviderSessions(
       thread,
       instanceId,
@@ -4990,6 +5086,258 @@ function buildThreadProjectionWithClipping(
     turnItems: normalizedItems,
     checkpointScopes,
     checkpoints,
+    contextHandoffs: [],
+    contextTransfers: [],
+    visibleTurnItems,
+    updatedAt,
+  };
+}
+
+/**
+ * Builds a read-only `OrchestrationV2ThreadProjection` for a synthetic provider-native subagent
+ * child thread (`native-subagent--<parentThreadId>--call--<callId>`) from its parent projection
+ * and optional Antigravity `NativeChildWork` transcript.
+ */
+export function buildNativeSubagentChildProjection(input: {
+  readonly parentProjection: OrchestrationV2ThreadProjection;
+  readonly callId: string;
+  readonly nativeWork?: NativeChildWork | null;
+}): OrchestrationV2ThreadProjection | null {
+  const { parentProjection, callId, nativeWork } = input;
+  const parentItemId = TurnItemId.make(`item-tool-${callId}`);
+  const subagentItem = parentProjection.turnItems.find(
+    (item): item is Extract<OrchestrationV2TurnItem, { readonly type: "subagent" }> =>
+      item.id === parentItemId && item.type === "subagent",
+  );
+  if (!subagentItem) {
+    return null;
+  }
+  const subagentRecord = parentProjection.subagents.find(
+    (entry) => entry.id === subagentItem.subagentId,
+  );
+  if (!subagentRecord) {
+    return null;
+  }
+
+  const childThreadId = makeNativeSubagentThreadId(parentProjection.thread.id, callId);
+  const childRunId = RunId.make(`run-native-${callId}`);
+  const userMessageId = MessageId.make(`user-native-${callId}`);
+  const startedAt = subagentRecord.startedAt ?? subagentRecord.updatedAt;
+  const updatedAt = subagentRecord.updatedAt;
+  const model =
+    nativeWork?.model?.trim() ||
+    subagentRecord.model?.trim() ||
+    parentProjection.thread.modelSelection.model;
+  const childModelSelection: ModelSelection = {
+    ...parentProjection.thread.modelSelection,
+    model,
+  };
+  const providerThreadId = subagentRecord.providerThreadId;
+  const runStatus: OrchestrationV2Run["status"] =
+    subagentRecord.status === "running" || subagentRecord.status === "pending"
+      ? "running"
+      : subagentRecord.status === "waiting"
+        ? "waiting"
+        : subagentRecord.status === "failed"
+          ? "failed"
+          : subagentRecord.status === "interrupted" || subagentRecord.status === "cancelled"
+            ? "interrupted"
+            : "completed";
+
+  const childAppThread: OrchestrationV2AppThread = {
+    createdBy: "agent",
+    creationSource: "provider",
+    id: childThreadId,
+    projectId: parentProjection.thread.projectId,
+    title: subagentRecord.title?.trim() || "Subagent",
+    providerInstanceId: subagentRecord.providerInstanceId,
+    modelSelection: childModelSelection,
+    runtimeMode: parentProjection.thread.runtimeMode,
+    interactionMode: parentProjection.thread.interactionMode,
+    branch: parentProjection.thread.branch,
+    worktreePath: parentProjection.thread.worktreePath,
+    activeProviderThreadId: providerThreadId,
+    lineage: {
+      parentThreadId: parentProjection.thread.id,
+      relationshipToParent: "subagent",
+      rootThreadId: parentProjection.thread.lineage.rootThreadId,
+    },
+    forkedFrom: null,
+    createdAt: startedAt,
+    updatedAt,
+    archivedAt: null,
+    settledOverride: null,
+    settledAt: null,
+    unsettledAt: null,
+    snoozedUntil: null,
+    snoozedAt: null,
+    pinnedAt: null,
+    pinOrderKey: null,
+    activeOrderKey: null,
+    autoSettleDisabledAt: null,
+    lastVisitedAt: null,
+    deletedAt: null,
+  };
+
+  const messages: OrchestrationV2ConversationMessage[] = [];
+  const rawItems: OrchestrationV2TurnItem[] = [];
+  const promptText = (nativeWork?.prompt?.trim() || subagentRecord.prompt || "").trim();
+  if (promptText.length > 0) {
+    messages.push({
+      createdBy: "agent",
+      creationSource: "provider",
+      id: userMessageId,
+      threadId: childThreadId,
+      runId: childRunId,
+      nodeId: NodeId.make(`node-user-native-${callId}`),
+      role: "user",
+      text: promptText,
+      attachments: [],
+      streaming: false,
+      createdAt: startedAt,
+      updatedAt: startedAt,
+    });
+    rawItems.push({
+      createdBy: "agent",
+      creationSource: "provider",
+      id: TurnItemId.make(`item-user-native-${callId}`),
+      threadId: childThreadId,
+      runId: childRunId,
+      nodeId: NodeId.make(`node-user-native-${callId}`),
+      providerThreadId,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: rawItems.length,
+      status: "completed",
+      title: null,
+      startedAt,
+      completedAt: startedAt,
+      updatedAt: startedAt,
+      type: "user_message",
+      messageId: userMessageId,
+      inputIntent: "turn_start",
+      text: promptText,
+      attachments: [],
+    });
+  }
+
+  // Promote Claude subagent child tool calls (`parentItemId === item-tool-${callId}`).
+  for (const item of parentProjection.turnItems) {
+    if (item.parentItemId !== parentItemId) continue;
+    rawItems.push({
+      ...item,
+      threadId: childThreadId,
+      runId: childRunId,
+      parentItemId: null,
+      ordinal: rawItems.length,
+    });
+  }
+
+  let finalAssistantText: string | null = null;
+  if (nativeWork) {
+    const built = buildTurnItemsFromNativeChildWork({
+      work: nativeWork,
+      childThreadId,
+      runId: childRunId,
+      providerThreadId,
+      startedAt,
+      updatedAt,
+    });
+    for (const item of built.items) {
+      rawItems.push({ ...item, ordinal: rawItems.length });
+    }
+    finalAssistantText = built.finalAssistantText;
+  }
+
+  const answerText = (finalAssistantText ?? subagentRecord.result ?? "").trim();
+  if (answerText.length > 0) {
+    const assistantMessageId = MessageId.make(`assistant-native-${callId}`);
+    const answerTime = subagentRecord.completedAt ?? updatedAt;
+    messages.push({
+      createdBy: "agent",
+      creationSource: "provider",
+      id: assistantMessageId,
+      threadId: childThreadId,
+      runId: childRunId,
+      nodeId: NodeId.make(`node-assistant-native-${callId}`),
+      role: "assistant",
+      text: answerText,
+      attachments: [],
+      streaming: false,
+      createdAt: answerTime,
+      updatedAt: answerTime,
+    });
+    rawItems.push({
+      id: TurnItemId.make(`item-assistant-native-${callId}`),
+      threadId: childThreadId,
+      runId: childRunId,
+      nodeId: NodeId.make(`node-assistant-native-${callId}`),
+      providerThreadId,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: rawItems.length,
+      status: "completed",
+      title: null,
+      startedAt: answerTime,
+      completedAt: answerTime,
+      updatedAt: answerTime,
+      type: "assistant_message",
+      messageId: assistantMessageId,
+      text: answerText,
+      attachments: [],
+      streaming: false,
+    });
+  }
+
+  const normalizedItems: OrchestrationV2TurnItem[] = rawItems.map((item, ordinal) => ({
+    ...item,
+    ordinal,
+  }));
+  const visibleTurnItems: OrchestrationV2ProjectedTurnItem[] = normalizedItems.map(
+    (item, position) => ({
+      position,
+      visibility: "local",
+      sourceThreadId: childThreadId,
+      sourceItemId: item.id,
+      item,
+    }),
+  );
+
+  const childRun: OrchestrationV2Run = {
+    id: childRunId,
+    threadId: childThreadId,
+    ordinal: 1,
+    providerInstanceId: subagentRecord.providerInstanceId,
+    modelSelection: childModelSelection,
+    providerThreadId,
+    userMessageId,
+    rootNodeId: subagentRecord.id,
+    activeAttemptId: null,
+    status: runStatus,
+    requestedAt: startedAt,
+    startedAt,
+    completedAt: subagentRecord.completedAt,
+    checkpointId: null,
+    contextHandoffId: null,
+  };
+
+  return {
+    thread: childAppThread,
+    runs: [childRun],
+    attempts: [],
+    nodes: [],
+    subagents: [],
+    providerSessions: [],
+    providerThreads: [],
+    providerTurns: [],
+    runtimeRequests: [],
+    messages,
+    plans: [],
+    turnItems: normalizedItems,
+    checkpointScopes: [],
+    checkpoints: [],
     contextHandoffs: [],
     contextTransfers: [],
     visibleTurnItems,
@@ -5051,7 +5399,7 @@ export const KINGSCODE_SESSION_CAPABILITIES: OrchestrationV2ProviderSession["cap
     supportsApplyPatchApproval: true,
     approvalsHaveNativeRequestIds: true,
     approvalCallbacksAreLiveOnly: true,
-    approvalsCanOriginateFromSubagents: false,
+    approvalsCanOriginateFromSubagents: true,
   },
   planning: {
     emitsPlanUpdated: true,
@@ -5061,11 +5409,11 @@ export const KINGSCODE_SESSION_CAPABILITIES: OrchestrationV2ProviderSession["cap
     planDeltasHaveItemIds: false,
   },
   subagents: {
-    supportsSubagents: false,
-    exposesSubagentThreadIds: false,
-    emitsSubagentLifecycle: false,
-    canWaitForSubagents: false,
-    canCloseSubagents: false,
+    supportsSubagents: true,
+    exposesSubagentThreadIds: true,
+    emitsSubagentLifecycle: true,
+    canWaitForSubagents: true,
+    canCloseSubagents: true,
     canForkSubagentThread: false,
   },
   context: {
@@ -5947,9 +6295,43 @@ export function createKingsCodeRpcSessionLayer(
             userRenamed: boolean;
           }
         >();
+        const cachedDaemonThreadsById = new Map<string, DaemonThread>();
+        // Parent thread streams watching updates to their persisted `app_owned` subagent children.
+        const childSubagentWatchers = new Map<string, Set<() => void>>();
+        // Synthetic `provider_native` child streams watching snapshots from their parent thread.
+        const nativeChildWatchers = new Map<string, Set<() => void>>();
+
+        const subagentChildrenFor = (parentThreadId: string): DaemonThread[] => {
+          const children: DaemonThread[] = [];
+          for (const candidate of cachedDaemonThreadsById.values()) {
+            if (candidate.subagent?.parentThreadId === parentThreadId) {
+              children.push(candidate);
+            }
+          }
+          children.sort((a, b) => a.createdAtMs - b.createdAtMs);
+          return children;
+        };
+
+        const notifyParentOfChildSubagent = (parentThreadId: string | undefined | null) => {
+          if (!parentThreadId) return;
+          const watchers = childSubagentWatchers.get(parentThreadId);
+          if (!watchers) return;
+          for (const refresh of watchers) {
+            refresh();
+          }
+        };
+
+        const notifyNativeChildrenOfParent = (parentThreadId: string) => {
+          const watchers = nativeChildWatchers.get(parentThreadId);
+          if (!watchers) return;
+          for (const refresh of watchers) {
+            refresh();
+          }
+        };
 
         const recordCachedThread = (
-          thread: Pick<DaemonThread, "id" | "projectId" | "title" | "latestTurnId">,
+          thread: Pick<DaemonThread, "id" | "projectId" | "title" | "latestTurnId"> &
+            Partial<DaemonThread>,
           options?: { readonly hasTurn?: boolean; readonly userRenamed?: boolean },
         ) => {
           const existing = cachedThreadsById.get(thread.id);
@@ -5962,6 +6344,10 @@ export function createKingsCodeRpcSessionLayer(
               thread.latestTurnId !== null,
             userRenamed: options?.userRenamed ?? existing?.userRenamed ?? false,
           });
+          if ("createdAtMs" in thread && typeof thread.createdAtMs === "number") {
+            cachedDaemonThreadsById.set(thread.id, thread as DaemonThread);
+            notifyParentOfChildSubagent(thread.subagent?.parentThreadId);
+          }
         };
 
         const shellThreadListeners = new Set<(thread: DaemonThread) => void>();
@@ -7045,6 +7431,51 @@ export function createKingsCodeRpcSessionLayer(
         const fetchThreadProjection = async (
           threadId: string,
         ): Promise<OrchestrationV2ThreadProjection> => {
+          const parsedNative = parseNativeSubagentThreadId(threadId);
+          if (parsedNative !== null) {
+            const parentState = await loadThreadDataForItem(parsedNative.parentThreadId);
+            if (!parentState) {
+              throw new Error(`Parent thread '${parsedNative.parentThreadId}' was not found.`);
+            }
+            const parentProjection = buildThreadProjection({
+              thread: parentState.thread,
+              turns: parentState.turns,
+              events: parentState.events,
+              inFlight: parentState.inFlight,
+              liveDeltas: parentState.liveDeltas,
+              projectRootPath: cachedProjectsById.get(parentState.thread.projectId)?.rootPath,
+              subagentChildren: subagentChildrenFor(parentState.thread.id),
+            });
+            const subagentItem = parentProjection.turnItems.find(
+              (item) =>
+                item.id === TurnItemId.make(`item-tool-${parsedNative.callId}`) &&
+                item.type === "subagent",
+            );
+            const subagentRecord =
+              subagentItem?.type === "subagent"
+                ? parentProjection.subagents.find((s) => s.id === subagentItem.subagentId)
+                : undefined;
+            let nativeWork: NativeChildWork | null = null;
+            const convId = subagentRecord?.nativeTaskRef?.nativeId ?? null;
+            if (convId !== null) {
+              const workRes = await daemonClient
+                .request<ThreadNativeChildWorkResult>("thread.native_child_work", {
+                  threadId: parsedNative.parentThreadId,
+                  conversationIds: [convId],
+                } satisfies ThreadNativeChildWorkParams)
+                .catch(() => null);
+              nativeWork = workRes?.children[0] ?? null;
+            }
+            const childProjection = buildNativeSubagentChildProjection({
+              parentProjection,
+              callId: parsedNative.callId,
+              nativeWork,
+            });
+            if (!childProjection) {
+              throw new Error(`Subagent '${parsedNative.callId}' was not found.`);
+            }
+            return childProjection;
+          }
           const res = await daemonClient.request<ThreadGetResult>("thread.get", { threadId });
           recordCachedThread(res.thread, { hasTurn: res.turns.length > 0 });
           return buildThreadProjection({
@@ -7059,6 +7490,7 @@ export function createKingsCodeRpcSessionLayer(
                 : {}),
             },
             projectRootPath: cachedProjectsById.get(res.thread.projectId)?.rootPath,
+            subagentChildren: subagentChildrenFor(res.thread.id),
           });
         };
 
@@ -7674,7 +8106,30 @@ export function createKingsCodeRpcSessionLayer(
               } satisfies UserInputRespondParams);
               return { sequence: 0 };
             }
-            case "subagent.stop":
+            case "subagent.stop": {
+              let childThreadId: string | null = null;
+              for (const candidate of cachedDaemonThreadsById.values()) {
+                if (candidate.subagent?.taskId === cmd.subagentId) {
+                  childThreadId = candidate.id;
+                  break;
+                }
+              }
+              if (childThreadId === null) {
+                const liveSub = liveThreadProjections
+                  .get(cmd.threadId)
+                  ?.projection.subagents.find((s) => s.id === cmd.subagentId);
+                if (liveSub?.origin === "app_owned" && liveSub.childThreadId !== null) {
+                  childThreadId = liveSub.childThreadId;
+                }
+              }
+              if (childThreadId === null) {
+                throw new Error(
+                  "Stopping provider-native subagents isn't available in KingsCode yet.",
+                );
+              }
+              await daemonClient.request("turn.interrupt", { threadId: childThreadId });
+              return { sequence: 0 };
+            }
             case "delegated_task.request":
             case "delegated_task.wake-policy":
             case "delegated_task.completion-delivery.acknowledge":
@@ -7811,7 +8266,10 @@ export function createKingsCodeRpcSessionLayer(
                       recordCachedThread(event.thread);
                       offerThreadUpdated(event.thread);
                     } else if (event.kind === "thread_deleted") {
+                      const deletedThread = cachedDaemonThreadsById.get(event.thread_id);
                       cachedThreadsById.delete(event.thread_id);
+                      cachedDaemonThreadsById.delete(event.thread_id);
+                      notifyParentOfChildSubagent(deletedThread?.subagent?.parentThreadId);
                       Queue.offerUnsafe(queue, {
                         kind: "thread.removed",
                         sequence: shellSeq,
@@ -7858,8 +8316,77 @@ export function createKingsCodeRpcSessionLayer(
         const createThreadStream = (
           threadId: string,
           acceptBoundedSnapshot: boolean,
-        ): Stream.Stream<OrchestrationV2ThreadStreamItem, Error> =>
-          Stream.callback<OrchestrationV2ThreadStreamItem, Error>((queue) =>
+        ): Stream.Stream<OrchestrationV2ThreadStreamItem, Error> => {
+          const parsedNative = parseNativeSubagentThreadId(threadId);
+          if (parsedNative !== null) {
+            return Stream.callback<OrchestrationV2ThreadStreamItem, Error>((queue) =>
+              Effect.acquireRelease(
+                Effect.sync(() => {
+                  let closed = false;
+                  let seq = 0;
+                  let pollTimer: ReturnType<typeof setTimeout> | null = null;
+                  const emitNativeProjection = async (markSynchronized: boolean) => {
+                    if (closed) return;
+                    try {
+                      const projection = await fetchThreadProjection(threadId);
+                      if (closed) return;
+                      seq += 1;
+                      Queue.offerUnsafe(queue, {
+                        kind: "snapshot",
+                        snapshotSequence: seq,
+                        projection,
+                      });
+                      if (markSynchronized) {
+                        Queue.offerUnsafe(queue, { kind: "synchronized" });
+                      }
+                      const runStatus = projection.runs[0]?.status;
+                      if (
+                        (runStatus === "running" || runStatus === "waiting") &&
+                        pollTimer === null &&
+                        !closed
+                      ) {
+                        pollTimer = setTimeout(() => {
+                          pollTimer = null;
+                          void emitNativeProjection(false);
+                        }, 2_000);
+                      }
+                    } catch (err) {
+                      if (!closed) {
+                        Queue.failCauseUnsafe(
+                          queue,
+                          Cause.fail(err instanceof Error ? err : new Error(String(err))),
+                        );
+                      }
+                    }
+                  };
+                  const refresh = () => {
+                    void emitNativeProjection(false);
+                  };
+                  let watchers = nativeChildWatchers.get(parsedNative.parentThreadId);
+                  if (!watchers) {
+                    watchers = new Set();
+                    nativeChildWatchers.set(parsedNative.parentThreadId, watchers);
+                  }
+                  watchers.add(refresh);
+                  void emitNativeProjection(true);
+                  return () => {
+                    closed = true;
+                    if (pollTimer !== null) {
+                      clearTimeout(pollTimer);
+                      pollTimer = null;
+                    }
+                    const existing = nativeChildWatchers.get(parsedNative.parentThreadId);
+                    existing?.delete(refresh);
+                    if (existing && existing.size === 0) {
+                      nativeChildWatchers.delete(parsedNative.parentThreadId);
+                    }
+                  };
+                }),
+                (cleanup) => Effect.sync(cleanup),
+              ),
+            );
+          }
+          return Stream.callback<OrchestrationV2ThreadStreamItem, Error>((queue) =>
             Effect.acquireRelease(
               Effect.sync(() => {
                 let currentThread: DaemonThread | null = null;
@@ -7960,6 +8487,7 @@ export function createKingsCodeRpcSessionLayer(
                     inFlight: currentInFlight,
                     liveDeltas: currentLiveDeltas,
                     projectRootPath: cachedProjectsById.get(currentThread.projectId)?.rootPath,
+                    subagentChildren: subagentChildrenFor(currentThread.id),
                   });
                   const snapshotSequence = ++streamSeq;
                   liveThreadProjections.set(threadId, {
@@ -7973,6 +8501,8 @@ export function createKingsCodeRpcSessionLayer(
                   lastBuildFinishedAtMs = performance.now();
                   lastBuildDurationMs = lastBuildFinishedAtMs - buildStartedAtMs;
                   lastProjection = projection;
+                  // Notify any open synthetic provider-native child panes watching this parent.
+                  notifyNativeChildrenOfParent(threadId);
                   Queue.offerUnsafe(queue, {
                     kind: "snapshot",
                     snapshotSequence,
@@ -8039,6 +8569,7 @@ export function createKingsCodeRpcSessionLayer(
                     liveDeltas: currentLiveDeltas,
                     projectRootPath:
                       cachedProjectsById.get(currentThread.projectId)?.rootPath ?? null,
+                    subagentChildren: subagentChildrenFor(currentThread.id),
                   });
                   lastProjection = projection;
                   return {
@@ -8054,6 +8585,19 @@ export function createKingsCodeRpcSessionLayer(
                 const unregisterHistoryLoader = acceptBoundedSnapshot
                   ? registerThreadHistoryLoader(threadId, loadEarlierHistory)
                   : () => undefined;
+
+                // Refresh this parent stream whenever one of its `app_owned` subagent children updates.
+                const onChildSubagentChanged = () => {
+                  if (currentThread) {
+                    scheduleProjectionSnapshot();
+                  }
+                };
+                let watchers = childSubagentWatchers.get(threadId);
+                if (!watchers) {
+                  watchers = new Set();
+                  childSubagentWatchers.set(threadId, watchers);
+                }
+                watchers.add(onChildSubagentChanged);
 
                 const unsubscribeThread = daemonClient.subscribeThread(
                   threadId,
@@ -8266,6 +8810,11 @@ export function createKingsCodeRpcSessionLayer(
                 return () => {
                   cancelScheduledSnapshot();
                   unregisterHistoryLoader();
+                  const existingWatchers = childSubagentWatchers.get(threadId);
+                  existingWatchers?.delete(onChildSubagentChanged);
+                  if (existingWatchers && existingWatchers.size === 0) {
+                    childSubagentWatchers.delete(threadId);
+                  }
                   const remaining = (liveThreadStreamCounts.get(threadId) ?? 1) - 1;
                   if (remaining <= 0) {
                     liveThreadStreamCounts.delete(threadId);
@@ -8281,6 +8830,7 @@ export function createKingsCodeRpcSessionLayer(
               (cleanup) => Effect.sync(cleanup),
             ),
           );
+        };
 
         const loadThreadDataForItem = async (threadId: string): Promise<LiveThreadState | null> => {
           const live = liveThreadStates.get(threadId);
@@ -8347,6 +8897,7 @@ export function createKingsCodeRpcSessionLayer(
               inFlight: state.inFlight,
               liveDeltas: state.liveDeltas,
               projectRootPath: cachedProjectsById.get(state.thread.projectId)?.rootPath,
+              subagentChildren: subagentChildrenFor(state.thread.id),
             },
             false,
           );
@@ -9579,6 +10130,182 @@ export function createKingsCodeRpcSessionLayer(
               const { threadId } = payload as { readonly threadId: string };
               return Effect.tryPromise({
                 try: () => fetchThreadProjection(threadId),
+                catch: (cause) => (cause instanceof Error ? cause : new Error(String(cause))),
+              });
+            }
+            case ORCHESTRATION_V2_WS_METHODS.getNativeChildWork: {
+              const input = payload as OrchestrationV2GetNativeChildWorkInput;
+              return Effect.tryPromise({
+                try: async (): Promise<OrchestrationV2GetNativeChildWorkResult> => {
+                  const parsedNative = parseNativeSubagentThreadId(input.threadId);
+                  let targetThreadId: string = input.threadId;
+                  let conversationIds: string[] | undefined;
+                  if (parsedNative !== null) {
+                    targetThreadId = parsedNative.parentThreadId;
+                    const parentState = await loadThreadDataForItem(parsedNative.parentThreadId);
+                    if (parentState) {
+                      const parentProjection = buildThreadProjection({
+                        thread: parentState.thread,
+                        turns: parentState.turns,
+                        events: parentState.events,
+                        inFlight: parentState.inFlight,
+                        liveDeltas: parentState.liveDeltas,
+                        projectRootPath: cachedProjectsById.get(parentState.thread.projectId)
+                          ?.rootPath,
+                        subagentChildren: subagentChildrenFor(parentState.thread.id),
+                      });
+                      const subItem = parentProjection.turnItems.find(
+                        (item) =>
+                          item.id === TurnItemId.make(`item-tool-${parsedNative.callId}`) &&
+                          item.type === "subagent",
+                      );
+                      const subRecord =
+                        subItem?.type === "subagent"
+                          ? parentProjection.subagents.find((s) => s.id === subItem.subagentId)
+                          : undefined;
+                      const convId = subRecord?.nativeTaskRef?.nativeId ?? null;
+                      if (convId !== null) {
+                        conversationIds = [convId];
+                      }
+                    }
+                  }
+                  const res = await daemonClient.request<ThreadNativeChildWorkResult>(
+                    "thread.native_child_work",
+                    {
+                      threadId: targetThreadId,
+                      ...(conversationIds !== undefined ? { conversationIds } : {}),
+                    } satisfies ThreadNativeChildWorkParams,
+                  );
+                  return {
+                    children: res.children.map((child) => ({
+                      conversationId: child.conversationId,
+                      role: child.role,
+                      prompt: child.prompt,
+                      steps:
+                        child.steps === null
+                          ? null
+                          : child.steps.map((step) => ({
+                              index: step.index,
+                              type: step.type,
+                              status: step.status,
+                              text: step.text,
+                              toolCalls: step.toolCalls.map((call) => ({
+                                name: call.name,
+                                input: call.input,
+                              })),
+                            })),
+                      truncated: child.truncated,
+                    })),
+                  };
+                },
+                catch: (cause) => (cause instanceof Error ? cause : new Error(String(cause))),
+              });
+            }
+            case ORCHESTRATION_V2_WS_METHODS.getThreadFamily: {
+              const { threadId } = payload as { readonly threadId: string };
+              return Effect.tryPromise({
+                try: async (): Promise<OrchestrationV2ThreadFamily> => {
+                  const parsedNative = parseNativeSubagentThreadId(threadId);
+                  if (parsedNative !== null) {
+                    const parentState = await loadThreadDataForItem(parsedNative.parentThreadId);
+                    if (!parentState) {
+                      return { snapshotSequence: 0, threads: [] };
+                    }
+                    const parentShell = mapThreadToShell(
+                      parentState.thread,
+                      parentState.inFlight.pendingApprovals.length,
+                      cachedServerSettings.autoResumeLimitedThreads,
+                    );
+                    const parentProjection = buildThreadProjection({
+                      thread: parentState.thread,
+                      turns: parentState.turns,
+                      events: parentState.events,
+                      inFlight: parentState.inFlight,
+                      liveDeltas: parentState.liveDeltas,
+                      projectRootPath: cachedProjectsById.get(parentState.thread.projectId)
+                        ?.rootPath,
+                      subagentChildren: subagentChildrenFor(parentState.thread.id),
+                    });
+                    const subItem = parentProjection.turnItems.find(
+                      (item) =>
+                        item.id === TurnItemId.make(`item-tool-${parsedNative.callId}`) &&
+                        item.type === "subagent",
+                    );
+                    const subRecord =
+                      subItem?.type === "subagent"
+                        ? parentProjection.subagents.find((s) => s.id === subItem.subagentId)
+                        : undefined;
+                    const shells: OrchestrationV2ThreadShell[] = [parentShell];
+                    if (subRecord) {
+                      shells.push(
+                        buildNativeSubagentChildShell({
+                          parentThread: parentProjection.thread,
+                          subagent: subRecord,
+                          childThreadId: ThreadId.make(threadId),
+                        }),
+                      );
+                    }
+                    return { snapshotSequence: 0, threads: shells };
+                  }
+                  const target =
+                    cachedDaemonThreadsById.get(threadId) ??
+                    (
+                      await daemonClient
+                        .request<ThreadGetResult>("thread.get", { threadId })
+                        .catch(() => null)
+                    )?.thread ??
+                    null;
+                  if (!target) {
+                    return { snapshotSequence: 0, threads: [] };
+                  }
+                  const rootId =
+                    target.subagent?.parentThreadId ??
+                    target.forkedFromThreadId ??
+                    target.id;
+                  const shells: OrchestrationV2ThreadShell[] = [];
+                  const seen = new Set<string>();
+                  const pushShell = (daemonThread: DaemonThread) => {
+                    if (seen.has(daemonThread.id)) return;
+                    seen.add(daemonThread.id);
+                    shells.push(
+                      mapThreadToShell(
+                        daemonThread,
+                        0,
+                        cachedServerSettings.autoResumeLimitedThreads,
+                      ),
+                    );
+                  };
+                  pushShell(target);
+                  for (const candidate of cachedDaemonThreadsById.values()) {
+                    const candidateRoot =
+                      candidate.subagent?.parentThreadId ??
+                      candidate.forkedFromThreadId ??
+                      candidate.id;
+                    if (candidateRoot === rootId || candidate.id === rootId) {
+                      pushShell(candidate);
+                    }
+                  }
+                  const liveParent = liveThreadProjections.get(rootId)?.projection;
+                  if (liveParent) {
+                    for (const subagent of liveParent.subagents) {
+                      if (
+                        subagent.origin === "provider_native" &&
+                        subagent.childThreadId !== null &&
+                        !seen.has(subagent.childThreadId)
+                      ) {
+                        seen.add(subagent.childThreadId);
+                        shells.push(
+                          buildNativeSubagentChildShell({
+                            parentThread: liveParent.thread,
+                            subagent,
+                            childThreadId: subagent.childThreadId,
+                          }),
+                        );
+                      }
+                    }
+                  }
+                  return { snapshotSequence: 0, threads: shells };
+                },
                 catch: (cause) => (cause instanceof Error ? cause : new Error(String(cause))),
               });
             }

@@ -5,6 +5,7 @@
 //! calling session's thread ([`ToolContext::session`]); inputs are validated and size-limited
 //! before anything happens.
 
+mod delegation;
 mod secrets;
 mod threads;
 mod user;
@@ -53,11 +54,16 @@ impl ToolSpec {
 
 /// Every tool, for `tools/list`.
 pub fn list() -> Vec<Value> {
-    [secrets::specs(), user::specs(), threads::specs()]
-        .into_iter()
-        .flatten()
-        .map(|spec| spec.to_json())
-        .collect()
+    [
+        secrets::specs(),
+        user::specs(),
+        threads::specs(),
+        delegation::specs(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|spec| spec.to_json())
+    .collect()
 }
 
 /// Runs the named tool; `None` when there is no such tool.
@@ -70,6 +76,10 @@ pub async fn call(ctx: &ToolContext, name: &str, args: Value) -> Option<ToolResu
         "thread_launch" => threads::thread_launch(ctx, &args).await,
         "thread_send" => threads::thread_send(ctx, &args).await,
         "thread_interrupt" => threads::thread_interrupt(ctx, &args).await,
+        "orchestrator_capabilities" => delegation::orchestrator_capabilities(ctx).await,
+        "delegate_task" => delegation::delegate_task(ctx, &args).await,
+        "task_status" => delegation::task_status(ctx, &args).await,
+        "task_cancel" => delegation::task_cancel(ctx, &args).await,
         _ => return None,
     })
 }

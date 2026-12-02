@@ -260,6 +260,7 @@ mod tests {
             organization: None,
             links: None,
             usage_limit: None,
+            subagent: None,
         }
     }
 

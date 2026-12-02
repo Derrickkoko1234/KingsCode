@@ -1,8 +1,25 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { PickedThemeFile } from "@t3tools/contracts";
+import { EditorId, type PickedThemeFile } from "@t3tools/contracts";
+import * as Schema from "effect/Schema";
+
+const isKnownEditorId = Schema.is(EditorId);
 
 export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+/**
+ * Queries the desktop shell for editors installed on this machine, dropping any unknown IDs.
+ * Resolves to an empty list outside Tauri or if the IPC call fails.
+ */
+export async function listAvailableEditorsNative(): Promise<readonly EditorId[]> {
+  if (!isTauriRuntime()) return [];
+  try {
+    const raw = await invoke<readonly string[]>("list_available_editors");
+    return Array.isArray(raw) ? raw.filter(isKnownEditorId) : [];
+  } catch {
+    return [];
+  }
 }
 
 /**

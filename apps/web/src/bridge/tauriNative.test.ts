@@ -1,6 +1,41 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { createDroppedPathMatcher } from "./tauriNative";
+const invokeMock = vi.hoisted(() => vi.fn());
+vi.mock("@tauri-apps/api/core", () => ({ invoke: invokeMock }));
+
+import { createDroppedPathMatcher, listAvailableEditorsNative } from "./tauriNative";
+
+describe("listAvailableEditorsNative", () => {
+  afterEach(() => {
+    invokeMock.mockReset();
+    vi.unstubAllGlobals();
+  });
+
+  it("returns an empty list outside the Tauri runtime", async () => {
+    vi.stubGlobal("window", {});
+    await expect(listAvailableEditorsNative()).resolves.toEqual([]);
+    expect(invokeMock).not.toHaveBeenCalled();
+  });
+
+  it("returns only valid EditorId entries reported by list_available_editors", async () => {
+    vi.stubGlobal("window", { __TAURI_INTERNALS__: {} });
+    invokeMock.mockResolvedValue(["cursor", "not-a-real-editor", "antigravity", "file-manager"]);
+
+    await expect(listAvailableEditorsNative()).resolves.toEqual([
+      "cursor",
+      "antigravity",
+      "file-manager",
+    ]);
+    expect(invokeMock).toHaveBeenCalledWith("list_available_editors");
+  });
+
+  it("returns an empty list when list_available_editors fails", async () => {
+    vi.stubGlobal("window", { __TAURI_INTERNALS__: {} });
+    invokeMock.mockRejectedValue(new Error("ipc error"));
+
+    await expect(listAvailableEditorsNative()).resolves.toEqual([]);
+  });
+});
 
 describe("createDroppedPathMatcher", () => {
   it("matches dropped files to candidate paths by name", () => {

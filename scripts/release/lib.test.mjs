@@ -5,6 +5,7 @@ import {
   assetFileName,
   buildUpdaterManifest,
   formatChecksums,
+  parseAiHighlightsResponse,
   parseVersion,
   planRelease,
 } from "./lib.mjs";
@@ -153,5 +154,52 @@ describe("asset names and checksums", () => {
       ]),
       "11  a.dmg\n22  b.deb\n",
     );
+  });
+});
+
+describe("parseAiHighlightsResponse", () => {
+  it("normalizes titled and untitled highlights, trims whitespace, and caps at maxHighlights", () => {
+    const raw = JSON.stringify({
+      highlights: [
+        { title: "  Fast startup  ", description: "  Launch time is twice as fast.  " },
+        { description: "Added keyboard shortcuts." },
+        { title: 123, description: "Improved error recovery." },
+      ],
+    });
+    assert.deepEqual(parseAiHighlightsResponse(raw, 2), [
+      { title: "Fast startup", description: "Launch time is twice as fast." },
+      { title: "", description: "Added keyboard shortcuts." },
+    ]);
+  });
+
+  it("returns null for blank, whitespace, or non-string input", () => {
+    for (const raw of ["", "   \n\t ", null, undefined, 42, {}]) {
+      assert.equal(parseAiHighlightsResponse(raw), null);
+    }
+  });
+
+  it("returns null for malformed JSON or missing/non-array highlights", () => {
+    for (const raw of ["{bad json", "[]", "{}", JSON.stringify({ highlights: "nope" }), JSON.stringify({ items: [] })]) {
+      assert.equal(parseAiHighlightsResponse(raw), null);
+    }
+  });
+
+  it("drops entries missing a non-empty description and returns null when none remain", () => {
+    const partial = JSON.stringify({
+      highlights: [
+        null,
+        { title: "No description" },
+        { title: "Blank description", description: "   " },
+        { title: "Valid", description: "Works as expected." },
+      ],
+    });
+    assert.deepEqual(parseAiHighlightsResponse(partial), [
+      { title: "Valid", description: "Works as expected." },
+    ]);
+
+    const empty = JSON.stringify({
+      highlights: [{ title: "Only title" }, { description: "  " }, "string-item"],
+    });
+    assert.equal(parseAiHighlightsResponse(empty), null);
   });
 });

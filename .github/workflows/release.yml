@@ -75,12 +75,9 @@ jobs:
         id: plan
         run: node scripts/release/release.mjs plan --channel "${{ inputs.channel }}" --version "${{ inputs.version }}"
 
-      - name: Install release script dependencies
-        run: npm ci --prefix scripts/release --no-audit --no-fund
-
       - name: Write release notes
         env:
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
         run: |
           node scripts/release/notes.mjs \
             --repo "$GH_REPO" \

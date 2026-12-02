@@ -56,8 +56,8 @@ The `*.app.tar.gz`, `*.sig` and `latest.json` files are for the in-app updater.
 - a headline: `KingsCode 0.2.0 · 42 changes from 3 contributors`;
 - **Highlights**: up to seven user-facing changes, taken from `release-notes/<version>.md` when it
   exists (its `- ` bullet lines; write it before running the workflow, e.g. by asking Claude in a
-  local session to draft it from the commits). Otherwise Claude writes them when the
-  `ANTHROPIC_API_KEY` secret is set, else the newest commit subjects are used, so a release never
+  local session to draft it from the commits). Otherwise DeepSeek writes them when the
+  `DEEPSEEK_API_KEY` secret is set, else the newest commit subjects are used, so a release never
   waits on it;
 - **Contributors** (GitHub accounts of the commit authors);
 - GitHub's generated changelog (merged PRs grouped by label, per `.github/release.yml`, plus new
@@ -81,7 +81,7 @@ them releases still build, with the gaps noted.
 | ---------------------------------------------------------- | ------------------------------------------------------------- |
 | `TAURI_UPDATER_PUBKEY`, `TAURI_SIGNING_PRIVATE_KEY`, `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | no in-app updates: Check for Updates and Update track are hidden |
 | `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY`, `APPLE_ID`, `APPLE_PASSWORD`, `APPLE_TEAM_ID` | macOS builds are ad-hoc signed and not notarized: users must right-click → Open (or clear the quarantine flag) the first time |
-| `ANTHROPIC_API_KEY`                                        | highlights are the newest commit subjects                     |
+| `DEEPSEEK_API_KEY`                                         | highlights are the newest commit subjects                     |
 
 Generate the updater key pair once with
 `pnpm --dir apps/desktop exec tauri signer generate -w ~/.tauri/kingscode.key` and keep the private

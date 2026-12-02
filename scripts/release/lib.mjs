@@ -227,3 +227,34 @@ export function formatChecksums(entries) {
       .join("\n") + "\n"
   );
 }
+
+/**
+ * Parses and normalizes JSON-mode AI release-note highlights (`{"highlights": [...]}`).
+ * @param {unknown} rawContent
+ * @param {number} [maxHighlights=7]
+ * @returns {Array<{ title: string, description: string }> | null}
+ */
+export function parseAiHighlightsResponse(rawContent, maxHighlights = 7) {
+  if (typeof rawContent !== "string" || rawContent.trim() === "") return null;
+  let parsed;
+  try {
+    parsed = JSON.parse(rawContent.trim());
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.highlights)) return null;
+  const highlights = parsed.highlights
+    .filter(
+      (item) =>
+        item &&
+        typeof item === "object" &&
+        typeof item.description === "string" &&
+        item.description.trim() !== "",
+    )
+    .map((item) => ({
+      title: typeof item.title === "string" ? item.title.trim() : "",
+      description: item.description.trim(),
+    }))
+    .slice(0, maxHighlights);
+  return highlights.length > 0 ? highlights : null;
+}

@@ -639,6 +639,15 @@ pub(super) async fn request_secret(ctx: &ToolContext, args: &Value) -> ToolResul
             return ToolResult::Err("KingsCode could not record the request".to_string());
         }
     };
+    // From here the guard closes the card however this call ends. It must exist before the next
+    // await: an agent that hangs up there would otherwise leave the card pending for good.
+    let guard = RequestGuard {
+        state: Arc::clone(state),
+        thread_id: thread_id.to_string(),
+        turn_id: turn_id.clone(),
+        request_id: pending.id.clone(),
+        finished: false,
+    };
     let (reply_tx, reply_rx) = oneshot::channel();
     state.mcp.secrets.register(
         &pending.id,
@@ -649,14 +658,6 @@ pub(super) async fn request_secret(ctx: &ToolContext, args: &Value) -> ToolResul
         },
     );
     mark_waiting_for_user(state, thread_id).await;
-    // From here the guard closes the card however this call ends.
-    let guard = RequestGuard {
-        state: Arc::clone(state),
-        thread_id: thread_id.to_string(),
-        turn_id: turn_id.clone(),
-        request_id: pending.id.clone(),
-        finished: false,
-    };
     if let Err(err) = state
         .store
         .append_durable_event(

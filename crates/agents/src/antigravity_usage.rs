@@ -13,8 +13,8 @@ use kingscode_protocol::{
     AcpAgentConfig, AgentUsageLimits, AgentUsageLimitsUnavailableReason, AgentUsageWindow,
     AgentUsageWindowKind,
 };
+use kingscode_env::shell::resolved_tokio_command;
 use serde_json::Value;
-use tokio::process::Command;
 use tokio::sync::watch;
 use tracing::debug;
 
@@ -46,7 +46,7 @@ pub(crate) async fn antigravity_usage_limits(
     if !is_antigravity(agent) {
         return None;
     }
-    let mut cmd = Command::new(&agent.command);
+    let mut cmd = resolved_tokio_command(&agent.command, env);
     cmd.args(["-p", "/usage", "--output-format", "json"])
         .current_dir(cwd)
         .env_clear()

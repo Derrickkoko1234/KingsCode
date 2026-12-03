@@ -59,7 +59,13 @@ import { formatComposerModelMention } from "@t3tools/client-runtime/composer-mod
 import { isPasteAsTextShortcut } from "@t3tools/client-runtime/text-paste";
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { serializeComposerFileLink } from "@t3tools/shared/composerTrigger";
-import { type FolderDropTarget, folderDropTarget, resolveDroppedFolderPath } from "./folderDrop";
+import {
+  type ComposerFolderSource,
+  type FolderDropTarget,
+  folderDisplayName,
+  folderDropTarget,
+  resolveDroppedFolderPath,
+} from "./folderDrop";
 import { splitTransferredFiles } from "./workspaceFileDrop";
 import { createModelSelection, normalizeModelSlug } from "@t3tools/shared/model";
 import { USAGE_LIMITS_COMMAND } from "@t3tools/shared/usageLimits";
@@ -2963,19 +2969,18 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const insertComposerTextAtEndStable = useStableCallback(insertComposerTextAtEnd);
 
   const insertComposerFolders = async (
-    folders: File[],
+    folders: readonly ComposerFolderSource[],
     target: FolderDropTarget,
     draftKey: string,
   ) => {
     const bridge = window.desktopBridge;
     for (const folder of folders) {
-      const droppedPath = resolveDroppedFolderPath(folder, bridge?.getPathForFile);
+      const hostPath = folder.hostPath;
       const path =
-        droppedPath === null || typeof target === "string"
-          ? droppedPath
-          : ((await bridge
-              ?.toLocalBackendPath(target.wslBackendId, droppedPath)
-              .catch(() => null)) ?? null);
+        hostPath === null || typeof target === "string"
+          ? hostPath
+          : ((await bridge?.toLocalBackendPath(target.wslBackendId, hostPath).catch(() => null)) ??
+            null);
       // ChatView is reused across threads, so a slow conversion must not land in the next draft.
       if (!composerMountedRef.current || attachmentTargetKeyRef.current !== draftKey) return;
       if (path === null) {
@@ -3001,8 +3006,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     focusComposer();
   };
 
-  const addComposerFolders = (folders: File[]) => {
-    const target = folderDropTarget({
+  const resolveComposerFolderTarget = (): FolderDropTarget =>
+    folderDropTarget({
       localEnvironmentDisabled: isLocalEnvironmentDisabled(),
       environmentId,
       primaryEnvironmentId,
@@ -3017,21 +3022,67 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
               typeof bootstrap.runningDistro === "string",
           ) === true,
     });
-    if (target === "remote") {
-      toastManager.add({
-        type: "error",
-        title: gt("Folders can only be referenced on a server running on this computer"),
-      });
-      return;
-    }
-    const draftKey = attachmentTargetKeyRef.current;
+
+  const toastRemoteFolderTarget = () => {
+    toastManager.add({
+      type: "error",
+      title: gt("Folders can only be referenced on a server running on this computer"),
+    });
+  };
+
+  const insertComposerFoldersHoldingSend = (
+    folders: readonly ComposerFolderSource[],
+    target: Exclude<FolderDropTarget, "remote">,
+    draftKey: string,
+  ) => {
     // Hold send until every conversion lands, or the folder misses the message.
     pendingDraftWork.begin(draftKey);
     void insertComposerFolders(folders, target, draftKey).finally(() =>
       pendingDraftWork.end(draftKey),
     );
   };
+
+  const addComposerFolders = (folders: File[]) => {
+    const target = resolveComposerFolderTarget();
+    if (target === "remote") {
+      toastRemoteFolderTarget();
+      return;
+    }
+    const getPathForFile = window.desktopBridge?.getPathForFile;
+    insertComposerFoldersHoldingSend(
+      folders.map((folder) => ({
+        name: folder.name,
+        hostPath: resolveDroppedFolderPath(folder, getPathForFile),
+      })),
+      target,
+      attachmentTargetKeyRef.current,
+    );
+  };
   const addComposerFoldersStable = useStableCallback(addComposerFolders);
+
+  // The attach input can't pick folders, so the desktop app asks the native dialog for a path.
+  const pickComposerFolder = async () => {
+    const bridge = window.desktopBridge;
+    if (bridge === undefined) return;
+    const target = resolveComposerFolderTarget();
+    if (target === "remote") {
+      toastRemoteFolderTarget();
+      return;
+    }
+    const draftKey = attachmentTargetKeyRef.current;
+    const pickedPath = await bridge.pickFolder({ title: gt("Attach Folder") }).catch(() => null);
+    if (!composerMountedRef.current || attachmentTargetKeyRef.current !== draftKey) return;
+    if (pickedPath === null) {
+      focusComposer();
+      return;
+    }
+    insertComposerFoldersHoldingSend(
+      [{ name: folderDisplayName(pickedPath), hostPath: pickedPath }],
+      target,
+      draftKey,
+    );
+  };
+  const pickComposerFolderStable = useStableCallback(() => void pickComposerFolder());
 
   const onComposerPaste = (event: React.ClipboardEvent<HTMLElement>) => {
     const { files, folders } = splitTransferredFiles(event.clipboardData);
@@ -3645,7 +3696,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       />
     ) : null;
   const composerAttachButton = showComposerAttachAction ? (
-    <ComposerAttachButton onOpenPicker={() => composerAttachInputRef.current?.click()} />
+    <ComposerAttachButton
+      onOpenPicker={() => composerAttachInputRef.current?.click()}
+      onPickFolder={window.desktopBridge === undefined ? undefined : pickComposerFolderStable}
+    />
   ) : null;
   return (
     <form

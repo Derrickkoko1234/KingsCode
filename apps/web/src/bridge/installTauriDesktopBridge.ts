@@ -595,7 +595,7 @@ export async function installTauriDesktopBridge(): Promise<void> {
       const selected = await openDialog({
         directory: true,
         multiple: false,
-        title: "Open Project Folder",
+        title: options?.title ?? "Open Project Folder",
         ...(options?.initialPath ? { defaultPath: options.initialPath } : {}),
       });
       return typeof selected === "string" ? selected : null;

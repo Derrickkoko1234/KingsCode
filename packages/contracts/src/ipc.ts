@@ -533,11 +533,14 @@ export const DesktopServerExposureStateSchema = Schema.Struct({
 export interface PickFolderOptions {
   initialPath?: string | null;
   targetEnvironmentId?: string;
+  /** Dialog title; defaults to the project-folder wording. */
+  title?: string;
 }
 
 export const PickFolderOptionsSchema = Schema.Struct({
   initialPath: Schema.optionalKey(Schema.NullOr(Schema.String)),
   targetEnvironmentId: Schema.optionalKey(Schema.String),
+  title: Schema.optionalKey(Schema.String),
 });
 
 /** Oversized files have empty text so the main process never loads their contents. */

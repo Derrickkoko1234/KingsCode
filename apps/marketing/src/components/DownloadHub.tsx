@@ -9,13 +9,14 @@ import { AnimatePresence, motion } from "framer-motion";
 import { ArrowDownToLine, ArrowUpRight, Check, Copy, ShieldAlert, Terminal } from "lucide-react";
 import { useEffect, useState } from "react";
 import {
-  LATEST_BETA_VERSION,
+  GITHUB_REPO_URL,
   PLATFORM_DOWNLOADS,
   RELEASES_ALL_URL,
   RELEASES_LATEST_URL,
   type PlatformId,
 } from "@/lib/kingscode-data";
 import { EASE_SHARP, Reveal, SectionHeader } from "./MotionPrimitives";
+import { useReleases } from "./ReleaseProvider";
 
 type ReleaseTrack = "beta" | "stable";
 
@@ -34,8 +35,11 @@ function detectClientPlatform(): PlatformId {
 }
 
 export function DownloadHub() {
+  const releases = useReleases();
   const [platformId, setPlatformId] = useState<PlatformId>("macos-arm64");
-  const [track, setTrack] = useState<ReleaseTrack>("beta");
+  const [track, setTrack] = useState<ReleaseTrack>(() =>
+    releases.stable && releases.latest.version === releases.stable.version ? "stable" : "beta",
+  );
   const [copiedCommand, setCopiedCommand] = useState(false);
 
   useEffect(() => {
@@ -45,9 +49,16 @@ export function DownloadHub() {
   const activePlatform =
     PLATFORM_DOWNLOADS.find((platform) => platform.id === platformId) ?? PLATFORM_DOWNLOADS[0];
 
-  const versionTag = track === "beta" ? LATEST_BETA_VERSION : "latest";
+  const activeRelease = track === "beta" ? (releases.beta ?? releases.latest) : releases.stable;
+  const versionTag = activeRelease?.version ?? "latest";
   const resolvedArtifact = activePlatform.filenameTemplate.replace("{version}", versionTag);
-  const downloadHref = track === "beta" ? RELEASES_ALL_URL : RELEASES_LATEST_URL;
+  const directAssetHref = activeRelease?.assets[resolvedArtifact];
+  const downloadHref =
+    activePlatform.id === "source"
+      ? GITHUB_REPO_URL
+      : (directAssetHref ?? activeRelease?.htmlUrl ?? RELEASES_LATEST_URL);
+  const checksumsHref =
+    activeRelease?.assets["SHA256SUMS.txt"] ?? activeRelease?.htmlUrl ?? RELEASES_ALL_URL;
 
   async function handleCopyCommand(command: string) {
     try {
@@ -73,8 +84,11 @@ export function DownloadHub() {
           <div className="inline-flex self-start rounded-full border border-[var(--border)] bg-[var(--surface-subtle)] p-1 md:self-auto">
             {(
               [
-                { id: "beta", label: `Beta (${LATEST_BETA_VERSION})` },
-                { id: "stable", label: "Stable" },
+                { id: "beta", label: releases.beta ? `Beta (${releases.beta.version})` : "Beta" },
+                {
+                  id: "stable",
+                  label: releases.stable ? `Stable (${releases.stable.version})` : "Stable",
+                },
               ] as const
             ).map((item) => {
               const isSelected = track === item.id;
@@ -176,11 +190,13 @@ export function DownloadHub() {
                       <span>
                         {activePlatform.id === "source"
                           ? "Open GitHub Repository"
-                          : "Download from GitHub Releases"}
+                          : directAssetHref && activeRelease
+                            ? `Download v${activeRelease.version}`
+                            : "Download from GitHub Releases"}
                       </span>
                     </motion.a>
                     <motion.a
-                      href={RELEASES_ALL_URL}
+                      href={checksumsHref}
                       target="_blank"
                       rel="noopener noreferrer"
                       whileHover={{ y: -2 }}

@@ -9,9 +9,10 @@
 import { motion, useMotionValue, useSpring } from "framer-motion";
 import { ArrowDownToLine, ArrowUpRight, Check, Copy, Terminal } from "lucide-react";
 import { useEffect, useState, type PointerEvent as ReactPointerEvent } from "react";
-import { AGENT_PROVIDERS, GITHUB_REPO_URL, LATEST_BETA_VERSION } from "@/lib/kingscode-data";
+import { AGENT_PROVIDERS, GITHUB_REPO_URL } from "@/lib/kingscode-data";
 import { HeroWorkspaceDemo } from "./HeroWorkspaceDemo";
 import { EASE_SHARP, GitHubMark, MaskedWords } from "./MotionPrimitives";
+import { useReleases } from "./ReleaseProvider";
 import { StageBackdrop } from "./StageBackdrop";
 
 function getOsDownloadLabel(): string {
@@ -31,6 +32,7 @@ function getOsDownloadLabel(): string {
 const CLONE_CMD = "git clone https://github.com/Derrickkoko1234/KingsCode.git";
 
 export function HeroSection() {
+  const { latest } = useReleases();
   const [downloadLabel, setDownloadLabel] = useState("Download for macOS");
   const [copied, setCopied] = useState(false);
 
@@ -111,7 +113,7 @@ export function HeroSection() {
               <span className="relative inline-flex h-2 w-2 rounded-full bg-white" />
             </span>
             <span>
-              v{LATEST_BETA_VERSION}
+              v{latest.version}
               <span className="hidden sm:inline"> · Rust Daemon + Tauri v2</span>
             </span>
             <span className="h-3 w-px bg-white/25" />

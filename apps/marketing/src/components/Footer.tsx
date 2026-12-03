@@ -11,13 +11,14 @@ import { ArrowDownToLine, ArrowUpRight } from "lucide-react";
 import {
   ACP_SPEC_URL,
   GITHUB_REPO_URL,
-  LATEST_BETA_VERSION,
   RELEASES_ALL_URL,
 } from "@/lib/kingscode-data";
 import { GitHubMark, MaskedWords, Reveal } from "./MotionPrimitives";
+import { useReleases } from "./ReleaseProvider";
 import { StageBackdrop } from "./StageBackdrop";
 
 export function Footer() {
+  const { latest } = useReleases();
   const wordmarkRef = useRef<HTMLDivElement>(null);
   const { scrollYProgress } = useScroll({
     target: wordmarkRef,
@@ -75,7 +76,7 @@ export function Footer() {
                   className="btn-sheen inline-flex h-12 items-center gap-2 rounded-full bg-white px-6 text-sm font-semibold text-[#141413] shadow-xl transition-colors hover:bg-neutral-50"
                 >
                   <ArrowDownToLine className="h-4 w-4" />
-                  <span>Download v{LATEST_BETA_VERSION}</span>
+                  <span>Download v{latest.version}</span>
                 </motion.a>
                 <motion.a
                   href={GITHUB_REPO_URL}

@@ -3067,7 +3067,8 @@ pub(crate) async fn run_claude_json_until_cancelled(
         .and_then(Value::as_bool)
         == Some(true);
     if !output.status.success() || is_error {
-        let mut stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let raw_stderr = String::from_utf8_lossy(&output.stderr);
+        let mut stderr = crate::process::strip_ansi_escapes(raw_stderr.trim());
         crate::process::truncate_to_tail(&mut stderr, STDERR_IN_ERROR_MAX_BYTES);
         return Err(match result_text {
             Some(text) => text.to_string(),

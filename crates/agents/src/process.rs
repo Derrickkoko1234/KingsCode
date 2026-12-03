@@ -61,6 +61,51 @@ pub(crate) fn spawn_group_watchdog(pgid: u32) -> Option<Child> {
     }
 }
 
+/// Strips ANSI terminal escape sequences (CSI, OSC, and 2-byte ESC) so CLI error
+/// output renders cleanly in UI banners and logs.
+pub(crate) fn strip_ansi_escapes(input: &str) -> String {
+    if !input.contains('\x1b') {
+        return input.to_string();
+    }
+    let mut cleaned = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '\x1b' {
+            cleaned.push(ch);
+            continue;
+        }
+        match chars.peek().copied() {
+            Some('[') => {
+                // CSI sequence: ESC [ <params 0x30-0x3f>* <intermediates 0x20-0x2f>* <final 0x40-0x7e>
+                let _ = chars.next();
+                for next in chars.by_ref() {
+                    if ('\x40'..='\x7e').contains(&next) {
+                        break;
+                    }
+                }
+            }
+            Some(']') => {
+                // OSC sequence: ESC ] ... (BEL | ESC \)
+                let _ = chars.next();
+                while let Some(next) = chars.next() {
+                    if next == '\x07' {
+                        break;
+                    }
+                    if next == '\x1b' && chars.peek() == Some(&'\\') {
+                        let _ = chars.next();
+                        break;
+                    }
+                }
+            }
+            Some(_) => {
+                let _ = chars.next();
+            }
+            None => {}
+        }
+    }
+    cleaned
+}
+
 /// Drops the oldest text so `text` is at most `max_bytes`, keeping whole characters.
 pub(crate) fn truncate_to_tail(text: &mut String, max_bytes: usize) {
     if text.len() <= max_bytes {
@@ -196,6 +241,27 @@ pub async fn escalate_and_reap(
     }
 
     exit_code
+}
+
+#[cfg(test)]
+mod ansi_tests {
+    use super::strip_ansi_escapes;
+
+    #[test]
+    fn strips_opencode_csi_error_escapes() {
+        let raw = "\x1b[91m\x1b[1mError: \x1b[0mUnexpected error Database is not empty and has no session table";
+        assert_eq!(
+            strip_ansi_escapes(raw),
+            "Error: Unexpected error Database is not empty and has no session table"
+        );
+    }
+
+    #[test]
+    fn strips_osc_and_preserves_plain_utf8() {
+        let raw = "\x1b]0;title\x07hello \x1b[38;5;208mworld\x1b[0m — ok\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\";
+        assert_eq!(strip_ansi_escapes(raw), "hello world — oklink");
+        assert_eq!(strip_ansi_escapes("plain text"), "plain text");
+    }
 }
 
 #[cfg(all(test, unix))]

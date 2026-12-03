@@ -805,6 +805,20 @@ async fn probe_returns_models_account_and_sign_in_methods() {
     manager.shutdown_all().await;
 }
 
+#[tokio::test]
+async fn concurrent_probes_for_same_agent_serialize_and_reuse_cache() {
+    let (_data_dir, _proj_dir, _store, manager) = setup_manager().await;
+    let (first, second) = tokio::join!(
+        manager.probe("opencode", false),
+        manager.probe("opencode", false),
+    );
+    let first = ok_or_panic(first, "first probe");
+    let second = ok_or_panic(second, "second probe");
+    assert_eq!(first.error, None);
+    assert_eq!(first, second);
+    manager.shutdown_all().await;
+}
+
 async fn wait_for_login(
     manager: &AgentManager,
     login_id: &str,

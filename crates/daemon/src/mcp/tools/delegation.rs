@@ -269,6 +269,16 @@ fn default_title_for_task(role: Option<&str>, task: &str) -> String {
     }
 }
 
+/// Orders runtime modes from least to most permissive.
+fn runtime_mode_rank(mode: RuntimeMode) -> u8 {
+    match mode {
+        RuntimeMode::ApprovalRequired => 0,
+        RuntimeMode::AutoAcceptEdits => 1,
+        RuntimeMode::Auto => 2,
+        RuntimeMode::FullAccess => 3,
+    }
+}
+
 fn cap_runtime_mode(parent: RuntimeMode, requested: Option<&str>) -> Result<RuntimeMode, String> {
     let Some(raw) = requested else {
         return Ok(parent);
@@ -278,24 +288,33 @@ fn cap_runtime_mode(parent: RuntimeMode, requested: Option<&str>) -> Result<Runt
         "full-access" => RuntimeMode::FullAccess,
         other => return Err(format!("Unsupported `runtimeMode` '{other}'")),
     };
-    if matches!(parent, RuntimeMode::ApprovalRequired)
-        && matches!(parsed, RuntimeMode::FullAccess)
-    {
-        return Err("A delegated subagent cannot request more permissions than its parent thread".to_string());
+    if runtime_mode_rank(parsed) > runtime_mode_rank(parent) {
+        return Err(
+            "A delegated subagent cannot request more permissions than its parent thread"
+                .to_string(),
+        );
     }
     Ok(parsed)
 }
 
+/// A child may narrow its parent to plan mode, but a plan-mode parent cannot delegate
+/// work that edits files.
 fn parse_interaction_mode(
     parent: InteractionMode,
     requested: Option<&str>,
 ) -> Result<InteractionMode, String> {
-    match requested {
-        None => Ok(parent),
-        Some("default") => Ok(InteractionMode::Default),
-        Some("plan") => Ok(InteractionMode::Plan),
-        Some(other) => Err(format!("Unsupported `interactionMode` '{other}'")),
+    let parsed = match requested {
+        None => return Ok(parent),
+        Some("default") => InteractionMode::Default,
+        Some("plan") => InteractionMode::Plan,
+        Some(other) => return Err(format!("Unsupported `interactionMode` '{other}'")),
+    };
+    if parent == InteractionMode::Plan && parsed != InteractionMode::Plan {
+        return Err(
+            "A delegated subagent of a plan-mode thread must also run in plan mode".to_string(),
+        );
     }
+    Ok(parsed)
 }
 
 fn resolve_agent_id(
@@ -717,4 +736,74 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     let mut out: String = text.chars().take(max_chars).collect();
     out.push('…');
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{cap_runtime_mode, parse_interaction_mode};
+    use kingscode_protocol::{InteractionMode, RuntimeMode};
+
+    #[test]
+    fn runtime_mode_defaults_to_parent() {
+        for parent in [
+            RuntimeMode::ApprovalRequired,
+            RuntimeMode::AutoAcceptEdits,
+            RuntimeMode::Auto,
+            RuntimeMode::FullAccess,
+        ] {
+            assert_eq!(cap_runtime_mode(parent, None), Ok(parent));
+        }
+    }
+
+    #[test]
+    fn full_access_child_requires_full_access_parent() {
+        for parent in [
+            RuntimeMode::ApprovalRequired,
+            RuntimeMode::AutoAcceptEdits,
+            RuntimeMode::Auto,
+        ] {
+            assert!(cap_runtime_mode(parent, Some("full-access")).is_err());
+        }
+        assert_eq!(
+            cap_runtime_mode(RuntimeMode::FullAccess, Some("full-access")),
+            Ok(RuntimeMode::FullAccess)
+        );
+    }
+
+    #[test]
+    fn any_parent_may_narrow_to_approval_required() {
+        for parent in [
+            RuntimeMode::ApprovalRequired,
+            RuntimeMode::AutoAcceptEdits,
+            RuntimeMode::Auto,
+            RuntimeMode::FullAccess,
+        ] {
+            assert_eq!(
+                cap_runtime_mode(parent, Some("approval-required")),
+                Ok(RuntimeMode::ApprovalRequired)
+            );
+        }
+        assert!(cap_runtime_mode(RuntimeMode::FullAccess, Some("root")).is_err());
+    }
+
+    #[test]
+    fn plan_mode_parent_cannot_delegate_editing_work() {
+        assert!(parse_interaction_mode(InteractionMode::Plan, Some("default")).is_err());
+        assert_eq!(
+            parse_interaction_mode(InteractionMode::Plan, Some("plan")),
+            Ok(InteractionMode::Plan)
+        );
+        assert_eq!(
+            parse_interaction_mode(InteractionMode::Plan, None),
+            Ok(InteractionMode::Plan)
+        );
+        assert_eq!(
+            parse_interaction_mode(InteractionMode::Default, Some("plan")),
+            Ok(InteractionMode::Plan)
+        );
+        assert_eq!(
+            parse_interaction_mode(InteractionMode::Default, Some("default")),
+            Ok(InteractionMode::Default)
+        );
+    }
 }

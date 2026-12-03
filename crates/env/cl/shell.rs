@@ -407,17 +407,9 @@ fn is_executable_file(path: &Path) -> bool {
 /// Builds a `tokio::process::Command` for an already-resolved executable path,
 /// setting `CREATE_NO_WINDOW` on Windows to avoid spawning visible console windows.
 pub fn tokio_command_for_program(program: &Path) -> Command {
-    #[cfg(windows)]
-    {
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let mut cmd = Command::new(program);
-        cmd.creation_flags(CREATE_NO_WINDOW);
-        cmd
-    }
-    #[cfg(not(windows))]
-    {
-        Command::new(program)
-    }
+    let mut cmd = Command::new(program);
+    hide_console_window(&mut cmd);
+    cmd
 }
 
 /// Resolves `command` via `resolve_command_in_env` (falling back to the raw `command`

@@ -22,6 +22,9 @@ export function deltaCoalesceKey(delta: EphemeralDelta): string {
       return `thinking:${delta.turn_id}:${delta.message_id}:${delta.content_index}`;
     case "tool_output_delta":
       return `tool:${delta.turn_id}:${delta.call_id}:${delta.content_index}`;
+    // A full set each time: the newest one replaces any still waiting to flush.
+    case "background_tasks_changed":
+      return "background-tasks";
   }
 }
 
@@ -32,6 +35,8 @@ function deltaPayloadBytes(delta: EphemeralDelta): number {
       return UTF8_ENCODER.encode(delta.text).byteLength;
     case "tool_output_delta":
       return UTF8_ENCODER.encode(delta.chunk).byteLength;
+    case "background_tasks_changed":
+      return 0;
   }
 }
 
@@ -130,7 +135,10 @@ export class DeltaBatcher {
   }
 
   private capDeltaSize(delta: EphemeralDelta): EphemeralDelta {
-    if (deltaPayloadBytes(delta) <= this.maxMessageBytes) {
+    if (
+      delta.kind === "background_tasks_changed" ||
+      deltaPayloadBytes(delta) <= this.maxMessageBytes
+    ) {
       return delta;
     }
     const maxBytes = this.maxMessageBytes;

@@ -3,8 +3,8 @@
 use std::collections::HashMap;
 
 use kingscode_protocol::{
-    DurableEvent, EphemeralDelta, InFlightMessage, InFlightSnapshot, PendingApproval,
-    PendingUserInput, ProviderRetryStatus, ThreadEventRecord,
+    AgentBackgroundTask, DurableEvent, EphemeralDelta, InFlightMessage, InFlightSnapshot,
+    PendingApproval, PendingUserInput, ProviderRetryStatus, ThreadEventRecord,
 };
 use parking_lot::Mutex;
 use tokio::sync::broadcast;
@@ -40,6 +40,8 @@ struct InFlightKey {
 struct ThreadChannelState {
     sender: broadcast::Sender<ThreadBroadcastItem>,
     in_flight: HashMap<InFlightKey, InFlightMessage>,
+    /// The agent's running background tasks, as its last `BackgroundTasksChanged` reported.
+    background_tasks: Vec<AgentBackgroundTask>,
 }
 
 impl ThreadChannelState {
@@ -48,6 +50,7 @@ impl ThreadChannelState {
         Self {
             sender,
             in_flight: HashMap::new(),
+            background_tasks: Vec::new(),
         }
     }
 }
@@ -105,9 +108,12 @@ impl EventBus {
         pending_user_inputs: Vec<PendingUserInput>,
     ) -> InFlightSnapshot {
         let guard = self.threads.lock();
-        let messages = match guard.get(thread_id) {
-            Some(state) => state.in_flight.values().cloned().collect(),
-            None => Vec::new(),
+        let (messages, background_tasks) = match guard.get(thread_id) {
+            Some(state) => (
+                state.in_flight.values().cloned().collect(),
+                state.background_tasks.clone(),
+            ),
+            None => (Vec::new(), Vec::new()),
         };
         InFlightSnapshot {
             messages,
@@ -116,6 +122,11 @@ impl EventBus {
                 None
             } else {
                 Some(pending_user_inputs)
+            },
+            background_tasks: if background_tasks.is_empty() {
+                None
+            } else {
+                Some(background_tasks)
             },
         }
     }
@@ -165,6 +176,9 @@ impl EventBus {
                 );
             }
             EphemeralDelta::ToolOutputDelta { .. } => {}
+            EphemeralDelta::BackgroundTasksChanged { tasks, .. } => {
+                entry.background_tasks.clone_from(tasks);
+            }
         }
 
         let _ = entry.sender.send(ThreadBroadcastItem::Delta(delta));
@@ -266,7 +280,9 @@ impl Default for EventBus {
 }
 
 fn is_thread_channel_idle(state: &ThreadChannelState) -> bool {
-    state.sender.receiver_count() == 0 && state.in_flight.is_empty()
+    state.sender.receiver_count() == 0
+        && state.in_flight.is_empty()
+        && state.background_tasks.is_empty()
 }
 
 fn prune_idle_thread_channels(threads: &mut HashMap<String, ThreadChannelState>) {
@@ -354,6 +370,53 @@ mod tests {
             rx_recreated.try_recv(),
             Ok(ThreadBroadcastItem::Durable(_))
         ));
+    }
+
+    fn background_task(task_id: &str) -> AgentBackgroundTask {
+        AgentBackgroundTask {
+            task_id: task_id.to_string(),
+            task_type: "local_bash".to_string(),
+            description: format!("Task {task_id}"),
+            parent_task_id: None,
+            call_id: None,
+        }
+    }
+
+    fn background_tasks_changed(tasks: Vec<AgentBackgroundTask>) -> EphemeralDelta {
+        EphemeralDelta::BackgroundTasksChanged {
+            thread_id: "thread-bg".to_string(),
+            tasks,
+        }
+    }
+
+    #[test]
+    fn background_tasks_replace_the_set_outlive_turns_and_appear_in_snapshots() {
+        let bus = EventBus::new();
+        let snapshot_tasks = |bus: &EventBus| {
+            bus.snapshot_in_flight("thread-bg", Vec::new(), Vec::new())
+                .background_tasks
+        };
+        assert_eq!(snapshot_tasks(&bus), None);
+
+        bus.publish_delta(
+            "thread-bg",
+            background_tasks_changed(vec![background_task("a"), background_task("b")]),
+        );
+        bus.publish_delta(
+            "thread-bg",
+            background_tasks_changed(vec![background_task("b")]),
+        );
+        assert_eq!(snapshot_tasks(&bus), Some(vec![background_task("b")]));
+
+        // The turn that started the task ends with nobody watching: the task keeps running, so
+        // the thread's state is kept for the next subscriber.
+        bus.publish_committed_thread_event(turn_completed_record("thread-bg", "turn-1"));
+        assert_eq!(snapshot_tasks(&bus), Some(vec![background_task("b")]));
+
+        bus.publish_delta("thread-bg", background_tasks_changed(Vec::new()));
+        assert_eq!(snapshot_tasks(&bus), None);
+        let _rx = bus.subscribe_thread_channel("thread-other");
+        assert!(!bus.threads.lock().contains_key("thread-bg"));
     }
 
     #[test]

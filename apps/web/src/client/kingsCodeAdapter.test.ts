@@ -32,6 +32,7 @@ import {
   latestProviderTurnTokenUsage,
 } from "@t3tools/client-runtime/state/context-window";
 import { tokenizeCliArgs } from "@t3tools/shared/cliArgs";
+import { derivePendingBackgroundWork } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
 import {
   ConnectionTransientError,
@@ -5228,6 +5229,128 @@ describe("usage mapping", () => {
     expect(card?.type).toBe("subagent");
     if (card?.type !== "subagent") throw new Error("expected a subagent card");
     expect(card.result).toBe("Found it.");
+  });
+
+  it("lists the agent's running background tasks as pending background work after the turn", () => {
+    const thread: Thread = {
+      id: "thread-bg",
+      projectId: "proj-1",
+      title: "Background",
+      sideChat: false,
+      provider: "claude_code",
+      providerAgentId: "claude-code",
+      model: null,
+      providerSessionId: "session-bg",
+      workspaceMode: "local",
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      baseRef: null,
+      worktreePath: null,
+      status: "idle",
+      archived: false,
+      lastSeq: 2,
+      createdAtMs: 1_700_000_000_000,
+      updatedAtMs: 1_700_000_002_000,
+      latestTurnId: "turn-1",
+      latestTurnStatus: "completed",
+      latestTurnStartedAtMs: 1_700_000_000_000,
+      latestTurnFinishedAtMs: 1_700_000_002_000,
+    };
+    const turns: Turn[] = [
+      {
+        id: "turn-1",
+        threadId: "thread-bg",
+        turnIndex: 1,
+        status: "completed",
+        headSha: null,
+        preTurnCommitSha: null,
+        preTurnIndexSha: null,
+        preTurnRef: null,
+        postTurnCommitSha: null,
+        postTurnRef: null,
+        inputTokens: null,
+        outputTokens: null,
+        contextUsedTokens: null,
+        contextWindowTokens: null,
+        costUsd: null,
+        startedAtMs: 1_700_000_000_000,
+        finishedAtMs: 1_700_000_002_000,
+        checkpointStatus: "captured",
+        checkpointWarning: null,
+        checkpointFiles: [],
+      },
+    ];
+    const events: ThreadEventRecord[] = [
+      {
+        threadId: "thread-bg",
+        turnId: "turn-1",
+        seq: 1,
+        createdAtMs: 1_700_000_000_000,
+        event: {
+          kind: "turn_started",
+          thread_id: "thread-bg",
+          turn_id: "turn-1",
+          started_at_ms: 1_700_000_000_000,
+        },
+      },
+      {
+        threadId: "thread-bg",
+        turnId: "turn-1",
+        seq: 2,
+        createdAtMs: 1_700_000_002_000,
+        event: {
+          kind: "turn_completed",
+          thread_id: "thread-bg",
+          turn_id: "turn-1",
+          stop_reason: "end_turn",
+          finished_at_ms: 1_700_000_002_000,
+        },
+      },
+    ];
+    const projection = buildThreadProjection({
+      thread,
+      turns,
+      events,
+      inFlight: {
+        messages: [],
+        pendingApprovals: [],
+        backgroundTasks: [
+          {
+            taskId: "bwatch",
+            taskType: "local_bash",
+            description: "Wait for main CI run",
+            callId: "toolu_watch",
+          },
+        ],
+      },
+    });
+
+    const providerThread = projection.providerThreads[0];
+    expect(() =>
+      Schema.decodeUnknownSync(Schema.toType(OrchestrationV2ProviderThread))(providerThread),
+    ).not.toThrow();
+    expect(providerThread?.pendingBackgroundTasks).toEqual([
+      {
+        taskId: "bwatch",
+        kind: "command",
+        description: "Wait for main CI run",
+        itemId: "item-tool-toolu_watch",
+        nativeItemId: "toolu_watch",
+      },
+    ]);
+    // What the thread's background-work bar shows once the turn has ended.
+    const pending = derivePendingBackgroundWork({
+      latestRun: projection.runs.at(-1),
+      providerThreads: projection.providerThreads,
+      turnItems: projection.turnItems,
+      runs: projection.runs,
+    });
+    expect(pending.map((task) => task.taskId)).toEqual(["bwatch"]);
+
+    // Without reported tasks the thread has none, so the bar stays hidden.
+    const idle = buildThreadProjection({ thread, turns, events });
+    expect(idle.providerThreads[0]?.pendingBackgroundTasks).toEqual([]);
   });
 
   it("discovers GitHub, creates and clones projects, and streams clone progress", async () => {

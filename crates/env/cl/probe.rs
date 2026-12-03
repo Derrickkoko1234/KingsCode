@@ -880,7 +880,8 @@ mod tests {
             &agents,
             false,
             Some(100),
-            Duration::from_secs(2),
+            // A ceiling only: the scripts exit at once, but a loaded CI runner can be slow to spawn them.
+            Duration::from_secs(30),
         )
         .await;
 

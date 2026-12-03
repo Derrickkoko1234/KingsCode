@@ -1,4 +1,4 @@
-import { WS_METHODS } from "@t3tools/contracts";
+import { ORCHESTRATION_V2_WS_METHODS, WS_METHODS } from "@t3tools/contracts";
 import { Atom } from "effect/reactivity";
 
 import { appAtomRegistry } from "./atomRegistry";
@@ -35,10 +35,20 @@ const untrackedRpcAckMethods = new Set<string>([
   WS_METHODS.sourceControlSignInWait,
 ]);
 const longRunningRpcAckMethods = new Set<string>([
-  WS_METHODS.serverUpdateProvider,
+  ORCHESTRATION_V2_WS_METHODS.launchThread,
+  WS_METHODS.providerAuthLogout,
+  WS_METHODS.providerInstallRemove,
+  WS_METHODS.serverDiscoverSourceControl,
+  WS_METHODS.serverLogoutAcpRegistry,
+  WS_METHODS.serverPrepareAcpRegistryAgent,
   WS_METHODS.serverRefreshProviders,
+  WS_METHODS.serverSearchAcpRegistry,
+  WS_METHODS.serverUpdateProvider,
   WS_METHODS.serverUpdateServer,
+  WS_METHODS.vcsCreateWorktree,
+  WS_METHODS.vcsPull,
   WS_METHODS.vcsRefreshStatus,
+  WS_METHODS.vcsRemoveWorktree,
 ]);
 
 const slowRpcAckRequestsAtom = Atom.make<ReadonlyArray<SlowRpcAckRequest>>([]).pipe(

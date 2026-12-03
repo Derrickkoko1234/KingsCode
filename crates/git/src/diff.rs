@@ -344,16 +344,28 @@ pub async fn status(
         Err(err) => return Err(err),
     };
 
-    let status_out = match runner
-        .run_ok(
+    let (status_res, head_exists, default_branch, has_primary_remote, show_ref_res) = tokio::join!(
+        runner.run_ok(
             &root,
             base_env,
             &["status", "--porcelain=v2", "--branch", "-z"],
             true,
             DEFAULT_GIT_READ_TIMEOUT,
-        )
-        .await
-    {
+        ),
+        has_head_commit(runner, &root, base_env),
+        detect_default_branch(runner, &root, base_env),
+        has_origin_remote(runner, &root, base_env),
+        runner.run(
+            &root,
+            base_env,
+            &["show-ref", "--head"],
+            true,
+            DEFAULT_GIT_READ_TIMEOUT,
+            None,
+        ),
+    );
+
+    let status_out = match status_res {
         Ok(o) => o,
         Err(err) => return Err(err),
     };
@@ -417,7 +429,6 @@ pub async fn status(
     }
 
     let mut stats_map: HashMap<String, (u32, u32)> = HashMap::new();
-    let head_exists = has_head_commit(runner, &root, base_env).await;
     if head_exists {
         if let Ok(numstat) = runner
             .run(
@@ -495,8 +506,6 @@ pub async fn status(
     }
 
     let has_working_tree_changes = !files.is_empty();
-    let default_branch = detect_default_branch(runner, &root, base_env).await;
-    let has_primary_remote = has_origin_remote(runner, &root, base_env).await;
     let is_default_ref = matches!(
         (ref_name.as_deref(), default_branch.as_deref()),
         (Some(cur), Some(def)) if cur == def
@@ -522,30 +531,33 @@ pub async fn status(
     {
         let mb = mb_out.stdout_lossy().trim().to_string();
         if !mb.is_empty() {
-            if let Ok(cnt_out) = runner
-                .run(
+            let range = format!("{mb}..HEAD");
+            let rev_list_args = ["rev-list", "--count", range.as_str()];
+            let numstat_args = ["diff", "--numstat", "-z", range.as_str()];
+            let (cnt_res, br_num_res) = tokio::join!(
+                runner.run(
                     &root,
                     base_env,
-                    &["rev-list", "--count", &format!("{mb}..HEAD")],
+                    &rev_list_args,
                     true,
                     DEFAULT_GIT_READ_TIMEOUT,
                     None,
-                )
-                .await
+                ),
+                runner.run(
+                    &root,
+                    base_env,
+                    &numstat_args,
+                    true,
+                    DEFAULT_GIT_READ_TIMEOUT,
+                    None,
+                ),
+            );
+            if let Ok(cnt_out) = cnt_res
                 && cnt_out.success
             {
                 ahead_of_default_count = parse_u32(&cnt_out.stdout_lossy());
             }
-            if let Ok(br_num) = runner
-                .run(
-                    &root,
-                    base_env,
-                    &["diff", "--numstat", "-z", &format!("{mb}..HEAD")],
-                    true,
-                    DEFAULT_GIT_READ_TIMEOUT,
-                    None,
-                )
-                .await
+            if let Ok(br_num) = br_num_res
                 && br_num.success
             {
                 let mut br_map = HashMap::new();
@@ -558,16 +570,7 @@ pub async fn status(
         }
     }
 
-    let refs_digest = runner
-        .run(
-            &root,
-            base_env,
-            &["show-ref", "--head"],
-            true,
-            DEFAULT_GIT_READ_TIMEOUT,
-            None,
-        )
-        .await
+    let refs_digest = show_ref_res
         .ok()
         .filter(|o| o.success)
         .map(|o| sha256_hex(&o.stdout));
@@ -623,37 +626,26 @@ pub async fn list_refs(
         Err(_) => cwd.to_path_buf(),
     };
 
-    let current = runner
-        .run(
+    let (current_res, default_branch, primary_remote, wt_res, refs_res) = tokio::join!(
+        runner.run(
             &root,
             base_env,
             &["branch", "--show-current"],
             true,
             DEFAULT_GIT_READ_TIMEOUT,
             None,
-        )
-        .await
-        .ok()
-        .map(|o| o.stdout_lossy().trim().to_string())
-        .unwrap_or_exact_empty();
-    let default_branch = detect_default_branch(runner, &root, base_env).await;
-    let primary_remote = has_origin_remote(runner, &root, base_env).await;
-    let wt_porcelain = runner
-        .run(
+        ),
+        detect_default_branch(runner, &root, base_env),
+        has_origin_remote(runner, &root, base_env),
+        runner.run(
             &root,
             base_env,
             &["worktree", "list", "--porcelain"],
             true,
             DEFAULT_GIT_READ_TIMEOUT,
             None,
-        )
-        .await
-        .ok()
-        .map(|o| worktree_map(&o.stdout_lossy()));
-    let wt_by_branch = wt_porcelain.unwrap_or_empty_map();
-
-    let refs_out = match runner
-        .run_ok(
+        ),
+        runner.run_ok(
             &root,
             base_env,
             &[
@@ -664,9 +656,16 @@ pub async fn list_refs(
             ],
             true,
             DEFAULT_GIT_READ_TIMEOUT,
-        )
-        .await
-    {
+        ),
+    );
+    let current = current_res
+        .ok()
+        .map(|o| o.stdout_lossy().trim().to_string())
+        .unwrap_or_exact_empty();
+    let wt_porcelain = wt_res.ok().map(|o| worktree_map(&o.stdout_lossy()));
+    let wt_by_branch = wt_porcelain.unwrap_or_empty_map();
+
+    let refs_out = match refs_res {
         Ok(o) => o,
         Err(err) => return Err(err),
     };

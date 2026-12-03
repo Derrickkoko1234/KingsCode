@@ -714,7 +714,7 @@ mod tests {
             panic!("failed to create bin dir: {err}");
         }
         let slow_tool = bin_dir.join("slowtool");
-        if let Err(err) = fs::write(&slow_tool, "#!/bin/sh\nsleep 5\n") {
+        if let Err(err) = fs::write(&slow_tool, "#!/bin/sh\nexec /bin/sleep 5\n") {
             panic!("failed to write slow script: {err}");
         }
         if let Err(err) = fs::set_permissions(&slow_tool, fs::Permissions::from_mode(0o755)) {
@@ -761,7 +761,7 @@ mod tests {
             panic!("failed to create bin dir: {err}");
         }
         let slow_git = bin_dir.join("git");
-        if let Err(err) = fs::write(&slow_git, "#!/bin/sh\nsleep 5\n") {
+        if let Err(err) = fs::write(&slow_git, "#!/bin/sh\nexec /bin/sleep 5\n") {
             panic!("failed to write slow git script: {err}");
         }
         if let Err(err) = fs::set_permissions(&slow_git, fs::Permissions::from_mode(0o755)) {

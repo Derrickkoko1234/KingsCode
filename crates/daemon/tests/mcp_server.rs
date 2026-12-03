@@ -274,6 +274,10 @@ async fn initialize_negotiates_the_protocol_version_and_lists_tools() {
         "thread_launch",
         "thread_send",
         "thread_interrupt",
+        "orchestrator_capabilities",
+        "delegate_task",
+        "task_status",
+        "task_cancel",
     ] {
         assert!(
             names.iter().any(|name| name == expected),
@@ -1144,5 +1148,53 @@ async fn a_claude_session_calls_kingscode_tools_over_its_mcp_config_end_to_end()
     // Ending the session revokes the token: the same endpoint then refuses it.
     h.state().agent_manager.shutdown_all().await;
     assert!(h.state().mcp.sessions.is_empty());
+    h.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn delegation_tools_expose_capabilities_and_enforce_permission_cap() {
+    let h = Harness::start().await;
+    let project = h.add_project("repo").await;
+    let parent = h
+        .add_thread(&project, Some(RuntimeMode::ApprovalRequired))
+        .await;
+    let token = h.token_for(&parent.id).await;
+
+    let (caps_err, caps) = h
+        .call_tool(&token, "orchestrator_capabilities", json!({}))
+        .await;
+    assert!(!caps_err, "capabilities failed: {caps}");
+    assert_eq!(
+        caps.pointer("/features/appOwnedSubagents").and_then(Value::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        caps.get("threadId").and_then(Value::as_str),
+        Some(parent.id.as_str())
+    );
+
+    // A child cannot escalate above the parent's runtimeMode.
+    let (cap_err, cap_msg) = h
+        .call_tool(
+            &token,
+            "delegate_task",
+            json!({
+                "task": "Check files",
+                "runtimeMode": "full-access",
+            }),
+        )
+        .await;
+    assert!(cap_err, "expected permission cap error: {cap_msg}");
+
+    // Unknown taskId fails cleanly on task_status and task_cancel.
+    let (status_err, _) = h
+        .call_tool(&token, "task_status", json!({ "taskId": "task-missing" }))
+        .await;
+    assert!(status_err);
+    let (cancel_err, _) = h
+        .call_tool(&token, "task_cancel", json!({ "taskId": "task-missing" }))
+        .await;
+    assert!(cancel_err);
+
     h.handle.shutdown().await;
 }

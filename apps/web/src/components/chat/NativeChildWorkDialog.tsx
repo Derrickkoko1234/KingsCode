@@ -34,7 +34,7 @@ export function NativeChildWorkDialog(props: {
   readonly threadId: ThreadId;
 }) {
   const [open, setOpen] = useState(false);
-  if (!KINGSCODE_SUPPORTS.nativeAgentExtras) return null;
+  if (!KINGSCODE_SUPPORTS.subagents) return null;
   return (
     <Dialog open={open} onOpenChange={setOpen}>
       <Button size="sm" variant="ghost" onClick={() => setOpen(true)}>

@@ -33,6 +33,7 @@ export const KINGSCODE_SUPPORTS: Readonly<
     | "managedChatGpt"
     | "skills"
     | "nativeAgentExtras"
+    | "subagents"
     | "agentSecretRequests"
     | "settleActions"
     | "projectIcons"
@@ -112,8 +113,10 @@ export const KINGSCODE_SUPPORTS: Readonly<
   managedChatGpt: true,
   /** Composer `$` and `/skill:` skills and "Skills in slash menu", from `agent.list_skills` (SKILL.md folders). */
   skills: true,
-  /** Antigravity "Subagent work", MCP sign-in and app frames, merge back and stop subagent, failed workspace-prep Retry, and feedback and link request cards (the daemon emits nothing for them and rejects their commands). */
+  /** MCP sign-in and app frames, and feedback and link request cards (the daemon emits nothing for them and rejects their commands). */
   nativeAgentExtras: false,
+  /** Subagent lineage, Antigravity "Subagent work" inspector, and stopping delegated subagents. */
+  subagents: true,
   /** The secret request card, from the daemon's `request_secret` agent tool (`secrets.answerRequest`). */
   agentSecretRequests: true,
   /** Project actions that run or stop when a thread settles (nothing in the client or daemon runs them). */

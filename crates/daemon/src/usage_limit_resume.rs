@@ -333,6 +333,7 @@ mod tests {
             organization: None,
             links: None,
             usage_limit: Some(Box::new(limit)),
+            subagent: None,
         }
     }
 

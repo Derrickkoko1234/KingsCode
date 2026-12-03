@@ -828,7 +828,7 @@ export function ThreadRelationshipsPanel(props: {
     const agent = workflowGroup ? projectedAgent : currentSubagent(projectedAgent, node?.thread);
     const failed = rowStatus === "failed" || rowStatus === "error";
     const canStop =
-      KINGSCODE_SUPPORTS.nativeAgentExtras &&
+      KINGSCODE_SUPPORTS.subagents &&
       agent &&
       (agent.origin === "app_owned" ||
         (agent.origin === "provider_native" &&

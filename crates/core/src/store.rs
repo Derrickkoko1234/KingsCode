@@ -15,7 +15,8 @@ use kingscode_protocol::{
     PendingUserInput, Project, ProjectAddParams, ProjectTrackedFolder, ProjectUpdateParams,
     ProviderKind, RuntimeMode, Thread, ThreadCreateParams, ThreadEventRecord,
     ThreadHistoryPageResult, ThreadSearchMatch, ThreadSearchMessagesParams,
-    ThreadSearchMessagesResult, ThreadStatus, ThreadSubscribeResult, ThreadToolOutputResult, Turn,
+    ThreadSearchMessagesResult, ThreadStatus, ThreadSubagentMeta, ThreadSubscribeResult,
+    ThreadToolOutputResult, Turn,
     TurnStatus, UserInputAction, UserInputStatus, WorkspaceMode,
 };
 use sqlx::{Row, sqlite::SqliteRow};
@@ -463,6 +464,9 @@ macro_rules! select_threads {
             "SELECT t.id, t.project_id, t.title, t.provider, t.provider_agent_id, t.model, \
              t.provider_session_id, t.workspace_mode, t.runtime_mode, t.interaction_mode, t.branch, t.base_ref, t.worktree_path, \
              t.forked_from_thread_id, t.forked_from_turn_id, t.side_chat, \
+             t.parent_thread_id, t.relationship_to_parent, t.delegated_task_id, \
+             t.delegated_by_turn_id, t.delegated_prompt, t.delegated_role, \
+             t.delegated_result_summary, \
              t.pinned_at_ms, t.pin_order_key, t.active_order_key, t.settled_override, t.settled_at_ms, \
              t.unsettled_at_ms, t.snoozed_until_ms, t.snoozed_at_ms, t.auto_settle_disabled_at_ms, \
              t.pull_requests_json, t.issues_json, \
@@ -635,7 +639,56 @@ fn row_to_thread(row: &SqliteRow) -> Result<Thread, CoreError> {
             Ok(v) => v,
             Err(e) => return Err(e),
         },
+        subagent: match row_to_thread_subagent(row) {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        },
     })
+}
+
+fn row_to_thread_subagent(row: &SqliteRow) -> Result<Option<Box<ThreadSubagentMeta>>, CoreError> {
+    let relationship = match row_opt_str(row, "relationship_to_parent") {
+        Ok(v) => v,
+        Err(e) => return Err(e),
+    };
+    if relationship.as_deref() != Some("subagent") {
+        return Ok(None);
+    }
+    let parent_thread_id = match row_opt_str(row, "parent_thread_id") {
+        Ok(Some(v)) if !v.trim().is_empty() => v,
+        Ok(_) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let task_id = match row_opt_str(row, "delegated_task_id") {
+        Ok(Some(v)) if !v.trim().is_empty() => v,
+        Ok(_) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let parent_turn_id = match row_opt_str(row, "delegated_by_turn_id") {
+        Ok(v) => v,
+        Err(e) => return Err(e),
+    };
+    let prompt = match row_opt_str(row, "delegated_prompt") {
+        Ok(Some(v)) => v,
+        Ok(None) => String::new(),
+        Err(e) => return Err(e),
+    };
+    let role = match row_opt_str(row, "delegated_role") {
+        Ok(v) => v,
+        Err(e) => return Err(e),
+    };
+    let result_summary = match row_opt_str(row, "delegated_result_summary") {
+        Ok(v) => v,
+        Err(e) => return Err(e),
+    };
+    Ok(Some(Box::new(ThreadSubagentMeta {
+        parent_thread_id,
+        task_id,
+        parent_turn_id,
+        prompt,
+        role,
+        result_summary,
+    })))
 }
 
 fn row_to_turn(row: &SqliteRow) -> Result<Turn, CoreError> {
@@ -1864,6 +1917,16 @@ impl CoreStore {
         params: ThreadCreateParams,
         default_agent_id: &str,
     ) -> Result<Thread, CoreError> {
+        self.create_thread_with_subagent(params, default_agent_id, None)
+            .await
+    }
+
+    pub async fn create_thread_with_subagent(
+        &self,
+        params: ThreadCreateParams,
+        default_agent_id: &str,
+        subagent: Option<ThreadSubagentMeta>,
+    ) -> Result<Thread, CoreError> {
         let project = match self.get_project(&params.project_id).await {
             Ok(project) => project,
             Err(err) => return Err(err),
@@ -1914,11 +1977,34 @@ impl CoreStore {
             _ => Some(project.default_branch.clone()),
         };
         let status = ThreadStatus::Idle;
+        let (
+            parent_thread_id,
+            relationship_to_parent,
+            delegated_task_id,
+            delegated_by_turn_id,
+            delegated_prompt,
+            delegated_role,
+            delegated_result_summary,
+        ) = match &subagent {
+            Some(meta) => (
+                Some(meta.parent_thread_id.as_str()),
+                Some("subagent"),
+                Some(meta.task_id.as_str()),
+                meta.parent_turn_id.as_deref(),
+                Some(meta.prompt.as_str()),
+                meta.role.as_deref(),
+                meta.result_summary.as_deref(),
+            ),
+            None => (None, None, None, None, None, None, None),
+        };
 
         if let Err(err) = sqlx::query(
             "INSERT INTO threads (id, project_id, title, provider, provider_agent_id, model, provider_session_id, \
-             workspace_mode, runtime_mode, interaction_mode, branch, base_ref, worktree_path, status, archived, last_seq, created_at_ms, updated_at_ms) \
-             VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)",
+             workspace_mode, runtime_mode, interaction_mode, branch, base_ref, worktree_path, \
+             parent_thread_id, relationship_to_parent, delegated_task_id, delegated_by_turn_id, \
+             delegated_prompt, delegated_role, delegated_result_summary, \
+             status, archived, last_seq, created_at_ms, updated_at_ms) \
+             VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)",
         )
         .bind(&id)
         .bind(&project.id)
@@ -1932,6 +2018,13 @@ impl CoreStore {
         .bind(&branch)
         .bind(&base_ref)
         .bind(&worktree_path)
+        .bind(parent_thread_id)
+        .bind(relationship_to_parent)
+        .bind(delegated_task_id)
+        .bind(delegated_by_turn_id)
+        .bind(delegated_prompt)
+        .bind(delegated_role)
+        .bind(delegated_result_summary)
         .bind(thread_status_str(status))
         .bind(now_ms)
         .bind(now_ms)
@@ -1971,12 +2064,192 @@ impl CoreStore {
             organization: None,
             links: None,
             usage_limit: None,
+            subagent: subagent.map(Box::new),
         };
 
         self.bus.publish_global(DurableEvent::ThreadUpdated {
             thread: thread.clone(),
         });
         Ok(thread)
+    }
+
+    /// Looks up a delegated subagent child thread by its stable `delegated_task_id`.
+    pub async fn get_thread_by_delegated_task_id(
+        &self,
+        task_id: &str,
+    ) -> Result<Option<Thread>, CoreError> {
+        let row_opt = match sqlx::query(select_threads!(
+            "WHERE t.delegated_task_id = ? AND t.relationship_to_parent = 'subagent'"
+        ))
+        .bind(task_id)
+        .fetch_optional(self.db.reader())
+        .await
+        {
+            Ok(row) => row,
+            Err(err) => return Err(db_err("get_thread_by_delegated_task_id", err)),
+        };
+        match row_opt {
+            Some(row) => match row_to_thread(&row) {
+                Ok(thread) => Ok(Some(thread)),
+                Err(err) => Err(err),
+            },
+            None => Ok(None),
+        }
+    }
+
+    /// Lists all app-owned delegated subagent children of `parent_thread_id`, oldest first.
+    pub async fn list_subagent_children(
+        &self,
+        parent_thread_id: &str,
+    ) -> Result<Vec<Thread>, CoreError> {
+        let rows = match sqlx::query(select_threads!(
+            "WHERE t.parent_thread_id = ? AND t.relationship_to_parent = 'subagent' ORDER BY t.created_at_ms ASC"
+        ))
+        .bind(parent_thread_id)
+        .fetch_all(self.db.reader())
+        .await
+        {
+            Ok(rows) => rows,
+            Err(err) => return Err(db_err("list_subagent_children", err)),
+        };
+        let mut children = Vec::with_capacity(rows.len());
+        for row in &rows {
+            match row_to_thread(row) {
+                Ok(thread) => children.push(thread),
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(children)
+    }
+
+    /// Atomically records a delegated subagent child's completion summary and claims one-time
+    /// completion delivery back to its parent thread. Returns `Ok(Some(thread))` only for the
+    /// caller that won the delivery claim; subsequent calls update the summary and return `None`.
+    pub async fn claim_delegated_completion(
+        &self,
+        child_thread_id: &str,
+        result_summary: Option<&str>,
+    ) -> Result<Option<Thread>, CoreError> {
+        let now_ms = now_epoch_ms();
+        let claimed = match sqlx::query(
+            "UPDATE threads \
+             SET delegated_completion_delivered = 1, \
+                 delegated_result_summary = COALESCE(?, delegated_result_summary), \
+                 updated_at_ms = ? \
+             WHERE id = ? \
+               AND relationship_to_parent = 'subagent' \
+               AND parent_thread_id IS NOT NULL \
+               AND delegated_completion_delivered = 0",
+        )
+        .bind(result_summary)
+        .bind(now_ms)
+        .bind(child_thread_id)
+        .execute(self.db.writer())
+        .await
+        {
+            Ok(res) => res.rows_affected() > 0,
+            Err(err) => return Err(db_err("claim_delegated_completion", err)),
+        };
+        if !claimed {
+            if let Some(summary) = result_summary {
+                let updated = match sqlx::query(
+                    "UPDATE threads SET delegated_result_summary = ?, updated_at_ms = ? \
+                     WHERE id = ? AND relationship_to_parent = 'subagent'",
+                )
+                .bind(summary)
+                .bind(now_ms)
+                .bind(child_thread_id)
+                .execute(self.db.writer())
+                .await
+                {
+                    Ok(res) => res.rows_affected() > 0,
+                    Err(err) => return Err(db_err("update_subagent_result_summary", err)),
+                };
+                if updated && let Ok(thread) = self.get_thread(child_thread_id).await {
+                    self.bus.publish_global(DurableEvent::ThreadUpdated { thread });
+                }
+            }
+            return Ok(None);
+        }
+        let thread = match self.get_thread(child_thread_id).await {
+            Ok(t) => t,
+            Err(err) => return Err(err),
+        };
+        self.bus.publish_global(DurableEvent::ThreadUpdated {
+            thread: thread.clone(),
+        });
+        Ok(Some(thread))
+    }
+
+    /// Returns the text of the latest completed assistant message in `thread_id`, if any.
+    pub async fn latest_assistant_message_text(
+        &self,
+        thread_id: &str,
+    ) -> Result<Option<String>, CoreError> {
+        let row_opt = match sqlx::query(
+            "SELECT payload_json FROM thread_events \
+             WHERE thread_id = ? AND kind = 'message_completed' \
+             ORDER BY seq DESC LIMIT 1",
+        )
+        .bind(thread_id)
+        .fetch_optional(self.db.reader())
+        .await
+        {
+            Ok(row) => row,
+            Err(err) => return Err(db_err("latest_assistant_message_text", err)),
+        };
+        let Some(row) = row_opt else {
+            return Ok(None);
+        };
+        let payload_json = match row_str(&row, "payload_json") {
+            Ok(raw) => raw,
+            Err(err) => return Err(err),
+        };
+        let event = match serde_json::from_str::<DurableEvent>(&payload_json) {
+            Ok(evt) => evt,
+            Err(_) => return Ok(None),
+        };
+        match event {
+            DurableEvent::MessageCompleted { text, .. } => {
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    Ok(None)
+                } else {
+                    Ok(Some(trimmed.to_string()))
+                }
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Lists tool call lifecycle events (`tool_call_started`, `tool_call_updated`,
+    /// `tool_call_finished`) for `thread_id`, oldest first.
+    pub async fn list_tool_call_events(
+        &self,
+        thread_id: &str,
+    ) -> Result<Vec<ThreadEventRecord>, CoreError> {
+        let rows = match sqlx::query(
+            "SELECT thread_id, seq, turn_id, payload_json, created_at_ms \
+             FROM thread_events \
+             WHERE thread_id = ? \
+               AND kind IN ('tool_call_started', 'tool_call_updated', 'tool_call_finished') \
+             ORDER BY seq ASC",
+        )
+        .bind(thread_id)
+        .fetch_all(self.db.reader())
+        .await
+        {
+            Ok(rows) => rows,
+            Err(err) => return Err(db_err("list_tool_call_events", err)),
+        };
+        let mut records = Vec::with_capacity(rows.len());
+        for row in &rows {
+            match row_to_event_record(row) {
+                Ok(record) => records.push(record),
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(records)
     }
 
     /// The adapter configured for `provider_agent_id` in settings: native Claude Code for the

@@ -219,6 +219,35 @@ pub struct Thread {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub usage_limit: Option<Box<ThreadUsageLimit>>,
+    /// Set when this thread is an app-owned subagent child delegated from another thread.
+    /// Boxed to keep `Thread` (and every event that carries one) small.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub subagent: Option<Box<ThreadSubagentMeta>>,
+}
+
+/// Persisted delegation metadata on an app-owned subagent child thread.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadSubagentMeta {
+    /// The parent thread that delegated this subagent. Kept after the parent is deleted.
+    pub parent_thread_id: String,
+    /// Stable task identifier (`NodeId`) for the delegated subagent record on the parent.
+    pub task_id: String,
+    /// Parent turn identifier (`RunId`) during which the subagent was delegated, if known.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub parent_turn_id: Option<String>,
+    /// Task prompt handed to the subagent.
+    pub prompt: String,
+    /// Optional role label (e.g. "research", "implementation").
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub role: Option<String>,
+    /// Latest assistant summary captured when the child's turn settled.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub result_summary: Option<String>,
 }
 
 /// Why an agent turn failed, when the agent said so (`DurableEvent::TurnFailed`).

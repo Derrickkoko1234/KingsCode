@@ -31,11 +31,35 @@ function ToolStatusBadge({ tool }: { readonly tool: ToolProbeStatus }) {
       </span>
     );
   }
+  if (!tool.version && tool.error?.startsWith("timed out")) {
+    return (
+      <span className="inline-flex items-center gap-1 rounded-full bg-warning/15 px-2 py-0.5 text-2xs font-medium text-warning-foreground">
+        <AlertTriangleIcon className="size-3" />
+        Timed out
+      </span>
+    );
+  }
+  if (!tool.meetsMinimum && !tool.version) {
+    return (
+      <span className="inline-flex items-center gap-1 rounded-full bg-destructive/12 px-2 py-0.5 text-2xs font-medium text-destructive">
+        <XCircleIcon className="size-3" />
+        Error
+      </span>
+    );
+  }
   if (!tool.meetsMinimum) {
     return (
       <span className="inline-flex items-center gap-1 rounded-full bg-warning/15 px-2 py-0.5 text-2xs font-medium text-warning-foreground">
         <AlertTriangleIcon className="size-3" />
         Outdated
+      </span>
+    );
+  }
+  if (tool.error) {
+    return (
+      <span className="inline-flex items-center gap-1 rounded-full bg-warning/15 px-2 py-0.5 text-2xs font-medium text-warning-foreground">
+        <AlertTriangleIcon className="size-3" />
+        Warning
       </span>
     );
   }
@@ -345,14 +369,28 @@ export function EnvironmentHealthPanel() {
               key={`${tool.name}:${tool.command}`}
               className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 text-xs"
             >
-              <div className="min-w-0 space-y-0.5">
+              <div className="min-w-0 flex-1 space-y-0.5">
                 <div className="flex items-center gap-2">
                   <span className="font-medium text-foreground">{tool.name}</span>
                   <code className="font-mono text-2xs text-muted-foreground">{tool.command}</code>
                 </div>
-                <div className="truncate font-mono text-2xs text-muted-foreground">
-                  {tool.path ?? tool.error ?? gt("Not detected on login PATH")}
-                </div>
+                {tool.path || !tool.error ? (
+                  <div className="truncate font-mono text-2xs text-muted-foreground">
+                    {tool.path ?? gt("Not detected on login PATH")}
+                  </div>
+                ) : null}
+                {tool.error ? (
+                  <div
+                    className={cn(
+                      "text-2xs break-words",
+                      !tool.found || (!tool.meetsMinimum && !tool.version)
+                        ? "text-destructive"
+                        : "text-warning-foreground",
+                    )}
+                  >
+                    {tool.error}
+                  </div>
+                ) : null}
               </div>
               <div className="flex items-center gap-2.5">
                 {tool.version ? (

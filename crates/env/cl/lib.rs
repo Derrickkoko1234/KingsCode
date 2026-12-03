@@ -14,7 +14,7 @@ use parking_lot::RwLock;
 use tracing::warn;
 
 use crate::cache::{ensure_secure_dir, load_cached_env, save_cached_env};
-use crate::probe::probe_environment;
+use crate::probe::{build_env_warnings, probe_environment};
 pub use crate::probe::{
     MIN_CLAUDE_VERSION, default_home_dir, inspect_claude_settings_sources, meets_claude_minimum,
 };
@@ -126,10 +126,11 @@ impl EnvResolver {
         let agents = self.acp_agents.read().clone();
         let (login_shell, env_map) = capture_login_env(&agents, &self.managed_bin_dir()).await;
         let now_ms = now_epoch_ms();
-        let health = probe_environment(&login_shell, &env_map, &agents, false, Some(now_ms)).await;
+        let mut health = probe_environment(&login_shell, &env_map, &agents, false, Some(now_ms)).await;
 
         {
             let mut guard = self.state.write();
+            reconcile_timed_out_health(&mut health, &guard.health);
             guard.env_map = env_map.clone();
             guard.health = health.clone();
         }
@@ -166,5 +167,150 @@ impl EnvResolver {
     /// Returns the latest `EnvHealth` snapshot.
     pub fn current_health(&self) -> EnvHealth {
         self.state.read().health.clone()
+    }
+}
+
+fn is_timeout_probe(status: &ToolProbeStatus) -> bool {
+    status.found
+        && status.version.is_none()
+        && status
+            .error
+            .as_deref()
+            .is_some_and(|err| err.starts_with("timed out running"))
+}
+
+fn preserve_if_timed_out(fresh: &mut ToolProbeStatus, previous: &ToolProbeStatus) -> bool {
+    if is_timeout_probe(fresh)
+        && previous.found
+        && previous.path.is_some()
+        && previous.path == fresh.path
+        && previous.version.is_some()
+        && previous.error.is_none()
+    {
+        *fresh = previous.clone();
+        return true;
+    }
+    false
+}
+
+/// Preserves previously verified tool versions when a fresh probe transiently times out at
+/// the exact same binary path, and recomputes warnings when `git` is preserved.
+fn reconcile_timed_out_health(fresh: &mut EnvHealth, previous: &EnvHealth) {
+    let git_preserved = preserve_if_timed_out(&mut fresh.git, &previous.git);
+    preserve_if_timed_out(&mut fresh.claude, &previous.claude);
+    preserve_if_timed_out(&mut fresh.gh, &previous.gh);
+    preserve_if_timed_out(&mut fresh.node, &previous.node);
+
+    for acp_fresh in &mut fresh.acp_agents {
+        if let Some(acp_prev) = previous
+            .acp_agents
+            .iter()
+            .find(|candidate| candidate.command == acp_fresh.command)
+        {
+            preserve_if_timed_out(acp_fresh, acp_prev);
+        }
+    }
+
+    if git_preserved {
+        fresh.warnings = build_env_warnings(&fresh.git, fresh.anthropic_api_key_set);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use kingscode_protocol::{EnvHealth, ToolProbeStatus};
+
+    use super::reconcile_timed_out_health;
+
+    fn sample_tool(name: &str, command: &str, path: &str, version: &str) -> ToolProbeStatus {
+        ToolProbeStatus {
+            name: name.to_string(),
+            command: command.to_string(),
+            found: true,
+            path: Some(path.to_string()),
+            version: Some(version.to_string()),
+            meets_minimum: true,
+            error: None,
+        }
+    }
+
+    fn timed_out_tool(name: &str, command: &str, path: &str) -> ToolProbeStatus {
+        ToolProbeStatus {
+            name: name.to_string(),
+            command: command.to_string(),
+            found: true,
+            path: Some(path.to_string()),
+            version: None,
+            meets_minimum: true,
+            error: Some(format!("timed out running '{command} --version'")),
+        }
+    }
+
+    fn sample_health(
+        git: ToolProbeStatus,
+        claude: ToolProbeStatus,
+        acp_agents: Vec<ToolProbeStatus>,
+        warnings: Vec<String>,
+    ) -> EnvHealth {
+        EnvHealth {
+            login_shell: "cmd.exe".to_string(),
+            from_cache: false,
+            refreshed_at_ms: Some(1_000),
+            git,
+            claude,
+            gh: sample_tool("GitHub CLI", "gh", "/usr/bin/gh", "2.60.0"),
+            node: sample_tool("Node.js", "node", "/usr/bin/node", "v22.0.0"),
+            acp_agents,
+            configured_agents: Vec::new(),
+            anthropic_api_key_set: false,
+            warnings,
+            claude_settings_sources: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn preserves_cached_versions_on_timeout_for_same_path_and_clears_git_warning() {
+        let previous = sample_health(
+            sample_tool("Git", "git", "C:\\Git\\git.exe", "git version 2.45.0"),
+            sample_tool("Claude Code", "claude", "C:\\npm\\claude.cmd", "2.1.0"),
+            vec![sample_tool(
+                "OpenCode",
+                "opencode",
+                "C:\\npm\\opencode.cmd",
+                "1.0.5",
+            )],
+            Vec::new(),
+        );
+        let mut fresh = sample_health(
+            timed_out_tool("Git", "git", "C:\\Git\\git.exe"),
+            timed_out_tool("Claude Code", "claude", "C:\\other\\claude.cmd"),
+            vec![timed_out_tool(
+                "OpenCode",
+                "opencode",
+                "C:\\npm\\opencode.cmd",
+            )],
+            vec!["Could not verify Git version (timed out running 'git --version'). Click Refresh in Diagnostics to retry.".to_string()],
+        );
+
+        reconcile_timed_out_health(&mut fresh, &previous);
+
+        // Git matched path -> preserved, warning cleared.
+        assert_eq!(fresh.git.version.as_deref(), Some("git version 2.45.0"));
+        assert_eq!(fresh.git.error, None);
+        assert!(fresh.warnings.is_empty());
+
+        // Claude path changed -> NOT preserved.
+        assert_eq!(fresh.claude.version, None);
+        assert_eq!(
+            fresh.claude.error.as_deref(),
+            Some("timed out running 'claude --version'")
+        );
+
+        // ACP agent matched command and path -> preserved.
+        let Some(acp) = fresh.acp_agents.first() else {
+            panic!("expected acp agent");
+        };
+        assert_eq!(acp.version.as_deref(), Some("1.0.5"));
+        assert_eq!(acp.error, None);
     }
 }

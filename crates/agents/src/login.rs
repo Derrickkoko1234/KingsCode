@@ -13,7 +13,8 @@ use kingscode_protocol::{AgentAuthMethod, AgentAuthMethodKind, AgentLogin, Agent
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-use tokio::process::{Child, ChildStdin, Command};
+use kingscode_env::shell::resolved_tokio_command;
+use tokio::process::{Child, ChildStdin};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio_util::codec::{FramedRead, LinesCodec};
@@ -480,14 +481,7 @@ impl LoginManager {
             },
         };
         crate::acp::ensure_codex_home(&launch.env);
-        let program =
-            match kingscode_env::shell::resolve_command_in_env(&launch.method.command, &launch.env)
-            {
-                Some(path) => path,
-                None => PathBuf::from(&launch.method.command),
-            };
-        let mut command = Command::new(program);
-        kingscode_env::shell::hide_console_window(&mut command);
+        let mut command = resolved_tokio_command(&launch.method.command, &launch.env);
         command
             .args(&launch.method.args)
             .current_dir(home)

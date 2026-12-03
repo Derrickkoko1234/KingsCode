@@ -46,6 +46,7 @@ const BUILTIN_AGENT_IDS: &[&str] = &[
     "muse",
     "pi",
     "fx",
+    "subq",
 ];
 
 const CI_ENV_VARS: &[&str] = &[
@@ -720,6 +721,7 @@ pub(crate) fn provider_kind_str(kind: ProviderKind) -> &'static str {
     match kind {
         ProviderKind::Acp => "acp",
         ProviderKind::ClaudeCode => "claude_code",
+        ProviderKind::Subq => "subq",
     }
 }
 

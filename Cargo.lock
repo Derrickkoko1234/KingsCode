@@ -2564,6 +2564,8 @@ dependencies = [
  "kingscode-usage",
  "nix 0.29.0",
  "parking_lot",
+ "reqwest",
+ "rustls",
  "serde",
  "serde_json",
  "sysinfo",

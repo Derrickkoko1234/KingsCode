@@ -68,6 +68,7 @@ These are for building from source; the [downloads](#download) only need an agen
     ```
   - **Antigravity:** install the [Antigravity](https://antigravity.google) CLI (`agy`); KingsCode runs `agy acp`.
   - **OpenCode:** install [OpenCode](https://opencode.ai); KingsCode runs `opencode acp`.
+  - **SubQ** (no CLI needed): add SubQ in **Settings → Providers → Add provider** and paste an API key from [console.subq.ai](https://console.subq.ai/api-keys). KingsCode calls SubQ's API itself and runs the agent loop (file tools, shell commands and approvals) in the app. Savant models only; Snap models are decision models and can't chat.
 
 ## Getting started
 

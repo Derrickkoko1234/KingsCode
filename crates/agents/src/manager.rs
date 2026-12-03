@@ -35,6 +35,10 @@ use crate::network_retry::NetworkRetryPolicy;
 use crate::probe::{
     ProbeCache, logout_until_cancelled, probe_until_cancelled, prompt_once_until_cancelled,
 };
+use crate::subq::{
+    SubqLaunchConfig, probe_subq_until_cancelled, prompt_subq_once_until_cancelled,
+    spawn_subq_session_actor,
+};
 use crate::text_generation::{
     CommitMessage, CommitStyle, commit_message_from_json, commit_message_from_text,
     commit_message_schema, thread_title_from_json, thread_title_from_text, thread_title_schema,
@@ -404,6 +408,7 @@ impl AgentManager {
             ProviderKind::Acp => {
                 probe_until_cancelled(&agent, &env, &self.store, &scratch.0, cancel).await
             }
+            ProviderKind::Subq => probe_subq_until_cancelled(&agent, &env, cancel).await,
         };
         if probe.error.is_none() {
             self.probe_cache.store_if_current(generation, &probe);
@@ -581,6 +586,14 @@ impl AgentManager {
                     Err(err) => Err(err),
                 }
             }
+            ProviderKind::Subq => {
+                match prompt_subq_once_until_cancelled(&env, model, config_values, prompt, cancel)
+                    .await
+                {
+                    Ok(text) => Ok(TextGenerationReply::Text(text)),
+                    Err(err) => Err(err),
+                }
+            }
         };
         Ok((agent.display_name, reply))
     }
@@ -712,6 +725,11 @@ impl AgentManager {
                 ProviderKind::Acp => {
                     logout_until_cancelled(&agent, &env, &self.store, &scratch.0, cancel).await
                 }
+                // Never reached: SubQ probes report `can_logout: false`.
+                ProviderKind::Subq => Err(
+                    "SubQ uses an API key; remove it in Settings → Providers to sign out"
+                        .to_string(),
+                ),
             };
             // Even a failed sign-out may have changed the account.
             self.probe_cache.invalidate(agent_id);
@@ -1132,8 +1150,35 @@ impl AgentManager {
         let checkpoint_hook = self.checkpoint_hook.get().cloned();
         let env = self.agent_env(&agent);
         let retry_policy = *self.network_retry_policy.lock();
+        let is_subq = agent.provider == ProviderKind::Subq;
         let handle =
-            if is_claude {
+            if is_subq {
+                let tx = spawn_subq_session_actor(
+                    SubqLaunchConfig {
+                        thread_id: thread_id.to_string(),
+                        provider_agent_id: thread.provider_agent_id,
+                        existing_session_id: thread.provider_session_id,
+                        cwd,
+                        // A project's tracked folders are readable like its own folder.
+                        extra_roots: project
+                            .tracked_folders
+                            .iter()
+                            .map(|folder| PathBuf::from(&folder.path))
+                            .collect(),
+                        env,
+                        sessions_dir: self.env_resolver.data_dir().join("subq-sessions"),
+                    },
+                    self.store.clone(),
+                    Arc::clone(&self.active_turns),
+                    self.active_turns_hook.clone(),
+                    Some(turn_ended_hook),
+                    checkpoint_hook,
+                );
+                SessionHandle {
+                    tx,
+                    supports_mid_turn_input: false,
+                }
+            } else if is_claude {
                 let tx =
                     spawn_claude_session_actor(
                         ClaudeLaunchConfig {

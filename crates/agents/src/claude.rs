@@ -3408,6 +3408,7 @@ pub(crate) async fn probe_claude_until_cancelled(
         agent_name: Some("Claude Code".to_string()),
         agent_version: None,
         config_options: Vec::new(),
+        model_config_options: BTreeMap::new(),
         slash_commands: Vec::new(),
         auth_state: AgentAuthState::Unknown,
         account: None,

@@ -736,6 +736,7 @@ async fn probe_returns_models_account_and_sign_in_methods() {
 
     let option_ids: Vec<&str> = probe.config_options.iter().map(|o| o.id.as_str()).collect();
     assert_eq!(option_ids, ["model", "effort"]);
+    assert!(probe.model_config_options.is_empty());
     let model_values: Vec<&str> = probe
         .config_options
         .iter()
@@ -802,6 +803,55 @@ async fn probe_returns_models_account_and_sign_in_methods() {
             .error
             .is_some_and(|e| e.contains("failed to spawn ACP agent"))
     );
+    manager.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn probe_discovers_per_model_config_options() {
+    let (_data_dir, proj_dir, store, manager) = setup_manager().await;
+    use_fake_agent_with_flag(&manager, "--per-model-options");
+
+    let probe = ok_or_panic(manager.probe("opencode", false).await, "probe");
+    assert_eq!(probe.error, None);
+
+    // Initial session/new only exposes `model` and `mode` for the default model.
+    let initial_ids: Vec<&str> = probe.config_options.iter().map(|o| o.id.as_str()).collect();
+    assert_eq!(initial_ids, ["model", "mode"]);
+
+    let Some(default_opts) = probe.model_config_options.get("default") else {
+        panic!("expected per-model options for default: {:?}", probe.model_config_options);
+    };
+    let default_ids: Vec<&str> = default_opts.iter().map(|o| o.id.as_str()).collect();
+    assert_eq!(default_ids, ["mode"]);
+
+    let Some(opus_opts) = probe.model_config_options.get("opus") else {
+        panic!("expected per-model options for opus: {:?}", probe.model_config_options);
+    };
+    let opus_ids: Vec<&str> = opus_opts.iter().map(|o| o.id.as_str()).collect();
+    assert_eq!(opus_ids, ["effort", "mode"]);
+    let Some(effort) = opus_opts.iter().find(|o| o.id == "effort") else {
+        panic!("expected effort option on opus: {opus_opts:?}");
+    };
+    assert_eq!(effort.category.as_deref(), Some("thought_level"));
+    let effort_values: Vec<&str> = effort.choices.iter().map(|c| c.value.as_str()).collect();
+    assert_eq!(effort_values, ["low", "high", "max", "default"]);
+
+    // Switching to opus on a turn exposes effort so the requested level is applied.
+    let thread_id = create_thread_in(&store, &proj_dir).await;
+    let mut sub = ok_or_panic(store.subscribe_thread(&thread_id, 0).await, "subscribe");
+    let applied = run_report_turn(
+        &manager,
+        &mut sub.live_rx,
+        &thread_id,
+        "opus",
+        vec![AgentConfigValue {
+            config_id: "effort".to_string(),
+            value: "high".to_string(),
+        }],
+    )
+    .await;
+    assert_eq!(applied, "applied: model=opus,effort=high");
+
     manager.shutdown_all().await;
 }
 

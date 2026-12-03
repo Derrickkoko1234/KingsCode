@@ -6,6 +6,7 @@ export type { AgentAccount } from "./generated/AgentAccount";
 export type { AgentAuthMethod } from "./generated/AgentAuthMethod";
 export type { AgentAuthMethodKind } from "./generated/AgentAuthMethodKind";
 export type { AgentAuthState } from "./generated/AgentAuthState";
+export type { AgentBackgroundTask } from "./generated/AgentBackgroundTask";
 export type { AgentConfigChoice } from "./generated/AgentConfigChoice";
 export type { AgentConfigOption } from "./generated/AgentConfigOption";
 export type { AgentConfigValue } from "./generated/AgentConfigValue";

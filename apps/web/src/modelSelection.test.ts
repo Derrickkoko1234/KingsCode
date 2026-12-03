@@ -675,6 +675,7 @@ describe("instance-scoped model selection", () => {
   it.each([
     { driver: "antigravity", marker: ANTIGRAVITY_DEFAULT_MODEL, nativeModel: "gemini-3.1-pro" },
     { driver: "acpRegistry", marker: "default", nativeModel: "agent-model" },
+    { driver: "opencode", marker: "opencode-acp", nativeModel: "openai/gpt-5" },
   ])(
     "resolves the $driver default marker without creating an unavailable model",
     ({ driver, marker, nativeModel }) => {

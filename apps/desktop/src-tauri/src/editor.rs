@@ -631,6 +631,7 @@ fn build_launch_command(
         LaunchTarget::CliCommand { program, base_args } => {
             let _ = canonical_target;
             let mut cmd = Command::new(program);
+            kingscode_env::shell::hide_std_console_window(&mut cmd);
             cmd.args(base_args).arg(target_arg).envs(env);
             cmd
         }

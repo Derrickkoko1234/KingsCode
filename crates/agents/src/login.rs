@@ -13,7 +13,8 @@ use kingscode_protocol::{AgentAuthMethod, AgentAuthMethodKind, AgentLogin, Agent
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-use tokio::process::{Child, ChildStdin, Command};
+use kingscode_env::shell::resolved_tokio_command;
+use tokio::process::{Child, ChildStdin};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio_util::codec::{FramedRead, LinesCodec};
@@ -391,7 +392,13 @@ async fn kill_process_group(child: &mut Child) {
         tokio::time::sleep(KILL_GRACE).await;
         let _ = nix::sys::signal::killpg(group, nix::sys::signal::Signal::SIGKILL);
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    if let Some(pid) = child.id() {
+        crate::process::kill_windows_process_tree(pid).await;
+    } else {
+        let _ = child.start_kill();
+    }
+    #[cfg(not(any(unix, windows)))]
     let _ = child.start_kill();
     if tokio::time::timeout(KILL_GRACE, child.wait())
         .await
@@ -474,7 +481,7 @@ impl LoginManager {
             },
         };
         crate::acp::ensure_codex_home(&launch.env);
-        let mut command = Command::new(&launch.method.command);
+        let mut command = resolved_tokio_command(&launch.method.command, &launch.env);
         command
             .args(&launch.method.args)
             .current_dir(home)

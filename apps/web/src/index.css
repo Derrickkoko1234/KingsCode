@@ -423,6 +423,39 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
   }
 }
 
+/* WebKit (the desktop webview on macOS and Linux) fills the space between selected lines and
+   blocks with each block's ::selection background, so selecting a few rows paints whole panels.
+   While lib/webkitSelectionHighlight.ts runs, that background is transparent and the selected
+   text is painted through the kc-text-selection highlight instead, which covers only the text.
+   Fields, editors and the PDF text layer keep the native selection; keep these lists in sync
+   with NATIVE_SELECTION_SELECTOR there. */
+:root[data-selection-highlight]
+  :not(
+    input,
+    textarea,
+    [contenteditable]:not([contenteditable="false"]),
+    [contenteditable]:not([contenteditable="false"]) *,
+    [data-pdf-text-layer] *
+  )::selection {
+  background-color: transparent;
+}
+
+/* WebKit gives a field's inner text the ::selection style it inherits from the page, so fields
+   and editors need their selection color set again rather than only left out above. */
+:root[data-selection-highlight]
+  :is(
+    input,
+    textarea,
+    [contenteditable]:not([contenteditable="false"]),
+    [contenteditable]:not([contenteditable="false"]) *
+  )::selection {
+  background-color: Highlight;
+}
+
+::highlight(kc-text-selection) {
+  background-color: Highlight;
+}
+
 /* Paint find results without changing rendered markdown or copied text. */
 ::highlight(t3-thread-find) {
   color: var(--app-theme-search-match-foreground, oklch(0.216164 0.028283 77.423));

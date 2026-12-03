@@ -93,6 +93,31 @@ pub fn extract_sentinel_env(bytes: &[u8]) -> Option<BTreeMap<String, String>> {
     Some(parse_nul_env(slice))
 }
 
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Prevents Windows from opening a visible console window when a GUI-subsystem
+/// process spawns a console executable or `.cmd`/`.bat` shim. No-op elsewhere.
+pub fn hide_console_window(command: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    {
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
+/// Same as [`hide_console_window`] for [`std::process::Command`].
+pub fn hide_std_console_window(
+    command: &mut std::process::Command,
+) -> &mut std::process::Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
 /// Strips transient/hazardous variables and ensures standard user tool directories
 /// exist on `PATH`, with `managed_bin_dir` (agents KingsCode installed) last so the
 /// user's own installs win.
@@ -175,17 +200,30 @@ pub fn sanitize_env(
     env_map
 }
 
-/// Renames the `Path` variable to `PATH` and mirrors `USERPROFILE` into `HOME` when unset.
-#[cfg(windows)]
-fn normalize_windows_env(env_map: &mut BTreeMap<String, String>) {
-    let path_key = env_map
+/// Renames Windows-cased environment variables (`Path`, `PathExt`, `ComSpec`) to
+/// uppercase canonical keys and mirrors `USERPROFILE` into `HOME` when unset.
+#[cfg(any(windows, test))]
+fn normalize_windows_var_casing(env_map: &mut BTreeMap<String, String>, canonical: &str) {
+    if env_map.contains_key(canonical) {
+        return;
+    }
+    let matching_key = env_map
         .keys()
-        .find(|key| key.as_str() != "PATH" && key.eq_ignore_ascii_case("PATH"))
+        .find(|key| key.as_str() != canonical && key.eq_ignore_ascii_case(canonical))
         .cloned();
-    if let Some(key) = path_key
+    if let Some(key) = matching_key
         && let Some(value) = env_map.remove(&key)
     {
-        env_map.insert("PATH".to_string(), value);
+        env_map.insert(canonical.to_string(), value);
+    }
+}
+
+/// Renames Windows environment keys (`Path`, `PathExt`, `ComSpec`) to uppercase and mirrors
+/// `USERPROFILE` into `HOME` when unset.
+#[cfg(any(windows, test))]
+fn normalize_windows_env(env_map: &mut BTreeMap<String, String>) {
+    for canonical in ["PATH", "PATHEXT", "COMSPEC"] {
+        normalize_windows_var_casing(env_map, canonical);
     }
     if !env_map.contains_key("HOME")
         && let Some(profile) = env_map.get("USERPROFILE").cloned()
@@ -199,6 +237,16 @@ pub fn resolve_command_in_env(
     command: &str,
     env_map: &BTreeMap<String, String>,
 ) -> Option<PathBuf> {
+    resolve_command_in_env_for_platform(command, env_map, cfg!(windows))
+}
+
+/// Platform-parameterized command resolution so Windows `PATHEXT` rules can be unit-tested
+/// on any host OS.
+fn resolve_command_in_env_for_platform(
+    command: &str,
+    env_map: &BTreeMap<String, String>,
+    is_windows: bool,
+) -> Option<PathBuf> {
     let trimmed = command.trim();
     if trimmed.is_empty() {
         return None;
@@ -206,47 +254,139 @@ pub fn resolve_command_in_env(
 
     let direct = Path::new(trimmed);
     if trimmed.contains('/') || trimmed.contains('\\') {
-        return first_executable_candidate(direct, env_map);
+        return first_executable_candidate_for_platform(direct, env_map, is_windows);
     }
 
     let Some(path_val) = env_map.get("PATH") else {
         return None;
     };
     for dir in env::split_paths(path_val) {
-        if let Some(found) = first_executable_candidate(&dir.join(trimmed), env_map) {
+        if let Some(found) =
+            first_executable_candidate_for_platform(&dir.join(trimmed), env_map, is_windows)
+        {
             return Some(found);
         }
     }
     None
 }
 
-/// Returns `candidate` when it is an executable file. On Windows it also tries each `PATHEXT`
-/// extension (`git` -> `git.exe`, `npm` -> `npm.cmd`).
-fn first_executable_candidate(
+fn is_allowed_windows_extension_no_dot(ext: &str) -> bool {
+    ext.eq_ignore_ascii_case("exe")
+        || ext.eq_ignore_ascii_case("com")
+        || ext.eq_ignore_ascii_case("cmd")
+        || ext.eq_ignore_ascii_case("bat")
+}
+
+fn is_native_windows_extension(ext: &str) -> bool {
+    ext.eq_ignore_ascii_case(".exe") || ext.eq_ignore_ascii_case(".com")
+}
+
+fn is_batch_windows_extension(ext: &str) -> bool {
+    ext.eq_ignore_ascii_case(".cmd") || ext.eq_ignore_ascii_case(".bat")
+}
+
+fn ordered_windows_extensions(env_map: &BTreeMap<String, String>) -> Vec<&str> {
+    let pathext_raw = match env_map
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case("PATHEXT"))
+        .map(|(_, val)| val.trim())
+        .filter(|val| !val.is_empty())
+    {
+        Some(val) => val,
+        None => ".COM;.EXE;.BAT;.CMD",
+    };
+
+    let mut native_exts: Vec<&str> = Vec::new();
+    let mut batch_exts: Vec<&str> = Vec::new();
+    for raw_ext in pathext_raw.split(';') {
+        let ext = raw_ext.trim();
+        if ext.is_empty() {
+            continue;
+        }
+        if is_native_windows_extension(ext) {
+            if !native_exts
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(ext))
+            {
+                native_exts.push(ext);
+            }
+        } else if is_batch_windows_extension(ext)
+            && !batch_exts
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(ext))
+        {
+            batch_exts.push(ext);
+        }
+    }
+
+    let mut ordered = Vec::with_capacity(native_exts.len() + batch_exts.len());
+    ordered.extend(native_exts);
+    ordered.extend(batch_exts);
+    if ordered.is_empty() {
+        ordered.extend([".EXE", ".COM", ".CMD", ".BAT"]);
+    }
+    ordered
+}
+
+/// Returns `candidate` when it is an executable file for the target platform.
+///
+/// On Windows, only directly spawnable extensions (`.EXE`, `.COM`, `.CMD`, `.BAT`) are
+/// accepted, prioritizing native binaries (`.EXE`, `.COM`) ahead of batch shims (`.CMD`,
+/// `.BAT`) and never falling back to extensionless Unix shell shims.
+fn first_executable_candidate_for_platform(
     candidate: &Path,
     env_map: &BTreeMap<String, String>,
+    is_windows: bool,
 ) -> Option<PathBuf> {
-    if is_executable_file(candidate) {
-        return Some(candidate.to_path_buf());
+    if !is_windows {
+        return is_executable_file(candidate).then(|| candidate.to_path_buf());
     }
-    #[cfg(windows)]
+
+    if candidate
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(is_allowed_windows_extension_no_dot)
     {
-        let pathext = match env_map.get("PATHEXT") {
-            Some(val) if !val.trim().is_empty() => val.as_str(),
-            _ => ".COM;.EXE;.BAT;.CMD",
-        };
-        for ext in pathext.split(';').filter(|ext| !ext.is_empty()) {
-            let mut with_ext = candidate.as_os_str().to_os_string();
-            with_ext.push(ext);
-            let with_ext = PathBuf::from(with_ext);
-            if is_executable_file(&with_ext) {
-                return Some(with_ext);
+        return is_regular_file(candidate).then(|| candidate.to_path_buf());
+    }
+
+    for ext in ordered_windows_extensions(env_map) {
+        let lower_ext = ext.to_ascii_lowercase();
+        let mut with_lower = candidate.as_os_str().to_os_string();
+        with_lower.push(&lower_ext);
+        let with_lower_path = PathBuf::from(with_lower);
+        if is_regular_file(&with_lower_path) {
+            return Some(with_lower_path);
+        }
+        #[cfg(not(windows))]
+        {
+            if lower_ext != ext {
+                let mut with_ext = candidate.as_os_str().to_os_string();
+                with_ext.push(ext);
+                let with_ext_path = PathBuf::from(with_ext);
+                if is_regular_file(&with_ext_path) {
+                    return Some(with_ext_path);
+                }
+            }
+            let upper_ext = ext.to_ascii_uppercase();
+            if upper_ext != ext && upper_ext != lower_ext {
+                let mut with_upper = candidate.as_os_str().to_os_string();
+                with_upper.push(&upper_ext);
+                let with_upper_path = PathBuf::from(with_upper);
+                if is_regular_file(&with_upper_path) {
+                    return Some(with_upper_path);
+                }
             }
         }
     }
-    #[cfg(not(windows))]
-    let _ = env_map;
     None
+}
+
+fn is_regular_file(path: &Path) -> bool {
+    let Ok(metadata) = fs::metadata(path) else {
+        return false;
+    };
+    metadata.is_file()
 }
 
 fn is_executable_file(path: &Path) -> bool {
@@ -262,6 +402,25 @@ fn is_executable_file(path: &Path) -> bool {
     {
         metadata.is_file()
     }
+}
+
+/// Builds a `tokio::process::Command` for an already-resolved executable path,
+/// setting `CREATE_NO_WINDOW` on Windows to avoid spawning visible console windows.
+pub fn tokio_command_for_program(program: &Path) -> Command {
+    let mut cmd = Command::new(program);
+    hide_console_window(&mut cmd);
+    cmd
+}
+
+/// Resolves `command` via `resolve_command_in_env` (falling back to the raw `command`
+/// if not found so spawn error reporting stays accurate) and configures Windows
+/// `CREATE_NO_WINDOW`.
+pub fn resolved_tokio_command(command: &str, env_map: &BTreeMap<String, String>) -> Command {
+    let program = match resolve_command_in_env(command, env_map) {
+        Some(path) => path,
+        None => PathBuf::from(command),
+    };
+    tokio_command_for_program(&program)
 }
 
 async fn run_shell_capture_with_timeout(
@@ -427,7 +586,13 @@ pub async fn capture_login_env(
 
 #[cfg(test)]
 mod tests {
-    use super::{extract_sentinel_env, parse_nul_env, sanitize_env};
+    use std::collections::BTreeMap;
+    use std::fs;
+
+    use super::{
+        extract_sentinel_env, normalize_windows_env, parse_nul_env,
+        resolve_command_in_env_for_platform, sanitize_env,
+    };
 
     #[test]
     fn parses_nul_delimited_env_with_equals_in_value() {
@@ -490,6 +655,165 @@ mod tests {
         assert_eq!(
             sanitized.get("LANG").map(String::as_str),
             Some("en_US.UTF-8")
+        );
+    }
+
+    #[test]
+    fn normalizes_windows_path_pathext_comspec_and_home() {
+        let mut env_map = BTreeMap::new();
+        env_map.insert("Path".to_string(), "C:\\Windows\\System32".to_string());
+        env_map.insert("PathExt".to_string(), ".COM;.EXE;.BAT;.CMD".to_string());
+        env_map.insert(
+            "ComSpec".to_string(),
+            "C:\\Windows\\System32\\cmd.exe".to_string(),
+        );
+        env_map.insert("USERPROFILE".to_string(), "C:\\Users\\alice".to_string());
+
+        normalize_windows_env(&mut env_map);
+
+        assert!(!env_map.contains_key("Path"));
+        assert!(!env_map.contains_key("PathExt"));
+        assert!(!env_map.contains_key("ComSpec"));
+        assert_eq!(
+            env_map.get("PATH").map(String::as_str),
+            Some("C:\\Windows\\System32")
+        );
+        assert_eq!(
+            env_map.get("PATHEXT").map(String::as_str),
+            Some(".COM;.EXE;.BAT;.CMD")
+        );
+        assert_eq!(
+            env_map.get("COMSPEC").map(String::as_str),
+            Some("C:\\Windows\\System32\\cmd.exe")
+        );
+        assert_eq!(
+            env_map.get("HOME").map(String::as_str),
+            Some("C:\\Users\\alice")
+        );
+    }
+
+    #[test]
+    fn windows_resolution_ignores_extensionless_shim_and_prefers_cmd() {
+        let temp = match tempfile::tempdir() {
+            Ok(dir) => dir,
+            Err(err) => panic!("failed to create tempdir: {err}"),
+        };
+        let bin_dir = temp.path();
+        if let Err(err) = fs::write(bin_dir.join("opencode"), "#!/bin/sh\n") {
+            panic!("failed to write extensionless shim: {err}");
+        }
+        if let Err(err) = fs::write(bin_dir.join("opencode.cmd"), "@echo off\r\n") {
+            panic!("failed to write .cmd shim: {err}");
+        }
+
+        let mut env_map = BTreeMap::new();
+        env_map.insert("PATH".to_string(), bin_dir.to_string_lossy().into_owned());
+
+        let resolved = resolve_command_in_env_for_platform("opencode", &env_map, true);
+        assert_eq!(resolved, Some(bin_dir.join("opencode.cmd")));
+    }
+
+    #[test]
+    fn windows_resolution_prefers_native_exe_before_cmd_even_if_cmd_first_in_pathext() {
+        let temp = match tempfile::tempdir() {
+            Ok(dir) => dir,
+            Err(err) => panic!("failed to create tempdir: {err}"),
+        };
+        let bin_dir = temp.path();
+        if let Err(err) = fs::write(bin_dir.join("tool"), "#!/bin/sh\n") {
+            panic!("failed to write extensionless shim: {err}");
+        }
+        if let Err(err) = fs::write(bin_dir.join("tool.cmd"), "@echo off\r\n") {
+            panic!("failed to write .cmd shim: {err}");
+        }
+        if let Err(err) = fs::write(bin_dir.join("tool.exe"), "MZ") {
+            panic!("failed to write .exe binary: {err}");
+        }
+
+        let mut env_map = BTreeMap::new();
+        env_map.insert("PATH".to_string(), bin_dir.to_string_lossy().into_owned());
+        env_map.insert("PathExt".to_string(), ".cmd;.exe".to_string());
+
+        let resolved = resolve_command_in_env_for_platform("tool", &env_map, true);
+        assert_eq!(resolved, Some(bin_dir.join("tool.exe")));
+    }
+
+    #[test]
+    fn windows_resolution_ignores_script_extensions_and_falls_back_when_none_spawnable() {
+        let temp = match tempfile::tempdir() {
+            Ok(dir) => dir,
+            Err(err) => panic!("failed to create tempdir: {err}"),
+        };
+        let bin_dir = temp.path();
+        if let Err(err) = fs::write(bin_dir.join("onlyscript.ps1"), "Write-Host hi\n") {
+            panic!("failed to write .ps1: {err}");
+        }
+        if let Err(err) = fs::write(bin_dir.join("onlyscript.vbs"), "WScript.Echo 1\n") {
+            panic!("failed to write .vbs: {err}");
+        }
+        if let Err(err) = fs::write(bin_dir.join("onlyextensionless"), "#!/bin/sh\n") {
+            panic!("failed to write extensionless file: {err}");
+        }
+        if let Err(err) = fs::write(bin_dir.join("fallback.bat"), "@echo off\r\n") {
+            panic!("failed to write .bat: {err}");
+        }
+
+        let mut env_map = BTreeMap::new();
+        env_map.insert("PATH".to_string(), bin_dir.to_string_lossy().into_owned());
+        env_map.insert("PATHEXT".to_string(), ".VBS;.JS;.PS1".to_string());
+
+        assert_eq!(
+            resolve_command_in_env_for_platform("onlyscript", &env_map, true),
+            None
+        );
+        assert_eq!(
+            resolve_command_in_env_for_platform("onlyextensionless", &env_map, true),
+            None
+        );
+        assert_eq!(
+            resolve_command_in_env_for_platform("fallback", &env_map, true),
+            Some(bin_dir.join("fallback.bat"))
+        );
+    }
+
+    #[test]
+    fn windows_resolution_supports_explicit_extension_and_direct_paths() {
+        let temp = match tempfile::tempdir() {
+            Ok(dir) => dir,
+            Err(err) => panic!("failed to create tempdir: {err}"),
+        };
+        let bin_dir = temp.path();
+        let direct_exe = bin_dir.join("claude.exe");
+        let direct_extensionless = bin_dir.join("claude");
+        if let Err(err) = fs::write(&direct_exe, "MZ") {
+            panic!("failed to write claude.exe: {err}");
+        }
+        if let Err(err) = fs::write(&direct_extensionless, "#!/bin/sh\n") {
+            panic!("failed to write extensionless claude: {err}");
+        }
+
+        let mut env_map = BTreeMap::new();
+        env_map.insert("PATH".to_string(), bin_dir.to_string_lossy().into_owned());
+
+        // Direct path with explicit extension resolves.
+        let direct_exe_str = direct_exe.to_string_lossy().into_owned();
+        assert_eq!(
+            resolve_command_in_env_for_platform(&direct_exe_str, &env_map, true),
+            Some(direct_exe.clone())
+        );
+        // Direct path without extension resolves to .exe, never the extensionless file.
+        let direct_no_ext_str = direct_extensionless.to_string_lossy().into_owned();
+        assert_eq!(
+            resolve_command_in_env_for_platform(&direct_no_ext_str, &env_map, true),
+            Some(direct_exe)
+        );
+        // Command with explicit .ps1 is rejected on Windows.
+        if let Err(err) = fs::write(bin_dir.join("helper.ps1"), "echo hi\n") {
+            panic!("failed to write helper.ps1: {err}");
+        }
+        assert_eq!(
+            resolve_command_in_env_for_platform("helper.ps1", &env_map, true),
+            None
         );
     }
 }

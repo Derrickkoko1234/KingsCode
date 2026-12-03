@@ -9,8 +9,8 @@ use ts_rs::TS;
 
 use crate::{
     AcpAgentConfig, AcpAgentEnvVar, AgentAccount, AgentAuthMethod, AgentAuthMethodKind,
-    AgentAuthState, AgentConfigChoice, AgentConfigOption, AgentConfigValue, AgentInstall,
-    AgentInstallLatest, AgentInstallParams, AgentInstallPhase, AgentInstallResult,
+    AgentAuthState, AgentBackgroundTask, AgentConfigChoice, AgentConfigOption, AgentConfigValue,
+    AgentInstall, AgentInstallLatest, AgentInstallParams, AgentInstallPhase, AgentInstallResult,
     AgentListSkillsParams, AgentListSkillsResult, AgentLogin, AgentLoginIdParams,
     AgentLoginInputParams, AgentLoginPhase, AgentLoginResult, AgentLoginStartParams,
     AgentLogoutParams, AgentProbe, AgentProbeParams, AgentProbeResult, AgentRegistryAgent,
@@ -181,6 +181,7 @@ pub fn export_typescript_bindings(package_src_dir: &Path) -> Result<(), String> 
         export_one::<AttachmentRef>,
         export_one::<PlanEntry>,
         export_one::<InFlightMessage>,
+        export_one::<AgentBackgroundTask>,
         export_one::<InFlightSnapshot>,
         export_one::<ThreadEventRecord>,
         export_one::<SystemInfo>,

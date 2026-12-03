@@ -558,6 +558,7 @@ async fn run_streaming_git_clone(
 ) -> Result<(), String> {
     let target_str = target_dir.to_string_lossy().into_owned();
     let mut cmd = Command::new("git");
+    crate::runner::hide_console_window(&mut cmd);
     cmd.arg("clone")
         .arg("--progress")
         .arg("--")
@@ -723,7 +724,11 @@ async fn terminate_process_group(raw_pgid: i32) {
         tokio::time::sleep(Duration::from_millis(250)).await;
         let _ = nix::sys::signal::killpg(pgid, nix::sys::signal::Signal::SIGKILL);
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    if let Ok(pid) = u32::try_from(raw_pgid) {
+        crate::runner::kill_windows_process_tree(pid).await;
+    }
+    #[cfg(not(any(unix, windows)))]
     let _ = raw_pgid;
 }
 
@@ -733,7 +738,11 @@ fn kill_process_group_force(raw_pgid: i32) {
         let pgid = nix::unistd::Pid::from_raw(raw_pgid);
         let _ = nix::sys::signal::killpg(pgid, nix::sys::signal::Signal::SIGKILL);
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    if let Ok(pid) = u32::try_from(raw_pgid) {
+        crate::runner::spawn_kill_windows_process_tree(pid);
+    }
+    #[cfg(not(any(unix, windows)))]
     let _ = raw_pgid;
 }
 
@@ -1235,6 +1244,7 @@ async fn probe_git(
     base_env: &BTreeMap<String, String>,
 ) -> (bool, Option<String>, Option<String>) {
     let mut cmd = Command::new("git");
+    crate::runner::hide_console_window(&mut cmd);
     cmd.arg("--version")
         .current_dir(cwd)
         .stdin(Stdio::null())

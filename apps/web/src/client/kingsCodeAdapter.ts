@@ -448,6 +448,7 @@ import {
 } from "./kingsCodeSubagents";
 import { createKingsCodePreviewRegistry } from "./kingsCodePreview";
 import { listAvailableEditorsNative } from "../bridge/tauriNative";
+import { pendingBackgroundTasksFromAgent } from "./kingsCodeBackgroundTasks";
 import {
   KINGSCODE_PULL_REQUEST_METHODS,
   PULL_REQUEST_SYNC_INTERVAL_MS,
@@ -5051,6 +5052,7 @@ function buildThreadProjectionWithClipping(
             forkedFrom: null,
             createdAt,
             updatedAt,
+            pendingBackgroundTasks: pendingBackgroundTasksFromAgent(inFlight?.backgroundTasks),
           },
         ];
 
@@ -8740,13 +8742,8 @@ export function createKingsCodeRpcSessionLayer(
                               }
                             : t,
                         );
-                        currentInFlight = {
-                          messages: [],
-                          pendingApprovals: currentInFlight.pendingApprovals,
-                          ...(currentInFlight.pendingUserInputs !== undefined
-                            ? { pendingUserInputs: currentInFlight.pendingUserInputs }
-                            : {}),
-                        };
+                        // Background tasks outlive the turn that started them, so they stay.
+                        currentInFlight = { ...currentInFlight, messages: [] };
                         setLiveDeltas([]);
                       } else if (event.kind === "context_usage") {
                         currentTurns = currentTurns.map((t) =>
@@ -8765,17 +8762,16 @@ export function createKingsCodeRpcSessionLayer(
                         event.status === "running"
                       ) {
                         currentInFlight = {
+                          ...currentInFlight,
                           messages: currentInFlight.messages.filter(
                             (m) => m.turnId !== event.turn_id,
                           ),
-                          pendingApprovals: currentInFlight.pendingApprovals,
-                          ...(currentInFlight.pendingUserInputs !== undefined
-                            ? { pendingUserInputs: currentInFlight.pendingUserInputs }
-                            : {}),
                         };
                         setLiveDeltas(
                           currentLiveDeltas.filter(
-                            (d) => d.kind === "tool_output_delta" || d.turn_id !== event.turn_id,
+                            (d) =>
+                              (d.kind !== "text_delta" && d.kind !== "thinking_delta") ||
+                              d.turn_id !== event.turn_id,
                           ),
                         );
                       } else if (
@@ -8785,7 +8781,7 @@ export function createKingsCodeRpcSessionLayer(
                         setLiveDeltas(
                           currentLiveDeltas.filter(
                             (d) =>
-                              d.kind === "tool_output_delta" ||
+                              (d.kind !== "text_delta" && d.kind !== "thinking_delta") ||
                               d.turn_id !== event.turn_id ||
                               d.message_id !== event.message_id ||
                               d.content_index !== event.content_index,
@@ -8798,7 +8794,20 @@ export function createKingsCodeRpcSessionLayer(
                       if (deltas.length === 0) {
                         return;
                       }
-                      appendLiveDeltas(deltas);
+                      // A background task set replaces the last one; it is state, not a stream.
+                      const streamed: EphemeralDelta[] = [];
+                      for (const delta of deltas) {
+                        if (delta.kind === "background_tasks_changed") {
+                          const { backgroundTasks: _previous, ...rest } = currentInFlight;
+                          currentInFlight =
+                            delta.tasks.length > 0
+                              ? { ...rest, backgroundTasks: delta.tasks }
+                              : rest;
+                        } else {
+                          streamed.push(delta);
+                        }
+                      }
+                      appendLiveDeltas(streamed);
                       scheduleProjectionSnapshot();
                     },
                     onError: (err) => {

@@ -8,11 +8,10 @@ use std::time::Duration;
 
 use kingscode_protocol::{AcpAgentConfig, ClaudeSettingsSource, EnvHealth, ToolProbeStatus};
 use serde_json::Value;
-use tokio::process::Command;
 
-use crate::shell::resolve_command_in_env;
+use crate::shell::{resolve_command_in_env, tokio_command_for_program};
 
-const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Minimum supported Claude Code CLI version (`2.0.0`).
 pub const MIN_CLAUDE_VERSION: (u64, u64, u64) = (2, 0, 0);
@@ -204,12 +203,25 @@ pub fn inspect_claude_settings_sources(
     sources
 }
 
-async fn probe_tool(
+fn is_broken_shim_message(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    const PATTERNS: [&str; 5] = [
+        "cannot find the path",
+        "cannot find the file",
+        "is not recognized",
+        "no such file or directory",
+        "enoent",
+    ];
+    PATTERNS.iter().any(|pattern| lower.contains(pattern))
+}
+
+async fn probe_tool_with_timeout(
     name: &str,
     command: &str,
     version_args: &[&str],
     env_map: &BTreeMap<String, String>,
     check_git_min: bool,
+    timeout: Duration,
 ) -> ToolProbeStatus {
     let Some(resolved_path) = resolve_command_in_env(command, env_map) else {
         return ToolProbeStatus {
@@ -224,20 +236,28 @@ async fn probe_tool(
     };
 
     let path_str = resolved_path.to_string_lossy().into_owned();
-    let mut cmd = Command::new(&resolved_path);
+    let mut cmd = tokio_command_for_program(&resolved_path);
     cmd.args(version_args)
         .env_clear()
         .envs(env_map)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
 
     #[cfg(unix)]
     cmd.process_group(0);
 
-    let output = match tokio::time::timeout(PROBE_TIMEOUT, cmd.output()).await {
+    let output = match tokio::time::timeout(timeout, cmd.output()).await {
         Ok(Ok(out)) => out,
         Ok(Err(err)) => {
+            let error_msg = if err.raw_os_error() == Some(193) {
+                format!(
+                    "'{command}' at '{path_str}' is not a valid Windows executable — the installation or shim appears broken ({err})"
+                )
+            } else {
+                format!("failed to execute '{command}': {err}")
+            };
             return ToolProbeStatus {
                 name: name.to_string(),
                 command: command.to_string(),
@@ -245,7 +265,7 @@ async fn probe_tool(
                 path: Some(path_str),
                 version: None,
                 meets_minimum: false,
-                error: Some(format!("failed to execute '{command}': {err}")),
+                error: Some(error_msg),
             };
         }
         Err(_) => {
@@ -255,7 +275,7 @@ async fn probe_tool(
                 found: true,
                 path: Some(path_str),
                 version: None,
-                meets_minimum: false,
+                meets_minimum: true,
                 error: Some(format!("timed out running '{command} --version'")),
             };
         }
@@ -271,17 +291,31 @@ async fn probe_tool(
         .map(str::to_string);
 
     if !output.status.success() {
+        let broken_line = stdout_text
+            .lines()
+            .chain(stderr_text.lines())
+            .map(str::trim)
+            .find(|line| !line.is_empty() && is_broken_shim_message(line))
+            .map(str::to_string);
+        let error_msg = if let Some(line) = broken_line {
+            format!(
+                "'{command}' installation appears broken (exited with status {}: {line})",
+                output.status
+            )
+        } else {
+            match first_line {
+                Some(line) => format!("exited with status {}: {line}", output.status),
+                None => format!("exited with status {}", output.status),
+            }
+        };
         return ToolProbeStatus {
             name: name.to_string(),
             command: command.to_string(),
             found: true,
             path: Some(path_str),
-            version: first_line.clone(),
+            version: None,
             meets_minimum: false,
-            error: Some(match first_line {
-                Some(line) => format!("exited with status {}: {line}", output.status),
-                None => format!("exited with status {}", output.status),
-            }),
+            error: Some(error_msg),
         };
     }
 
@@ -315,6 +349,33 @@ async fn probe_tool(
     }
 }
 
+/// Builds user-facing environment warnings from the Git probe and API key status.
+pub(crate) fn build_env_warnings(
+    git: &ToolProbeStatus,
+    anthropic_api_key_set: bool,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if !git.found || (!git.meets_minimum && git.version.is_some()) {
+        warnings.push(
+            "Git >= 2.26 is required for KingsCode worktree and checkpoint safety.".to_string(),
+        );
+    } else if git.found
+        && git.version.is_none()
+        && let Some(err) = git.error.as_deref()
+    {
+        warnings.push(format!(
+            "Could not verify Git version ({err}). Click Refresh in Diagnostics to retry."
+        ));
+    }
+    if anthropic_api_key_set {
+        warnings.push(
+            "ANTHROPIC_API_KEY is set in your login environment. Claude Code and ACP agents may use API billing instead of subscription billing."
+                .to_string(),
+        );
+    }
+    warnings
+}
+
 /// Probes all Phase 1/v1 required tools and configured ACP agents using the captured environment.
 pub async fn probe_environment(
     login_shell: &str,
@@ -323,11 +384,72 @@ pub async fn probe_environment(
     from_cache: bool,
     refreshed_at_ms: Option<i64>,
 ) -> EnvHealth {
+    probe_environment_with_timeout(
+        login_shell,
+        env_map,
+        acp_agents,
+        from_cache,
+        refreshed_at_ms,
+        PROBE_TIMEOUT,
+    )
+    .await
+}
+
+async fn probe_environment_with_timeout(
+    login_shell: &str,
+    env_map: &BTreeMap<String, String>,
+    acp_agents: &[AcpAgentConfig],
+    from_cache: bool,
+    refreshed_at_ms: Option<i64>,
+    timeout: Duration,
+) -> EnvHealth {
+    let mut probed_slots: Vec<Option<ToolProbeStatus>> = vec![None; acp_agents.len()];
+    let mut join_set: tokio::task::JoinSet<(usize, ToolProbeStatus)> = tokio::task::JoinSet::new();
+
+    for (idx, agent) in acp_agents.iter().enumerate() {
+        if !agent.enabled {
+            if let Some(slot) = probed_slots.get_mut(idx) {
+                *slot = Some(ToolProbeStatus {
+                    name: agent.display_name.clone(),
+                    command: agent.command.clone(),
+                    found: false,
+                    path: None,
+                    version: None,
+                    meets_minimum: false,
+                    error: Some("Disabled in settings".to_string()),
+                });
+            }
+            continue;
+        }
+        let display_name = agent.display_name.clone();
+        let command = agent.command.clone();
+        let env_cloned = env_map.clone();
+        join_set.spawn(async move {
+            let status = probe_tool_with_timeout(
+                &display_name,
+                &command,
+                &["--version"],
+                &env_cloned,
+                false,
+                timeout,
+            )
+            .await;
+            (idx, status)
+        });
+    }
+
     let (git, mut claude, gh, node) = tokio::join!(
-        probe_tool("Git", "git", &["--version"], env_map, true),
-        probe_tool("Claude Code", "claude", &["--version"], env_map, false),
-        probe_tool("GitHub CLI", "gh", &["--version"], env_map, false),
-        probe_tool("Node.js", "node", &["--version"], env_map, false),
+        probe_tool_with_timeout("Git", "git", &["--version"], env_map, true, timeout),
+        probe_tool_with_timeout(
+            "Claude Code",
+            "claude",
+            &["--version"],
+            env_map,
+            false,
+            timeout
+        ),
+        probe_tool_with_timeout("GitHub CLI", "gh", &["--version"], env_map, false, timeout),
+        probe_tool_with_timeout("Node.js", "node", &["--version"], env_map, false, timeout),
     );
 
     if claude.found && claude.error.is_none() {
@@ -349,47 +471,40 @@ pub async fn probe_environment(
         }
     }
 
+    while let Some(joined) = join_set.join_next().await {
+        match joined {
+            Ok((idx, status)) => {
+                if let Some(slot) = probed_slots.get_mut(idx) {
+                    *slot = Some(status);
+                }
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "ACP agent probe task failed");
+            }
+        }
+    }
+
     let mut probed_acp = Vec::with_capacity(acp_agents.len());
-    for agent in acp_agents {
-        if !agent.enabled {
-            probed_acp.push(ToolProbeStatus {
+    for (agent, slot) in acp_agents.iter().zip(probed_slots) {
+        match slot {
+            Some(status) => probed_acp.push(status),
+            None => probed_acp.push(ToolProbeStatus {
                 name: agent.display_name.clone(),
                 command: agent.command.clone(),
                 found: false,
                 path: None,
                 version: None,
                 meets_minimum: false,
-                error: Some("Disabled in settings".to_string()),
-            });
-            continue;
+                error: Some("Probe task failed unexpectedly".to_string()),
+            }),
         }
-        let status = probe_tool(
-            &agent.display_name,
-            &agent.command,
-            &["--version"],
-            env_map,
-            false,
-        )
-        .await;
-        probed_acp.push(status);
     }
 
     let anthropic_api_key_set = env_map
         .get("ANTHROPIC_API_KEY")
         .is_some_and(|val| !val.trim().is_empty());
 
-    let mut warnings = Vec::new();
-    if !git.found || !git.meets_minimum {
-        warnings.push(
-            "Git >= 2.26 is required for KingsCode worktree and checkpoint safety.".to_string(),
-        );
-    }
-    if anthropic_api_key_set {
-        warnings.push(
-            "ANTHROPIC_API_KEY is set in your login environment. Claude Code and ACP agents may use API billing instead of subscription billing."
-                .to_string(),
-        );
-    }
+    let warnings = build_env_warnings(&git, anthropic_api_key_set);
 
     EnvHealth {
         login_shell: login_shell.to_string(),
@@ -415,11 +530,15 @@ mod tests {
     #[cfg(unix)]
     use std::collections::BTreeMap;
     use std::fs;
+    #[cfg(unix)]
+    use std::time::Duration;
 
+    #[cfg(unix)]
+    use kingscode_protocol::{AcpAgentConfig, ProviderKind};
     use kingscode_protocol::ClaudeSettingsSource;
 
     #[cfg(unix)]
-    use super::probe_environment;
+    use super::{probe_environment, probe_environment_with_timeout, probe_tool_with_timeout};
     use super::{
         MIN_CLAUDE_VERSION, inspect_claude_settings_sources, meets_claude_minimum,
         meets_git_minimum, parse_git_version,
@@ -579,5 +698,223 @@ mod tests {
             health.claude.error.as_deref(),
             Some("Claude Code >= 2.0.0 is required (found 1.0.99 (Claude Code))")
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn probe_tool_timeout_marks_found_and_meets_minimum() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = match tempfile::tempdir() {
+            Ok(dir) => dir,
+            Err(err) => panic!("failed to create tempdir: {err}"),
+        };
+        let bin_dir = temp.path().join("bin");
+        if let Err(err) = fs::create_dir_all(&bin_dir) {
+            panic!("failed to create bin dir: {err}");
+        }
+        let slow_tool = bin_dir.join("slowtool");
+        if let Err(err) = fs::write(&slow_tool, "#!/bin/sh\nexec /bin/sleep 5\n") {
+            panic!("failed to write slow script: {err}");
+        }
+        if let Err(err) = fs::set_permissions(&slow_tool, fs::Permissions::from_mode(0o755)) {
+            panic!("failed to chmod slow script: {err}");
+        }
+
+        let mut env_map = BTreeMap::new();
+        env_map.insert("PATH".to_string(), bin_dir.to_string_lossy().into_owned());
+
+        let status = probe_tool_with_timeout(
+            "Slow Tool",
+            "slowtool",
+            &["--version"],
+            &env_map,
+            false,
+            Duration::from_millis(50),
+        )
+        .await;
+
+        assert!(status.found);
+        assert_eq!(
+            status.path.as_deref(),
+            Some(slow_tool.to_string_lossy().as_ref())
+        );
+        assert_eq!(status.version, None);
+        assert!(status.meets_minimum);
+        assert_eq!(
+            status.error.as_deref(),
+            Some("timed out running 'slowtool --version'")
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn git_timeout_does_not_emit_outdated_git_warning() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = match tempfile::tempdir() {
+            Ok(dir) => dir,
+            Err(err) => panic!("failed to create tempdir: {err}"),
+        };
+        let bin_dir = temp.path().join("bin");
+        if let Err(err) = fs::create_dir_all(&bin_dir) {
+            panic!("failed to create bin dir: {err}");
+        }
+        let slow_git = bin_dir.join("git");
+        if let Err(err) = fs::write(&slow_git, "#!/bin/sh\nexec /bin/sleep 5\n") {
+            panic!("failed to write slow git script: {err}");
+        }
+        if let Err(err) = fs::set_permissions(&slow_git, fs::Permissions::from_mode(0o755)) {
+            panic!("failed to chmod slow git script: {err}");
+        }
+
+        let mut env_map = BTreeMap::new();
+        env_map.insert("PATH".to_string(), bin_dir.to_string_lossy().into_owned());
+
+        let health = probe_environment_with_timeout(
+            "/bin/zsh",
+            &env_map,
+            &[],
+            false,
+            Some(100),
+            Duration::from_millis(50),
+        )
+        .await;
+
+        assert!(health.git.found);
+        assert!(health.git.meets_minimum);
+        assert_eq!(health.git.version, None);
+        assert_eq!(
+            health.git.error.as_deref(),
+            Some("timed out running 'git --version'")
+        );
+        assert!(
+            !health
+                .warnings
+                .iter()
+                .any(|w| w.contains("Git >= 2.26 is required")),
+            "unexpected outdated Git warning: {:?}",
+            health.warnings
+        );
+        assert!(
+            health
+                .warnings
+                .iter()
+                .any(|w| w.contains("Could not verify Git version")),
+            "expected verification retry warning: {:?}",
+            health.warnings
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn broken_shim_nonzero_exit_reports_broken_installation_and_preserves_acp_order() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = match tempfile::tempdir() {
+            Ok(dir) => dir,
+            Err(err) => panic!("failed to create tempdir: {err}"),
+        };
+        let bin_dir = temp.path().join("bin");
+        if let Err(err) = fs::create_dir_all(&bin_dir) {
+            panic!("failed to create bin dir: {err}");
+        }
+        let broken_shim = bin_dir.join("broken-agent");
+        if let Err(err) = fs::write(
+            &broken_shim,
+            "#!/bin/sh\necho 'The system cannot find the path specified.' >&2\nexit 1\n",
+        ) {
+            panic!("failed to write broken shim: {err}");
+        }
+        if let Err(err) = fs::set_permissions(&broken_shim, fs::Permissions::from_mode(0o755)) {
+            panic!("failed to chmod broken shim: {err}");
+        }
+
+        let ok_agent = bin_dir.join("ok-agent");
+        if let Err(err) = fs::write(&ok_agent, "#!/bin/sh\necho 'ok-agent 1.2.3'\n") {
+            panic!("failed to write ok agent: {err}");
+        }
+        if let Err(err) = fs::set_permissions(&ok_agent, fs::Permissions::from_mode(0o755)) {
+            panic!("failed to chmod ok agent: {err}");
+        }
+
+        let mut env_map = BTreeMap::new();
+        env_map.insert("PATH".to_string(), bin_dir.to_string_lossy().into_owned());
+
+        let agents = vec![
+            AcpAgentConfig {
+                id: "broken".to_string(),
+                display_name: "Broken Agent".to_string(),
+                command: "broken-agent".to_string(),
+                args: Vec::new(),
+                default_model: None,
+                enabled: true,
+                provider: ProviderKind::Acp,
+                env: Vec::new(),
+            },
+            AcpAgentConfig {
+                id: "disabled".to_string(),
+                display_name: "Disabled Agent".to_string(),
+                command: "disabled-agent".to_string(),
+                args: Vec::new(),
+                default_model: None,
+                enabled: false,
+                provider: ProviderKind::Acp,
+                env: Vec::new(),
+            },
+            AcpAgentConfig {
+                id: "ok".to_string(),
+                display_name: "Ok Agent".to_string(),
+                command: "ok-agent".to_string(),
+                args: Vec::new(),
+                default_model: None,
+                enabled: true,
+                provider: ProviderKind::Acp,
+                env: Vec::new(),
+            },
+        ];
+
+        let health = probe_environment_with_timeout(
+            "/bin/zsh",
+            &env_map,
+            &agents,
+            false,
+            Some(100),
+            // A ceiling only: the scripts exit at once, but a loaded CI runner can be slow to spawn them.
+            Duration::from_secs(30),
+        )
+        .await;
+
+        assert_eq!(health.acp_agents.len(), 3);
+        let Some(first) = health.acp_agents.first() else {
+            panic!("expected first agent");
+        };
+        assert_eq!(first.command, "broken-agent");
+        assert!(first.found);
+        assert!(!first.meets_minimum);
+        assert_eq!(first.version, None);
+        assert!(
+            first
+                .error
+                .as_deref()
+                .is_some_and(|err| err.contains("installation appears broken")),
+            "unexpected broken shim error: {:?}",
+            first.error
+        );
+
+        let Some(second) = health.acp_agents.get(1) else {
+            panic!("expected second agent");
+        };
+        assert_eq!(second.command, "disabled-agent");
+        assert!(!second.found);
+        assert_eq!(second.error.as_deref(), Some("Disabled in settings"));
+
+        let Some(third) = health.acp_agents.get(2) else {
+            panic!("expected third agent");
+        };
+        assert_eq!(third.command, "ok-agent");
+        assert!(third.found);
+        assert!(third.meets_minimum);
+        assert_eq!(third.version.as_deref(), Some("ok-agent 1.2.3"));
     }
 }

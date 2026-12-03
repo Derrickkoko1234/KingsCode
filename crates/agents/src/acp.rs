@@ -19,7 +19,8 @@ use kingscode_protocol::{
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
-use tokio::process::{Child, Command};
+use kingscode_env::shell::resolved_tokio_command;
+use tokio::process::Child;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 use tokio_util::codec::{FramedRead, LinesCodec};
@@ -654,7 +655,7 @@ pub(crate) async fn spawn_acp_process(
     store: &CoreStore,
 ) -> Result<RunningProcess, String> {
     ensure_codex_home(env);
-    let mut cmd = Command::new(command);
+    let mut cmd = resolved_tokio_command(command, env);
     cmd.args(args)
         .current_dir(cwd)
         .env_clear()
@@ -749,11 +750,12 @@ pub(crate) async fn spawn_acp_process(
                 let Ok(line) = item else {
                     break;
                 };
+                let clean_line = crate::process::strip_ansi_escapes(&line);
                 let mut guard = tail_ref.lock();
                 if !guard.is_empty() {
                     guard.push('\n');
                 }
-                guard.push_str(&line);
+                guard.push_str(&clean_line);
                 truncate_to_tail(&mut guard, STDERR_TAIL_MAX_BYTES);
             }
         });

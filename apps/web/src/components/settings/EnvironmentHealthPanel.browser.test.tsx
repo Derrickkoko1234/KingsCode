@@ -104,3 +104,105 @@ it("renders Claude Code settings sources with counts, rules, and hook events", a
   await expect.element(screen.getByText("PreToolUse")).toBeVisible();
   await expect.element(screen.getByText("/repo/.claude/settings.local.json")).toBeVisible();
 });
+
+it("renders Timed out, Error, Outdated, Warning, Not found, Ready badges and displays path alongside error", async () => {
+  const health: EnvHealth = {
+    loginShell: "cmd.exe",
+    fromCache: false,
+    refreshedAtMs: 1_700_000_000_000,
+    git: {
+      name: "Git",
+      command: "git",
+      found: true,
+      path: "C:\\Git\\git.exe",
+      version: "2.25.0",
+      meetsMinimum: false,
+      error: "Git >= 2.26 is required for safe worktree and checkpoint operations.",
+    },
+    claude: {
+      name: "Claude Code",
+      command: "claude",
+      found: true,
+      path: "C:\\npm\\claude.cmd",
+      version: null,
+      meetsMinimum: true,
+      error: "timed out running 'claude --version'",
+    },
+    gh: {
+      name: "GitHub CLI",
+      command: "gh",
+      found: false,
+      path: null,
+      version: null,
+      meetsMinimum: false,
+      error: "'gh' was not found on PATH",
+    },
+    node: {
+      name: "Node.js",
+      command: "node",
+      found: true,
+      path: "C:\\nodejs\\node.exe",
+      version: "v22.0.0",
+      meetsMinimum: true,
+      error: null,
+    },
+    acpAgents: [
+      {
+        name: "OpenCode",
+        command: "opencode",
+        found: true,
+        path: "C:\\npm\\opencode.cmd",
+        version: null,
+        meetsMinimum: false,
+        error: "'opencode' at 'C:\\npm\\opencode.cmd' is not a valid Windows executable",
+      },
+      {
+        name: "Custom Agent",
+        command: "custom-agent",
+        found: true,
+        path: "C:\\bin\\custom-agent.exe",
+        version: "1.0.0",
+        meetsMinimum: true,
+        error: "Non-fatal probe warning",
+      },
+    ],
+    configuredAgents: [],
+    anthropicApiKeySet: false,
+    warnings: [],
+    claudeSettingsSources: [],
+  };
+
+  mockState.request.mockResolvedValue(health);
+
+  await using screen = await render(<EnvironmentHealthPanel />);
+
+  await expect.element(screen.getByText("Outdated")).toBeVisible();
+  await expect.element(screen.getByText("C:\\Git\\git.exe")).toBeVisible();
+  await expect
+    .element(
+      screen.getByText("Git >= 2.26 is required for safe worktree and checkpoint operations."),
+    )
+    .toBeVisible();
+
+  await expect.element(screen.getByText("Timed out")).toBeVisible();
+  await expect.element(screen.getByText("C:\\npm\\claude.cmd")).toBeVisible();
+  await expect.element(screen.getByText("timed out running 'claude --version'")).toBeVisible();
+
+  await expect.element(screen.getByText("Not found")).toBeVisible();
+  await expect.element(screen.getByText("'gh' was not found on PATH")).toBeVisible();
+
+  await expect.element(screen.getByText("Ready")).toBeVisible();
+  await expect.element(screen.getByText("C:\\nodejs\\node.exe")).toBeVisible();
+
+  await expect.element(screen.getByText("Error")).toBeVisible();
+  await expect.element(screen.getByText("C:\\npm\\opencode.cmd")).toBeVisible();
+  await expect
+    .element(
+      screen.getByText("'opencode' at 'C:\\npm\\opencode.cmd' is not a valid Windows executable"),
+    )
+    .toBeVisible();
+
+  await expect.element(screen.getByText("Warning")).toBeVisible();
+  await expect.element(screen.getByText("C:\\bin\\custom-agent.exe")).toBeVisible();
+  await expect.element(screen.getByText("Non-fatal probe warning")).toBeVisible();
+});

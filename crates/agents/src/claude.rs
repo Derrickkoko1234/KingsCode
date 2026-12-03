@@ -18,15 +18,15 @@ use kingscode_core::CoreStore;
 use kingscode_core::rules::{RuleVerdict, permission_subject_from_claude_tool, rule_candidate};
 use kingscode_protocol::{
     AcpAgentConfig, AgentAccount, AgentAuthMethod, AgentAuthMethodKind, AgentAuthState,
-    AgentConfigChoice, AgentConfigOption, AgentConfigValue, AgentProbe, AgentSlashCommand,
-    AgentUsageLimits, AgentUsageLimitsUnavailableReason, AgentUsageWindow, AgentUsageWindowKind,
-    ApprovalDecision, ApprovalStatus, AttachmentRef, DurableEvent, EphemeralDelta, InteractionMode,
-    ProviderRetryStatus, ThreadStatus, TurnFailureClass, TurnStatus, UserInputAction,
-    UserInputStatus,
+    AgentBackgroundTask, AgentConfigChoice, AgentConfigOption, AgentConfigValue, AgentProbe,
+    AgentSlashCommand, AgentUsageLimits, AgentUsageLimitsUnavailableReason, AgentUsageWindow,
+    AgentUsageWindowKind, ApprovalDecision, ApprovalStatus, AttachmentRef, DurableEvent,
+    EphemeralDelta, InteractionMode, ProviderRetryStatus, ThreadStatus, TurnFailureClass,
+    TurnStatus, UserInputAction, UserInputStatus,
 };
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
-use tokio::process::Command;
+use kingscode_env::shell::resolved_tokio_command;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
 use tracing::{debug, warn};
@@ -589,6 +589,8 @@ pub fn spawn_claude_session_actor(
             pending_user_inputs: HashMap::new(),
             pending_retry: None,
             interrupt_stage: None,
+            background_tasks: Vec::new(),
+            background_task_calls: HashMap::new(),
         };
         actor.run(cmd_rx).await;
     });
@@ -625,9 +627,60 @@ struct ClaudeActor {
     pending_user_inputs: HashMap<String, PendingClaudeUserInput>,
     pending_retry: Option<PendingClaudeRetry>,
     interrupt_stage: Option<(Instant, InterruptStage)>,
+    /// Background tasks the running CLI last reported (`background_tasks_changed`), as published
+    /// to the thread. Emptied when the process stops, since its tasks end with it.
+    background_tasks: Vec<AgentBackgroundTask>,
+    /// The tool call that started each background task, from `task_started`.
+    background_task_calls: HashMap<String, String>,
 }
 
 impl ClaudeActor {
+    /// Replaces the thread's background task set and tells subscribers, if it changed.
+    fn set_background_tasks(&mut self, tasks: Vec<AgentBackgroundTask>) {
+        if tasks == self.background_tasks {
+            return;
+        }
+        self.background_tasks.clone_from(&tasks);
+        self.store.publish_ephemeral_delta(
+            &self.config.thread_id,
+            EphemeralDelta::BackgroundTasksChanged {
+                thread_id: self.config.thread_id.clone(),
+                tasks,
+            },
+        );
+    }
+
+    /// Remembers which tool call started a task. `task_started` can arrive after the
+    /// `background_tasks_changed` that added the task, so a listed task gets its call then.
+    fn record_background_task_call(&mut self, frame: &Value) {
+        let (Some(task_id), Some(call_id)) = (
+            frame.get("task_id").and_then(Value::as_str),
+            frame.get("tool_use_id").and_then(Value::as_str),
+        ) else {
+            return;
+        };
+        self.background_task_calls
+            .insert(task_id.to_string(), call_id.to_string());
+        if self
+            .background_tasks
+            .iter()
+            .any(|task| task.task_id == task_id && task.call_id.is_none())
+        {
+            let tasks = self
+                .background_tasks
+                .iter()
+                .cloned()
+                .map(|mut task| {
+                    if task.task_id == task_id {
+                        task.call_id = Some(call_id.to_string());
+                    }
+                    task
+                })
+                .collect();
+            self.set_background_tasks(tasks);
+        }
+    }
+
     fn notify_active_turns(&self, count: usize) {
         if let Some(ref hook) = self.active_turns_hook {
             hook(count);
@@ -821,6 +874,9 @@ impl ClaudeActor {
         self.pending_frames.clear();
         self.launched_settings = None;
         self.current_permission_mode = "default".to_string();
+        // The CLI's background tasks end with it; a new process reports its own from scratch.
+        self.background_task_calls.clear();
+        self.set_background_tasks(Vec::new());
         if emit_exit_event {
             let stderr_tail = proc_state.stderr_tail.lock().clone();
             self.append_event(
@@ -1677,8 +1733,18 @@ impl ClaudeActor {
         };
         match frame_type.as_str() {
             "system" => {
-                if frame.get("subtype").and_then(Value::as_str) == Some("init") {
+                let subtype = frame.get("subtype").and_then(Value::as_str);
+                if subtype == Some("init") {
                     self.record_session_id(&frame).await;
+                } else if subtype == Some("background_tasks_changed") {
+                    let tasks = parse_claude_background_tasks(&frame, &self.background_task_calls);
+                    self.set_background_tasks(tasks);
+                } else if subtype == Some("task_started") {
+                    self.record_background_task_call(&frame);
+                } else if subtype == Some("task_notification") {
+                    if let Some(task_id) = frame.get("task_id").and_then(Value::as_str) {
+                        self.background_task_calls.remove(task_id);
+                    }
                 } else if let Some(notice) = parse_claude_api_retry(&frame)
                     && let Some(mut turn) = self.active_turn.take()
                 {
@@ -2953,7 +3019,7 @@ pub(crate) async fn run_claude_json_until_cancelled(
     if let Some(effort) = effort.map(str::trim).filter(|effort| !effort.is_empty()) {
         args.extend(["--effort", effort]);
     }
-    let mut cmd = Command::new(&agent.command);
+    let mut cmd = resolved_tokio_command(&agent.command, env);
     cmd.args(&agent.args)
         .args(&args)
         .current_dir(cwd)
@@ -3001,7 +3067,8 @@ pub(crate) async fn run_claude_json_until_cancelled(
         .and_then(Value::as_bool)
         == Some(true);
     if !output.status.success() || is_error {
-        let mut stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let raw_stderr = String::from_utf8_lossy(&output.stderr);
+        let mut stderr = crate::process::strip_ansi_escapes(raw_stderr.trim());
         crate::process::truncate_to_tail(&mut stderr, STDERR_IN_ERROR_MAX_BYTES);
         return Err(match result_text {
             Some(text) => text.to_string(),
@@ -3030,7 +3097,7 @@ async fn run_auth_command(
     cwd: &Path,
     subcommand: &[&str],
 ) -> Result<(String, String, bool), String> {
-    let mut cmd = Command::new(&agent.command);
+    let mut cmd = resolved_tokio_command(&agent.command, env);
     cmd.args(&agent.args)
         .arg("auth")
         .args(subcommand)
@@ -3425,15 +3492,110 @@ pub(crate) async fn logout_claude_until_cancelled(
     }
 }
 
+/// The background tasks in a `background_tasks_changed` frame (the CLI's full live set), each
+/// with the tool call that started it when `task_started` named one. Ambient tasks (housekeeping
+/// and live-update watchers) are left out, as the CLI asks of activity indicators.
+fn parse_claude_background_tasks(
+    frame: &Value,
+    calls: &HashMap<String, String>,
+) -> Vec<AgentBackgroundTask> {
+    let Some(entries) = frame.get("tasks").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let text = |entry: &Value, key: &str| {
+        entry
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    };
+    entries
+        .iter()
+        .filter(|entry| entry.get("ambient").and_then(Value::as_bool) != Some(true))
+        .filter_map(|entry| {
+            let Some(task_id) = text(entry, "task_id") else {
+                return None;
+            };
+            Some(AgentBackgroundTask {
+                task_type: match text(entry, "task_type") {
+                    Some(task_type) => task_type,
+                    None => "task".to_string(),
+                },
+                description: match text(entry, "description") {
+                    Some(description) => description,
+                    None => String::new(),
+                },
+                parent_task_id: text(entry, "parent_task_id"),
+                call_id: calls.get(&task_id).cloned(),
+                task_id,
+            })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        apply_ask_elicitation_response, ask_user_questions_to_schema, claude_session_args,
-        extract_ask_user_questions, parse_claude_models, parse_result_usage,
-        usage_limits_from_response,
+        HashMap, apply_ask_elicitation_response, ask_user_questions_to_schema, claude_session_args,
+        extract_ask_user_questions, parse_claude_background_tasks, parse_claude_models,
+        parse_result_usage, usage_limits_from_response,
     };
+    use kingscode_protocol::AgentBackgroundTask;
     use kingscode_protocol::AgentUsageLimitsUnavailableReason;
     use serde_json::json;
+
+    #[test]
+    fn background_tasks_frame_lists_live_tasks_with_their_calls_and_skips_ambient_ones() {
+        // Shape captured from Claude Code 2.1.332 (`claude -p --output-format stream-json`).
+        let frame = json!({
+            "type": "system",
+            "subtype": "background_tasks_changed",
+            "tasks": [
+                {
+                    "task_id": "bnh08klrp",
+                    "run_id": "0mx6mqc9o-f519b67e",
+                    "task_type": "local_bash",
+                    "description": "Sleep 8 seconds in background"
+                },
+                {
+                    "task_id": "agent-1",
+                    "task_type": "local_agent",
+                    "subagent_type": "Explore",
+                    "description": "Find the parser",
+                    "parent_task_id": "agent-0"
+                },
+                { "task_id": "watch-1", "task_type": "monitor", "description": "x", "ambient": true },
+                { "task_type": "local_bash", "description": "no id" }
+            ],
+            "session_id": "s"
+        });
+        let mut calls = HashMap::new();
+        calls.insert("bnh08klrp".to_string(), "toolu_015s".to_string());
+
+        assert_eq!(
+            parse_claude_background_tasks(&frame, &calls),
+            vec![
+                AgentBackgroundTask {
+                    task_id: "bnh08klrp".to_string(),
+                    task_type: "local_bash".to_string(),
+                    description: "Sleep 8 seconds in background".to_string(),
+                    parent_task_id: None,
+                    call_id: Some("toolu_015s".to_string()),
+                },
+                AgentBackgroundTask {
+                    task_id: "agent-1".to_string(),
+                    task_type: "local_agent".to_string(),
+                    description: "Find the parser".to_string(),
+                    parent_task_id: Some("agent-0".to_string()),
+                    call_id: None,
+                },
+            ]
+        );
+        let emptied =
+            json!({ "type": "system", "subtype": "background_tasks_changed", "tasks": [] });
+        assert!(parse_claude_background_tasks(&emptied, &calls).is_empty());
+    }
 
     #[test]
     fn session_args_resume_fork_model_and_effort() {

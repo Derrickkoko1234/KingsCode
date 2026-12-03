@@ -178,6 +178,11 @@ describe("new thread model fallback", () => {
       ["opencode", "console-custom"],
     ],
     ["opencode", ["budget_all"], "opencode/model", false, undefined, []],
+    ["antigravity", ["gemini-weekly"], "gemini-4-hydrogen-high", true, undefined, undefined],
+    ["antigravity", ["gemini-5h"], "gemini-pro-orchestrator-neon", true, undefined, undefined],
+    ["antigravity", ["gemini-weekly"], "claude-opus-5-5-high", false, undefined, undefined],
+    ["antigravity", ["3p-weekly"], "claude-sonnet-5-5-low", true, undefined, undefined],
+    ["antigravity", ["3p-5h"], "gemini-4-neon-medium", false, undefined, undefined],
   ] as const)(
     "matches %s pools %s to %s",
     (driver, ids, model, usesFallback, modelIds, providerIds) => {

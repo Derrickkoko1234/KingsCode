@@ -27,11 +27,20 @@ export function hasRuntimeModelCatalog(provider: ProviderDriverKind): boolean {
   return RUNTIME_MODEL_CATALOG_DRIVERS.has(provider);
 }
 
+// Fallback slug emitted by the daemon adapter for OpenCode before dynamic models load.
+export const OPENCODE_FALLBACK_MODEL = "opencode-acp";
+
 // These markers follow the session's current model rather than naming an unavailable model.
 export function isRuntimeModelDefaultAlias(
-  provider: ProviderDriverKind,
+  provider: ProviderDriverKind | null | undefined,
   model: string | null | undefined,
 ): boolean {
+  if (!provider) {
+    return false;
+  }
+  if (provider === "opencode") {
+    return model === OPENCODE_FALLBACK_MODEL;
+  }
   return (
     (provider === "antigravity" || provider === "acpRegistry") &&
     model === DEFAULT_MODEL_BY_PROVIDER[provider]

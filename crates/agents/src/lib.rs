@@ -2,6 +2,7 @@
 //! hooks, and process-group lifecycle management.
 
 pub mod acp;
+mod antigravity_usage;
 pub mod claude;
 mod install;
 mod login;

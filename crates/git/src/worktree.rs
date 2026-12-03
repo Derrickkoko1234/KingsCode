@@ -62,6 +62,7 @@ fn setup_script_command(script: &str) -> Command {
             _ => "cmd.exe".to_string(),
         };
         let mut cmd = Command::new(comspec);
+        crate::runner::hide_console_window(&mut cmd);
         cmd.args(["/d", "/s", "/c"]);
         cmd.raw_arg(format!("\"{script}\""));
         cmd
@@ -188,14 +189,10 @@ impl SetupScriptRunner {
         }
         // Windows has no process groups: `taskkill /T` ends the script and everything it started.
         #[cfg(windows)]
-        if let Some(pid) = pgid_opt {
-            let _ = Command::new("taskkill")
-                .args(["/PID", &pid.to_string(), "/T", "/F"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .await;
+        if let Some(pid) = pgid_opt
+            && let Ok(pid_u32) = u32::try_from(pid)
+        {
+            crate::runner::kill_windows_process_tree(pid_u32).await;
         }
         true
     }

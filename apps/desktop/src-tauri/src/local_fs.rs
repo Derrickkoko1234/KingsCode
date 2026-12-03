@@ -208,7 +208,9 @@ pub fn list_project_entries(
 }
 
 fn git_output(cwd: &str, args: &[&str]) -> Result<std::process::Output, String> {
-    match Command::new("git").arg("-C").arg(cwd).args(args).output() {
+    let mut cmd = Command::new("git");
+    kingscode_env::shell::hide_std_console_window(&mut cmd);
+    match cmd.arg("-C").arg(cwd).args(args).output() {
         Ok(output) => Ok(output),
         Err(error) => Err(format!("Could not run Git: {error}")),
     }

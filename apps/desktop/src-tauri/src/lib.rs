@@ -7,6 +7,7 @@ mod notifications;
 mod preview;
 mod runtime_watchdog;
 mod update_channel;
+mod window_bounds;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -63,6 +64,9 @@ impl QuitPresses {
         presses.len() >= QUIT_FALLBACK_PRESSES
     }
 }
+
+const DEFAULT_MAIN_INNER_SIZE: (f64, f64) = (1280.0, 820.0);
+const MIN_MAIN_INNER_SIZE: (f64, f64) = (900.0, 600.0);
 
 struct DesktopDaemonState {
     daemon: Arc<DaemonHandle>,
@@ -1286,7 +1290,11 @@ pub fn run() {
                 let _ = win.set_focus();
             }
         }))
-        .plugin(tauri_plugin_window_state::Builder::default().build())
+        .plugin(
+            tauri_plugin_window_state::Builder::default()
+                .skip_initial_state(preview::MAIN_WEBVIEW_LABEL)
+                .build(),
+        )
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
@@ -1472,12 +1480,14 @@ pub fn run() {
 
             let window_builder = WebviewWindowBuilder::new(
                 app,
-                "main",
+                preview::MAIN_WEBVIEW_LABEL,
                 WebviewUrl::App(PathBuf::from("index.html")),
             )
             .title("KingsCode")
-            .inner_size(1280.0, 820.0)
-            .min_inner_size(900.0, 600.0)
+            .visible(false)
+            .prevent_overflow()
+            .inner_size(DEFAULT_MAIN_INNER_SIZE.0, DEFAULT_MAIN_INNER_SIZE.1)
+            .min_inner_size(MIN_MAIN_INNER_SIZE.0, MIN_MAIN_INNER_SIZE.1)
             .on_navigation(|url| navigation::is_allowed_navigation_url(url, cfg!(debug_assertions)))
             .on_new_window(|_url, _features| NewWindowResponse::Deny)
             // Tauri's native drag-drop handler swallows HTML5 drag events on every platform.
@@ -1490,10 +1500,35 @@ pub fn run() {
                 .title_bar_style(TitleBarStyle::Overlay)
                 .hidden_title(true);
 
-            match window_builder.build() {
-                Ok(_window) => Ok(()),
-                Err(err) => Err(Box::new(err)),
-            }
+            let window = match window_builder.build() {
+                Ok(window) => window,
+                Err(err) => return Err(Box::new(err)),
+            };
+
+            let _ = tauri_plugin_window_state::WindowExt::restore_state(
+                &window,
+                tauri_plugin_window_state::StateFlags::all()
+                    - tauri_plugin_window_state::StateFlags::VISIBLE,
+            );
+            window_bounds::clamp_main_window_to_monitor(&window, MIN_MAIN_INNER_SIZE);
+            window_bounds::sync_main_webview_bounds(&window);
+
+            let window_for_events = window.clone();
+            window.on_window_event(move |event| match event {
+                tauri::WindowEvent::Resized(size) if size.width > 0 && size.height > 0 => {
+                    window_bounds::sync_main_webview_bounds(&window_for_events);
+                }
+                tauri::WindowEvent::ScaleFactorChanged { .. } => {
+                    window_bounds::sync_main_webview_bounds(&window_for_events);
+                }
+                _ => {}
+            });
+
+            let _ = window.show();
+            let _ = window.set_focus();
+            window_bounds::sync_main_webview_bounds(&window);
+
+            Ok(())
         });
 
     let app = match builder.build(tauri::generate_context!()) {

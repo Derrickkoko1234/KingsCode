@@ -20,6 +20,7 @@ use tracing::debug;
 use crate::acp::{
     RunningProcess, eager_auth_method, extract_chunk_text, initialize_params, spawn_acp_process,
 };
+use crate::antigravity_usage::antigravity_usage_limits;
 
 const SHORT_SESSION_TIMEOUT: Duration = Duration::from_secs(20);
 const SESSION_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -617,7 +618,7 @@ pub(crate) async fn wait_for_cancel(mut cancel: watch::Receiver<bool>) {
 }
 
 /// Codex writes the account limits it last saw into its rollouts, so `codex-acp` probes read
-/// the newest report from disk; other agents have none.
+/// the newest report from disk. Antigravity's are asked for alongside the probe.
 async fn codex_usage_limits(
     agent: &AcpAgentConfig,
     env: &BTreeMap<String, String>,
@@ -654,6 +655,26 @@ pub async fn probe_acp_agent(
 
 /// [`probe_acp_agent`] that stops early, still terminating the agent, when `cancel` turns true.
 pub(crate) async fn probe_until_cancelled(
+    agent: &AcpAgentConfig,
+    env: &BTreeMap<String, String>,
+    store: &CoreStore,
+    cwd: &Path,
+    cancel: watch::Receiver<bool>,
+) -> AgentProbe {
+    let (mut probe, antigravity_limits) = tokio::join!(
+        probe_session(agent, env, store, cwd, cancel.clone()),
+        antigravity_usage_limits(agent, env, cwd, now_epoch_ms(), cancel),
+    );
+    // Signed-out accounts have no quota to show, so a failed check there is not news.
+    if probe.auth_state != AgentAuthState::Unauthenticated
+        && let Some(limits) = antigravity_limits
+    {
+        probe.usage_limits = Some(limits);
+    }
+    probe
+}
+
+async fn probe_session(
     agent: &AcpAgentConfig,
     env: &BTreeMap<String, String>,
     store: &CoreStore,

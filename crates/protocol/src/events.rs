@@ -5,9 +5,9 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::domain::{
-    ApprovalDecision, ApprovalRuleCandidate, ApprovalStatus, AttachmentRef, CheckpointFileSummary,
-    PlanEntry, Project, ProviderRetryStatus, QueuedMessage, Thread, ThreadStatus,
-    ToolOutputImageRef, TurnFailureClass, UserInputStatus,
+    AgentBackgroundTask, ApprovalDecision, ApprovalRuleCandidate, ApprovalStatus, AttachmentRef,
+    CheckpointFileSummary, PlanEntry, Project, ProviderRetryStatus, QueuedMessage, Thread,
+    ThreadStatus, ToolOutputImageRef, TurnFailureClass, UserInputStatus,
 };
 use crate::rpc::AgentSlashCommand;
 
@@ -305,5 +305,11 @@ pub enum EphemeralDelta {
         #[ts(type = "number")]
         offset: u64,
         chunk: String,
+    },
+    /// Every background task the agent has running after a change: replaces the previous set.
+    /// Not tied to a turn, since background work outlives the turn that started it.
+    BackgroundTasksChanged {
+        thread_id: String,
+        tasks: Vec<AgentBackgroundTask>,
     },
 }

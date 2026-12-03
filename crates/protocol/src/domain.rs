@@ -495,6 +495,25 @@ pub struct InFlightMessage {
     pub text: String,
 }
 
+/// Work an agent left running in the background (a shell command, monitor or subagent), as the
+/// agent reports it. Live only: never persisted, and gone when the agent process ends.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentBackgroundTask {
+    pub task_id: String,
+    /// The agent's own task type, e.g. Claude Code's `local_bash` or `local_agent`.
+    pub task_type: String,
+    pub description: String,
+    /// The background subagent task that started this one, if any.
+    #[serde(default)]
+    #[ts(optional)]
+    pub parent_task_id: Option<String>,
+    /// The tool call that started the task, once the agent has named it.
+    #[serde(default)]
+    #[ts(optional)]
+    pub call_id: Option<String>,
+}
+
 /// In-flight streaming state returned on `thread.subscribe` for mid-turn reconnects.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS, Default)]
 #[serde(rename_all = "camelCase")]
@@ -504,6 +523,10 @@ pub struct InFlightSnapshot {
     #[serde(default)]
     #[ts(optional)]
     pub pending_user_inputs: Option<Vec<PendingUserInput>>,
+    /// The agent's running background tasks; absent when there are none.
+    #[serde(default)]
+    #[ts(optional)]
+    pub background_tasks: Option<Vec<AgentBackgroundTask>>,
 }
 
 /// Daemon metadata returned by `system.info`.

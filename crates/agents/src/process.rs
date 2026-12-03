@@ -73,6 +73,32 @@ pub(crate) fn truncate_to_tail(text: &mut String, max_bytes: usize) {
     text.drain(..cut);
 }
 
+/// Terminates `pid` and its child process tree on Windows without flashing a console window.
+#[cfg(windows)]
+pub(crate) async fn kill_windows_process_tree(pid: u32) {
+    let mut cmd = tokio::process::Command::new("taskkill");
+    kingscode_env::shell::hide_console_window(&mut cmd);
+    let _ = cmd
+        .args(["/PID", &pid.to_string(), "/T", "/F"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .await;
+}
+
+/// Non-blocking variant of [`kill_windows_process_tree`] for synchronous cancel hooks.
+#[cfg(windows)]
+pub(crate) fn spawn_kill_windows_process_tree(pid: u32) {
+    let mut cmd = std::process::Command::new("taskkill");
+    kingscode_env::shell::hide_std_console_window(&mut cmd);
+    cmd.args(["/PID", &pid.to_string(), "/T", "/F"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let _ = cmd.spawn();
+}
+
 /// Executes the unified termination escalation ladder without reaping `child`
 /// until the process-group signals complete:
 /// 1. (Caller already closed stdin / sent protocol cancel during shutdown)
@@ -137,7 +163,17 @@ pub async fn escalate_and_reap(
         }
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        let _ = pgid;
+        if leader_pid > 0 {
+            kill_windows_process_tree(leader_pid).await;
+        } else {
+            let _ = child.kill().await;
+        }
+    }
+
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (pgid, leader_pid);
         let _ = child.kill().await;

@@ -392,7 +392,13 @@ async fn kill_process_group(child: &mut Child) {
         tokio::time::sleep(KILL_GRACE).await;
         let _ = nix::sys::signal::killpg(group, nix::sys::signal::Signal::SIGKILL);
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    if let Some(pid) = child.id() {
+        crate::process::kill_windows_process_tree(pid).await;
+    } else {
+        let _ = child.start_kill();
+    }
+    #[cfg(not(any(unix, windows)))]
     let _ = child.start_kill();
     if tokio::time::timeout(KILL_GRACE, child.wait())
         .await

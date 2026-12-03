@@ -568,7 +568,11 @@ fn kill_group(pid: Option<u32>) {
             nix::sys::signal::Signal::SIGKILL,
         );
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    if let Some(pid) = pid {
+        crate::process::spawn_kill_windows_process_tree(pid);
+    }
+    #[cfg(not(any(unix, windows)))]
     let _ = pid;
 }
 
@@ -614,6 +618,7 @@ impl InstallContext {
         what: &str,
         progress_file: Option<&Path>,
     ) -> Result<std::process::Output, StepError> {
+        kingscode_env::shell::hide_console_window(&mut command);
         command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

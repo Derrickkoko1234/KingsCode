@@ -225,6 +225,7 @@ async fn probe_tool(
 
     let path_str = resolved_path.to_string_lossy().into_owned();
     let mut cmd = Command::new(&resolved_path);
+    crate::shell::hide_console_window(&mut cmd);
     cmd.args(version_args)
         .env_clear()
         .envs(env_map)

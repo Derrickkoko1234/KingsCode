@@ -164,7 +164,9 @@ pub struct PowerState {
 }
 
 async fn command_stdout(program: &str, args: &[&str]) -> Option<String> {
-    let output = Command::new(program).args(args).kill_on_drop(true).output();
+    let mut cmd = Command::new(program);
+    kingscode_env::shell::hide_console_window(&mut cmd);
+    let output = cmd.args(args).kill_on_drop(true).output();
     match tokio::time::timeout(Duration::from_secs(5), output).await {
         Ok(Ok(out)) if out.status.success() => {
             Some(String::from_utf8_lossy(&out.stdout).into_owned())
@@ -332,6 +334,7 @@ fn spawn_inhibitor() -> Option<Child> {
     } else {
         return None;
     };
+    kingscode_env::shell::hide_console_window(&mut command);
     command
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())

@@ -19,6 +19,45 @@ const MAX_GIT_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 pub const DEFAULT_GIT_READ_TIMEOUT: Duration = Duration::from_secs(15);
 pub const DEFAULT_GIT_WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Prevents Windows from opening a visible console window for spawned CLI processes.
+/// No-op on non-Windows targets.
+pub fn hide_console_window(command: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
+/// Terminates `pid` and its entire child process tree on Windows without flashing a console window.
+#[cfg(windows)]
+pub async fn kill_windows_process_tree(pid: u32) {
+    let mut cmd = Command::new("taskkill");
+    hide_console_window(&mut cmd);
+    let _ = cmd
+        .args(["/PID", &pid.to_string(), "/T", "/F"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await;
+}
+
+/// Non-blocking variant of [`kill_windows_process_tree`] for synchronous cancel hooks.
+#[cfg(windows)]
+pub fn spawn_kill_windows_process_tree(pid: u32) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut cmd = std::process::Command::new("taskkill");
+    cmd.creation_flags(CREATE_NO_WINDOW)
+        .args(["/PID", &pid.to_string(), "/T", "/F"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let _ = cmd.spawn();
+}
+
 const ALLOWED_INHERITED_ENV_KEYS: &[&str] = &[
     "PATH",
     "HOME",
@@ -393,6 +432,7 @@ impl GitRunner {
         literal_pathspecs: bool,
     ) -> Result<ExecutedGit, GitError> {
         let mut cmd = Command::new("git");
+        hide_console_window(&mut cmd);
         cmd.arg("-C").arg(cwd).args(args);
         Self::apply_sanitized_env(&mut cmd, base_env);
         for (key, val) in extra_env {
@@ -450,6 +490,10 @@ impl GitRunner {
                 )),
             };
             if let Some(message) = write_err {
+                #[cfg(windows)]
+                if let Some(pid) = child.id() {
+                    kill_windows_process_tree(pid).await;
+                }
                 let _ = child.kill().await;
                 return Err(GitError::Io(message));
             }
@@ -460,6 +504,10 @@ impl GitRunner {
             Ok(Ok(status)) => status,
             Ok(Err(err)) => return Err(GitError::Io(format!("wait git: {err}"))),
             Err(_) => {
+                #[cfg(windows)]
+                if let Some(pid) = child.id() {
+                    kill_windows_process_tree(pid).await;
+                }
                 let _ = child.kill().await;
                 return Err(GitError::Timeout(format!(
                     "git {} timed out after {}ms",

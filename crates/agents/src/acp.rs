@@ -654,7 +654,12 @@ pub(crate) async fn spawn_acp_process(
     store: &CoreStore,
 ) -> Result<RunningProcess, String> {
     ensure_codex_home(env);
-    let mut cmd = Command::new(command);
+    let program = match kingscode_env::shell::resolve_command_in_env(command, env) {
+        Some(path) => path,
+        None => std::path::PathBuf::from(command),
+    };
+    let mut cmd = Command::new(program);
+    kingscode_env::shell::hide_console_window(&mut cmd);
     cmd.args(args)
         .current_dir(cwd)
         .env_clear()

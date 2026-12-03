@@ -391,7 +391,13 @@ async fn kill_process_group(child: &mut Child) {
         tokio::time::sleep(KILL_GRACE).await;
         let _ = nix::sys::signal::killpg(group, nix::sys::signal::Signal::SIGKILL);
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    if let Some(pid) = child.id() {
+        crate::process::kill_windows_process_tree(pid).await;
+    } else {
+        let _ = child.start_kill();
+    }
+    #[cfg(not(any(unix, windows)))]
     let _ = child.start_kill();
     if tokio::time::timeout(KILL_GRACE, child.wait())
         .await
@@ -474,7 +480,14 @@ impl LoginManager {
             },
         };
         crate::acp::ensure_codex_home(&launch.env);
-        let mut command = Command::new(&launch.method.command);
+        let program =
+            match kingscode_env::shell::resolve_command_in_env(&launch.method.command, &launch.env)
+            {
+                Some(path) => path,
+                None => PathBuf::from(&launch.method.command),
+            };
+        let mut command = Command::new(program);
+        kingscode_env::shell::hide_console_window(&mut command);
         command
             .args(&launch.method.args)
             .current_dir(home)

@@ -935,6 +935,7 @@ mod tests {
         assert_eq!(third.version.as_deref(), Some("ok-agent 1.2.3"));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn subq_agents_are_available_without_a_command_on_path() {
         let agents = vec![AcpAgentConfig {

@@ -11,7 +11,7 @@ use ts_rs::TS;
 /// Bumped for incompatible `UsageSummary` changes; the web client checks it.
 pub const USAGE_CONTRACT_VERSION: u32 = 6;
 
-/// Agents whose local transcripts KingsCode reads for usage.
+/// Agents whose local usage KingsCode reads: CLI transcripts, and SubQ's ledger.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub enum UsageProviderKind {
@@ -20,6 +20,8 @@ pub enum UsageProviderKind {
     #[serde(rename = "opencode")]
     OpenCode,
     Antigravity,
+    #[serde(rename = "subq")]
+    Subq,
 }
 
 impl UsageProviderKind {
@@ -29,6 +31,7 @@ impl UsageProviderKind {
             Self::Codex => "codex",
             Self::OpenCode => "opencode",
             Self::Antigravity => "antigravity",
+            Self::Subq => "subq",
         }
     }
 }

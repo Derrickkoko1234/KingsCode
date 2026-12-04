@@ -9,6 +9,7 @@
 
 mod api;
 mod tools;
+mod usage_log;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -64,6 +65,8 @@ pub struct SubqLaunchConfig {
     pub env: BTreeMap<String, String>,
     /// Where conversations are saved between daemon runs.
     pub sessions_dir: PathBuf,
+    /// Where the usage ledger the Usage page scans is written.
+    pub usage_dir: PathBuf,
 }
 
 /// What every part of a session shares.
@@ -297,6 +300,10 @@ impl SubqActor {
                     let mut recorder = TurnRecorder::new(
                         Arc::clone(&self.shared),
                         running.turn_id,
+                        match &self.session_id {
+                            Some(id) => id.clone(),
+                            None => String::new(),
+                        },
                         None,
                         false,
                         running.finished,
@@ -406,6 +413,10 @@ impl SubqActor {
         let mut recorder = TurnRecorder::new(
             Arc::clone(&self.shared),
             request.turn_id.clone(),
+            match &self.session_id {
+                Some(id) => id.clone(),
+                None => String::new(),
+            },
             request.pre_commit_sha.clone(),
             plan_mode,
             Arc::clone(&finished),
@@ -445,6 +456,11 @@ impl SubqActor {
         };
         self.ensure_history().await;
         self.ensure_session_id().await;
+        // The recorder keys ledger entries by session, which may only exist after the line above.
+        recorder.session_id = match &self.session_id {
+            Some(id) => id.clone(),
+            None => String::new(),
+        };
 
         let user_message = user_message(&request.text, &request.attachments).await;
         let cancel = CancellationToken::new();
@@ -504,6 +520,8 @@ enum TurnEnd {
 struct TurnRecorder {
     shared: Arc<Shared>,
     turn_id: String,
+    /// SubQ session the turn's requests belong to; keys its usage ledger entries.
+    session_id: String,
     pre_commit_sha: Option<String>,
     plan_mode: bool,
     finished: Arc<AtomicBool>,
@@ -527,6 +545,7 @@ impl TurnRecorder {
     fn new(
         shared: Arc<Shared>,
         turn_id: String,
+        session_id: String,
         pre_commit_sha: Option<String>,
         plan_mode: bool,
         finished: Arc<AtomicBool>,
@@ -534,6 +553,7 @@ impl TurnRecorder {
         Self {
             shared,
             turn_id,
+            session_id,
             pre_commit_sha,
             plan_mode,
             finished,
@@ -639,10 +659,18 @@ impl TurnRecorder {
         self.flush_message().await;
     }
 
-    async fn record_usage(&mut self, usage: api::Usage) {
+    async fn record_usage(&mut self, usage: api::Usage, model: &str, request_id: &str) {
         let used = usage.prompt_tokens + usage.completion_tokens;
         self.context_used = i64::try_from(used).ok();
         self.cost_usd += usage.cost_usd();
+        usage_log::append(
+            &self.shared.config.usage_dir,
+            &self.session_id,
+            model,
+            request_id,
+            usage,
+        )
+        .await;
         self.append(DurableEvent::ContextUsage {
             thread_id: self.shared.thread_id().to_string(),
             turn_id: self.turn_id.clone(),
@@ -863,7 +891,10 @@ impl TurnRunner {
             };
             self.recorder.flush().await;
             if let Some(usage) = reply.usage {
-                self.recorder.record_usage(usage).await;
+                let request_id = Uuid::new_v4().simple().to_string();
+                self.recorder
+                    .record_usage(usage, &self.model, &request_id)
+                    .await;
             }
             let calls: Vec<api::ToolCallDraft> = reply
                 .tool_calls

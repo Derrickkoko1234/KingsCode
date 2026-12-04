@@ -11,9 +11,10 @@ mod opencode;
 mod pricing;
 mod records;
 mod scan;
+mod subq;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -60,12 +61,15 @@ pub enum UsageError {
     ScanFailed(String),
 }
 
-/// Transcript directories for each provider, from the agent environment.
+/// Where each provider's local usage is read from, resolved from the agent environment.
 pub struct UsageDirectories {
     pub claude_projects: PathBuf,
     pub codex_sessions: PathBuf,
     pub opencode_data: PathBuf,
     pub antigravity_brain: PathBuf,
+    /// The SubQ session actor's usage ledger, under the daemon's data directory; `None` when
+    /// the caller has no data directory (such as Codex-only limit readers).
+    pub subq_usage: Option<PathBuf>,
 }
 
 impl UsageDirectories {
@@ -93,7 +97,14 @@ impl UsageDirectories {
             codex_sessions: configured("CODEX_HOME", ".codex").join("sessions"),
             opencode_data: configured("XDG_DATA_HOME", ".local/share").join("opencode"),
             antigravity_brain: home.join(".gemini").join("antigravity-cli").join("brain"),
+            subq_usage: None,
         }
+    }
+
+    /// Adds the SubQ usage ledger under the daemon's data directory.
+    pub fn with_subq_usage(mut self, data_dir: &Path) -> Self {
+        self.subq_usage = Some(data_dir.join("subq-usage"));
+        self
     }
 }
 
@@ -579,15 +590,21 @@ impl UsageService {
             None => 0,
         };
         let retained_since_ms = window_start_ms.max(retention_cutoff_ms);
-        let provider_dirs = vec![
-            (UsageProviderKind::Claude, directories.claude_projects),
-            (UsageProviderKind::Codex, directories.codex_sessions),
-            (UsageProviderKind::OpenCode, directories.opencode_data),
-            (
+        let provider_dirs = [
+            Some((UsageProviderKind::Claude, directories.claude_projects)),
+            Some((UsageProviderKind::Codex, directories.codex_sessions)),
+            Some((UsageProviderKind::OpenCode, directories.opencode_data)),
+            Some((
                 UsageProviderKind::Antigravity,
                 directories.antigravity_brain,
-            ),
-        ];
+            )),
+            directories
+                .subq_usage
+                .map(|dir| (UsageProviderKind::Subq, dir)),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
 
         let mut files_guard = self.files.lock().await;
         let mut cache = match files_guard.take() {
@@ -980,6 +997,7 @@ mod tests {
                     codex_sessions: root.path().join("missing_codex"),
                     opencode_data: opencode_dir,
                     antigravity_brain: antigravity_dir,
+                    subq_usage: Some(root.path().join("missing_subq")),
                 },
             )
             .await
@@ -1030,6 +1048,89 @@ mod tests {
             agy_source.map(|source| source.status),
             Some(UsageSourceStatus::Ok)
         );
+    }
+
+    #[tokio::test]
+    async fn summary_scans_the_subq_usage_ledger() {
+        let root = match tempdir() {
+            Ok(dir) => dir,
+            Err(error) => panic!("tempdir failed: {error}"),
+        };
+        let data_dir = root.path().join("data");
+        let subq_dir = root.path().join("subq-usage");
+        for dir in [&data_dir, &subq_dir] {
+            if let Err(error) = fs::create_dir_all(dir) {
+                panic!("create_dir_all failed: {error}");
+            }
+        }
+        write_cached_rates(&data_dir);
+
+        // Two requests in one session; the second repeats the first's request id and must not
+        // count twice through its dedupe key.
+        let ledger = [
+            r#"{"timestamp":"2026-11-28T12:00:00Z","model":"subq-savant-latest","request_id":"r1","prompt_tokens":1000,"completion_tokens":200,"cached_tokens":400,"cost_usd":0.000164}"#,
+            r#"{"timestamp":"2026-11-28T12:05:00Z","model":"subq-savant-latest","request_id":"r2","prompt_tokens":500,"completion_tokens":100,"cached_tokens":0,"cost_usd":0.0001}"#,
+            r#"{"timestamp":"2026-11-28T12:05:00Z","model":"subq-savant-latest","request_id":"r2","prompt_tokens":500,"completion_tokens":100,"cached_tokens":0,"cost_usd":0.0001}"#,
+        ];
+        if let Err(error) = fs::write(
+            subq_dir.join("subq-session-1.jsonl"),
+            format!("{}\n", ledger.join("\n")),
+        ) {
+            panic!("write ledger failed: {error}");
+        }
+
+        let service = UsageService::new(data_dir);
+        let summary = match service
+            .summary(
+                UsageSummaryParams {
+                    since_day: "2026-11-28".to_string(),
+                    until_day: "2026-11-28".to_string(),
+                    time_zone: "UTC".to_string(),
+                    resolution: None,
+                    since_time: None,
+                    until_time: None,
+                    model_filter: None,
+                    price_overrides: BTreeMap::new(),
+                    model_aliases: BTreeMap::new(),
+                    retention_days: None,
+                },
+                UsageDirectories {
+                    claude_projects: root.path().join("missing_claude"),
+                    codex_sessions: root.path().join("missing_codex"),
+                    opencode_data: root.path().join("missing_opencode"),
+                    antigravity_brain: root.path().join("missing_agy"),
+                    subq_usage: Some(subq_dir),
+                },
+            )
+            .await
+        {
+            Ok(summary) => summary,
+            Err(error) => panic!("summary failed: {error}"),
+        };
+
+        assert_eq!(summary.buckets.len(), 1);
+        let Some(bucket) = summary.buckets.first() else {
+            panic!("expected a SubQ bucket");
+        };
+        assert_eq!(bucket.provider, UsageProviderKind::Subq);
+        assert_eq!(bucket.model, "subq-savant-latest");
+        assert_eq!(bucket.records, 2);
+        assert_eq!(bucket.sessions, 1);
+        assert_eq!(bucket.totals.uncached_input_tokens, 1100);
+        assert_eq!(bucket.totals.cached_input_tokens, 400);
+        assert_eq!(bucket.totals.output_tokens, 300);
+        assert_eq!(bucket.cost_source, UsageCostSource::ProviderReported);
+        assert!((bucket.cost_usd - 0.000264).abs() < 1e-12);
+
+        let subq_source = summary
+            .sources
+            .iter()
+            .find(|source| source.fingerprint.provider == UsageProviderKind::Subq);
+        assert_eq!(
+            subq_source.map(|source| source.status),
+            Some(UsageSourceStatus::Ok)
+        );
+        assert_eq!(subq_source.map(|source| source.distinct_sessions), Some(1));
     }
 
     #[tokio::test]
@@ -1095,6 +1196,7 @@ mod tests {
                     codex_sessions: root.path().join("missing_codex"),
                     opencode_data: opencode_dir,
                     antigravity_brain: root.path().join("missing_agy"),
+                    subq_usage: Some(root.path().join("missing_subq")),
                 },
             )
             .await

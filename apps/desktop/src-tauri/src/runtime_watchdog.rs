@@ -2,10 +2,10 @@
 //! making progress.
 //!
 //! A stalled runtime (every worker blocked in synchronous code, or nobody driving the I/O
-//! reactor) makes every daemon RPC time out while the process looks idle. Logs go to stderr,
-//! which is lost when the app is opened from Finder, so on a stall this samples the whole
-//! process with macOS `sample` into `<data dir>/diagnostics/` for later symbolication against
-//! the release build's dSYM.
+//! reactor) makes every daemon RPC time out while the process looks idle. On a stall this
+//! samples the whole process with macOS `sample` into `<data dir>/diagnostics/` for later
+//! symbolication against the release build's dSYM. A single stuck RPC on an otherwise healthy
+//! runtime is caught by `kingscode_daemon::diagnostics::watch_rpc` instead.
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -16,9 +16,6 @@ const PROBE_INTERVAL: Duration = Duration::from_secs(5);
 /// How long a probe may go unanswered before the runtime counts as stalled. Well under the
 /// web client's 30s RPC timeout, so the evidence is captured while requests are still failing.
 const STALL_THRESHOLD: Duration = Duration::from_secs(10);
-/// Seconds `sample` records for.
-#[cfg(target_os = "macos")]
-const SAMPLE_SECONDS: &str = "3";
 
 /// Starts the watchdog thread. It runs for the life of the process; failing to start it only
 /// logs, because the app works without it.
@@ -70,39 +67,9 @@ fn start_probe(runtime: &tokio::runtime::Handle) -> mpsc::Receiver<()> {
     done_rx
 }
 
-#[cfg(target_os = "macos")]
 fn record_process_sample(report_dir: &Path) {
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    if let Err(err) = std::fs::create_dir_all(report_dir) {
-        tracing::error!(error = %err, dir = %report_dir.display(), "could not create diagnostics dir");
-        return;
-    }
-    let seconds_since_epoch = match SystemTime::now().duration_since(UNIX_EPOCH) {
-        Ok(elapsed) => elapsed.as_secs(),
-        Err(_) => 0,
-    };
-    let report_path = report_dir.join(format!("runtime-stall-{seconds_since_epoch}.txt"));
-    let status = std::process::Command::new("/usr/bin/sample")
-        .arg(std::process::id().to_string())
-        .arg(SAMPLE_SECONDS)
-        .arg("-mayDie")
-        .arg("-file")
-        .arg(&report_path)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
-    match status {
-        Ok(exit) if exit.success() => {
-            tracing::error!(report = %report_path.display(), "wrote runtime stall sample");
-        }
-        Ok(exit) => tracing::error!(%exit, "`sample` failed while recording a runtime stall"),
-        Err(err) => tracing::error!(error = %err, "could not run `sample` for a runtime stall"),
-    }
+    let _ = kingscode_daemon::diagnostics::record_process_sample(report_dir, "runtime-stall");
 }
-
-#[cfg(not(target_os = "macos"))]
-fn record_process_sample(_report_dir: &Path) {}
 
 #[cfg(test)]
 mod tests {

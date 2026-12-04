@@ -12,6 +12,7 @@ workspace = true
 globset.workspace = true
 kingscode-git = { path = "../git" }
 kingscode-protocol = { path = "../protocol" }
+log = "0.4"
 parking_lot.workspace = true
 serde.workspace = true
 serde_json.workspace = true

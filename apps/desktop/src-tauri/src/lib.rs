@@ -1,5 +1,6 @@
 mod app_nap;
 mod editor;
+mod file_log;
 mod local_fs;
 mod native_io;
 mod navigation;
@@ -1264,7 +1265,20 @@ pub fn run() {
         Ok(env_filter) => env_filter,
         Err(_) => tracing_subscriber::EnvFilter::new("info"),
     };
-    let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+    {
+        use tracing_subscriber::layer::SubscriberExt;
+        use tracing_subscriber::util::SubscriberInitExt;
+        // stderr for `pnpm tauri dev`; the file for apps opened from Finder, whose stderr is lost.
+        let _ = tracing_subscriber::registry()
+            .with(filter)
+            .with(tracing_subscriber::fmt::layer())
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .with_ansi(false)
+                    .with_writer(file_log::FileLogMakeWriter),
+            )
+            .try_init();
+    }
 
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -1352,6 +1366,8 @@ pub fn run() {
                 Ok(dir) => dir,
                 Err(err) => return Err(err),
             };
+            file_log::init(&data_dir.join("logs"));
+            tracing::info!(version = env!("CARGO_PKG_VERSION"), "KingsCode starting");
             let data_dir_fallback = data_dir.clone();
             runtime_watchdog::spawn(setup_runtime.clone(), data_dir.clone());
 

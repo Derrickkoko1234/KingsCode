@@ -6,7 +6,7 @@ use std::fs;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use kingscode_protocol::{
     AcpAgentConfig, AppSettings, ApprovalDecision, ApprovalRuleCandidate, ApprovalRuleDecision,
@@ -157,6 +157,15 @@ pub(crate) fn now_epoch_ms() -> i64 {
 }
 
 pub(crate) fn db_err(context: &str, err: sqlx::Error) -> CoreError {
+    if matches!(err, sqlx::Error::PoolTimedOut) {
+        tracing::error!(
+            context,
+            "timed out waiting for a database connection; another operation is holding it"
+        );
+        return CoreError::Database(format!(
+            "{context}: the database is busy (timed out waiting for a connection)"
+        ));
+    }
     CoreError::Database(format!("{context}: {err}"))
 }
 
@@ -1045,64 +1054,62 @@ fn durable_event_kind(event: &DurableEvent) -> &'static str {
     }
 }
 
+/// Longest each `git` call in [`detect_default_branch`] may take. Adding a project waits on
+/// both, so a hung `git` (a stuck lock, a slow network filesystem) must not hold the RPC until
+/// the client gives up at 30s.
+const DEFAULT_BRANCH_GIT_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// Trimmed stdout of `git -C <root> --no-optional-locks <args>`, or `None` when it fails,
+/// prints nothing, or runs past [`DEFAULT_BRANCH_GIT_TIMEOUT`] (the process is then killed).
+async fn git_probe_stdout(root_str: &str, args: &[&str]) -> Option<String> {
+    let mut cmd = Command::new("git");
+    kingscode_git::runner::hide_console_window(&mut cmd);
+    cmd.args(["-C", root_str, "--no-optional-locks"])
+        .args(args)
+        .env("GIT_LITERAL_PATHSPECS", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    let output = match tokio::time::timeout(DEFAULT_BRANCH_GIT_TIMEOUT, cmd.output()).await {
+        Ok(Ok(output)) => output,
+        Ok(Err(_)) => return None,
+        Err(_) => {
+            tracing::warn!(
+                root = root_str,
+                ?args,
+                timeout_ms = DEFAULT_BRANCH_GIT_TIMEOUT.as_millis(),
+                "git timed out while detecting the default branch"
+            );
+            return None;
+        }
+    };
+    if !output.status.success() {
+        return None;
+    }
+    let trimmed = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
 async fn detect_default_branch(root_path: &Path) -> String {
     let root_str = root_path.to_string_lossy().into_owned();
-    let mut sym_cmd = Command::new("git");
-    kingscode_git::runner::hide_console_window(&mut sym_cmd);
-    let sym = sym_cmd
-        .args([
-            "-C",
-            &root_str,
-            "--no-optional-locks",
-            "symbolic-ref",
-            "--short",
-            "refs/remotes/origin/HEAD",
-        ])
-        .env("GIT_LITERAL_PATHSPECS", "1")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(Stdio::null())
-        .output()
-        .await;
-
-    if let Ok(output) = sym
-        && output.status.success()
+    if let Some(remote_head) = git_probe_stdout(
+        &root_str,
+        &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
+    )
+    .await
     {
-        let trimmed = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if !trimmed.is_empty() {
-            if let Some(stripped) = trimmed.strip_prefix("origin/")
-                && !stripped.is_empty()
-            {
-                return stripped.to_string();
-            }
-            return trimmed;
-        }
+        return match remote_head.strip_prefix("origin/") {
+            Some(stripped) if !stripped.is_empty() => stripped.to_string(),
+            _ => remote_head,
+        };
     }
-
-    let mut current_cmd = Command::new("git");
-    kingscode_git::runner::hide_console_window(&mut current_cmd);
-    let current = current_cmd
-        .args([
-            "-C",
-            &root_str,
-            "--no-optional-locks",
-            "branch",
-            "--show-current",
-        ])
-        .env("GIT_LITERAL_PATHSPECS", "1")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(Stdio::null())
-        .output()
-        .await;
-
-    if let Ok(output) = current
-        && output.status.success()
-    {
-        let trimmed = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if !trimmed.is_empty() {
-            return trimmed;
-        }
+    if let Some(current) = git_probe_stdout(&root_str, &["branch", "--show-current"]).await {
+        return current;
     }
-
     "main".to_string()
 }
 
@@ -5012,5 +5019,26 @@ fn is_auto_accept_edits_allowed(subject: &PermissionSubject) -> bool {
             matches!(&subject.subject, RuleSubject::Paths(paths) if !paths.is_empty())
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod timeout_tests {
+    use super::*;
+
+    #[test]
+    fn pool_timeout_reads_as_database_busy() {
+        let err = db_err("insert project", sqlx::Error::PoolTimedOut);
+        let message = err.to_string();
+        assert!(message.contains("insert project"), "{message}");
+        assert!(message.contains("database is busy"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn default_branch_falls_back_to_main_outside_a_repo() {
+        let Ok(dir) = tempfile::tempdir() else {
+            panic!("tempdir");
+        };
+        assert_eq!(detect_default_branch(dir.path()).await, "main");
     }
 }

@@ -4,6 +4,7 @@
 pub mod app_icon;
 pub mod auth;
 pub mod background;
+pub mod diagnostics;
 pub mod git_rpc;
 pub mod http;
 pub mod keybindings_file;

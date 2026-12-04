@@ -5,6 +5,7 @@ import { useId } from "react";
 import { APP_STAGE_LABEL } from "../branding";
 import { resolveServerBackedAppStageLabel } from "../branding.logic";
 import { primaryServerConfigAtom } from "../state/server";
+import { KINGSCODE_CROWN_PATHS, KINGSCODE_CROWN_VIEW_BOX } from "./kingsCodeCrown";
 
 export type SidebarStageBackdropVariant = "beta" | "dev";
 export type EnvironmentIdentificationPillLabel = "Dev" | "Beta";
@@ -63,52 +64,55 @@ export function SidebarStageBackdrop({ variant }: { variant: SidebarStageBackdro
 }
 
 function StageBackdropArt({ variant }: { variant: SidebarStageBackdropVariant }) {
-  return variant === "beta" ? <BetaSkyArt /> : <DevBlueprintArt />;
+  return variant === "beta" ? <BetaRoyalArt /> : <DevBlueprintArt />;
 }
 
 export function StageBackdropButtonArt({ variant }: { variant: SidebarStageBackdropVariant }) {
-  return variant === "beta" ? <BetaSkyArt compact /> : <DevBlueprintArt compact />;
+  return variant === "beta" ? <BetaRoyalArt compact /> : <DevBlueprintArt compact />;
 }
 
-const BETA_STARS: ReadonlyArray<{
-  cx: number;
-  cy: number;
-  r: number;
+/** Faint crown watermarks, tilted and sized unevenly so the tiling doesn't read as wallpaper. */
+const BETA_CROWNS: ReadonlyArray<{
+  x: number;
+  y: number;
+  width: number;
+  rotate: number;
   opacity: number;
 }> = [
-  { cx: 14, cy: 10, r: 0.6, opacity: 0.85 },
-  { cx: 38, cy: 22, r: 0.4, opacity: 0.55 },
-  { cx: 58, cy: 8, r: 0.5, opacity: 0.7 },
-  { cx: 84, cy: 16, r: 0.4, opacity: 0.5 },
-  { cx: 104, cy: 7, r: 0.6, opacity: 0.8 },
-  { cx: 126, cy: 20, r: 0.4, opacity: 0.55 },
-  { cx: 148, cy: 11, r: 0.5, opacity: 0.7 },
-  { cx: 170, cy: 24, r: 0.4, opacity: 0.5 },
-  { cx: 192, cy: 9, r: 0.6, opacity: 0.8 },
-  { cx: 214, cy: 18, r: 0.4, opacity: 0.55 },
-  { cx: 236, cy: 8, r: 0.5, opacity: 0.7 },
-  { cx: 258, cy: 20, r: 0.45, opacity: 0.6 },
-  { cx: 278, cy: 11, r: 0.55, opacity: 0.75 },
-  { cx: 26, cy: 34, r: 0.4, opacity: 0.45 },
-  { cx: 118, cy: 34, r: 0.4, opacity: 0.45 },
-  { cx: 202, cy: 32, r: 0.4, opacity: 0.5 },
-  { cx: 268, cy: 34, r: 0.4, opacity: 0.45 },
+  { x: 244, y: 8, width: 46, rotate: -10, opacity: 0.13 },
+  { x: 330, y: 50, width: 26, rotate: 8, opacity: 0.11 },
+  { x: 452, y: 16, width: 34, rotate: -4, opacity: 0.13 },
+  { x: 560, y: 54, width: 22, rotate: 12, opacity: 0.09 },
 ];
 
-const BETA_SPARKLES: ReadonlyArray<{ x: number; y: number }> = [
-  { x: 70, y: 28 },
-  { x: 160, y: 36 },
-  { x: 246, y: 26 },
+/** Four-point glints, the banner's take on jewels catching light. */
+const BETA_GLINTS: ReadonlyArray<{ x: number; y: number; size: number; opacity: number }> = [
+  { x: 186, y: 14, size: 3.2, opacity: 0.85 },
+  { x: 288, y: 30, size: 2.2, opacity: 0.6 },
+  { x: 396, y: 10, size: 2.6, opacity: 0.7 },
+  { x: 512, y: 40, size: 2, opacity: 0.55 },
+  { x: 610, y: 18, size: 3, opacity: 0.8 },
+  { x: 96, y: 52, size: 1.8, opacity: 0.45 },
 ];
 
-function BetaSkyArt({ compact = false }: { compact?: boolean }) {
+function glintPath({ x, y, size }: { x: number; y: number; size: number }) {
+  const waist = size * 0.22;
+  return `M${x} ${y - size}L${x + waist} ${y - waist}L${x + size} ${y}L${x + waist} ${y + waist}L${x} ${y + size}L${x - waist} ${y + waist}L${x - size} ${y}L${x - waist} ${y - waist}Z`;
+}
+
+const CROWN_ASPECT = KINGSCODE_CROWN_VIEW_BOX.height / KINGSCODE_CROWN_VIEW_BOX.width;
+
+function BetaRoyalArt({ compact = false }: { compact?: boolean }) {
   const idPrefix = useId().replaceAll(":", "");
-  const skyId = `${idPrefix}-stage-night-sky`;
-  const glowId = `${idPrefix}-stage-night-glow`;
-  const cloudId = `${idPrefix}-stage-night-cloud`;
-  const softId = `${idPrefix}-stage-night-soft`;
-  const starsId = `${idPrefix}-stage-night-stars`;
-  const glowsId = `${idPrefix}-stage-night-glows`;
+  const baseId = `${idPrefix}-stage-royal-base`;
+  const glowId = `${idPrefix}-stage-royal-glow`;
+  const glowSoftId = `${idPrefix}-stage-royal-glow-soft`;
+  const beamId = `${idPrefix}-stage-royal-beam`;
+  const glowsId = `${idPrefix}-stage-royal-glows`;
+  const beamsId = `${idPrefix}-stage-royal-beams`;
+  const crownsId = `${idPrefix}-stage-royal-crowns`;
+  const glintsId = `${idPrefix}-stage-royal-glints`;
+  const TILE = 672;
 
   return (
     <svg
@@ -121,16 +125,16 @@ function BetaSkyArt({ compact = false }: { compact?: boolean }) {
     >
       <defs>
         <linearGradient
-          id={skyId}
-          x1="24"
+          id={baseId}
+          x1="0"
           y1="0"
-          x2="264"
+          x2="336"
           y2="96"
           gradientUnits="userSpaceOnUse"
           spreadMethod="reflect"
         >
           <stop style={{ stopColor: "var(--stage-night-bottom)" }} />
-          <stop offset="0.5" style={{ stopColor: "var(--stage-night-mid)" }} />
+          <stop offset="0.55" style={{ stopColor: "var(--stage-night-mid)" }} />
           <stop offset="1" style={{ stopColor: "var(--stage-night-top)" }} />
         </linearGradient>
         <radialGradient
@@ -138,77 +142,79 @@ function BetaSkyArt({ compact = false }: { compact?: boolean }) {
           cx="0"
           cy="0"
           r="1"
-          gradientTransform="translate(216 18) rotate(137) scale(120 84)"
+          gradientTransform="translate(250 0) rotate(150) scale(170 90)"
           gradientUnits="userSpaceOnUse"
         >
-          <stop style={{ stopColor: "var(--stage-night-glow-highlight)" }} stopOpacity="0.4" />
+          <stop style={{ stopColor: "var(--stage-night-glow-highlight)" }} stopOpacity="0.55" />
           <stop
-            offset="0.5"
+            offset="0.55"
             style={{ stopColor: "var(--stage-night-glow-secondary)" }}
-            stopOpacity="0.16"
+            stopOpacity="0.2"
           />
           <stop offset="1" style={{ stopColor: "var(--stage-night-bottom)" }} stopOpacity="0" />
         </radialGradient>
-        <linearGradient id={cloudId} x1="0" y1="60" x2="288" y2="96" gradientUnits="userSpaceOnUse">
-          <stop style={{ stopColor: "var(--stage-night-highlight)" }} stopOpacity="0.5" />
-          <stop
-            offset="0.52"
-            style={{ stopColor: "var(--stage-night-secondary)" }}
-            stopOpacity="0.62"
-          />
-          <stop offset="1" style={{ stopColor: "var(--stage-night-tertiary)" }} stopOpacity="0.5" />
+        <radialGradient
+          id={glowSoftId}
+          cx="0"
+          cy="0"
+          r="1"
+          gradientTransform="translate(540 70) rotate(170) scale(150 70)"
+          gradientUnits="userSpaceOnUse"
+        >
+          <stop style={{ stopColor: "var(--stage-night-highlight)" }} stopOpacity="0.32" />
+          <stop offset="1" style={{ stopColor: "var(--stage-night-bottom)" }} stopOpacity="0" />
+        </radialGradient>
+        <linearGradient id={beamId} x1="0" y1="0" x2="0" y2="96" gradientUnits="userSpaceOnUse">
+          <stop style={{ stopColor: "var(--stage-night-highlight)" }} stopOpacity="0.26" />
+          <stop offset="1" style={{ stopColor: "var(--stage-night-highlight)" }} stopOpacity="0" />
         </linearGradient>
-        <filter id={softId} x="-24" y="-24" width="336" height="144" filterUnits="userSpaceOnUse">
-          <feGaussianBlur stdDeviation="4" />
-        </filter>
-        <pattern id={starsId} width="288" height="96" patternUnits="userSpaceOnUse">
+        <pattern id={glowsId} width={TILE} height="96" patternUnits="userSpaceOnUse">
+          <rect width={TILE} height="96" fill={`url(#${glowId})`} />
+          <rect width={TILE} height="96" fill={`url(#${glowSoftId})`} />
+        </pattern>
+        <pattern id={beamsId} width={TILE} height="96" patternUnits="userSpaceOnUse">
+          <path d="M176 0H210L160 96H116Z" fill={`url(#${beamId})`} />
+          <path d="M222 0H232L184 96H170Z" fill={`url(#${beamId})`} fillOpacity="0.7" />
+          <path d="M470 0H520L456 96H396Z" fill={`url(#${beamId})`} fillOpacity="0.8" />
+        </pattern>
+        <pattern id={crownsId} width={TILE} height="96" patternUnits="userSpaceOnUse">
           <g style={{ fill: "var(--stage-night-line)" }}>
-            {BETA_STARS.map((star) => (
-              <circle
-                key={`${star.cx}-${star.cy}`}
-                cx={star.cx}
-                cy={star.cy}
-                r={star.r}
-                fillOpacity={star.opacity}
+            {BETA_CROWNS.map((crown) => {
+              const scale = crown.width / KINGSCODE_CROWN_VIEW_BOX.width;
+              const cx = crown.x + crown.width / 2;
+              const cy = crown.y + (crown.width * CROWN_ASPECT) / 2;
+              return (
+                <g
+                  key={`${crown.x}-${crown.y}`}
+                  fillOpacity={crown.opacity}
+                  transform={`rotate(${crown.rotate} ${cx} ${cy}) translate(${crown.x} ${crown.y}) scale(${scale})`}
+                >
+                  {KINGSCODE_CROWN_PATHS.map((d) => (
+                    <path key={d} d={d} />
+                  ))}
+                </g>
+              );
+            })}
+          </g>
+        </pattern>
+        <pattern id={glintsId} width={TILE} height="96" patternUnits="userSpaceOnUse">
+          <g style={{ fill: "var(--stage-night-sparkle)" }}>
+            {BETA_GLINTS.map((glint) => (
+              <path
+                key={`${glint.x}-${glint.y}`}
+                d={glintPath(glint)}
+                fillOpacity={glint.opacity}
               />
             ))}
           </g>
-          <g
-            style={{ stroke: "var(--stage-night-sparkle)" }}
-            strokeLinecap="round"
-            strokeOpacity="0.7"
-            strokeWidth="0.6"
-          >
-            {BETA_SPARKLES.map((sparkle) => (
-              <g key={`${sparkle.x}-${sparkle.y}`}>
-                <path d={`M${sparkle.x - 1.5} ${sparkle.y}H${sparkle.x + 1.5}`} />
-                <path d={`M${sparkle.x} ${sparkle.y - 1.5}V${sparkle.y + 1.5}`} />
-              </g>
-            ))}
-          </g>
-        </pattern>
-        <pattern id={glowsId} width="640" height="96" patternUnits="userSpaceOnUse">
-          <rect width="640" height="96" fill={`url(#${glowId})`} />
         </pattern>
       </defs>
 
-      <rect width="100%" height="96" fill={`url(#${skyId})`} />
+      <rect width="100%" height="96" fill={`url(#${baseId})`} />
       <rect width="100%" height="96" fill={`url(#${glowsId})`} />
-      <rect width="100%" height="96" fill={`url(#${starsId})`} />
-
-      <g filter={`url(#${softId})`}>
-        <path
-          d="M-12 88C-12 74 0 63 14 63C18 50 30 41 44 41C58 41 70 49 74 62C79 57 86 54 94 54C110 54 123 66 124 82C132 83 138 88 141 96H-12V88Z"
-          fill={`url(#${cloudId})`}
-        />
-      </g>
-      <g filter={`url(#${softId})`}>
-        <path
-          d="M150 96C151 84 161 75 173 75C176 64 186 57 198 57C210 57 220 64 223 75C231 75 238 80 241 87C250 87 257 91 260 96H150Z"
-          fill={`url(#${cloudId})`}
-          fillOpacity="0.8"
-        />
-      </g>
+      <rect width="100%" height="96" fill={`url(#${beamsId})`} />
+      {compact ? null : <rect width="100%" height="96" fill={`url(#${crownsId})`} />}
+      <rect width="100%" height="96" fill={`url(#${glintsId})`} />
     </svg>
   );
 }

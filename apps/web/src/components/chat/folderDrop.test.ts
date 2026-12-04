@@ -6,7 +6,7 @@ import {
 import { EnvironmentId } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
-import { folderDropTarget } from "./folderDrop";
+import { folderDisplayName, folderDropTarget } from "./folderDrop";
 
 const environmentId = EnvironmentId.make("saved-local");
 const base = { environmentId, label: "server" };
@@ -90,5 +90,17 @@ describe("folderDropTarget", () => {
     ["an unprepared connection", { ...thinClient, connection: null }, "remote"],
   ] as const)("targets %s", (_name, input, expected) => {
     expect(folderDropTarget(input)).toEqual(expected);
+  });
+});
+
+describe("folderDisplayName", () => {
+  it.each([
+    ["/Users/me/projects/app", "app"],
+    ["/Users/me/projects/app/", "app"],
+    ["C:\\Users\\me\\app", "app"],
+    ["\\\\wsl.localhost\\Ubuntu\\home\\me\\app\\", "app"],
+    ["/", "/"],
+  ] as const)("names %s as %s", (path, expected) => {
+    expect(folderDisplayName(path)).toBe(expected);
   });
 });

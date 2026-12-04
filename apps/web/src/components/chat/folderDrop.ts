@@ -42,6 +42,18 @@ function isSavedLoopbackConnection({
   }
 }
 
+/** A folder to reference in the composer; `hostPath` is null when the desktop couldn't resolve it. */
+export interface ComposerFolderSource {
+  readonly name: string;
+  readonly hostPath: string | null;
+}
+
+/** Last path segment, for naming a picked folder in error toasts. */
+export function folderDisplayName(path: string): string {
+  const segments = path.split(/[\\/]+/).filter((segment) => segment.length > 0);
+  return segments.at(-1) ?? path;
+}
+
 export function resolveDroppedFolderPath(
   folder: File,
   getPathForFile: ((file: File) => string) | undefined,

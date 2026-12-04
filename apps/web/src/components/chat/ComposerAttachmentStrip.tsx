@@ -7,7 +7,15 @@ import type {
 } from "@t3tools/contracts";
 import { formatAttachmentSize } from "@t3tools/client-runtime/state/attachments";
 import { T, useGT, useMessages } from "gt-react";
-import { CircleAlertIcon, ImageIcon, PaperclipIcon, PlayIcon, XIcon } from "lucide-react";
+import {
+  CircleAlertIcon,
+  FileIcon,
+  FolderIcon,
+  ImageIcon,
+  PaperclipIcon,
+  PlayIcon,
+  XIcon,
+} from "lucide-react";
 import { type ComponentProps, type Ref, useLayoutEffect, useRef } from "react";
 
 import {
@@ -36,6 +44,7 @@ import { AttachmentFilePreview } from "../files/AttachmentFilePreview";
 import { AttachmentImage } from "../media/AttachmentImage";
 import { Button } from "../ui/button";
 import { Dialog, DialogPopup, DialogTitle } from "../ui/dialog";
+import { Menu, MenuItem, MenuPopup, MenuTrigger } from "../ui/menu";
 import { ComposerImageThumbnail } from "./ComposerImageThumbnail";
 import { composerFloatingLayerProps } from "./composerEventScope";
 import type { PreparingComposerImage } from "./preparingComposerImages";
@@ -750,8 +759,55 @@ export function ComposerAttachInput({
   );
 }
 
-export function ComposerAttachButton({ onOpenPicker }: { readonly onOpenPicker: () => void }) {
+/**
+ * With `onPickFolder`, the clip opens a Files/Folder menu: a file input can't select folders, so
+ * folders go through the native dialog and land in the prompt as `@` path references.
+ */
+export function ComposerAttachButton({
+  onOpenPicker,
+  onPickFolder,
+}: {
+  readonly onOpenPicker: () => void;
+  readonly onPickFolder?: (() => void) | undefined;
+}) {
   const gt = useGT();
+  if (onPickFolder !== undefined) {
+    return (
+      <Menu>
+        <SharedTooltipTrigger
+          render={
+            <MenuTrigger
+              render={
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-sm"
+                  aria-label={gt("Attach files or a folder")}
+                />
+              }
+            />
+          }
+          label={
+            <>
+              <T>Attach files or a folder</T>
+            </>
+          }
+        >
+          <PaperclipIcon className="translate-y-px" />
+        </SharedTooltipTrigger>
+        <MenuPopup {...composerFloatingLayerProps} side="top" align="start" width="content">
+          <MenuItem onClick={onOpenPicker}>
+            <FileIcon />
+            <T>Files…</T>
+          </MenuItem>
+          <MenuItem onClick={onPickFolder}>
+            <FolderIcon />
+            <T>Folder…</T>
+          </MenuItem>
+        </MenuPopup>
+      </Menu>
+    );
+  }
   return (
     <SharedTooltipTrigger
       render={

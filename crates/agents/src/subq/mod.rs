@@ -1456,6 +1456,7 @@ pub(crate) async fn probe_subq_until_cancelled(
         agent_name: Some("SubQ".to_string()),
         agent_version: None,
         config_options: config_options(&[]),
+        model_config_options: BTreeMap::new(),
         slash_commands: Vec::new(),
         auth_state: AgentAuthState::Unknown,
         account: None,

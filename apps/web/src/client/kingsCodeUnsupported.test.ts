@@ -14,6 +14,7 @@ import {
   WIRED_RPC_METHODS,
 } from "./kingsCodeUnsupported";
 import { KINGSCODE_PULL_REQUEST_METHODS } from "./kingsCodePullRequests";
+import { AUTOMATION_RPC_METHODS } from "./kingsCodeAutomation";
 
 const METHOD_NAMESPACES = { WS_METHODS, ORCHESTRATION_V2_WS_METHODS };
 const ALL_METHODS: ReadonlyArray<string> = Object.values(METHOD_NAMESPACES).flatMap((methods) =>
@@ -32,6 +33,7 @@ function valueSchema(method: string) {
 
 describe("KingsCode RPC classification", () => {
   it("puts every contract method in exactly one table", () => {
+    // WIRED_RPC_METHODS already includes the automation methods.
     const tables = [
       WIRED_RPC_METHODS,
       EMPTY_RPC_VALUES,
@@ -57,7 +59,8 @@ describe("KingsCode RPC classification", () => {
     );
     // Pull request and issue methods share one dispatch table instead of a `case` each.
     expect(body).toContain("KINGSCODE_PULL_REQUEST_METHODS.has(method)");
-    expect([...handled, ...KINGSCODE_PULL_REQUEST_METHODS].toSorted()).toEqual(
+    // Scheduling and workflows dispatch by the method strings in kingsCodeAutomation.ts.
+    expect([...handled, ...KINGSCODE_PULL_REQUEST_METHODS, ...AUTOMATION_RPC_METHODS].toSorted()).toEqual(
       [...WIRED_RPC_METHODS].toSorted(),
     );
   });
@@ -101,7 +104,7 @@ describe("answerUnsupportedRpc", () => {
   });
 
   it("sends a subscription's empty item and stays open", async () => {
-    const answer = answerUnsupportedRpc(WS_METHODS.workflowsCounts) as Stream.Stream<
+    const answer = answerUnsupportedRpc(WS_METHODS.subscribeDeviceState) as Stream.Stream<
       unknown,
       Error
     >;
@@ -110,7 +113,17 @@ describe("answerUnsupportedRpc", () => {
     );
     expect(outcome._tag).toBe("None");
     await expect(Effect.runPromise(Stream.runCollect(Stream.take(answer, 1)))).resolves.toEqual([
-      { needsYou: 0, active: 0, total: 0 },
+      {
+        hosts: [],
+        hostStatus: "disabled",
+        hostStatuses: {},
+        devices: [],
+        sessions: [],
+        onboardingCompleted: false,
+        agentAccessEnabled: false,
+        hubBasePath: "/api/device-hub",
+        revision: 0,
+      },
     ]);
   });
 });

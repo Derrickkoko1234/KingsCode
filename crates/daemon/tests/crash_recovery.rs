@@ -706,10 +706,17 @@ async fn stress_10k_line_diff_and_50k_line_blob_spill() {
         "read_thread_history_page",
     );
     let stored_record = some_or_panic(
-        history.events.iter().find(|rec| rec.seq == event_record.seq),
+        history
+            .events
+            .iter()
+            .find(|rec| rec.seq == event_record.seq),
         "persisted spilled event record",
     );
-    let payload_bytes = ok_or_panic(serde_json::to_string(&stored_record.event), "serialize event").len();
+    let payload_bytes = ok_or_panic(
+        serde_json::to_string(&stored_record.event),
+        "serialize event",
+    )
+    .len();
     assert!(
         payload_bytes < 16 * 1024,
         "expected compact payload_json (<16 KiB), got {payload_bytes}"

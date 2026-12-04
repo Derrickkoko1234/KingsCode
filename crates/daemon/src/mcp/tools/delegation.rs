@@ -146,7 +146,12 @@ pub(super) async fn orchestrator_capabilities(ctx: &ToolContext) -> ToolResult {
         Ok(s) => s,
         Err(err) => return ToolResult::Err(format!("Could not read settings: {err}")),
     };
-    let current = ctx.state.store.get_thread(&ctx.session.thread_id).await.ok();
+    let current = ctx
+        .state
+        .store
+        .get_thread(&ctx.session.thread_id)
+        .await
+        .ok();
     let parent_thread_id = current
         .as_ref()
         .and_then(|t| t.subagent.as_deref().map(|s| s.parent_thread_id.clone()));
@@ -204,7 +209,9 @@ fn parse_target_arg(args: &Value) -> Result<ParsedTarget, String> {
             }
             decoded_owned = match serde_json::from_str::<Value>(trimmed) {
                 Ok(v) => v,
-                Err(_) => return Err("`target` must be an object or JSON object string".to_string()),
+                Err(_) => {
+                    return Err("`target` must be an object or JSON object string".to_string());
+                }
             };
             match decoded_owned.as_object() {
                 Some(map) => map,
@@ -370,13 +377,19 @@ pub(super) async fn delegate_task(ctx: &ToolContext, args: &Value) -> ToolResult
     };
     let isolation = match optional_text(args, "isolation", 32) {
         Ok(Some(v)) if v == "shared" || v == "worktree" => v,
-        Ok(Some(other)) => return ToolResult::Err(format!("`isolation` must be 'shared' or 'worktree', got '{other}'")),
+        Ok(Some(other)) => {
+            return ToolResult::Err(format!(
+                "`isolation` must be 'shared' or 'worktree', got '{other}'"
+            ));
+        }
         Ok(None) => "shared".to_string(),
         Err(msg) => return ToolResult::Err(msg),
     };
     let mode = match optional_text(args, "mode", 16) {
         Ok(Some(v)) if v == "async" || v == "wait" => v,
-        Ok(Some(other)) => return ToolResult::Err(format!("`mode` must be 'async' or 'wait', got '{other}'")),
+        Ok(Some(other)) => {
+            return ToolResult::Err(format!("`mode` must be 'async' or 'wait', got '{other}'"));
+        }
         Ok(None) => "async".to_string(),
         Err(msg) => return ToolResult::Err(msg),
     };
@@ -628,13 +641,24 @@ pub(super) async fn task_cancel(ctx: &ToolContext, args: &Value) -> ToolResult {
 }
 
 async fn find_delegated_child(ctx: &ToolContext, task_id: &str) -> Result<Thread, String> {
-    let child = match ctx.state.store.get_thread_by_delegated_task_id(task_id).await {
+    let child = match ctx
+        .state
+        .store
+        .get_thread_by_delegated_task_id(task_id)
+        .await
+    {
         Ok(Some(t)) => t,
-        Ok(None) => return Err(format!("No delegated task with id `{task_id}` exists in this project")),
+        Ok(None) => {
+            return Err(format!(
+                "No delegated task with id `{task_id}` exists in this project"
+            ));
+        }
         Err(err) => return Err(format!("Could not look up delegated task: {err}")),
     };
     if child.project_id != ctx.session.project_id {
-        return Err(format!("No delegated task with id `{task_id}` exists in this project"));
+        return Err(format!(
+            "No delegated task with id `{task_id}` exists in this project"
+        ));
     }
     Ok(child)
 }
@@ -724,7 +748,10 @@ async fn build_task_status_payload(
         && pending_approval.is_none()
         && let Some(obj) = payload.as_object_mut()
     {
-        obj.insert("next".to_string(), Value::String(RUNNING_TASK_NEXT.to_string()));
+        obj.insert(
+            "next".to_string(),
+            Value::String(RUNNING_TASK_NEXT.to_string()),
+        );
     }
     payload
 }

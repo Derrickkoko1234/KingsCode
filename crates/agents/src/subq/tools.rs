@@ -682,7 +682,9 @@ async fn run_command(args: &Value, ctx: &ToolContext, cancel: &CancellationToken
         _ => DEFAULT_COMMAND_TIMEOUT_SECS,
     };
     let command = if cfg!(windows) {
-        let mut command = tokio::process::Command::new("cmd");
+        // Through the shared helper so `CREATE_NO_WINDOW` is set: the daemon runs under a
+        // GUI-subsystem process, and a bare `cmd` would flash a console window per call.
+        let mut command = kingscode_env::shell::resolved_tokio_command("cmd", &ctx.env);
         command.arg("/C").arg(script);
         command
     } else {

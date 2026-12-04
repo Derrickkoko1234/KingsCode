@@ -13,8 +13,8 @@ use kingscode_env::EnvResolver;
 use kingscode_protocol::{
     AcpAgentConfig, AcpAgentEnvVar, AgentConfigValue, AgentInstall, AgentInstallLatest, AgentLogin,
     AgentProbe, AgentRegistryAgent, ApprovalDecision, ApprovalStatus, AttachmentRef, DurableEvent,
-    ProviderKind, Thread, ThreadStatus, Turn, TurnFollowUpResult, TurnStatus, UserInputAction,
-    UserInputStatus,
+    ProviderKind, QueuedMessage, Thread, ThreadStatus, Turn, TurnFollowUpResult, TurnStatus,
+    UserInputAction, UserInputStatus,
 };
 use parking_lot::Mutex;
 use tokio::sync::{RwLock, mpsc, oneshot, watch};
@@ -142,6 +142,17 @@ enum SteerAttempt {
     /// The actor did not take it (the turn just ended, or stdin failed); the message comes
     /// back so it can be started or queued instead of lost.
     Rejected(NewQueuedMessage),
+}
+
+/// The first outcome of `turn.queue_start`, sent while the rest of the start continues.
+#[derive(Debug)]
+pub enum TurnStartSignal {
+    /// The turn row exists; the session is still being launched.
+    Turn(Turn),
+    /// The thread was busy, so the message was queued to start after the interruption.
+    Queued(QueuedMessage),
+    /// The start failed before any turn row was created.
+    Failed(AgentError),
 }
 
 /// An empty working directory for a probe or sign-out, removed on drop.
@@ -942,6 +953,37 @@ impl AgentManager {
         context_json: Option<serde_json::Value>,
         provider_agent_id: Option<String>,
     ) -> Result<Turn, AgentError> {
+        self.send_turn_on_agent_signaled(
+            thread_id,
+            text,
+            attachments,
+            model,
+            config_values,
+            message_id,
+            provider_text,
+            context_json,
+            provider_agent_id,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::send_turn_on_agent`], reporting the turn through `start_signal` as soon as its
+    /// row and opening events exist. The caller can then reply while the session launches.
+    #[allow(clippy::too_many_arguments)]
+    async fn send_turn_on_agent_signaled(
+        &self,
+        thread_id: &str,
+        text: String,
+        attachments: Vec<AttachmentRef>,
+        model: Option<String>,
+        config_values: Vec<AgentConfigValue>,
+        message_id: Option<String>,
+        provider_text: Option<String>,
+        context_json: Option<serde_json::Value>,
+        provider_agent_id: Option<String>,
+        start_signal: Option<mpsc::Sender<TurnStartSignal>>,
+    ) -> Result<Turn, AgentError> {
         if self.shutting_down.load(Ordering::SeqCst) {
             return Err(AgentError::ShuttingDown);
         }
@@ -1086,6 +1128,12 @@ impl AgentManager {
             .await
         {
             return Err(AgentError::Core(err));
+        }
+
+        // The turn row and its opening events exist now. A caller that only needs to know the
+        // turn started can reply here instead of waiting for the agent process to launch.
+        if let Some(signal) = start_signal.as_ref() {
+            let _ = signal.send(TurnStartSignal::Turn(turn.clone())).await;
         }
 
         let (rollback_note, fork_session) =
@@ -1245,13 +1293,55 @@ impl AgentManager {
         }
 
         let Some(cmd_to_send) = cmd_opt else {
+            self.fail_started_turn(thread_id, &turn, "agent session actor is unavailable")
+                .await;
             return Err(AgentError::ActorUnavailable);
         };
         if tx.send(cmd_to_send).await.is_err() {
+            self.fail_started_turn(thread_id, &turn, "agent session actor is unavailable")
+                .await;
             return Err(AgentError::ActorUnavailable);
         }
 
         Ok(turn)
+    }
+
+    /// A turn whose row exists but whose session never took the prompt: finish it so the client
+    /// sees a failure instead of a turn that runs forever.
+    async fn fail_started_turn(&self, thread_id: &str, turn: &Turn, message: &str) {
+        if let Err(err) = self
+            .store
+            .finish_turn(&turn.id, TurnStatus::Failed, None, None, None)
+            .await
+        {
+            warn!(error = %err, "failed to mark an unstarted turn as failed");
+        }
+        if let Err(err) = self
+            .store
+            .update_thread_status(thread_id, ThreadStatus::Error, Some(message.to_string()))
+            .await
+        {
+            warn!(error = %err, "failed to record an unstarted turn's thread status");
+        }
+        if let Err(err) = self
+            .store
+            .append_durable_event(
+                thread_id,
+                Some(&turn.id),
+                DurableEvent::TurnFailed {
+                    thread_id: thread_id.to_string(),
+                    turn_id: turn.id.clone(),
+                    message: message.to_string(),
+                    auth_required: false,
+                    failure_class: None,
+                    usage_limit_reset_at_ms: None,
+                    finished_at_ms: crate::acp::now_epoch_ms(),
+                },
+            )
+            .await
+        {
+            warn!(error = %err, "failed to record an unstarted turn");
+        }
     }
 
     /// Binds uploaded attachments to the thread and fills in their stored type, size and path.
@@ -1447,6 +1537,18 @@ impl AgentManager {
         thread_id: &str,
         queued_message_id: Option<&str>,
     ) -> Result<TurnFollowUpResult, AgentError> {
+        self.start_queued_signaled(thread_id, queued_message_id, None)
+            .await
+    }
+
+    /// [`Self::start_queued`], sending the first outcome through `start_signal` so the RPC can
+    /// reply once the turn row exists while the session launch continues in the background.
+    pub async fn start_queued_signaled(
+        &self,
+        thread_id: &str,
+        queued_message_id: Option<&str>,
+        start_signal: Option<mpsc::Sender<TurnStartSignal>>,
+    ) -> Result<TurnFollowUpResult, AgentError> {
         if self.is_rolling_back(thread_id) {
             return Err(AgentError::ThreadBusy);
         }
@@ -1484,6 +1586,10 @@ impl AgentManager {
             {
                 return Err(AgentError::Core(err));
             }
+            // The queue change is durable; report it before waiting on the interrupt.
+            if let Some(signal) = start_signal.as_ref() {
+                let _ = signal.send(TurnStartSignal::Queued(queued.clone())).await;
+            }
             self.interrupt_to_start(thread_id, &queued.id).await;
             return Ok(TurnFollowUpResult {
                 turn: None,
@@ -1492,7 +1598,7 @@ impl AgentManager {
         }
 
         let turn = match self
-            .send_turn_on_agent(
+            .send_turn_on_agent_signaled(
                 thread_id,
                 queued.text.clone(),
                 queued.attachments.clone(),
@@ -1502,6 +1608,7 @@ impl AgentManager {
                 queued.provider_text.clone(),
                 queued.context_json.clone(),
                 queued.provider_agent_id.clone(),
+                start_signal,
             )
             .await
         {

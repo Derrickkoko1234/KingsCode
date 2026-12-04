@@ -12,7 +12,7 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::response::Response;
 use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
-use kingscode_agents::AgentError;
+use kingscode_agents::{AgentError, TurnStartSignal};
 use kingscode_agents::text_generation::{
     BranchNamingMode, branch_name_prompt, thread_title_prompt,
 };
@@ -49,7 +49,8 @@ use kingscode_protocol::{
     ThreadUpdateWorkspaceResult, ThreadsSubscribeResult, TurnForceStopParams, TurnForceStopResult,
     TurnInterruptParams, TurnInterruptResult, TurnQueueCancelParams, TurnQueueCancelResult,
     TurnQueueEditParams, TurnQueueReorderParams, TurnQueueResult, TurnQueueStartParams,
-    TurnRollbackParams, TurnRollbackResult, TurnSendParams, TurnSendResult, TurnStatus,
+    TurnFollowUpResult, TurnRollbackParams, TurnRollbackResult, TurnSendParams, TurnSendResult,
+    TurnStatus,
     UsageSummaryParams, UserInputRespondParams, UserInputRespondResult, WorkspaceMode,
 };
 use kingscode_usage::{UsageDirectories, UsageError};
@@ -97,11 +98,6 @@ fn serialize_result<T: Serialize>(value: T) -> Result<Value, RpcError> {
         }),
     }
 }
-
-/// Longest `project.add` may run: under the client's 30s RPC timeout, so the user gets an error
-/// that says what was slow instead of a bare timeout. Its steps are bounded on their own (two
-/// 4s `git` probes, a 15s wait for the database writer), so this only fires when they add up.
-const PROJECT_ADD_DEADLINE: Duration = Duration::from_secs(25);
 
 pub(crate) fn map_core_error(err: CoreError) -> RpcError {
     let code = match err {
@@ -868,6 +864,9 @@ pub(crate) async fn dispatch_rpc(
             crate::automation_rpc::dispatch(state, other, params, reply_tx, req_seq, subs).await
         }
         "system.info" => serialize_result(state.system_info()),
+        // Cheap liveness check for the client's heartbeat. Browsers cannot send WebSocket
+        // ping frames, so the client asks for a frame back and treats silence as a dead socket.
+        "system.ping" => Ok(serde_json::json!({ "ok": true })),
         "usage.summary" => {
             let parsed: UsageSummaryParams = match parse_params(params) {
                 Ok(p) => p,
@@ -1058,30 +1057,12 @@ pub(crate) async fn dispatch_rpc(
                 Ok(p) => p,
                 Err(e) => return Err(e),
             };
-            let root_path = parsed.root_path.clone();
-            let project = match tokio::time::timeout(
-                PROJECT_ADD_DEADLINE,
-                state.store.add_project(parsed),
-            )
-            .await
-            {
-                Ok(Ok(p)) => p,
-                Ok(Err(err)) => return Err(map_core_error(err)),
-                Err(_) => {
-                    tracing::error!(
-                        root_path = %root_path,
-                        deadline_ms = PROJECT_ADD_DEADLINE.as_millis(),
-                        "project.add did not finish in time"
-                    );
-                    return Err(RpcError {
-                        code: "timeout".to_string(),
-                        message: format!(
-                            "Adding the project took longer than {}s. KingsCode wrote details to \
-                             its log (logs/ in the app data folder).",
-                            PROJECT_ADD_DEADLINE.as_secs()
-                        ),
-                    });
-                }
+            // Adding a project is a write, not a read: a busy machine may take a while, and
+            // the client keeps waiting (with a "taking longer" notice) instead of failing it.
+            // `watch_rpc` logs it while it runs, so a hang still leaves evidence.
+            let project = match state.store.add_project(parsed).await {
+                Ok(p) => p,
+                Err(err) => return Err(map_core_error(err)),
             };
             serialize_result(ProjectAddResult { project })
         }
@@ -1786,13 +1767,42 @@ pub(crate) async fn dispatch_rpc(
                 Ok(p) => p,
                 Err(e) => return Err(e),
             };
-            match state
-                .agent_manager
-                .start_queued(&parsed.thread_id, parsed.queued_message_id.as_deref())
-                .await
-            {
-                Ok(result) => serialize_result(result),
-                Err(err) => Err(map_agent_error(err)),
+            let manager = Arc::clone(&state.agent_manager);
+            let thread_id = parsed.thread_id;
+            let queued_message_id = parsed.queued_message_id;
+            // Launching the agent session can be slow (process start, checkpoints, a busy
+            // workspace). Reply as soon as the turn row exists and let the rest finish in the
+            // background, the way a dispatched command behaves.
+            let (signal_tx, mut signal_rx) = mpsc::channel(1);
+            tokio::spawn(async move {
+                if let Err(err) = manager
+                    .start_queued_signaled(
+                        &thread_id,
+                        queued_message_id.as_deref(),
+                        Some(signal_tx.clone()),
+                    )
+                    .await
+                {
+                    // The caller may still be waiting; if the turn already exists this send is
+                    // ignored and the failure only reaches the log.
+                    warn!(thread_id = %thread_id, error = %err, "starting a queued message failed");
+                    let _ = signal_tx.send(TurnStartSignal::Failed(err)).await;
+                }
+            });
+            match signal_rx.recv().await {
+                Some(TurnStartSignal::Turn(turn)) => serialize_result(TurnFollowUpResult {
+                    turn: Some(turn),
+                    queued: None,
+                }),
+                Some(TurnStartSignal::Queued(queued)) => serialize_result(TurnFollowUpResult {
+                    turn: None,
+                    queued: Some(queued),
+                }),
+                Some(TurnStartSignal::Failed(err)) => Err(map_agent_error(err)),
+                None => Err(RpcError {
+                    code: "internal_error".to_string(),
+                    message: "starting the queued message ended before it began".to_string(),
+                }),
             }
         }
         "turn.queue_cancel" => {

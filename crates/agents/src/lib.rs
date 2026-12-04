@@ -28,7 +28,7 @@ use kingscode_protocol::{CheckpointFileSummary, DurableEvent};
 use thiserror::Error;
 use tracing::warn;
 
-pub use manager::AgentManager;
+pub use manager::{AgentManager, TurnStartSignal};
 pub use mcp_access::{McpGrant, McpGrantFuture, McpLease, McpSessionProvider};
 pub use probe::probe_acp_agent;
 

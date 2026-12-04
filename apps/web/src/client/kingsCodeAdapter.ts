@@ -483,7 +483,6 @@ import { invoke } from "@tauri-apps/api/core";
 
 import {
   DaemonRpcError,
-  DaemonRpcTimeoutError,
   getKingsCodeDaemonClient,
   type KingsCodeDaemonClient,
 } from "./daemonClient";
@@ -784,11 +783,6 @@ const COMMAND_OUTPUT_TAIL_MAX_BYTES = 1024 * 1024;
 const PROJECTION_REBUILD_GAP_PER_BUILD_MS = 3;
 /** …but never longer than this, so updates keep flowing on very long threads. */
 const MAX_PROJECTION_REBUILD_GAP_MS = 250;
-/**
- * A source control action can write the commit message and PR description with a model, run
- * commit hooks, push, and open a PR, all in one RPC: far longer than the default 30s request.
- */
-const STACKED_ACTION_TIMEOUT_MS = 10 * 60 * 1000;
 
 /**
  * Turns a thread opens with and loads per "load earlier" page, for clients that page history
@@ -11096,7 +11090,6 @@ export function createKingsCodeRpcSessionLayer(
                               }
                             : {}),
                         },
-                        { timeoutMs: STACKED_ACTION_TIMEOUT_MS },
                       )
                       .then((res) => {
                         if (cancelled) return;
@@ -11120,8 +11113,7 @@ export function createKingsCodeRpcSessionLayer(
                           // failed, so only a single-phase action can name it.
                           phase: phases.length === 1 ? (firstPhase ?? null) : null,
                           message: err instanceof Error ? err.message : String(err),
-                          ...(err instanceof DaemonRpcTimeoutError ||
-                          (err instanceof DaemonRpcError && err.code === "timeout")
+                          ...(err instanceof DaemonRpcError && err.code === "timeout"
                             ? { reason: "timeout" as const }
                             : {}),
                         });

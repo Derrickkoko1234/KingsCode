@@ -98,6 +98,11 @@ fn serialize_result<T: Serialize>(value: T) -> Result<Value, RpcError> {
     }
 }
 
+/// Longest `project.add` may run: under the client's 30s RPC timeout, so the user gets an error
+/// that says what was slow instead of a bare timeout. Its steps are bounded on their own (two
+/// 4s `git` probes, a 15s wait for the database writer), so this only fires when they add up.
+const PROJECT_ADD_DEADLINE: Duration = Duration::from_secs(25);
+
 pub(crate) fn map_core_error(err: CoreError) -> RpcError {
     let code = match err {
         CoreError::NotFound(_) => "not_found",
@@ -791,9 +796,13 @@ async fn handle_ws_connection(socket: WebSocket, state: Arc<DaemonState>) {
                         // Weak so an in-flight RPC does not keep a closed socket's writer alive.
                         let reply_tx = out_tx.downgrade();
                         tokio::spawn(async move {
-                            let response =
-                                dispatch_rpc(&state, &method, params, &reply_tx, &subs, req_seq)
-                                    .await;
+                            let diagnostics_dir = state.store.data_dir().join("diagnostics");
+                            let response = crate::diagnostics::watch_rpc(
+                                &method,
+                                &diagnostics_dir,
+                                dispatch_rpc(&state, &method, params, &reply_tx, &subs, req_seq),
+                            )
+                            .await;
                             if let Some(tx) = reply_tx.upgrade() {
                                 send_frame(&tx, response_frame(id, response)).await;
                             }
@@ -1025,9 +1034,30 @@ pub(crate) async fn dispatch_rpc(
                 Ok(p) => p,
                 Err(e) => return Err(e),
             };
-            let project = match state.store.add_project(parsed).await {
-                Ok(p) => p,
-                Err(err) => return Err(map_core_error(err)),
+            let root_path = parsed.root_path.clone();
+            let project = match tokio::time::timeout(
+                PROJECT_ADD_DEADLINE,
+                state.store.add_project(parsed),
+            )
+            .await
+            {
+                Ok(Ok(p)) => p,
+                Ok(Err(err)) => return Err(map_core_error(err)),
+                Err(_) => {
+                    tracing::error!(
+                        root_path = %root_path,
+                        deadline_ms = PROJECT_ADD_DEADLINE.as_millis(),
+                        "project.add did not finish in time"
+                    );
+                    return Err(RpcError {
+                        code: "timeout".to_string(),
+                        message: format!(
+                            "Adding the project took longer than {}s. KingsCode wrote details to \
+                             its log (logs/ in the app data folder).",
+                            PROJECT_ADD_DEADLINE.as_secs()
+                        ),
+                    });
+                }
             };
             serialize_result(ProjectAddResult { project })
         }

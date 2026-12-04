@@ -2582,6 +2582,7 @@ dependencies = [
  "globset",
  "kingscode-git",
  "kingscode-protocol",
+ "log",
  "nix 0.29.0",
  "parking_lot",
  "serde",

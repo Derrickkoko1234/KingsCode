@@ -5,12 +5,21 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use sqlx::ConnectOptions;
 use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 
 use crate::CoreError;
 
 const DB_FILENAME: &str = "kingscode.db";
+
+/// Longest a write waits for the single writer connection. Healthy writes take milliseconds, so
+/// a wait this long means something holds the writer; failing with a clear "database busy"
+/// error (logged by `store::db_err`) beats waiting out the client's 30s RPC timeout, which is
+/// also sqlx's default here.
+const WRITER_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(15);
+/// Statements slower than this are logged at `warn`, naming the SQL that held the database.
+const SLOW_STATEMENT_THRESHOLD: Duration = Duration::from_secs(1);
 
 /// Holds separated SQLite writer (`max_connections = 1`) and reader pools.
 #[derive(Clone)]
@@ -79,10 +88,12 @@ impl CoreDb {
             .foreign_keys(true)
             .busy_timeout(Duration::from_secs(5))
             .journal_mode(SqliteJournalMode::Wal)
-            .synchronous(SqliteSynchronous::Normal);
+            .synchronous(SqliteSynchronous::Normal)
+            .log_slow_statements(log::LevelFilter::Warn, SLOW_STATEMENT_THRESHOLD);
 
         let writer = match SqlitePoolOptions::new()
             .max_connections(1)
+            .acquire_timeout(WRITER_ACQUIRE_TIMEOUT)
             .connect_with(writer_opts)
             .await
         {
@@ -102,7 +113,8 @@ impl CoreDb {
             .filename(&db_path)
             .read_only(true)
             .foreign_keys(true)
-            .busy_timeout(Duration::from_secs(5));
+            .busy_timeout(Duration::from_secs(5))
+            .log_slow_statements(log::LevelFilter::Warn, SLOW_STATEMENT_THRESHOLD);
 
         let reader = match SqlitePoolOptions::new()
             .max_connections(4)

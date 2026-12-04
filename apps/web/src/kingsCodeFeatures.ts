@@ -71,8 +71,8 @@ export const KINGSCODE_SUPPORTS: Readonly<
   sourceControlClone: true,
   /** KingsCode Connect, pairing, the mobile app, other machines, guest links, and outside MCP apps. */
   remoteAccess: false,
-  workflows: false,
-  scheduledTasks: false,
+  workflows: true,
+  scheduledTasks: true,
   /** The usage page, provider usage limits, and usage limits in thread details. */
   usage: true,
   /** Usage limit hubs (CLIProxy/HTTP sources) in Settings → Providers, and usage reset credits. */

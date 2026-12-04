@@ -329,23 +329,23 @@ This table is per method, so it doesn't show these:
 
 | Method | Kind | Status | UI use |
 | --- | --- | --- | --- |
-| `workflows.subscribe` | stream | **empty** | Workflows page |
-| `workflows.counts` | stream | **empty** | Workflow counts |
-| `workflows.get` | query | **unavailable** | One workflow run. Fails as "Viewing workflow runs" |
-| `workflows.about` | query | **empty** | Runs about a thread or pull request |
-| `workflows.answer` | mutation | **unavailable** | Answer a workflow question. Fails as "Answering workflow questions" |
-| `workflows.resume` | mutation | **unavailable** | Resume a run. Fails as "Resuming workflows" |
-| `workflows.cancel` | mutation | **unavailable** | Cancel a run. Fails as "Cancelling workflows" |
-| `workflows.getDefinition` | query | **unavailable** | Workflow editor. Fails as "Viewing workflow definitions" |
-| `workflows.saveDefinition` | mutation | **unavailable** | Save a workflow. Fails as "Saving workflows" |
-| `workflows.deleteDefinition` | mutation | **unavailable** | Delete a workflow. Fails as "Deleting workflows" |
-| `scheduledTasks.subscribe` | stream | **empty** | Scheduled tasks settings and thread automations |
-| `scheduledTasks.upsert` | mutation | **unavailable** | Create or edit a task. Fails as "Saving scheduled tasks" |
-| `scheduledTasks.setEnabled` | mutation | **unavailable** | Enable or disable. Fails as "Turning scheduled tasks on or off" |
-| `scheduledTasks.delete` | mutation | **unavailable** | Delete. Fails as "Deleting scheduled tasks" |
-| `scheduledTasks.runNow` | mutation | **unavailable** | Run now. Fails as "Running scheduled tasks" |
-| `scheduledTasks.rotateWebhookToken` | mutation | **unavailable** | Rotate a webhook token. Fails as "Scheduled task webhooks" |
-| `scheduledTasks.listWebhookDeliveries` | query | **empty** | Webhook delivery list |
-| `scheduledTasks.getWebhookDelivery` | query | **unavailable** | One webhook delivery. Fails as "Scheduled task webhooks" |
+| `workflows.subscribe` | stream | **wired** | Workflows page. The snapshot comes from `workflow_runs`, then a change event per update (`crates/daemon/src/automation_rpc.rs`) |
+| `workflows.counts` | stream | **wired** | Workflow counts: paused runs plus open questions as "needs you" |
+| `workflows.get` | query | **wired** | One workflow run with its steps and thread references |
+| `workflows.about` | query | **wired** | Runs and open questions about a thread |
+| `workflows.answer` | mutation | **wired** | Answer a workflow question; the run goes on |
+| `workflows.resume` | mutation | **wired** | Resume a paused run |
+| `workflows.cancel` | mutation | **wired** | Cancel a run |
+| `workflows.getDefinition` | query | **wired** | Workflow editor: the files in `<data dir>/workflows` |
+| `workflows.saveDefinition` | mutation | **wired** | Save a workflow file (JSON definitions) |
+| `workflows.deleteDefinition` | mutation | **wired** | Delete a workflow file |
+| `scheduledTasks.subscribe` | stream | **wired** | Scheduled tasks settings and thread automations |
+| `scheduledTasks.upsert` | mutation | **wired** | Create or edit a task |
+| `scheduledTasks.setEnabled` | mutation | **wired** | Enable or disable |
+| `scheduledTasks.delete` | mutation | **wired** | Delete |
+| `scheduledTasks.runNow` | mutation | **wired** | Run now: claims the next occurrence and starts it |
+| `scheduledTasks.rotateWebhookToken` | mutation | **unavailable** | Rotate a webhook token. Fails as "Scheduled task webhooks" until webhook intake exists |
+| `scheduledTasks.listWebhookDeliveries` | query | **wired** | Webhook delivery list (empty until webhook intake exists) |
+| `scheduledTasks.getWebhookDelivery` | query | **wired** | One webhook delivery by id |
 | `secrets.answerRequest` | mutation | **wired** | Answer a secret card from an agent's `request_secret` tool (KingsCode MCP server). `save` and `decline` go to the daemon's `secret_request.respond`; the value reaches only the waiting tool call, which writes it to an owner-only file. A `reference` answer (secret providers) fails as "secret provider unreadable" |
 | `agentFeedback.answerRequest` | mutation | **unavailable** | Answer an agent's feedback request. Fails as "Answering agent feedback requests" |

@@ -494,6 +494,11 @@ import {
 } from "./elicitationForm";
 import { answerUnsupportedRpc } from "./kingsCodeUnsupported";
 import {
+  AUTOMATION_RPC_METHODS,
+  invokeAutomationRpc,
+  type AutomationDaemonClient,
+} from "./kingsCodeAutomation";
+import {
   RollbackConfirmationRequiredError,
   consumeRollbackConfirmationOverride,
 } from "./rollbackConfirmation";
@@ -9580,12 +9585,27 @@ export function createKingsCodeRpcSessionLayer(
             ),
           );
 
+        const automationClient: AutomationDaemonClient = {
+          request: (method, params) => daemonClient.request(method, params),
+          subscribeTopic: (topic, listener) => daemonClient.subscribeTopic(topic, listener),
+          ...(typeof daemonClient.onConnectionStateChange === "function"
+            ? {
+                onConnectionStateChange: (
+                  listener: (state: "connected" | "connecting" | "disconnected") => void,
+                ) => daemonClient.onConnectionStateChange(listener),
+              }
+            : {}),
+        };
+
         const invokeRpcMethod = (method: string, payload: unknown): unknown => {
           if (KINGSCODE_PULL_REQUEST_METHODS.has(method)) {
             return Effect.tryPromise({
               try: () => pullRequests.invoke(method, payload),
               catch: (cause) => (cause instanceof Error ? cause : new Error(String(cause))),
             });
+          }
+          if (AUTOMATION_RPC_METHODS.includes(method)) {
+            return invokeAutomationRpc(automationClient, method, payload);
           }
           if (method === WS_METHODS.subscribeServerConfig) {
             return subscribeServerConfig();

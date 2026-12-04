@@ -3,6 +3,10 @@
 
 pub mod app_icon;
 pub mod auth;
+pub mod automation_engine;
+pub mod automation_events;
+pub mod automation_hub;
+pub mod automation_rpc;
 pub mod background;
 pub mod diagnostics;
 pub mod git_rpc;
@@ -16,11 +20,15 @@ pub mod native_child_work;
 pub mod pr_rpc;
 pub mod project_folders;
 pub mod pty_rpc;
+pub mod scheduler;
 mod scratch;
 pub mod storage_cleanup;
 pub mod subagent_completion;
 pub mod telemetry;
+pub mod turn_wait;
 pub mod usage_limit_resume;
+pub mod webhooks;
+pub mod workflows;
 pub mod ws;
 
 use std::collections::{HashMap, HashSet};
@@ -123,6 +131,41 @@ pub struct DaemonState {
     pub local_servers: Arc<local_servers::LocalServerMonitor>,
     /// Anonymous opt-in telemetry service (strictly off until opted in).
     pub telemetry: Arc<telemetry::TelemetryService>,
+    /// The feed of scheduled task, automation, and workflow changes.
+    pub automation_hub: Arc<automation_hub::AutomationHub>,
+    /// Scheduled tasks and workflows, installed just after the state is built, since they hold
+    /// it only weakly.
+    pub services: ServiceHooks,
+}
+
+/// The scheduling/automation services, installed after the state exists.
+#[derive(Default)]
+pub struct ServiceHooks(Arc<Mutex<Option<Arc<Services>>>>);
+
+/// The long-lived services that act on the daemon.
+pub struct Services {
+    pub scheduler: scheduler::TaskScheduler,
+    pub workflows: workflows::WorkflowService,
+}
+
+impl ServiceHooks {
+    pub fn install(&self, services: Services) {
+        *self.0.lock() = Some(Arc::new(services));
+    }
+
+    pub fn get(&self) -> Option<Arc<Services>> {
+        self.0.lock().clone()
+    }
+}
+
+impl DaemonState {
+    /// The installed services; every RPC and loop runs after startup installed them.
+    pub fn services(&self) -> Arc<Services> {
+        match self.services.get() {
+            Some(services) => services,
+            None => panic!("daemon services are not installed"),
+        }
+    }
 }
 
 impl DaemonState {
@@ -200,6 +243,12 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
             get(http::asset_get_handler),
         )
         .route("/mcp", mcp::route())
+        // Webhook callers are scripts and services, not the app: the URL token authenticates.
+        .route(
+            "/hooks/scheduled-tasks/{token}",
+            post(webhooks::webhook_handler)
+                .layer(DefaultBodyLimit::max(webhooks::MAX_WEBHOOK_BODY_BYTES)),
+        )
         .merge(root_bearer_router)
         .nest("/api", api_router);
 
@@ -256,6 +305,17 @@ impl DaemonHandle {
         if let Err(err) = reconcile_on_startup(&store).await {
             warn!(error = %err, "startup crash reconciliation reported an error");
         }
+        // Runs a crash left "running" become failed, so they neither block the task nor linger.
+        match store.reconcile_scheduled_runs().await {
+            Ok(0) => {}
+            Ok(stranded) => warn!(stranded, "marked interrupted scheduled runs as failed"),
+            Err(err) => warn!(error = %err, "could not reconcile scheduled runs"),
+        }
+        match store.reconcile_automation_runs().await {
+            Ok(0) => {}
+            Ok(stranded) => info!(stranded, "marked interrupted automation runs as failed"),
+            Err(err) => warn!(error = %err, "could not reconcile automation runs"),
+        }
 
         let settings = match store.get_settings().await {
             Ok(s) => s,
@@ -304,7 +364,14 @@ impl DaemonHandle {
         let mcp = mcp::McpHub::new(port, &config.data_dir, store.clone());
         agent_manager.set_mcp_provider(mcp.provider());
 
-        let telemetry = Arc::new(telemetry::TelemetryService::init(&store, &config.app_version).await);
+        let telemetry =
+            Arc::new(telemetry::TelemetryService::init(&store, &config.app_version).await);
+
+        // The workflow service keeps its own handles, since the state below owns it.
+        let workflow_store = store.clone();
+        let workflow_agents = Arc::clone(&agent_manager);
+        let workflow_data_dir = config.data_dir.clone();
+        let hub = Arc::new(automation_hub::AutomationHub::new());
 
         let state = Arc::new(DaemonState {
             port,
@@ -332,7 +399,27 @@ impl DaemonHandle {
             mcp,
             local_servers: Arc::new(local_servers::LocalServerMonitor::new()),
             telemetry,
+            automation_hub: hub,
+            services: ServiceHooks::default(),
         });
+        // The services act on the daemon through a weak reference, so the daemon can own them.
+        let services = Services {
+            scheduler: scheduler::TaskScheduler::new(
+                Arc::downgrade(&state),
+                scheduler::SchedulerTiming::default(),
+                now_ms(),
+            ),
+            workflows: workflows::WorkflowService::new(
+                Arc::downgrade(&state),
+                workflow_store,
+                workflow_agents,
+                workflow_data_dir,
+            ),
+        };
+        state.services.install(services);
+        scheduler::spawn_scheduler_loop(Arc::clone(&state));
+        workflows::spawn_workflow_loop(Arc::clone(&state));
+        automation_events::spawn_automation_event_loops(Arc::clone(&state));
         local_servers::spawn_local_server_poller(Arc::clone(&state));
         mcp::spawn_turn_end_watcher(Arc::clone(&state));
         subagent_completion::spawn_subagent_completion_watcher(Arc::clone(&state));
@@ -405,6 +492,10 @@ impl DaemonHandle {
         if let Some(task) = task_opt {
             let _ = tokio::time::timeout(std::time::Duration::from_secs(1), task).await;
         }
+
+        // A scheduled run still in flight is interrupted here; the next start's
+        // `reconcile_scheduled_runs` marks it failed ("interrupted by restart"), so nothing is
+        // lost and nothing double-runs.
 
         if let Err(err) = self.state.store.db().checkpoint_and_optimize().await {
             warn!(error = %err, "failed to checkpoint SQLite during shutdown");

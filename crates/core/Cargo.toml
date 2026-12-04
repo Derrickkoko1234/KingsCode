@@ -10,6 +10,7 @@ workspace = true
 
 [dependencies]
 globset.workspace = true
+jiff.workspace = true
 kingscode-git = { path = "../git" }
 kingscode-protocol = { path = "../protocol" }
 log = "0.4"

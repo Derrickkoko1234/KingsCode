@@ -155,6 +155,24 @@ pub async fn host_and_origin_guard(
         return next.run(request).await;
     }
 
+    // Webhooks come from scripts and services, which send no `Origin`; the URL token is their
+    // credential. A browser `Origin` is refused, so a web page cannot fire a local task.
+    if request
+        .uri()
+        .path()
+        .starts_with(crate::webhooks::WEBHOOK_PATH_PREFIX)
+    {
+        if headers.contains_key(header::ORIGIN) {
+            warn!(origin = ?headers.get(header::ORIGIN), "rejected browser request to a webhook");
+            return (
+                StatusCode::FORBIDDEN,
+                "Browser origins may not call webhooks",
+            )
+                .into_response();
+        }
+        return next.run(request).await;
+    }
+
     let Some(allowed_origin) = validated_origin_header(headers, &state.allowed_origins) else {
         warn!(
             origin = ?headers.get(header::ORIGIN),

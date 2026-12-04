@@ -32,7 +32,10 @@ pub fn spawn_subagent_completion_watcher(state: Arc<DaemonState>) {
                         } => Some(thread_id.clone()),
                         DurableEvent::ThreadUpdated { thread }
                             if thread.subagent.is_some()
-                                && matches!(thread.status, ThreadStatus::Idle | ThreadStatus::Error) =>
+                                && matches!(
+                                    thread.status,
+                                    ThreadStatus::Idle | ThreadStatus::Error
+                                ) =>
                         {
                             Some(thread.id.clone())
                         }
@@ -94,7 +97,12 @@ pub(crate) async fn maybe_deliver_subagent_completion(
     };
 
     // Only wake the parent if the parent thread still exists.
-    if state.store.get_thread(&meta.parent_thread_id).await.is_err() {
+    if state
+        .store
+        .get_thread(&meta.parent_thread_id)
+        .await
+        .is_err()
+    {
         return;
     }
 

@@ -564,24 +564,26 @@ pub fn spawn_turn_telemetry_watcher(state: Arc<DaemonState>) {
                     };
                     let duration_ms = finished_at_ms.saturating_sub(turn.started_at_ms).max(0);
 
-                    state.telemetry.track(TelemetryEvent::ProviderTurnCompleted {
-                        provider_kind: provider_kind_str(thread.provider),
-                        agent_id: sanitize_agent_id(&thread.provider_agent_id),
-                        model: sanitize_model_name(thread.model.as_deref()),
-                        runtime_mode: runtime_mode_str(thread.runtime_mode),
-                        interaction_mode: interaction_mode_str(thread.interaction_mode),
-                        workspace_mode: workspace_mode_str(thread.workspace_mode),
-                        outcome,
-                        stop_reason,
-                        failure_class,
-                        duration_ms,
-                        input_tokens: turn.input_tokens,
-                        output_tokens: turn.output_tokens,
-                        context_used_tokens: turn.context_used_tokens,
-                        context_window_tokens: turn.context_window_tokens,
-                        cost_usd: turn.cost_usd,
-                        tool_call_count,
-                    });
+                    state
+                        .telemetry
+                        .track(TelemetryEvent::ProviderTurnCompleted {
+                            provider_kind: provider_kind_str(thread.provider),
+                            agent_id: sanitize_agent_id(&thread.provider_agent_id),
+                            model: sanitize_model_name(thread.model.as_deref()),
+                            runtime_mode: runtime_mode_str(thread.runtime_mode),
+                            interaction_mode: interaction_mode_str(thread.interaction_mode),
+                            workspace_mode: workspace_mode_str(thread.workspace_mode),
+                            outcome,
+                            stop_reason,
+                            failure_class,
+                            duration_ms,
+                            input_tokens: turn.input_tokens,
+                            output_tokens: turn.output_tokens,
+                            context_used_tokens: turn.context_used_tokens,
+                            context_window_tokens: turn.context_window_tokens,
+                            cost_usd: turn.cost_usd,
+                            tool_call_count,
+                        });
                 }
                 Err(RecvError::Lagged(skipped)) => {
                     debug!(skipped, "telemetry turn watcher lagged");
@@ -801,7 +803,10 @@ fn is_truthy_env(value: Option<String>) -> bool {
 
 fn is_falsy_env(value: Option<String>) -> bool {
     match value {
-        Some(raw) => matches!(raw.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no"),
+        Some(raw) => matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "no"
+        ),
         None => false,
     }
 }
@@ -1124,7 +1129,10 @@ mod tests {
         assert_eq!(sanitize_stop_reason("MAX_TOKENS"), "max_tokens");
         assert_eq!(sanitize_stop_reason("ENOENT: /Users/alice/repo"), "other");
 
-        assert_eq!(sanitize_onboarding_step(Some("telemetry")), Some("telemetry"));
+        assert_eq!(
+            sanitize_onboarding_step(Some("telemetry")),
+            Some("telemetry")
+        );
         assert_eq!(sanitize_onboarding_step(Some("/secret/path")), None);
         assert_eq!(
             sanitize_onboarding_mode(Some("first_run")),
@@ -1237,7 +1245,10 @@ mod tests {
         assert!(received.lock().is_empty());
 
         // Opting out also sends nothing.
-        if let Err(err) = service.set_consent(&store, TelemetryConsent::OptedOut).await {
+        if let Err(err) = service
+            .set_consent(&store, TelemetryConsent::OptedOut)
+            .await
+        {
             panic!("set_consent opted_out failed: {err}");
         }
         assert!(!service.track(TelemetryEvent::FeatureUsed {

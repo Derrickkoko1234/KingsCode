@@ -1,6 +1,7 @@
 //! Canonical RPC envelopes, domain types, events, and TypeScript codegen
 //! shared between the KingsCode Rust daemon, desktop shell, and web client.
 
+pub mod automation;
 pub mod domain;
 pub mod envelope;
 pub mod events;
@@ -11,6 +12,7 @@ pub mod usage;
 /// Wire protocol version negotiated during WebSocket authentication.
 pub const PROTOCOL_VERSION: u32 = 1;
 
+pub use automation::*;
 pub use domain::*;
 pub use envelope::*;
 pub use events::*;

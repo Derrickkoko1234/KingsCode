@@ -2653,6 +2653,26 @@ impl CoreStore {
         Ok(())
     }
 
+    /// Forgets the thread's provider session, so its next turn starts a fresh agent session
+    /// instead of resuming the old one. The thread's messages stay.
+    pub async fn clear_thread_provider_session_id(&self, thread_id: &str) -> Result<(), CoreError> {
+        let now_ms = now_epoch_ms();
+        match sqlx::query(
+            "UPDATE threads SET provider_session_id = NULL, updated_at_ms = ? WHERE id = ?",
+        )
+        .bind(now_ms)
+        .bind(thread_id)
+        .execute(self.db.writer())
+        .await
+        {
+            Ok(done) if done.rows_affected() == 0 => {
+                Err(CoreError::NotFound(format!("thread '{thread_id}'")))
+            }
+            Ok(_) => Ok(()),
+            Err(err) => Err(db_err("clear_thread_provider_session_id", err)),
+        }
+    }
+
     pub async fn update_thread_provider_session_id(
         &self,
         thread_id: &str,

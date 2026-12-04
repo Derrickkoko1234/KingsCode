@@ -2582,6 +2582,7 @@ name = "kingscode-core"
 version = "0.1.0"
 dependencies = [
  "globset",
+ "jiff 0.2.46",
  "kingscode-git",
  "kingscode-protocol",
  "log",
@@ -2630,6 +2631,7 @@ dependencies = [
  "tokio-tungstenite 0.26.2",
  "tower",
  "tracing",
+ "url",
  "uuid",
 ]
 

@@ -402,6 +402,9 @@ struct SubscriptionState {
     pty_subs: HashMap<(String, u64), PtySubHandles>,
     pty_metadata: VersionedTask,
     local_servers: VersionedTask,
+    /// Topic streams (scheduled tasks, automations, workflows), one slot per topic, so
+    /// subscribing to one never cancels another.
+    topics: VersionedTaskMap,
 }
 
 #[derive(Clone)]
@@ -607,6 +610,19 @@ impl ConnectionSubscriptions {
         }
     }
 
+    /// Holds the forwarder for `topic`, replacing (and stopping) only an earlier one of the
+    /// same topic.
+    pub(crate) fn set_topic_task(&self, topic: &str, handle: JoinHandle<()>, req_seq: u64) {
+        let abort_target = {
+            let mut guard = self.inner.lock();
+            let closed = guard.closed;
+            guard.topics.set(topic.to_string(), handle, req_seq, closed)
+        };
+        if let Some(task) = abort_target {
+            task.abort();
+        }
+    }
+
     fn clear_all(&self, state: &DaemonState) {
         let (
             thread_tasks,
@@ -617,6 +633,7 @@ impl ConnectionSubscriptions {
             pty_subs,
             pty_metadata_task,
             local_servers_task,
+            topic_tasks,
         ) = {
             let mut guard = self.inner.lock();
             guard.closed = true;
@@ -630,6 +647,7 @@ impl ConnectionSubscriptions {
                 guard.pty_subs.drain().collect::<Vec<_>>(),
                 guard.pty_metadata.handle.take(),
                 guard.local_servers.handle.take(),
+                guard.topics.tasks.drain().collect::<Vec<_>>(),
             )
         };
 
@@ -660,6 +678,9 @@ impl ConnectionSubscriptions {
             handle.abort();
         }
         if let Some(handle) = local_servers_task {
+            handle.abort();
+        }
+        for (_, handle) in topic_tasks {
             handle.abort();
         }
     }
@@ -843,6 +864,9 @@ pub(crate) async fn dispatch_rpc(
     }
 
     match method {
+        other if crate::automation_rpc::handles(other) => {
+            crate::automation_rpc::dispatch(state, other, params, reply_tx, req_seq, subs).await
+        }
         "system.info" => serialize_result(state.system_info()),
         "usage.summary" => {
             let parsed: UsageSummaryParams = match parse_params(params) {
@@ -1166,20 +1190,17 @@ pub(crate) async fn dispatch_rpc(
                 Ok(p) => p,
                 Err(e) => return Err(e),
             };
-            let result = match crate::native_child_work::read_native_child_work(
-                &state.store,
-                &parsed,
-            )
-            .await
-            {
-                Ok(res) => res,
-                Err(message) => {
-                    return Err(RpcError {
-                        code: "internal_error".to_string(),
-                        message,
-                    });
-                }
-            };
+            let result =
+                match crate::native_child_work::read_native_child_work(&state.store, &parsed).await
+                {
+                    Ok(res) => res,
+                    Err(message) => {
+                        return Err(RpcError {
+                            code: "internal_error".to_string(),
+                            message,
+                        });
+                    }
+                };
             serialize_result(result)
         }
         "thread.create" => {

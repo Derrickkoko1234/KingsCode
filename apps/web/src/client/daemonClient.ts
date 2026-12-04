@@ -40,6 +40,24 @@ export class DaemonRpcError extends Error {
   }
 }
 
+/** The client stopped waiting for an RPC; the daemon may still be running it. */
+export class DaemonRpcTimeoutError extends Error {
+  readonly method: string;
+  readonly timeoutMs: number;
+
+  constructor(method: string, timeoutMs: number) {
+    super(`RPC '${method}' timed out after ${timeoutMs}ms`);
+    this.name = "DaemonRpcTimeoutError";
+    this.method = method;
+    this.timeoutMs = timeoutMs;
+  }
+}
+
+export interface DaemonRequestOptions {
+  /** How long to wait for the reply. Defaults to 30 seconds. */
+  readonly timeoutMs?: number;
+}
+
 export interface ThreadSubscriptionCallbacks {
   readonly onInitialSnapshot: (snapshot: ThreadSubscribeResult) => void;
   readonly onEvent: (seq: number, event: DurableEvent) => void;
@@ -176,9 +194,13 @@ export class KingsCodeDaemonClient {
     }
   }
 
-  async request<TResult>(method: string, params: unknown = {}): Promise<TResult> {
+  async request<TResult>(
+    method: string,
+    params: unknown = {},
+    options: DaemonRequestOptions = {},
+  ): Promise<TResult> {
     await this.ensureConnected();
-    return this.sendRpcOverOpenSocket<TResult>(method, params);
+    return this.sendRpcOverOpenSocket<TResult>(method, params, options.timeoutMs);
   }
 
   subscribeGlobalThreads(callbacks: GlobalThreadsCallbacks): () => void {
@@ -503,7 +525,11 @@ export class KingsCodeDaemonClient {
     });
   }
 
-  private sendRpcOverOpenSocket<TResult>(method: string, params: unknown): Promise<TResult> {
+  private sendRpcOverOpenSocket<TResult>(
+    method: string,
+    params: unknown,
+    timeoutMs: number = REQUEST_TIMEOUT_MS,
+  ): Promise<TResult> {
     const ws = this.socket;
     if (!ws || ws.readyState !== WebSocket.OPEN) {
       return Promise.reject(new Error(`Cannot send RPC '${method}': socket not open`));
@@ -517,8 +543,8 @@ export class KingsCodeDaemonClient {
     return new Promise<TResult>((resolve, reject) => {
       const timeout = globalThis.setTimeout(() => {
         this.pendingRpcs.delete(id);
-        reject(new Error(`RPC '${method}' timed out after ${REQUEST_TIMEOUT_MS}ms`));
-      }, REQUEST_TIMEOUT_MS);
+        reject(new DaemonRpcTimeoutError(method, timeoutMs));
+      }, timeoutMs);
 
       this.pendingRpcs.set(id, {
         resolve: resolve as (value: unknown) => void,

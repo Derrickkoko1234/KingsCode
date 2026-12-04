@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import type { DaemonBootstrap } from "@kingscode/protocol";
 
-import { KingsCodeDaemonClient } from "./daemonClient";
+import { DaemonRpcTimeoutError, KingsCodeDaemonClient } from "./daemonClient";
 
 type EventListener = (event: unknown) => void;
 
@@ -123,6 +123,37 @@ describe("KingsCodeDaemonClient", () => {
     binaryFrame.set([65, 66], 2 + ptyId.byteLength);
     ws!.emitMessage(binaryFrame.buffer);
     expect(client.getInboundFrameCount()).toBe(3);
+
+    client.dispose();
+  });
+
+  it("times out requests after 30s by default, or after a per-request timeout", async () => {
+    vi.useFakeTimers();
+    const client = new KingsCodeDaemonClient(() => SAMPLE_BOOTSTRAP);
+    const connectPromise = client.ensureConnected();
+    authenticateSocket(FakeWebSocket.instances[0]!);
+    await connectPromise;
+
+    const defaultOutcome = client.request("git.diff_preview", {}).catch((error: unknown) => error);
+    let longSettled = false;
+    const longOutcome = client
+      .request("git.run_stacked_action", {}, { timeoutMs: 60_000 })
+      .catch((error: unknown) => error)
+      .finally(() => {
+        longSettled = true;
+      });
+
+    await vi.advanceTimersByTimeAsync(30_000);
+    const defaultError = await defaultOutcome;
+    expect(defaultError).toBeInstanceOf(DaemonRpcTimeoutError);
+    expect(defaultError).toMatchObject({ method: "git.diff_preview", timeoutMs: 30_000 });
+    expect(longSettled).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(await longOutcome).toMatchObject({
+      method: "git.run_stacked_action",
+      timeoutMs: 60_000,
+    });
 
     client.dispose();
   });

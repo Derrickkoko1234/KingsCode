@@ -5,6 +5,7 @@
 //! calling session's thread ([`ToolContext::session`]); inputs are validated and size-limited
 //! before anything happens.
 
+mod background_tasks;
 mod delegation;
 mod secrets;
 mod threads;
@@ -18,6 +19,7 @@ use tokio::sync::watch;
 use super::sessions::McpSessionInfo;
 use crate::DaemonState;
 
+pub(super) use background_tasks::BackgroundTaskRegistry;
 pub(super) use secrets::{AnswerError, SecretAnswer, SecretRequests};
 
 /// Who is calling and what they may do.
@@ -59,6 +61,7 @@ pub fn list() -> Vec<Value> {
         user::specs(),
         threads::specs(),
         delegation::specs(),
+        background_tasks::specs(),
     ]
     .into_iter()
     .flatten()
@@ -80,6 +83,7 @@ pub async fn call(ctx: &ToolContext, name: &str, args: Value) -> Option<ToolResu
         "delegate_task" => delegation::delegate_task(ctx, &args).await,
         "task_status" => delegation::task_status(ctx, &args).await,
         "task_cancel" => delegation::task_cancel(ctx, &args).await,
+        "report_background_task" => background_tasks::report_background_task(ctx, &args).await,
         _ => return None,
     })
 }

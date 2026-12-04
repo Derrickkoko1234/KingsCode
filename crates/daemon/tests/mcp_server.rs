@@ -8,9 +8,11 @@ use std::time::Duration;
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
+use kingscode_core::ThreadBroadcastItem;
 use kingscode_daemon::{DaemonConfig, DaemonHandle, DaemonState, build_router};
 use kingscode_protocol::{
-    DurableEvent, ProjectAddParams, RuntimeMode, Thread, ThreadCreateParams, ThreadStatus,
+    AgentBackgroundTask, DurableEvent, EphemeralDelta, ProjectAddParams, RuntimeMode, Thread,
+    ThreadCreateParams, ThreadStatus,
 };
 use kingscode_test_fixtures::fake_acp_agent_bin_path;
 use serde_json::{Value, json};
@@ -278,6 +280,7 @@ async fn initialize_negotiates_the_protocol_version_and_lists_tools() {
         "delegate_task",
         "task_status",
         "task_cancel",
+        "report_background_task",
     ] {
         assert!(
             names.iter().any(|name| name == expected),
@@ -435,6 +438,244 @@ async fn send_to_user_returns_the_message_for_the_timeline() {
         .await;
     assert!(!is_error);
     assert_eq!(result.get("sentMessage"), Some(&json!("**Done** building")));
+    h.handle.shutdown().await;
+}
+
+/// The next live item must be the thread's new background-task set.
+fn assert_background_delta(
+    live: &mut tokio::sync::broadcast::Receiver<ThreadBroadcastItem>,
+    expected: &[AgentBackgroundTask],
+) {
+    match live.try_recv() {
+        Ok(ThreadBroadcastItem::Delta(EphemeralDelta::BackgroundTasksChanged { tasks, .. })) => {
+            assert_eq!(tasks, expected.to_vec());
+        }
+        other => panic!("expected a background-tasks delta, got {other:?}"),
+    }
+}
+
+/// The live channel is quiet: nothing was published.
+fn assert_no_delta(live: &mut tokio::sync::broadcast::Receiver<ThreadBroadcastItem>) {
+    assert!(
+        matches!(
+            live.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ),
+        "nothing should have been published"
+    );
+}
+
+fn agent_task(
+    task_id: &str,
+    task_type: &str,
+    description: &str,
+    command: Option<&str>,
+    call_id: Option<&str>,
+) -> AgentBackgroundTask {
+    AgentBackgroundTask {
+        task_id: task_id.to_string(),
+        task_type: task_type.to_string(),
+        description: description.to_string(),
+        command: command.map(str::to_string),
+        parent_task_id: None,
+        call_id: call_id.map(str::to_string),
+    }
+}
+
+#[tokio::test]
+async fn report_background_task_shows_running_work_until_the_session_ends() {
+    let h = Harness::start().await;
+    let project = h.add_project("p").await;
+    let thread = h.add_thread(&project, None).await;
+    let other = h.add_thread(&project, None).await;
+    let token = h.token_for(&thread.id).await;
+    let other_token = h.token_for(&other.id).await;
+
+    // The channel the background-work bar listens on.
+    let mut live = match h.state().store.subscribe_thread(&thread.id, 0).await {
+        Ok(subscription) => subscription.live_rx,
+        Err(err) => panic!("subscribe: {err:?}"),
+    };
+
+    // An OpenCode-style report: a CI watch left running, with its command for the details.
+    let (is_error, result) = h
+        .call_tool(
+            &token,
+            "report_background_task",
+            json!({
+                "action": "start", "taskId": "watch-1", "taskType": "monitor",
+                "description": "Watch CI", "command": "gh run watch 1234", "callId": "toolu_1",
+            }),
+        )
+        .await;
+    assert!(!is_error, "{result}");
+    assert_eq!(result.get("action").and_then(Value::as_str), Some("start"));
+    assert_background_delta(
+        &mut live,
+        &[agent_task(
+            "watch-1",
+            "monitor",
+            "Watch CI",
+            Some("gh run watch 1234"),
+            Some("toolu_1"),
+        )],
+    );
+
+    // A second task publishes the full set, never just the new one.
+    let (is_error, _) = h
+        .call_tool(
+            &token,
+            "report_background_task",
+            json!({ "action": "start", "taskId": "bash-1", "taskType": "local_bash",
+                    "description": "Dev server" }),
+        )
+        .await;
+    assert!(!is_error);
+    assert_background_delta(
+        &mut live,
+        &[
+            agent_task("watch-1", "monitor", "Watch CI", Some("gh run watch 1234"), Some("toolu_1")),
+            agent_task("bash-1", "local_bash", "Dev server", None, None),
+        ],
+    );
+
+    // A reconnecting client sees the same set in its thread.subscribe snapshot.
+    let snapshot = match h.state().store.subscribe_thread(&thread.id, 0).await {
+        Ok(subscription) => subscription.initial.in_flight.background_tasks,
+        Err(err) => panic!("subscribe: {err:?}"),
+    };
+    assert_eq!(
+        snapshot,
+        Some(vec![
+            agent_task(
+                "watch-1",
+                "monitor",
+                "Watch CI",
+                Some("gh run watch 1234"),
+                Some("toolu_1"),
+            ),
+            agent_task("bash-1", "local_bash", "Dev server", None, None),
+        ])
+    );
+
+    // Updates merge into the running task and publish the full set again.
+    let (is_error, result) = h
+        .call_tool(
+            &token,
+            "report_background_task",
+            json!({ "action": "update", "taskId": "watch-1", "description": "Watch main CI" }),
+        )
+        .await;
+    assert!(!is_error, "{result}");
+    assert_background_delta(
+        &mut live,
+        &[
+            agent_task(
+                "watch-1",
+                "monitor",
+                "Watch main CI",
+                Some("gh run watch 1234"),
+                Some("toolu_1"),
+            ),
+            agent_task("bash-1", "local_bash", "Dev server", None, None),
+        ],
+    );
+
+    // Another thread's session only ever sees and touches its own tasks.
+    let (is_error, result) = h
+        .call_tool(&other_token, "report_background_task", json!({ "action": "list" }))
+        .await;
+    assert!(!is_error, "{result}");
+    assert_eq!(result.get("runningTasks"), Some(&json!([])));
+    let (is_error, result) = h
+        .call_tool(
+            &other_token,
+            "report_background_task",
+            json!({ "action": "finish", "taskId": "bash-1" }),
+        )
+        .await;
+    assert!(!is_error, "{result}");
+    assert_eq!(result.get("finished").and_then(Value::as_bool), Some(false));
+    assert_no_delta(&mut live);
+
+    // Finish removes one task; the other keeps running.
+    let (is_error, result) = h
+        .call_tool(
+            &token,
+            "report_background_task",
+            json!({ "action": "finish", "taskId": "watch-1" }),
+        )
+        .await;
+    assert!(!is_error, "{result}");
+    assert_eq!(result.get("finished").and_then(Value::as_bool), Some(true));
+    assert_background_delta(
+        &mut live,
+        &[agent_task("bash-1", "local_bash", "Dev server", None, None)],
+    );
+
+    // Finishing again is idempotent and publishes nothing.
+    let (is_error, result) = h
+        .call_tool(
+            &token,
+            "report_background_task",
+            json!({ "action": "finish", "taskId": "watch-1" }),
+        )
+        .await;
+    assert!(!is_error, "{result}");
+    assert_eq!(result.get("finished").and_then(Value::as_bool), Some(false));
+    assert_no_delta(&mut live);
+
+    // The agent process ends: its MCP session is revoked and the bar goes idle, however long
+    // after the turn that started the work.
+    h.state().mcp.provider().revoke(&token);
+    assert_background_delta(&mut live, &[]);
+    let snapshot = match h.state().store.subscribe_thread(&thread.id, 0).await {
+        Ok(subscription) => subscription.initial.in_flight.background_tasks,
+        Err(err) => panic!("subscribe: {err:?}"),
+    };
+    assert_eq!(snapshot, None);
+
+    // Revoking a session that reported nothing publishes nothing.
+    h.state().mcp.provider().revoke(&other_token);
+    assert_no_delta(&mut live);
+    h.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn report_background_task_rejects_calls_it_cannot_understand() {
+    let h = Harness::start().await;
+    let project = h.add_project("p").await;
+    let thread = h.add_thread(&project, None).await;
+    let token = h.token_for(&thread.id).await;
+
+    for (args, what) in [
+        (json!({}), "no action"),
+        (
+            json!({ "action": "restart", "taskId": "x", "taskType": "monitor" }),
+            "an unknown action",
+        ),
+        (json!({ "action": "start" }), "no task id"),
+        (json!({ "action": "start", "taskId": "x" }), "no task type"),
+        (
+            json!({ "action": "start", "taskId": "x", "taskType": "monitor", "status": "up" }),
+            "an unknown argument",
+        ),
+        (
+            json!({ "action": "start", "taskId": "x", "taskType": "monitor",
+                    "command": "c".repeat(4_001) }),
+            "a command over the length limit",
+        ),
+    ] {
+        let (is_error, result) = h.call_tool(&token, "report_background_task", args).await;
+        assert!(is_error, "{what} should fail: {result}");
+    }
+
+    // None of it reached the bar.
+    let mut live = match h.state().store.subscribe_thread(&thread.id, 0).await {
+        Ok(subscription) => subscription.live_rx,
+        Err(err) => panic!("subscribe: {err:?}"),
+    };
+    assert_no_delta(&mut live);
     h.handle.shutdown().await;
 }
 

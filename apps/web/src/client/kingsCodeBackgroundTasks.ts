@@ -21,12 +21,14 @@ export function pendingBackgroundTasksFromAgent(
     const taskId = task.taskId.trim();
     if (taskId.length === 0) continue;
     const description = task.description.trim();
+    const command = task.command?.trim();
     const parentTaskId = task.parentTaskId?.trim();
     const callId = task.callId?.trim();
     pending.push({
       taskId,
       kind: pendingTaskKind(task.taskType),
       ...(description.length > 0 ? { description } : {}),
+      ...(command ? { command } : {}),
       ...(parentTaskId ? { parentTaskId } : {}),
       ...(callId ? { itemId: TurnItemId.make(`item-tool-${callId}`), nativeItemId: callId } : {}),
     });

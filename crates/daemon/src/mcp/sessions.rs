@@ -70,14 +70,17 @@ impl McpSessions {
         Ok(token)
     }
 
-    /// Ends the session for `token`; no-op for an unknown token.
-    pub fn revoke(&self, token: &str) {
+    /// Ends the session for `token` and returns whose it was; `None` (a no-op) for an unknown
+    /// token.
+    pub fn revoke(&self, token: &str) -> Option<Arc<McpSessionInfo>> {
         let mut entries = self.entries.lock();
-        if let Some(index) = find_in_constant_time(&entries, token.as_bytes()) {
-            let entry = entries.swap_remove(index);
-            // Nobody may be listening; that is fine.
-            let _ = entry.ended.send(true);
-        }
+        let Some(index) = find_in_constant_time(&entries, token.as_bytes()) else {
+            return None;
+        };
+        let entry = entries.swap_remove(index);
+        // Nobody may be listening; that is fine.
+        let _ = entry.ended.send(true);
+        Some(entry.info)
     }
 
     /// The live session for a `Authorization: Bearer` header value.
@@ -150,7 +153,12 @@ mod tests {
         let Some(active) = sessions.lookup_bearer(&format!("Bearer {token}")) else {
             panic!("expected a session");
         };
-        sessions.revoke(&token);
+        // Revoking reports whose session ended, and only once.
+        assert_eq!(
+            sessions.revoke(&token).map(|info| info.thread_id.clone()),
+            Some("t1".to_string())
+        );
+        assert!(sessions.revoke(&token).is_none(), "revoking twice is a no-op");
         assert!(sessions.lookup_bearer(&format!("Bearer {token}")).is_none());
         assert!(*active.ended.borrow(), "waiters are told the session ended");
         assert!(sessions.is_empty());

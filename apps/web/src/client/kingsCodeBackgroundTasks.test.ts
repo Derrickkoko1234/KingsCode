@@ -47,4 +47,31 @@ describe("pendingBackgroundTasksFromAgent", () => {
       pendingBackgroundTasksFromAgent([{ taskId: " ", taskType: "local_bash", description: "x" }]),
     ).toEqual([]);
   });
+
+  it("maps the reported command so the bar can show it", () => {
+    expect(
+      pendingBackgroundTasksFromAgent([
+        {
+          taskId: "watch-1",
+          taskType: "monitor",
+          description: "Watch CI",
+          command: "gh run watch 1234",
+        },
+        {
+          taskId: "bash-1",
+          taskType: "local_bash",
+          description: "Dev server",
+          command: "  ",
+        },
+      ]),
+    ).toEqual([
+      {
+        taskId: "watch-1",
+        kind: "monitor",
+        description: "Watch CI",
+        command: "gh run watch 1234",
+      },
+      { taskId: "bash-1", kind: "command", description: "Dev server" },
+    ]);
+  });
 });

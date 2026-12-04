@@ -5,13 +5,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use sqlx::ConnectOptions;
-use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
+use sqlx::{ConnectOptions, Connection, SqlitePool};
 
 use crate::CoreError;
 
-const DB_FILENAME: &str = "kingscode.db";
+pub const DB_FILENAME: &str = "kingscode.db";
 
 /// Longest a write waits for the single writer connection. Healthy writes take milliseconds, so
 /// a wait this long means something holds the writer; failing with a clear "database busy"
@@ -173,5 +172,43 @@ impl CoreDb {
     pub async fn close(&self) {
         self.reader.close().await;
         self.writer.close().await;
+    }
+
+    /// Writes a consistent copy of the database at `src_db` to `dest_db` with `VACUUM INTO`.
+    ///
+    /// The source is opened read-only, so this is safe while another KingsCode instance is
+    /// using it (WAL contents are included). The copy is written to a temp file and renamed into
+    /// place, so `dest_db` never exists in a half-written state.
+    pub async fn snapshot_into(src_db: &Path, dest_db: &Path) -> Result<(), CoreError> {
+        let tmp_path = dest_db.with_extension("db.snapshot-tmp");
+        let _ = fs::remove_file(&tmp_path);
+
+        let src_opts = SqliteConnectOptions::new()
+            .filename(src_db)
+            .read_only(true)
+            .busy_timeout(Duration::from_secs(5));
+        let mut conn = match sqlx::SqliteConnection::connect_with(&src_opts).await {
+            Ok(conn) => conn,
+            Err(err) => return Err(CoreError::Database(format!("open snapshot source: {err}"))),
+        };
+        let tmp_str = tmp_path.to_string_lossy().into_owned();
+        let vacuum = sqlx::query("VACUUM INTO ?1")
+            .bind(tmp_str)
+            .execute(&mut conn)
+            .await;
+        let _ = sqlx::Connection::close(conn).await;
+        if let Err(err) = vacuum {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(CoreError::Database(format!("vacuum into snapshot: {err}")));
+        }
+
+        if let Err(err) = fs::rename(&tmp_path, dest_db) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(CoreError::Io(format!(
+                "failed to move snapshot to {}: {err}",
+                dest_db.display()
+            )));
+        }
+        ensure_file_0600(dest_db)
     }
 }

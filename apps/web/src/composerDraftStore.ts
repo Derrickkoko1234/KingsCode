@@ -1294,6 +1294,14 @@ export function deriveEffectiveComposerModelState(input: {
   requestedInstanceId?: ProviderInstanceId | null | undefined;
   threadModelSelection: ModelSelection | null | undefined;
   projectModelSelection: ModelSelection | null | undefined;
+  /**
+   * Per-model options the composer remembered. The KingsCode daemon stores only a thread's
+   * model, so a durable thread selection carries no options to restore after a save.
+   */
+  stickyOptionsByModelByProvider?:
+    | ComposerDraftStoreState["stickyOptionsByModelByProvider"]
+    | null
+    | undefined;
   settings: UnifiedSettings;
 }): EffectiveComposerModelState {
   const draft = draftModelSelectionApplies(input.draft, input.threadStarted) ? input.draft : null;
@@ -1383,10 +1391,26 @@ export function deriveEffectiveComposerModelState(input: {
       ? selectionsByInstance(baseSelection)
       : null,
   );
+  // The daemon's thread never carries options, so after the composer saves and releases a pick
+  // the thread selection comes back without them. Restore the options remembered for this model
+  // instead of snapping the composer back to its defaults.
+  const rememberedOptions =
+    input.selectedInstanceId && selectedModel
+      ? input.stickyOptionsByModelByProvider?.[input.selectedInstanceId]?.[selectedModel]
+      : undefined;
 
+  if (draftOptions || storedOptions) {
+    return {
+      selectedModel,
+      modelOptions: { ...storedOptions, ...draftOptions },
+    };
+  }
   return {
     selectedModel,
-    modelOptions: draftOptions || storedOptions ? { ...storedOptions, ...draftOptions } : null,
+    modelOptions:
+      rememberedOptions && rememberedOptions.length > 0 && input.selectedInstanceId
+        ? { [input.selectedInstanceId]: rememberedOptions }
+        : null,
   };
 }
 
@@ -4784,6 +4808,13 @@ export function useComposerDraftModelState(
         : EMPTY_COMPOSER_DRAFT_MODEL_STATE;
     }),
   );
+}
+
+/** The options the composer remembers for each model, keyed by provider instance. */
+export function useComposerStickyOptionsByModel(): ComposerDraftStoreState[
+  "stickyOptionsByModelByProvider"
+] {
+  return useComposerDraftStore(useShallow((state) => state.stickyOptionsByModelByProvider));
 }
 
 /** Threads a sent draft is launching into: from their shell's arrival until the server owns the send. */

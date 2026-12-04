@@ -54,6 +54,7 @@ import {
 } from "@t3tools/contracts";
 import type { EnvironmentConnectionPresentation } from "@t3tools/client-runtime/connection";
 import { settlePromise, squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
+import type { ContextWindowSnapshot } from "@t3tools/client-runtime/state/context-window";
 import * as Schema from "effect/Schema";
 import { formatComposerModelMention } from "@t3tools/client-runtime/composer-model-mentions";
 import { isPasteAsTextShortcut } from "@t3tools/client-runtime/text-paste";
@@ -386,6 +387,8 @@ export interface ChatComposerHandle {
 }
 
 export interface ChatComposerProps {
+  /** The active thread's context window for the composer ring; null hides it. */
+  contextWindow: ContextWindowSnapshot | null;
   composerDraftTarget: ScopedThreadRef | DraftId;
   environmentId: EnvironmentId;
   canOperateThread: boolean;
@@ -2759,6 +2762,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         onModelPickerOpenChange={setIsComposerModelPickerOpen}
         modelPickerIconClassName={composerProviderState.modelPickerIconClassName}
         getModelDisabledReason={getModelDisabledReason}
+        contextWindow={props.contextWindow}
       />
     </RuntimeModeLimitsTargetContext>
   );

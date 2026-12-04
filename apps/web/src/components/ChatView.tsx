@@ -3890,6 +3890,13 @@ export default function ChatView(props: ChatViewProps) {
                             ) : null}
                             {!composerMounted ? null : (
                               <ChatComposer
+                                // Neither a handoff destination nor a /clear fresh session
+                                // inherits this conversation's context window.
+                                contextWindow={
+                                  pendingHandoff === null && !freshSessionPending
+                                    ? activeContextWindow
+                                    : null
+                                }
                                 canOperateThread={canOperateThread}
                                 reportedModelSelection={reportedModelSelection}
                                 multipleModelSelections={multipleModelSelections}

@@ -31,6 +31,8 @@ import {
 } from "./ComposerModelEffort";
 import type { useComposerProviderModel } from "./useComposerProviderModel";
 import { resolveComposerControlsOwnership } from "./composerControlsOwnership";
+import type { ContextWindowSnapshot } from "@t3tools/client-runtime/state/context-window";
+import { ComposerContextIndicator } from "./ComposerContextIndicator";
 
 /**
  * The composer footer controls: the model picker (which also holds effort, speed and
@@ -87,6 +89,8 @@ export function ComposerControlsBar(props: {
   onModelPickerOpenChange: (open: boolean) => void;
   modelPickerIconClassName: string | undefined;
   getModelDisabledReason: ChatComposerProps["getModelDisabledReason"];
+  /** The thread's context window, shown as a ring beside the model; null hides it. */
+  contextWindow: ContextWindowSnapshot | null;
 }) {
   const {
     environmentId,
@@ -131,6 +135,7 @@ export function ComposerControlsBar(props: {
     onModelPickerOpenChange,
     modelPickerIconClassName,
     getModelDisabledReason,
+    contextWindow,
   } = props;
   const accessMatchesDefault = compatibleRuntimeMode === defaultRuntimeMode;
   const {
@@ -266,6 +271,7 @@ export function ComposerControlsBar(props: {
   ) : (
     <>
       {composerModelPicker}
+      {contextWindow ? <ComposerContextIndicator usage={contextWindow} size={controlSize} /> : null}
 
       <>
         {restingBlockDefs.map((def, index) => {

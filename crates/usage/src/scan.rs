@@ -16,6 +16,7 @@ use crate::claude;
 use crate::codex::{self, CodexScanState, contains};
 use crate::opencode;
 use crate::records::UsageRecord;
+use crate::subq;
 
 /// Bump when parsing changes, so cached records from older parsers are read again.
 const SCAN_CACHE_VERSION: u32 = 1;
@@ -75,6 +76,9 @@ pub(crate) fn list_files_for_provider(
         }
         UsageProviderKind::Antigravity => list_files_matching(root, since_ms, |path| {
             path.file_name().and_then(|name| name.to_str()) == Some("transcript.jsonl")
+        }),
+        UsageProviderKind::Subq => list_files_matching(root, since_ms, |path| {
+            path.extension().and_then(|extension| extension.to_str()) == Some("jsonl")
         }),
     }
 }
@@ -243,6 +247,11 @@ pub(crate) fn read_transcript(
     } else {
         String::new()
     };
+    let subq_session_id = if provider == UsageProviderKind::Subq {
+        subq::session_id_from_path(path)
+    } else {
+        String::new()
+    };
     loop {
         line.clear();
         match reader.read_until(b'\n', &mut line) {
@@ -267,6 +276,11 @@ pub(crate) fn read_transcript(
             UsageProviderKind::Antigravity => {
                 if contains(&line, antigravity::USAGE_MARKER) {
                     records.extend(antigravity::parse_line(&line, &antigravity_session_id));
+                }
+            }
+            UsageProviderKind::Subq => {
+                if contains(&line, subq::USAGE_MARKER) {
+                    records.extend(subq::parse_line(&line, &subq_session_id));
                 }
             }
             UsageProviderKind::OpenCode => {}

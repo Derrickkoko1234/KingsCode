@@ -369,6 +369,27 @@ async fn subq_turn_streams_reasoning_runs_a_tool_and_finishes() {
         4,
         "user, assistant+tool call, tool, assistant"
     );
+
+    // The first request's usage is in the ledger the Usage page scans, with no prompt text.
+    let ledger = h
+        .data_dir
+        .path()
+        .join("subq-usage")
+        .join(format!("{session_id}.jsonl"));
+    let lines: Vec<Value> = ok_or_panic(std::fs::read_to_string(&ledger), "read ledger")
+        .lines()
+        .map(|line| ok_or_panic(serde_json::from_str(line), "parse ledger line"))
+        .collect();
+    assert_eq!(lines.len(), 1);
+    let Some(entry) = lines.first() else {
+        panic!("no ledger entry");
+    };
+    assert_eq!(entry.get("model"), Some(&json!("subq-savant-latest")));
+    assert_eq!(entry.get("prompt_tokens"), Some(&json!(1200)));
+    assert_eq!(entry.get("completion_tokens"), Some(&json!(80)));
+    let encoded = entry.to_string();
+    assert!(!encoded.contains("What do my notes say?"));
+    assert!(!encoded.contains("remember the milk"));
 }
 
 #[tokio::test]

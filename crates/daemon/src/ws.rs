@@ -872,7 +872,8 @@ pub(crate) async fn dispatch_rpc(
                 Ok(p) => p,
                 Err(e) => return Err(e),
             };
-            let directories = UsageDirectories::from_env(&state.env_resolver.current_env());
+            let directories = UsageDirectories::from_env(&state.env_resolver.current_env())
+                .with_subq_usage(&state.data_dir);
             match state.usage.summary(parsed, directories).await {
                 Ok(summary) => serialize_result(summary),
                 Err(UsageError::InvalidWindow(message)) => Err(RpcError {

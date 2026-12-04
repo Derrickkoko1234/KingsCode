@@ -1215,6 +1215,7 @@ impl AgentManager {
                             .collect(),
                         env,
                         sessions_dir: self.env_resolver.data_dir().join("subq-sessions"),
+                        usage_dir: self.env_resolver.data_dir().join("subq-usage"),
                     },
                     self.store.clone(),
                     Arc::clone(&self.active_turns),

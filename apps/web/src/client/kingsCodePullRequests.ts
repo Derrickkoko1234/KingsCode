@@ -109,6 +109,9 @@ import {
   type RepositoryIdentity,
   type ThreadPullRequestSnapshot,
 } from "@t3tools/contracts";
+import { PullRequestDiffLoader } from "@t3tools/client-runtime/state/pull-requests";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
@@ -2464,20 +2467,14 @@ export function createKingsCodePullRequests(deps: KingsCodePullRequestDeps) {
             "Accept: application/vnd.github.diff",
             `repos/${context.repository}/commits/${input.commit}`,
           ])
-        : await runGh(context.workspaceRoot, [
+        : // Not `--patch`: that prints one mail-formatted patch per commit, so a file touched by
+          // two commits would render twice instead of as the pull request's combined change.
+          await runGh(context.workspaceRoot, [
             "pr",
             "diff",
             String(input.number),
             ...repoFlag(context.host, context.repository),
-            "--patch",
-          ]).catch(() =>
-            runGh(context.workspaceRoot, [
-              "pr",
-              "diff",
-              String(input.number),
-              ...repoFlag(context.host, context.repository),
-            ]),
-          );
+          ]);
     return { patch, truncated: false, nextCursor: null };
   };
 
@@ -2890,3 +2887,26 @@ export async function loadKingsCodePullRequestDiff(
     });
   }
 }
+
+/**
+ * The daemon serves no pull request diff HTTP route, so the default loader's POST always fails;
+ * this one reads the diff through `gh` like the rest of the pull request pages.
+ */
+export const layerKingsCodePullRequestDiffLoader = Layer.succeed(
+  PullRequestDiffLoader.PullRequestDiffLoader,
+  PullRequestDiffLoader.PullRequestDiffLoader.of({
+    load: (_prepared, input) =>
+      Effect.tryPromise({
+        try: () => loadKingsCodePullRequestDiff(input),
+        catch: (error) =>
+          error instanceof EnvironmentInternalError
+            ? error
+            : new EnvironmentInternalError({
+                code: "internal_error",
+                reason: "internal_error",
+                detail: errorMessage(error),
+                traceId: "kingscode",
+              }),
+      }),
+  }),
+);

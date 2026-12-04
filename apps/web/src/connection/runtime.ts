@@ -18,6 +18,7 @@ import {
   kingsCodeAuthenticatedSessionState,
 } from "../client/kingsCodeAdapter";
 import { layerKingsCodeHistoryHttpClient } from "../client/kingsCodeHistoryHttp";
+import { layerKingsCodePullRequestDiffLoader } from "../client/kingsCodePullRequests";
 import { isGuestPage } from "../guestPage";
 
 import * as Runtime from "../lib/runtime";
@@ -44,7 +45,7 @@ const layerKingsCodeSnapshotLoader = Layer.mergeAll(
     load: () => Effect.succeed(kingsCodeAuthenticatedSessionState()),
   }),
   ThreadHistoryController.layer,
-  PullRequestDiffLoader.layer,
+  layerKingsCodePullRequestDiffLoader,
 );
 
 type ConnectionLayerSource =

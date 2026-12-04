@@ -369,6 +369,84 @@ describe("modelsForAgent", () => {
     expect(plain?.capabilities?.optionDescriptors?.length).toBeGreaterThan(0);
     expect(plain?.capabilities).not.toEqual(own);
   });
+
+  it("applies per-model configOptions from AgentProbe.modelConfigOptions", () => {
+    const agent = sampleAppSettings().acpAgents[0]!;
+    const modeOption = {
+      id: "mode",
+      name: "Session Mode",
+      description: null,
+      category: "mode",
+      currentValue: "build",
+      choices: [
+        { value: "build", name: "Build", description: null },
+        { value: "plan", name: "Plan", description: null },
+      ],
+    };
+    const deepseekEffort = {
+      id: "effort",
+      name: "Effort",
+      description: null,
+      category: "thought_level",
+      currentValue: "default",
+      choices: [
+        { value: "low", name: "Low", description: null },
+        { value: "high", name: "High", description: null },
+        { value: "max", name: "Max", description: null },
+        { value: "default", name: "Default", description: null },
+      ],
+    };
+    const probe: AgentProbe = {
+      ...sampleClaudeProbe({
+        agentId: "opencode",
+        configOptions: [
+          {
+            id: "model",
+            name: "Model",
+            description: null,
+            category: "model",
+            currentValue: "opencode/big-pickle",
+            choices: [
+              { value: "opencode/big-pickle", name: "OpenCode / Big Pickle", description: null },
+              {
+                value: "opencode/deepseek-v4.1-flash-free",
+                name: "OpenCode / DeepSeek V4.1 Flash Free",
+                description: null,
+              },
+              {
+                value: "opencode/unprobed-model",
+                name: "OpenCode / Unprobed",
+                description: null,
+              },
+            ],
+          },
+          modeOption,
+        ],
+        modelConfigOptions: {
+          "opencode/big-pickle": [modeOption],
+          "opencode/deepseek-v4.1-flash-free": [deepseekEffort, modeOption],
+        },
+      }),
+    };
+
+    const models = modelsForAgent(agent, probe);
+    const bigPickle = models.find((model) => model.slug === "opencode/big-pickle");
+    const deepseek = models.find((model) => model.slug === "opencode/deepseek-v4.1-flash-free");
+    const unprobed = models.find((model) => model.slug === "opencode/unprobed-model");
+
+    expect(bigPickle?.capabilities?.optionDescriptors?.map((d) => d.id)).toEqual(["mode"]);
+    expect(deepseek?.capabilities?.optionDescriptors?.map((d) => d.id)).toEqual(["effort", "mode"]);
+    const effortDescriptor = deepseek?.capabilities?.optionDescriptors?.find(
+      (d) => d.id === "effort",
+    );
+    expect(effortDescriptor).toMatchObject({
+      id: "effort",
+      type: "select",
+      role: "reasoning",
+      currentValue: "default",
+    });
+    expect(unprobed?.capabilities?.optionDescriptors?.map((d) => d.id)).toEqual(["mode"]);
+  });
 });
 
 describe("mapSystemToServerConfig accent color", () => {
@@ -8367,6 +8445,21 @@ describe("network retry, connecting startupPhase, and mergeAgentProbe", () => {
         agentId: "antigravity-acp",
         agentName: "Antigravity",
         agentVersion: "1.5.13",
+        modelConfigOptions: {
+          "claude-opus-4-6": [
+            {
+              id: "effort",
+              name: "Effort",
+              description: null,
+              category: "thought_level",
+              currentValue: "high",
+              choices: [
+                { value: "low", name: "Low", description: null },
+                { value: "high", name: "High", description: null },
+              ],
+            },
+          ],
+        },
         slashCommands: [{ name: "plan", description: "Plan", inputHint: null }],
         usageLimits: {
           planName: "Pro",
@@ -8400,6 +8493,7 @@ describe("network retry, connecting startupPhase, and mergeAgentProbe", () => {
     expect(merged.agentName).toBe(previous.agentName);
     expect(merged.agentVersion).toBe(previous.agentVersion);
     expect(merged.configOptions).toEqual(previous.configOptions);
+    expect(merged.modelConfigOptions).toEqual(previous.modelConfigOptions);
     expect(merged.slashCommands).toEqual(previous.slashCommands);
     expect(merged.authState).toBe("authenticated");
     expect(merged.account).toEqual(previous.account);

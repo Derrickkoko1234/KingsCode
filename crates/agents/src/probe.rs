@@ -24,9 +24,14 @@ use crate::antigravity_usage::antigravity_usage_limits;
 
 const SHORT_SESSION_TIMEOUT: Duration = Duration::from_secs(20);
 const SESSION_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Total time spent switching models during a probe to learn per-model options.
+const MODEL_OPTIONS_PROBE_BUDGET: Duration = Duration::from_secs(4);
+/// Per-switch cap so a stalled `session/set_config_option` cannot burn the probe timeout.
+const MODEL_OPTION_SWITCH_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long a one-shot prompt (such as a commit message) may run.
 const TEXT_GENERATION_TIMEOUT: Duration = Duration::from_secs(180);
 const AUTH_REQUIRED_CODE: i64 = -32000;
+const METHOD_NOT_FOUND_CODE: i64 = -32601;
 const STDERR_IN_ERROR_MAX_BYTES: usize = 1024;
 
 /// Config options reported by an ACP session.
@@ -61,6 +66,8 @@ struct ShortSession {
     latest_auth_status: Option<Value>,
     /// Slash commands reported via `session/update` (`available_commands_update`).
     available_commands: Vec<AgentSlashCommand>,
+    /// Latest config options pushed via `session/update` (`config_option_update`).
+    latest_config_options: Option<Vec<AgentConfigOption>>,
     /// Text of every `agent_message_chunk` so far; only prompts produce any.
     agent_text: String,
 }
@@ -78,6 +85,7 @@ impl ShortSession {
                 next_rpc_id: 0,
                 latest_auth_status: None,
                 available_commands: Vec::new(),
+                latest_config_options: None,
                 agent_text: String::new(),
             }),
             Err(err) => Err(err),
@@ -103,6 +111,11 @@ impl ShortSession {
         match update.get("sessionUpdate").and_then(Value::as_str) {
             Some("available_commands_update") => {
                 self.available_commands = parse_available_commands(update);
+            }
+            Some("config_option_update") => {
+                if let Some(items) = update.get("configOptions").and_then(Value::as_array) {
+                    self.latest_config_options = Some(parse_config_options(items));
+                }
             }
             Some("agent_message_chunk") => {
                 if let Some(text) = extract_chunk_text(update) {
@@ -522,6 +535,113 @@ struct ClosableSession {
     session_id: Option<String>,
 }
 
+fn non_model_options(options: &[AgentConfigOption]) -> Vec<AgentConfigOption> {
+    options
+        .iter()
+        .filter(|option| option.category.as_deref() != Some("model"))
+        .cloned()
+        .collect()
+}
+
+/// Switches through each advertised model in the probe session to discover
+/// model-specific options (such as OpenCode's per-model `effort` levels).
+/// Returns an empty map when every probed model exposes the same options as
+/// `session/new`, or when the agent does not support `session/set_config_option`.
+async fn probe_model_config_options(
+    session: &mut ShortSession,
+    session_id: &str,
+    initial_config: &SessionConfig,
+) -> BTreeMap<String, Vec<AgentConfigOption>> {
+    if initial_config.uses_legacy_set_model {
+        return BTreeMap::new();
+    }
+    let Some(model_option) = initial_config
+        .options
+        .iter()
+        .find(|option| option.category.as_deref() == Some("model"))
+    else {
+        return BTreeMap::new();
+    };
+    if model_option.choices.len() <= 1 {
+        return BTreeMap::new();
+    }
+
+    let baseline = non_model_options(&initial_config.options);
+    let mut per_model: BTreeMap<String, Vec<AgentConfigOption>> = BTreeMap::new();
+    if let Some(current) = model_option
+        .current_value
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        per_model.insert(current.to_string(), baseline.clone());
+    }
+
+    let deadline = tokio::time::Instant::now() + MODEL_OPTIONS_PROBE_BUDGET;
+    for choice in &model_option.choices {
+        let model_value = choice.value.trim();
+        if model_value.is_empty() || per_model.contains_key(model_value) {
+            continue;
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            debug!(
+                probed = per_model.len(),
+                total = model_option.choices.len(),
+                "per-model ACP option probe reached time budget"
+            );
+            break;
+        }
+        let step_timeout = (deadline - now).min(MODEL_OPTION_SWITCH_TIMEOUT);
+        session.latest_config_options = None;
+        let params = json!({
+            "sessionId": session_id,
+            "configId": model_option.id,
+            "value": model_value,
+        });
+        match tokio::time::timeout(
+            step_timeout,
+            session.request("session/set_config_option", params),
+        )
+        .await
+        {
+            Ok(Ok(result)) => {
+                let updated = match result.get("configOptions").and_then(Value::as_array) {
+                    Some(items) => Some(parse_config_options(items)),
+                    None => session.latest_config_options.take(),
+                };
+                if let Some(options) = updated {
+                    per_model.insert(model_value.to_string(), non_model_options(&options));
+                }
+            }
+            Ok(Err(failure)) => {
+                debug!(
+                    model = %model_value,
+                    error = %failure.message,
+                    "ACP session/set_config_option during probe failed"
+                );
+                if failure.code.is_none() || failure.code == Some(METHOD_NOT_FOUND_CODE) {
+                    break;
+                }
+            }
+            Err(_) => {
+                debug!(
+                    model = %model_value,
+                    "ACP session/set_config_option during probe timed out"
+                );
+                break;
+            }
+        }
+    }
+
+    let has_model_specific_options = per_model.values().any(|options| options != &baseline);
+    if has_model_specific_options {
+        per_model
+    } else {
+        BTreeMap::new()
+    }
+}
+
 /// Runs the handshake, filling `probe` as answers arrive so a failure or timeout
 /// keeps what was already learned.
 async fn run_probe_steps(
@@ -585,12 +705,18 @@ async fn run_probe_steps(
     }
     match session_new {
         Ok(result) => {
-            probe.config_options = parse_session_config(&result).options;
-            closable.session_id = string_field(&result, "sessionId");
+            let initial_config = parse_session_config(&result);
+            probe.config_options = initial_config.options.clone();
+            let session_id = string_field(&result, "sessionId");
+            closable.session_id = session_id.clone();
             if session.available_commands.is_empty() {
                 session
                     .drain_available_commands(Duration::from_millis(150))
                     .await;
+            }
+            if let Some(ref sid) = session_id {
+                probe.model_config_options =
+                    probe_model_config_options(session, sid, &initial_config).await;
             }
             probe.slash_commands = std::mem::take(&mut session.available_commands);
             // Agents like agy omit `auth/status` and demand auth on `session/new` when signed out.
@@ -687,6 +813,7 @@ async fn probe_session(
         agent_name: None,
         agent_version: None,
         config_options: Vec::new(),
+        model_config_options: BTreeMap::new(),
         slash_commands: Vec::new(),
         auth_state: AgentAuthState::Unknown,
         account: None,
@@ -780,11 +907,11 @@ async fn run_prompt_steps(
     };
     closable.session_id = Some(session_id.clone());
 
+    let mut config = parse_session_config(&created);
     if let Some(model) = model
         .map(str::trim)
         .filter(|model| !model.is_empty() && *model != "default")
     {
-        let config = parse_session_config(&created);
         let model_option = config
             .options
             .iter()
@@ -804,14 +931,21 @@ async fn run_prompt_steps(
                     json!({ "sessionId": session_id, "configId": option.id, "value": model }),
                 )
             };
-            if let Err(failure) = session.request(method, params).await {
-                return Err(failure.message);
+            session.latest_config_options = None;
+            match session.request(method, params).await {
+                Ok(result) => {
+                    if let Some(items) = result.get("configOptions").and_then(Value::as_array) {
+                        config.options = parse_config_options(items);
+                    } else if let Some(updated) = session.latest_config_options.take() {
+                        config.options = updated;
+                    }
+                }
+                Err(failure) => return Err(failure.message),
             }
         }
     }
 
     if !config_values.is_empty() {
-        let config = parse_session_config(&created);
         for requested in config_values {
             let Some(option) = config
                 .options

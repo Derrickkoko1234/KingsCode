@@ -128,6 +128,7 @@ struct FakeSettings {
     effort: String,
     mode: String,
     no_plan_mode: bool,
+    per_model_options: bool,
     has_elicitation_form: bool,
     received: Vec<String>,
     /// The `mcpServers` the client sent with `session/new` or `session/load`.
@@ -148,6 +149,37 @@ impl FakeSettings {
     }
 
     fn config_options(&self) -> Value {
+        if self.per_model_options {
+            let mut options = vec![json!({
+                "id": "model", "name": "Model", "category": "model", "type": "select",
+                "currentValue": self.model,
+                "options": [
+                    { "value": "default", "name": "Default" },
+                    { "value": "opus", "name": "Opus" }
+                ]
+            })];
+            if self.model == "opus" {
+                options.push(json!({
+                    "id": "effort", "name": "Effort", "category": "thought_level", "type": "select",
+                    "currentValue": self.effort,
+                    "options": [
+                        { "value": "low", "name": "Low" },
+                        { "value": "high", "name": "High" },
+                        { "value": "max", "name": "Max" },
+                        { "value": "default", "name": "Default" }
+                    ]
+                }));
+            }
+            options.push(json!({
+                "id": "mode", "name": "Session Mode", "category": "mode", "type": "select",
+                "currentValue": self.mode,
+                "options": [
+                    { "value": "build", "name": "Build" },
+                    { "value": "plan", "name": "Plan" }
+                ]
+            }));
+            return Value::Array(options);
+        }
         json!([
             {
                 "id": "model", "name": "Model", "category": "model", "type": "select",
@@ -904,12 +936,22 @@ fn main() {
     let agent_auth_only = has_flag("--agent-auth-only");
     let stall_auth = has_flag("--stall-auth");
     let no_plan_mode = has_flag("--no-plan-mode");
+    let per_model_options = has_flag("--per-model-options");
     let advertises_mcp_http = has_flag("--mcp-http");
     let mut settings = FakeSettings {
         model: "default".to_string(),
-        effort: "medium".to_string(),
-        mode: "code".to_string(),
+        effort: if per_model_options {
+            "default".to_string()
+        } else {
+            "medium".to_string()
+        },
+        mode: if per_model_options {
+            "build".to_string()
+        } else {
+            "code".to_string()
+        },
         no_plan_mode,
+        per_model_options,
         has_elicitation_form: false,
         received: Vec::new(),
         mcp_servers: Value::Null,

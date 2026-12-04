@@ -9,7 +9,13 @@ import type { AgentUsageLimits } from "./AgentUsageLimits";
 /**
  * What a short-lived ACP handshake learned about an agent: models, options, and sign-in.
  */
-export type AgentProbe = { agentId: string, probedAtMs: number, agentName: string | null, agentVersion: string | null, configOptions: Array<AgentConfigOption>, slashCommands: Array<AgentSlashCommand>, authState: AgentAuthState, account: AgentAccount | null, authMethods: Array<AgentAuthMethod>, 
+export type AgentProbe = { agentId: string, probedAtMs: number, agentName: string | null, agentVersion: string | null, configOptions: Array<AgentConfigOption>, 
+/**
+ * Non-model config options keyed by model value when the agent advertises
+ * model-specific options (such as per-model reasoning levels). Models absent
+ * from this map fall back to `config_options`.
+ */
+modelConfigOptions?: { [key in string]?: Array<AgentConfigOption> }, slashCommands: Array<AgentSlashCommand>, authState: AgentAuthState, account: AgentAccount | null, authMethods: Array<AgentAuthMethod>, 
 /**
  * True when the agent advertises `agentCapabilities.auth.logout`.
  */

@@ -1890,8 +1890,10 @@ function usableChoices(option: AgentConfigOption): AgentConfigOption["choices"] 
 }
 
 /** Maps every non-model config option (effort, mode, speed, ...) to a model picker control. */
-function optionDescriptorsFromProbe(probe: AgentProbe): Array<ProviderOptionDescriptor> {
-  return probe.configOptions.flatMap((option): Array<ProviderOptionDescriptor> => {
+function optionDescriptorsFromOptions(
+  options: ReadonlyArray<AgentConfigOption>,
+): Array<ProviderOptionDescriptor> {
+  return options.flatMap((option): Array<ProviderOptionDescriptor> => {
     const id = option.id.trim();
     const choices = usableChoices(option);
     if (option.category === "model" || !id || choices.length === 0) return [];
@@ -1920,6 +1922,13 @@ function optionDescriptorsFromProbe(probe: AgentProbe): Array<ProviderOptionDesc
   });
 }
 
+function capabilitiesFromOptions(
+  options: ReadonlyArray<AgentConfigOption>,
+): ServerProviderModel["capabilities"] {
+  const optionDescriptors = optionDescriptorsFromOptions(options);
+  return optionDescriptors.length > 0 ? { optionDescriptors } : null;
+}
+
 /**
  * The picker's models for an agent. Until a probe reports a model option, the agent's default
  * model stands in so threads can still be started.
@@ -1929,16 +1938,22 @@ export function modelsForAgent(
   probe: AgentProbe | undefined,
   customModels: unknown = [],
 ): Array<ServerProviderModel> {
-  const optionDescriptors = probe ? optionDescriptorsFromProbe(probe) : [];
-  const capabilities = optionDescriptors.length > 0 ? { optionDescriptors } : null;
+  const fallbackCapabilities = probe ? capabilitiesFromOptions(probe.configOptions) : null;
+  const modelConfigOptions = probe?.modelConfigOptions;
   const modelOption = probe?.configOptions.find((option) => option.category === "model");
-  const models = (modelOption ? usableChoices(modelOption) : []).map((choice) => ({
-    slug: choice.value,
-    name: choice.name,
-    isCustom: false,
-    isDefault: choice.value === modelOption?.currentValue?.trim(),
-    capabilities,
-  }));
+  const models = (modelOption ? usableChoices(modelOption) : []).map((choice) => {
+    const modelSpecificOptions = modelConfigOptions?.[choice.value];
+    return {
+      slug: choice.value,
+      name: choice.name,
+      isCustom: false,
+      isDefault: choice.value === modelOption?.currentValue?.trim(),
+      capabilities:
+        modelSpecificOptions !== undefined
+          ? capabilitiesFromOptions(modelSpecificOptions)
+          : fallbackCapabilities,
+    };
+  });
   const listedModels: Array<ServerProviderModel> =
     models.length > 0
       ? models
@@ -1948,7 +1963,7 @@ export function modelsForAgent(
             name: agent.defaultModel?.trim() || agent.id,
             isCustom: false,
             isDefault: true,
-            capabilities,
+            capabilities: fallbackCapabilities,
           },
         ];
   // Models added under Settings → Providers, after the agent's own, without repeats.
@@ -1966,7 +1981,7 @@ export function modelsForAgent(
       isDefault: false,
       // A custom model keeps the options the user set for it; the agent's own apply otherwise.
       capabilities: (asConfigRecord(entry).capabilities ??
-        capabilities) as ServerProviderModel["capabilities"],
+        fallbackCapabilities) as ServerProviderModel["capabilities"],
     });
   }
   return listedModels;
@@ -5496,12 +5511,18 @@ export function mergeAgentProbe(
   if (!previous || !incoming.error?.trim() || incoming.authState === "unauthenticated") {
     return incoming;
   }
+  const hasIncomingConfig = incoming.configOptions.length > 0;
+  const mergedModelConfigOptions = hasIncomingConfig
+    ? incoming.modelConfigOptions
+    : previous.modelConfigOptions;
   return {
     ...incoming,
     agentName: incoming.agentName ?? previous.agentName,
     agentVersion: incoming.agentVersion ?? previous.agentVersion,
-    configOptions:
-      incoming.configOptions.length > 0 ? incoming.configOptions : previous.configOptions,
+    configOptions: hasIncomingConfig ? incoming.configOptions : previous.configOptions,
+    ...(mergedModelConfigOptions !== undefined
+      ? { modelConfigOptions: mergedModelConfigOptions }
+      : {}),
     slashCommands:
       incoming.slashCommands.length > 0 ? incoming.slashCommands : previous.slashCommands,
     authState: incoming.authState === "unknown" ? previous.authState : incoming.authState,

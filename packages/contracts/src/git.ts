@@ -26,6 +26,8 @@ export const GitStackedAction = Schema.Literals([
 export type GitStackedAction = typeof GitStackedAction.Type;
 export const GitActionProgressPhase = Schema.Literals(["branch", "commit", "push", "pr"]);
 export type GitActionProgressPhase = typeof GitActionProgressPhase.Type;
+export const GitActionFailureReason = Schema.Literals(["timeout"]);
+export type GitActionFailureReason = typeof GitActionFailureReason.Type;
 export const GitActionProgressKind = Schema.Literals([
   "action_started",
   "phase_started",
@@ -494,8 +496,11 @@ const GitActionFinishedEvent = Schema.Struct({
 const GitActionFailedEvent = Schema.Struct({
   ...GitActionProgressBase.fields,
   kind: Schema.Literal("action_failed"),
+  /** The phase that failed, or null when it is not known. */
   phase: Schema.NullOr(GitActionProgressPhase),
   message: TrimmedNonEmptyStringSchema,
+  /** Set when the client stopped waiting; the action may still finish in the background. */
+  reason: Schema.optional(GitActionFailureReason),
 });
 
 export const GitActionProgressEvent = Schema.Union([

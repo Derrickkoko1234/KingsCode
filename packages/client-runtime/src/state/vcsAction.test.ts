@@ -332,11 +332,45 @@ describe("vcsActionState", () => {
         environmentId,
         cwd,
         phase: "push",
+        reason: null,
         remoteMessageLength: remoteMessage.length,
       });
       expect(error).not.toHaveProperty("detail");
       expect(error.message).toBe("Source control action 'commit_push' failed during push.");
       expect(error.message).not.toContain(remoteMessage);
+    }),
+  );
+
+  it.effect("reports a timed-out action as possibly still running, not as a failed phase", () =>
+    Effect.gen(function* () {
+      const target = { environmentId, cwd };
+      const transportActionId = createVcsActionTransportId(target, actionId);
+      const error = yield* consumeVcsActionProgress(
+        Stream.fromIterable<GitActionProgressEvent>([
+          {
+            actionId: transportActionId,
+            action,
+            cwd,
+            kind: "action_failed",
+            phase: null,
+            message: "RPC 'git.run_stacked_action' timed out after 600000ms",
+            reason: "timeout",
+          },
+        ]),
+        {
+          target,
+          transportActionId,
+          actionId,
+          action,
+          onProgress: () => Effect.void,
+        },
+      ).pipe(Effect.flip);
+
+      expect(error).toBeInstanceOf(VcsActionRemoteFailureError);
+      expect(error).toMatchObject({ phase: null, reason: "timeout" });
+      expect(error.message).toBe(
+        "Source control action 'commit_push' is taking longer than expected. It may still finish; refresh before trying again.",
+      );
     }),
   );
 

@@ -1,6 +1,6 @@
 //! Evidence for hangs that only show up on a user's machine.
 //!
-//! The web client gives up on an RPC after 30 seconds. When that happens, the useful question
+//! The web client gives up on most RPCs after 30 seconds. When that happens, the useful question
 //! is what the daemon was doing meanwhile, and the answer is gone by the time anyone looks.
 //! [`watch_rpc`] times every RPC: past [`SLOW_RPC_WARN_AFTER`] it logs the method, and past
 //! [`SLOW_RPC_SAMPLE_AFTER`] it records a macOS `sample` of the whole process into
@@ -87,7 +87,7 @@ pub async fn watch_rpc<F: Future>(method: &str, diagnostics_dir: &Path, fut: F) 
                 tracing::error!(
                     method,
                     elapsed_ms = started.elapsed().as_millis(),
-                    "RPC still running; the client times out at 30s"
+                    "RPC still running; most client requests time out at 30s"
                 );
                 if sample_wanted && claim_sample_slot(now_secs()) {
                     let dir = diagnostics_dir.to_path_buf();

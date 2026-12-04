@@ -1,9 +1,9 @@
 //! Evidence for hangs that only show up on a user's machine.
 //!
-//! The web client gives up on an RPC after 30 seconds. When that happens, the useful question
-//! is what the daemon was doing meanwhile, and the answer is gone by the time anyone looks.
-//! [`watch_rpc`] times every RPC: past [`SLOW_RPC_WARN_AFTER`] it logs the method, and past
-//! [`SLOW_RPC_SAMPLE_AFTER`] it records a macOS `sample` of the whole process into
+//! The web client keeps an RPC pending until the connection drops. When one seems stuck, the
+//! useful question is what the daemon was doing meanwhile, and the answer is gone by the time
+//! anyone looks. [`watch_rpc`] times every RPC: past [`SLOW_RPC_WARN_AFTER`] it logs the method,
+//! and past [`SLOW_RPC_SAMPLE_AFTER`] it records a macOS `sample` of the whole process into
 //! `<data dir>/diagnostics/` (at most once per [`SAMPLE_COOLDOWN`]), while the request is
 //! still stuck.
 
@@ -14,8 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// An RPC slower than this is logged with its method and duration.
 pub const SLOW_RPC_WARN_AFTER: Duration = Duration::from_secs(5);
-/// An RPC still running after this gets a process sample: under the client's 30s timeout, so
-/// the evidence is captured while the request is still failing.
+/// An RPC still running after this gets a process sample, captured while the user still waits.
 pub const SLOW_RPC_SAMPLE_AFTER: Duration = Duration::from_secs(20);
 /// Least time between two slow-RPC samples, so one bad minute leaves one report, not dozens.
 const SAMPLE_COOLDOWN: Duration = Duration::from_secs(10 * 60);
@@ -87,7 +86,7 @@ pub async fn watch_rpc<F: Future>(method: &str, diagnostics_dir: &Path, fut: F) 
                 tracing::error!(
                     method,
                     elapsed_ms = started.elapsed().as_millis(),
-                    "RPC still running; the client times out at 30s"
+                    "RPC still running; the client is still waiting"
                 );
                 if sample_wanted && claim_sample_slot(now_secs()) {
                     let dir = diagnostics_dir.to_path_buf();

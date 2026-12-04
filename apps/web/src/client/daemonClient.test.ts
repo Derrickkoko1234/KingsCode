@@ -173,4 +173,56 @@ describe("KingsCodeDaemonClient", () => {
 
     client.dispose();
   });
+
+  it("keeps a request pending past the old 30s cutoff while the daemon answers pings", async () => {
+    vi.useFakeTimers();
+    const client = new KingsCodeDaemonClient(() => SAMPLE_BOOTSTRAP);
+    const connectPromise = client.ensureConnected();
+    const ws = FakeWebSocket.instances[0]!;
+    authenticateSocket(ws);
+    await connectPromise;
+
+    const rpcPromise = client.request<{ ok: boolean }>("turn.queue_start", { threadId: "t-1" });
+    await Promise.resolve();
+    const request = JSON.parse(String(ws.sent.at(-1))) as { id: string; method: string };
+    expect(request.method).toBe("turn.queue_start");
+
+    // 40 seconds pass. Every heartbeat gets a frame back, so the socket stays healthy and the
+    // request is never failed by a client-side timer.
+    for (let i = 0; i < 8; i += 1) {
+      await vi.advanceTimersByTimeAsync(5_000);
+      const ping = JSON.parse(String(ws.sent.at(-1))) as { id: string; method?: string };
+      if (ping.method === "system.ping") {
+        ws.emitMessage(
+          JSON.stringify({ type: "res", id: ping.id, ok: true, result: { ok: true } }),
+        );
+      }
+    }
+
+    ws.emitMessage(JSON.stringify({ type: "res", id: request.id, ok: true, result: { ok: true } }));
+    await expect(rpcPromise).resolves.toEqual({ ok: true });
+    expect(client.getState()).toBe("connected");
+
+    client.dispose();
+  });
+
+  it("drops the connection and rejects pending requests when the daemon stops answering", async () => {
+    vi.useFakeTimers();
+    const client = new KingsCodeDaemonClient(() => SAMPLE_BOOTSTRAP);
+    const connectPromise = client.ensureConnected();
+    const ws = FakeWebSocket.instances[0]!;
+    authenticateSocket(ws);
+    await connectPromise;
+
+    const rpcPromise = client.request("turn.send", {});
+    const rejection = expect(rpcPromise).rejects.toThrow("stopped responding for 15s");
+
+    // Heartbeat pings go unanswered for 15 seconds.
+    await vi.advanceTimersByTimeAsync(15_000);
+    await rejection;
+    expect(client.getState()).toBe("disconnected");
+    expect(ws.closeCalls).toBe(1);
+
+    client.dispose();
+  });
 });

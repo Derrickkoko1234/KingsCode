@@ -20,13 +20,24 @@ import type {
   Turn,
 } from "@kingscode/protocol";
 
+import { acknowledgeRpcRequest, trackRpcRequestSent } from "../rpc/requestLatencyState";
 import { getKingsCodeDaemonBootstrap } from "./daemonBootstrap";
 import { DeltaBatcher } from "./deltaBatcher";
 
 const INITIAL_RECONNECT_MS = 250;
 const MAX_RECONNECT_MS = 5_000;
-const REQUEST_TIMEOUT_MS = 30_000;
 const AUTH_TIMEOUT_MS = 5_000;
+/**
+ * Requests never time out on their own: a daemon busy enough to make one slow is usually still
+ * working on it, and failing it only loses the work. Slow requests surface through the shared
+ * "taking longer than usual" notice instead (see `requestLatencyState`).
+ *
+ * A request fails only when the connection is gone. Browsers cannot send WebSocket ping frames,
+ * so the client sends a cheap `system.ping` RPC and treats 15s without any inbound frame as a
+ * dropped connection.
+ */
+const PING_INTERVAL_MS = 5_000;
+const PING_TIMEOUT_MS = 15_000;
 
 export type DaemonConnectionState = "disconnected" | "connecting" | "connected";
 
@@ -56,7 +67,6 @@ export interface GlobalThreadsCallbacks {
 interface PendingRpc {
   readonly resolve: (value: unknown) => void;
   readonly reject: (error: Error) => void;
-  readonly timeout: ReturnType<typeof setTimeout>;
 }
 
 interface ActiveThreadSubscription {
@@ -97,6 +107,9 @@ export class KingsCodeDaemonClient {
   private connectionEpoch = 0;
   private reconnectAttempt = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  private lastInboundAtMs = 0;
+  private pingCounter = 0;
   private disposed = false;
 
   constructor(getBootstrap: () => DaemonBootstrap | null = getKingsCodeDaemonBootstrap) {
@@ -150,6 +163,7 @@ export class KingsCodeDaemonClient {
    */
   resetConnection(reason = "KingsCode daemon connection reset"): void {
     this.connectionEpoch += 1;
+    this.stopHeartbeat();
     if (this.reconnectTimer !== null) {
       globalThis.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -327,6 +341,7 @@ export class KingsCodeDaemonClient {
   dispose(): void {
     this.disposed = true;
     this.connectionEpoch += 1;
+    this.stopHeartbeat();
     if (this.reconnectTimer !== null) {
       globalThis.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -420,6 +435,7 @@ export class KingsCodeDaemonClient {
 
       ws.addEventListener("message", (event) => {
         this.inboundFrameCount += 1;
+        this.lastInboundAtMs = Date.now();
         if (event.data instanceof ArrayBuffer) {
           const buf = new Uint8Array(event.data);
           if (buf.byteLength >= 2 && buf[0] === 1) {
@@ -466,6 +482,7 @@ export class KingsCodeDaemonClient {
             this.socket = ws;
             this.reconnectAttempt = 0;
             this.setState("connected");
+            this.startHeartbeat(ws);
             this.resubscribeAllAfterReconnect();
             resolve();
             return;
@@ -494,10 +511,7 @@ export class KingsCodeDaemonClient {
           return;
         }
         if (this.socket === ws) {
-          this.socket = null;
-          this.setState("disconnected");
-          this.rejectAllPending(new Error("KingsCode daemon socket disconnected"));
-          this.scheduleReconnect();
+          this.dropConnection(ws, new Error("KingsCode daemon socket disconnected"));
         }
       });
     });
@@ -514,16 +528,12 @@ export class KingsCodeDaemonClient {
         ? globalThis.crypto.randomUUID()
         : `req-${Date.now()}-${Math.random().toString(16).slice(2)}`;
 
-    return new Promise<TResult>((resolve, reject) => {
-      const timeout = globalThis.setTimeout(() => {
-        this.pendingRpcs.delete(id);
-        reject(new Error(`RPC '${method}' timed out after ${REQUEST_TIMEOUT_MS}ms`));
-      }, REQUEST_TIMEOUT_MS);
+    trackRpcRequestSent(id, method);
 
+    return new Promise<TResult>((resolve, reject) => {
       this.pendingRpcs.set(id, {
         resolve: resolve as (value: unknown) => void,
         reject,
-        timeout,
       });
 
       const frame: ClientFrame = {
@@ -532,7 +542,13 @@ export class KingsCodeDaemonClient {
         method,
         params: params as ClientFrame extends { params: infer P } ? P : never,
       };
-      ws.send(JSON.stringify(frame));
+      try {
+        ws.send(JSON.stringify(frame));
+      } catch (error) {
+        this.pendingRpcs.delete(id);
+        acknowledgeRpcRequest(id);
+        reject(error instanceof Error ? error : new Error(String(error)));
+      }
     });
   }
 
@@ -544,7 +560,7 @@ export class KingsCodeDaemonClient {
           return;
         }
         this.pendingRpcs.delete(frame.id);
-        globalThis.clearTimeout(pending.timeout);
+        acknowledgeRpcRequest(frame.id);
         if (frame.ok) {
           pending.resolve(frame.result ?? null);
         } else {
@@ -698,11 +714,75 @@ export class KingsCodeDaemonClient {
   }
 
   private rejectAllPending(error: Error): void {
-    for (const pending of this.pendingRpcs.values()) {
-      globalThis.clearTimeout(pending.timeout);
+    for (const [id, pending] of this.pendingRpcs) {
+      acknowledgeRpcRequest(id);
       pending.reject(error);
     }
     this.pendingRpcs.clear();
+  }
+
+  /**
+   * The daemon stopped answering: drop the socket, fail everything waiting on it, and let the
+   * reconnect loop open a fresh one. Setting `socket` to null first makes the later `close`
+   * event a no-op, so this never runs twice for one socket.
+   */
+  private dropConnection(ws: WebSocket, reason: Error): void {
+    if (this.socket !== ws) {
+      return;
+    }
+    this.socket = null;
+    this.stopHeartbeat();
+    this.setState("disconnected");
+    this.rejectAllPending(reason);
+    this.scheduleReconnect();
+    try {
+      ws.close();
+    } catch {
+      // Ignore close errors on already-closed or mock sockets.
+    }
+  }
+
+  private startHeartbeat(ws: WebSocket): void {
+    this.stopHeartbeat();
+    this.lastInboundAtMs = Date.now();
+    this.heartbeatTimer = globalThis.setInterval(() => {
+      if (this.socket !== ws || ws.readyState !== WebSocket.OPEN) {
+        this.stopHeartbeat();
+        return;
+      }
+      if (Date.now() - this.lastInboundAtMs >= PING_TIMEOUT_MS) {
+        this.dropConnection(
+          ws,
+          new Error(
+            `KingsCode daemon stopped responding for ${Math.round(PING_TIMEOUT_MS / 1000)}s`,
+          ),
+        );
+        return;
+      }
+      this.sendPing(ws);
+    }, PING_INTERVAL_MS);
+  }
+
+  private stopHeartbeat(): void {
+    if (this.heartbeatTimer !== null) {
+      globalThis.clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+  }
+
+  private sendPing(ws: WebSocket): void {
+    this.pingCounter += 1;
+    const frame: ClientFrame = {
+      type: "req",
+      id: `ping-${this.pingCounter}`,
+      method: "system.ping",
+      params: null,
+    };
+    try {
+      ws.send(JSON.stringify(frame));
+    } catch {
+      // A failed send is followed by the socket's close event, which drops the connection.
+    }
   }
 
   private scheduleReconnect(): void {

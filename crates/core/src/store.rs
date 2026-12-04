@@ -208,6 +208,7 @@ fn parse_provider(raw: &str) -> Result<ProviderKind, CoreError> {
     match raw {
         "acp" => Ok(ProviderKind::Acp),
         "claude_code" => Ok(ProviderKind::ClaudeCode),
+        "subq" => Ok(ProviderKind::Subq),
         other => Err(CoreError::InvalidState(format!(
             "unknown provider '{other}'"
         ))),
@@ -218,6 +219,7 @@ fn provider_str(kind: ProviderKind) -> &'static str {
     match kind {
         ProviderKind::Acp => "acp",
         ProviderKind::ClaudeCode => "claude_code",
+        ProviderKind::Subq => "subq",
     }
 }
 

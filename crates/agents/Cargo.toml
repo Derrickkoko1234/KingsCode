@@ -17,6 +17,8 @@ kingscode-env = { path = "../env" }
 kingscode-protocol = { path = "../protocol" }
 kingscode-usage = { path = "../usage" }
 parking_lot.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sysinfo.workspace = true

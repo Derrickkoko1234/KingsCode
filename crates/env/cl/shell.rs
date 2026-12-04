@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use kingscode_protocol::AcpAgentConfig;
+use kingscode_protocol::{AcpAgentConfig, ProviderKind};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tracing::debug;
@@ -520,7 +520,10 @@ fn missing_expected_probes(
         return true;
     }
     for agent in acp_agents {
-        if agent.enabled && resolve_command_in_env(&agent.command, env_map).is_none() {
+        if agent.enabled
+            && agent.provider != ProviderKind::Subq
+            && resolve_command_in_env(&agent.command, env_map).is_none()
+        {
             return true;
         }
     }

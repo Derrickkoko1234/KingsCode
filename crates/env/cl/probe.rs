@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use kingscode_protocol::{AcpAgentConfig, ClaudeSettingsSource, EnvHealth, ToolProbeStatus};
+use kingscode_protocol::{
+    AcpAgentConfig, ClaudeSettingsSource, EnvHealth, ProviderKind, ToolProbeStatus,
+};
 use serde_json::Value;
 
 use crate::shell::{resolve_command_in_env, tokio_command_for_program};
@@ -417,6 +419,21 @@ async fn probe_environment_with_timeout(
                     version: None,
                     meets_minimum: false,
                     error: Some("Disabled in settings".to_string()),
+                });
+            }
+            continue;
+        }
+        if agent.provider == ProviderKind::Subq {
+            // The daemon calls SubQ's API itself; there is no command to look for.
+            if let Some(slot) = probed_slots.get_mut(idx) {
+                *slot = Some(ToolProbeStatus {
+                    name: agent.display_name.clone(),
+                    command: agent.command.clone(),
+                    found: true,
+                    path: None,
+                    version: None,
+                    meets_minimum: true,
+                    error: None,
                 });
             }
             continue;
@@ -916,5 +933,37 @@ mod tests {
         assert!(third.found);
         assert!(third.meets_minimum);
         assert_eq!(third.version.as_deref(), Some("ok-agent 1.2.3"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn subq_agents_are_available_without_a_command_on_path() {
+        let agents = vec![AcpAgentConfig {
+            id: "subq".to_string(),
+            display_name: "SubQ".to_string(),
+            command: "subq".to_string(),
+            args: Vec::new(),
+            default_model: None,
+            enabled: true,
+            provider: ProviderKind::Subq,
+            env: Vec::new(),
+        }];
+        let empty_path: BTreeMap<String, String> =
+            [("PATH".to_string(), String::new())].into_iter().collect();
+        let health = probe_environment_with_timeout(
+            "/bin/zsh",
+            &empty_path,
+            &agents,
+            false,
+            None,
+            Duration::from_secs(5),
+        )
+        .await;
+        let Some(subq) = health.acp_agents.first() else {
+            panic!("expected the SubQ agent");
+        };
+        assert!(subq.found);
+        assert!(subq.meets_minimum);
+        assert_eq!(subq.error, None);
     }
 }

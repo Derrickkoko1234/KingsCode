@@ -1,5 +1,5 @@
-//! Agent runtime abstractions, ACP and native Claude Code session actors, per-turn checkpoint
-//! hooks, and process-group lifecycle management.
+//! Agent runtime abstractions, ACP, native Claude Code and native SubQ session actors, per-turn
+//! checkpoint hooks, and process-group lifecycle management.
 
 pub mod acp;
 mod antigravity_usage;
@@ -12,6 +12,7 @@ pub mod network_retry;
 pub mod probe;
 pub mod process;
 pub mod skills;
+pub mod subq;
 pub mod text_generation;
 mod tool_images;
 pub mod usage_limit;

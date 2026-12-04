@@ -1211,6 +1211,21 @@ const DRIVER_ACP_AGENTS: ReadonlyArray<{
     },
   },
   {
+    // SubQ has no CLI: the daemon calls SubQ's API itself. `command` is only a label; the
+    // daemon never runs it. The API key comes from the agent's SUBQ_API_KEY variable.
+    driver: ProviderDriverKind.make("subq"),
+    defaults: {
+      id: "subq",
+      displayName: "SubQ",
+      command: "subq",
+      args: [],
+      defaultModel: "subq-savant-latest",
+      enabled: true,
+      provider: "subq",
+      env: [],
+    },
+  },
+  {
     // `fx acp`; fx is not in the ACP registry, so it must already be installed.
     driver: ProviderDriverKind.make("fx"),
     defaults: {

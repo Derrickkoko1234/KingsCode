@@ -160,6 +160,8 @@ export const KINGSCODE_SUPPORTED_PROVIDER_DRIVERS: ReadonlySet<string> = new Set
   "muse",
   "pi",
   "fx",
+  // SubQ's API, called by the daemon itself (no CLI).
+  "subq",
 ]);
 
 /**

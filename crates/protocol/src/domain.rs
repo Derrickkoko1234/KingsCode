@@ -42,6 +42,8 @@ pub enum ProviderKind {
     #[default]
     Acp,
     ClaudeCode,
+    /// SubQ's OpenAI-compatible API, called by the daemon itself: no CLI or ACP adapter runs.
+    Subq,
 }
 
 /// Lifecycle state of an orchestration thread.

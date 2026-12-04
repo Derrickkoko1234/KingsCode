@@ -9,8 +9,9 @@
 import { AnimatePresence, motion, useMotionValueEvent, useScroll } from "framer-motion";
 import { ArrowDownToLine, Menu, Moon, Sun, X } from "lucide-react";
 import { useState } from "react";
-import { GITHUB_REPO_URL, LATEST_BETA_VERSION } from "@/lib/kingscode-data";
+import { GITHUB_REPO_URL } from "@/lib/kingscode-data";
 import { EASE_SHARP, GitHubMark } from "./MotionPrimitives";
+import { useReleases } from "./ReleaseProvider";
 import { useSiteTheme } from "./ThemeProvider";
 
 const NAV_LINKS = [
@@ -23,6 +24,7 @@ const NAV_LINKS = [
 
 export function Navbar() {
   const { theme, toggleTheme } = useSiteTheme();
+  const { latest } = useReleases();
   const { scrollY } = useScroll();
   const [scrolled, setScrolled] = useState(false);
   const [activeSection, setActiveSection] = useState<string>("interface");
@@ -85,7 +87,7 @@ export function Navbar() {
                 : "border-white/20 bg-black/20 text-white/85"
             }`}
           >
-            v{LATEST_BETA_VERSION}
+            v{latest.version}
           </span>
         </a>
 

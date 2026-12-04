@@ -8,8 +8,6 @@ export const RELEASES_LATEST_URL = `${GITHUB_REPO_URL}/releases/latest`;
 export const RELEASES_ALL_URL = `${GITHUB_REPO_URL}/releases`;
 export const ACP_SPEC_URL = "https://agentclientprotocol.com";
 
-export const LATEST_BETA_VERSION = "0.1.0-beta.2";
-
 export interface AgentProviderSpec {
   readonly id: string;
   readonly name: string;

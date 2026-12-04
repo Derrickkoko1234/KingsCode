@@ -1,4 +1,5 @@
 mod app_nap;
+mod dev_data;
 mod editor;
 mod file_log;
 mod local_fs;
@@ -1294,6 +1295,15 @@ pub fn run() {
     // Register the single unified runtime BEFORE constructing Tauri so background tasks share one reactor.
     tauri::async_runtime::set(runtime_handle.clone());
 
+    // Debug builds (`pnpm tauri dev`) get their own identifier, and with it their own data
+    // directory, so in-progress migrations never touch the installed app's database.
+    let mut context = tauri::generate_context!();
+    let dev_seed_from = if cfg!(debug_assertions) {
+        Some(dev_data::apply_dev_identity(context.config_mut()))
+    } else {
+        None
+    };
+
     let base_handler = base_invoke_handler();
     let setup_runtime = runtime_handle.clone();
     let builder = tauri::Builder::default()
@@ -1368,6 +1378,9 @@ pub fn run() {
             };
             file_log::init(&data_dir.join("logs"));
             tracing::info!(version = env!("CARGO_PKG_VERSION"), "KingsCode starting");
+            if let Some(release_identifier) = dev_seed_from.as_deref() {
+                dev_data::seed_from_release(&setup_runtime, &data_dir, release_identifier);
+            }
             let data_dir_fallback = data_dir.clone();
             runtime_watchdog::spawn(setup_runtime.clone(), data_dir.clone());
 
@@ -1499,7 +1512,11 @@ pub fn run() {
                 preview::MAIN_WEBVIEW_LABEL,
                 WebviewUrl::App(PathBuf::from("index.html")),
             )
-            .title("KingsCode")
+            .title(if cfg!(debug_assertions) {
+                dev_data::window_title()
+            } else {
+                "KingsCode"
+            })
             .visible(false)
             .prevent_overflow()
             .inner_size(DEFAULT_MAIN_INNER_SIZE.0, DEFAULT_MAIN_INNER_SIZE.1)
@@ -1547,7 +1564,7 @@ pub fn run() {
             Ok(())
         });
 
-    let app = match builder.build(tauri::generate_context!()) {
+    let app = match builder.build(context) {
         Ok(app) => app,
         Err(err) => {
             eprintln!("Failed to build KingsCode desktop shell: {err}");

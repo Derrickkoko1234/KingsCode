@@ -27,3 +27,6 @@ CHECKLIST.md
 apps/web/src/components/device/models/*.glb
 patches/@cursor__sdk@1.5.0.patch
 release-out/
+
+# Cloudflare wrangler local preview cache
+.wrangler/

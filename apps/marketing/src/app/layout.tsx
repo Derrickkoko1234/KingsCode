@@ -18,6 +18,8 @@ const jetbrainsMono = JetBrains_Mono({
 });
 
 export const metadata: Metadata = {
+  metadataBase: new URL("https://kingscode.dev"),
+  alternates: { canonical: "/" },
   title: "KingsCode — The native desktop workspace for AI coding agents",
   description:
     "Run Claude Code, Codex, Antigravity, OpenCode, and any local ACP agent in isolated Git worktrees. Built with a fast Rust daemon and native Tauri v2 shell.",
@@ -33,6 +35,7 @@ export const metadata: Metadata = {
     description:
       "Local-first Rust + Tauri v2 control plane for Claude Code, Codex, Antigravity, OpenCode, and any ACP agent.",
     type: "website",
+    url: "https://kingscode.dev",
     siteName: "KingsCode",
   },
 };

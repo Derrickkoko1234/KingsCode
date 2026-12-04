@@ -743,19 +743,21 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
     --stage-art-celeste-secondary: oklch(0.827395 0.126071 211.26);
     --stage-art-violet-highlight: oklch(0.895381 0.053248 286.447);
     --stage-art-grid-line: oklch(0.966822 0.01757 239.99);
-    --stage-night-base-top: oklch(0.283792 0.117327 297.201);
-    --stage-night-base-mid: oklch(0.227147 0.086086 277.99);
-    --stage-night-base-bottom: oklch(0.200528 0.055699 261.216);
+    /* KingsCode royal banner (Beta channel): brand royal #0236d8 into
+       brand cyan #49d4ff, kept deep at the start so the white wordmark reads. */
+    --stage-night-base-top: #0a5fe0;
+    --stage-night-base-mid: #0236d8;
+    --stage-night-base-bottom: #051a6b;
     --stage-night-top: var(--stage-night-base-top);
     --stage-night-mid: var(--stage-night-base-mid);
     --stage-night-bottom: var(--stage-night-base-bottom);
-    --stage-night-highlight: oklch(0.707246 0.157418 252.091);
-    --stage-night-secondary: oklch(0.600473 0.182225 277.296);
-    --stage-night-tertiary: oklch(0.62583 0.210886 305.994);
-    --stage-night-line: oklch(0.938794 0.029114 273.103);
-    --stage-night-glow-highlight: oklch(0.553749 0.176543 271.958);
-    --stage-night-glow-secondary: oklch(0.345571 0.117466 273.568);
-    --stage-night-sparkle: oklch(0.880867 0.057747 269.011);
+    --stage-night-highlight: #49d4ff;
+    --stage-night-secondary: #2a8cff;
+    --stage-night-tertiary: #1f5cff;
+    --stage-night-line: #e6f8ff;
+    --stage-night-glow-highlight: #49d4ff;
+    --stage-night-glow-secondary: #1468f0;
+    --stage-night-sparkle: #d4f4ff;
 
     @variant dark {
       --stage-art-top: oklch(0.581473 0.149124 256.9);

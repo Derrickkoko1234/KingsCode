@@ -30,3 +30,6 @@ release-out/
 
 # Cloudflare wrangler local preview cache
 .wrangler/
+
+# Private planning note for scheduling and automation
+SCHEDULING_AND_AUTOMATION_PLAN.md

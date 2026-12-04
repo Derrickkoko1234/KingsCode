@@ -493,6 +493,11 @@ import {
 } from "./elicitationForm";
 import { answerUnsupportedRpc } from "./kingsCodeUnsupported";
 import {
+  AUTOMATION_RPC_METHODS,
+  invokeAutomationRpc,
+  type AutomationDaemonClient,
+} from "./kingsCodeAutomation";
+import {
   RollbackConfirmationRequiredError,
   consumeRollbackConfirmationOverride,
 } from "./rollbackConfirmation";
@@ -9574,12 +9579,27 @@ export function createKingsCodeRpcSessionLayer(
             ),
           );
 
+        const automationClient: AutomationDaemonClient = {
+          request: (method, params) => daemonClient.request(method, params),
+          subscribeTopic: (topic, listener) => daemonClient.subscribeTopic(topic, listener),
+          ...(typeof daemonClient.onConnectionStateChange === "function"
+            ? {
+                onConnectionStateChange: (
+                  listener: (state: "connected" | "connecting" | "disconnected") => void,
+                ) => daemonClient.onConnectionStateChange(listener),
+              }
+            : {}),
+        };
+
         const invokeRpcMethod = (method: string, payload: unknown): unknown => {
           if (KINGSCODE_PULL_REQUEST_METHODS.has(method)) {
             return Effect.tryPromise({
               try: () => pullRequests.invoke(method, payload),
               catch: (cause) => (cause instanceof Error ? cause : new Error(String(cause))),
             });
+          }
+          if (AUTOMATION_RPC_METHODS.includes(method)) {
+            return invokeAutomationRpc(automationClient, method, payload);
           }
           if (method === WS_METHODS.subscribeServerConfig) {
             return subscribeServerConfig();
@@ -11042,32 +11062,35 @@ export function createKingsCodeRpcSessionLayer(
                     }
 
                     void daemonClient
-                      .request<DaemonGitRunStackedActionResult>("git.run_stacked_action", {
-                        actionId: input.actionId,
-                        cwd: input.cwd,
-                        action: input.action,
-                        ...(input.commitMessage !== undefined
-                          ? { commitMessage: input.commitMessage }
-                          : {}),
-                        ...(input.featureBranch !== undefined
-                          ? { featureBranch: input.featureBranch }
-                          : {}),
-                        ...(input.filePaths !== undefined
-                          ? { filePaths: [...input.filePaths] }
-                          : {}),
-                        ...(textGenerator
-                          ? {
-                              textGenerationAgentId: textGenerator.agentId,
-                              ...(textGenerator.model !== null
-                                ? { textGenerationModel: textGenerator.model }
-                                : {}),
-                              ...(textGenerator.configValues.length > 0
-                                ? { textGenerationConfigValues: [...textGenerator.configValues] }
-                                : {}),
-                              commitStyle: textGenerator.style,
-                            }
-                          : {}),
-                      })
+                      .request<DaemonGitRunStackedActionResult>(
+                        "git.run_stacked_action",
+                        {
+                          actionId: input.actionId,
+                          cwd: input.cwd,
+                          action: input.action,
+                          ...(input.commitMessage !== undefined
+                            ? { commitMessage: input.commitMessage }
+                            : {}),
+                          ...(input.featureBranch !== undefined
+                            ? { featureBranch: input.featureBranch }
+                            : {}),
+                          ...(input.filePaths !== undefined
+                            ? { filePaths: [...input.filePaths] }
+                            : {}),
+                          ...(textGenerator
+                            ? {
+                                textGenerationAgentId: textGenerator.agentId,
+                                ...(textGenerator.model !== null
+                                  ? { textGenerationModel: textGenerator.model }
+                                  : {}),
+                                ...(textGenerator.configValues.length > 0
+                                  ? { textGenerationConfigValues: [...textGenerator.configValues] }
+                                  : {}),
+                                commitStyle: textGenerator.style,
+                              }
+                            : {}),
+                        },
+                      )
                       .then((res) => {
                         if (cancelled) return;
                         Queue.offerUnsafe(queue, {
@@ -11086,8 +11109,13 @@ export function createKingsCodeRpcSessionLayer(
                           actionId: input.actionId,
                           cwd: input.cwd,
                           action: input.action,
-                          phase: firstPhase ?? null,
+                          // The daemon runs every phase in one RPC and does not say which one
+                          // failed, so only a single-phase action can name it.
+                          phase: phases.length === 1 ? (firstPhase ?? null) : null,
                           message: err instanceof Error ? err.message : String(err),
+                          ...(err instanceof DaemonRpcError && err.code === "timeout"
+                            ? { reason: "timeout" as const }
+                            : {}),
                         });
                         Queue.endUnsafe(queue);
                       });

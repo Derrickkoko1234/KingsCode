@@ -1165,7 +1165,8 @@ async fn delegation_tools_expose_capabilities_and_enforce_permission_cap() {
         .await;
     assert!(!caps_err, "capabilities failed: {caps}");
     assert_eq!(
-        caps.pointer("/features/appOwnedSubagents").and_then(Value::as_bool),
+        caps.pointer("/features/appOwnedSubagents")
+            .and_then(Value::as_bool),
         Some(true)
     );
     assert_eq!(

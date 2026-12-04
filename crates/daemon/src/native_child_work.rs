@@ -243,7 +243,9 @@ fn discover_children_from_events(
                 let entry = calls.entry(call_id.clone()).or_default();
                 if is_antigravity_subagent_call(title, raw_input) {
                     entry.is_subagent = true;
-                    if let Some(role) = extract_string_field(raw_input, &["Role", "role", "TypeName", "typeName"]) {
+                    if let Some(role) =
+                        extract_string_field(raw_input, &["Role", "role", "TypeName", "typeName"])
+                    {
                         entry.role = role;
                     }
                     if let Some(prompt) = extract_string_field(raw_input, &["Prompt", "prompt"]) {
@@ -267,7 +269,8 @@ fn discover_children_from_events(
                     && entry.is_subagent
                     && entry.conversation_id.is_none()
                 {
-                    entry.conversation_id = extract_conversation_id(output.as_deref(), raw_output.as_ref());
+                    entry.conversation_id =
+                        extract_conversation_id(output.as_deref(), raw_output.as_ref());
                 }
             }
             _ => {}
@@ -574,7 +577,8 @@ fn parse_child_transcript(brain_dir: &Path, mut target: DiscoveredChild) -> Nati
         };
 
         // Populate prompt from the opening user/system message when called with explicit ids.
-        if index == 0 && target.prompt.is_empty()
+        if index == 0
+            && target.prompt.is_empty()
             && let Some(content) = parsed.content.as_deref()
         {
             let extracted = extract_prompt_from_opening_step(content);
@@ -713,7 +717,11 @@ mod tests {
             Err(err) => panic!("tempdir: {err}"),
         };
         let conv_id = "13068a30-3598-413d-9b4d-c13cca10068e";
-        let logs_dir = dir.path().join(conv_id).join(".system_generated").join("logs");
+        let logs_dir = dir
+            .path()
+            .join(conv_id)
+            .join(".system_generated")
+            .join("logs");
         if let Err(err) = fs::create_dir_all(&logs_dir) {
             panic!("mkdir: {err}");
         }
@@ -753,7 +761,10 @@ mod tests {
         assert_eq!(steps.len(), MAX_NATIVE_CHILD_STEPS);
         assert_eq!(steps.first().map(|s| s.index), Some(6));
         assert_eq!(
-            steps.first().and_then(|s| s.tool_calls.first()).map(|tc| tc.input.as_str()),
+            steps
+                .first()
+                .and_then(|s| s.tool_calls.first())
+                .map(|tc| tc.input.as_str()),
             Some("Path=/tmp/a.ts")
         );
     }

@@ -16,11 +16,6 @@ import {
   type PeerLinkName,
   type PeerLinkSummary,
   type ProviderRuntimeModeLimitsResult,
-  type ScheduledTaskListResult,
-  type ScheduledTaskListWebhookDeliveriesResult,
-  type WorkflowCounts,
-  type WorkflowRunsAbout,
-  type WorkflowRunsSnapshot,
   type WorkspaceLayoutCommandsResult,
   type WorkspaceTaskFolderResult,
 } from "@t3tools/contracts";
@@ -29,6 +24,7 @@ import * as RpcSchema from "effect/rpc/RpcSchema";
 import * as Stream from "effect/Stream";
 
 import { KINGSCODE_PULL_REQUEST_METHODS } from "./kingsCodePullRequests";
+import { AUTOMATION_RPC_METHODS } from "./kingsCodeAutomation";
 
 /** A timestamp for "never": nothing was scanned to produce these empty answers. */
 const NEVER_SCANNED_AT = "1970-01-01T00:00:00.000Z";
@@ -39,6 +35,7 @@ const NEVER_SCANNED_AT = "1970-01-01T00:00:00.000Z";
  */
 export const WIRED_RPC_METHODS: ReadonlySet<string> = new Set<string>([
   ...KINGSCODE_PULL_REQUEST_METHODS,
+  ...AUTOMATION_RPC_METHODS,
   WS_METHODS.workspaceListFolders,
   WS_METHODS.workspaceScanFolders,
   WS_METHODS.serverRunStorageCleanup,
@@ -223,19 +220,6 @@ export const EMPTY_RPC_VALUES: ReadonlyMap<string, unknown> = new Map<string, un
       revision: 0,
     } satisfies DeviceServiceState,
   ],
-
-  // Workflows and scheduled tasks
-  [
-    WS_METHODS.workflowsSubscribe,
-    { workflows: [], runs: [], questions: [] } satisfies WorkflowRunsSnapshot,
-  ],
-  [WS_METHODS.workflowsCounts, { needsYou: 0, active: 0, total: 0 } satisfies WorkflowCounts],
-  [WS_METHODS.workflowsAbout, { runs: [], questions: [] } satisfies WorkflowRunsAbout],
-  [WS_METHODS.scheduledTasksSubscribe, { tasks: [] } satisfies ScheduledTaskListResult],
-  [
-    WS_METHODS.scheduledTasksListWebhookDeliveries,
-    { deliveries: [] } satisfies ScheduledTaskListWebhookDeliveriesResult,
-  ],
 ]);
 
 /**
@@ -342,19 +326,6 @@ export const UNAVAILABLE_RPC_FEATURES: ReadonlyMap<string, string> = new Map<str
   [WS_METHODS.deviceAction, "Device support"],
 
   // Workflows, scheduled tasks and agent requests
-  [WS_METHODS.workflowsGet, "Viewing workflow runs"],
-  [WS_METHODS.workflowsAnswer, "Answering workflow questions"],
-  [WS_METHODS.workflowsResume, "Resuming workflows"],
-  [WS_METHODS.workflowsCancel, "Cancelling workflows"],
-  [WS_METHODS.workflowsGetDefinition, "Viewing workflow definitions"],
-  [WS_METHODS.workflowsSaveDefinition, "Saving workflows"],
-  [WS_METHODS.workflowsDeleteDefinition, "Deleting workflows"],
-  [WS_METHODS.scheduledTasksUpsert, "Saving scheduled tasks"],
-  [WS_METHODS.scheduledTasksSetEnabled, "Turning scheduled tasks on or off"],
-  [WS_METHODS.scheduledTasksDelete, "Deleting scheduled tasks"],
-  [WS_METHODS.scheduledTasksRunNow, "Running scheduled tasks"],
-  [WS_METHODS.scheduledTasksRotateWebhookToken, "Scheduled task webhooks"],
-  [WS_METHODS.scheduledTasksGetWebhookDelivery, "Scheduled task webhooks"],
   [WS_METHODS.agentFeedbackAnswerRequest, "Answering agent feedback requests"],
 ]);
 

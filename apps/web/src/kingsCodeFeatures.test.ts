@@ -18,6 +18,8 @@ describe("KingsCode feature gating", () => {
       "/settings/providers",
       "/settings/threads",
       "/settings/browser",
+      "/settings/scheduled-tasks",
+      "/settings/automations",
       "/settings/projects",
       "/settings/source-control",
       "/settings/worktrees",
@@ -30,10 +32,8 @@ describe("KingsCode feature gating", () => {
 
   it("keeps unsupported pages and rows out of settings search while showing worktrees", () => {
     const hiddenIds = [
-      "scheduled-tasks",
       "mobile-app",
       "guest-links",
-      "workflows-beta",
       "prompt-suggestions-beta",
       "text-generators",
       "response-streaming",
@@ -42,10 +42,8 @@ describe("KingsCode feature gating", () => {
       "snap-shot-enabled",
     ];
     const foundIds = [
-      "scheduled tasks",
       "mobile app",
       "guest",
-      "workflows",
       "suggest next prompt",
       "text generators",
       "response streaming",
@@ -57,6 +55,11 @@ describe("KingsCode feature gating", () => {
       .map((item) => item.id);
 
     expect(foundIds.filter((id) => hiddenIds.includes(id))).toEqual([]);
+    // Scheduling is on: its page and the workflows labs switch are searchable.
+    expect(searchSettings("scheduled tasks").some((item) => item.id === "scheduled-tasks")).toBe(
+      true,
+    );
+    expect(searchSettings("workflows").some((item) => item.id === "workflows-beta")).toBe(true);
     expect(searchSettings("providers").some((item) => item.id === "providers")).toBe(true);
     expect(searchSettings("workspace").some((item) => item.id === "new-threads")).toBe(true);
     expect(searchSettings("worktree").some((item) => item.id === "start-from-origin")).toBe(true);

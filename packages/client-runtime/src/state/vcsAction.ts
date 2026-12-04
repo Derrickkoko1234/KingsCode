@@ -4,6 +4,7 @@ import { type MarkedText, markedTextEnglish } from "../errors/translatable.ts";
 import {
   EnvironmentId,
   type EnvironmentId as EnvironmentIdType,
+  GitActionFailureReason,
   GitActionProgressPhase,
   type GitActionProgressEvent,
   type GitRunStackedActionInput,
@@ -117,6 +118,7 @@ export class VcsActionRemoteFailureError extends Schema.TaggedError<VcsActionRem
     environmentId: EnvironmentId,
     cwd: Schema.String,
     phase: Schema.NullOr(GitActionProgressPhase),
+    reason: Schema.NullOr(GitActionFailureReason),
     remoteMessageLength: Schema.Number,
   },
 ) {
@@ -126,14 +128,19 @@ export class VcsActionRemoteFailureError extends Schema.TaggedError<VcsActionRem
 
   get i18nMessage(): MarkedText {
     return [
-      this.phase === null
-        ? msg("Source control action ''{action}'' failed during execution.", {
-            action: this.action,
-          })
-        : msg("Source control action ''{action}'' failed during {phase}.", {
-            action: this.action,
-            phase: this.phase,
-          }),
+      this.reason === "timeout"
+        ? msg(
+            "Source control action ''{action}'' is taking longer than expected. It may still finish; refresh before trying again.",
+            { action: this.action },
+          )
+        : this.phase === null
+          ? msg("Source control action ''{action}'' failed during execution.", {
+              action: this.action,
+            })
+          : msg("Source control action ''{action}'' failed during {phase}.", {
+              action: this.action,
+              phase: this.phase,
+            }),
     ];
   }
 }
@@ -362,6 +369,7 @@ export function consumeVcsActionProgress<E, R>(
               environmentId: input.target.environmentId,
               cwd: input.target.cwd,
               phase: terminalEvent.phase,
+              reason: terminalEvent.reason ?? null,
               remoteMessageLength: terminalEvent.message.length,
             }),
           );

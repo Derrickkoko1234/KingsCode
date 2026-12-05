@@ -419,6 +419,8 @@ struct ClaudeTurn {
     last_cost_usd: Option<f64>,
     /// The reset time of a `rate_limit_event` that refused a request this turn (epoch ms).
     rate_limit_reset_at_ms: Option<i64>,
+    /// Tool calls started this turn that have no result yet, in start order.
+    open_tool_calls: Vec<String>,
 }
 
 impl ClaudeTurn {
@@ -450,6 +452,7 @@ impl ClaudeTurn {
             last_context_size: None,
             last_cost_usd: None,
             rate_limit_reset_at_ms: None,
+            open_tool_calls: Vec::new(),
         }
     }
 
@@ -1378,6 +1381,28 @@ impl ClaudeActor {
         };
         self.resolve_active_retry(&mut turn, retry_status).await;
         self.flush_open_buffers(&mut turn).await;
+        // A call with no result when its turn ends (a stop, a failure, a crash) never gets one;
+        // left open, it shows as running in the background-work bar forever. Claude Code's real
+        // background work is tracked through `background_tasks_changed`, not open calls.
+        let interrupted_status = match &end {
+            TurnEnd::Completed { .. } | TurnEnd::Interrupted { .. } => "interrupted",
+            TurnEnd::Failed { .. } | TurnEnd::UsageLimited { .. } => "failed",
+        };
+        for call_id in std::mem::take(&mut turn.open_tool_calls) {
+            self.append_event(
+                Some(&turn.turn_id),
+                DurableEvent::ToolCallFinished {
+                    thread_id: self.config.thread_id.clone(),
+                    turn_id: turn.turn_id.clone(),
+                    call_id,
+                    status: interrupted_status.to_string(),
+                    output: None,
+                    raw_output: None,
+                    images: Vec::new(),
+                },
+            )
+            .await;
+        }
         if matches!(end, TurnEnd::Completed { .. })
             && turn.interaction_mode == InteractionMode::Plan
             && !turn.produced_proposed_plan
@@ -2077,6 +2102,22 @@ impl ClaudeActor {
                 } else if subtype == Some("task_notification") {
                     if let Some(task_id) = frame.get("task_id").and_then(Value::as_str) {
                         self.background_task_calls.remove(task_id);
+                        // The notification means the task has ended. The CLI does not always
+                        // follow it with a `background_tasks_changed`, so drop the task here or
+                        // the bar keeps showing it as running forever.
+                        if self
+                            .background_tasks
+                            .iter()
+                            .any(|task| task.task_id == task_id)
+                        {
+                            let tasks = self
+                                .background_tasks
+                                .iter()
+                                .filter(|task| task.task_id != task_id)
+                                .cloned()
+                                .collect();
+                            self.set_background_tasks(tasks);
+                        }
                     }
                     if self.active_turn.is_none() {
                         self.wake_pending = true;
@@ -2695,6 +2736,9 @@ impl ClaudeActor {
                         Some(input) => input.clone(),
                         None => json!({}),
                     };
+                    if !turn.open_tool_calls.contains(&call_id) {
+                        turn.open_tool_calls.push(call_id.clone());
+                    }
                     // Large inputs are spilled to blobs by `append_durable_event`.
                     self.append_event(
                         Some(&turn.turn_id),
@@ -2753,6 +2797,9 @@ impl ClaudeActor {
                 Some(id) => id.to_string(),
                 None => continue,
             };
+            if let Some(turn) = self.active_turn.as_mut() {
+                turn.open_tool_calls.retain(|open| open != &call_id);
+            }
             let is_error = item.get("is_error").and_then(Value::as_bool) == Some(true);
             let content = item.get("content");
             let found = match content {

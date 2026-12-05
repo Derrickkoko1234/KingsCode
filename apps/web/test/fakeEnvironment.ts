@@ -717,6 +717,33 @@ export function answerRpc(method: string, handler: (input: never) => unknown): D
   };
 }
 
+/** Replaces one shell row, as a daemon thread update would for every connected client. */
+export async function emitShellThreadUpdate(
+  threadId: ThreadId,
+  changes: Partial<Pick<OrchestrationV2ThreadShell, "modelSelection">>,
+): Promise<void> {
+  if (!shellSubscriber) throw new Error("No live shell subscription");
+  const thread = threads.find((candidate) => candidate.id === threadId);
+  if (!thread) throw new Error(`No thread ${threadId}`);
+  sequence += 1;
+  const shell = shellOf(thread);
+  await Effect.runPromise(
+    Queue.offer(shellSubscriber, {
+      kind: "thread.updated",
+      sequence,
+      location: "active",
+      thread: {
+        ...shell,
+        ...changes,
+        ...(changes.modelSelection
+          ? { providerInstanceId: changes.modelSelection.instanceId }
+          : {}),
+        updatedAt: AT,
+      },
+    } as OrchestrationV2ShellStreamItem),
+  );
+}
+
 /** Delivers one domain event, such as a run or turn-item update, to the thread's subscription. */
 export async function emitThreadEvent(
   threadId: ThreadId,

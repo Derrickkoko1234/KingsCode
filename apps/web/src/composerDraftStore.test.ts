@@ -2060,6 +2060,60 @@ describe("composerDraftStore per-model sticky options", () => {
     );
   });
 
+  it("restores remembered options when a durable thread selection has none", () => {
+    const store = useComposerDraftStore.getState();
+    const remembered = modelSelection(CODEX_DRIVER, "gpt-5.5", {
+      reasoningEffort: "high",
+    });
+    store.setProviderModelOptions(threadRef, CODEX_DRIVER, remembered.options ?? [], {
+      instanceId: CODEX_INSTANCE,
+      model: remembered.model,
+      persistSticky: true,
+    });
+    store.releaseModelSelection(
+      threadRef,
+      draftFor(threadId, TEST_ENVIRONMENT_ID)!.modelSelectionByProvider[CODEX_INSTANCE]!,
+    );
+    const providers: ReadonlyArray<ServerProvider> = [
+      {
+        instanceId: CODEX_INSTANCE,
+        driver: CODEX_DRIVER,
+        enabled: true,
+        installed: true,
+        version: null,
+        status: "ready",
+        auth: { status: "authenticated" },
+        checkedAt: "2026-01-01T00:00:00.000Z",
+        models: ["gpt-5.4", "gpt-5.5"].map((slug) => ({
+          slug,
+          name: slug,
+          isCustom: false,
+          capabilities: {},
+        })),
+        slashCommands: [],
+        skills: [],
+      },
+    ];
+    const effective = (threadModel: string) =>
+      deriveEffectiveComposerModelState({
+        threadStarted: true,
+        draft: draftFor(threadId, TEST_ENVIRONMENT_ID),
+        providers,
+        selectedProvider: CODEX_DRIVER,
+        selectedInstanceId: CODEX_INSTANCE,
+        threadModelSelection: { instanceId: CODEX_INSTANCE, model: threadModel },
+        projectModelSelection: null,
+        stickyOptionsByModelByProvider:
+          useComposerDraftStore.getState().stickyOptionsByModelByProvider,
+        settings: DEFAULT_UNIFIED_SETTINGS,
+      });
+
+    // The saved thread has no options of its own, so the model's remembered pick fills in.
+    expect(effective("gpt-5.5").modelOptions?.[CODEX_INSTANCE]).toEqual(remembered.options);
+    // Remembered options are per model; another model does not inherit them.
+    expect(effective("gpt-5.4").modelOptions?.[CODEX_INSTANCE]).toBeUndefined();
+  });
+
   it("keeps the sticky model's own traits when traits change on another shown model", () => {
     const store = useComposerDraftStore.getState();
     store.setStickyModelSelection(

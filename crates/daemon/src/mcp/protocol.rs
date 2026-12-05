@@ -16,7 +16,7 @@ const INVALID_REQUEST: i64 = -32600;
 const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
 
-const SERVER_INSTRUCTIONS: &str = "KingsCode app tools. Use request_secret to ask the user for a credential instead of asking in chat, and send_to_user to show the user a message in the thread.";
+const SERVER_INSTRUCTIONS: &str = "KingsCode app tools. Use request_secret to ask the user for a credential instead of asking in chat, send_to_user to show the user a message in the thread, and report_background_task to keep work you left running (a command, a watch, a subagent) visible in the background-work bar.";
 
 fn success(id: Value, result: Value) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "result": result })

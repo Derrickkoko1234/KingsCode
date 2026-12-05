@@ -10,6 +10,10 @@ export type AgentBackgroundTask = { taskId: string,
  */
 taskType: string, description: string, 
 /**
+ * The command the task runs, when the reporting agent named one; shown in the bar's details.
+ */
+command?: string, 
+/**
  * The background subagent task that started this one, if any.
  */
 parentTaskId?: string, 

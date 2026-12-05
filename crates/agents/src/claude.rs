@@ -3527,6 +3527,7 @@ fn parse_claude_background_tasks(
                     Some(description) => description,
                     None => String::new(),
                 },
+                command: text(entry, "command"),
                 parent_task_id: text(entry, "parent_task_id"),
                 call_id: calls.get(&task_id).cloned(),
                 task_id,
@@ -3557,6 +3558,7 @@ mod tests {
                     "task_id": "bnh08klrp",
                     "run_id": "0mx6mqc9o-f519b67e",
                     "task_type": "local_bash",
+                    "command": "sleep 8",
                     "description": "Sleep 8 seconds in background"
                 },
                 {
@@ -3581,6 +3583,7 @@ mod tests {
                     task_id: "bnh08klrp".to_string(),
                     task_type: "local_bash".to_string(),
                     description: "Sleep 8 seconds in background".to_string(),
+                    command: Some("sleep 8".to_string()),
                     parent_task_id: None,
                     call_id: Some("toolu_015s".to_string()),
                 },
@@ -3588,6 +3591,7 @@ mod tests {
                     task_id: "agent-1".to_string(),
                     task_type: "local_agent".to_string(),
                     description: "Find the parser".to_string(),
+                    command: None,
                     parent_task_id: Some("agent-0".to_string()),
                     call_id: None,
                 },

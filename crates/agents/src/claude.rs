@@ -2778,6 +2778,10 @@ fn is_auth_error(message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
     [
         "authentication",
+        // "Failed to authenticate: OAuth session expired and could not be refreshed"
+        // (no "authentication" in it), which the CLI reports when its saved sign-in lapses.
+        "failed to authenticate",
+        "oauth session expired",
         "auth login",
         "not logged in",
         "/login",
@@ -3646,6 +3650,16 @@ mod tests {
             .position(|arg| arg == "--thinking-display")
             .and_then(|index| args.get(index + 1));
         assert_eq!(display.map(String::as_str), Some("summarized"));
+    }
+
+    #[test]
+    fn auth_errors_include_expired_oauth_sessions() {
+        assert!(is_auth_error(
+            "Failed to authenticate: OAuth session expired and could not be refreshed"
+        ));
+        assert!(is_auth_error("authentication_failed (HTTP 401)"));
+        assert!(is_auth_error("Not logged in · Please run /login"));
+        assert!(!is_auth_error("Claude Code turn failed (error_max_turns)"));
     }
 
     #[test]

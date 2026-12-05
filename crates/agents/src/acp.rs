@@ -36,6 +36,8 @@ use crate::network_retry::{
 use crate::probe::{
     SessionConfig, parse_available_commands, parse_config_options, parse_session_config,
 };
+#[cfg(windows)]
+use crate::process::assign_kill_on_close_job;
 #[cfg(unix)]
 use crate::process::spawn_group_watchdog;
 use crate::process::{capture_leader_start_time, escalate_and_reap, truncate_to_tail};
@@ -469,6 +471,10 @@ pub(crate) struct RunningProcess {
     /// `spawn_group_watchdog`. Never read: holding it keeps its stdin pipe open.
     #[cfg(unix)]
     _group_watchdog: Option<Child>,
+    /// Stops the agent and every process it started when dropped or when KingsCode dies; see
+    /// `assign_kill_on_close_job`. Never read: holding it keeps the job open.
+    #[cfg(windows)]
+    _job: Option<win32job::Job>,
 }
 
 impl RunningProcess {
@@ -674,6 +680,9 @@ pub(crate) async fn spawn_acp_process(
             return Err(format!("failed to spawn ACP agent '{command}': {err}"));
         }
     };
+    // Before any await: whatever the agent starts before it joins the job stays outside it.
+    #[cfg(windows)]
+    let job = assign_kill_on_close_job(&child);
 
     let leader_pid = match child.id() {
         Some(pid) => pid,
@@ -772,6 +781,8 @@ pub(crate) async fn spawn_acp_process(
         mcp_lease: None,
         #[cfg(unix)]
         _group_watchdog: spawn_group_watchdog(leader_pid),
+        #[cfg(windows)]
+        _job: job,
     })
 }
 

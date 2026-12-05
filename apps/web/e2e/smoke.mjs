@@ -311,7 +311,13 @@ async function main() {
     staticSrv = await startStaticServer(WEB_DIST_DIR);
     console.log(`[e2e] Static web server listening on ${staticSrv.origin}`);
 
+    // KingsCode decides Claude is installed by finding `claude` on PATH, so put the fake there.
+    const fakeBinDir = path.join(tempRoot, "bin");
+    fs.mkdirSync(fakeBinDir);
+    fs.symlinkSync(fakeClaudeBin, path.join(fakeBinDir, "claude"));
+
     const daemon = await spawnTestDaemon(daemonBin, {
+      PATH: `${fakeBinDir}${path.delimiter}${process.env.PATH ?? ""}`,
       KINGSCODE_TEST_DATA_DIR: dataDir,
       KINGSCODE_TEST_ORIGINS: staticSrv.origin,
       KINGSCODE_FAKE_ACP_AGENT_BIN: fakeAgentBin,

@@ -22,6 +22,12 @@ const REPORT_KEY: &str = "storage_cleanup_report";
 const MAX_REPORT_ENTRIES: usize = 200;
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 
+/// Whether `then_ms` is at least `days` days before `now_ms`. Saturating, so a huge day count
+/// from settings means "not yet" instead of overflowing.
+fn is_older_than(now_ms: i64, then_ms: i64, days: i64) -> bool {
+    now_ms.saturating_sub(then_ms) >= days.saturating_mul(DAY_MS)
+}
+
 /// One project's worktree rules (`WorktreeCleanupRules`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorktreeRules {
@@ -150,12 +156,12 @@ pub fn removal_reason(
             .organization
             .as_ref()
             .and_then(|organization| organization.settled_at_ms)
-        && now_ms - settled_at >= days * DAY_MS
+        && is_older_than(now_ms, settled_at, days)
     {
         return Some("Its thread has been settled long enough");
     }
     if let Some(days) = rules.after_days
-        && now_ms - thread.updated_at_ms >= days * DAY_MS
+        && is_older_than(now_ms, thread.updated_at_ms, days)
     {
         return Some("Its thread has been inactive long enough");
     }
@@ -461,7 +467,7 @@ pub async fn run_cleanup(state: &Arc<DaemonState>, trigger: &str) -> Value {
                 let Some(modified_ms) = modified_ms else {
                     continue;
                 };
-                if !meta.is_file() || started - modified_ms < days * DAY_MS {
+                if !meta.is_file() || !is_older_than(started, modified_ms, days) {
                     continue;
                 }
                 match std::fs::remove_file(&path) {
@@ -557,6 +563,21 @@ mod tests {
                 Some("kc/t1/ab".to_string())
             )]
         );
+    }
+
+    #[test]
+    fn retention_age_check_saturates_instead_of_overflowing() {
+        let now = 100 * DAY_MS;
+        assert!(is_older_than(now, now - 7 * DAY_MS, 7));
+        assert!(!is_older_than(now, now - 7 * DAY_MS + 1, 7));
+        assert!(is_older_than(now, now, 0));
+        // A day count whose milliseconds overflow i64 (issue #41) means "not yet".
+        let huge = i64::MAX / DAY_MS + 1;
+        assert!(!is_older_than(now, 0, huge));
+        assert!(!is_older_than(now, 0, i64::MAX));
+        // Far-off timestamps don't overflow the difference either.
+        assert!(is_older_than(i64::MAX, i64::MIN, 30));
+        assert!(!is_older_than(i64::MIN, i64::MAX, 0));
     }
 
     #[test]

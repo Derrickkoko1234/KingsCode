@@ -153,20 +153,12 @@ const TRANSIENT_NETWORK_PATTERNS: [&str; 43] = [
     "gateway timeout",
 ];
 
-const TRANSIENT_OVERLOAD_PATTERNS: [&str; 3] = ["overloaded", "api_error_529", "status: unavailable"];
+const TRANSIENT_OVERLOAD_PATTERNS: [&str; 3] =
+    ["overloaded", "api_error_529", "status: unavailable"];
 
 const STATUS_PREFIXES: [&str; 11] = [
-    "http ",
-    "http: ",
-    "status ",
-    "status: ",
-    "status=",
-    "code ",
-    "code: ",
-    "code=",
-    "error ",
-    "error: ",
-    "(",
+    "http ", "http: ", "status ", "status: ", "status=", "code ", "code: ", "code=", "error ",
+    "error: ", "(",
 ];
 
 fn contains_token_after_prefix(haystack: &str, prefix: &str, code: &str) -> bool {
@@ -422,9 +414,13 @@ mod tests {
         ));
         assert!(is_transient_network_error("fetch failed: ECONNRESET"));
         assert!(is_transient_network_error("socket hang up"));
-        assert!(is_transient_network_error("getaddrinfo ENOTFOUND api.example.com"));
+        assert!(is_transient_network_error(
+            "getaddrinfo ENOTFOUND api.example.com"
+        ));
         assert!(is_transient_network_error("Upstream error (HTTP 503)"));
-        assert!(is_transient_network_error("gRPC error code 14: unavailable"));
+        assert!(is_transient_network_error(
+            "gRPC error code 14: unavailable"
+        ));
 
         assert!(!is_transient_network_error(""));
         assert!(!is_transient_network_error("HTTP 401 Unauthorized"));
@@ -443,14 +439,14 @@ mod tests {
 
     #[test]
     fn detects_and_splits_inline_network_warnings() {
-        let standalone = "\n⚠ There was a network issue connecting to the server, please try again.\n";
+        let standalone =
+            "\n⚠ There was a network issue connecting to the server, please try again.\n";
         assert_eq!(
             detect_inline_network_error(standalone).as_deref(),
             Some("There was a network issue connecting to the server, please try again.")
         );
 
-        let with_prefix =
-            "Let me inspect that file.\n⚠ There was a network issue connecting to the server, please try again.\n";
+        let with_prefix = "Let me inspect that file.\n⚠ There was a network issue connecting to the server, please try again.\n";
         let split = split_trailing_inline_network_error(with_prefix);
         assert_eq!(
             split,
@@ -460,7 +456,10 @@ mod tests {
             ))
         );
 
-        assert_eq!(detect_inline_network_error("⚠ Beware of sharp edges!"), None);
+        assert_eq!(
+            detect_inline_network_error("⚠ Beware of sharp edges!"),
+            None
+        );
         assert_eq!(
             detect_inline_network_error("There was a network issue connecting to the server."),
             None

@@ -9,11 +9,11 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
+use kingscode_env::shell::resolved_tokio_command;
 use kingscode_protocol::{
     AcpAgentConfig, AgentUsageLimits, AgentUsageLimitsUnavailableReason, AgentUsageWindow,
     AgentUsageWindowKind,
 };
-use kingscode_env::shell::resolved_tokio_command;
 use serde_json::Value;
 use tokio::sync::watch;
 use tracing::debug;

@@ -1415,6 +1415,30 @@ async fn claude_forwards_api_retry_system_event() {
 }
 
 #[tokio::test]
+async fn claude_context_usage_reports_the_last_main_request_not_the_turn_sum() {
+    let fx = setup(None).await;
+    let mut sub = ok_or_panic(
+        fx.store.subscribe_thread(&fx.thread_id, 0).await,
+        "subscribe",
+    );
+    fx.send("trigger_multi_request_usage").await;
+    let items = collect_until(&mut sub.live_rx, is_turn_end).await;
+    let events = durable_events(&items);
+    let usage: Vec<(u64, u64)> = events
+        .iter()
+        .filter_map(|ev| match ev {
+            DurableEvent::ContextUsage { used, size, .. } => Some((*used, *size)),
+            _ => None,
+        })
+        .collect();
+    // The last main-thread request (2,000 + 41,000 + 100), not the result's turn-wide sum
+    // or the subagent's own context.
+    assert_eq!(usage, vec![(43_100, 1_000_000)]);
+
+    fx.manager.shutdown_all().await;
+}
+
+#[tokio::test]
 async fn claude_retries_transient_network_result_and_recovers() {
     let fx = setup(None).await;
     fx.manager.set_network_retry_policy(NetworkRetryPolicy {

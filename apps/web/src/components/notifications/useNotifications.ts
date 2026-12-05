@@ -134,7 +134,9 @@ export function useNotifications(): NotificationsState {
             if (url !== null) window.open(url, "_blank", "noopener,noreferrer");
             return;
           }
-          // TODO(T8): open the bot page.
+          if (!KINGSCODE_SUPPORTS.bots) return;
+          // Both a bot and one of its items open that bot's page.
+          void navigate({ to: "/bots", search: { bot: action.botId } });
         })
         .catch(() => undefined);
     },

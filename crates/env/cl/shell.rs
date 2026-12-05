@@ -538,9 +538,16 @@ pub async fn capture_login_env(
 ) -> (String, BTreeMap<String, String>) {
     let login_shell = resolve_login_shell();
     // Windows has no login shell to ask: the GUI process already carries the user's environment
-    // (and `/usr/bin/env` does not exist), so use it directly.
+    // (and `/usr/bin/env` does not exist), so use it, with what changed in the registry since
+    // launch (an agent installed or a variable removed while KingsCode runs).
     if cfg!(windows) {
         let current: BTreeMap<String, String> = env::vars().collect();
+        #[cfg(windows)]
+        let current = {
+            let mut current = current;
+            crate::windows_env::apply_registry_changes(&mut current);
+            current
+        };
         return (login_shell, sanitize_env(current, managed_bin_dir));
     }
     let pass1_env = match run_shell_capture_with_timeout(

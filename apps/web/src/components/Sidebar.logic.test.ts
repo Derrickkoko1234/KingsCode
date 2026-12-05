@@ -253,6 +253,24 @@ describe("resolveSidebarThreadStatus", () => {
     ).toBe("approval");
   });
 
+  it("shows Waiting while a finished turn's subagent is still running", () => {
+    const subagent = {
+      taskId: "task-1",
+      description: "Review diff",
+      kind: "subagent",
+    } as unknown as NonNullable<
+      Parameters<typeof resolveSidebarThreadStatus>[0]["pendingBackgroundTasks"]
+    >[number];
+    const command = { ...subagent, kind: "command" } as typeof subagent;
+    expect(resolveSidebarThreadStatus({ ...idle, pendingBackgroundTasks: [subagent] })).toBe(
+      "waiting",
+    );
+    // A dev server left running doesn't hold the thread open.
+    expect(resolveSidebarThreadStatus({ ...idle, pendingBackgroundTasks: [command] })).toBe(
+      "ready",
+    );
+  });
+
   it("shows a waiting guest message as a Request, below the agent's own requests", () => {
     expect(resolveSidebarThreadStatus({ ...idle, pendingGuestMessageCount: 1, runtime })).toBe(
       "request",

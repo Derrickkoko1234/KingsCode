@@ -1,0 +1,442 @@
+//! The `bots.*` RPCs: creating, editing and deleting bots, their home files, and their chats.
+//!
+//! A bot is a store row plus a home folder, so every mutation here keeps those two in step:
+//! creating a bot makes its folder and its first chat, and deleting one archives its chats before
+//! retiring the folder. Clients subscribe on topic `bots` and re-read the list on `BotsChanged`.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use kingscode_core::{BotPatch, NewBot};
+use kingscode_protocol::{
+    Bot, BotChatsListInput, BotChatsListResult, BotChatsNewInput, BotChatsNewResult,
+    BotCreateInput, BotDeleteInput, BotDeleteResult, BotHomeFile, BotListResult, BotMutationResult,
+    BotReadHomeInput, BotReadHomeResult, BotSetPausedInput, BotUpdateInput, BotWriteHomeInput,
+    BotWriteHomeResult, RpcError, RuntimeMode, TaskModelSelection, Thread, ThreadCreateParams,
+    WorkspaceMode,
+};
+use serde::Serialize;
+use serde_json::Value;
+use tokio::sync::mpsc;
+
+use crate::DaemonState;
+use crate::automation_hub::HubEvent;
+use crate::ws::{WsOutbound, map_core_error};
+
+/// The topic a subscribed client receives bot-list snapshots on.
+pub const TOPIC_BOTS: &str = "bots";
+
+fn parse<T: serde::de::DeserializeOwned>(params: Value) -> Result<T, RpcError> {
+    serde_json::from_value(params).map_err(|err| RpcError {
+        code: "invalid_params".to_string(),
+        message: format!("Invalid RPC params: {err}"),
+    })
+}
+
+fn serialize<T: Serialize>(value: T) -> Result<Value, RpcError> {
+    serde_json::to_value(value).map_err(|err| RpcError {
+        code: "internal_error".to_string(),
+        message: format!("Failed to serialize RPC result: {err}"),
+    })
+}
+
+fn internal_error(message: String) -> RpcError {
+    RpcError {
+        code: "internal_error".to_string(),
+        message,
+    }
+}
+
+/// The folder bot homes live in under the data directory.
+fn home_root(state: &Arc<DaemonState>) -> PathBuf {
+    crate::bot_home::bots_root(state.store.data_dir())
+}
+
+/// Whether `method` is one of this module's.
+pub fn handles(method: &str) -> bool {
+    method.starts_with("bots.")
+}
+
+/// Reads a bot, or the RPC error its missing row maps to.
+async fn get_bot(state: &Arc<DaemonState>, id: &str) -> Result<Bot, RpcError> {
+    match state.store.get_bot(id, &home_root(state)).await {
+        Ok(bot) => Ok(bot),
+        Err(err) => Err(map_core_error(err)),
+    }
+}
+
+/// Deletes a bot row that could not be finished, so no half-made bot is left behind.
+///
+/// The original error is the one the caller returns; a failed cleanup is only logged.
+async fn delete_half_made_bot(state: &Arc<DaemonState>, id: &str) {
+    if let Err(err) = state.store.delete_bot(id).await {
+        tracing::warn!(error = %err, bot_id = %id, "failed to delete a half-made bot");
+    }
+}
+
+/// Creates a bot's first chat: a thread in the scratch project whose working directory is the
+/// bot's home, tagged with the bot id and primed with the hidden preamble.
+async fn open_bot_chat(
+    state: &Arc<DaemonState>,
+    bot: &Bot,
+    title: Option<String>,
+) -> Result<Thread, RpcError> {
+    let scratch_root = crate::scratch::scratch_root(state.store.data_dir());
+    let project = match state.store.ensure_scratch_project(&scratch_root).await {
+        Ok(project) => project,
+        Err(err) => return Err(map_core_error(err)),
+    };
+    // `ensure_bot_home` never overwrites the user's edited SOUL.md, so re-running it is safe.
+    let home = match crate::bot_home::ensure_bot_home(
+        state.store.data_dir(),
+        &bot.slug,
+        &bot.name,
+        &bot.purpose,
+    )
+    .await
+    {
+        Ok(home) => home,
+        Err(err) => return Err(internal_error(err)),
+    };
+    let title = match title {
+        Some(title) => title,
+        None => bot.name.clone(),
+    };
+    let params = ThreadCreateParams {
+        id: None,
+        project_id: project.id,
+        title: Some(title),
+        provider: None,
+        provider_agent_id: Some(bot.model_selection.resolved_agent_id()),
+        model: bot.model_selection.model.clone(),
+        workspace_mode: Some(WorkspaceMode::Local),
+        runtime_mode: Some(bot.runtime_mode),
+        interaction_mode: None,
+        branch: None,
+        base_ref: None,
+        worktree_path: Some(home.to_string_lossy().into_owned()),
+        start_from_origin: None,
+        initial_message: None,
+        worktree_submodules: None,
+    };
+    let thread = match crate::ws::create_thread_internal(state, params, None).await {
+        Ok(thread) => thread,
+        Err(err) => return Err(err),
+    };
+    let soul = match crate::bot_home::read_home_file(&home, BotHomeFile::Soul).await {
+        Ok(soul) => soul,
+        Err(err) => return Err(internal_error(err)),
+    };
+    let memory = match crate::bot_home::read_home_file(&home, BotHomeFile::Memory).await {
+        Ok(memory) => memory,
+        Err(err) => return Err(internal_error(err)),
+    };
+    let preamble = crate::bot_preamble::build_preamble(bot, &soul, &memory);
+    match state
+        .store
+        .assign_thread_to_bot(&thread.id, &bot.id, Some(&preamble))
+        .await
+    {
+        Ok(thread) => Ok(thread),
+        Err(err) => Err(map_core_error(err)),
+    }
+}
+
+/// Every bot, in sidebar order.
+async fn bots_snapshot(state: &Arc<DaemonState>) -> Result<BotListResult, RpcError> {
+    let bots = match state.store.list_bots(&home_root(state)).await {
+        Ok(bots) => bots,
+        Err(err) => return Err(map_core_error(err)),
+    };
+    Ok(BotListResult { bots })
+}
+
+/// `bots.create`: stores the row, makes the home folder, and opens the bot's first chat.
+async fn create_bot(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcError> {
+    let input: BotCreateInput = match parse(params) {
+        Ok(input) => input,
+        Err(err) => return Err(err),
+    };
+    let root = home_root(state);
+    let model_selection = match input.model_selection {
+        Some(model_selection) => model_selection,
+        None => {
+            let settings = match state.store.get_settings().await {
+                Ok(settings) => settings,
+                Err(err) => return Err(map_core_error(err)),
+            };
+            TaskModelSelection {
+                agent_id: settings.default_agent_id,
+                instance_id: None,
+                model: None,
+                options: None,
+            }
+        }
+    };
+    let runtime_mode = match input.runtime_mode {
+        Some(runtime_mode) => runtime_mode,
+        None => RuntimeMode::default(),
+    };
+    let purpose = match input.purpose {
+        Some(purpose) => purpose,
+        None => String::new(),
+    };
+    let project_ids = match input.project_ids {
+        Some(project_ids) => project_ids,
+        None => Vec::new(),
+    };
+    let new_bot = NewBot {
+        name: input.name,
+        purpose,
+        avatar: input.avatar,
+        project_ids,
+        model_selection,
+        runtime_mode,
+        home_root: root.clone(),
+    };
+    let bot = match state.store.create_bot(new_bot).await {
+        Ok(bot) => bot,
+        Err(err) => return Err(map_core_error(err)),
+    };
+    if let Err(message) =
+        crate::bot_home::ensure_bot_home(state.store.data_dir(), &bot.slug, &bot.name, &bot.purpose)
+            .await
+    {
+        delete_half_made_bot(state, &bot.id).await;
+        return Err(internal_error(message));
+    }
+    let thread = match open_bot_chat(state, &bot, None).await {
+        Ok(thread) => thread,
+        Err(err) => {
+            delete_half_made_bot(state, &bot.id).await;
+            return Err(err);
+        }
+    };
+    if let Err(err) = state.store.set_bot_home_thread(&bot.id, &thread.id).await {
+        delete_half_made_bot(state, &bot.id).await;
+        return Err(map_core_error(err));
+    }
+    // Re-read so the result carries the home thread id the store just wrote.
+    let bot = match state.store.get_bot(&bot.id, &root).await {
+        Ok(bot) => bot,
+        Err(err) => return Err(map_core_error(err)),
+    };
+    state.automation_hub.publish(HubEvent::BotsChanged);
+    serialize(BotMutationResult { bot })
+}
+
+/// `bots.update`: applies the given fields and keeps the slug.
+async fn update_bot(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcError> {
+    let input: BotUpdateInput = match parse(params) {
+        Ok(input) => input,
+        Err(err) => return Err(err),
+    };
+    let patch = BotPatch {
+        name: input.name,
+        purpose: input.purpose,
+        // The UI only sends an avatar to set one, so a sent value always replaces it.
+        avatar: input.avatar.map(Some),
+        project_ids: input.project_ids,
+        model_selection: input.model_selection,
+        runtime_mode: input.runtime_mode,
+        tools: input.tools,
+        notifications: input.notifications,
+        limits: input.limits,
+        sidebar_order: input.sidebar_order.map(Some),
+    };
+    let bot = match state
+        .store
+        .update_bot(&input.id, patch, &home_root(state))
+        .await
+    {
+        Ok(bot) => bot,
+        Err(err) => return Err(map_core_error(err)),
+    };
+    state.automation_hub.publish(HubEvent::BotsChanged);
+    serialize(BotMutationResult { bot })
+}
+
+/// `bots.setPaused`: pauses or resumes a bot.
+async fn set_paused(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcError> {
+    let input: BotSetPausedInput = match parse(params) {
+        Ok(input) => input,
+        Err(err) => return Err(err),
+    };
+    let bot = match state
+        .store
+        .set_bot_paused(&input.id, input.paused, &home_root(state))
+        .await
+    {
+        Ok(bot) => bot,
+        Err(err) => return Err(map_core_error(err)),
+    };
+    state.automation_hub.publish(HubEvent::BotsChanged);
+    serialize(BotMutationResult { bot })
+}
+
+/// `bots.delete`: archives the bot's chats, deletes the row, then retires the home folder.
+async fn delete_bot(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcError> {
+    let input: BotDeleteInput = match parse(params) {
+        Ok(input) => input,
+        Err(err) => return Err(err),
+    };
+    let bot = match get_bot(state, &input.id).await {
+        Ok(bot) => bot,
+        Err(err) => return Err(err),
+    };
+    let threads = match state.store.list_bot_threads(&bot.id).await {
+        Ok(threads) => threads,
+        Err(err) => return Err(map_core_error(err)),
+    };
+    for thread in &threads {
+        // Archived chats leave the sidebar, so they never reappear as unowned "No project" chats.
+        if let Err(err) = state.store.archive_thread(&thread.id, true).await {
+            return Err(map_core_error(err));
+        }
+    }
+    if let Err(err) = state.store.delete_bot(&bot.id).await {
+        return Err(map_core_error(err));
+    }
+    if let Err(err) = crate::bot_home::retire_bot_home(state.store.data_dir(), &bot.slug).await {
+        // The bot is already gone; a folder the user can recover is better than a failed delete.
+        tracing::warn!(error = %err, bot_id = %bot.id, "failed to retire a deleted bot home");
+    }
+    state.automation_hub.publish(HubEvent::BotsChanged);
+    serialize(BotDeleteResult { id: input.id })
+}
+
+/// `bots.readHome`: reads SOUL.md or MEMORY.md.
+async fn read_home(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcError> {
+    let input: BotReadHomeInput = match parse(params) {
+        Ok(input) => input,
+        Err(err) => return Err(err),
+    };
+    let bot = match get_bot(state, &input.id).await {
+        Ok(bot) => bot,
+        Err(err) => return Err(err),
+    };
+    let content = match crate::bot_home::read_home_file(Path::new(&bot.home_path), input.file).await
+    {
+        Ok(content) => content,
+        Err(err) => return Err(internal_error(err)),
+    };
+    serialize(BotReadHomeResult {
+        file: input.file,
+        content,
+    })
+}
+
+/// `bots.writeHome`: replaces SOUL.md or MEMORY.md, and clears the first-run flag once the user
+/// has written their own SOUL.md.
+async fn write_home(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcError> {
+    let input: BotWriteHomeInput = match parse(params) {
+        Ok(input) => input,
+        Err(err) => return Err(err),
+    };
+    let bot = match get_bot(state, &input.id).await {
+        Ok(bot) => bot,
+        Err(err) => return Err(err),
+    };
+    if let Err(err) =
+        crate::bot_home::write_home_file(Path::new(&bot.home_path), input.file, &input.content)
+            .await
+    {
+        return Err(RpcError {
+            code: "invalid_params".to_string(),
+            message: err,
+        });
+    }
+    let wrote_soul = input.file == BotHomeFile::Soul && !input.content.is_empty();
+    if wrote_soul
+        && bot.first_run
+        && let Err(err) = state.store.set_bot_first_run(&bot.id, false).await
+    {
+        return Err(map_core_error(err));
+    }
+    state.automation_hub.publish(HubEvent::BotsChanged);
+    serialize(BotWriteHomeResult { file: input.file })
+}
+
+/// `bots.chats.list`: the bot's home thread and its chats.
+async fn list_chats(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcError> {
+    let input: BotChatsListInput = match parse(params) {
+        Ok(input) => input,
+        Err(err) => return Err(err),
+    };
+    let bot = match get_bot(state, &input.id).await {
+        Ok(bot) => bot,
+        Err(err) => return Err(err),
+    };
+    let threads = match state.store.list_bot_threads(&bot.id).await {
+        Ok(threads) => threads,
+        Err(err) => return Err(map_core_error(err)),
+    };
+    serialize(BotChatsListResult {
+        home_thread_id: bot.home_thread_id,
+        threads,
+    })
+}
+
+/// `bots.chats.new`: opens one more chat for the bot.
+async fn new_chat(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcError> {
+    let input: BotChatsNewInput = match parse(params) {
+        Ok(input) => input,
+        Err(err) => return Err(err),
+    };
+    let bot = match get_bot(state, &input.id).await {
+        Ok(bot) => bot,
+        Err(err) => return Err(err),
+    };
+    let thread = match open_bot_chat(state, &bot, input.title).await {
+        Ok(thread) => thread,
+        Err(err) => return Err(err),
+    };
+    state.automation_hub.publish(HubEvent::BotsChanged);
+    serialize(BotChatsNewResult { thread })
+}
+
+/// Dispatches one `bots.*` RPC. `reply_tx`/`req_seq` are for the streaming methods.
+pub(crate) async fn dispatch(
+    state: &Arc<DaemonState>,
+    method: &str,
+    params: Value,
+    reply_tx: &mpsc::WeakSender<WsOutbound>,
+    req_seq: u64,
+    subs: &crate::ws::ConnectionSubscriptions,
+) -> Result<Value, RpcError> {
+    match method {
+        "bots.subscribe" => {
+            let snapshot = match bots_snapshot(state).await {
+                Ok(snapshot) => snapshot,
+                Err(err) => return Err(err),
+            };
+            crate::automation_rpc::spawn_topic_forwarder(
+                state,
+                reply_tx,
+                subs,
+                req_seq,
+                TOPIC_BOTS,
+                |event| matches!(event, HubEvent::BotsChanged),
+                |state| async move {
+                    match bots_snapshot(&state).await {
+                        Ok(snapshot) => serde_json::to_value(snapshot).ok(),
+                        Err(_) => None,
+                    }
+                },
+            );
+            serialize(snapshot)
+        }
+        "bots.create" => create_bot(state, params).await,
+        "bots.update" => update_bot(state, params).await,
+        "bots.setPaused" => set_paused(state, params).await,
+        "bots.delete" => delete_bot(state, params).await,
+        "bots.readHome" => read_home(state, params).await,
+        "bots.writeHome" => write_home(state, params).await,
+        "bots.chats.list" => list_chats(state, params).await,
+        "bots.chats.new" => new_chat(state, params).await,
+        other => Err(RpcError {
+            code: "internal_error".to_string(),
+            message: format!("no bots handler for {other}"),
+        }),
+    }
+}

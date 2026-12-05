@@ -10,6 +10,8 @@ use kingscode_protocol::Bot;
 
 /// A run whose final message contains this marker posts nothing to the owner. Bots run on their
 /// own, so most runs have nothing worth interrupting the owner for.
+// Used by the bot notification policy (a later task).
+#[allow(dead_code)]
 pub(crate) const QUIET_MARKER: &str = "[[kingscode:quiet]]";
 
 /// How much of MEMORY.md goes into the preamble; the rest stays in the file for the bot to read.

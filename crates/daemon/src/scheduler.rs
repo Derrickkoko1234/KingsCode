@@ -18,6 +18,7 @@ use tokio::sync::broadcast::error::RecvError;
 use tracing::{info, warn};
 
 use crate::DaemonState;
+use crate::bot_preamble::BotEvent;
 
 /// How late an occurrence may still start; a run missed for longer is recorded as skipped.
 pub const DEFAULT_MISSED_RUN_GRACE_MS: i64 = 60 * 60_000;
@@ -337,6 +338,20 @@ pub async fn run_claimed_task(state: Arc<DaemonState>, claim: kingscode_core::Sc
     let record = &claim.task;
     let task = &record.task;
     publish_task_by_id(&state, &task.id).await;
+    // A bot's own schedule wakes the bot instead of prompting a project thread.
+    if let Some(bot_id) = record.bot_id.clone() {
+        let (thread_id, succeeded, error) = start_bot_task(&state, &claim, &bot_id).await;
+        finish_claimed_run(
+            &state,
+            &claim,
+            thread_id.as_deref(),
+            succeeded,
+            error.as_deref(),
+        )
+        .await;
+        publish_task_by_id(&state, &task.id).await;
+        return;
+    }
     let (thread_id, succeeded, error) = match execute_task(&state, record).await {
         Ok(started) => {
             let thread_id = match &started {
@@ -392,27 +407,14 @@ pub async fn run_claimed_task(state: Arc<DaemonState>, claim: kingscode_core::Sc
         }
         Err(message) => (None, false, Some(message)),
     };
-    if let Err(err) = state
-        .store
-        .finish_scheduled_task_run(
-            &claim.run_id,
-            &task.id,
-            thread_id.as_deref(),
-            succeeded,
-            error.as_deref(),
-        )
-        .await
-    {
-        warn!(task_id = %task.id, error = %err, "could not record a scheduled task run");
-    }
-    // A one-time task is done after its scheduled run; a "run now" leaves it pending.
-    if !claim.manual && matches!(record.schedule, ScheduledTaskSchedule::Once { .. }) {
-        let _ = state
-            .store
-            .set_scheduled_task_enabled(&task.id, false, None)
-            .await;
-    }
-    log_run(&task.id, &claim.run_id, succeeded, error.as_deref());
+    finish_claimed_run(
+        &state,
+        &claim,
+        thread_id.as_deref(),
+        succeeded,
+        error.as_deref(),
+    )
+    .await;
     match state.store.get_scheduled_task(&task.id).await {
         Ok(updated) => {
             crate::automation_hub::publish_task(&state.automation_hub, &updated.task);
@@ -428,6 +430,83 @@ pub async fn run_claimed_task(state: Arc<DaemonState>, claim: kingscode_core::Sc
                 .await;
         }
         Err(err) => warn!(task_id = %task.id, error = %err, "could not reload a scheduled task"),
+    }
+}
+
+/// Records how one claimed occurrence ended, disables a spent one-time task, and logs it. A
+/// bot's run tracks its own turn, so the scheduled run is finished as soon as it is admitted.
+async fn finish_claimed_run(
+    state: &Arc<DaemonState>,
+    claim: &kingscode_core::ScheduledTaskClaim,
+    thread_id: Option<&str>,
+    succeeded: bool,
+    error: Option<&str>,
+) {
+    let task = &claim.task.task;
+    if let Err(err) = state
+        .store
+        .finish_scheduled_task_run(&claim.run_id, &task.id, thread_id, succeeded, error)
+        .await
+    {
+        warn!(task_id = %task.id, error = %err, "could not record a scheduled task run");
+    }
+    // A one-time task is done after its scheduled run; a "run now" leaves it pending.
+    if !claim.manual && matches!(claim.task.schedule, ScheduledTaskSchedule::Once { .. }) {
+        let _ = state
+            .store
+            .set_scheduled_task_enabled(&task.id, false, None)
+            .await;
+    }
+    log_run(&task.id, &claim.run_id, succeeded, error);
+}
+
+/// Starts a bot run for one of the bot's schedule occurrences.
+async fn start_bot_task(
+    state: &Arc<DaemonState>,
+    claim: &kingscode_core::ScheduledTaskClaim,
+    bot_id: &str,
+) -> (Option<String>, bool, Option<String>) {
+    let record = &claim.task;
+    let request = crate::bot_runner::BotRunRequest {
+        bot_id: bot_id.to_string(),
+        prompt: record.prompt.clone(),
+        runs_in: record.bot_runs_in,
+        results_to: record.bot_results_to,
+        automation_id: Some(record.task.id.clone()),
+        event: Some(bot_event(claim)),
+    };
+    match crate::bot_runner::start_bot_run(state, request).await {
+        Ok(run) => (run.thread_id, true, None),
+        Err(message) => (None, false, Some(message)),
+    }
+}
+
+/// What woke the bot: the schedule that fired, when it was due, and any outside text (a
+/// webhook body) the run gets as data.
+fn bot_event(claim: &kingscode_core::ScheduledTaskClaim) -> BotEvent {
+    let record = &claim.task;
+    let (source, kind) = match &record.schedule {
+        ScheduledTaskSchedule::Interval { .. } => ("schedule", "interval"),
+        ScheduledTaskSchedule::FixedTime { .. } => ("schedule", "fixed_time"),
+        ScheduledTaskSchedule::Once { .. } => ("schedule", "once"),
+        ScheduledTaskSchedule::Webhook { .. } => ("webhook", "webhook"),
+    };
+    let mut facts = vec![
+        ("trigger".to_string(), record.task.title.clone()),
+        (
+            "scheduled_for".to_string(),
+            kingscode_core::automation::iso_from_ms(claim.scheduled_for_ms),
+        ),
+    ];
+    if let Some(path) = &claim.payload_file {
+        facts.push(("payload_file".to_string(), path.clone()));
+    }
+    BotEvent {
+        source: source.to_string(),
+        kind: kind.to_string(),
+        subject: Some(format!("trigger:{}", record.task.id)),
+        facts,
+        untrusted: claim.untrusted_input.clone(),
     }
 }
 

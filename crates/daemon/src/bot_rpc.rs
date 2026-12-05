@@ -12,8 +12,11 @@ use kingscode_protocol::{
     Bot, BotChatsListInput, BotChatsListResult, BotChatsNewInput, BotChatsNewResult,
     BotCreateInput, BotDeleteInput, BotDeleteResult, BotHomeFile, BotListResult, BotMutationResult,
     BotReadHomeInput, BotReadHomeResult, BotResultsTo, BotRunNowInput, BotRunNowResult, BotRunsIn,
-    BotRunsListInput, BotRunsListResult, BotSetPausedInput, BotUpdateInput, BotWriteHomeInput,
-    BotWriteHomeResult, RpcError, RuntimeMode, TaskModelSelection, Thread, ThreadCreateParams,
+    BotRunsListInput, BotRunsListResult, BotSchedule, BotScheduleDeleteInput,
+    BotScheduleDeleteResult, BotScheduleMutationResult, BotScheduleRunNowInput,
+    BotScheduleUpsertInput, BotSchedulesListInput, BotSchedulesListResult, BotSetPausedInput,
+    BotUpdateInput, BotWriteHomeInput, BotWriteHomeResult, InteractionMode, RpcError, RuntimeMode,
+    ScheduledTaskUpsertInput, TaskModelSelection, TaskThreadMode, Thread, ThreadCreateParams,
     WorkspaceMode,
 };
 use serde::Serialize;
@@ -420,6 +423,174 @@ async fn list_runs(state: &Arc<DaemonState>, params: Value) -> Result<Value, Rpc
     serialize(BotRunsListResult { runs })
 }
 
+/// One saved task as the bot's schedule shape.
+fn schedule_from_record(record: kingscode_core::ScheduledTaskRecord) -> BotSchedule {
+    let runs_in = record.bot_runs_in;
+    let results_to = record.bot_results_to;
+    BotSchedule {
+        task: record.task,
+        runs_in,
+        results_to,
+    }
+}
+
+/// `bots.schedules.list`: the bot's own time, reminder and webhook triggers.
+async fn list_schedules(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcError> {
+    let input: BotSchedulesListInput = match parse(params) {
+        Ok(input) => input,
+        Err(err) => return Err(err),
+    };
+    let bot = match get_bot(state, &input.id).await {
+        Ok(bot) => bot,
+        Err(err) => return Err(err),
+    };
+    let records = match state.store.list_bot_scheduled_tasks(&bot.id).await {
+        Ok(records) => records,
+        Err(err) => return Err(map_core_error(err)),
+    };
+    serialize(BotSchedulesListResult {
+        schedules: records.into_iter().map(schedule_from_record).collect(),
+    })
+}
+
+/// `bots.schedules.upsert`: saves a scheduled task in the bot's scratch project and binds it to
+/// the bot, so firing it wakes the bot instead of prompting a thread.
+async fn upsert_schedule(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcError> {
+    let input: BotScheduleUpsertInput = match parse(params) {
+        Ok(input) => input,
+        Err(err) => return Err(err),
+    };
+    let bot = match get_bot(state, &input.bot_id).await {
+        Ok(bot) => bot,
+        Err(err) => return Err(err),
+    };
+    // An edit may only change one of this bot's own schedules.
+    if let Some(id) = input.id.as_deref() {
+        let existing = match state.store.get_scheduled_task(id).await {
+            Ok(record) => record,
+            Err(err) => return Err(map_core_error(err)),
+        };
+        match existing.bot_id.as_deref() {
+            Some(owner) if owner == bot.id.as_str() => {}
+            _ => {
+                return Err(RpcError {
+                    code: "invalid_params".to_string(),
+                    message: "That schedule does not belong to this bot.".to_string(),
+                });
+            }
+        }
+    }
+    let runs_in = match input.runs_in {
+        Some(runs_in) => runs_in,
+        None => BotRunsIn::default(),
+    };
+    let results_to = match input.results_to {
+        Some(results_to) => results_to,
+        None => BotResultsTo::default(),
+    };
+    let scratch_root = crate::scratch::scratch_root(state.store.data_dir());
+    let project = match state.store.ensure_scratch_project(&scratch_root).await {
+        Ok(project) => project,
+        Err(err) => return Err(map_core_error(err)),
+    };
+    let upsert = ScheduledTaskUpsertInput {
+        id: input.id.clone(),
+        require_existing: input.id.as_ref().map(|_| true),
+        title: input.title,
+        prompt: input.prompt,
+        enabled: input.enabled,
+        schedule: input.schedule,
+        project_id: project.id,
+        thread_id: None,
+        unbind_thread: None,
+        thread_mode: Some(TaskThreadMode::NewThread),
+        workspace_strategy: None,
+        model_selection: bot.model_selection.clone(),
+        runtime_mode: bot.runtime_mode,
+        interaction_mode: InteractionMode::Default,
+        created_by: Some("user".to_string()),
+        creation_source: Some("bot".to_string()),
+    };
+    let task = match crate::automation_rpc::save_scheduled_task(state, upsert).await {
+        Ok(task) => task,
+        Err(err) => return Err(err),
+    };
+    if let Err(err) = state
+        .store
+        .set_scheduled_task_bot(&task.id, &bot.id, runs_in, results_to)
+        .await
+    {
+        return Err(map_core_error(err));
+    }
+    // The save's result is re-read so it carries the bot binding just written.
+    let record = match state.store.get_scheduled_task(&task.id).await {
+        Ok(record) => record,
+        Err(err) => return Err(map_core_error(err)),
+    };
+    crate::automation_hub::publish_task(&state.automation_hub, &record.task);
+    state.automation_hub.publish(HubEvent::BotsChanged);
+    serialize(BotScheduleMutationResult {
+        schedule: schedule_from_record(record),
+    })
+}
+
+/// `bots.schedules.delete`: removes one of the bot's own schedules.
+async fn delete_schedule(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcError> {
+    let input: BotScheduleDeleteInput = match parse(params) {
+        Ok(input) => input,
+        Err(err) => return Err(err),
+    };
+    let record = match state.store.get_scheduled_task(&input.id).await {
+        Ok(record) => record,
+        Err(err) => return Err(map_core_error(err)),
+    };
+    if record.bot_id.is_none() {
+        return Err(RpcError {
+            code: "invalid_params".to_string(),
+            message: "That task is not a bot schedule.".to_string(),
+        });
+    }
+    match state.store.delete_scheduled_task(&input.id).await {
+        Ok(()) => {
+            state
+                .automation_hub
+                .publish(HubEvent::ScheduledTaskRemoved(input.id.clone()));
+            state.automation_hub.publish(HubEvent::BotsChanged);
+            serialize(BotScheduleDeleteResult { id: input.id })
+        }
+        Err(err) => Err(map_core_error(err)),
+    }
+}
+
+/// `bots.schedules.runNow`: wakes the bot for one of its schedules at once, leaving the
+/// schedule itself alone.
+async fn run_schedule_now(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcError> {
+    let input: BotScheduleRunNowInput = match parse(params) {
+        Ok(input) => input,
+        Err(err) => return Err(err),
+    };
+    let record = match state.store.get_scheduled_task(&input.id).await {
+        Ok(record) => record,
+        Err(err) => return Err(map_core_error(err)),
+    };
+    if record.bot_id.is_none() {
+        return Err(RpcError {
+            code: "invalid_params".to_string(),
+            message: "That task is not a bot schedule.".to_string(),
+        });
+    }
+    match crate::automation_rpc::run_task_now(state, &input.id).await {
+        Ok(task) => serialize(BotScheduleMutationResult {
+            schedule: BotSchedule {
+                task,
+                runs_in: record.bot_runs_in,
+                results_to: record.bot_results_to,
+            },
+        }),
+        Err(err) => Err(err),
+    }
+}
+
 /// `bots.runNow`: starts a manual run in a fresh chat, with the caller's prompt or the default.
 async fn run_now(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcError> {
     let input: BotRunNowInput = match parse(params) {
@@ -493,6 +664,10 @@ pub(crate) async fn dispatch(
         "bots.writeHome" => write_home(state, params).await,
         "bots.chats.list" => list_chats(state, params).await,
         "bots.chats.new" => new_chat(state, params).await,
+        "bots.schedules.list" => list_schedules(state, params).await,
+        "bots.schedules.upsert" => upsert_schedule(state, params).await,
+        "bots.schedules.delete" => delete_schedule(state, params).await,
+        "bots.schedules.runNow" => run_schedule_now(state, params).await,
         "bots.runs.list" => list_runs(state, params).await,
         "bots.runNow" => run_now(state, params).await,
         other => Err(RpcError {

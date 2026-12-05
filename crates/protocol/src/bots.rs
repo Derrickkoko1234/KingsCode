@@ -8,7 +8,7 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use crate::automation::TaskModelSelection;
+use crate::automation::{ScheduledTask, ScheduledTaskUpsertSchedule, TaskModelSelection};
 use crate::domain::{RuntimeMode, Thread};
 
 // ---------------------------------------------------------------------------------------------
@@ -458,6 +458,87 @@ pub struct BotRunNowInput {
 #[ts(export)]
 pub struct BotRunNowResult {
     pub run: BotRun,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Bot schedules
+// ---------------------------------------------------------------------------------------------
+
+/// One of a bot's time, reminder or webhook triggers: a scheduled task that wakes the bot
+/// instead of prompting a project thread, with where its work goes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BotSchedule {
+    pub task: ScheduledTask,
+    pub runs_in: BotRunsIn,
+    pub results_to: BotResultsTo,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BotSchedulesListInput {
+    pub id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BotSchedulesListResult {
+    /// The bot's schedules, newest first.
+    pub schedules: Vec<BotSchedule>,
+}
+
+/// `bots.schedules.upsert`: omitted `id` creates a schedule, otherwise it edits the bot's own.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BotScheduleUpsertInput {
+    pub bot_id: String,
+    #[serde(default)]
+    #[ts(optional)]
+    pub id: Option<String>,
+    pub title: String,
+    pub prompt: String,
+    pub enabled: bool,
+    pub schedule: ScheduledTaskUpsertSchedule,
+    #[serde(default)]
+    #[ts(optional)]
+    pub runs_in: Option<BotRunsIn>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub results_to: Option<BotResultsTo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BotScheduleMutationResult {
+    pub schedule: BotSchedule,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BotScheduleDeleteInput {
+    /// The scheduled task id.
+    pub id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BotScheduleDeleteResult {
+    pub id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BotScheduleRunNowInput {
+    /// The scheduled task id.
+    pub id: String,
 }
 
 // ---------------------------------------------------------------------------------------------

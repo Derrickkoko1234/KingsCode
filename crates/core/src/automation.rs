@@ -6,10 +6,10 @@
 
 use kingscode_protocol::{
     Automation, AutomationAction, AutomationCondition, AutomationRun, AutomationRunStatus,
-    AutomationTrigger, ScheduledTask, ScheduledTaskRunStatus, ScheduledTaskSchedule,
-    ScheduledTaskWebhookEndpoint, TaskModelSelection, TaskThreadMode, WorkflowDefinitionState,
-    WorkflowQuestion, WorkflowRun, WorkflowRunReference, WorkflowRunStatus, WorkflowStep,
-    WorkflowSummary,
+    AutomationTrigger, BotResultsTo, BotRunsIn, ScheduledTask, ScheduledTaskRunStatus,
+    ScheduledTaskSchedule, ScheduledTaskWebhookEndpoint, TaskModelSelection, TaskThreadMode,
+    WorkflowDefinitionState, WorkflowQuestion, WorkflowRun, WorkflowRunReference,
+    WorkflowRunStatus, WorkflowStep, WorkflowSummary,
 };
 use serde_json::Value;
 use sqlx::sqlite::SqliteRow;
@@ -56,6 +56,21 @@ fn thread_mode_str(mode: TaskThreadMode) -> &'static str {
         TaskThreadMode::NewThread => "new_thread",
         TaskThreadMode::Continue => "continue",
         TaskThreadMode::FreshSession => "fresh_session",
+    }
+}
+
+fn parse_bot_runs_in(raw: Option<&str>) -> BotRunsIn {
+    match raw {
+        Some("home_chat") => BotRunsIn::HomeChat,
+        _ => BotRunsIn::NewChat,
+    }
+}
+
+fn parse_bot_results_to(raw: Option<&str>) -> BotResultsTo {
+    match raw {
+        Some("notification") => BotResultsTo::Notification,
+        Some("none") => BotResultsTo::None,
+        _ => BotResultsTo::Chat,
     }
 }
 
@@ -151,13 +166,18 @@ pub struct ScheduledTaskRecord {
     pub webhook_token_hash: Option<String>,
     pub webhook_path: Option<String>,
     pub webhook_secret: Option<String>,
+    /// The bot this task wakes; `None` for an ordinary task that prompts a thread.
+    pub bot_id: Option<String>,
+    pub bot_runs_in: BotRunsIn,
+    pub bot_results_to: BotResultsTo,
 }
 
 const TASK_COLUMNS: &str = "id, project_id, title, prompt, enabled, schedule_kind, schedule_json, \
     thread_id, thread_mode, model_selection_json, runtime_mode, interaction_mode, created_by, \
     creation_source, next_run_at_ms, last_run_at_ms, last_run_status, last_run_error, run_count, \
     webhook_token_hash, webhook_path, webhook_secret, signature_header, signature_prefix, \
-    signature_encoding, workspace_strategy_json, created_at_ms, updated_at_ms";
+    signature_encoding, workspace_strategy_json, created_at_ms, updated_at_ms, bot_id, \
+    bot_runs_in, bot_results_to";
 
 fn row_to_task(row: &SqliteRow) -> Result<ScheduledTaskRecord, CoreError> {
     let schedule: ScheduledTaskSchedule = match decode_row(row, "schedule_json", "schedule") {
@@ -305,6 +325,18 @@ fn row_to_task(row: &SqliteRow) -> Result<ScheduledTaskRecord, CoreError> {
         Ok(value) => value,
         Err(err) => return Err(err),
     };
+    let bot_id = match row_opt_str(row, "bot_id") {
+        Ok(value) => value,
+        Err(err) => return Err(err),
+    };
+    let bot_runs_in_raw = match row_opt_str(row, "bot_runs_in") {
+        Ok(value) => value,
+        Err(err) => return Err(err),
+    };
+    let bot_results_to_raw = match row_opt_str(row, "bot_results_to") {
+        Ok(value) => value,
+        Err(err) => return Err(err),
+    };
     Ok(ScheduledTaskRecord {
         task,
         prompt,
@@ -318,6 +350,9 @@ fn row_to_task(row: &SqliteRow) -> Result<ScheduledTaskRecord, CoreError> {
         webhook_token_hash,
         webhook_path,
         webhook_secret,
+        bot_id,
+        bot_runs_in: parse_bot_runs_in(bot_runs_in_raw.as_deref()),
+        bot_results_to: parse_bot_results_to(bot_results_to_raw.as_deref()),
     })
 }
 
@@ -329,6 +364,12 @@ pub struct ScheduledTaskClaim {
     pub scheduled_for_ms: i64,
     /// A user's "run now": an extra run that leaves the schedule (and a one-time task) alone.
     pub manual: bool,
+    /// Text from outside, such as a webhook body, that a bot run receives fenced as data;
+    /// `None` for ordinary tasks.
+    pub untrusted_input: Option<String>,
+    /// Where the outside text's full body was saved in the bot's home, when it was;
+    /// `None` for ordinary tasks.
+    pub payload_file: Option<String>,
 }
 
 /// A saved automation row.
@@ -684,6 +725,25 @@ impl CoreStore {
         rows.iter().map(row_to_task).collect()
     }
 
+    /// The bot's own scheduled tasks, newest first; they stay out of the normal task list.
+    pub async fn list_bot_scheduled_tasks(
+        &self,
+        bot_id: &str,
+    ) -> Result<Vec<ScheduledTaskRecord>, CoreError> {
+        let rows = match sqlx::query(&format!(
+            "SELECT {TASK_COLUMNS} FROM scheduled_tasks WHERE bot_id = ? \
+             ORDER BY created_at_ms DESC"
+        ))
+        .bind(bot_id)
+        .fetch_all(self.db().reader())
+        .await
+        {
+            Ok(rows) => rows,
+            Err(err) => return Err(db_err("list_bot_scheduled_tasks", err)),
+        };
+        rows.iter().map(row_to_task).collect()
+    }
+
     pub async fn get_scheduled_task(&self, id: &str) -> Result<ScheduledTaskRecord, CoreError> {
         let row = match sqlx::query(&format!(
             "SELECT {TASK_COLUMNS} FROM scheduled_tasks WHERE id = ?"
@@ -862,6 +922,44 @@ impl CoreStore {
         self.get_scheduled_task(id).await
     }
 
+    /// Makes the task one of `bot_id`'s schedules. `upsert_scheduled_task` never touches these
+    /// columns, so a later save keeps the binding.
+    pub async fn set_scheduled_task_bot(
+        &self,
+        task_id: &str,
+        bot_id: &str,
+        runs_in: BotRunsIn,
+        results_to: BotResultsTo,
+    ) -> Result<(), CoreError> {
+        let runs_in = match runs_in {
+            BotRunsIn::NewChat => "new_chat",
+            BotRunsIn::HomeChat => "home_chat",
+        };
+        let results_to = match results_to {
+            BotResultsTo::Chat => "chat",
+            BotResultsTo::Notification => "notification",
+            BotResultsTo::None => "none",
+        };
+        match sqlx::query(
+            "UPDATE scheduled_tasks SET bot_id = ?, bot_runs_in = ?, bot_results_to = ?, \
+             updated_at_ms = ? WHERE id = ?",
+        )
+        .bind(bot_id)
+        .bind(runs_in)
+        .bind(results_to)
+        .bind(now_epoch_ms())
+        .bind(task_id)
+        .execute(self.db().writer())
+        .await
+        {
+            Ok(done) if done.rows_affected() == 0 => {
+                Err(CoreError::NotFound(format!("scheduled task '{task_id}'")))
+            }
+            Ok(_) => Ok(()),
+            Err(err) => Err(db_err("set_scheduled_task_bot", err)),
+        }
+    }
+
     pub async fn delete_scheduled_task(&self, id: &str) -> Result<(), CoreError> {
         match sqlx::query("DELETE FROM scheduled_tasks WHERE id = ?")
             .bind(id)
@@ -994,6 +1092,8 @@ impl CoreStore {
             task,
             scheduled_for_ms,
             manual: false,
+            untrusted_input: None,
+            payload_file: None,
         }))
     }
 
@@ -1061,6 +1161,8 @@ impl CoreStore {
             task,
             scheduled_for_ms: now_ms,
             manual: true,
+            untrusted_input: None,
+            payload_file: None,
         }))
     }
 

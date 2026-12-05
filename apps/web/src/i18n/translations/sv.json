@@ -187,6 +187,7 @@
   "62ae4688ece05590": "Lagras säkert, visas aldrig för agenten",
   "81f613bb68d85bb7": "Hålls utanför chatten, i en privat fil som den här agentens kommandon kan läsa i 24 timmar",
   "07b56c0c12bd2de1": "Hålls utanför chatten, i privata filer som den här agentens kommandon kan läsa i 24 timmar",
+  "edfc8c097086be4a": "Kept out of chat and this thread's history; sent only to the agent that asked",
   "8c2d901183b4e219": "Klistra in hemligheten",
   "610aea624f895a78": "Sparad säkert och hålls privat",
   "329b7854b7e0546e": "Använd en 1Password-referens som {example}.",

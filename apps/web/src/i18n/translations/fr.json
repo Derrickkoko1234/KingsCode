@@ -187,6 +187,7 @@
   "62ae4688ece05590": "Stocké de façon sécurisée, jamais montré à l’agent",
   "81f613bb68d85bb7": "Hors de la discussion, dans un fichier privé que les commandes de cet agent peuvent lire pendant 24 heures",
   "07b56c0c12bd2de1": "Hors de la discussion, dans des fichiers privés que les commandes de cet agent peuvent lire pendant 24 heures",
+  "edfc8c097086be4a": "Kept out of chat and this thread's history; sent only to the agent that asked",
   "8c2d901183b4e219": "Collez le secret",
   "610aea624f895a78": "Enregistré de façon sécurisée et gardé privé",
   "329b7854b7e0546e": "Utilisez une référence 1Password comme {example}.",

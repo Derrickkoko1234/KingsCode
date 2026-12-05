@@ -24,6 +24,7 @@ use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{MethodRouter, post};
+use kingscode_agents::acp::SecretReplyError;
 use kingscode_agents::{McpGrant, McpGrantFuture, McpSessionProvider};
 use kingscode_core::CoreStore;
 use kingscode_protocol::{EphemeralDelta, RpcError, ThreadStatus};
@@ -259,12 +260,40 @@ pub async fn respond_secret_rpc(
             ));
         }
     };
-    let answer = match parsed.action {
+    let values = match parsed.action {
         SecretAction::Save => match parsed.values {
-            Some(values) => SecretAnswer::Save(values),
+            Some(values) => Some(values),
             None => return Err(rpc_error("invalid_params", "Saving needs `values`")),
         },
-        SecretAction::Decline => SecretAnswer::Decline,
+        SecretAction::Decline => None,
+    };
+    // A card from KingsCode's own `request_secret` tool, else one an agent session asked for
+    // itself (Codex's secret questions), whose values go straight to that session.
+    if !state
+        .mcp
+        .secrets
+        .is_pending(&parsed.thread_id, &parsed.request_id)
+    {
+        return match state
+            .agent_manager
+            .respond_secret(&parsed.thread_id, &parsed.request_id, values)
+            .await
+        {
+            Ok(()) => Ok(json!({ "accepted": true })),
+            Err(SecretReplyError::NotFound) => Err(rpc_error(
+                "not_found",
+                "This secret request no longer exists or was already answered.",
+            )),
+            Err(SecretReplyError::AgentStopped) => Err(rpc_error(
+                "agent_stopped",
+                "The agent that asked has stopped, so this secret can't be used.",
+            )),
+            Err(SecretReplyError::Invalid(message)) => Err(rpc_error("invalid_params", &message)),
+        };
+    }
+    let answer = match values {
+        Some(values) => SecretAnswer::Save(values),
+        None => SecretAnswer::Decline,
     };
     match state
         .mcp

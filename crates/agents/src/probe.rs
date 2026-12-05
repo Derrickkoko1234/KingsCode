@@ -743,16 +743,17 @@ pub(crate) async fn wait_for_cancel(mut cancel: watch::Receiver<bool>) {
     }
 }
 
-/// Codex writes the account limits it last saw into its rollouts, so `codex-acp` probes read
-/// the newest report from disk. Antigravity's are asked for alongside the probe.
-async fn codex_usage_limits(
+/// Codex writes the account limits it last saw into its rollouts, so Codex probes (through
+/// `codex-acp` or the Codex CLI itself) read the newest report from disk. Antigravity's are
+/// asked for alongside the probe.
+pub(crate) async fn codex_usage_limits(
     agent: &AcpAgentConfig,
     env: &BTreeMap<String, String>,
 ) -> Option<AgentUsageLimits> {
     let command_name = Path::new(&agent.command)
         .file_stem()
         .and_then(|name| name.to_str());
-    if command_name != Some("codex-acp") {
+    if !matches!(command_name, Some("codex-acp") | Some("codex")) {
         return None;
     }
     let sessions_dir = codex_sessions_dir(env);
@@ -967,11 +968,7 @@ async fn run_prompt_steps(
 
     if !config_values.is_empty() {
         for requested in config_values {
-            let Some(option) = config
-                .options
-                .iter()
-                .find(|option| option.id == requested.config_id)
-            else {
+            let Some(option) = config_option_for(&config.options, &requested.config_id) else {
                 continue;
             };
             if option.category.as_deref() == Some("model")
@@ -1008,6 +1005,36 @@ async fn run_prompt_steps(
         return Err("the agent refused the request".to_string());
     }
     Ok(std::mem::take(&mut session.agent_text))
+}
+
+/// Names a reasoning effort setting goes by across providers (Codex's `reasoningEffort` setting
+/// is `reasoning_effort` in codex-acp, `effort` in Claude Code).
+const EFFORT_CONFIG_IDS: [&str; 3] = ["effort", "reasoningEffort", "reasoning_effort"];
+
+/// Whether a requested config id names the reasoning effort.
+pub(crate) fn is_effort_config_id(config_id: &str) -> bool {
+    EFFORT_CONFIG_IDS.contains(&config_id)
+}
+
+/// The agent's option a requested config id sets: the option with that id, else, for an effort
+/// id, the agent's own reasoning option (`thought_level`) whatever it is called. Without this a
+/// saved effort under another provider's name is skipped and the agent runs at its default.
+fn config_option_for<'a>(
+    options: &'a [AgentConfigOption],
+    config_id: &str,
+) -> Option<&'a AgentConfigOption> {
+    options
+        .iter()
+        .find(|option| option.id == config_id)
+        .or_else(|| {
+            if !is_effort_config_id(config_id) {
+                return None;
+            }
+            options.iter().find(|option| {
+                option.category.as_deref() == Some("thought_level")
+                    || is_effort_config_id(&option.id)
+            })
+        })
 }
 
 /// Runs one prompt in a fresh session of `agent` and returns its reply text. Stops early,
@@ -1148,7 +1175,8 @@ impl ProbeCache {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_auth_methods;
+    use super::{config_option_for, parse_auth_methods};
+    use kingscode_protocol::AgentConfigOption;
     use kingscode_protocol::{AcpAgentConfig, AgentAuthMethodKind};
     use serde_json::json;
 
@@ -1163,6 +1191,40 @@ mod tests {
             provider: kingscode_protocol::ProviderKind::Acp,
             env: Vec::new(),
         }
+    }
+
+    fn option(id: &str, category: &str) -> AgentConfigOption {
+        AgentConfigOption {
+            id: id.to_string(),
+            name: id.to_string(),
+            description: None,
+            category: Some(category.to_string()),
+            current_value: None,
+            choices: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn effort_ids_reach_the_agents_reasoning_option() {
+        // codex-acp's options; the text generation setting saves Codex effort as `reasoningEffort`.
+        let options = vec![
+            option("model", "model"),
+            option("reasoning_effort", "thought_level"),
+            option("mode", "mode"),
+        ];
+        let id = |config_id: &str| {
+            config_option_for(&options, config_id).map(|option| option.id.as_str())
+        };
+        assert_eq!(id("reasoningEffort"), Some("reasoning_effort"));
+        assert_eq!(id("effort"), Some("reasoning_effort"));
+        assert_eq!(id("reasoning_effort"), Some("reasoning_effort"));
+        assert_eq!(id("mode"), Some("mode"));
+        // Only effort ids fall back to the reasoning option.
+        assert_eq!(id("speed"), None);
+        assert_eq!(
+            config_option_for(&[option("mode", "mode")], "reasoningEffort"),
+            None
+        );
     }
 
     #[test]

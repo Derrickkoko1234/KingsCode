@@ -387,6 +387,14 @@ impl AgentManager {
         }
     }
 
+    /// Each Claude model's launch effort from the agent's cached probe; empty before a probe.
+    fn claude_default_efforts(&self, agent_id: &str) -> BTreeMap<String, Option<String>> {
+        match self.probe_cache.get(agent_id) {
+            Some(probe) => crate::claude::claude_default_efforts(&probe),
+            None => BTreeMap::new(),
+        }
+    }
+
     /// The environment for `agent`'s processes: the resolved login-shell environment with
     /// the agent's configured variables on top.
     fn agent_env(&self, agent: &AcpAgentConfig) -> BTreeMap<String, String> {
@@ -437,6 +445,16 @@ impl AgentManager {
         let probe = match agent.provider {
             ProviderKind::ClaudeCode => {
                 probe_claude_until_cancelled(&agent, &env, &self.store, &scratch.0, cancel).await
+            }
+            ProviderKind::Acp if crate::codex::is_codex_cli_command(&agent.command) => {
+                crate::codex::probe_codex_until_cancelled(
+                    &agent,
+                    &env,
+                    &self.store,
+                    &scratch.0,
+                    cancel,
+                )
+                .await
             }
             ProviderKind::Acp => {
                 probe_until_cancelled(&agent, &env, &self.store, &scratch.0, cancel).await
@@ -589,12 +607,42 @@ impl AgentManager {
         let cancel = self.cancel_short_sessions.subscribe();
         let reply = match agent.provider {
             ProviderKind::ClaudeCode => {
-                let effort = config_values
+                let picked = config_values
                     .iter()
-                    .find(|value| value.config_id == "effort")
+                    .find(|value| crate::probe::is_effort_config_id(&value.config_id))
                     .map(|value| value.value.as_str());
+                let effort = crate::claude::launch_effort(
+                    model,
+                    picked,
+                    &self.claude_default_efforts(&agent.id),
+                );
                 match run_claude_json_until_cancelled(
-                    &agent, &env, cwd, model, effort, prompt, schema, cancel,
+                    &agent,
+                    &env,
+                    cwd,
+                    model,
+                    effort.as_deref(),
+                    prompt,
+                    schema,
+                    cancel,
+                )
+                .await
+                {
+                    Ok(value) => Ok(TextGenerationReply::Json(value)),
+                    Err(err) => Err(err),
+                }
+            }
+            ProviderKind::Acp if crate::codex::is_codex_cli_command(&agent.command) => {
+                match crate::codex::run_codex_json_until_cancelled(
+                    &agent,
+                    &env,
+                    &self.store,
+                    cwd,
+                    model,
+                    config_values,
+                    prompt,
+                    schema,
+                    cancel,
                 )
                 .await
                 {
@@ -754,6 +802,9 @@ impl AgentManager {
             let outcome = match agent.provider {
                 ProviderKind::ClaudeCode => {
                     logout_claude_until_cancelled(&agent, &env, &scratch.0, cancel).await
+                }
+                ProviderKind::Acp if crate::codex::is_codex_cli_command(&agent.command) => {
+                    crate::codex::logout_codex(&agent, &env, &scratch.0).await
                 }
                 ProviderKind::Acp => {
                     logout_until_cancelled(&agent, &env, &self.store, &scratch.0, cancel).await
@@ -1258,6 +1309,7 @@ impl AgentManager {
                             provider_agent_id: thread.provider_agent_id,
                             existing_session_id: thread.provider_session_id,
                             fork_session,
+                            default_efforts: self.claude_default_efforts(&agent.id),
                             model: thread.model,
                             effort: None,
                             cwd,
@@ -1282,6 +1334,34 @@ impl AgentManager {
                         checkpoint_hook,
                         self.session_mcp_provider(ProviderKind::ClaudeCode),
                     );
+                SessionHandle {
+                    tx,
+                    supports_mid_turn_input: true,
+                }
+            } else if crate::codex::is_codex_cli_command(&agent.command) {
+                let tx = crate::codex::spawn_codex_session_actor(
+                    crate::codex::CodexLaunchConfig {
+                        thread_id: thread_id.to_string(),
+                        provider_agent_id: thread.provider_agent_id,
+                        existing_session_id: thread.provider_session_id,
+                        cwd,
+                        command: agent.command,
+                        args: agent.args,
+                        env,
+                        // A project's tracked folders are writable like its own folder.
+                        extra_roots: project
+                            .tracked_folders
+                            .iter()
+                            .map(|folder| PathBuf::from(&folder.path))
+                            .collect(),
+                    },
+                    self.store.clone(),
+                    Arc::clone(&self.active_turns),
+                    self.active_turns_hook.clone(),
+                    Some(turn_ended_hook),
+                    checkpoint_hook,
+                    self.session_mcp_provider(ProviderKind::Acp),
+                );
                 SessionHandle {
                     tx,
                     supports_mid_turn_input: true,
@@ -2107,6 +2187,37 @@ impl AgentManager {
         }
 
         Ok(resolution)
+    }
+
+    /// The user's answer to a secret card a live agent session asked for (Codex's secret
+    /// questions). The values go straight to the session; nothing is stored. `None` declines.
+    ///
+    /// # Errors
+    /// [`SecretReplyError::NotFound`] when no session of `thread_id` has that card open,
+    /// `AgentStopped` when it went away, `Invalid` when the values do not fit the card.
+    pub async fn respond_secret(
+        &self,
+        thread_id: &str,
+        request_id: &str,
+        values: Option<HashMap<String, String>>,
+    ) -> Result<(), crate::acp::SecretReplyError> {
+        let handle_opt = self.sessions.lock().get(thread_id).cloned();
+        let Some(handle) = handle_opt else {
+            return Err(crate::acp::SecretReplyError::NotFound);
+        };
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let command = SessionCommand::RespondSecret {
+            request_id: request_id.to_string(),
+            values,
+            reply: reply_tx,
+        };
+        if handle.tx.send(command).await.is_err() {
+            return Err(crate::acp::SecretReplyError::AgentStopped);
+        }
+        match reply_rx.await {
+            Ok(result) => result,
+            Err(_) => Err(crate::acp::SecretReplyError::AgentStopped),
+        }
     }
 
     /// Shuts down all agent Session Actors, sign-in commands, and probes cleanly

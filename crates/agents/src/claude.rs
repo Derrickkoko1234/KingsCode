@@ -96,6 +96,9 @@ pub struct ClaudeLaunchConfig {
     pub fork_session: bool,
     pub model: Option<String>,
     pub effort: Option<String>,
+    /// Each model's launch effort from the agent's last probe (see
+    /// [`claude_default_efforts`]), keyed like the model picker (`default` for no model).
+    pub default_efforts: BTreeMap<String, Option<String>>,
     pub cwd: PathBuf,
     pub command: String,
     pub extra_args: Vec<String>,
@@ -106,8 +109,183 @@ pub struct ClaudeLaunchConfig {
     pub retry_policy: NetworkRetryPolicy,
 }
 
+/// The effort a model runs at when the user has not picked one. Without `--effort` the CLI uses
+/// a server-chosen level that can sit well above what everyday work needs, which drains plan
+/// limits faster for the same task. `None` leaves the CLI's own choice: an unknown model, one
+/// without effort levels, or no model at all (`default` follows the account and the user's
+/// settings, so only the probe's resolved model says which one runs; see [`launch_effort`]).
+/// The bare aliases name the current models.
+pub fn default_claude_effort(model: Option<&str>) -> Option<&'static str> {
+    let Some(base) = model.map(normalized_model_id) else {
+        return None;
+    };
+    // Dated ids (`claude-opus-5-5-20260101`) take their model's default.
+    let matches = |id: &str| base == id || base.starts_with(&format!("{id}-2"));
+    if base.is_empty() || base == "default" {
+        return None;
+    }
+    if base == "opus" || base == "fable" || base == "haiku" {
+        return Some("medium");
+    }
+    if base == "sonnet" {
+        return Some("high");
+    }
+    const MEDIUM: [&str; 5] = [
+        "claude-opus-5-5",
+        "claude-fable-5-2",
+        "claude-fable-5-1",
+        "claude-fable-5",
+        "claude-haiku-5-5",
+    ];
+    const HIGH: [&str; 7] = [
+        "claude-sonnet-5-5",
+        "claude-sonnet-5",
+        "claude-sonnet-4-6",
+        "claude-opus-5",
+        "claude-opus-4-8",
+        "claude-opus-4-6",
+        "claude-opus-4-5",
+    ];
+    if MEDIUM.iter().any(|id| matches(id)) {
+        Some("medium")
+    } else if HIGH.iter().any(|id| matches(id)) {
+        Some("high")
+    } else if matches("claude-opus-4-7") {
+        Some("xhigh")
+    } else {
+        None
+    }
+}
+
+/// A model id reduced to the Anthropic name it stands for: lowercased, without the context
+/// window suffix (`claude-opus-5-5[1m]`), a Vertex version (`claude-opus-5-5@20260101`), a
+/// Bedrock region prefix and version (`us.anthropic.claude-opus-5-5-v1:0`).
+fn normalized_model_id(model: &str) -> String {
+    let lower = model.trim().to_ascii_lowercase();
+    let base = match lower.split_once(['[', '@']) {
+        Some((base, _)) => base,
+        None => lower.as_str(),
+    };
+    let base = match base.find("claude-") {
+        Some(start) if start > 0 => match base.get(start..) {
+            Some(rest) => rest,
+            None => base,
+        },
+        _ => base,
+    };
+    // Bedrock's `-v1:0` / `-v1` version suffix.
+    let base = match base.rsplit_once("-v") {
+        Some((name, version))
+            if !version.is_empty()
+                && version
+                    .split(':')
+                    .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())) =>
+        {
+            name
+        }
+        _ => base,
+    };
+    base.to_string()
+}
+
+/// Whether `args` set `flag`, as `--flag value` or `--flag=value`.
+fn has_flag(args: &[String], flag: &str) -> bool {
+    args.iter().any(|arg| {
+        arg == flag
+            || arg
+                .strip_prefix(flag)
+                .is_some_and(|rest| rest.starts_with('='))
+    })
+}
+
+/// Each model's launch effort from a probe's per-model effort options: the model's default
+/// when it offers that level, `None` when it does not (so no `--effort` is passed).
+pub(crate) fn claude_default_efforts(probe: &AgentProbe) -> BTreeMap<String, Option<String>> {
+    probe
+        .model_config_options
+        .iter()
+        .filter_map(|(model, options)| {
+            options
+                .iter()
+                .find(|option| option.id == "effort")
+                .map(|option| (model.clone(), option.current_value.clone()))
+        })
+        .collect()
+}
+
+/// The effort a session process launches with: the user's pick, else the model's default as
+/// the last probe saw it (which knows what `default` resolves to and which levels the model
+/// offers), else the built-in table.
+pub(crate) fn launch_effort(
+    model: Option<&str>,
+    effort: Option<&str>,
+    default_efforts: &BTreeMap<String, Option<String>>,
+) -> Option<String> {
+    if let Some(effort) = effort.map(str::trim).filter(|effort| !effort.is_empty()) {
+        return Some(effort.to_string());
+    }
+    let key = match model.map(str::trim).filter(|model| !model.is_empty()) {
+        Some(model) => model,
+        None => "default",
+    };
+    match default_efforts.get(key) {
+        Some(probed) => probed.clone(),
+        None => default_claude_effort(model).map(str::to_string),
+    }
+}
+
+/// Whether the user turned thinking off, or set its budget, outside the agent's extra args:
+/// `MAX_THINKING_TOKENS` in the agent's environment or in a Claude settings file's `env`, or
+/// `alwaysThinkingEnabled: false` in the settings the session loads. The session then leaves
+/// thinking to the CLI instead of passing `--thinking adaptive`.
+async fn thinking_configured_outside(
+    env: &BTreeMap<String, String>,
+    cwd: &Path,
+    trust_claude_settings: bool,
+) -> bool {
+    if env.contains_key("MAX_THINKING_TOKENS") {
+        return true;
+    }
+    let config_dir = match env
+        .get("CLAUDE_CONFIG_DIR")
+        .filter(|dir| !dir.trim().is_empty())
+    {
+        Some(dir) => Some(PathBuf::from(dir)),
+        None => env.get("HOME").map(|home| Path::new(home).join(".claude")),
+    };
+    // Lowest precedence first: user, then the repository's shared and local settings.
+    let mut files: Vec<PathBuf> = config_dir
+        .into_iter()
+        .map(|dir| dir.join("settings.json"))
+        .collect();
+    if trust_claude_settings {
+        files.push(cwd.join(".claude").join("settings.json"));
+        files.push(cwd.join(".claude").join("settings.local.json"));
+    }
+    let mut always_thinking: Option<bool> = None;
+    for file in files {
+        let Ok(text) = tokio::fs::read_to_string(&file).await else {
+            continue;
+        };
+        let Ok(settings) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
+        if settings.pointer("/env/MAX_THINKING_TOKENS").is_some() {
+            return true;
+        }
+        if let Some(enabled) = settings
+            .get("alwaysThinkingEnabled")
+            .and_then(Value::as_bool)
+        {
+            always_thinking = Some(enabled);
+        }
+    }
+    always_thinking == Some(false)
+}
+
 /// CLI arguments for a session process. `--fork-session` is only meaningful with `--resume`,
 /// so it is dropped without a session id; `default` (or an empty value) means "no `--model`".
+/// `thinking_set_elsewhere` (see [`thinking_configured_outside`]) leaves thinking to the CLI.
 pub fn claude_session_args(
     resume_session_id: Option<&str>,
     fork_session: bool,
@@ -115,6 +293,7 @@ pub fn claude_session_args(
     effort: Option<&str>,
     extra_args: &[String],
     trust_claude_settings: bool,
+    thinking_set_elsewhere: bool,
 ) -> Vec<String> {
     let setting_sources = if trust_claude_settings {
         "user,project,local"
@@ -141,6 +320,23 @@ pub fn claude_session_args(
         "--setting-sources".into(),
         setting_sources.into(),
     ];
+    // Adaptive thinking, as the Agent SDK requests it with summaries on, unless the user chose
+    // their own thinking mode or budget (in the extra args, the environment or their Claude
+    // settings) or turned the summaries off. `--thinking-display summarized` above already
+    // shows the summaries, so no inline `--settings` JSON is needed.
+    let thinking_omitted = extra_args.windows(2).any(
+        |pair| matches!(pair, [flag, value] if flag == "--thinking-display" && value == "omitted"),
+    ) || extra_args
+        .iter()
+        .any(|arg| arg == "--thinking-display=omitted");
+    if !thinking_omitted
+        && !thinking_set_elsewhere
+        && !has_flag(extra_args, "--thinking")
+        && !has_flag(extra_args, "--max-thinking-tokens")
+    {
+        args.push("--thinking".into());
+        args.push("adaptive".into());
+    }
     if let Some(sid) = resume_session_id
         .map(str::trim)
         .filter(|sid| !sid.is_empty())
@@ -821,13 +1017,25 @@ impl ClaudeActor {
     async fn spawn_process(&mut self) -> Result<(), String> {
         let resume = self.session_id.clone();
         let fork = self.fork_next_spawn && resume.is_some();
+        let effort = launch_effort(
+            self.model.as_deref(),
+            self.effort.as_deref(),
+            &self.config.default_efforts,
+        );
+        let thinking_set_elsewhere = thinking_configured_outside(
+            &self.config.env,
+            &self.config.cwd,
+            self.config.trust_claude_settings,
+        )
+        .await;
         let mut args = claude_session_args(
             resume.as_deref(),
             fork,
             self.model.as_deref(),
-            self.effort.as_deref(),
+            effort.as_deref(),
             &self.config.extra_args,
             self.config.trust_claude_settings,
+            thinking_set_elsewhere,
         );
         // The lease ends with the process (or here, if it never starts). The CLI reads the token
         // from a private file, so it is never on the command line.
@@ -1667,6 +1875,10 @@ impl ClaudeActor {
             }
             SessionCommand::Interrupt => {
                 self.interrupt().await;
+                None
+            }
+            SessionCommand::RespondSecret { reply, .. } => {
+                let _ = reply.send(Err(crate::acp::SecretReplyError::NotFound));
                 None
             }
             SessionCommand::Shutdown { reply } => Some(reply),
@@ -3154,6 +3366,49 @@ pub(crate) fn parse_claude_models(models: &[Value]) -> Vec<AgentConfigOption> {
     options
 }
 
+/// Each model's own effort levels, marking the level a session launches with when the user has
+/// not picked one (see [`default_claude_effort`]), so the picker shows what will run.
+pub(crate) fn claude_model_effort_options(
+    models: &[Value],
+) -> BTreeMap<String, Vec<AgentConfigOption>> {
+    let mut by_model = BTreeMap::new();
+    for model in models {
+        let Some(value) = string_field(model, "value") else {
+            continue;
+        };
+        let Some(levels) = model.get("supportedEffortLevels").and_then(Value::as_array) else {
+            continue;
+        };
+        let levels: Vec<&str> = levels.iter().filter_map(Value::as_str).collect();
+        if levels.is_empty() {
+            continue;
+        }
+        let resolved = string_field(model, "resolvedModel");
+        let default = default_claude_effort(Some(&value))
+            .or_else(|| default_claude_effort(resolved.as_deref()))
+            .filter(|effort| levels.contains(effort));
+        by_model.insert(
+            value,
+            vec![AgentConfigOption {
+                id: "effort".to_string(),
+                name: "Effort".to_string(),
+                description: None,
+                category: Some("thought_level".to_string()),
+                current_value: default.map(str::to_string),
+                choices: levels
+                    .into_iter()
+                    .map(|level| AgentConfigChoice {
+                        name: capitalize(level),
+                        value: level.to_string(),
+                        description: None,
+                    })
+                    .collect(),
+            }],
+        );
+    }
+    by_model
+}
+
 fn capitalize(text: &str) -> String {
     let mut chars = text.chars();
     match chars.next() {
@@ -3601,6 +3856,7 @@ fn apply_initialize(init: &Value, probe: &mut AgentProbe) {
     probe.agent_version = string_field(init, "claude_code_version");
     if let Some(models) = init.get("models").and_then(Value::as_array) {
         probe.config_options = parse_claude_models(models);
+        probe.model_config_options = claude_model_effort_options(models);
     }
     if let Some(commands) = init.get("commands").and_then(Value::as_array) {
         probe.slash_commands = parse_claude_commands(commands);
@@ -3765,10 +4021,12 @@ fn parse_claude_background_tasks(
 #[cfg(test)]
 mod tests {
     use super::{
-        BTreeMap, CLAUDE_AUTO_COMPACT_WINDOW_ENV, HashMap, apply_ask_elicitation_response,
-        ask_user_questions_to_schema, claude_auto_compact_threshold, claude_session_args,
-        extract_ask_user_questions, is_auth_error, parse_claude_background_tasks,
-        parse_claude_models, parse_result_usage, usage_limits_from_response,
+        AgentAuthState, AgentProbe, BTreeMap, CLAUDE_AUTO_COMPACT_WINDOW_ENV, HashMap,
+        apply_ask_elicitation_response, ask_user_questions_to_schema,
+        claude_auto_compact_threshold, claude_default_efforts, claude_model_effort_options,
+        claude_session_args, default_claude_effort, extract_ask_user_questions, is_auth_error,
+        launch_effort, parse_claude_background_tasks, parse_claude_models, parse_result_usage,
+        thinking_configured_outside, usage_limits_from_response,
     };
     use kingscode_protocol::AgentBackgroundTask;
     use kingscode_protocol::AgentUsageLimitsUnavailableReason;
@@ -3838,8 +4096,9 @@ mod tests {
             Some("high"),
             &[],
             false,
+            false,
         );
-        let tail: Vec<&str> = args.iter().skip(16).map(String::as_str).collect();
+        let tail: Vec<&str> = args.iter().skip(18).map(String::as_str).collect();
         assert_eq!(
             tail,
             vec![
@@ -3863,6 +4122,7 @@ mod tests {
             None,
             &["--x".to_string()],
             false,
+            false,
         );
         assert!(!args.iter().any(|arg| arg == "--fork-session"));
         assert!(!args.iter().any(|arg| arg == "--model"));
@@ -3873,6 +4133,83 @@ mod tests {
             .position(|arg| arg == "--thinking-display")
             .and_then(|index| args.get(index + 1));
         assert_eq!(display.map(String::as_str), Some("summarized"));
+    }
+
+    #[test]
+    fn session_args_request_adaptive_thinking_with_summaries() {
+        let thinking = |args: &[String]| {
+            args.iter()
+                .position(|arg| arg == "--thinking")
+                .and_then(|index| args.get(index + 1))
+                .cloned()
+        };
+        let args = claude_session_args(None, false, None, None, &[], false, false);
+        assert_eq!(thinking(&args).as_deref(), Some("adaptive"));
+        // No inline JSON settings on the command line.
+        assert!(!args.iter().any(|arg| arg == "--settings"));
+
+        // Extra args choosing their own mode keep it.
+        let own = ["--thinking=enabled".to_string()];
+        let args = claude_session_args(None, false, None, None, &own, false, false);
+        assert_eq!(thinking(&args), None);
+
+        // Summaries turned off: no thinking mode is added.
+        let omitted = ["--thinking-display".to_string(), "omitted".to_string()];
+        let args = claude_session_args(None, false, None, None, &omitted, false, false);
+        assert_eq!(thinking(&args), None);
+
+        // A thinking budget in the extra args, or thinking set in the environment or settings,
+        // is left to the CLI.
+        let budget = ["--max-thinking-tokens".to_string(), "0".to_string()];
+        let args = claude_session_args(None, false, None, None, &budget, false, false);
+        assert_eq!(thinking(&args), None);
+        let args = claude_session_args(None, false, None, None, &[], false, true);
+        assert_eq!(thinking(&args), None);
+    }
+
+    #[tokio::test]
+    async fn thinking_set_outside_the_args_is_detected() {
+        let home = match tempfile::tempdir() {
+            Ok(dir) => dir,
+            Err(err) => panic!("tempdir: {err}"),
+        };
+        let repo = match tempfile::tempdir() {
+            Ok(dir) => dir,
+            Err(err) => panic!("tempdir: {err}"),
+        };
+        let env: BTreeMap<String, String> = [(
+            "HOME".to_string(),
+            home.path().to_string_lossy().into_owned(),
+        )]
+        .into_iter()
+        .collect();
+        let write = |path: &std::path::Path, text: &str| {
+            if let Some(parent) = path.parent()
+                && let Err(err) = std::fs::create_dir_all(parent)
+            {
+                panic!("mkdir: {err}");
+            }
+            if let Err(err) = std::fs::write(path, text) {
+                panic!("write: {err}");
+            }
+        };
+        assert!(!thinking_configured_outside(&env, repo.path(), true).await);
+
+        let mut with_budget = env.clone();
+        with_budget.insert("MAX_THINKING_TOKENS".to_string(), "0".to_string());
+        assert!(thinking_configured_outside(&with_budget, repo.path(), false).await);
+
+        let user = home.path().join(".claude").join("settings.json");
+        write(&user, r#"{ "alwaysThinkingEnabled": false }"#);
+        assert!(thinking_configured_outside(&env, repo.path(), false).await);
+        // Trusted repository settings override the user's.
+        let local = repo.path().join(".claude").join("settings.local.json");
+        write(&local, r#"{ "alwaysThinkingEnabled": true }"#);
+        assert!(!thinking_configured_outside(&env, repo.path(), true).await);
+        assert!(thinking_configured_outside(&env, repo.path(), false).await);
+
+        write(&user, r#"{ "env": { "MAX_THINKING_TOKENS": "4000" } }"#);
+        assert!(thinking_configured_outside(&env, repo.path(), false).await);
     }
 
     #[test]
@@ -3887,7 +4224,7 @@ mod tests {
 
     #[test]
     fn session_args_load_only_user_settings_when_untrusted() {
-        let args = claude_session_args(Some("sid-1"), false, None, None, &[], false);
+        let args = claude_session_args(Some("sid-1"), false, None, None, &[], false, false);
         let position = args.iter().position(|arg| arg == "--setting-sources");
         let value = position.and_then(|index| args.get(index + 1));
         assert_eq!(value.map(String::as_str), Some("user"));
@@ -3901,7 +4238,7 @@ mod tests {
 
     #[test]
     fn session_args_load_project_and_local_settings_when_trusted() {
-        let args = claude_session_args(Some("sid-1"), false, None, None, &[], true);
+        let args = claude_session_args(Some("sid-1"), false, None, None, &[], true, false);
         let position = args.iter().position(|arg| arg == "--setting-sources");
         let value = position.and_then(|index| args.get(index + 1));
         assert_eq!(value.map(String::as_str), Some("user,project,local"));
@@ -3926,6 +4263,138 @@ mod tests {
         };
         let efforts: Vec<&str> = effort.choices.iter().map(|c| c.value.as_str()).collect();
         assert_eq!(efforts, vec!["low", "high", "max"]);
+    }
+
+    #[test]
+    fn unpicked_effort_takes_the_model_default() {
+        // No model, or `default`: the account picks the model, so the table cannot say.
+        assert_eq!(default_claude_effort(None), None);
+        assert_eq!(default_claude_effort(Some("default")), None);
+        assert_eq!(default_claude_effort(Some("sonnet[1m]")), Some("high"));
+        // Vertex and Bedrock ids name the same models.
+        assert_eq!(
+            default_claude_effort(Some("claude-opus-5-5@20260101")),
+            Some("medium")
+        );
+        assert_eq!(
+            default_claude_effort(Some("us.anthropic.claude-sonnet-5-5-v1:0")),
+            Some("high")
+        );
+        assert_eq!(default_claude_effort(Some("opus")), Some("medium"));
+        assert_eq!(
+            default_claude_effort(Some("claude-opus-5-5[1m]")),
+            Some("medium")
+        );
+        assert_eq!(
+            default_claude_effort(Some("claude-opus-5-5-20260101")),
+            Some("medium")
+        );
+        assert_eq!(
+            default_claude_effort(Some("claude-fable-5-2")),
+            Some("medium")
+        );
+        assert_eq!(default_claude_effort(Some("haiku")), Some("medium"));
+        assert_eq!(default_claude_effort(Some("sonnet")), Some("high"));
+        assert_eq!(
+            default_claude_effort(Some("claude-sonnet-5-5")),
+            Some("high")
+        );
+        // `claude-opus-5` is its own model, not a prefix of `claude-opus-5-5`.
+        assert_eq!(default_claude_effort(Some("claude-opus-5")), Some("high"));
+        assert_eq!(
+            default_claude_effort(Some("claude-opus-4-7")),
+            Some("xhigh")
+        );
+        assert_eq!(
+            default_claude_effort(Some("claude-haiku-4-5-20251001")),
+            None
+        );
+        assert_eq!(default_claude_effort(Some("some-custom-model")), None);
+
+        // A pick wins; an empty pick falls back to the default.
+        let none = BTreeMap::new();
+        assert_eq!(
+            launch_effort(Some("opus"), Some("max"), &none).as_deref(),
+            Some("max")
+        );
+        assert_eq!(
+            launch_effort(Some("opus"), Some(" "), &none).as_deref(),
+            Some("medium")
+        );
+        assert_eq!(launch_effort(Some("some-custom-model"), None, &none), None);
+        assert_eq!(launch_effort(None, None, &none), None);
+
+        // The probe knows what `default` resolves to and which levels a model offers.
+        let probed: BTreeMap<String, Option<String>> = [
+            ("default".to_string(), Some("high".to_string())),
+            ("claude-opus-4-7".to_string(), None),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(launch_effort(None, None, &probed).as_deref(), Some("high"));
+        assert_eq!(
+            launch_effort(Some("default"), None, &probed).as_deref(),
+            Some("high")
+        );
+        assert_eq!(launch_effort(Some("claude-opus-4-7"), None, &probed), None);
+        assert_eq!(
+            launch_effort(Some("sonnet"), None, &probed).as_deref(),
+            Some("high")
+        );
+    }
+
+    #[test]
+    fn each_model_marks_its_default_effort() {
+        let options = claude_model_effort_options(&[
+            json!({ "value": "default", "resolvedModel": "claude-opus-5-5", "supportedEffortLevels": ["low", "medium", "high"] }),
+            json!({ "value": "sonnet", "supportedEffortLevels": ["low", "medium", "high"] }),
+            json!({ "value": "claude-opus-4-7", "supportedEffortLevels": ["low", "high"] }),
+            json!({ "value": "claude-haiku-4-5-20251001" }),
+        ]);
+        let current = |model: &str| {
+            options
+                .get(model)
+                .and_then(|options| options.first())
+                .and_then(|option| option.current_value.clone())
+        };
+        assert_eq!(current("default").as_deref(), Some("medium"));
+        assert_eq!(current("sonnet").as_deref(), Some("high"));
+        // A default the model does not offer is not marked.
+        assert_eq!(current("claude-opus-4-7"), None);
+        assert!(options.contains_key("claude-opus-4-7"));
+        assert!(!options.contains_key("claude-haiku-4-5-20251001"));
+
+        // `default` takes the default of the model it resolves to.
+        let sonnet_default = claude_model_effort_options(&[json!({
+            "value": "default", "resolvedModel": "claude-sonnet-5-5",
+            "supportedEffortLevels": ["low", "medium", "high"] })]);
+        assert_eq!(
+            sonnet_default
+                .get("default")
+                .and_then(|options| options.first())
+                .and_then(|option| option.current_value.as_deref()),
+            Some("high")
+        );
+
+        // A session launches with what the probe marked, per model.
+        let probe = AgentProbe {
+            agent_id: "claude".to_string(),
+            probed_at_ms: 0,
+            agent_name: None,
+            agent_version: None,
+            config_options: Vec::new(),
+            model_config_options: options,
+            slash_commands: Vec::new(),
+            auth_state: AgentAuthState::Unknown,
+            account: None,
+            auth_methods: Vec::new(),
+            can_logout: false,
+            error: None,
+            usage_limits: None,
+        };
+        let defaults = claude_default_efforts(&probe);
+        assert_eq!(defaults.get("default"), Some(&Some("medium".to_string())));
+        assert_eq!(defaults.get("claude-opus-4-7"), Some(&None));
     }
 
     #[test]

@@ -19,12 +19,17 @@ export type SecretRequestItem = Extract<
   { readonly type: "secret_request" }
 >;
 
-/** A `file` request lets the agent's commands read the value, so its card must not promise more. */
+/**
+ * A `file` request lets the agent's commands read the value, and an `agent` request hands it to
+ * the agent, so neither card may promise more.
+ */
 export const secretRequestPrivacyNote = (
   item: Pick<SecretRequestItem, "delivery" | "fields">,
   resolve: MFunctionType = mFallback,
 ) =>
-  item.delivery !== "file"
+  item.delivery === "agent"
+    ? resolve(msg("Kept out of chat and this thread's history; sent only to the agent that asked"))
+    : item.delivery !== "file"
     ? resolve(msg("Stored securely, never shown to the agent"))
     : item.fields === undefined
       ? resolve(

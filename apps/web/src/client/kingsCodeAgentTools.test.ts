@@ -76,6 +76,15 @@ describe("secret request cards", () => {
     });
   });
 
+  it("keeps an agent's own card delivering to that agent", () => {
+    expect(
+      readSecretCard(secretSchema({ label: "Token", reason: "API token?", delivery: "agent" })),
+    ).toMatchObject({ delivery: "agent" });
+    expect(
+      readSecretCard(secretSchema({ label: "Token", reason: "API token?", delivery: "other" })),
+    ).toMatchObject({ delivery: "file" });
+  });
+
   it("builds a pending card and resolves it to saved, declined or cancelled", () => {
     const card = readSecretCard(secretSchema({ label: "Key", reason: "deploy" }));
     expect(card).not.toBeNull();

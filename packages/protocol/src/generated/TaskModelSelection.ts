@@ -3,8 +3,9 @@ import type { JsonValue } from "./serde_json/JsonValue";
 
 /**
  * Model and agent choice for a run. The UI sends a full `ModelSelection`
- * (`instanceId`, `model`, `options`); the daemon keeps the agent id and model, and ignores
- * the options it does not support. `agent_id` alone is accepted too, for the MCP tools.
+ * (`instanceId`, `model`, `options`); the daemon keeps the agent id and model, and sends the
+ * string options (the reasoning level) with each turn. `agent_id` alone is accepted too, for
+ * the MCP tools.
  */
 export type TaskModelSelection = { agentId: string, 
 /**

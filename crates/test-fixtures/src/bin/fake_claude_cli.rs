@@ -595,6 +595,45 @@ fn handle_user_turn(msg: &Value, rx: &Receiver<Value>, state: &mut SessionState)
         return;
     }
 
+    if prompt_text.contains("trigger_multi_request_usage") {
+        // Two main-thread requests plus a subagent request; the result sums all of them.
+        let assistant = |text: &str, parent: Option<&str>, input: u64, cache_read: u64| {
+            json!({
+                "type": "assistant",
+                "session_id": state.session_id,
+                "parent_tool_use_id": parent,
+                "message": {
+                    "role": "assistant",
+                    "content": [{ "type": "text", "text": text }],
+                    "usage": {
+                        "input_tokens": input,
+                        "cache_read_input_tokens": cache_read,
+                        "cache_creation_input_tokens": 100,
+                        "output_tokens": 10
+                    }
+                }
+            })
+        };
+        write_frame(&assistant("step one", None, 1_000, 40_000));
+        write_frame(&assistant("subagent", Some("toolu_task"), 5_000, 900_000));
+        write_frame(&assistant("step two", None, 2_000, 41_000));
+        write_frame(&json!({
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "session_id": state.session_id,
+            "total_cost_usd": 0.01,
+            "usage": {
+                "input_tokens": 8_000,
+                "cache_read_input_tokens": 981_000,
+                "cache_creation_input_tokens": 300,
+                "output_tokens": 30
+            },
+            "modelUsage": { "m": { "contextWindow": 1_000_000 } }
+        }));
+        return;
+    }
+
     if prompt_text.contains("trigger_api_retry") {
         write_frame(&json!({
             "type": "system",

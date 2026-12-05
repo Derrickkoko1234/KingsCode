@@ -819,13 +819,19 @@ async fn probe_discovers_per_model_config_options() {
     assert_eq!(initial_ids, ["model", "mode"]);
 
     let Some(default_opts) = probe.model_config_options.get("default") else {
-        panic!("expected per-model options for default: {:?}", probe.model_config_options);
+        panic!(
+            "expected per-model options for default: {:?}",
+            probe.model_config_options
+        );
     };
     let default_ids: Vec<&str> = default_opts.iter().map(|o| o.id.as_str()).collect();
     assert_eq!(default_ids, ["mode"]);
 
     let Some(opus_opts) = probe.model_config_options.get("opus") else {
-        panic!("expected per-model options for opus: {:?}", probe.model_config_options);
+        panic!(
+            "expected per-model options for opus: {:?}",
+            probe.model_config_options
+        );
     };
     let opus_ids: Vec<&str> = opus_opts.iter().map(|o| o.id.as_str()).collect();
     assert_eq!(opus_ids, ["effort", "mode"]);

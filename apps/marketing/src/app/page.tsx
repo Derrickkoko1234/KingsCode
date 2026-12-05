@@ -10,34 +10,41 @@ import { Navbar } from "@/components/Navbar";
 import { ProofStrip } from "@/components/ProofStrip";
 import { ReleaseProvider } from "@/components/ReleaseProvider";
 import { ScrollProgressBar } from "@/components/ScrollProgressBar";
+import { StarsProvider } from "@/components/StarsProvider";
 import {
   FALLBACK_RELEASE_CATALOG,
   fetchLiveReleaseCatalogFromGitHub,
 } from "@/lib/releases";
+import { fetchLiveGitHubStars } from "@/lib/stars";
 
 export default async function HomePage() {
-  const initialReleases =
-    (await fetchLiveReleaseCatalogFromGitHub()) ?? FALLBACK_RELEASE_CATALOG;
+  const [liveReleases, liveStars] = await Promise.all([
+    fetchLiveReleaseCatalogFromGitHub(),
+    fetchLiveGitHubStars(),
+  ]);
+  const initialReleases = liveReleases ?? FALLBACK_RELEASE_CATALOG;
 
   return (
     <ReleaseProvider initialReleases={initialReleases}>
-      <div className="min-h-screen bg-[var(--page-bg)] text-[var(--text-primary)] transition-colors duration-300">
-        <ScrollProgressBar />
-        <SpotlightTracker />
-        <Navbar />
+      <StarsProvider initialStars={liveStars?.stars ?? null}>
+        <div className="min-h-screen bg-[var(--page-bg)] text-[var(--text-primary)] transition-colors duration-300">
+          <ScrollProgressBar />
+          <SpotlightTracker />
+          <Navbar />
 
-        <main>
-          <HeroSection />
-          <ProofStrip />
-          <CapabilitiesBento />
-          <HowItWorks />
-          <AgentHandoffSection />
-          <ArchitectureSection />
-          <DownloadHub />
-        </main>
+          <main>
+            <HeroSection />
+            <ProofStrip />
+            <CapabilitiesBento />
+            <HowItWorks />
+            <AgentHandoffSection />
+            <ArchitectureSection />
+            <DownloadHub />
+          </main>
 
-        <Footer />
-      </div>
+          <Footer />
+        </div>
+      </StarsProvider>
     </ReleaseProvider>
   );
 }

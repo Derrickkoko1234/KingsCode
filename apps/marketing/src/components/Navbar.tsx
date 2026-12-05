@@ -11,7 +11,9 @@ import { ArrowDownToLine, Menu, Moon, Sun, X } from "lucide-react";
 import { useState } from "react";
 import { GITHUB_REPO_URL } from "@/lib/kingscode-data";
 import { EASE_SHARP, GitHubMark } from "./MotionPrimitives";
+import { KingsCodeCrown } from "./KingsCodeMark";
 import { useReleases } from "./ReleaseProvider";
+import { StarsBadge } from "./StarsProvider";
 import { useSiteTheme } from "./ThemeProvider";
 
 const NAV_LINKS = [
@@ -68,10 +70,10 @@ export function Navbar() {
           href="#"
           className="group flex items-center gap-2.5 justify-self-start pl-1 focus:outline-none"
         >
-          <img
-            src="/kingscode-icon.png"
-            alt="KingsCode"
-            className="h-7 w-7 rounded-[8px] ring-1 ring-white/25 transition-transform duration-300 group-hover:scale-105 group-hover:rotate-[-2deg]"
+          <KingsCodeCrown
+            tone="brand"
+            aria-hidden="true"
+            className="h-6 w-auto transition-transform duration-300 group-hover:scale-105 group-hover:rotate-[-2deg]"
           />
           <span
             className={`text-[15px] font-semibold tracking-[-0.025em] transition-colors ${
@@ -183,6 +185,10 @@ export function Navbar() {
           >
             <GitHubMark className="h-3.5 w-3.5" />
             <span>GitHub</span>
+            <StarsBadge
+              className={scrolled ? "text-[var(--text-secondary)]" : "text-white/85"}
+              starClassName={scrolled ? "text-[#e89b6c]" : "text-[#ffd6b3]"}
+            />
           </a>
 
           <a
@@ -243,6 +249,10 @@ export function Navbar() {
               >
                 <GitHubMark className="h-3.5 w-3.5" />
                 <span>GitHub</span>
+                <StarsBadge
+                  className="text-[var(--text-secondary)]"
+                  starClassName="text-[#e89b6c]"
+                />
               </a>
               <a
                 href="#download"

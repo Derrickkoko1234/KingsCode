@@ -190,6 +190,10 @@ struct SessionMutable {
     writer_tx: Option<mpsc::SyncSender<Vec<u8>>>,
     attached: HashMap<u64, tokio_mpsc::UnboundedSender<Vec<u8>>>,
     observers: HashMap<u64, tokio_mpsc::UnboundedSender<Vec<u8>>>,
+    /// The shell's kill-on-close job; see `assign_kill_on_close_job`. Dropping it stops the
+    /// shell and everything it started.
+    #[cfg(windows)]
+    job: Option<win32job::Job>,
 }
 
 struct PtySession {
@@ -297,6 +301,56 @@ fn lookup_process_start_time(pid: u32) -> i64 {
     }
 }
 
+/// Windows has no process groups, so a terminal's shell runs in a Job Object that terminates
+/// every process in it when its last handle closes. What the shell starts afterwards (a dev
+/// server, `npm` and the `node` behind it) joins the job automatically, so closing the job
+/// stops the whole tree: when the session closes it, or when KingsCode dies, since Windows
+/// closes a dead process's handles. Call it right after spawning, before the shell runs
+/// anything.
+///
+/// Returns `None` (after logging) when the job cannot be created or the shell cannot join it.
+#[cfg(windows)]
+fn assign_kill_on_close_job(child: &(dyn Child + Send + Sync)) -> Option<win32job::Job> {
+    let Some(handle) = child.as_raw_handle() else {
+        return None;
+    };
+    let mut info = win32job::ExtendedLimitInfo::new();
+    info.limit_kill_on_job_close();
+    let job = match win32job::Job::create_with_limit_info(&info) {
+        Ok(job) => job,
+        Err(err) => {
+            warn!(error = %err, "failed to create terminal job object");
+            return None;
+        }
+    };
+    match job.assign_process(handle as isize) {
+        Ok(()) => Some(job),
+        Err(err) => {
+            warn!(error = %err, "failed to add terminal shell to its job object");
+            None
+        }
+    }
+}
+
+/// Whether anything besides the shell runs in the terminal's job: the Windows stand-in for
+/// "the foreground process group is not the shell's".
+#[cfg(windows)]
+fn job_runs_more_than_the_shell(job: &win32job::Job) -> bool {
+    match job.query_process_id_list() {
+        Ok(pids) => pids.len() > 1,
+        Err(_) => false,
+    }
+}
+
+#[cfg(windows)]
+fn detect_foreground_subprocess(mutable: &SessionMutable) -> bool {
+    mutable
+        .job
+        .as_ref()
+        .is_some_and(job_runs_more_than_the_shell)
+}
+
+#[cfg(not(windows))]
 fn detect_foreground_subprocess(mutable: &SessionMutable) -> bool {
     let Some(master) = mutable.master.as_ref() else {
         return false;
@@ -742,6 +796,11 @@ impl PtyManager {
             )
         };
 
+        // Closing the job stops the shell and everything it started; `kill` alone only ends
+        // the shell.
+        #[cfg(windows)]
+        drop(session.mutable.lock().job.take());
+
         if child_opt.is_some() || pgid.is_some() {
             let mut ch = child_opt;
             let _ = tokio::task::spawn_blocking(move || {
@@ -925,6 +984,9 @@ impl PtyManager {
                 )));
             }
         };
+        // Before the shell can start anything: what it starts before joining stays outside.
+        #[cfg(windows)]
+        let job = assign_kill_on_close_job(child.as_ref());
         drop(pair.slave);
 
         let reader = match pair.master.try_clone_reader() {
@@ -1038,6 +1100,8 @@ impl PtyManager {
                 writer_tx: Some(writer_tx),
                 attached: HashMap::new(),
                 observers: HashMap::new(),
+                #[cfg(windows)]
+                job,
             }),
             event_tx,
         });
@@ -1291,5 +1355,78 @@ fn pump_pty_output(
         if let Some(sum) = exited_summary {
             let _ = manager.metadata_tx.send(PtyMetadataUpdate::Upsert(sum));
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_job_tests {
+    use super::*;
+
+    fn is_running(pid: usize) -> bool {
+        let mut sys = System::new();
+        let sys_pid = Pid::from(pid);
+        sys.refresh_processes(ProcessesToUpdate::Some(&[sys_pid]), true);
+        sys.process(sys_pid).is_some()
+    }
+
+    /// The job sees what a terminal's shell starts, and closing it (as closing the terminal or
+    /// KingsCode dying does) stops the shell and those processes.
+    #[test]
+    fn kill_on_close_job_tracks_and_stops_what_the_shell_started() {
+        let pair = match native_pty_system().openpty(PtySize {
+            rows: 24,
+            cols: 80,
+            pixel_width: 0,
+            pixel_height: 0,
+        }) {
+            Ok(pair) => pair,
+            Err(err) => panic!("openpty failed: {err}"),
+        };
+        // A shell running a long command, like a dev server.
+        let mut cmd = CommandBuilder::new("cmd.exe");
+        cmd.args(["/d", "/c", "ping -n 30 127.0.0.1 >nul"]);
+        let mut shell = match pair.slave.spawn_command(cmd) {
+            Ok(child) => child,
+            Err(err) => panic!("failed to spawn the shell: {err}"),
+        };
+        let Some(job) = assign_kill_on_close_job(shell.as_ref()) else {
+            panic!("the shell should join a job");
+        };
+        // The pseudo console must stay open while the shell runs.
+        let _master = pair.master;
+
+        let mut started = false;
+        for _ in 0..50 {
+            if job_runs_more_than_the_shell(&job) {
+                started = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(started, "ping should run inside the shell's job");
+        let pids = match job.query_process_id_list() {
+            Ok(pids) => pids,
+            Err(err) => panic!("failed to list the job's processes: {err}"),
+        };
+
+        drop(job);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match shell.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                Ok(None) => panic!("closing the job did not stop the shell"),
+                Err(err) => panic!("failed to wait for the shell: {err}"),
+            }
+        }
+        for _ in 0..50 {
+            if !pids.iter().any(|pid| is_running(*pid)) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        panic!("closing the job left processes running: {pids:?}");
     }
 }

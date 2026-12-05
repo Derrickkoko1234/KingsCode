@@ -2350,6 +2350,43 @@ impl CoreStore {
         Ok(thread)
     }
 
+    /// Makes `thread_id` a chat of `bot_id`, with `preamble` waiting for its next turn.
+    ///
+    /// # Errors
+    /// `NotFound` when the thread does not exist.
+    pub async fn assign_thread_to_bot(
+        &self,
+        thread_id: &str,
+        bot_id: &str,
+        preamble: Option<&str>,
+    ) -> Result<Thread, CoreError> {
+        let res = match sqlx::query(
+            "UPDATE threads SET bot_id = ?, pending_preamble = ?, updated_at_ms = ? WHERE id = ?",
+        )
+        .bind(bot_id)
+        .bind(preamble)
+        .bind(now_epoch_ms())
+        .bind(thread_id)
+        .execute(self.db.writer())
+        .await
+        {
+            Ok(res) => res,
+            Err(err) => return Err(db_err("assign_thread_to_bot", err)),
+        };
+        if res.rows_affected() == 0 {
+            return Err(CoreError::NotFound(format!("thread '{thread_id}'")));
+        }
+
+        let thread = match self.get_thread(thread_id).await {
+            Ok(t) => t,
+            Err(err) => return Err(err),
+        };
+        self.bus.publish_global(DurableEvent::ThreadUpdated {
+            thread: thread.clone(),
+        });
+        Ok(thread)
+    }
+
     /// Points a thread at another branch and/or worktree. `None` leaves a field alone and
     /// `Some(None)` clears it. A worktree path makes the thread a worktree thread; clearing it
     /// returns the thread to the project folder.

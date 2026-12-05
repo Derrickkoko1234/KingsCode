@@ -638,13 +638,14 @@ async fn list_schedules(state: &Arc<DaemonState>, params: Value) -> Result<Value
     })
 }
 
-/// `bots.schedules.upsert`: saves a scheduled task in the bot's scratch project and binds it to
-/// the bot, so firing it wakes the bot instead of prompting a thread.
-async fn upsert_schedule(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcError> {
-    let input: BotScheduleUpsertInput = match parse(params) {
-        Ok(input) => input,
-        Err(err) => return Err(err),
-    };
+/// Saves a scheduled task in the bot's scratch project and binds it to the bot, so firing it
+/// wakes the bot instead of prompting a thread.
+///
+/// Shared by `bots.schedules.upsert` and the bot's own `bot_schedule_create` tool.
+pub(crate) async fn save_bot_schedule(
+    state: &Arc<DaemonState>,
+    input: BotScheduleUpsertInput,
+) -> Result<BotSchedule, RpcError> {
     let bot = match get_bot(state, &input.bot_id).await {
         Ok(bot) => bot,
         Err(err) => return Err(err),
@@ -714,36 +715,71 @@ async fn upsert_schedule(state: &Arc<DaemonState>, params: Value) -> Result<Valu
     };
     crate::automation_hub::publish_task(&state.automation_hub, &record.task);
     state.automation_hub.publish(HubEvent::BotsChanged);
-    serialize(BotScheduleMutationResult {
-        schedule: schedule_from_record(record),
-    })
+    Ok(schedule_from_record(record))
 }
 
-/// `bots.schedules.delete`: removes one of the bot's own schedules.
+/// `bots.schedules.upsert`: saves one of the bot's schedules and returns it.
+async fn upsert_schedule(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcError> {
+    let input: BotScheduleUpsertInput = match parse(params) {
+        Ok(input) => input,
+        Err(err) => return Err(err),
+    };
+    let schedule = match save_bot_schedule(state, input).await {
+        Ok(schedule) => schedule,
+        Err(err) => return Err(err),
+    };
+    serialize(BotScheduleMutationResult { schedule })
+}
+
+/// Deletes one saved bot schedule. `Some(bot_id)` additionally requires the task to belong to
+/// that bot, so a bot can only delete its own.
+pub(crate) async fn delete_bot_schedule(
+    state: &Arc<DaemonState>,
+    bot_id: Option<&str>,
+    task_id: &str,
+) -> Result<(), RpcError> {
+    let record = match state.store.get_scheduled_task(task_id).await {
+        Ok(record) => record,
+        Err(err) => return Err(map_core_error(err)),
+    };
+    let owner = match record.bot_id.as_deref() {
+        Some(owner) => owner,
+        None => {
+            return Err(RpcError {
+                code: "invalid_params".to_string(),
+                message: "That task is not a bot schedule.".to_string(),
+            });
+        }
+    };
+    if let Some(bot_id) = bot_id
+        && owner != bot_id
+    {
+        return Err(RpcError {
+            code: "invalid_params".to_string(),
+            message: "That schedule does not belong to this bot.".to_string(),
+        });
+    }
+    match state.store.delete_scheduled_task(task_id).await {
+        Ok(()) => {
+            state
+                .automation_hub
+                .publish(HubEvent::ScheduledTaskRemoved(task_id.to_string()));
+            state.automation_hub.publish(HubEvent::BotsChanged);
+            Ok(())
+        }
+        Err(err) => Err(map_core_error(err)),
+    }
+}
+
+/// `bots.schedules.delete`: removes one of the bot's schedules.
 async fn delete_schedule(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcError> {
     let input: BotScheduleDeleteInput = match parse(params) {
         Ok(input) => input,
         Err(err) => return Err(err),
     };
-    let record = match state.store.get_scheduled_task(&input.id).await {
-        Ok(record) => record,
-        Err(err) => return Err(map_core_error(err)),
-    };
-    if record.bot_id.is_none() {
-        return Err(RpcError {
-            code: "invalid_params".to_string(),
-            message: "That task is not a bot schedule.".to_string(),
-        });
-    }
-    match state.store.delete_scheduled_task(&input.id).await {
-        Ok(()) => {
-            state
-                .automation_hub
-                .publish(HubEvent::ScheduledTaskRemoved(input.id.clone()));
-            state.automation_hub.publish(HubEvent::BotsChanged);
-            serialize(BotScheduleDeleteResult { id: input.id })
-        }
-        Err(err) => Err(map_core_error(err)),
+    match delete_bot_schedule(state, None, &input.id).await {
+        Ok(()) => serialize(BotScheduleDeleteResult { id: input.id }),
+        Err(err) => Err(err),
     }
 }
 

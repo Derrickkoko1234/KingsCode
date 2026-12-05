@@ -1366,3 +1366,195 @@ async fn bot_item_tools_are_refused_outside_bot_chats() {
         "{text}"
     );
 }
+
+#[tokio::test]
+async fn bot_schedules_and_reminders_via_tools() {
+    let (_data_dir, handle) = start_daemon().await;
+    let mut ws = connect(&handle).await;
+    let bot_id = create_claude_bot(&mut ws).await;
+    let home_thread_id = bot_home_thread_id(&mut ws, &bot_id).await;
+
+    let app = build_router(handle.state().clone());
+    let state = handle.state();
+    let token = mcp_token(&handle, &home_thread_id).await;
+
+    // A reminder is a one-time schedule in the home chat that notifies the owner.
+    let (is_error, reminder) = mcp_call_tool(
+        &app,
+        state,
+        &token,
+        "bot_remind",
+        json!({ "message": "Ship the release", "in_minutes": 60 }),
+    )
+    .await;
+    assert!(!is_error, "{reminder}");
+    let reminder_id = str_field(&reminder, "id", "reminder").to_string();
+    assert!(!reminder_id.is_empty());
+    assert!(str_field(&reminder, "at", "reminder").contains('T'));
+
+    let listed = call_ok(&mut ws, "bots.schedules.list", json!({ "id": bot_id })).await;
+    let schedules = some_or_panic(
+        listed.get("schedules").and_then(Value::as_array),
+        "schedules",
+    );
+    assert_eq!(schedules.len(), 1);
+    let schedule = some_or_panic(schedules.first(), "reminder schedule");
+    assert_eq!(str_field(schedule, "runsIn", "schedule"), "home_chat");
+    assert_eq!(str_field(schedule, "resultsTo", "schedule"), "notification");
+    let task = some_or_panic(schedule.get("task"), "reminder task");
+    assert_eq!(str_field(task, "id", "task"), reminder_id.as_str());
+    assert_eq!(
+        str_field(task, "title", "task"),
+        "Reminder: Ship the release"
+    );
+    assert_eq!(
+        task.pointer("/schedule/type").and_then(Value::as_str),
+        Some("once")
+    );
+
+    // A bot may not poll faster than every 15 minutes, and may not open webhooks into itself.
+    let (is_error, text) = mcp_call_tool(
+        &app,
+        state,
+        &token,
+        "bot_schedule_create",
+        json!({
+            "title": "Too often",
+            "prompt": "Check the feeds",
+            "schedule": { "type": "interval", "every_minutes": 5 },
+        }),
+    )
+    .await;
+    assert!(is_error);
+    assert!(
+        text.as_str().is_some_and(|text| text.contains("15")),
+        "{text}"
+    );
+
+    let (is_error, text) = mcp_call_tool(
+        &app,
+        state,
+        &token,
+        "bot_schedule_create",
+        json!({
+            "title": "Webhook",
+            "prompt": "Check the feeds",
+            "schedule": { "type": "webhook" },
+        }),
+    )
+    .await;
+    assert!(is_error);
+    assert!(
+        text.as_str().is_some_and(|text| text.contains("webhook")),
+        "{text}"
+    );
+
+    // The list shows the reminder with the task's own schedule.
+    let (is_error, schedules) =
+        mcp_call_tool(&app, state, &token, "bot_schedule_list", json!({})).await;
+    assert!(!is_error, "{schedules}");
+    let schedules = some_or_panic(schedules.as_array(), "tool schedules");
+    assert_eq!(schedules.len(), 1);
+    let entry = some_or_panic(schedules.first(), "tool schedule");
+    assert_eq!(str_field(entry, "id", "entry"), reminder_id.as_str());
+    assert!(bool_field(entry, "enabled", "entry"));
+    assert_eq!(str_field(entry, "lastRunStatus", "entry"), "never");
+    assert_eq!(
+        entry.pointer("/schedule/type").and_then(Value::as_str),
+        Some("once")
+    );
+
+    // Another bot's schedule is not its to delete.
+    let created = call_ok(
+        &mut ws,
+        "bots.create",
+        json!({ "name": "Other Bot", "modelSelection": { "agentId": "claude-code" } }),
+    )
+    .await;
+    let other = some_or_panic(created.get("bot"), "created other bot");
+    let other_home_thread_id = str_field(other, "homeThreadId", "other bot").to_string();
+    let other_token = mcp_token(&handle, &other_home_thread_id).await;
+    let (is_error, text) = mcp_call_tool(
+        &app,
+        state,
+        &other_token,
+        "bot_schedule_delete",
+        json!({ "id": reminder_id }),
+    )
+    .await;
+    assert!(is_error);
+    assert!(
+        text.as_str()
+            .is_some_and(|text| text.contains("does not belong")),
+        "{text}"
+    );
+
+    // Its own bot may delete it.
+    let (is_error, deleted) = mcp_call_tool(
+        &app,
+        state,
+        &token,
+        "bot_schedule_delete",
+        json!({ "id": reminder_id }),
+    )
+    .await;
+    assert!(!is_error, "{deleted}");
+    assert_eq!(
+        str_field(&deleted, "deleted", "deleted"),
+        reminder_id.as_str()
+    );
+    let listed = call_ok(&mut ws, "bots.schedules.list", json!({ "id": bot_id })).await;
+    assert_eq!(
+        listed
+            .get("schedules")
+            .and_then(Value::as_array)
+            .map(Vec::len),
+        Some(0)
+    );
+}
+
+#[tokio::test]
+async fn bot_list_and_chats_via_tools() {
+    let (_data_dir, handle) = start_daemon().await;
+    let mut ws = connect(&handle).await;
+    let bot_id = create_claude_bot(&mut ws).await;
+    let home_thread_id = bot_home_thread_id(&mut ws, &bot_id).await;
+    call_ok(
+        &mut ws,
+        "bots.create",
+        json!({ "name": "Other Bot", "modelSelection": { "agentId": "claude-code" } }),
+    )
+    .await;
+
+    let app = build_router(handle.state().clone());
+    let state = handle.state();
+    let token = mcp_token(&handle, &home_thread_id).await;
+
+    let (is_error, bots) = mcp_call_tool(&app, state, &token, "bot_list", json!({})).await;
+    assert!(!is_error, "{bots}");
+    let bots = some_or_panic(bots.as_array(), "bots");
+    assert_eq!(bots.len(), 2);
+    let mine = some_or_panic(
+        bots.iter()
+            .find(|bot| str_field(bot, "name", "bot") == "PR Reviewer"),
+        "my bot",
+    );
+    assert!(bool_field(mine, "isYou", "my bot"));
+    assert_eq!(str_field(mine, "slug", "my bot"), "pr-reviewer");
+    let other = some_or_panic(
+        bots.iter()
+            .find(|bot| str_field(bot, "name", "bot") == "Other Bot"),
+        "other bot",
+    );
+    assert!(!bool_field(other, "isYou", "other bot"));
+
+    let (is_error, chats) = mcp_call_tool(&app, state, &token, "bot_chats", json!({})).await;
+    assert!(!is_error, "{chats}");
+    let chats = some_or_panic(chats.as_array(), "chats");
+    assert_eq!(chats.len(), 1);
+    let home = some_or_panic(chats.first(), "home chat");
+    assert!(bool_field(home, "isHome", "chat"));
+    assert_eq!(str_field(home, "threadId", "chat"), home_thread_id.as_str());
+    assert_eq!(str_field(home, "title", "chat"), "PR Reviewer");
+    assert!(str_field(home, "updatedAt", "chat").contains('T'));
+}

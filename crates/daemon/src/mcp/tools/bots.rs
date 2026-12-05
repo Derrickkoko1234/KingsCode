@@ -1,15 +1,17 @@
-//! Tools only bot chats get: notify the user, remember a durable note, forget one, and keep the
-//! bot's work items current.
+//! Tools only bot chats get: notify the user, remember a durable note, forget one, keep the
+//! bot's work items current, schedule the bot's own follow-ups, and look at the other bots.
 //!
 //! Each resolves the calling thread's bot and refuses in any other chat, so an ordinary agent
 //! session can neither post a notification as a bot, edit a bot's memory, nor change its items.
 
 use std::path::Path;
 
+use kingscode_core::automation::{iso_from_ms, ms_from_iso};
 use kingscode_core::{BotItemPatch, NewBotItem, NewNotification};
 use kingscode_protocol::{
-    Bot, BotItem, BotItemLink, BotItemQuestion, BotItemStatus, NotificationAction,
-    NotificationLevel, NotificationSourceKind,
+    Bot, BotItem, BotItemLink, BotItemQuestion, BotItemStatus, BotResultsTo, BotRunsIn,
+    BotScheduleUpsertInput, NotificationAction, NotificationLevel, NotificationSourceKind,
+    ScheduledTaskUpsertSchedule,
 };
 use serde_json::{Value, json};
 
@@ -27,6 +29,20 @@ const MAX_QUESTION_CHARS: usize = 1_000;
 const MAX_OPTION_CHARS: usize = 100;
 const MAX_QUESTION_OPTIONS: usize = 6;
 const MAX_COMMENT_CHARS: usize = 4_000;
+const MAX_SCHEDULE_TITLE_CHARS: usize = 120;
+const MAX_SCHEDULE_PROMPT_CHARS: usize = 4_000;
+const MAX_REMINDER_CHARS: usize = 1_000;
+const MAX_ID_CHARS: usize = 200;
+/// An ISO 8601 timestamp with an offset fits easily in this many characters.
+const MAX_ISO_CHARS: usize = 40;
+/// The fastest a bot may schedule itself, so a bot never polls more often than this.
+const MIN_EVERY_MINUTES: i64 = 15;
+/// A week: the longest interval a bot may set.
+const MAX_EVERY_MINUTES: i64 = 10_080;
+/// 366 days, the furthest out a reminder may be set.
+const MAX_REMIND_MINUTES: i64 = 527_040;
+/// How far in the future a one-time schedule may fall.
+const MAX_SCHEDULE_HORIZON_MS: i64 = 366 * 24 * 60 * 60 * 1_000;
 
 const ONLY_IN_BOT_CHAT: &str = "This tool only works in a bot's chat.";
 
@@ -239,6 +255,126 @@ pub(super) fn specs() -> Vec<ToolSpec> {
                 },
             }),
         },
+        ToolSpec {
+            name: "bot_schedule_create",
+            description: "Schedule one of your own follow-ups or recurring checks. You may schedule at most once every 15 minutes; webhook schedules are not available to bots.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "title": {
+                        "type": "string",
+                        "description": "One short line naming the schedule (up to 120 characters).",
+                        "maxLength": MAX_SCHEDULE_TITLE_CHARS,
+                    },
+                    "prompt": {
+                        "type": "string",
+                        "description": "What to do when it fires (up to 4000 characters).",
+                        "maxLength": MAX_SCHEDULE_PROMPT_CHARS,
+                    },
+                    "schedule": {
+                        "type": "object",
+                        "description": "One of: interval { every_minutes, at least 15 }; fixed_time { time: HH:MM, weekdays: [0..6], 0 = Sunday }; once { at: ISO 8601 with an offset }.",
+                        "properties": {
+                            "type": {
+                                "type": "string",
+                                "enum": ["interval", "fixed_time", "once"],
+                            },
+                            "every_minutes": {
+                                "type": "integer",
+                                "description": "Minutes between runs, from 15 to 10080.",
+                            },
+                            "time": {
+                                "type": "string",
+                                "description": "Local time of day as HH:MM.",
+                            },
+                            "weekdays": {
+                                "type": "array",
+                                "items": { "type": "integer" },
+                                "description": "Days from 0 (Sunday) to 6; empty means every day.",
+                            },
+                            "at": {
+                                "type": "string",
+                                "description": "When it runs once, as ISO 8601 with an offset.",
+                            },
+                        },
+                        "required": ["type"],
+                    },
+                    "runs_in": {
+                        "type": "string",
+                        "enum": ["new_chat", "home_chat"],
+                        "description": "Where the run works; defaults to new_chat.",
+                    },
+                    "results_to": {
+                        "type": "string",
+                        "enum": ["chat", "notification", "none"],
+                        "description": "Where the outcome goes; defaults to notification.",
+                    },
+                },
+                "required": ["title", "prompt", "schedule"],
+            }),
+        },
+        ToolSpec {
+            name: "bot_remind",
+            description: "Set one reminder for yourself, either in a number of minutes or at one time. Like a once schedule, it wakes you in your home chat and notifies the owner.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "message": {
+                        "type": "string",
+                        "description": "What to be reminded of (up to 1000 characters).",
+                        "maxLength": MAX_REMINDER_CHARS,
+                    },
+                    "in_minutes": {
+                        "type": "integer",
+                        "description": "Minutes from now, from 1 to 527040 (366 days).",
+                    },
+                    "at": {
+                        "type": "string",
+                        "description": "When to be reminded, as ISO 8601 with an offset.",
+                    },
+                },
+                "required": ["message"],
+            }),
+        },
+        ToolSpec {
+            name: "bot_schedule_list",
+            description: "List your own schedules and reminders.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {},
+            }),
+        },
+        ToolSpec {
+            name: "bot_schedule_delete",
+            description: "Delete one of your own schedules or reminders by its id.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "id": {
+                        "type": "string",
+                        "description": "The schedule id a create or list returned.",
+                        "maxLength": MAX_ID_CHARS,
+                    },
+                },
+                "required": ["id"],
+            }),
+        },
+        ToolSpec {
+            name: "bot_list",
+            description: "List every KingsCode bot: its name, slug, purpose and whether it is paused.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {},
+            }),
+        },
+        ToolSpec {
+            name: "bot_chats",
+            description: "List your own chats, with the home chat marked.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {},
+            }),
+        },
     ]
 }
 
@@ -351,6 +487,183 @@ fn required_number(args: &Value, key: &str) -> Result<i64, String> {
             None => Err(format!("`{key}` must be a whole number")),
         },
         Some(_) => Err(format!("`{key}` must be a whole number")),
+    }
+}
+
+/// The current time in epoch milliseconds.
+fn now_ms() -> i64 {
+    jiff::Timestamp::now().as_millisecond()
+}
+
+/// The `weekdays` list of a fixed-time schedule: 0 (Sunday) to 6 (Saturday). Missing or empty
+/// means every day; duplicates are dropped so the stored list stays tidy.
+fn parse_weekdays(schedule: &Value) -> Result<Vec<u8>, String> {
+    let values = match schedule.get("weekdays") {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::Array(values)) => values,
+        Some(_) => {
+            return Err("`weekdays` must be a list of numbers from 0 (Sunday) to 6".to_string());
+        }
+    };
+    let mut weekdays = Vec::with_capacity(values.len());
+    for value in values {
+        let Some(day) = value.as_u64() else {
+            return Err("`weekdays` must be a list of numbers from 0 (Sunday) to 6".to_string());
+        };
+        if day > 6 {
+            return Err("`weekdays` must be a list of numbers from 0 (Sunday) to 6".to_string());
+        }
+        let day = day as u8;
+        if !weekdays.contains(&day) {
+            weekdays.push(day);
+        }
+    }
+    Ok(weekdays)
+}
+
+/// An ISO 8601 time with an offset, checked to be in the future and within 366 days. Returns the
+/// same instant in the canonical form the scheduler stores.
+fn future_iso(text: &str, now_ms: i64, what: &str) -> Result<String, String> {
+    let at = match ms_from_iso(text) {
+        Some(at) => at,
+        None => {
+            return Err(format!(
+                "{what} needs an ISO 8601 date and time with an offset"
+            ));
+        }
+    };
+    if at <= now_ms {
+        return Err(format!("{what} must be in the future"));
+    }
+    if at > now_ms.saturating_add(MAX_SCHEDULE_HORIZON_MS) {
+        return Err(format!("{what} must be within 366 days"));
+    }
+    Ok(iso_from_ms(at))
+}
+
+/// The schedule from a `bot_schedule_create` argument, in the shape the scheduler stores.
+///
+/// Webhook schedules are refused: a bot must not open URLs into itself, so only the owner can
+/// make those.
+fn parse_bot_schedule(schedule: &Value) -> Result<ScheduledTaskUpsertSchedule, String> {
+    if !schedule.is_object() {
+        return Err("`schedule` must be an object".to_string());
+    }
+    let kind = match schedule.get("type").and_then(Value::as_str) {
+        Some(kind) => kind,
+        None => return Err("`schedule.type` must be interval, fixed_time or once".to_string()),
+    };
+    match kind {
+        "interval" => {
+            let minutes = match required_number(schedule, "every_minutes") {
+                Ok(minutes) => minutes,
+                Err(message) => return Err(message),
+            };
+            if minutes < MIN_EVERY_MINUTES {
+                return Err(format!(
+                    "`every_minutes` must be at least {MIN_EVERY_MINUTES}: a bot must not poll faster."
+                ));
+            }
+            if minutes > MAX_EVERY_MINUTES {
+                return Err(format!(
+                    "`every_minutes` must be at most {MAX_EVERY_MINUTES} (7 days)."
+                ));
+            }
+            Ok(ScheduledTaskUpsertSchedule::Interval {
+                every_ms: minutes.saturating_mul(60_000),
+            })
+        }
+        "fixed_time" => {
+            let time = match required_text(schedule, "time", MAX_ISO_CHARS) {
+                Ok(time) => time,
+                Err(message) => return Err(message),
+            };
+            if crate::scheduler::next_fixed_time_ms(&time, &[], 0).is_none() {
+                return Err("`time` must be a 24-hour local time like 09:30".to_string());
+            }
+            let weekdays = match parse_weekdays(schedule) {
+                Ok(weekdays) => weekdays,
+                Err(message) => return Err(message),
+            };
+            Ok(ScheduledTaskUpsertSchedule::FixedTime {
+                time_of_day: time,
+                weekdays,
+            })
+        }
+        "once" => {
+            let at = match required_text(schedule, "at", MAX_ISO_CHARS) {
+                Ok(at) => at,
+                Err(message) => return Err(message),
+            };
+            match future_iso(&at, now_ms(), "`at`") {
+                Ok(at) => Ok(ScheduledTaskUpsertSchedule::Once { run_at: at }),
+                Err(message) => Err(message),
+            }
+        }
+        "webhook" => Err(
+            "A bot cannot create webhook schedules; use interval, fixed_time or once.".to_string(),
+        ),
+        other => Err(format!(
+            "unknown schedule type `{other}`: use interval, fixed_time or once"
+        )),
+    }
+}
+
+/// The when of a `bot_remind` argument: exactly one of `in_minutes` or `at`, as ISO 8601.
+fn parse_reminder_time(args: &Value, now_ms: i64) -> Result<String, String> {
+    let in_minutes = match args.get("in_minutes") {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(number)) => match number.as_i64() {
+            Some(minutes) => Some(minutes),
+            None => return Err("`in_minutes` must be a whole number".to_string()),
+        },
+        Some(_) => return Err("`in_minutes` must be a whole number".to_string()),
+    };
+    let at = match optional_text(args, "at", MAX_ISO_CHARS) {
+        Ok(at) => at,
+        Err(message) => return Err(message),
+    };
+    match (in_minutes, at) {
+        (Some(_), Some(_)) => Err("give exactly one of `in_minutes` or `at`".to_string()),
+        (None, None) => Err("give one of `in_minutes` or `at`".to_string()),
+        (Some(minutes), None) => {
+            if !(1..=MAX_REMIND_MINUTES).contains(&minutes) {
+                return Err(format!(
+                    "`in_minutes` must be between 1 and {MAX_REMIND_MINUTES}"
+                ));
+            }
+            Ok(iso_from_ms(
+                now_ms.saturating_add(minutes.saturating_mul(60_000)),
+            ))
+        }
+        (None, Some(at)) => future_iso(&at, now_ms, "`at`"),
+    }
+}
+
+/// Where a bot-created schedule's run works, defaulting to a fresh chat.
+fn schedule_runs_in(args: &Value) -> Result<BotRunsIn, String> {
+    match optional_text(args, "runs_in", MAX_OPTION_CHARS) {
+        Ok(Some(word)) => match word.as_str() {
+            "new_chat" => Ok(BotRunsIn::NewChat),
+            "home_chat" => Ok(BotRunsIn::HomeChat),
+            _ => Err("`runs_in` must be new_chat or home_chat".to_string()),
+        },
+        Ok(None) => Ok(BotRunsIn::NewChat),
+        Err(message) => Err(message),
+    }
+}
+
+/// Where a bot-created schedule's outcome goes, defaulting to a notification.
+fn schedule_results_to(args: &Value) -> Result<BotResultsTo, String> {
+    match optional_text(args, "results_to", MAX_OPTION_CHARS) {
+        Ok(Some(word)) => match word.as_str() {
+            "chat" => Ok(BotResultsTo::Chat),
+            "notification" => Ok(BotResultsTo::Notification),
+            "none" => Ok(BotResultsTo::None),
+            _ => Err("`results_to` must be chat, notification or none".to_string()),
+        },
+        Ok(None) => Ok(BotResultsTo::Notification),
+        Err(message) => Err(message),
     }
 }
 
@@ -621,6 +934,184 @@ pub(super) async fn bot_item_list(ctx: &ToolContext, args: &Value) -> ToolResult
     ToolResult::Ok(Value::Array(items.iter().map(item_summary).collect()))
 }
 
+pub(super) async fn bot_schedule_create(ctx: &ToolContext, args: &Value) -> ToolResult {
+    let bot = match calling_bot(ctx).await {
+        Ok(bot) => bot,
+        Err(message) => return ToolResult::Err(message),
+    };
+    let title = match required_text(args, "title", MAX_SCHEDULE_TITLE_CHARS) {
+        Ok(title) => title,
+        Err(message) => return ToolResult::Err(message),
+    };
+    let prompt = match required_text(args, "prompt", MAX_SCHEDULE_PROMPT_CHARS) {
+        Ok(prompt) => prompt,
+        Err(message) => return ToolResult::Err(message),
+    };
+    let schedule = match args.get("schedule") {
+        Some(schedule) => match parse_bot_schedule(schedule) {
+            Ok(schedule) => schedule,
+            Err(message) => return ToolResult::Err(message),
+        },
+        None => return ToolResult::Err("`schedule` is required".to_string()),
+    };
+    let runs_in = match schedule_runs_in(args) {
+        Ok(runs_in) => runs_in,
+        Err(message) => return ToolResult::Err(message),
+    };
+    let results_to = match schedule_results_to(args) {
+        Ok(results_to) => results_to,
+        Err(message) => return ToolResult::Err(message),
+    };
+    let input = BotScheduleUpsertInput {
+        bot_id: bot.id,
+        id: None,
+        title,
+        prompt,
+        enabled: true,
+        schedule,
+        runs_in: Some(runs_in),
+        results_to: Some(results_to),
+    };
+    match crate::bot_rpc::save_bot_schedule(&ctx.state, input).await {
+        Ok(schedule) => ToolResult::Ok(json!({
+            "id": schedule.task.id,
+            "nextRunAt": schedule.task.next_run_at,
+        })),
+        Err(err) => ToolResult::Err(format!("Could not save the schedule: {}", err.message)),
+    }
+}
+
+pub(super) async fn bot_remind(ctx: &ToolContext, args: &Value) -> ToolResult {
+    let bot = match calling_bot(ctx).await {
+        Ok(bot) => bot,
+        Err(message) => return ToolResult::Err(message),
+    };
+    let message = match required_text(args, "message", MAX_REMINDER_CHARS) {
+        Ok(message) => message,
+        Err(message) => return ToolResult::Err(message),
+    };
+    let at = match parse_reminder_time(args, now_ms()) {
+        Ok(at) => at,
+        Err(message) => return ToolResult::Err(message),
+    };
+    let short = message.chars().take(60).collect::<String>();
+    let input = BotScheduleUpsertInput {
+        bot_id: bot.id,
+        id: None,
+        title: format!("Reminder: {short}"),
+        prompt: format!(
+            "Reminder you set earlier: {message}\n\
+             Tell the owner, or do the follow-up it describes."
+        ),
+        enabled: true,
+        schedule: ScheduledTaskUpsertSchedule::Once { run_at: at.clone() },
+        // A reminder is the bot's own business, so it stays in its home chat and tells the owner.
+        runs_in: Some(BotRunsIn::HomeChat),
+        results_to: Some(BotResultsTo::Notification),
+    };
+    match crate::bot_rpc::save_bot_schedule(&ctx.state, input).await {
+        Ok(schedule) => ToolResult::Ok(json!({ "id": schedule.task.id, "at": at })),
+        Err(err) => ToolResult::Err(format!("Could not save the reminder: {}", err.message)),
+    }
+}
+
+pub(super) async fn bot_schedule_list(ctx: &ToolContext, _args: &Value) -> ToolResult {
+    let bot = match calling_bot(ctx).await {
+        Ok(bot) => bot,
+        Err(message) => return ToolResult::Err(message),
+    };
+    let records = match ctx.state.store.list_bot_scheduled_tasks(&bot.id).await {
+        Ok(records) => records,
+        Err(err) => return ToolResult::Err(format!("Could not list the schedules: {err}")),
+    };
+    let mut entries = Vec::with_capacity(records.len());
+    for record in &records {
+        let schedule = match serde_json::to_value(&record.task.schedule) {
+            Ok(schedule) => schedule,
+            Err(err) => return ToolResult::Err(format!("Could not read a schedule: {err}")),
+        };
+        entries.push(json!({
+            "id": &record.task.id,
+            "title": &record.task.title,
+            // The task's own schedule, so the bot sees exactly what the scheduler will run.
+            "schedule": schedule,
+            "enabled": record.task.enabled,
+            "nextRunAt": record.task.next_run_at,
+            "lastRunStatus": &record.task.last_run_status,
+        }));
+    }
+    ToolResult::Ok(Value::Array(entries))
+}
+
+pub(super) async fn bot_schedule_delete(ctx: &ToolContext, args: &Value) -> ToolResult {
+    let bot = match calling_bot(ctx).await {
+        Ok(bot) => bot,
+        Err(message) => return ToolResult::Err(message),
+    };
+    let id = match required_text(args, "id", MAX_ID_CHARS) {
+        Ok(id) => id,
+        Err(message) => return ToolResult::Err(message),
+    };
+    // Passing the bot id makes the store refuse a schedule that belongs to someone else.
+    match crate::bot_rpc::delete_bot_schedule(&ctx.state, Some(&bot.id), &id).await {
+        Ok(()) => ToolResult::Ok(json!({ "deleted": id })),
+        Err(err) => ToolResult::Err(err.message),
+    }
+}
+
+pub(super) async fn bot_list(ctx: &ToolContext, _args: &Value) -> ToolResult {
+    let bot = match calling_bot(ctx).await {
+        Ok(bot) => bot,
+        Err(message) => return ToolResult::Err(message),
+    };
+    let bots = match ctx
+        .state
+        .store
+        .list_bots(&bot_home::bots_root(ctx.state.store.data_dir()))
+        .await
+    {
+        Ok(bots) => bots,
+        Err(err) => return ToolResult::Err(format!("Could not list the bots: {err}")),
+    };
+    let entries = bots
+        .iter()
+        .map(|each| {
+            json!({
+                "name": &each.name,
+                "slug": &each.slug,
+                "purpose": &each.purpose,
+                "paused": each.paused,
+                "isYou": each.id == bot.id,
+            })
+        })
+        .collect();
+    ToolResult::Ok(Value::Array(entries))
+}
+
+pub(super) async fn bot_chats(ctx: &ToolContext, _args: &Value) -> ToolResult {
+    let bot = match calling_bot(ctx).await {
+        Ok(bot) => bot,
+        Err(message) => return ToolResult::Err(message),
+    };
+    // `list_bot_threads` already skips archived chats, which is what the bot should see.
+    let threads = match ctx.state.store.list_bot_threads(&bot.id).await {
+        Ok(threads) => threads,
+        Err(err) => return ToolResult::Err(format!("Could not list the chats: {err}")),
+    };
+    let entries = threads
+        .iter()
+        .map(|thread| {
+            json!({
+                "threadId": &thread.id,
+                "title": &thread.title,
+                "updatedAt": iso_from_ms(thread.updated_at_ms),
+                "isHome": bot.home_thread_id.as_deref() == Some(thread.id.as_str()),
+            })
+        })
+        .collect();
+    ToolResult::Ok(Value::Array(entries))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -706,6 +1197,124 @@ mod tests {
         match parse_question(&too_many) {
             Ok(_) => panic!("a question with seven choices must fail"),
             Err(message) => assert!(message.contains("at most"), "{message}"),
+        }
+    }
+
+    #[test]
+    fn parse_bot_schedule_reads_every_allowed_type() {
+        let interval = match parse_bot_schedule(&json!({ "type": "interval", "every_minutes": 60 }))
+        {
+            Ok(schedule) => schedule,
+            Err(message) => panic!("expected an interval schedule: {message}"),
+        };
+        assert_eq!(
+            interval,
+            ScheduledTaskUpsertSchedule::Interval {
+                every_ms: 3_600_000
+            }
+        );
+
+        let fixed = match parse_bot_schedule(&json!({
+            "type": "fixed_time",
+            "time": "09:30",
+            "weekdays": [1, 3, 1],
+        })) {
+            Ok(schedule) => schedule,
+            Err(message) => panic!("expected a fixed-time schedule: {message}"),
+        };
+        assert_eq!(
+            fixed,
+            ScheduledTaskUpsertSchedule::FixedTime {
+                time_of_day: "09:30".to_string(),
+                weekdays: vec![1, 3],
+            }
+        );
+
+        // A fixed time without weekdays runs every day.
+        let daily = match parse_bot_schedule(&json!({ "type": "fixed_time", "time": "07:00" })) {
+            Ok(schedule) => schedule,
+            Err(message) => panic!("expected a daily schedule: {message}"),
+        };
+        assert_eq!(
+            daily,
+            ScheduledTaskUpsertSchedule::FixedTime {
+                time_of_day: "07:00".to_string(),
+                weekdays: Vec::new(),
+            }
+        );
+
+        let at = iso_from_ms(now_ms() + 3_600_000);
+        let once = match parse_bot_schedule(&json!({ "type": "once", "at": at })) {
+            Ok(schedule) => schedule,
+            Err(message) => panic!("expected a one-time schedule: {message}"),
+        };
+        assert_eq!(once, ScheduledTaskUpsertSchedule::Once { run_at: at });
+    }
+
+    #[test]
+    fn parse_bot_schedule_refuses_too_fast_webhook_and_bad_once() {
+        match parse_bot_schedule(&json!({ "type": "interval", "every_minutes": 5 })) {
+            Ok(schedule) => panic!("five minutes must be refused, got {schedule:?}"),
+            Err(message) => assert!(message.contains("15"), "{message}"),
+        }
+        match parse_bot_schedule(&json!({ "type": "interval", "every_minutes": 10_081 })) {
+            Ok(schedule) => panic!("more than a week must be refused, got {schedule:?}"),
+            Err(message) => assert!(message.contains("10080"), "{message}"),
+        }
+        match parse_bot_schedule(&json!({ "type": "webhook" })) {
+            Ok(schedule) => panic!("a webhook must be refused, got {schedule:?}"),
+            Err(message) => assert!(message.contains("webhook"), "{message}"),
+        }
+        let past = iso_from_ms(now_ms() - 60_000);
+        match parse_bot_schedule(&json!({ "type": "once", "at": past })) {
+            Ok(schedule) => panic!("a past time must be refused, got {schedule:?}"),
+            Err(message) => assert!(message.contains("future"), "{message}"),
+        }
+        let too_far = iso_from_ms(now_ms() + MAX_SCHEDULE_HORIZON_MS + 3_600_000);
+        match parse_bot_schedule(&json!({ "type": "once", "at": too_far })) {
+            Ok(schedule) => panic!("a time over a year out must be refused, got {schedule:?}"),
+            Err(message) => assert!(message.contains("366"), "{message}"),
+        }
+        match parse_bot_schedule(&json!({ "type": "once", "at": "tomorrow" })) {
+            Ok(schedule) => panic!("a bare word must be refused, got {schedule:?}"),
+            Err(message) => assert!(message.contains("ISO 8601"), "{message}"),
+        }
+    }
+
+    #[test]
+    fn parse_reminder_time_needs_exactly_one_time() {
+        let now = 1_000_000;
+        let in_an_hour = match parse_reminder_time(&json!({ "in_minutes": 60 }), now) {
+            Ok(at) => at,
+            Err(message) => panic!("expected a reminder time: {message}"),
+        };
+        assert_eq!(in_an_hour, iso_from_ms(now + 3_600_000));
+
+        let at_time = iso_from_ms(now + 3_600_000);
+        let at = match parse_reminder_time(&json!({ "at": at_time }), now) {
+            Ok(at) => at,
+            Err(message) => panic!("expected the same reminder time: {message}"),
+        };
+        assert_eq!(at, at_time);
+
+        match parse_reminder_time(&json!({}), now) {
+            Ok(at) => panic!("a reminder needs a time, got {at}"),
+            Err(message) => assert!(message.contains("in_minutes"), "{message}"),
+        }
+        match parse_reminder_time(
+            &json!({ "in_minutes": 5, "at": iso_from_ms(now + 60_000) }),
+            now,
+        ) {
+            Ok(at) => panic!("two times must be refused, got {at}"),
+            Err(message) => assert!(message.contains("exactly one"), "{message}"),
+        }
+        match parse_reminder_time(&json!({ "in_minutes": 0 }), now) {
+            Ok(at) => panic!("zero minutes must be refused, got {at}"),
+            Err(message) => assert!(message.contains("between 1"), "{message}"),
+        }
+        match parse_reminder_time(&json!({ "at": iso_from_ms(now - 1) }), now) {
+            Ok(at) => panic!("a past reminder must be refused, got {at}"),
+            Err(message) => assert!(message.contains("future"), "{message}"),
         }
     }
 }

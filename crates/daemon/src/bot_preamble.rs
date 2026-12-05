@@ -65,6 +65,9 @@ pub(crate) fn build_preamble(bot: &Bot, soul: &str, memory: &str) -> String {
          commitments you make (\"done means\" = how the owner can tell it's finished), keep \
          statuses current, and when you need the owner to decide, give the item a question with \
          short options instead of waiting in chat.\n\
+         - `bot_remind` / `bot_schedule_create` / `bot_schedule_list` / `bot_schedule_delete` — \
+         schedule your own follow-ups and recurring checks (at most every 15 minutes). \
+         `bot_list` / `bot_chats` — see the other bots and your own chats.\n\
          - You can read and edit files in your home folder. SOUL.md is who you are; keep it \
          current when the owner changes your purpose, rules or style.\n\
          \n\
@@ -220,6 +223,8 @@ mod tests {
         assert!(preamble.contains("This chat is one of your chats;"));
         assert!(preamble.contains("things they should see now."));
         assert!(preamble.contains("bot_item_add"));
+        assert!(preamble.contains("bot_remind"));
+        assert!(preamble.contains("bot_list"));
         assert!(preamble.contains("— via PR Reviewer (KingsCode)"));
         assert!(preamble.contains("/data/bots/pr-reviewer"));
         assert!(preamble.contains("# I review code"));

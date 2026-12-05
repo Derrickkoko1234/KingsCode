@@ -103,6 +103,12 @@ pub async fn call(ctx: &ToolContext, name: &str, args: Value) -> Option<ToolResu
         "bot_item_add" => bots::bot_item_add(ctx, &args).await,
         "bot_item_update" => bots::bot_item_update(ctx, &args).await,
         "bot_item_list" => bots::bot_item_list(ctx, &args).await,
+        "bot_schedule_create" => bots::bot_schedule_create(ctx, &args).await,
+        "bot_remind" => bots::bot_remind(ctx, &args).await,
+        "bot_schedule_list" => bots::bot_schedule_list(ctx, &args).await,
+        "bot_schedule_delete" => bots::bot_schedule_delete(ctx, &args).await,
+        "bot_list" => bots::bot_list(ctx, &args).await,
+        "bot_chats" => bots::bot_chats(ctx, &args).await,
         _ => return None,
     })
 }

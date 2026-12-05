@@ -23,6 +23,7 @@ pub mod lock;
 pub mod mcp;
 pub mod middleware;
 pub mod native_child_work;
+pub mod notifications;
 pub mod pr_rpc;
 pub mod project_folders;
 pub mod pty_rpc;

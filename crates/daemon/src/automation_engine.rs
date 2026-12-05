@@ -8,9 +8,11 @@
 
 use std::sync::Arc;
 
+use kingscode_core::NewNotification;
 use kingscode_protocol::{
     Automation, AutomationAction, AutomationCondition, AutomationRun, AutomationRunStatus,
-    AutomationTrigger, ScheduledTask, TaskThreadMode, ThreadCreateParams,
+    AutomationTrigger, NotificationAction, NotificationLevel, NotificationSourceKind, ScheduledTask,
+    TaskThreadMode, ThreadCreateParams,
 };
 use serde_json::{Value, json};
 use tracing::{info, warn};
@@ -579,9 +581,24 @@ impl AutomationEngine {
                 Ok(())
             }
             AutomationAction::Notify { message } => {
-                // There is no in-app notification channel yet, so the message is recorded on
-                // the run, where the automation's history shows it.
+                // The message goes to the run's history, where the automation's log shows it,
+                // and to the notification inbox, where the web app can show it.
                 detail.push(format!("note: {message}"));
+                let actions = match event.thread_id.clone() {
+                    Some(thread_id) => vec![NotificationAction::OpenThread { thread_id }],
+                    None => Vec::new(),
+                };
+                let input = NewNotification {
+                    source_kind: NotificationSourceKind::Automation,
+                    source_id: Some(automation.id.clone()),
+                    level: NotificationLevel::Info,
+                    title: automation.name.clone(),
+                    body: Some(message.clone()),
+                    actions,
+                };
+                if let Err(err) = crate::notifications::notify(state, input).await {
+                    return Err(format!("notify failed: {err}"));
+                }
                 Ok(())
             }
         }

@@ -67,7 +67,7 @@ pub const TOPIC_WORKFLOW_COUNTS: &str = "workflowCounts";
 /// Forwards a fresh snapshot on `topic` after each hub event `wants` accepts (and after a
 /// lagged receiver, which may have missed one). Held in the connection's per-topic slot, so a
 /// repeat subscription to the same topic replaces this one and other topics are untouched.
-fn spawn_topic_forwarder<F, Fut>(
+pub(crate) fn spawn_topic_forwarder<F, Fut>(
     state: &Arc<DaemonState>,
     reply_tx: &mpsc::WeakSender<WsOutbound>,
     subs: &crate::ws::ConnectionSubscriptions,

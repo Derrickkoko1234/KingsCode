@@ -38,6 +38,11 @@ env:
   GH_REPO: ${{ github.repository }}
   KINGSCODE_UPDATE_ENDPOINT_STABLE: https://github.com/${{ github.repository }}/releases/latest/download/latest.json
   KINGSCODE_UPDATE_ENDPOINT_BETA: https://github.com/${{ github.repository }}/releases/download/beta/latest.json
+  # Update downloads are served from Cloudflare R2 (bucket kingscode-updates, custom domain below)
+  # because GitHub release downloads are slow in many regions. The feeds stay on GitHub so
+  # installed builds keep finding updates; only the download URLs inside them point here.
+  UPDATES_CDN_BASE: https://updates.kingscode.dev
+  R2_BUCKET: kingscode-updates
 
 jobs:
   prepare:
@@ -227,13 +232,16 @@ jobs:
             --config "$RUNNER_TEMP/release.conf.json"
 
       - name: Collect release assets
+        env:
+          # Only point the feed at the CDN when the publish job can upload there.
+          ASSET_BASE_URL: ${{ secrets.R2_ACCESS_KEY_ID != '' && format('{0}/releases/{1}', env.UPDATES_CDN_BASE, needs.prepare.outputs.tag) || format('https://github.com/{0}/releases/download/{1}', github.repository, needs.prepare.outputs.tag) }}
         run: |
           node scripts/release/release.mjs collect \
             --label "${{ matrix.label }}" \
             --version "${{ needs.prepare.outputs.version }}" \
             --out release-out/assets \
             --fragments release-out/fragments \
-            --base-url "https://github.com/$GH_REPO/releases/download/${{ needs.prepare.outputs.tag }}"
+            --base-url "$ASSET_BASE_URL"
 
       # Workspace-relative paths: $RUNNER_TEMP has backslashes on Windows, which break globs.
       - name: Upload assets to the draft release
@@ -288,6 +296,26 @@ jobs:
             --out "$RUNNER_TEMP/final"
           gh release upload "$TAG" "$RUNNER_TEMP"/final/* --clobber
 
+      # Must finish before the feeds are published: the feeds' download URLs point here.
+      - name: Mirror release assets to the updates CDN
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+        run: |
+          if [ -z "$AWS_ACCESS_KEY_ID" ]; then
+            echo "::notice::R2 secrets not set; updates download from GitHub."
+            exit 0
+          fi
+          mkdir -p "$RUNNER_TEMP/mirror"
+          gh release download "$TAG" --dir "$RUNNER_TEMP/mirror"
+          # Assets never change once published, so caches may keep them forever.
+          aws s3 cp "$RUNNER_TEMP/mirror" "s3://$R2_BUCKET/releases/$TAG/" --recursive \
+            --endpoint-url "https://$R2_ACCOUNT_ID.r2.cloudflarestorage.com" \
+            --cache-control "public, max-age=31536000, immutable" --no-progress
+          echo "R2_ENABLED=true" >> "$GITHUB_ENV"
+
       - name: Publish
         run: |
           if [ "$PRERELEASE" = "true" ]; then
@@ -297,8 +325,22 @@ jobs:
           fi
 
       - name: Update the Beta update feed
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
         run: |
+          # Copies of the feeds on the CDN, for builds that check it first.
+          mirror_feed() {
+            aws s3 cp "$1" "s3://$R2_BUCKET/$2" \
+              --endpoint-url "https://$R2_ACCOUNT_ID.r2.cloudflarestorage.com" \
+              --cache-control "no-cache" --content-type application/json --no-progress
+          }
           feed="$RUNNER_TEMP/final/latest.json"
+          if [ "$R2_ENABLED" = "true" ] && [ -f "$feed" ] && [ "$PRERELEASE" != "true" ]; then
+            mirror_feed "$feed" stable/latest.json
+          fi
           if [ ! -f "$feed" ]; then
             echo "::notice::No signed updater artifacts (updater secrets not set); update feeds unchanged."
             exit 0
@@ -319,3 +361,6 @@ jobs:
               --notes "Holds the update feed (latest.json) that KingsCode Beta builds check for updates. Not a download: get Beta builds from the newest v*-beta.* release."
           fi
           gh release upload beta "$feed" --clobber
+          if [ "$R2_ENABLED" = "true" ]; then
+            mirror_feed "$feed" beta/latest.json
+          fi

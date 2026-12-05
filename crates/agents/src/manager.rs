@@ -56,8 +56,15 @@ const MID_TURN_INPUT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Maximum wait to enqueue an interrupt command onto a session actor's channel.
 const INTERRUPT_SEND_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Whether what follows a leading `~` makes it the home folder: nothing, or a separator.
+/// Windows also takes `\`, which is an ordinary file-name character on Unix.
+fn follows_home_tilde(rest: &str) -> bool {
+    rest.is_empty() || rest.starts_with('/') || (cfg!(windows) && rest.starts_with('\\'))
+}
+
 /// Puts `vars` over `base`, later entries winning. A value of `~`, or one starting with
-/// `~/`, is expanded against `base`'s `HOME` because no shell does it for these processes.
+/// `~/` (or `~\` on Windows), is expanded against `base`'s `HOME` because no shell does it
+/// for these processes.
 fn merge_agent_env(
     base: BTreeMap<String, String>,
     vars: &[AcpAgentEnvVar],
@@ -71,7 +78,7 @@ fn merge_agent_env(
         let home_relative = var
             .value
             .strip_prefix('~')
-            .filter(|rest| rest.is_empty() || rest.starts_with('/'));
+            .filter(|rest| follows_home_tilde(rest));
         let value = match (&home, home_relative) {
             (Some(home), Some(rest)) => format!("{home}{rest}"),
             _ => var.value.clone(),
@@ -2294,6 +2301,34 @@ mod tests {
                 ("HOME", "/Users/me/work"),
                 // Expansion uses the resolved HOME, not one the agent sets.
                 ("AFTER_HOME", "/Users/me/x"),
+            ])
+        );
+    }
+
+    #[test]
+    fn agent_env_expands_backslash_tildes_on_windows_only() {
+        let merged = merge_agent_env(
+            env_map(&[("USERPROFILE", r"C:\Users\me")]),
+            &vars(&[
+                ("BACKSLASH", r"~\.config\agent"),
+                ("SLASH", "~/.config/agent"),
+                ("JUST_HOME", "~"),
+                ("OTHER_USER", r"~someone\dir"),
+            ]),
+        );
+        let backslash = if cfg!(windows) {
+            r"C:\Users\me\.config\agent"
+        } else {
+            r"~\.config\agent"
+        };
+        assert_eq!(
+            merged,
+            env_map(&[
+                ("USERPROFILE", r"C:\Users\me"),
+                ("BACKSLASH", backslash),
+                ("SLASH", r"C:\Users\me/.config/agent"),
+                ("JUST_HOME", r"C:\Users\me"),
+                ("OTHER_USER", r"~someone\dir"),
             ])
         );
     }

@@ -400,6 +400,7 @@ import {
 import { deriveThreadTitleSeed } from "@t3tools/client-runtime/operations";
 import {
   type ComposerContextInlineContent,
+  type ComposerContextThreadReadTool,
   projectComposerContextForProvider,
 } from "@t3tools/shared/composerContextReferences";
 import { resolveComposerContextInline } from "./kingsCodeContextInline";
@@ -3018,6 +3019,15 @@ export function idleCompactionFieldOf(contextJson: unknown): {
   return mode === "beforeCacheExpires" || mode === "onReturn" ? { idleCompaction: mode } : {};
 }
 
+/**
+ * The KingsCode MCP server's thread reader (`crates/daemon/src/mcp/tools/threads.rs`), named
+ * for a referenced thread or response whose text could not be inlined.
+ */
+const KINGSCODE_THREAD_READ_TOOL: ComposerContextThreadReadTool = {
+  name: "thread_read",
+  paging: "beforeSeq=nextBeforeSeq",
+};
+
 function buildSendContextPayload(
   text: string,
   context: OrchestrationMessageContext | undefined,
@@ -3033,6 +3043,7 @@ function buildSendContextPayload(
         text,
         records: context.records,
         ...(inline ? { inline } : {}),
+        readTool: KINGSCODE_THREAD_READ_TOOL,
       }),
       context,
       skillPaths,

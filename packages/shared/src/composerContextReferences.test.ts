@@ -716,4 +716,63 @@ describe("projectComposerContextForProvider inline content", () => {
     expect(projected).not.toContain("t3_thread_read");
     expect(projected).toContain("history is not available");
   });
+
+  const readTool = { name: "thread_read", paging: "beforeSeq=nextBeforeSeq" };
+
+  it("names the agent's own read tool when the thread isn't inlined", () => {
+    for (const inline of [undefined, new Map()]) {
+      const projected = projectComposerContextForProvider({
+        text,
+        records: [record],
+        ...(inline ? { inline } : {}),
+        readTool,
+      });
+      expect(projected).not.toContain("t3_thread_read");
+      expect(projected).not.toContain("history is not available");
+      expect(projected).toContain('thread_read({"threadId":"thread-ref"})');
+      expect(projected).toContain("page with beforeSeq=nextBeforeSeq");
+    }
+  });
+
+  it("still inlines the transcript when a read tool is also given", () => {
+    const projected = projectComposerContextForProvider({
+      text,
+      records: [record],
+      inline: new Map([[record.contextId, "user: hi"]]),
+      readTool,
+    });
+    expect(projected).toContain("user: hi");
+    expect(projected).not.toContain("thread_read(");
+  });
+
+  it("points a reply that isn't inlined at the agent's read tool", () => {
+    const projected = projectComposerContextForProvider({
+      text: "[Earlier answer](t3-context://v1/response/response_r1) go on",
+      records: [
+        {
+          version: 1,
+          kind: "response",
+          contextId: ctx("response_r1"),
+          label: "Earlier answer",
+          citation: {
+            version: 1,
+            environmentId: "env-1" as never,
+            threadId: "main" as never,
+            messageId: "m1" as never,
+            text: "Earlier answer\n\nwith detail.",
+            start: 0,
+            end: 28,
+            prefix: "",
+            suffix: "",
+          },
+          itemId: "item-1" as never,
+        },
+      ],
+      inline: new Map(),
+      readTool,
+    });
+    expect(projected).toContain("starts: Earlier answer with detail.");
+    expect(projected).toContain('Read it in full in its thread: thread_read({"threadId":"main"})');
+    expect(projected).not.toContain("t3_thread_read");
+  });
 });

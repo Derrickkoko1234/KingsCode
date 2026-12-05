@@ -8,7 +8,7 @@ import type { ModelSelection, RuntimeMode } from "@t3tools/contracts";
 import { useNavigate } from "@tanstack/react-router";
 import { useGT, useMessages } from "gt-react";
 import { CalendarClockIcon, CheckIcon, PlusIcon, ZapIcon } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 
 import { usePrimarySettings } from "../../hooks/useSettings";
 import { cn } from "../../lib/utils";
@@ -88,6 +88,23 @@ export function NewBotDialog({
   const defaultModel = scheduledTaskDefaultModel(settings, null, entries);
   const shownModel = model ?? defaultModel;
 
+  /** Moves on from the gallery, prefilled from the template or emptied for a blank bot. */
+  const pick = useCallback((picked: BotTemplate | null) => {
+    setTemplate(picked);
+    setName(picked?.name ?? "");
+    setPurpose(picked?.summary ?? "");
+    setAvatar(picked?.avatar ?? blankAvatar());
+    // Everything a template brings starts on: the owner sees each one in the last step.
+    setEnabledTriggers(
+      new Set([
+        ...(picked?.schedules.map((schedule) => schedule.title) ?? []),
+        ...(picked?.eventTriggers.map((trigger) => trigger.name) ?? []),
+      ]),
+    );
+    setError(null);
+    setStep("profile");
+  }, []);
+
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reads the gallery from the daemon each time the dialog opens or Retry is pressed
   useEffect(() => {
     if (!open) return;
@@ -109,9 +126,7 @@ export function NewBotDialog({
     return () => {
       active = false;
     };
-    // `pick` only sets state; re-running for it would reset the form while it is being filled.
-    // oxlint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, templatesAttempt, initialTemplateId]);
+  }, [open, templatesAttempt, initialTemplateId, pick]);
 
   const close = (next: boolean) => {
     if (!next) {
@@ -128,23 +143,6 @@ export function NewBotDialog({
     }
     onOpenChange(next);
   };
-
-  /** Moves on from the gallery, prefilled from the template or emptied for a blank bot. */
-  function pick(picked: BotTemplate | null) {
-    setTemplate(picked);
-    setName(picked?.name ?? "");
-    setPurpose(picked?.summary ?? "");
-    setAvatar(picked?.avatar ?? blankAvatar());
-    // Everything a template brings starts on: the owner sees each one in the last step.
-    setEnabledTriggers(
-      new Set([
-        ...(picked?.schedules.map((schedule) => schedule.title) ?? []),
-        ...(picked?.eventTriggers.map((trigger) => trigger.name) ?? []),
-      ]),
-    );
-    setError(null);
-    setStep("profile");
-  }
 
   const triggerCount =
     template === null ? 0 : template.schedules.length + template.eventTriggers.length;

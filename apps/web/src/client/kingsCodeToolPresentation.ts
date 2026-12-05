@@ -185,6 +185,54 @@ export function acpToolNameFromTitle(title: string): string | null {
   return name && !/\s/u.test(name) ? name : null;
 }
 
+export interface ExtractedPlanStep {
+  readonly text: string;
+  readonly status: string;
+}
+
+const PLAN_STEP_TEXT_KEYS = ["title", "content", "step", "text"] as const;
+
+/**
+ * Extracts checklist steps from tool calls that manage a live task list directly
+ * (Antigravity `update_steps`, Claude Code `TodoWrite`, Codex `update_plan`), returning
+ * `null` for any other tool call.
+ */
+export function extractPlanStepsFromToolCall(
+  call: AcpToolCall,
+): ReadonlyArray<ExtractedPlanStep> | null {
+  const toolName = acpToolNameFromTitle(call.title)?.toLowerCase();
+  if (!toolName) return null;
+  const input = inputRecord(call.rawInput);
+  if (!input) return null;
+
+  let rawEntries: unknown;
+  if (toolName === "update_steps" || toolName === "update_plan") {
+    rawEntries = input.steps ?? input.plan;
+  } else if (toolName === "todowrite") {
+    rawEntries = input.todos;
+  } else {
+    return null;
+  }
+
+  if (!Array.isArray(rawEntries)) return null;
+  const steps: ExtractedPlanStep[] = [];
+  for (const entry of rawEntries) {
+    const record = inputRecord(entry);
+    if (!record) continue;
+    let text: string | undefined;
+    for (const key of PLAN_STEP_TEXT_KEYS) {
+      text = trimmed(record[key]);
+      if (text !== undefined) break;
+    }
+    if (text === undefined) continue;
+    steps.push({
+      text,
+      status: trimmed(record.status) ?? "pending",
+    });
+  }
+  return steps;
+}
+
 const KIND_TOOL_NAMES: Readonly<Record<string, string>> = {
   read: "Read",
   edit: "Edit",

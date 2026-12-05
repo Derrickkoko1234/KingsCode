@@ -19,6 +19,39 @@ const END_SENTINEL: &[u8] = b"__KINGSCODE_ENV_END__";
 
 const HAZARDOUS_VARS: [&str; 5] = ["PWD", "OLDPWD", "SHLVL", "_", "CLAUDECODE"];
 
+/// Variables a Claude Code session sets for the processes it runs, removed when KingsCode
+/// itself was started inside one (`CLAUDECODE` is set). They describe that session, not the
+/// user's setup: its ids and entry point (which make a child Claude Code act as part of it),
+/// its host's sockets, tokens and folders, and the signed-in account. Claude Code settings
+/// a user sets on purpose, such as `CLAUDE_CODE_USE_BEDROCK` or `CLAUDE_CODE_GIT_BASH_PATH`,
+/// are not on this list.
+const CLAUDE_SESSION_VARS: &[&str] = &[
+    "CLAUDE_AGENT_SDK_MCP_NO_PREFIX",
+    "CLAUDE_AGENT_SDK_VERSION",
+    "CLAUDE_CODE_ACCOUNT_UUID",
+    "CLAUDE_CODE_CHILD_NOTES_DIR",
+    "CLAUDE_CODE_CHILD_SESSION",
+    "CLAUDE_CODE_DESKTOP_APP_VERSION",
+    "CLAUDE_CODE_ENABLE_ASK_USER_QUESTION_TOOL",
+    "CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CLAUDE_CODE_EXECPATH",
+    "CLAUDE_CODE_HOST_SESSION_ID",
+    "CLAUDE_CODE_HOST_SHORT_SCRATCHPAD",
+    "CLAUDE_CODE_HOST_SHORT_TEMP_DIRS",
+    "CLAUDE_CODE_MESSAGING_SOCKET",
+    "CLAUDE_CODE_MESSAGING_TOKEN",
+    "CLAUDE_CODE_ORGANIZATION_UUID",
+    "CLAUDE_CODE_SDK_HAS_HOST_AUTH_REFRESH",
+    "CLAUDE_CODE_SESSION_ATTENDED",
+    "CLAUDE_CODE_SESSION_ID",
+    "CLAUDE_CODE_SSE_PORT",
+    "CLAUDE_CODE_STARTUP_FAILURE_RESULTS",
+    "CLAUDE_CODE_TERMINAL_MCP_TOOLS",
+    "CLAUDE_CODE_USER_EMAIL",
+    "CLAUDE_PID",
+];
+
 /// Resolves the user's login shell via OS user records with platform fallback.
 pub fn resolve_login_shell() -> String {
     #[cfg(unix)]
@@ -125,6 +158,11 @@ pub fn sanitize_env(
     mut env_map: BTreeMap<String, String>,
     managed_bin_dir: &Path,
 ) -> BTreeMap<String, String> {
+    if env_map.contains_key("CLAUDECODE") {
+        for key in CLAUDE_SESSION_VARS {
+            env_map.remove(*key);
+        }
+    }
     for key in HAZARDOUS_VARS {
         env_map.remove(key);
     }
@@ -617,6 +655,39 @@ mod tests {
         assert_eq!(
             parsed.get("PATH").map(String::as_str),
             Some("/opt/homebrew/bin")
+        );
+    }
+
+    #[test]
+    fn strips_a_parent_claude_code_sessions_vars_but_keeps_user_settings() {
+        let mut input = std::collections::BTreeMap::new();
+        input.insert("CLAUDECODE".to_string(), "1".to_string());
+        for key in super::CLAUDE_SESSION_VARS {
+            input.insert((*key).to_string(), "from-the-session".to_string());
+        }
+        input.insert("CLAUDE_CODE_USE_BEDROCK".to_string(), "1".to_string());
+        input.insert(
+            "CLAUDE_CODE_GIT_BASH_PATH".to_string(),
+            "C:\\Git\\bin\\bash.exe".to_string(),
+        );
+
+        let sanitized = sanitize_env(input, std::path::Path::new("/Users/test/.kingscode/bin"));
+        let leaked: Vec<&String> = sanitized
+            .keys()
+            .filter(|key| key.starts_with("CLAUDE"))
+            .collect();
+        assert_eq!(leaked, ["CLAUDE_CODE_GIT_BASH_PATH", "CLAUDE_CODE_USE_BEDROCK"]);
+    }
+
+    #[test]
+    fn keeps_claude_vars_when_not_started_inside_claude_code() {
+        let mut input = std::collections::BTreeMap::new();
+        input.insert("CLAUDE_CODE_ENTRYPOINT".to_string(), "cli".to_string());
+
+        let sanitized = sanitize_env(input, std::path::Path::new("/Users/test/.kingscode/bin"));
+        assert_eq!(
+            sanitized.get("CLAUDE_CODE_ENTRYPOINT").map(String::as_str),
+            Some("cli")
         );
     }
 

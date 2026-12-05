@@ -19,7 +19,7 @@ use thiserror::Error;
 
 pub use blobs::{BLOB_SPILL_THRESHOLD_BYTES, BlobRecord, DEFAULT_UNBOUND_BLOB_MAX_AGE_MS};
 pub use automation::{AutomationRecord, ScheduledTaskClaim, ScheduledTaskRecord};
-pub use bots::{BotPatch, NewBot, NewNotification};
+pub use bots::{BotFailureState, BotPatch, NewBot, NewNotification};
 pub use bus::{EventBus, GlobalBroadcastItem, ThreadBroadcastItem};
 pub use db::CoreDb;
 pub use fork::{ForkThreadRequest, ForkedThread};

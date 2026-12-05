@@ -320,6 +320,11 @@ impl DaemonHandle {
             Ok(stranded) => info!(stranded, "marked interrupted automation runs as failed"),
             Err(err) => warn!(error = %err, "could not reconcile automation runs"),
         }
+        match store.reconcile_bot_runs().await {
+            Ok(0) => {}
+            Ok(stranded) => info!(stranded, "marked interrupted bot runs as failed"),
+            Err(err) => warn!(error = %err, "could not reconcile bot runs"),
+        }
 
         let settings = match store.get_settings().await {
             Ok(s) => s,

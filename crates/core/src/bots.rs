@@ -6,8 +6,9 @@
 use std::path::{Path, PathBuf};
 
 use kingscode_protocol::{
-    Bot, BotAvatar, BotLimits, BotNotificationPolicy, BotTools, Notification, NotificationAction,
-    NotificationLevel, NotificationSourceKind, RuntimeMode, TaskModelSelection, Thread,
+    Bot, BotAvatar, BotLimits, BotNotificationPolicy, BotRun, BotRunStatus, BotTools, Notification,
+    NotificationAction, NotificationLevel, NotificationSourceKind, RuntimeMode, TaskModelSelection,
+    Thread,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -27,6 +28,10 @@ const BOT_COLUMNS: &str = "id, slug, name, purpose, avatar_json, template_id, pr
 /// Columns `row_to_notification` reads, in `SELECT` order.
 const NOTIFICATION_COLUMNS: &str = "id, source_kind, source_id, level, title, body, actions_json, \
     read_at_ms, created_at_ms";
+
+/// Columns `row_to_bot_run` reads, in `SELECT` order.
+const BOT_RUN_COLUMNS: &str = "id, bot_id, automation_id, thread_id, subject, status, summary, \
+    error, started_at_ms, finished_at_ms";
 
 /// How many notifications the inbox keeps before the oldest are pruned.
 const NOTIFICATION_KEEP: i64 = 500;
@@ -132,6 +137,29 @@ fn parse_notification_level(raw: &str) -> NotificationLevel {
     }
 }
 
+fn bot_run_status_str(status: BotRunStatus) -> &'static str {
+    match status {
+        BotRunStatus::Queued => "queued",
+        BotRunStatus::Running => "running",
+        BotRunStatus::Done => "done",
+        BotRunStatus::Quiet => "quiet",
+        BotRunStatus::Failed => "failed",
+        BotRunStatus::Cancelled => "cancelled",
+    }
+}
+
+fn parse_bot_run_status(raw: &str) -> BotRunStatus {
+    match raw {
+        "queued" => BotRunStatus::Queued,
+        "running" => BotRunStatus::Running,
+        "done" => BotRunStatus::Done,
+        "quiet" => BotRunStatus::Quiet,
+        "failed" => BotRunStatus::Failed,
+        "cancelled" => BotRunStatus::Cancelled,
+        _ => BotRunStatus::Queued,
+    }
+}
+
 /// A name cut to `max_chars` characters without splitting one.
 fn truncate_chars(text: &str, max_chars: usize) -> &str {
     match text.char_indices().nth(max_chars) {
@@ -218,6 +246,15 @@ pub struct NewNotification {
     pub title: String,
     pub body: Option<String>,
     pub actions: Vec<NotificationAction>,
+}
+
+/// How a recorded run result changed the bot's failure streak.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotFailureState {
+    /// How many runs in a row have now failed.
+    pub consecutive_failures: i64,
+    /// True when this result reached the bot's limit and paused it.
+    pub paused_now: bool,
 }
 
 fn row_to_bot(row: &SqliteRow, home_root: &Path) -> Result<Bot, CoreError> {
@@ -377,6 +414,61 @@ fn row_to_notification(row: &SqliteRow) -> Result<Notification, CoreError> {
         actions,
         read_at: read_at_ms.map(iso_from_ms),
         created_at: iso_from_ms(created_at_ms),
+    })
+}
+
+fn row_to_bot_run(row: &SqliteRow) -> Result<BotRun, CoreError> {
+    let id = match row_str(row, "id") {
+        Ok(value) => value,
+        Err(err) => return Err(err),
+    };
+    let bot_id = match row_str(row, "bot_id") {
+        Ok(value) => value,
+        Err(err) => return Err(err),
+    };
+    let automation_id = match row_opt_str(row, "automation_id") {
+        Ok(value) => value,
+        Err(err) => return Err(err),
+    };
+    let thread_id = match row_opt_str(row, "thread_id") {
+        Ok(value) => value,
+        Err(err) => return Err(err),
+    };
+    let subject = match row_opt_str(row, "subject") {
+        Ok(value) => value,
+        Err(err) => return Err(err),
+    };
+    let status_raw = match row_str(row, "status") {
+        Ok(value) => value,
+        Err(err) => return Err(err),
+    };
+    let summary = match row_opt_str(row, "summary") {
+        Ok(value) => value,
+        Err(err) => return Err(err),
+    };
+    let error = match row_opt_str(row, "error") {
+        Ok(value) => value,
+        Err(err) => return Err(err),
+    };
+    let started_at_ms = match row_i64(row, "started_at_ms") {
+        Ok(value) => value,
+        Err(err) => return Err(err),
+    };
+    let finished_at_ms = match row_opt_i64(row, "finished_at_ms") {
+        Ok(value) => value,
+        Err(err) => return Err(err),
+    };
+    Ok(BotRun {
+        id,
+        bot_id,
+        automation_id,
+        thread_id,
+        subject,
+        status: parse_bot_run_status(&status_raw),
+        summary,
+        error,
+        started_at: iso_from_ms(started_at_ms),
+        finished_at: finished_at_ms.map(iso_from_ms),
     })
 }
 
@@ -830,6 +922,291 @@ impl CoreStore {
             threads.push(thread);
         }
         Ok(threads)
+    }
+
+    // ---- Bot runs --------------------------------------------------------------------------
+
+    /// Starts a run: inserts it as `running` with `started_at_ms = now`.
+    ///
+    /// # Errors
+    /// `Database` when the row cannot be written or read back.
+    pub async fn begin_bot_run(
+        &self,
+        bot_id: &str,
+        automation_id: Option<&str>,
+        subject: Option<&str>,
+    ) -> Result<BotRun, CoreError> {
+        let id = Uuid::new_v4().to_string();
+        if let Err(err) = sqlx::query(
+            "INSERT INTO bot_runs (id, bot_id, automation_id, subject, status, started_at_ms) \
+             VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&id)
+        .bind(bot_id)
+        .bind(automation_id)
+        .bind(subject)
+        .bind(bot_run_status_str(BotRunStatus::Running))
+        .bind(now_epoch_ms())
+        .execute(self.db().writer())
+        .await
+        {
+            return Err(db_err("begin_bot_run", err));
+        }
+        self.get_bot_run(&id).await
+    }
+
+    /// Records the chat a run wrote to.
+    ///
+    /// # Errors
+    /// `NotFound` when no run has `run_id`.
+    pub async fn set_bot_run_thread(&self, run_id: &str, thread_id: &str) -> Result<(), CoreError> {
+        match sqlx::query("UPDATE bot_runs SET thread_id = ? WHERE id = ?")
+            .bind(thread_id)
+            .bind(run_id)
+            .execute(self.db().writer())
+            .await
+        {
+            Ok(done) if done.rows_affected() == 0 => {
+                Err(CoreError::NotFound(format!("bot run '{run_id}'")))
+            }
+            Ok(_) => Ok(()),
+            Err(err) => Err(db_err("set_bot_run_thread", err)),
+        }
+    }
+
+    /// Finishes a run, keeping at most 1000 characters of summary and 2000 of error.
+    ///
+    /// # Errors
+    /// `NotFound` when no run has `run_id`; `Database` when the row cannot be written or read
+    /// back.
+    pub async fn finish_bot_run(
+        &self,
+        run_id: &str,
+        status: BotRunStatus,
+        summary: Option<&str>,
+        error: Option<&str>,
+    ) -> Result<BotRun, CoreError> {
+        let summary = summary.map(|text| truncate_chars(text, 1000));
+        let error = error.map(|text| truncate_chars(text, 2000));
+        match sqlx::query(
+            "UPDATE bot_runs SET status = ?, summary = ?, error = ?, finished_at_ms = ? \
+             WHERE id = ?",
+        )
+        .bind(bot_run_status_str(status))
+        .bind(summary)
+        .bind(error)
+        .bind(now_epoch_ms())
+        .bind(run_id)
+        .execute(self.db().writer())
+        .await
+        {
+            Ok(done) if done.rows_affected() == 0 => {
+                return Err(CoreError::NotFound(format!("bot run '{run_id}'")));
+            }
+            Ok(_) => (),
+            Err(err) => return Err(db_err("finish_bot_run", err)),
+        }
+        self.get_bot_run(run_id).await
+    }
+
+    /// Reads one run.
+    ///
+    /// # Errors
+    /// `NotFound` when no run has `run_id`.
+    pub async fn get_bot_run(&self, run_id: &str) -> Result<BotRun, CoreError> {
+        let row_opt = match sqlx::query(&format!(
+            "SELECT {BOT_RUN_COLUMNS} FROM bot_runs WHERE id = ?"
+        ))
+        .bind(run_id)
+        .fetch_optional(self.db().reader())
+        .await
+        {
+            Ok(row_opt) => row_opt,
+            Err(err) => return Err(db_err("get_bot_run", err)),
+        };
+        match row_opt {
+            Some(row) => row_to_bot_run(&row),
+            None => Err(CoreError::NotFound(format!("bot run '{run_id}'"))),
+        }
+    }
+
+    /// A bot's runs, newest first, at most `limit` (clamped to 1..=200).
+    ///
+    /// # Errors
+    /// `Database` when the rows cannot be read.
+    pub async fn list_bot_runs(&self, bot_id: &str, limit: i64) -> Result<Vec<BotRun>, CoreError> {
+        let limit = limit.clamp(1, 200);
+        let rows = match sqlx::query(&format!(
+            "SELECT {BOT_RUN_COLUMNS} FROM bot_runs WHERE bot_id = ? \
+             ORDER BY started_at_ms DESC, rowid DESC LIMIT ?"
+        ))
+        .bind(bot_id)
+        .bind(limit)
+        .fetch_all(self.db().reader())
+        .await
+        {
+            Ok(rows) => rows,
+            Err(err) => return Err(db_err("list_bot_runs", err)),
+        };
+        rows.iter().map(row_to_bot_run).collect()
+    }
+
+    /// How many of a bot's runs are queued or running.
+    ///
+    /// # Errors
+    /// `Database` when the count cannot be read.
+    pub async fn count_running_bot_runs(&self, bot_id: &str) -> Result<i64, CoreError> {
+        match sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM bot_runs WHERE bot_id = ? AND status IN (?, ?)",
+        )
+        .bind(bot_id)
+        .bind(bot_run_status_str(BotRunStatus::Queued))
+        .bind(bot_run_status_str(BotRunStatus::Running))
+        .fetch_one(self.db().reader())
+        .await
+        {
+            Ok(count) => Ok(count),
+            Err(err) => Err(db_err("count_running_bot_runs", err)),
+        }
+    }
+
+    /// How many of a bot's runs started at or after `since_ms`.
+    ///
+    /// # Errors
+    /// `Database` when the count cannot be read.
+    pub async fn count_bot_runs_since(
+        &self,
+        bot_id: &str,
+        since_ms: i64,
+    ) -> Result<i64, CoreError> {
+        match sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM bot_runs WHERE bot_id = ? AND started_at_ms >= ?",
+        )
+        .bind(bot_id)
+        .bind(since_ms)
+        .fetch_one(self.db().reader())
+        .await
+        {
+            Ok(count) => Ok(count),
+            Err(err) => Err(db_err("count_bot_runs_since", err)),
+        }
+    }
+
+    /// Records how a run ended: a success clears the bot's failure streak, a failure extends
+    /// it and pauses the bot when it reaches the bot's limit.
+    ///
+    /// # Errors
+    /// `NotFound` when no bot has `bot_id`; `Serialization` when the limits cannot be decoded;
+    /// `Database` when the bot row cannot be read or written.
+    pub async fn record_bot_run_result(
+        &self,
+        bot_id: &str,
+        failed: bool,
+    ) -> Result<BotFailureState, CoreError> {
+        let mut tx = match self.db().writer().begin().await {
+            Ok(tx) => tx,
+            Err(err) => return Err(db_err("record_bot_run_result begin", err)),
+        };
+        let row = match sqlx::query(
+            "SELECT consecutive_failures, paused, limits_json FROM bots WHERE id = ?",
+        )
+        .bind(bot_id)
+        .fetch_optional(&mut *tx)
+        .await
+        {
+            Ok(Some(row)) => row,
+            Ok(None) => return Err(CoreError::NotFound(format!("bot '{bot_id}'"))),
+            Err(err) => return Err(db_err("record_bot_run_result read", err)),
+        };
+        let failures = match row_i64(&row, "consecutive_failures") {
+            Ok(value) => value,
+            Err(err) => return Err(err),
+        };
+        let paused = match row_bool(&row, "paused") {
+            Ok(value) => value,
+            Err(err) => return Err(err),
+        };
+        let limits: BotLimits = match decode_row(&row, "limits_json", "bot limits") {
+            Ok(value) => value,
+            Err(err) => return Err(err),
+        };
+
+        if !failed {
+            if let Err(err) = sqlx::query(
+                "UPDATE bots SET consecutive_failures = 0, updated_at_ms = ? WHERE id = ?",
+            )
+            .bind(now_epoch_ms())
+            .bind(bot_id)
+            .execute(&mut *tx)
+            .await
+            {
+                return Err(db_err("record_bot_run_result reset", err));
+            }
+            if let Err(err) = tx.commit().await {
+                return Err(db_err("record_bot_run_result commit", err));
+            }
+            return Ok(BotFailureState {
+                consecutive_failures: 0,
+                paused_now: false,
+            });
+        }
+
+        let streak = failures + 1;
+        let limit = limits.stop_after_consecutive_failures;
+        let pause = limit > 0 && streak >= limit && !paused;
+        let result = if pause {
+            let reason = format!("Paused after {streak} failed runs in a row.");
+            sqlx::query(
+                "UPDATE bots SET consecutive_failures = ?, paused = 1, disabled_reason = ?, \
+                 updated_at_ms = ? WHERE id = ?",
+            )
+            .bind(streak)
+            .bind(&reason)
+            .bind(now_epoch_ms())
+            .bind(bot_id)
+            .execute(&mut *tx)
+            .await
+        } else {
+            sqlx::query("UPDATE bots SET consecutive_failures = ?, updated_at_ms = ? WHERE id = ?")
+                .bind(streak)
+                .bind(now_epoch_ms())
+                .bind(bot_id)
+                .execute(&mut *tx)
+                .await
+        };
+        if let Err(err) = result {
+            return Err(db_err("record_bot_run_result write", err));
+        }
+        if let Err(err) = tx.commit().await {
+            return Err(db_err("record_bot_run_result commit", err));
+        }
+        Ok(BotFailureState {
+            consecutive_failures: streak,
+            paused_now: pause,
+        })
+    }
+
+    /// Fails every run a crash left queued or running. Returns how many were failed.
+    ///
+    /// # Errors
+    /// `Database` when the rows cannot be written.
+    pub async fn reconcile_bot_runs(&self) -> Result<u64, CoreError> {
+        let now_ms = now_epoch_ms();
+        match sqlx::query(
+            "UPDATE bot_runs SET status = ?, error = ?, finished_at_ms = ? \
+             WHERE status IN (?, ?)",
+        )
+        .bind(bot_run_status_str(BotRunStatus::Failed))
+        .bind("KingsCode restarted during this run.")
+        .bind(now_ms)
+        .bind(bot_run_status_str(BotRunStatus::Queued))
+        .bind(bot_run_status_str(BotRunStatus::Running))
+        .execute(self.db().writer())
+        .await
+        {
+            Ok(done) => Ok(done.rows_affected()),
+            Err(err) => Err(db_err("reconcile_bot_runs", err)),
+        }
     }
 
     // ---- Notifications ---------------------------------------------------------------------

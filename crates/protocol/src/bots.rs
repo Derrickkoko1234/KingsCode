@@ -357,6 +357,110 @@ pub struct BotChatsNewResult {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Bot runs
+// ---------------------------------------------------------------------------------------------
+
+/// Which of a bot's chats a triggered run writes to.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum BotRunsIn {
+    /// A fresh chat for this run.
+    #[default]
+    NewChat,
+    /// The bot's home chat, so its work stays in one place.
+    HomeChat,
+}
+
+/// Where a run with something to say leaves it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum BotResultsTo {
+    /// The chat the run wrote to.
+    #[default]
+    Chat,
+    /// The notification inbox.
+    Notification,
+    /// Nowhere; the run only records its outcome.
+    None,
+}
+
+/// How far one wake-up of a bot has got.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum BotRunStatus {
+    Queued,
+    Running,
+    /// The run finished and has something to show.
+    Done,
+    /// The run finished and had nothing worth reporting.
+    Quiet,
+    Failed,
+    Cancelled,
+}
+
+/// One wake-up of a bot: a turn in one of its chats started by a trigger.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BotRun {
+    pub id: String,
+    pub bot_id: String,
+    /// The automation that triggered the run, if one did.
+    pub automation_id: Option<String>,
+    /// The chat the run wrote to; null until it starts one.
+    pub thread_id: Option<String>,
+    /// What the run is about, in the user's words.
+    pub subject: Option<String>,
+    pub status: BotRunStatus,
+    pub summary: Option<String>,
+    pub error: Option<String>,
+    /// ISO 8601.
+    pub started_at: String,
+    /// ISO 8601; null while the run is still going.
+    pub finished_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BotRunsListInput {
+    pub id: String,
+    #[serde(default)]
+    #[ts(optional)]
+    #[ts(type = "number")]
+    pub limit: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BotRunsListResult {
+    /// The bot's runs, newest first.
+    pub runs: Vec<BotRun>,
+}
+
+/// `bots.runNow`: start a run at once, optionally with the prompt to use.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BotRunNowInput {
+    pub id: String,
+    #[serde(default)]
+    #[ts(optional)]
+    pub prompt: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BotRunNowResult {
+    pub run: BotRun,
+}
+
+// ---------------------------------------------------------------------------------------------
 // Notifications
 // ---------------------------------------------------------------------------------------------
 
@@ -484,5 +588,28 @@ mod tests {
             Err(err) => panic!("expected OpenThread to serialize: {err}"),
         };
         assert_eq!(json, r#"{"type":"open_thread","threadId":"t1"}"#);
+    }
+
+    #[test]
+    fn run_bot_action_decodes_with_its_defaults() {
+        let action: crate::AutomationAction =
+            match serde_json::from_str(r#"{"type":"run_bot","botId":"b1","prompt":"p"}"#) {
+                Ok(action) => action,
+                Err(err) => panic!("expected RunBot to decode: {err}"),
+            };
+        match action {
+            crate::AutomationAction::RunBot {
+                bot_id,
+                prompt,
+                runs_in,
+                results_to,
+            } => {
+                assert_eq!(bot_id, "b1");
+                assert_eq!(prompt, "p");
+                assert_eq!(runs_in, BotRunsIn::NewChat);
+                assert_eq!(results_to, BotResultsTo::Chat);
+            }
+            other => panic!("expected RunBot, got: {other:?}"),
+        }
     }
 }

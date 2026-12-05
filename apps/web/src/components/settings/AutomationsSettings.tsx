@@ -331,6 +331,8 @@ function useActionText() {
         return gt('Create the scheduled task "{title}"', { title: action.title });
       case "notify":
         return gt('Write in the history: "{message}"', { message: action.message });
+      case "run_bot":
+        return gt("Wake a bot");
     }
   };
 }

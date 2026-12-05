@@ -601,6 +601,11 @@ impl AutomationEngine {
                 }
                 Ok(())
             }
+            AutomationAction::RunBot { .. } => {
+                // Wired to the bot runner in the next task.
+                detail.push("run_bot is not wired yet".to_string());
+                Ok(())
+            }
         }
     }
 }

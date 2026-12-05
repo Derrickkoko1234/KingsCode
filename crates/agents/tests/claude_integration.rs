@@ -350,6 +350,98 @@ async fn claude_streams_thinking_and_text_persists_session_and_survives_drift() 
     fx.manager.shutdown_all().await;
 }
 
+#[tokio::test]
+async fn claude_background_wake_opens_a_continuation_turn() {
+    let fx = setup(None).await;
+    let mut sub = ok_or_panic(
+        fx.store.subscribe_thread(&fx.thread_id, 0).await,
+        "subscribe",
+    );
+
+    fx.send("trigger_background_wake").await;
+    let first_items = collect_until(&mut sub.live_rx, is_turn_end).await;
+    let first_events = durable_events(&first_items);
+    let first_turn_id = match first_events.iter().find_map(|event| match event {
+        DurableEvent::TurnStarted { turn_id, .. } => Some(turn_id.clone()),
+        _ => None,
+    }) {
+        Some(turn_id) => turn_id,
+        None => panic!("first turn started"),
+    };
+    assert!(matches!(
+        first_events.last(),
+        Some(DurableEvent::TurnCompleted { .. })
+    ));
+    assert_eq!(
+        first_events
+            .iter()
+            .filter(|event| matches!(event, DurableEvent::UserMessage { .. }))
+            .count(),
+        1,
+        "the user prompt is recorded once"
+    );
+
+    // The CLI wakes itself after the background command finishes. Its output is a new turn,
+    // not part of the completed turn and not dropped.
+    let wake_items = collect_until(&mut sub.live_rx, is_turn_end).await;
+    let wake_events = durable_events(&wake_items);
+    let wake_turn_id = match wake_events.iter().find_map(|event| match event {
+        DurableEvent::TurnStarted { turn_id, .. } => Some(turn_id.clone()),
+        _ => None,
+    }) {
+        Some(turn_id) => turn_id,
+        None => panic!("continuation turn started"),
+    };
+    assert_ne!(wake_turn_id, first_turn_id);
+    assert!(
+        wake_events.iter().any(|event| matches!(
+            event,
+            DurableEvent::ToolCallStarted { call_id, .. } if call_id == "toolu_bg_wake_check"
+        )),
+        "the wake turn's tool call is recorded: {wake_events:#?}"
+    );
+    assert!(
+        wake_events.iter().any(|event| matches!(
+            event,
+            DurableEvent::ToolCallFinished { call_id, status, .. }
+                if call_id == "toolu_bg_wake_check" && status == "completed"
+        )),
+        "the wake turn's tool result is recorded: {wake_events:#?}"
+    );
+    assert!(
+        wake_events
+            .iter()
+            .any(|event| completed_text(event) == Some("woke after background task")),
+        "the wake turn's answer is recorded: {wake_events:#?}"
+    );
+    assert!(
+        !wake_events
+            .iter()
+            .any(|event| matches!(event, DurableEvent::UserMessage { .. })),
+        "a CLI-started turn has no user prompt"
+    );
+    assert!(matches!(
+        wake_events.last(),
+        Some(DurableEvent::TurnCompleted { .. })
+    ));
+
+    let turns = ok_or_panic(fx.store.list_turns(&fx.thread_id).await, "list_turns");
+    let turn_ids: Vec<&str> = turns.iter().map(|turn| turn.id.as_str()).collect();
+    assert_eq!(
+        turn_ids,
+        vec![first_turn_id.as_str(), wake_turn_id.as_str()]
+    );
+    assert_eq!(
+        turns.last().map(|turn| turn.status),
+        Some(TurnStatus::Completed)
+    );
+    let thread = ok_or_panic(fx.store.get_thread(&fx.thread_id).await, "get_thread");
+    assert_eq!(thread.status, ThreadStatus::Idle);
+    assert_eq!(thread.latest_turn_status, Some(TurnStatus::Completed));
+
+    fx.manager.shutdown_all().await;
+}
+
 async fn wait_for_permission(
     rx: &mut tokio::sync::broadcast::Receiver<ThreadBroadcastItem>,
 ) -> (

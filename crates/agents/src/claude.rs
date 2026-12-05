@@ -44,7 +44,7 @@ use crate::network_retry::{
 use crate::probe::wait_for_cancel;
 use crate::tool_images::{ToolImages, collect_tool_images, output_with_notes, store_tool_images};
 use crate::usage_limit::{claude_rate_limit_event_reset_ms, claude_result_usage_limit};
-use crate::{TurnCheckpointHook, record_post_checkpoint};
+use crate::{TurnCheckpointHook, record_post_checkpoint, record_pre_checkpoint};
 
 /// Request id of the `initialize` control request sent right after spawn.
 const INIT_REQUEST_ID: &str = "init-1";
@@ -199,6 +199,8 @@ struct ClaudeTurn {
     original_text: String,
     original_attachments: Vec<AttachmentRef>,
     interaction_mode: InteractionMode,
+    /// The CLI started this turn itself (a background-task wake); no prompt was sent for it.
+    is_continuation: bool,
     has_progress: bool,
     active_retry: Option<ClaudeRetryState>,
     produced_proposed_plan: bool,
@@ -234,6 +236,7 @@ impl ClaudeTurn {
             original_text,
             original_attachments,
             interaction_mode,
+            is_continuation: false,
             has_progress: false,
             active_retry: None,
             produced_proposed_plan: false,
@@ -595,6 +598,7 @@ pub fn spawn_claude_session_actor(
             interrupt_stage: None,
             background_tasks: Vec::new(),
             background_task_calls: HashMap::new(),
+            wake_pending: false,
         };
         actor.run(cmd_rx).await;
     });
@@ -636,6 +640,9 @@ struct ClaudeActor {
     background_tasks: Vec<AgentBackgroundTask>,
     /// The tool call that started each background task, from `task_started`.
     background_task_calls: HashMap<String, String>,
+    /// The CLI may start a turn without an app prompt after a completed turn, for example when
+    /// a background task finishes. Its output must open a continuation turn, not be dropped.
+    wake_pending: bool,
 }
 
 impl ClaudeActor {
@@ -881,6 +888,7 @@ impl ClaudeActor {
         // The CLI's background tasks end with it; a new process reports its own from scratch.
         self.background_task_calls.clear();
         self.set_background_tasks(Vec::new());
+        self.wake_pending = false;
         if emit_exit_event {
             let stderr_tail = proc_state.stderr_tail.lock().clone();
             self.append_event(
@@ -946,6 +954,14 @@ impl ClaudeActor {
     }
 
     async fn schedule_network_retry(&mut self, error_message: String) -> bool {
+        // A continuation turn has no prompt to resend; let the failure end the turn instead.
+        if self
+            .active_turn
+            .as_ref()
+            .is_some_and(|turn| turn.is_continuation)
+        {
+            return false;
+        }
         let Some(mut turn) = self.active_turn.take() else {
             return false;
         };
@@ -1143,6 +1159,7 @@ impl ClaudeActor {
         let Some(mut turn) = self.active_turn.take() else {
             return;
         };
+        let completed = matches!(end, TurnEnd::Completed { .. });
         let retry_status = match &end {
             TurnEnd::Completed { .. } => ProviderRetryStatus::Completed,
             TurnEnd::Interrupted { .. } => ProviderRetryStatus::Interrupted,
@@ -1260,6 +1277,9 @@ impl ClaudeActor {
             },
         };
         self.append_event(Some(&turn.turn_id), event).await;
+        // A completed turn leaves the CLI process alive; background work can make it start a
+        // turn by itself later. Any such output opens a continuation turn instead of vanishing.
+        self.wake_pending = completed && self.process.is_some();
         self.notify_turn_ended(outcome);
     }
 
@@ -1374,6 +1394,86 @@ impl ClaudeActor {
 
     // ----- commands ----------------------------------------------------------------------
 
+    /// Opens a turn for output the CLI produced without an app prompt, such as the wake turn it
+    /// starts when a background task finishes. The CLI has already started the turn, so no user
+    /// frame is sent; the existing frame handlers attach its output to this turn.
+    async fn start_continuation_turn(&mut self) -> bool {
+        if self.active_turn.is_some() {
+            return true;
+        }
+        if !self.wake_pending && self.background_tasks.is_empty() {
+            return false;
+        }
+        let thread = match self.store.get_thread(&self.config.thread_id).await {
+            Ok(thread) => thread,
+            Err(err) => {
+                warn!(
+                    thread_id = %self.config.thread_id,
+                    error = %err,
+                    "failed to read thread for Claude continuation"
+                );
+                return false;
+            }
+        };
+        let turn = match self.store.create_turn(&self.config.thread_id).await {
+            Ok(turn) => turn,
+            Err(err) => {
+                warn!(
+                    thread_id = %self.config.thread_id,
+                    error = %err,
+                    "failed to create Claude continuation turn"
+                );
+                return false;
+            }
+        };
+        if let Err(err) = self
+            .store
+            .update_thread_status(&self.config.thread_id, ThreadStatus::Running, None)
+            .await
+        {
+            warn!(
+                thread_id = %self.config.thread_id,
+                error = %err,
+                "failed to mark thread running for Claude continuation"
+            );
+        }
+        self.append_event(
+            Some(&turn.id),
+            DurableEvent::TurnStarted {
+                thread_id: self.config.thread_id.clone(),
+                turn_id: turn.id.clone(),
+                turn_index: turn.turn_index,
+                started_at_ms: turn.started_at_ms,
+            },
+        )
+        .await;
+        let pre_commit_sha = record_pre_checkpoint(
+            &self.store,
+            self.checkpoint_hook.as_ref(),
+            &self.config.thread_id,
+            &turn.id,
+            self.config.cwd.clone(),
+        )
+        .await;
+        self.wake_pending = false;
+        self.increment_active_turns();
+        debug!(
+            thread_id = %self.config.thread_id,
+            turn_id = %turn.id,
+            "started Claude continuation turn"
+        );
+        let mut continuation = ClaudeTurn::new(
+            turn.id,
+            pre_commit_sha,
+            String::new(),
+            Vec::new(),
+            thread.interaction_mode,
+        );
+        continuation.is_continuation = true;
+        self.active_turn = Some(continuation);
+        true
+    }
+
     async fn start_turn(&mut self, req: ClaudePromptRequest) {
         let ClaudePromptRequest {
             turn_id,
@@ -1405,6 +1505,8 @@ impl ClaudeActor {
             .await;
             return;
         }
+        // A real prompt takes over any wake the CLI was about to start.
+        self.wake_pending = false;
         if let Some(model) = model {
             self.model = Some(model);
         }
@@ -1744,13 +1846,21 @@ impl ClaudeActor {
                 if subtype == Some("init") {
                     self.record_session_id(&frame).await;
                 } else if subtype == Some("background_tasks_changed") {
+                    let had_tasks = !self.background_tasks.is_empty();
                     let tasks = parse_claude_background_tasks(&frame, &self.background_task_calls);
                     self.set_background_tasks(tasks);
+                    // A task that settles while the thread is idle makes the CLI start a turn.
+                    if had_tasks && self.background_tasks.is_empty() && self.active_turn.is_none() {
+                        self.wake_pending = true;
+                    }
                 } else if subtype == Some("task_started") {
                     self.record_background_task_call(&frame);
                 } else if subtype == Some("task_notification") {
                     if let Some(task_id) = frame.get("task_id").and_then(Value::as_str) {
                         self.background_task_calls.remove(task_id);
+                    }
+                    if self.active_turn.is_none() {
+                        self.wake_pending = true;
                     }
                 } else if let Some(notice) = parse_claude_api_retry(&frame)
                     && let Some(mut turn) = self.active_turn.take()
@@ -1831,6 +1941,12 @@ impl ClaudeActor {
     }
 
     async fn handle_control_request(&mut self, frame: &Value) {
+        let is_tool_permission = frame.pointer("/request/subtype").and_then(Value::as_str)
+            == Some("can_use_tool")
+            && frame.get("request_id").and_then(Value::as_str).is_some();
+        if is_tool_permission && self.active_turn.is_none() {
+            let _ = self.start_continuation_turn().await;
+        }
         if let Some(mut turn) = self.active_turn.take() {
             self.resolve_active_retry(&mut turn, ProviderRetryStatus::Completed)
                 .await;
@@ -2111,6 +2227,9 @@ impl ClaudeActor {
         let Some(event) = frame.get("event") else {
             return;
         };
+        if self.active_turn.is_none() && !self.start_continuation_turn().await {
+            return;
+        }
         let Some(mut turn) = self.active_turn.take() else {
             return;
         };
@@ -2247,6 +2366,14 @@ impl ClaudeActor {
         let Some(items) = frame.pointer("/message/content").and_then(Value::as_array) else {
             return;
         };
+        if self.active_turn.is_none() {
+            if items.is_empty() {
+                return;
+            }
+            if !self.start_continuation_turn().await {
+                return;
+            }
+        }
         let Some(mut turn) = self.active_turn.take() else {
             return;
         };
@@ -2378,6 +2505,14 @@ impl ClaudeActor {
         let Some(items) = frame.pointer("/message/content").and_then(Value::as_array) else {
             return;
         };
+        if self.active_turn.is_none()
+            && items
+                .iter()
+                .any(|item| item.get("type").and_then(Value::as_str) == Some("tool_result"))
+            && !self.start_continuation_turn().await
+        {
+            return;
+        }
         let Some(turn_id) = self.active_turn.as_ref().map(|turn| turn.turn_id.clone()) else {
             return;
         };
@@ -2425,6 +2560,17 @@ impl ClaudeActor {
 
     async fn handle_result(&mut self, frame: &Value) {
         self.record_session_id(frame).await;
+        if self.active_turn.is_none() {
+            // The CLI emits empty no-query results for task notifications it answered without
+            // a model call; there is no work to show for those.
+            if frame.get("num_turns").and_then(Value::as_u64) == Some(0) {
+                return;
+            }
+            if !self.start_continuation_turn().await {
+                debug!("ignoring Claude Code result outside an active turn");
+                return;
+            }
+        }
         let Some(turn) = self.active_turn.as_mut() else {
             debug!("ignoring Claude Code result outside an active turn");
             return;

@@ -6,27 +6,31 @@ import type { Bot } from "@kingscode/protocol";
 import { useNavigate, useSearch } from "@tanstack/react-router";
 import { T, useGT } from "gt-react";
 import { BotIcon, PauseIcon, PlayIcon, PlusIcon } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
 import { isKingsCodeDaemonActive } from "../../client/daemonBootstrap";
 import { isElectron } from "~/env";
 import { cn } from "../../lib/utils";
 import { WorkspaceBreadcrumb, WorkspaceBreadcrumbItem } from "../WorkspaceBreadcrumb";
 import { WorkspacePageHeader } from "../WorkspacePageHeader";
+import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { SidebarInset } from "../ui/sidebar";
 import { Toggle, ToggleGroup } from "../ui/toggle-group";
 import { BotActivityTab } from "./BotActivityTab";
 import { BotChatTab } from "./BotChatTab";
+import { BotItemsTab } from "./BotItemsTab";
 import { BotSettingsTab } from "./BotSettingsTab";
 import { BotTriggersTab } from "./BotTriggersTab";
 import { NewBotDialog } from "./NewBotDialog";
-import { runBotNow, setBotPaused, useBots } from "./useBots";
+import { groupBotItems } from "./botItems.logic";
+import { listBotItems, runBotNow, setBotPaused, useBots } from "./useBots";
 
 export interface BotsSearch {
   readonly bot?: string;
-  readonly tab?: "chat" | "activity" | "triggers" | "settings";
+  readonly tab?: "chat" | "items" | "activity" | "triggers" | "settings";
   readonly chat?: string;
+  readonly item?: string;
 }
 
 function errorText(error: unknown): string {
@@ -76,9 +80,28 @@ export function BotsPage() {
   const [pauseError, setPauseError] = useState<string | null>(null);
   const [runningNow, setRunningNow] = useState(false);
   const [runError, setRunError] = useState<string | null>(null);
+  const [needsYouCount, setNeedsYouCount] = useState(0);
 
   const selected = bots.find((bot) => bot.id === search.bot) ?? bots[0] ?? null;
+  const selectedId = selected?.id ?? null;
   const tab = search.tab ?? "chat";
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reads the selected bot's needs-you count for the Items tab badge whenever the bots topic pushes
+  useEffect(() => {
+    if (selectedId === null) {
+      setNeedsYouCount(0);
+      return;
+    }
+    let active = true;
+    listBotItems(selectedId)
+      .then((result) => {
+        if (active) setNeedsYouCount(groupBotItems(result.items).needsYou.length);
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, [selectedId, bots]);
 
   const select = (next: BotsSearch) => void navigate({ to: "/bots", search: next });
 
@@ -266,6 +289,7 @@ export function BotsPage() {
                       const chosen = next[0];
                       if (
                         chosen === "chat" ||
+                        chosen === "items" ||
                         chosen === "activity" ||
                         chosen === "triggers" ||
                         chosen === "settings"
@@ -275,6 +299,14 @@ export function BotsPage() {
                     }}
                   >
                     <Toggle value="chat">{gt("Chat")}</Toggle>
+                    <Toggle value="items">
+                      {gt("Items")}
+                      {needsYouCount > 0 ? (
+                        <Badge size="sm" variant="warning" className="tabular-nums">
+                          {needsYouCount}
+                        </Badge>
+                      ) : null}
+                    </Toggle>
                     <Toggle value="activity">{gt("Activity")}</Toggle>
                     <Toggle value="triggers">{gt("Triggers")}</Toggle>
                     <Toggle value="settings">{gt("Settings")}</Toggle>
@@ -282,6 +314,8 @@ export function BotsPage() {
                 </div>
                 {tab === "chat" ? (
                   <BotChatTab key={selected.id} bot={selected} />
+                ) : tab === "items" ? (
+                  <BotItemsTab key={selected.id} bot={selected} bots={bots} />
                 ) : tab === "activity" ? (
                   <BotActivityTab key={selected.id} bot={selected} bots={bots} />
                 ) : tab === "triggers" ? (

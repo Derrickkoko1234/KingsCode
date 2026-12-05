@@ -135,7 +135,14 @@ export function useNotifications(): NotificationsState {
             return;
           }
           if (!KINGSCODE_SUPPORTS.bots) return;
-          // Both a bot and one of its items open that bot's page.
+          if (action.type === "open_item") {
+            void navigate({
+              to: "/bots",
+              search: { bot: action.botId, tab: "items", item: action.itemId },
+            });
+            return;
+          }
+          // An `open_bot` action opens that bot's page.
           void navigate({ to: "/bots", search: { bot: action.botId } });
         })
         .catch(() => undefined);

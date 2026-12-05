@@ -20,6 +20,16 @@ import type {
   BotEventTriggersListInput,
   BotEventTriggersListResult,
   BotHomeFile,
+  BotItem,
+  BotItemAnswerInput,
+  BotItemCommentInput,
+  BotItemMutationResult,
+  BotItemSetStatusInput,
+  BotItemShowInput,
+  BotItemShowResult,
+  BotItemStatus,
+  BotItemsListInput,
+  BotItemsListResult,
   BotListResult,
   BotMutationResult,
   BotReadHomeInput,
@@ -237,4 +247,37 @@ export async function runBotEventTriggerNow(id: string): Promise<BotEventTrigger
   const input: BotEventTriggerRunNowInput = { id };
   const result = await request<BotEventTriggerMutationResult>("bots.eventTriggers.runNow", input);
   return result.trigger;
+}
+
+/** A bot's items, open first; `includeClosed` adds the done and canceled ones. */
+export function listBotItems(id: string, includeClosed = false): Promise<BotItemsListResult> {
+  const input: BotItemsListInput = includeClosed ? { id, includeClosed } : { id };
+  return request<BotItemsListResult>("bots.items.list", input);
+}
+
+/** One item with its history, oldest first. */
+export function showBotItem(id: string): Promise<BotItemShowResult> {
+  const input: BotItemShowInput = { id };
+  return request<BotItemShowResult>("bots.items.show", input);
+}
+
+/** Move an item to another status. */
+export async function setBotItemStatus(id: string, status: BotItemStatus): Promise<BotItem> {
+  const input: BotItemSetStatusInput = { id, status };
+  const result = await request<BotItemMutationResult>("bots.items.setStatus", input);
+  return result.item;
+}
+
+/** Add a comment to an item's history. */
+export async function commentBotItem(id: string, body: string): Promise<BotItem> {
+  const input: BotItemCommentInput = { id, body };
+  const result = await request<BotItemMutationResult>("bots.items.comment", input);
+  return result.item;
+}
+
+/** Answer a `needs_you` item's question, which wakes its bot. */
+export async function answerBotItem(id: string, answer: string): Promise<BotItem> {
+  const input: BotItemAnswerInput = { id, answer };
+  const result = await request<BotItemMutationResult>("bots.items.answer", input);
+  return result.item;
 }

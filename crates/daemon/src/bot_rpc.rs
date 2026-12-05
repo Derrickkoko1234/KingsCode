@@ -20,9 +20,9 @@ use kingscode_protocol::{
     BotRunNowResult, BotRunsIn, BotRunsListInput, BotRunsListResult, BotSchedule,
     BotScheduleDeleteInput, BotScheduleDeleteResult, BotScheduleMutationResult,
     BotScheduleRunNowInput, BotScheduleUpsertInput, BotSchedulesListInput, BotSchedulesListResult,
-    BotSetPausedInput, BotUpdateInput, BotWriteHomeInput, BotWriteHomeResult, InteractionMode,
-    RpcError, RuntimeMode, ScheduledTaskUpsertInput, TaskModelSelection, TaskThreadMode, Thread,
-    ThreadCreateParams, WorkspaceMode,
+    BotSetPausedInput, BotTemplatesResult, BotUpdateInput, BotWriteHomeInput, BotWriteHomeResult,
+    InteractionMode, RpcError, RuntimeMode, ScheduledTaskUpsertInput, TaskModelSelection,
+    TaskThreadMode, Thread, ThreadCreateParams, WorkspaceMode,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -177,11 +177,73 @@ async fn bots_snapshot(state: &Arc<DaemonState>) -> Result<BotListResult, RpcErr
     Ok(BotListResult { bots })
 }
 
-/// `bots.create`: stores the row, makes the home folder, and opens the bot's first chat.
+/// `bots.templates`: the starter bots the gallery offers, in catalog order.
+fn list_templates() -> Result<Value, RpcError> {
+    let templates = crate::bot_templates::templates()
+        .into_iter()
+        .map(|template| template.template)
+        .collect();
+    serialize(BotTemplatesResult { templates })
+}
+
+/// Creates the schedules and event triggers a template ships with, all off. The owner turns on
+/// the ones they want in the bot's Triggers tab, so a new bot never wakes up unasked.
+async fn create_template_triggers(
+    state: &Arc<DaemonState>,
+    bot: &Bot,
+    template: &crate::bot_templates::Template,
+) -> Result<(), RpcError> {
+    for entry in &template.template.schedules {
+        let input = BotScheduleUpsertInput {
+            bot_id: bot.id.clone(),
+            id: None,
+            title: entry.title.clone(),
+            prompt: entry.prompt.clone(),
+            enabled: false,
+            schedule: entry.schedule.clone(),
+            runs_in: Some(entry.runs_in),
+            results_to: Some(entry.results_to),
+        };
+        if let Err(err) = save_bot_schedule(state, input).await {
+            return Err(err);
+        }
+    }
+    for entry in &template.template.event_triggers {
+        let input = BotEventTriggerUpsertInput {
+            bot_id: bot.id.clone(),
+            id: None,
+            name: entry.name.clone(),
+            enabled: false,
+            trigger: entry.trigger.clone(),
+            conditions: Vec::new(),
+            prompt: entry.prompt.clone(),
+            runs_in: Some(entry.runs_in),
+            results_to: Some(entry.results_to),
+        };
+        let params = match serialize(input) {
+            Ok(params) => params,
+            Err(err) => return Err(err),
+        };
+        if let Err(err) = upsert_event_trigger(state, params).await {
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+/// `bots.create`: stores the row, makes the home folder, and opens the bot's first chat. A
+/// template also seeds SOUL.md and its skills, and adds its triggers (off).
 async fn create_bot(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcError> {
     let input: BotCreateInput = match parse(params) {
         Ok(input) => input,
         Err(err) => return Err(err),
+    };
+    let template = match input.template_id.as_deref() {
+        Some(id) => match crate::bot_templates::find_template(id) {
+            Some(template) => Some(template),
+            None => return Err(invalid_params(format!("Unknown bot template '{id}'."))),
+        },
+        None => None,
     };
     let root = home_root(state);
     let model_selection = match input.model_selection {
@@ -205,7 +267,16 @@ async fn create_bot(state: &Arc<DaemonState>, params: Value) -> Result<Value, Rp
     };
     let purpose = match input.purpose {
         Some(purpose) => purpose,
-        None => String::new(),
+        None => match &template {
+            Some(template) => template.template.summary.clone(),
+            None => String::new(),
+        },
+    };
+    let avatar = match input.avatar {
+        Some(avatar) => Some(avatar),
+        None => template
+            .as_ref()
+            .map(|template| template.template.avatar.clone()),
     };
     let project_ids = match input.project_ids {
         Some(project_ids) => project_ids,
@@ -214,7 +285,8 @@ async fn create_bot(state: &Arc<DaemonState>, params: Value) -> Result<Value, Rp
     let new_bot = NewBot {
         name: input.name,
         purpose,
-        avatar: input.avatar,
+        avatar,
+        template_id: input.template_id,
         project_ids,
         model_selection,
         runtime_mode,
@@ -224,12 +296,32 @@ async fn create_bot(state: &Arc<DaemonState>, params: Value) -> Result<Value, Rp
         Ok(bot) => bot,
         Err(err) => return Err(map_core_error(err)),
     };
-    if let Err(message) =
-        crate::bot_home::ensure_bot_home(state.store.data_dir(), &bot.slug, &bot.name, &bot.purpose)
-            .await
+    let home = match crate::bot_home::ensure_bot_home(
+        state.store.data_dir(),
+        &bot.slug,
+        &bot.name,
+        &bot.purpose,
+    )
+    .await
     {
-        delete_half_made_bot(state, &bot.id).await;
-        return Err(internal_error(message));
+        Ok(home) => home,
+        Err(message) => {
+            delete_half_made_bot(state, &bot.id).await;
+            return Err(internal_error(message));
+        }
+    };
+    if let Some(template) = &template {
+        let soul = template.soul.replace("{Name}", &bot.name);
+        if let Err(err) = crate::bot_home::write_home_file(&home, BotHomeFile::Soul, &soul).await {
+            delete_half_made_bot(state, &bot.id).await;
+            return Err(internal_error(err));
+        }
+        for (file_name, body) in &template.skills {
+            if let Err(err) = crate::bot_home::write_skill(&home, file_name, body).await {
+                delete_half_made_bot(state, &bot.id).await;
+                return Err(internal_error(err));
+            }
+        }
     }
     let thread = match open_bot_chat(state, &bot, None).await {
         Ok(thread) => thread,
@@ -241,6 +333,12 @@ async fn create_bot(state: &Arc<DaemonState>, params: Value) -> Result<Value, Rp
     if let Err(err) = state.store.set_bot_home_thread(&bot.id, &thread.id).await {
         delete_half_made_bot(state, &bot.id).await;
         return Err(map_core_error(err));
+    }
+    if let Some(template) = &template
+        && let Err(err) = create_template_triggers(state, &bot, template).await
+    {
+        delete_half_made_bot(state, &bot.id).await;
+        return Err(err);
     }
     // Re-read so the result carries the home thread id the store just wrote.
     let bot = match state.store.get_bot(&bot.id, &root).await {
@@ -1076,6 +1174,7 @@ pub(crate) async fn dispatch(
             );
             serialize(snapshot)
         }
+        "bots.templates" => list_templates(),
         "bots.create" => create_bot(state, params).await,
         "bots.update" => update_bot(state, params).await,
         "bots.setPaused" => set_paused(state, params).await,

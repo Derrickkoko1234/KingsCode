@@ -24,6 +24,7 @@ fn new_bot(name: &str, home_root: &std::path::Path) -> NewBot {
         name: name.to_string(),
         purpose: "Reviews pull requests".to_string(),
         avatar: None,
+        template_id: None,
         project_ids: Vec::new(),
         model_selection: TaskModelSelection {
             agent_id: "opencode".to_string(),

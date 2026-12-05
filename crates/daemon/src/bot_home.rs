@@ -147,6 +147,41 @@ pub(crate) async fn write_home_file(
     Ok(())
 }
 
+/// Whether `file_name` is a safe skill file: lowercase letters, digits and dashes plus `.md`.
+/// The name becomes the file's last path component, so anything else could escape `skills/`.
+pub(crate) fn is_valid_skill_file_name(file_name: &str) -> bool {
+    let Some(stem) = file_name.strip_suffix(".md") else {
+        return false;
+    };
+    if stem.is_empty() {
+        return false;
+    }
+    stem.chars().all(|character| {
+        character.is_ascii_lowercase() || character.is_ascii_digit() || character == '-'
+    })
+}
+
+/// Writes one of the bot's skill files to `skills/<file_name>`, replacing what was there.
+pub(crate) async fn write_skill(home: &Path, file_name: &str, body: &str) -> Result<(), String> {
+    if !is_valid_skill_file_name(file_name) {
+        return Err(format!(
+            "invalid skill file name '{file_name}': use lowercase letters, digits, dashes and .md"
+        ));
+    }
+    let folder = home.join("skills");
+    if let Err(err) = tokio::fs::create_dir_all(&folder).await {
+        return Err(format!(
+            "failed to create skills folder {}: {err}",
+            folder.display()
+        ));
+    }
+    let path = folder.join(file_name);
+    if let Err(err) = tokio::fs::write(&path, body).await {
+        return Err(format!("failed to write {}: {err}", path.display()));
+    }
+    Ok(())
+}
+
 /// Adds one durable note to MEMORY.md as a `- ` line. Notes are single lines because a memory
 /// file is a list the user can scan and edit.
 pub(crate) async fn remember(home: &Path, note: &str) -> Result<(), String> {

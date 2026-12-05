@@ -44,12 +44,28 @@ pub(crate) fn build_preamble(bot: &Bot, soul: &str, memory: &str) -> String {
         cap_memory(memory)
     };
     let first_run = if bot.first_run {
-        "\n## First run\nThis is your first conversation. Interview the owner briefly (a few \
-         questions at a time) about what you should do, for which projects, how often, and how \
-         they want to hear from you. Then write SOUL.md (Purpose, Rules, Style) and tell them what \
-         you wrote.\n"
+        // A bot made from a template starts with its triggers saved but off, so the first run
+        // has to ask which of them the owner wants.
+        let template_note = match bot.template_id.as_deref() {
+            Some(id) => match crate::bot_templates::find_template(id) {
+                Some(template) => format!(
+                    "You were made from the {} template. Your triggers are set up but off: \
+                     describe them to the owner in one short list and ask which to turn on (they \
+                     can do it in the Triggers tab).\n",
+                    template.template.name
+                ),
+                None => String::new(),
+            },
+            None => String::new(),
+        };
+        format!(
+            "\n## First run\nThis is your first conversation. Interview the owner briefly (a few \
+             questions at a time) about what you should do, for which projects, how often, and how \
+             they want to hear from you. Then write SOUL.md (Purpose, Rules, Style) and tell them \
+             what you wrote.\n{template_note}"
+        )
     } else {
-        ""
+        String::new()
     };
     format!(
         "<kingscode-bot>\n\
@@ -242,6 +258,26 @@ mod tests {
         assert!(preamble.contains("Interview the owner briefly"));
         assert!(preamble.contains("## SOUL.md\n(empty)"));
         assert!(preamble.contains("## MEMORY.md\n(empty)"));
+    }
+
+    #[test]
+    fn first_run_names_the_template_and_its_off_triggers_only_once() {
+        let mut bot = sample_bot();
+        bot.first_run = true;
+        bot.template_id = Some("daily-standup".to_string());
+        let preamble = build_preamble(&bot, "", "");
+        assert!(preamble.contains("You were made from the Daily standup notes template."));
+        assert!(preamble.contains("Triggers tab"));
+
+        bot.first_run = false;
+        let later = build_preamble(&bot, "", "");
+        assert!(!later.contains("You were made from"));
+
+        bot.first_run = true;
+        bot.template_id = Some("nope".to_string());
+        let unknown = build_preamble(&bot, "", "");
+        assert!(unknown.contains("## First run"));
+        assert!(!unknown.contains("You were made from"));
     }
 
     fn sample_event() -> BotEvent {

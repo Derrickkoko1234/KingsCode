@@ -202,6 +202,65 @@ pub struct BotListResult {
     pub bots: Vec<Bot>,
 }
 
+/// Where a starter bot sits in the template gallery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum BotTemplateCategory {
+    Coding,
+    Releases,
+    Planning,
+    Personal,
+}
+
+/// One trigger a template creates for its bot, saved off until the owner turns it on.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BotTemplateSchedule {
+    pub title: String,
+    pub prompt: String,
+    pub schedule: ScheduledTaskUpsertSchedule,
+    pub runs_in: BotRunsIn,
+    pub results_to: BotResultsTo,
+}
+
+/// One event trigger a template creates for its bot, saved off until the owner turns it on.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BotTemplateEventTrigger {
+    pub name: String,
+    pub prompt: String,
+    pub trigger: AutomationTrigger,
+    pub runs_in: BotRunsIn,
+    pub results_to: BotResultsTo,
+}
+
+/// One starter bot in the gallery: what it is for, and the triggers it comes with.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BotTemplate {
+    pub id: String,
+    pub name: String,
+    pub category: BotTemplateCategory,
+    /// One sentence for the gallery card.
+    pub summary: String,
+    pub avatar: BotAvatar,
+    /// When the bot wakes up, in plain words.
+    pub wakes_on: String,
+    pub schedules: Vec<BotTemplateSchedule>,
+    pub event_triggers: Vec<BotTemplateEventTrigger>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BotTemplatesResult {
+    pub templates: Vec<BotTemplate>,
+}
+
 /// `bots.create`: every setting not given gets the bot defaults.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -214,6 +273,10 @@ pub struct BotCreateInput {
     #[serde(default)]
     #[ts(optional)]
     pub avatar: Option<BotAvatar>,
+    /// The template to start from; omitted creates a blank bot.
+    #[serde(default)]
+    #[ts(optional)]
+    pub template_id: Option<String>,
     /// Omitted or empty: a global bot.
     #[serde(default)]
     #[ts(optional)]

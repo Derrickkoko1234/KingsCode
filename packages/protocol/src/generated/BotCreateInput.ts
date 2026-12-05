@@ -8,6 +8,10 @@ import type { TaskModelSelection } from "./TaskModelSelection";
  */
 export type BotCreateInput = { name: string, purpose?: string, avatar?: BotAvatar, 
 /**
+ * The template to start from; omitted creates a blank bot.
+ */
+templateId?: string, 
+/**
  * Omitted or empty: a global bot.
  */
 projectIds?: Array<string>, modelSelection?: TaskModelSelection, runtimeMode?: RuntimeMode, };

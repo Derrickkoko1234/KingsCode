@@ -10,6 +10,7 @@ pub mod automation_rpc;
 pub mod background;
 mod bot_home;
 mod bot_preamble;
+mod bot_templates;
 pub mod bot_rpc;
 mod bot_runner;
 pub mod diagnostics;

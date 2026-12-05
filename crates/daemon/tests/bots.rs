@@ -1558,3 +1558,83 @@ async fn bot_list_and_chats_via_tools() {
     assert_eq!(str_field(home, "title", "chat"), "PR Reviewer");
     assert!(str_field(home, "updatedAt", "chat").contains('T'));
 }
+
+#[tokio::test]
+async fn bot_templates_create_a_bot_with_its_triggers_off() {
+    let (data_dir, handle) = start_daemon().await;
+    let mut ws = connect(&handle).await;
+
+    let listed = call_ok(&mut ws, "bots.templates", Value::Null).await;
+    let templates = some_or_panic(
+        listed.get("templates").and_then(Value::as_array),
+        "templates",
+    );
+    assert!(templates.len() >= 10, "{listed}");
+    assert_eq!(
+        templates
+            .first()
+            .and_then(|template| template.get("id"))
+            .and_then(Value::as_str),
+        Some("daily-standup")
+    );
+
+    let created = call_ok(
+        &mut ws,
+        "bots.create",
+        json!({
+            "name": "Standup",
+            "templateId": "daily-standup",
+            "modelSelection": { "agentId": "claude-code" },
+        }),
+    )
+    .await;
+    let bot = some_or_panic(created.get("bot"), "created bot");
+    let bot_id = str_field(bot, "id", "created").to_string();
+    assert_eq!(str_field(bot, "templateId", "created"), "daily-standup");
+
+    let home = call_ok(
+        &mut ws,
+        "bots.readHome",
+        json!({ "id": bot_id, "file": "soul" }),
+    )
+    .await;
+    let soul = str_field(&home, "content", "soul");
+    assert!(soul.contains("Standup"), "{soul}");
+    assert!(soul.contains("## Purpose"), "{soul}");
+    assert!(!soul.contains("{Name}"), "{soul}");
+
+    let schedules = call_ok(&mut ws, "bots.schedules.list", json!({ "id": bot_id })).await;
+    let schedules = some_or_panic(
+        schedules.get("schedules").and_then(Value::as_array),
+        "bot schedules",
+    );
+    assert_eq!(schedules.len(), 1);
+    let task = some_or_panic(
+        schedules.first().and_then(|schedule| schedule.get("task")),
+        "schedule task",
+    );
+    assert!(!bool_field(task, "enabled", "task"));
+    assert_eq!(str_field(task, "title", "task"), "Morning standup");
+
+    let skill = data_dir
+        .path()
+        .join("bots")
+        .join("standup")
+        .join("skills")
+        .join("status-brief.md");
+    assert!(skill.is_file(), "{} should exist", skill.display());
+
+    match call(
+        &mut ws,
+        "bots.create",
+        json!({ "name": "Nope", "templateId": "nope" }),
+    )
+    .await
+    {
+        Ok(value) => panic!("an unknown template must be refused, got {value}"),
+        Err((code, message)) => {
+            assert_eq!(code, "invalid_params");
+            assert!(message.contains("nope"), "{message}");
+        }
+    }
+}

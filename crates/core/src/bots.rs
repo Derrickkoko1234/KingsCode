@@ -378,6 +378,8 @@ pub struct NewBot {
     pub name: String,
     pub purpose: String,
     pub avatar: Option<BotAvatar>,
+    /// The gallery template the bot was started from, if any.
+    pub template_id: Option<String>,
     /// Empty means every project.
     pub project_ids: Vec<String>,
     pub model_selection: TaskModelSelection,
@@ -867,15 +869,17 @@ impl CoreStore {
         }
 
         if let Err(err) = sqlx::query(
-            "INSERT INTO bots (id, slug, name, purpose, avatar_json, project_ids_json, agent_id, \
-             model_selection_json, runtime_mode, tools_json, notification_json, limits_json, \
-             created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO bots (id, slug, name, purpose, avatar_json, template_id, \
+             project_ids_json, agent_id, model_selection_json, runtime_mode, tools_json, \
+             notification_json, limits_json, created_at_ms, updated_at_ms) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&bot_id)
         .bind(&slug)
         .bind(&name)
         .bind(&input.purpose)
         .bind(&avatar_json)
+        .bind(&input.template_id)
         .bind(&project_ids_json)
         .bind(&agent_id)
         .bind(&model_selection_json)

@@ -97,6 +97,14 @@ impl SecretRequests {
         self.pending.lock().insert(request_id.to_string(), pending);
     }
 
+    /// Whether `thread_id` has the card `request_id` open here (KingsCode's own tool asked).
+    pub fn is_pending(&self, thread_id: &str, request_id: &str) -> bool {
+        self.pending
+            .lock()
+            .get(request_id)
+            .is_some_and(|entry| entry.thread_id == thread_id)
+    }
+
     fn forget(&self, request_id: &str) {
         self.pending.lock().remove(request_id);
     }

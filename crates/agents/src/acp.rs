@@ -89,9 +89,27 @@ pub enum SessionCommand {
         action: UserInputAction,
         content: Option<Value>,
     },
+    /// The user's answer to a secret card an agent asked for (Codex's secret questions). The
+    /// values go to the agent only: they are never stored or logged. `None` declines.
+    RespondSecret {
+        request_id: String,
+        values: Option<HashMap<String, String>>,
+        reply: oneshot::Sender<Result<(), SecretReplyError>>,
+    },
     Shutdown {
         reply: oneshot::Sender<()>,
     },
+}
+
+/// Why an agent refused a secret card's answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SecretReplyError {
+    /// No such open card in this thread's session.
+    NotFound,
+    /// The session that asked has stopped.
+    AgentStopped,
+    /// The values do not match the card's inputs.
+    Invalid(String),
 }
 
 /// Configuration for spawning an ACP agent subprocess for a thread.
@@ -3208,6 +3226,10 @@ impl AcpActor {
                     "ACP sessions cannot take input mid-turn; rejecting it"
                 );
                 let _ = reply.send(false);
+                None
+            }
+            SessionCommand::RespondSecret { reply, .. } => {
+                let _ = reply.send(Err(SecretReplyError::NotFound));
                 None
             }
             SessionCommand::Shutdown { reply } => Some(reply),

@@ -14,6 +14,23 @@ LOG = os.path.join(HERE, "requests.jsonl")
 THREAD_ID = "thr-fake-1"
 turn_counter = [0]
 server_request_counter = [0]
+# Whether the client opted into the experimental API in `initialize`.
+experimental = [False]
+# Request fields the real app-server rejects without the experimental API.
+EXPERIMENTAL_FIELDS = {
+    "thread/start": ["runtimeWorkspaceRoots"],
+    "thread/resume": ["runtimeWorkspaceRoots"],
+    "turn/start": ["collaborationMode", "runtimeWorkspaceRoots"],
+}
+
+
+def take_marker(name):
+    """Consumes a marker file a test drops next to this script; returns whether it was there."""
+    path = os.path.join(HERE, name)
+    if os.path.exists(path):
+        os.remove(path)
+        return True
+    return False
 
 
 def send(message):
@@ -135,6 +152,40 @@ def run_turn(turn_id, text):
                  "additionalDetails": None}
         notify("error", {"turnId": turn_id, "error": error, "willRetry": False})
         complete(turn_id, status="failed", error=error)
+    elif text == "mcp":
+        answer = ask("mcpServer/elicitation/request", {
+            "turnId": turn_id, "serverName": "docs", "mode": "form",
+            "message": 'Allow Codex to run tool "search"?',
+            "requestedSchema": {"type": "object", "properties": {}},
+            "_meta": {"codex_approval_kind": "mcp_tool_call", "tool_name": "search",
+                      "tool_params": {"q": "rust"}, "persist": ["session", "always"]},
+        })
+        message_item("msg-mcp", "mcp:%s" % (answer or {}).get("action"))
+        complete(turn_id)
+    elif text == "perm":
+        requested = {"network": {"enabled": True}, "fileSystem": None}
+        answer = ask("item/permissions/requestApproval", {
+            "turnId": turn_id, "itemId": "perm-1", "cwd": "/w", "startedAtMs": 0,
+            "reason": "needs the network", "permissions": requested,
+        })
+        granted = (answer or {}).get("permissions") or {}
+        message_item("msg-perm", "perm:%s" % json.dumps(granted, sort_keys=True))
+        complete(turn_id)
+    elif text == "retry":
+        notify("error", {"turnId": turn_id, "willRetry": True, "error": {
+            "message": "Reconnecting... 2/5 (stream disconnected)", "codexErrorInfo": None,
+            "additionalDetails": None}})
+        message_item("msg-retry", "recovered")
+        complete(turn_id)
+    elif text == "secret":
+        answer = ask("item/tool/requestUserInput", {
+            "turnId": turn_id, "itemId": "ask-secret", "isBlocking": True,
+            "questions": [{"id": "token", "header": "Token", "question": "API token?",
+                           "isOther": True, "isSecret": True, "options": []}],
+        })
+        got = (((answer or {}).get("answers") or {}).get("token") or {}).get("answers") or []
+        message_item("msg-secret", "token-length:%d" % len("".join(got)))
+        complete(turn_id)
     elif text == "plan":
         notify("turn/plan/updated", {"turnId": turn_id, "explanation": None, "plan": [
             {"step": "Read the code", "status": "completed"},
@@ -168,18 +219,34 @@ def handle(message):
     params = message.get("params") or {}
     if request_id is None:
         return  # notifications such as `initialized`
+    for field in EXPERIMENTAL_FIELDS.get(method, []):
+        if field in params and not experimental[0]:
+            send({"jsonrpc": "2.0", "id": request_id, "error": {
+                "code": -32600,
+                "message": "%s.%s requires experimentalApi capability" % (method, field)}})
+            return
     if method == "initialize":
+        capabilities = params.get("capabilities") or {}
+        experimental[0] = capabilities.get("experimentalApi") is True
         send({"jsonrpc": "2.0", "id": request_id,
               "result": {"userAgent": "fake-codex/0.0.0", "codexHome": HERE,
                          "platformFamily": "unix", "platformOs": "macos"}})
+    elif method == "thread/start" and take_marker("fail_start"):
+        send({"jsonrpc": "2.0", "id": request_id,
+              "error": {"code": -32600, "message": "model not supported"}})
+    elif method == "thread/resume" and take_marker("fail_resume"):
+        send({"jsonrpc": "2.0", "id": request_id,
+              "error": {"code": -32603, "message": "config temporarily unavailable"}})
     elif method in ("thread/start", "thread/resume"):
         if method == "thread/resume" and params.get("threadId") != THREAD_ID:
             send({"jsonrpc": "2.0", "id": request_id,
-                  "error": {"code": -32600, "message": "no rollout found"}})
+                  "error": {"code": -32600,
+                            "message": "no rollout found for thread id %s" % params.get("threadId")}})
             return
         send({"jsonrpc": "2.0", "id": request_id,
               "result": {"thread": {"id": THREAD_ID}, "model": "gpt-fake",
                          "modelProvider": "openai", "cwd": params.get("cwd"),
+                         "reasoningEffort": "medium",
                          "approvalPolicy": "on-request", "approvalsReviewer": "user",
                          "sandbox": {"type": "workspaceWrite"}}})
     elif method == "turn/start":

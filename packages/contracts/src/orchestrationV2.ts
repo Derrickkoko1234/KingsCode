@@ -1838,8 +1838,12 @@ export const OrchestrationV2SecretRequestStatus = Schema.Literals([
 ]);
 export type OrchestrationV2SecretRequestStatus = typeof OrchestrationV2SecretRequestStatus.Type;
 
-/** `file`: the value goes to an owner-only file the agent's shell commands can read. */
-export const OrchestrationV2SecretRequestDelivery = Schema.Literal("file");
+/**
+ * `file`: the value goes to an owner-only file the agent's shell commands can read.
+ * `agent`: the value goes straight to the agent that asked (for example Codex's secret
+ * questions), never to a file, the thread's history or storage.
+ */
+export const OrchestrationV2SecretRequestDelivery = Schema.Literals(["file", "agent"]);
 
 /** One input of a multi-value card. `secret: false` shows what the user types, such as an email. */
 export const OrchestrationV2SecretRequestField = Schema.Struct({

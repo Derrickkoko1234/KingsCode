@@ -187,6 +187,7 @@
   "62ae4688ece05590": "Guardado de forma segura, nunca se muestra al agente",
   "81f613bb68d85bb7": "Fuera del chat, en un archivo privado que los comandos de este agente pueden leer durante 24 horas",
   "07b56c0c12bd2de1": "Fuera del chat, en archivos privados que los comandos de este agente pueden leer durante 24 horas",
+  "edfc8c097086be4a": "Kept out of chat and this thread's history; sent only to the agent that asked",
   "8c2d901183b4e219": "Pega el secreto",
   "610aea624f895a78": "Guardado de forma segura y privada",
   "329b7854b7e0546e": "Usa una referencia de 1Password como {example}.",

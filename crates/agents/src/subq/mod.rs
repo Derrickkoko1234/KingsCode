@@ -286,6 +286,10 @@ impl SubqActor {
             }
             // SubQ turns never ask for form input.
             SessionCommand::RespondUserInput { .. } => None,
+            SessionCommand::RespondSecret { reply, .. } => {
+                let _ = reply.send(Err(crate::acp::SecretReplyError::NotFound));
+                None
+            }
             SessionCommand::Shutdown { reply } => {
                 self.stop_running_turn("shutdown").await;
                 Some(reply)

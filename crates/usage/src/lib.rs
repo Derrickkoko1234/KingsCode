@@ -1,13 +1,14 @@
 //! Usage tracking for the Usage page: scans Claude Code, Codex, OpenCode, and Antigravity
 //! CLI transcripts on this machine, prices each model call with LiteLLM's published rates (or the
 //! user's overrides), and buckets tokens and cost by day or hour. Also reads the account limits
-//! Codex last reported.
+//! Codex last reported and asks OpenCode Go for its own.
 
 mod aggregate;
 mod antigravity;
 mod claude;
 mod codex;
 mod opencode;
+mod opencode_limits;
 mod pricing;
 mod records;
 mod scan;
@@ -36,6 +37,7 @@ use crate::scan::{
 };
 
 pub use crate::codex::read_codex_usage_limits;
+pub use crate::opencode_limits::read_opencode_go_usage_limits;
 
 const LITELLM_RATES_URL: &str =
     "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json";

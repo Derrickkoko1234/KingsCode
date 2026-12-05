@@ -11,7 +11,7 @@ use kingscode_protocol::{
     AgentConfigChoice, AgentConfigOption, AgentConfigValue, AgentProbe, AgentSlashCommand,
     AgentUsageLimits,
 };
-use kingscode_usage::{codex_sessions_dir, read_codex_usage_limits};
+use kingscode_usage::{codex_sessions_dir, read_codex_usage_limits, read_opencode_go_usage_limits};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use tokio::sync::watch;
@@ -766,6 +766,25 @@ async fn codex_usage_limits(
     }
 }
 
+/// Asks OpenCode Go for the account limits when `agent` runs the OpenCode CLI, or returns
+/// `None` for other agents and when `cancel` turns true first.
+async fn opencode_usage_limits(
+    agent: &AcpAgentConfig,
+    env: &BTreeMap<String, String>,
+    cancel: watch::Receiver<bool>,
+) -> Option<AgentUsageLimits> {
+    let command_name = Path::new(&agent.command)
+        .file_stem()
+        .and_then(|name| name.to_str());
+    if command_name != Some("opencode") {
+        return None;
+    }
+    tokio::select! {
+        limits = read_opencode_go_usage_limits(env, now_epoch_ms()) => Some(limits),
+        _ = wait_for_cancel(cancel) => None,
+    }
+}
+
 /// Spawns `agent`, asks for its identity, sign-in state and session config
 /// options using `cwd` as the throwaway session directory, then stops it.
 /// Failures are reported in `AgentProbe::error`.
@@ -787,13 +806,14 @@ pub(crate) async fn probe_until_cancelled(
     cwd: &Path,
     cancel: watch::Receiver<bool>,
 ) -> AgentProbe {
-    let (mut probe, antigravity_limits) = tokio::join!(
+    let (mut probe, antigravity_limits, opencode_limits) = tokio::join!(
         probe_session(agent, env, store, cwd, cancel.clone()),
-        antigravity_usage_limits(agent, env, cwd, now_epoch_ms(), cancel),
+        antigravity_usage_limits(agent, env, cwd, now_epoch_ms(), cancel.clone()),
+        opencode_usage_limits(agent, env, cancel),
     );
     // Signed-out accounts have no quota to show, so a failed check there is not news.
     if probe.auth_state != AgentAuthState::Unauthenticated
-        && let Some(limits) = antigravity_limits
+        && let Some(limits) = antigravity_limits.or(opencode_limits)
     {
         probe.usage_limits = Some(limits);
     }

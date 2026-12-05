@@ -474,7 +474,7 @@ macro_rules! select_threads {
         concat!(
             "SELECT t.id, t.project_id, t.title, t.provider, t.provider_agent_id, t.model, \
              t.provider_session_id, t.workspace_mode, t.runtime_mode, t.interaction_mode, t.branch, t.base_ref, t.worktree_path, \
-             t.forked_from_thread_id, t.forked_from_turn_id, t.side_chat, \
+             t.forked_from_thread_id, t.forked_from_turn_id, t.side_chat, t.bot_id, \
              t.parent_thread_id, t.relationship_to_parent, t.delegated_task_id, \
              t.delegated_by_turn_id, t.delegated_prompt, t.delegated_role, \
              t.delegated_result_summary, \
@@ -636,6 +636,10 @@ fn row_to_thread(row: &SqliteRow) -> Result<Thread, CoreError> {
         },
         side_chat: match row_i64(row, "side_chat") {
             Ok(v) => v != 0,
+            Err(e) => return Err(e),
+        },
+        bot_id: match row_opt_str(row, "bot_id") {
+            Ok(v) => v,
             Err(e) => return Err(e),
         },
         organization: match crate::organize::row_to_thread_organization(row) {
@@ -2070,6 +2074,7 @@ impl CoreStore {
             forked_from_thread_id: None,
             forked_from_turn_id: None,
             side_chat: false,
+            bot_id: None,
             organization: None,
             links: None,
             usage_limit: None,
@@ -2330,6 +2335,43 @@ impl CoreStore {
         {
             Ok(res) => res,
             Err(err) => return Err(db_err("rename_thread", err)),
+        };
+        if res.rows_affected() == 0 {
+            return Err(CoreError::NotFound(format!("thread '{thread_id}'")));
+        }
+
+        let thread = match self.get_thread(thread_id).await {
+            Ok(t) => t,
+            Err(err) => return Err(err),
+        };
+        self.bus.publish_global(DurableEvent::ThreadUpdated {
+            thread: thread.clone(),
+        });
+        Ok(thread)
+    }
+
+    /// Makes `thread_id` a chat of `bot_id`, with `preamble` waiting for its next turn.
+    ///
+    /// # Errors
+    /// `NotFound` when the thread does not exist.
+    pub async fn assign_thread_to_bot(
+        &self,
+        thread_id: &str,
+        bot_id: &str,
+        preamble: Option<&str>,
+    ) -> Result<Thread, CoreError> {
+        let res = match sqlx::query(
+            "UPDATE threads SET bot_id = ?, pending_preamble = ?, updated_at_ms = ? WHERE id = ?",
+        )
+        .bind(bot_id)
+        .bind(preamble)
+        .bind(now_epoch_ms())
+        .bind(thread_id)
+        .execute(self.db.writer())
+        .await
+        {
+            Ok(res) => res,
+            Err(err) => return Err(db_err("assign_thread_to_bot", err)),
         };
         if res.rows_affected() == 0 {
             return Err(CoreError::NotFound(format!("thread '{thread_id}'")));

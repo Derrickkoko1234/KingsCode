@@ -8,6 +8,11 @@ pub mod automation_events;
 pub mod automation_hub;
 pub mod automation_rpc;
 pub mod background;
+mod bot_home;
+mod bot_preamble;
+mod bot_templates;
+pub mod bot_rpc;
+mod bot_runner;
 pub mod diagnostics;
 pub mod git_rpc;
 pub mod http;
@@ -17,6 +22,7 @@ pub mod lock;
 pub mod mcp;
 pub mod middleware;
 pub mod native_child_work;
+pub mod notifications;
 pub mod pr_rpc;
 pub mod project_folders;
 pub mod pty_rpc;
@@ -315,6 +321,11 @@ impl DaemonHandle {
             Ok(0) => {}
             Ok(stranded) => info!(stranded, "marked interrupted automation runs as failed"),
             Err(err) => warn!(error = %err, "could not reconcile automation runs"),
+        }
+        match store.reconcile_bot_runs().await {
+            Ok(0) => {}
+            Ok(stranded) => info!(stranded, "marked interrupted bot runs as failed"),
+            Err(err) => warn!(error = %err, "could not reconcile bot runs"),
         }
 
         let settings = match store.get_settings().await {

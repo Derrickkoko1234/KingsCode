@@ -6,10 +6,10 @@
 
 use kingscode_protocol::{
     Automation, AutomationAction, AutomationCondition, AutomationRun, AutomationRunStatus,
-    AutomationTrigger, ScheduledTask, ScheduledTaskRunStatus, ScheduledTaskSchedule,
-    ScheduledTaskWebhookEndpoint, TaskModelSelection, TaskThreadMode, WorkflowDefinitionState,
-    WorkflowQuestion, WorkflowRun, WorkflowRunReference, WorkflowRunStatus, WorkflowStep,
-    WorkflowSummary,
+    AutomationTrigger, BotResultsTo, BotRunsIn, ScheduledTask, ScheduledTaskRunStatus,
+    ScheduledTaskSchedule, ScheduledTaskWebhookEndpoint, TaskModelSelection, TaskThreadMode,
+    WorkflowDefinitionState, WorkflowQuestion, WorkflowRun, WorkflowRunReference,
+    WorkflowRunStatus, WorkflowStep, WorkflowSummary,
 };
 use serde_json::Value;
 use sqlx::sqlite::SqliteRow;
@@ -56,6 +56,21 @@ fn thread_mode_str(mode: TaskThreadMode) -> &'static str {
         TaskThreadMode::NewThread => "new_thread",
         TaskThreadMode::Continue => "continue",
         TaskThreadMode::FreshSession => "fresh_session",
+    }
+}
+
+fn parse_bot_runs_in(raw: Option<&str>) -> BotRunsIn {
+    match raw {
+        Some("home_chat") => BotRunsIn::HomeChat,
+        _ => BotRunsIn::NewChat,
+    }
+}
+
+fn parse_bot_results_to(raw: Option<&str>) -> BotResultsTo {
+    match raw {
+        Some("notification") => BotResultsTo::Notification,
+        Some("none") => BotResultsTo::None,
+        _ => BotResultsTo::Chat,
     }
 }
 
@@ -151,13 +166,18 @@ pub struct ScheduledTaskRecord {
     pub webhook_token_hash: Option<String>,
     pub webhook_path: Option<String>,
     pub webhook_secret: Option<String>,
+    /// The bot this task wakes; `None` for an ordinary task that prompts a thread.
+    pub bot_id: Option<String>,
+    pub bot_runs_in: BotRunsIn,
+    pub bot_results_to: BotResultsTo,
 }
 
 const TASK_COLUMNS: &str = "id, project_id, title, prompt, enabled, schedule_kind, schedule_json, \
     thread_id, thread_mode, model_selection_json, runtime_mode, interaction_mode, created_by, \
     creation_source, next_run_at_ms, last_run_at_ms, last_run_status, last_run_error, run_count, \
     webhook_token_hash, webhook_path, webhook_secret, signature_header, signature_prefix, \
-    signature_encoding, workspace_strategy_json, created_at_ms, updated_at_ms";
+    signature_encoding, workspace_strategy_json, created_at_ms, updated_at_ms, bot_id, \
+    bot_runs_in, bot_results_to";
 
 fn row_to_task(row: &SqliteRow) -> Result<ScheduledTaskRecord, CoreError> {
     let schedule: ScheduledTaskSchedule = match decode_row(row, "schedule_json", "schedule") {
@@ -305,6 +325,18 @@ fn row_to_task(row: &SqliteRow) -> Result<ScheduledTaskRecord, CoreError> {
         Ok(value) => value,
         Err(err) => return Err(err),
     };
+    let bot_id = match row_opt_str(row, "bot_id") {
+        Ok(value) => value,
+        Err(err) => return Err(err),
+    };
+    let bot_runs_in_raw = match row_opt_str(row, "bot_runs_in") {
+        Ok(value) => value,
+        Err(err) => return Err(err),
+    };
+    let bot_results_to_raw = match row_opt_str(row, "bot_results_to") {
+        Ok(value) => value,
+        Err(err) => return Err(err),
+    };
     Ok(ScheduledTaskRecord {
         task,
         prompt,
@@ -318,6 +350,9 @@ fn row_to_task(row: &SqliteRow) -> Result<ScheduledTaskRecord, CoreError> {
         webhook_token_hash,
         webhook_path,
         webhook_secret,
+        bot_id,
+        bot_runs_in: parse_bot_runs_in(bot_runs_in_raw.as_deref()),
+        bot_results_to: parse_bot_results_to(bot_results_to_raw.as_deref()),
     })
 }
 
@@ -329,6 +364,12 @@ pub struct ScheduledTaskClaim {
     pub scheduled_for_ms: i64,
     /// A user's "run now": an extra run that leaves the schedule (and a one-time task) alone.
     pub manual: bool,
+    /// Text from outside, such as a webhook body, that a bot run receives fenced as data;
+    /// `None` for ordinary tasks.
+    pub untrusted_input: Option<String>,
+    /// Where the outside text's full body was saved in the bot's home, when it was;
+    /// `None` for ordinary tasks.
+    pub payload_file: Option<String>,
 }
 
 /// A saved automation row.
@@ -339,6 +380,9 @@ pub struct AutomationRecord {
     pub conditions: Vec<AutomationCondition>,
     pub actions: Vec<AutomationAction>,
     pub max_iterations: Option<i64>,
+    /// The bot this automation wakes, when it is the bot's own event trigger; `None` for an
+    /// ordinary automation.
+    pub bot_id: Option<String>,
 }
 
 fn row_to_automation(row: &SqliteRow) -> Result<AutomationRecord, CoreError> {
@@ -360,6 +404,10 @@ fn row_to_automation(row: &SqliteRow) -> Result<AutomationRecord, CoreError> {
         Err(err) => return Err(err),
     };
     let max_iterations = match row_opt_i64(row, "max_iterations") {
+        Ok(value) => value,
+        Err(err) => return Err(err),
+    };
+    let bot_id = match row_opt_str(row, "bot_id") {
         Ok(value) => value,
         Err(err) => return Err(err),
     };
@@ -415,6 +463,7 @@ fn row_to_automation(row: &SqliteRow) -> Result<AutomationRecord, CoreError> {
         conditions,
         actions,
         max_iterations,
+        bot_id,
     })
 }
 
@@ -684,6 +733,25 @@ impl CoreStore {
         rows.iter().map(row_to_task).collect()
     }
 
+    /// The bot's own scheduled tasks, newest first; they stay out of the normal task list.
+    pub async fn list_bot_scheduled_tasks(
+        &self,
+        bot_id: &str,
+    ) -> Result<Vec<ScheduledTaskRecord>, CoreError> {
+        let rows = match sqlx::query(&format!(
+            "SELECT {TASK_COLUMNS} FROM scheduled_tasks WHERE bot_id = ? \
+             ORDER BY created_at_ms DESC"
+        ))
+        .bind(bot_id)
+        .fetch_all(self.db().reader())
+        .await
+        {
+            Ok(rows) => rows,
+            Err(err) => return Err(db_err("list_bot_scheduled_tasks", err)),
+        };
+        rows.iter().map(row_to_task).collect()
+    }
+
     pub async fn get_scheduled_task(&self, id: &str) -> Result<ScheduledTaskRecord, CoreError> {
         let row = match sqlx::query(&format!(
             "SELECT {TASK_COLUMNS} FROM scheduled_tasks WHERE id = ?"
@@ -862,6 +930,44 @@ impl CoreStore {
         self.get_scheduled_task(id).await
     }
 
+    /// Makes the task one of `bot_id`'s schedules. `upsert_scheduled_task` never touches these
+    /// columns, so a later save keeps the binding.
+    pub async fn set_scheduled_task_bot(
+        &self,
+        task_id: &str,
+        bot_id: &str,
+        runs_in: BotRunsIn,
+        results_to: BotResultsTo,
+    ) -> Result<(), CoreError> {
+        let runs_in = match runs_in {
+            BotRunsIn::NewChat => "new_chat",
+            BotRunsIn::HomeChat => "home_chat",
+        };
+        let results_to = match results_to {
+            BotResultsTo::Chat => "chat",
+            BotResultsTo::Notification => "notification",
+            BotResultsTo::None => "none",
+        };
+        match sqlx::query(
+            "UPDATE scheduled_tasks SET bot_id = ?, bot_runs_in = ?, bot_results_to = ?, \
+             updated_at_ms = ? WHERE id = ?",
+        )
+        .bind(bot_id)
+        .bind(runs_in)
+        .bind(results_to)
+        .bind(now_epoch_ms())
+        .bind(task_id)
+        .execute(self.db().writer())
+        .await
+        {
+            Ok(done) if done.rows_affected() == 0 => {
+                Err(CoreError::NotFound(format!("scheduled task '{task_id}'")))
+            }
+            Ok(_) => Ok(()),
+            Err(err) => Err(db_err("set_scheduled_task_bot", err)),
+        }
+    }
+
     pub async fn delete_scheduled_task(&self, id: &str) -> Result<(), CoreError> {
         match sqlx::query("DELETE FROM scheduled_tasks WHERE id = ?")
             .bind(id)
@@ -994,6 +1100,8 @@ impl CoreStore {
             task,
             scheduled_for_ms,
             manual: false,
+            untrusted_input: None,
+            payload_file: None,
         }))
     }
 
@@ -1061,6 +1169,8 @@ impl CoreStore {
             task,
             scheduled_for_ms: now_ms,
             manual: true,
+            untrusted_input: None,
+            payload_file: None,
         }))
     }
 
@@ -1576,7 +1686,7 @@ impl CoreStore {
             Some(project_id) => sqlx::query(
                 "SELECT id, project_id, name, enabled, trigger_kind, trigger_json, \
                  conditions_json, actions_json, max_iterations, consecutive_failures, \
-                 disabled_reason, run_count, created_at_ms, updated_at_ms FROM automations \
+                 disabled_reason, run_count, created_at_ms, updated_at_ms, bot_id FROM automations \
                  WHERE project_id = ? OR project_id IS NULL ORDER BY created_at_ms",
             )
             .bind(project_id)
@@ -1585,7 +1695,7 @@ impl CoreStore {
             None => sqlx::query(
                 "SELECT id, project_id, name, enabled, trigger_kind, trigger_json, \
                  conditions_json, actions_json, max_iterations, consecutive_failures, \
-                 disabled_reason, run_count, created_at_ms, updated_at_ms FROM automations \
+                 disabled_reason, run_count, created_at_ms, updated_at_ms, bot_id FROM automations \
                  ORDER BY created_at_ms",
             )
             .fetch_all(self.db().reader())
@@ -1598,11 +1708,32 @@ impl CoreStore {
         rows.iter().map(row_to_automation).collect()
     }
 
+    /// The bot's own event triggers, oldest first; they stay out of the normal automation list.
+    pub async fn list_bot_automations(
+        &self,
+        bot_id: &str,
+    ) -> Result<Vec<AutomationRecord>, CoreError> {
+        let rows = match sqlx::query(
+            "SELECT id, project_id, name, enabled, trigger_kind, trigger_json, \
+             conditions_json, actions_json, max_iterations, consecutive_failures, \
+             disabled_reason, run_count, created_at_ms, updated_at_ms, bot_id FROM automations \
+             WHERE bot_id = ? ORDER BY created_at_ms",
+        )
+        .bind(bot_id)
+        .fetch_all(self.db().reader())
+        .await
+        {
+            Ok(rows) => rows,
+            Err(err) => return Err(db_err("list_bot_automations", err)),
+        };
+        rows.iter().map(row_to_automation).collect()
+    }
+
     pub async fn get_automation(&self, id: &str) -> Result<AutomationRecord, CoreError> {
         let row = match sqlx::query(
             "SELECT id, project_id, name, enabled, trigger_kind, trigger_json, conditions_json, \
              actions_json, max_iterations, consecutive_failures, disabled_reason, run_count, \
-             created_at_ms, updated_at_ms FROM automations WHERE id = ?",
+             created_at_ms, updated_at_ms, bot_id FROM automations WHERE id = ?",
         )
         .bind(id)
         .fetch_optional(self.db().reader())
@@ -1618,6 +1749,8 @@ impl CoreStore {
     }
 
     /// Inserts or updates an automation and returns the saved row.
+    ///
+    /// The update leaves `bot_id` alone, so saving a bot's event trigger keeps it the bot's.
     #[allow(clippy::too_many_arguments)]
     pub async fn upsert_automation(
         &self,
@@ -1707,6 +1840,28 @@ impl CoreStore {
             Err(err) => return Err(db_err("set_automation_enabled", err)),
         }
         self.get_automation(id).await
+    }
+
+    /// Makes the automation one of `bot_id`'s event triggers. `upsert_automation` never touches
+    /// `bot_id`, so a later save keeps the binding.
+    pub async fn set_automation_bot(
+        &self,
+        automation_id: &str,
+        bot_id: &str,
+    ) -> Result<(), CoreError> {
+        match sqlx::query("UPDATE automations SET bot_id = ?, updated_at_ms = ? WHERE id = ?")
+            .bind(bot_id)
+            .bind(now_epoch_ms())
+            .bind(automation_id)
+            .execute(self.db().writer())
+            .await
+        {
+            Ok(done) if done.rows_affected() == 0 => {
+                Err(CoreError::NotFound(format!("automation '{automation_id}'")))
+            }
+            Ok(_) => Ok(()),
+            Err(err) => Err(db_err("set_automation_bot", err)),
+        }
     }
 
     pub async fn delete_automation(&self, id: &str) -> Result<(), CoreError> {

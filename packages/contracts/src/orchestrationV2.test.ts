@@ -12,6 +12,7 @@ import {
   TrimmedNonEmptyString,
 } from "./index.ts";
 import {
+  isListedThreadLineage,
   latestProviderTurnForAttempt,
   OrchestrationV2CheckpointFileSummary,
   repositoryRewindCheckpoint,
@@ -747,5 +748,22 @@ describe("withMessageSenderNote", () => {
     [{ createdBy: "agent", creationSource: "server" }, "Hi", "Hi"],
   ] as const)("labels %j's message %j for the provider", (message, text, expected) => {
     expect(withMessageSenderNote(message, text)).toBe(expected);
+  });
+});
+
+describe("isListedThreadLineage", () => {
+  it("keeps a bot's chats out of thread lists", () => {
+    const rootThreadId = ThreadId.make("thread-1");
+    expect(
+      isListedThreadLineage({ parentThreadId: null, relationshipToParent: null, rootThreadId }),
+    ).toBe(true);
+    expect(
+      isListedThreadLineage({
+        parentThreadId: null,
+        relationshipToParent: null,
+        rootThreadId,
+        botId: "bot-1",
+      }),
+    ).toBe(false);
   });
 });

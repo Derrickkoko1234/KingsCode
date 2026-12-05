@@ -32,6 +32,10 @@ pub enum HubEvent {
     AutomationRunChanged(Box<AutomationRun>),
     WorkflowRunsChanged,
     WorkflowQuestionsChanged,
+    /// A notification was created or marked read.
+    NotificationsChanged,
+    /// A bot was created, changed or deleted.
+    BotsChanged,
 }
 
 /// What the automation engine reacts to, with the identity that makes a run idempotent.

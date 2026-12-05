@@ -67,7 +67,7 @@ pub const TOPIC_WORKFLOW_COUNTS: &str = "workflowCounts";
 /// Forwards a fresh snapshot on `topic` after each hub event `wants` accepts (and after a
 /// lagged receiver, which may have missed one). Held in the connection's per-topic slot, so a
 /// repeat subscription to the same topic replaces this one and other topics are untouched.
-fn spawn_topic_forwarder<F, Fut>(
+pub(crate) fn spawn_topic_forwarder<F, Fut>(
     state: &Arc<DaemonState>,
     reply_tx: &mpsc::WeakSender<WsOutbound>,
     subs: &crate::ws::ConnectionSubscriptions,
@@ -118,7 +118,12 @@ async fn scheduled_task_snapshot(
 ) -> Result<ScheduledTaskListResult, RpcError> {
     match state.store.list_scheduled_tasks().await {
         Ok(records) => Ok(ScheduledTaskListResult {
-            tasks: records.into_iter().map(|record| record.task).collect(),
+            // A bot's schedules belong to the bot's page, not the normal Scheduled Tasks list.
+            tasks: records
+                .into_iter()
+                .filter(|record| record.bot_id.is_none())
+                .map(|record| record.task)
+                .collect(),
             time_zone: Some(crate::scheduler::system_time_zone_name()),
         }),
         Err(err) => Err(map_core_error(err)),
@@ -754,7 +759,7 @@ fn validate_trigger(trigger: &kingscode_protocol::AutomationTrigger) -> Result<(
 }
 
 /// Validates and saves one task, then returns it.
-async fn save_scheduled_task(
+pub(crate) async fn save_scheduled_task(
     state: &Arc<DaemonState>,
     input: ScheduledTaskUpsertInput,
 ) -> Result<kingscode_protocol::ScheduledTask, RpcError> {
@@ -907,7 +912,7 @@ async fn save_scheduled_task(
 
 /// Runs a task once now, as an extra run: its schedule is untouched, and it works on a
 /// disabled, webhook, or finished one-time task too. Refused while a run of the task is going.
-async fn run_task_now(
+pub(crate) async fn run_task_now(
     state: &Arc<DaemonState>,
     id: &str,
 ) -> Result<kingscode_protocol::ScheduledTask, RpcError> {
@@ -947,6 +952,8 @@ async fn automation_list(
     Ok((
         records
             .into_iter()
+            // A bot's event triggers belong to the bot's page, not Settings → Automations.
+            .filter(|record| record.bot_id.is_none())
             .map(|record| record.automation)
             .collect(),
         runs,
@@ -954,7 +961,7 @@ async fn automation_list(
 }
 
 /// Validates and saves one automation, then returns it.
-async fn save_automation(
+pub(crate) async fn save_automation(
     state: &Arc<DaemonState>,
     input: AutomationUpsertInput,
 ) -> Result<Automation, RpcError> {
@@ -1018,7 +1025,7 @@ async fn save_automation(
 }
 
 /// Runs one automation now against `thread_id`, recording the run.
-async fn run_automation_now(
+pub(crate) async fn run_automation_now(
     state: &Arc<DaemonState>,
     input: AutomationRunNowInput,
 ) -> Result<AutomationRun, RpcError> {

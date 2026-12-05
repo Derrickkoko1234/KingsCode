@@ -35,6 +35,9 @@ pub const MAX_WEBHOOK_BODY_BYTES: usize = 1024 * 1024;
 /// How much of a body a delivery keeps for its log.
 const STORED_BODY_BYTES: usize = 64 * 1024;
 
+/// How much of a body a bot run receives as fenced outside text.
+const MAX_BOT_UNTRUSTED_BYTES: usize = 64 * 1024;
+
 /// How many runs one task's webhook may start in an hour.
 const MAX_ACCEPTED_PER_HOUR: i64 = 60;
 
@@ -476,12 +479,35 @@ async fn decide(
         Err(err) => warn!(task_id, error = %err, "could not count recent webhook runs"),
     }
 
-    let rendered = render(&record.prompt, request);
-    decision.missing_fields = rendered.missing;
-    decision.prompt = Some(rendered.text.clone());
+    // A bot's schedule keeps its own prompt: people's text must never become the bot's
+    // instructions, so it travels as fenced outside text and a saved file instead.
+    let rendered = match record.bot_id {
+        Some(_) => None,
+        None => Some(render(&record.prompt, request)),
+    };
+    match &rendered {
+        Some(rendered) => {
+            decision.missing_fields = rendered.missing.clone();
+            decision.prompt = Some(rendered.text.clone());
+        }
+        None => decision.prompt = Some(record.prompt.clone()),
+    }
     match state.store.claim_manual_scheduled_task_run(task_id).await {
         Ok(Some(mut claim)) => {
-            claim.task.prompt = rendered.text;
+            match (rendered, record.bot_id.as_deref()) {
+                (Some(rendered), _) => claim.task.prompt = rendered.text,
+                (None, Some(bot_id)) => {
+                    claim.untrusted_input = Some(
+                        clip(&request.body_text, MAX_BOT_UNTRUSTED_BYTES)
+                            .0
+                            .to_string(),
+                    );
+                    claim.payload_file =
+                        save_webhook_payload(state, bot_id, &claim.run_id, &request.body_text)
+                            .await;
+                }
+                (None, None) => {}
+            }
             decision.claim = Some(claim);
         }
         Ok(None) => {
@@ -494,6 +520,42 @@ async fn decide(
         }
     }
     decision
+}
+
+/// Saves a webhook body under the bot's home `files/` folder so the run can read the whole
+/// thing, returning its path. A failure is only logged: the run still gets the truncated body.
+async fn save_webhook_payload(
+    state: &Arc<DaemonState>,
+    bot_id: &str,
+    run_id: &str,
+    body: &str,
+) -> Option<String> {
+    let home_root = crate::bot_home::bots_root(state.store.data_dir());
+    let bot = match state.store.get_bot(bot_id, &home_root).await {
+        Ok(bot) => bot,
+        Err(err) => {
+            warn!(bot_id, error = %err, "could not read a bot to save its webhook payload");
+            return None;
+        }
+    };
+    let home = match crate::bot_home::bot_home_path(state.store.data_dir(), &bot.slug) {
+        Ok(home) => home,
+        Err(err) => {
+            warn!(bot_id, error = %err, "could not find a bot home for its webhook payload");
+            return None;
+        }
+    };
+    let files = home.join("files");
+    if let Err(err) = tokio::fs::create_dir_all(&files).await {
+        warn!(bot_id, error = %err, "could not make a bot's files folder for its webhook payload");
+        return None;
+    }
+    let path = files.join(format!("webhook-{run_id}.txt"));
+    if let Err(err) = tokio::fs::write(&path, body).await {
+        warn!(bot_id, error = %err, "could not save a bot's webhook payload");
+        return None;
+    }
+    Some(path.to_string_lossy().into_owned())
 }
 
 // ---- Signatures --------------------------------------------------------------------------------

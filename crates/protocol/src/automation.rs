@@ -7,6 +7,8 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+use crate::bots::{BotResultsTo, BotRunsIn};
+
 // ---------------------------------------------------------------------------------------------
 // Shared launch settings
 // ---------------------------------------------------------------------------------------------
@@ -470,6 +472,15 @@ pub enum AutomationAction {
     },
     /// Post a notification event to the UI.
     Notify { message: String },
+    /// Wake a bot: run `prompt` in one of its chats with the event attached as fenced context.
+    RunBot {
+        bot_id: String,
+        prompt: String,
+        #[serde(default)]
+        runs_in: BotRunsIn,
+        #[serde(default)]
+        results_to: BotResultsTo,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]

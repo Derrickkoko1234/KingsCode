@@ -3103,6 +3103,7 @@ function mapThreadForkLineage(
       parentThreadId: ThreadId.make(subagentParent),
       relationshipToParent: "subagent",
       rootThreadId: ThreadId.make(subagentParent),
+      ...(thread.botId ? { botId: thread.botId } : {}),
     };
   }
   const parent = thread.forkedFromThreadId?.trim();
@@ -3113,8 +3114,14 @@ function mapThreadForkLineage(
         rootThreadId: ThreadId.make(parent),
         // A side chat lives inside its source's view, not in thread lists.
         ...(thread.sideChat === true ? { sideChat: true } : {}),
+        ...(thread.botId ? { botId: thread.botId } : {}),
       }
-    : { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId };
+    : {
+        parentThreadId: null,
+        relationshipToParent: null,
+        rootThreadId: threadId,
+        ...(thread.botId ? { botId: thread.botId } : {}),
+      };
 }
 
 /** Where a forked thread branched off, when the fork copied at least one turn. */

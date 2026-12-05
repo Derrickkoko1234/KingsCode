@@ -45,6 +45,7 @@ export const KINGSCODE_SUPPORTS: Readonly<
     | "backgroundActivity"
     | "autoSettleInactiveThreads"
     | "sideChats"
+    | "bots"
     | "htmlPreviewWidth",
     boolean
   >
@@ -139,6 +140,8 @@ export const KINGSCODE_SUPPORTS: Readonly<
   autoSettleInactiveThreads: true,
   /** Opening subagents and side chats in the side panel or main view (the daemon has no side chats). */
   sideChats: true,
+  /** Bots: named helpers with their own chats, memory and notifications, plus the notifications inbox. */
+  bots: true,
   /** HTML preview width in Settings → Appearance (nothing produces HTML previews). */
   htmlPreviewWidth: false,
 };

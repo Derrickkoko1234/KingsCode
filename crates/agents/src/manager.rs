@@ -1224,6 +1224,14 @@ impl AgentManager {
         if let Some(note) = rollback_note {
             prompt_text = format!("[System note: {note}]\n\n{prompt_text}");
         }
+        // A bot chat's hidden preamble goes to the agent only; the chat still shows `text`.
+        match self.store.take_thread_pending_preamble(thread_id).await {
+            Ok(Some(preamble)) => {
+                prompt_text = format!("{preamble}\n\n---\n\n{prompt_text}");
+            }
+            Ok(None) => {}
+            Err(err) => warn!(error = %err, "failed to take pending preamble"),
+        }
         let is_claude = thread.provider == ProviderKind::ClaudeCode
             || agent.provider == ProviderKind::ClaudeCode;
         let fork_session = fork_session && is_claude;

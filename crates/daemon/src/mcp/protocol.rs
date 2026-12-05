@@ -127,7 +127,7 @@ pub(super) async fn handle_message(ctx: &ToolContext, message: Value) -> Option<
             }),
         ),
         "ping" => success(id, json!({})),
-        "tools/list" => success(id, json!({ "tools": tools::list() })),
+        "tools/list" => success(id, json!({ "tools": tools::list(ctx).await })),
         "tools/call" => call_tool(ctx, id, params).await,
         _ => error_response(id, METHOD_NOT_FOUND, &format!("Method not found: {method}")),
     })

@@ -863,6 +863,12 @@ pub(crate) async fn dispatch_rpc(
         other if crate::automation_rpc::handles(other) => {
             crate::automation_rpc::dispatch(state, other, params, reply_tx, req_seq, subs).await
         }
+        other if crate::notifications::handles(other) => {
+            crate::notifications::dispatch(state, other, params, reply_tx, req_seq, subs).await
+        }
+        other if crate::bot_rpc::handles(other) => {
+            crate::bot_rpc::dispatch(state, other, params, reply_tx, req_seq, subs).await
+        }
         "system.info" => serialize_result(state.system_info()),
         // Cheap liveness check for the client's heartbeat. Browsers cannot send WebSocket
         // ping frames, so the client asks for a frame back and treats silence as a dead socket.

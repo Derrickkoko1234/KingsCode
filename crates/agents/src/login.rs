@@ -9,11 +9,11 @@ use std::time::Duration;
 
 use futures_util::StreamExt;
 use kingscode_core::{CoreError, CoreStore};
+use kingscode_env::shell::resolved_tokio_command;
 use kingscode_protocol::{AgentAuthMethod, AgentAuthMethodKind, AgentLogin, AgentLoginPhase};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-use kingscode_env::shell::resolved_tokio_command;
 use tokio::process::{Child, ChildStdin};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;

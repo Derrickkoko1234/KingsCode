@@ -16,6 +16,7 @@ use std::time::Duration;
 use base64::Engine;
 use kingscode_core::CoreStore;
 use kingscode_core::rules::{RuleVerdict, permission_subject_from_claude_tool, rule_candidate};
+use kingscode_env::shell::resolved_tokio_command;
 use kingscode_protocol::{
     AcpAgentConfig, AgentAccount, AgentAuthMethod, AgentAuthMethodKind, AgentAuthState,
     AgentBackgroundTask, AgentConfigChoice, AgentConfigOption, AgentConfigValue, AgentProbe,
@@ -26,7 +27,6 @@ use kingscode_protocol::{
 };
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
-use kingscode_env::shell::resolved_tokio_command;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
 use tracing::{debug, warn};
@@ -211,6 +211,9 @@ struct ClaudeTurn {
     /// same text is skipped so it is never stored twice.
     stream_finalized_thinking: Vec<String>,
     last_context_used: Option<i64>,
+    /// Context occupancy of the turn's latest main-thread API request. The `result` frame's
+    /// usage sums every request in the turn, so it overstates the window after tool round-trips.
+    last_request_context: Option<u64>,
     last_context_size: Option<i64>,
     last_cost_usd: Option<f64>,
     /// The reset time of a `rate_limit_event` that refused a request this turn (epoch ms).
@@ -241,6 +244,7 @@ impl ClaudeTurn {
             thinking_block: None,
             stream_finalized_thinking: Vec::new(),
             last_context_used: None,
+            last_request_context: None,
             last_context_size: None,
             last_cost_usd: None,
             rate_limit_reset_at_ms: None,
@@ -947,7 +951,9 @@ impl ClaudeActor {
         };
         let now = Instant::now();
         let (attempt, started_at) = match turn.active_retry.as_ref() {
-            Some(prev) if prev.is_daemon_managed => (prev.attempt.saturating_add(1), prev.started_at),
+            Some(prev) if prev.is_daemon_managed => {
+                (prev.attempt.saturating_add(1), prev.started_at)
+            }
             _ => (1, now),
         };
         let elapsed = now.saturating_duration_since(started_at);
@@ -1059,7 +1065,8 @@ impl ClaudeActor {
                 self.pending_frames.push(mode_frame);
             } else if let Err(err) = self.send_json(&mode_frame).await {
                 self.stop_process(false, true).await;
-                if is_transient_network_error(&err) && self.schedule_network_retry(err.clone()).await
+                if is_transient_network_error(&err)
+                    && self.schedule_network_retry(err.clone()).await
                 {
                     return;
                 }
@@ -2133,8 +2140,11 @@ impl ClaudeActor {
                             delta.and_then(|d| d.get("text")).and_then(Value::as_str)
                         {
                             if !text.is_empty() {
-                                self.resolve_active_retry(&mut turn, ProviderRetryStatus::Completed)
-                                    .await;
+                                self.resolve_active_retry(
+                                    &mut turn,
+                                    ProviderRetryStatus::Completed,
+                                )
+                                .await;
                                 turn.has_progress = true;
                             }
                             self.push_delta(&mut turn, text, false);
@@ -2146,8 +2156,11 @@ impl ClaudeActor {
                             .and_then(Value::as_str)
                         {
                             if !text.is_empty() {
-                                self.resolve_active_retry(&mut turn, ProviderRetryStatus::Completed)
-                                    .await;
+                                self.resolve_active_retry(
+                                    &mut turn,
+                                    ProviderRetryStatus::Completed,
+                                )
+                                .await;
                                 turn.has_progress = true;
                             }
                             self.push_delta(&mut turn, text, true);
@@ -2249,6 +2262,15 @@ impl ClaudeActor {
             .and_then(Value::as_str)
             .filter(|id| !id.is_empty())
             .map(str::to_string);
+        // A subagent's requests run in their own context, so only the main thread's count.
+        if parent_call_id.is_none() {
+            if let Some(usage) = frame
+                .pointer("/message/usage")
+                .filter(|usage| usage.is_object())
+            {
+                turn.last_request_context = Some(context_tokens(usage));
+            }
+        }
         for item in items {
             match item.get("type").and_then(Value::as_str) {
                 Some("thinking") => {
@@ -2411,7 +2433,8 @@ impl ClaudeActor {
         let turn_id = turn.turn_id.clone();
         let is_interrupting = turn.is_interrupting;
         let rate_limit_reset_at_ms = turn.rate_limit_reset_at_ms;
-        if let Some((used, size, cost_usd)) = usage {
+        if let Some((summed, size, cost_usd)) = usage {
+            let used = turn.last_request_context.unwrap_or(summed);
             turn.last_context_used = i64::try_from(used).ok();
             turn.last_context_size = if size > 0 {
                 i64::try_from(size).ok()
@@ -2443,8 +2466,7 @@ impl ClaudeActor {
             let message = result_error_message(frame, subtype);
             let limit =
                 claude_result_usage_limit(frame, &message, rate_limit_reset_at_ms, now_epoch_ms());
-            if limit.is_none() && !is_auth_error(&message) && is_transient_network_error(&message)
-            {
+            if limit.is_none() && !is_auth_error(&message) && is_transient_network_error(&message) {
                 if let Some(mut turn) = self.active_turn.take() {
                     self.flush_open_buffers(&mut turn).await;
                     self.active_turn = Some(turn);
@@ -2501,7 +2523,10 @@ impl ClaudeActor {
                 .is_some_and(|turn| turn.is_interrupting);
             let can_retry = !is_interrupting
                 && is_transient_network_error(&stderr)
-                && (self.active_turn.as_ref().is_some_and(|turn| !turn.has_progress)
+                && (self
+                    .active_turn
+                    .as_ref()
+                    .is_some_and(|turn| !turn.has_progress)
                     || self.session_id.is_some());
             if can_retry {
                 if let Some(mut turn) = self.active_turn.take() {
@@ -2726,17 +2751,22 @@ fn tool_result_text(content: Option<&Value>) -> Option<String> {
 /// `(used_tokens, context_window, cost_usd)` from a `result` frame, or `None` without `usage`.
 /// Used tokens count input plus cache reads and writes; the window comes from `modelUsage`
 /// (0 when unknown).
-fn parse_result_usage(frame: &Value) -> Option<(u64, u64, Option<f64>)> {
-    let Some(usage) = frame.get("usage").filter(|usage| usage.is_object()) else {
-        return None;
-    };
+/// Prompt tokens of an API usage block: fresh input plus cache reads and writes.
+fn context_tokens(usage: &Value) -> u64 {
     let field = |key: &str| match usage.get(key).and_then(Value::as_u64) {
         Some(value) => value,
         None => 0,
     };
-    let used = field("input_tokens")
+    field("input_tokens")
         .saturating_add(field("cache_read_input_tokens"))
-        .saturating_add(field("cache_creation_input_tokens"));
+        .saturating_add(field("cache_creation_input_tokens"))
+}
+
+fn parse_result_usage(frame: &Value) -> Option<(u64, u64, Option<f64>)> {
+    let Some(usage) = frame.get("usage").filter(|usage| usage.is_object()) else {
+        return None;
+    };
+    let used = context_tokens(usage);
     let largest_window = frame
         .get("modelUsage")
         .and_then(Value::as_object)

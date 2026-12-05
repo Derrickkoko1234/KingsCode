@@ -11,6 +11,7 @@ use base64::Engine;
 use futures_util::StreamExt;
 use kingscode_core::CoreStore;
 use kingscode_core::rules::{RuleVerdict, permission_subject, rule_candidate};
+use kingscode_env::shell::resolved_tokio_command;
 use kingscode_protocol::{
     AgentConfigOption, AgentConfigValue, ApprovalDecision, ApprovalStatus, AttachmentRef,
     DurableEvent, EphemeralDelta, InteractionMode, PlanEntry, ProviderRetryStatus, ThreadStatus,
@@ -19,7 +20,6 @@ use kingscode_protocol::{
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
-use kingscode_env::shell::resolved_tokio_command;
 use tokio::process::Child;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
@@ -1109,7 +1109,9 @@ impl AcpActor {
         self.queued_prompt = None;
         let now = Instant::now();
         let (attempt, started_at) = match turn.active_retry.as_ref() {
-            Some(prev) if prev.is_daemon_managed => (prev.attempt.saturating_add(1), prev.started_at),
+            Some(prev) if prev.is_daemon_managed => {
+                (prev.attempt.saturating_add(1), prev.started_at)
+            }
             _ => (1, now),
         };
         let elapsed = now.saturating_duration_since(started_at);
@@ -1172,7 +1174,10 @@ impl AcpActor {
         let (text, attachments) = if turn.has_progress && can_continue_session {
             (NETWORK_RETRY_CONTINUATION_PROMPT.to_string(), Vec::new())
         } else {
-            (turn.original_text.clone(), turn.original_attachments.clone())
+            (
+                turn.original_text.clone(),
+                turn.original_attachments.clone(),
+            )
         };
         let pending_settings = turn
             .requested_model
@@ -2227,8 +2232,10 @@ impl AcpActor {
                         turn.has_progress = true;
                         if !turn.thinking_buf.is_empty() {
                             let text = std::mem::take(&mut turn.thinking_buf);
-                            let thinking_id =
-                                std::mem::replace(&mut turn.thinking_id, Uuid::new_v4().to_string());
+                            let thinking_id = std::mem::replace(
+                                &mut turn.thinking_id,
+                                Uuid::new_v4().to_string(),
+                            );
                             let idx = turn.content_index;
                             turn.content_index += 1;
                             turn.thinking_offset = 0;
@@ -2691,7 +2698,10 @@ impl AcpActor {
                     self.flush_open_buffers(&mut turn).await;
                     self.active_turn = Some(turn);
                 }
-                if self.schedule_network_retry(best_message.clone(), false).await {
+                if self
+                    .schedule_network_retry(best_message.clone(), false)
+                    .await
+                {
                     return;
                 }
                 self.fail_active_turn(best_message, false).await;
@@ -2704,7 +2714,10 @@ impl AcpActor {
                 && is_transient_network_error(&best_message)
             {
                 self.shutdown_process(false).await;
-                if self.schedule_network_retry(best_message.clone(), true).await {
+                if self
+                    .schedule_network_retry(best_message.clone(), true)
+                    .await
+                {
                     return;
                 }
                 self.fail_active_turn(best_message, false).await;
@@ -2855,18 +2868,20 @@ impl AcpActor {
                             }
                             None => match turn.pending_inline_network_error.take() {
                                 Some((_, err)) => err,
-                                None => match split_trailing_inline_network_error(&turn.message_buf) {
-                                    Some((prefix, err)) => {
-                                        let trimmed = prefix.trim_end();
-                                        if trimmed.trim().is_empty() {
-                                            turn.message_buf.clear();
-                                        } else {
-                                            turn.message_buf = trimmed.to_string();
+                                None => {
+                                    match split_trailing_inline_network_error(&turn.message_buf) {
+                                        Some((prefix, err)) => {
+                                            let trimmed = prefix.trim_end();
+                                            if trimmed.trim().is_empty() {
+                                                turn.message_buf.clear();
+                                            } else {
+                                                turn.message_buf = trimmed.to_string();
+                                            }
+                                            err
                                         }
-                                        err
+                                        None => "ACP prompt ended with error".to_string(),
                                     }
-                                    None => "ACP prompt ended with error".to_string(),
-                                },
+                                }
                             },
                         };
                         if let Some(limit) =
@@ -2885,7 +2900,10 @@ impl AcpActor {
                         if is_transient_network_error(&err_message) {
                             self.flush_open_buffers(&mut turn).await;
                             self.active_turn = Some(turn);
-                            if self.schedule_network_retry(err_message.clone(), false).await {
+                            if self
+                                .schedule_network_retry(err_message.clone(), false)
+                                .await
+                            {
                                 return;
                             }
                         } else {
@@ -3157,7 +3175,9 @@ impl AcpActor {
                         }))
                         .await;
                 }
-                if was_waiting_retry || (self.acp_session_id.is_some() && self.queued_prompt.is_some()) {
+                if was_waiting_retry
+                    || (self.acp_session_id.is_some() && self.queued_prompt.is_some())
+                {
                     // Either waiting on a network retry timer or on a setting change, so no
                     // prompt is running on the agent to answer `session/cancel`.
                     self.interrupt_active_turn("cancelled").await;

@@ -4,8 +4,12 @@
 //! then list the specs in [`list`] and the name in [`call`]. Every tool acts only for the
 //! calling session's thread ([`ToolContext::session`]); inputs are validated and size-limited
 //! before anything happens.
+//!
+//! [`list`] is async because some tools are offered only to some chats: the bot tools appear
+//! only when the calling thread is a bot's chat.
 
 mod background_tasks;
+mod bots;
 mod delegation;
 mod secrets;
 mod threads;
@@ -54,9 +58,9 @@ impl ToolSpec {
     }
 }
 
-/// Every tool, for `tools/list`.
-pub fn list() -> Vec<Value> {
-    [
+/// Every tool the calling session may use, for `tools/list`.
+pub async fn list(ctx: &ToolContext) -> Vec<Value> {
+    let mut specs: Vec<ToolSpec> = [
         secrets::specs(),
         user::specs(),
         threads::specs(),
@@ -65,8 +69,17 @@ pub fn list() -> Vec<Value> {
     ]
     .into_iter()
     .flatten()
-    .map(|spec| spec.to_json())
-    .collect()
+    .collect();
+    // Bot-only tools stay off the list for ordinary chats, so their agents never try them. A
+    // thread that cannot be read is treated as an ordinary one.
+    let is_bot_chat = match ctx.state.store.get_thread(&ctx.session.thread_id).await {
+        Ok(thread) => thread.bot_id.is_some(),
+        Err(_) => false,
+    };
+    if is_bot_chat {
+        specs.extend(bots::specs());
+    }
+    specs.into_iter().map(|spec| spec.to_json()).collect()
 }
 
 /// Runs the named tool; `None` when there is no such tool.
@@ -84,6 +97,9 @@ pub async fn call(ctx: &ToolContext, name: &str, args: Value) -> Option<ToolResu
         "task_status" => delegation::task_status(ctx, &args).await,
         "task_cancel" => delegation::task_cancel(ctx, &args).await,
         "report_background_task" => background_tasks::report_background_task(ctx, &args).await,
+        "bot_notify" => bots::bot_notify(ctx, &args).await,
+        "bot_remember" => bots::bot_remember(ctx, &args).await,
+        "bot_forget" => bots::bot_forget(ctx, &args).await,
         _ => return None,
     })
 }

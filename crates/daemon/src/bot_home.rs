@@ -149,8 +149,6 @@ pub(crate) async fn write_home_file(
 
 /// Adds one durable note to MEMORY.md as a `- ` line. Notes are single lines because a memory
 /// file is a list the user can scan and edit.
-// Used by the bot memory MCP tool (a later task).
-#[allow(dead_code)]
 pub(crate) async fn remember(home: &Path, note: &str) -> Result<(), String> {
     let note = note.trim();
     if note.is_empty() {
@@ -186,8 +184,6 @@ pub(crate) async fn remember(home: &Path, note: &str) -> Result<(), String> {
 ///
 /// # Errors
 /// An empty `text` is rejected: it would match every line.
-// Used by the bot memory MCP tool (a later task).
-#[allow(dead_code)]
 pub(crate) async fn forget(home: &Path, text: &str) -> Result<usize, String> {
     if text.trim().is_empty() {
         return Err("say which memory text to forget".to_string());

@@ -6,15 +6,21 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::http::header;
+use axum::Router;
+use axum::body::{Body, to_bytes};
+use axum::http::{Method, Request, StatusCode, header};
 use futures_util::{SinkExt, StreamExt};
-use kingscode_daemon::{DaemonConfig, DaemonHandle};
-use kingscode_protocol::{ClientFrame, ServerFrame, ThreadStatus, TurnStatus};
+use kingscode_daemon::{DaemonConfig, DaemonHandle, DaemonState, build_router};
+use kingscode_protocol::{
+    ClientFrame, NotificationAction, NotificationSourceKind, ProjectAddParams, ServerFrame,
+    ThreadCreateParams, ThreadStatus, TurnStatus,
+};
 use kingscode_test_fixtures::fake_claude_cli_bin_path;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tower::ServiceExt;
 
 type WsStream =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
@@ -323,4 +329,288 @@ async fn bot_chat_sends_preamble_once() {
         reply.contains("<kingscode-bot>"),
         "the prompt should carry the bot preamble, got: {reply}"
     );
+}
+
+/// A bearer token for an MCP session of `thread_id`, as the agent manager would issue.
+async fn mcp_token(handle: &DaemonHandle, thread_id: &str) -> String {
+    let provider = handle.state().mcp.provider();
+    match provider
+        .grant(thread_id.to_string(), "claude-code".to_string())
+        .await
+    {
+        Some(grant) => grant.token,
+        None => panic!("MCP grant for {thread_id} returned no token"),
+    }
+}
+
+/// POSTs one JSON-RPC message to the MCP endpoint as an agent would.
+async fn mcp_post(app: &Router, state: &DaemonState, token: &str, body: Value) -> Value {
+    let request = match Request::builder()
+        .method(Method::POST)
+        .uri("/mcp")
+        .header(header::HOST, &state.expected_host)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::ACCEPT, "application/json, text/event-stream")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .body(Body::from(body.to_string()))
+    {
+        Ok(request) => request,
+        Err(err) => panic!("mcp request: {err}"),
+    };
+    let response = match app.clone().oneshot(request).await {
+        Ok(response) => response,
+        Err(err) => panic!("mcp oneshot: {err}"),
+    };
+    assert_eq!(response.status(), StatusCode::OK, "MCP HTTP status");
+    let bytes = match to_bytes(response.into_body(), 1 << 20).await {
+        Ok(bytes) => bytes,
+        Err(err) => panic!("mcp body: {err}"),
+    };
+    match serde_json::from_slice(&bytes) {
+        Ok(value) => value,
+        Err(err) => panic!("mcp body: {err}"),
+    }
+}
+
+async fn mcp_rpc(
+    app: &Router,
+    state: &DaemonState,
+    token: &str,
+    method: &str,
+    params: Value,
+) -> Value {
+    let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
+    mcp_post(app, state, token, body).await
+}
+
+/// Calls a tool and returns `(is_error, parsed JSON result or the error text)`.
+async fn mcp_call_tool(
+    app: &Router,
+    state: &DaemonState,
+    token: &str,
+    name: &str,
+    args: Value,
+) -> (bool, Value) {
+    let body = mcp_rpc(
+        app,
+        state,
+        token,
+        "tools/call",
+        json!({ "name": name, "arguments": args }),
+    )
+    .await;
+    let result = some_or_panic(body.get("result"), "tools/call result");
+    let is_error = result.get("isError").and_then(Value::as_bool) == Some(true);
+    let text = some_or_panic(
+        result.pointer("/content/0/text").and_then(Value::as_str),
+        "result text",
+    );
+    let value = match serde_json::from_str(text) {
+        Ok(value) => value,
+        Err(_) => json!(text),
+    };
+    (is_error, value)
+}
+
+fn mcp_tool_names(list: &Value) -> Vec<String> {
+    list.pointer("/result/tools")
+        .and_then(Value::as_array)
+        .map_or_else(Vec::new, |tools| {
+            tools
+                .iter()
+                .filter_map(|tool| tool.get("name").and_then(Value::as_str))
+                .map(str::to_string)
+                .collect()
+        })
+}
+
+/// Creates a thread outside any bot, in a project of its own under `root`.
+async fn add_normal_thread(handle: &DaemonHandle, root: &Path) -> String {
+    let dir = root.join("project");
+    ok_or_panic(std::fs::create_dir_all(&dir), "project dir");
+    let project = ok_or_panic(
+        handle
+            .state()
+            .store
+            .add_project(ProjectAddParams {
+                id: None,
+                root_path: dir.to_string_lossy().into_owned(),
+                name: Some("Project".to_string()),
+                setup_script: None,
+            })
+            .await,
+        "add_project",
+    );
+    let thread = ok_or_panic(
+        handle
+            .state()
+            .store
+            .create_thread(
+                ThreadCreateParams {
+                    id: None,
+                    project_id: project.id,
+                    title: Some("Thread".to_string()),
+                    provider: None,
+                    provider_agent_id: None,
+                    model: None,
+                    workspace_mode: None,
+                    runtime_mode: None,
+                    interaction_mode: None,
+                    branch: None,
+                    base_ref: None,
+                    worktree_path: None,
+                    start_from_origin: None,
+                    initial_message: None,
+                    worktree_submodules: None,
+                },
+                "claude-code",
+            )
+            .await,
+        "create_thread",
+    );
+    thread.id
+}
+
+#[tokio::test]
+async fn bot_mcp_tools_are_offered_and_work_only_in_bot_chats() {
+    let (data_dir, handle) = start_daemon().await;
+    let mut ws = connect(&handle).await;
+
+    let created = call_ok(
+        &mut ws,
+        "bots.create",
+        json!({ "name": "Notifier", "modelSelection": { "agentId": "claude-code" } }),
+    )
+    .await;
+    let bot = some_or_panic(created.get("bot"), "created bot");
+    let bot_id = str_field(bot, "id", "created").to_string();
+    let home_thread_id = str_field(bot, "homeThreadId", "created").to_string();
+    let home = data_dir.path().join("bots").join("notifier");
+
+    let app = build_router(handle.state().clone());
+    let state = handle.state();
+    let token = mcp_token(&handle, &home_thread_id).await;
+
+    // A bot chat is offered the bot tools alongside the usual ones.
+    let list = mcp_rpc(&app, state, &token, "tools/list", json!({})).await;
+    let names = mcp_tool_names(&list);
+    for expected in ["bot_notify", "bot_remember", "bot_forget", "send_to_user"] {
+        assert!(
+            names.iter().any(|name| name == expected),
+            "missing {expected}: {names:?}"
+        );
+    }
+
+    // Remembering writes a `- ` line to the bot's MEMORY.md.
+    let (is_error, remembered) = mcp_call_tool(
+        &app,
+        state,
+        &token,
+        "bot_remember",
+        json!({ "note": "prefers small PRs" }),
+    )
+    .await;
+    assert!(!is_error, "{remembered}");
+    assert_eq!(
+        remembered.get("remembered"),
+        Some(&json!("prefers small PRs"))
+    );
+    let memory = ok_or_panic(
+        tokio::fs::read_to_string(home.join("MEMORY.md")).await,
+        "read MEMORY.md",
+    );
+    assert!(memory.contains("- prefers small PRs"), "{memory}");
+
+    // Forgetting removes the matching lines and reports how many.
+    let (is_error, removed) = mcp_call_tool(
+        &app,
+        state,
+        &token,
+        "bot_forget",
+        json!({ "text": "small PRs" }),
+    )
+    .await;
+    assert!(!is_error, "{removed}");
+    assert_eq!(removed.get("removed").and_then(Value::as_u64), Some(1));
+    let memory = ok_or_panic(
+        tokio::fs::read_to_string(home.join("MEMORY.md")).await,
+        "read MEMORY.md",
+    );
+    assert!(!memory.contains("small PRs"), "{memory}");
+
+    // Notifying writes an inbox row that opens this chat and the link.
+    let (is_error, notified) = mcp_call_tool(
+        &app,
+        state,
+        &token,
+        "bot_notify",
+        json!({
+            "title": "PR reviewed",
+            "body": "All good",
+            "url": "https://example.com/pr/1",
+        }),
+    )
+    .await;
+    assert!(!is_error, "{notified}");
+    let notification_id = str_field(&notified, "notificationId", "notify").to_string();
+    let notifications = ok_or_panic(state.store.list_notifications(10).await, "notifications");
+    let notification = some_or_panic(
+        notifications
+            .iter()
+            .find(|notification| notification.id == notification_id),
+        "created notification",
+    );
+    assert_eq!(notification.source_kind, NotificationSourceKind::Bot);
+    assert_eq!(notification.source_id.as_deref(), Some(bot_id.as_str()));
+    assert_eq!(notification.title, "PR reviewed");
+    assert_eq!(notification.body.as_deref(), Some("All good"));
+    assert_eq!(
+        notification.actions,
+        vec![
+            NotificationAction::OpenThread {
+                thread_id: home_thread_id.clone(),
+            },
+            NotificationAction::OpenUrl {
+                url: "https://example.com/pr/1".to_string(),
+            },
+        ]
+    );
+
+    // Only http(s) links are allowed.
+    let (is_error, text) = mcp_call_tool(
+        &app,
+        state,
+        &token,
+        "bot_notify",
+        json!({ "title": "x", "url": "file:///etc/passwd" }),
+    )
+    .await;
+    assert!(is_error);
+    assert!(text.as_str().is_some_and(|text| text.contains("https://")));
+
+    // An ordinary chat is neither offered the bot tools nor allowed to call them.
+    let normal_thread_id = add_normal_thread(&handle, data_dir.path()).await;
+    let normal_token = mcp_token(&handle, &normal_thread_id).await;
+    let list = mcp_rpc(&app, state, &normal_token, "tools/list", json!({})).await;
+    let names = mcp_tool_names(&list);
+    assert!(
+        !names.iter().any(|name| name == "bot_notify"),
+        "ordinary chats must not list bot tools: {names:?}"
+    );
+    let (is_error, text) = mcp_call_tool(
+        &app,
+        state,
+        &normal_token,
+        "bot_notify",
+        json!({ "title": "x" }),
+    )
+    .await;
+    assert!(is_error);
+    assert!(
+        text.as_str()
+            .is_some_and(|text| text.contains("only works in a bot's chat")),
+        "{text}"
+    );
+
+    handle.shutdown().await;
 }

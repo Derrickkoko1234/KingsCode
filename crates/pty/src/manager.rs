@@ -1404,7 +1404,7 @@ mod windows_job_tests {
         };
         std::thread::spawn(move || {
             let mut buf = [0_u8; 4096];
-            let mut seen = Vec::new();
+            let mut seen: Vec<u8> = Vec::new();
             while let Ok(read) = reader.read(&mut buf) {
                 if read == 0 {
                     break;

@@ -443,6 +443,61 @@ async fn claude_background_wake_opens_a_continuation_turn() {
 }
 
 #[tokio::test]
+async fn claude_task_notification_clears_the_finished_background_task() {
+    let fx = setup(None).await;
+    let mut sub = ok_or_panic(
+        fx.store.subscribe_thread(&fx.thread_id, 0).await,
+        "subscribe",
+    );
+
+    fx.send("trigger_background_notification_only").await;
+    let items = collect_until(&mut sub.live_rx, is_turn_end).await;
+    let published: Vec<usize> = items
+        .iter()
+        .filter_map(|item| match item {
+            ThreadBroadcastItem::Delta(EphemeralDelta::BackgroundTasksChanged {
+                tasks, ..
+            }) => Some(tasks.len()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        published,
+        vec![1, 0],
+        "the task is shown, then cleared by its notification"
+    );
+
+    fx.manager.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn claude_turn_end_closes_tool_calls_left_without_a_result() {
+    let fx = setup(None).await;
+    let mut sub = ok_or_panic(
+        fx.store.subscribe_thread(&fx.thread_id, 0).await,
+        "subscribe",
+    );
+
+    fx.send("trigger_unfinished_tool").await;
+    let items = collect_until(&mut sub.live_rx, is_turn_end).await;
+    let events = durable_events(&items);
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            DurableEvent::ToolCallFinished { call_id, status, .. }
+                if call_id == "toolu_unfinished" && status == "interrupted"
+        )),
+        "the open call is closed before the turn ends: {events:#?}"
+    );
+    assert!(matches!(
+        events.last(),
+        Some(DurableEvent::TurnCompleted { .. })
+    ));
+
+    fx.manager.shutdown_all().await;
+}
+
+#[tokio::test]
 async fn claude_output_after_a_plain_turn_does_not_open_a_continuation() {
     let fx = setup(None).await;
     let mut sub = ok_or_panic(

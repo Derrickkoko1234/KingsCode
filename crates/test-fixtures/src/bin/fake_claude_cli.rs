@@ -1143,6 +1143,50 @@ fn handle_user_turn(msg: &Value, rx: &Receiver<Value>, state: &mut SessionState)
         return;
     }
 
+    if prompt_text.contains("trigger_unfinished_tool") {
+        // The turn ends while a tool call it started never got a result.
+        write_frame(&json!({
+            "type": "assistant",
+            "session_id": state.session_id,
+            "message": {
+                "role": "assistant",
+                "content": [{
+                    "type": "tool_use",
+                    "id": "toolu_unfinished",
+                    "name": "Bash",
+                    "input": { "command": "npm test", "description": "Run the tests" }
+                }]
+            }
+        }));
+        send_result_success(&state.session_id);
+        return;
+    }
+
+    if prompt_text.contains("trigger_background_notification_only") {
+        // A background command that ends with a `task_notification` and no follow-up
+        // `background_tasks_changed`, which the real CLI sometimes does.
+        write_frame(&json!({
+            "type": "system",
+            "subtype": "background_tasks_changed",
+            "tasks": [{
+                "task_id": "bg-notify-1",
+                "task_type": "local_bash",
+                "description": "Run the tests",
+                "command": "npm test"
+            }]
+        }));
+        write_frame(&json!({
+            "type": "system",
+            "subtype": "task_notification",
+            "task_id": "bg-notify-1",
+            "status": "completed",
+            "summary": "Run the tests finished"
+        }));
+        send_assistant_text(&state.session_id, "tests done");
+        send_result_success(&state.session_id);
+        return;
+    }
+
     if prompt_text.contains("report_args") {
         let report = json!({
             "session_id": state.session_id,

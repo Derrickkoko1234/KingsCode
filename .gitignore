@@ -34,5 +34,8 @@ release-out/
 # Private planning note for scheduling and automation
 SCHEDULING_AND_AUTOMATION_PLAN.md
 
+# Private planning note for bots
+BOTS_PLAN.md
+
 # ts-rs scratch output from `cargo test`; the real bindings live in packages/protocol/src/generated
 crates/protocol/bindings/

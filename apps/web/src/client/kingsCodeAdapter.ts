@@ -538,10 +538,7 @@ const KINGSCODE_AUTH_DESCRIPTOR: ServerAuthDescriptor = {
   sessionCookieName: "kingscode_session",
 };
 
-function sameEditorList(
-  previous: ReadonlyArray<EditorId>,
-  next: ReadonlyArray<EditorId>,
-): boolean {
+function sameEditorList(previous: ReadonlyArray<EditorId>, next: ReadonlyArray<EditorId>): boolean {
   return (
     previous.length === next.length && previous.every((editor, index) => editor === next[index])
   );
@@ -8740,6 +8737,15 @@ export function createKingsCodeRpcSessionLayer(
                       });
                       if (event.kind === "thread_updated") {
                         currentThread = event.thread;
+                      } else if (event.kind === "agent_handed_off" && currentThread !== null) {
+                        // The daemon announces the agent switch as a global ThreadUpdated, which
+                        // this thread stream never sees. Without this the open thread keeps the
+                        // old agent and its "Context handoff pending" footer never clears.
+                        currentThread = {
+                          ...currentThread,
+                          providerAgentId: event.to_agent_id,
+                          model: event.to_model,
+                        };
                       } else if (event.kind === "turn_started") {
                         const existingTurn = currentTurns.find((t) => t.id === event.turn_id);
                         if (!existingTurn) {
@@ -10359,9 +10365,7 @@ export function createKingsCodeRpcSessionLayer(
                     return { snapshotSequence: 0, threads: [] };
                   }
                   const rootId =
-                    target.subagent?.parentThreadId ??
-                    target.forkedFromThreadId ??
-                    target.id;
+                    target.subagent?.parentThreadId ?? target.forkedFromThreadId ?? target.id;
                   const shells: OrchestrationV2ThreadShell[] = [];
                   const seen = new Set<string>();
                   const pushShell = (daemonThread: DaemonThread) => {
@@ -11097,35 +11101,32 @@ export function createKingsCodeRpcSessionLayer(
                     }
 
                     void daemonClient
-                      .request<DaemonGitRunStackedActionResult>(
-                        "git.run_stacked_action",
-                        {
-                          actionId: input.actionId,
-                          cwd: input.cwd,
-                          action: input.action,
-                          ...(input.commitMessage !== undefined
-                            ? { commitMessage: input.commitMessage }
-                            : {}),
-                          ...(input.featureBranch !== undefined
-                            ? { featureBranch: input.featureBranch }
-                            : {}),
-                          ...(input.filePaths !== undefined
-                            ? { filePaths: [...input.filePaths] }
-                            : {}),
-                          ...(textGenerator
-                            ? {
-                                textGenerationAgentId: textGenerator.agentId,
-                                ...(textGenerator.model !== null
-                                  ? { textGenerationModel: textGenerator.model }
-                                  : {}),
-                                ...(textGenerator.configValues.length > 0
-                                  ? { textGenerationConfigValues: [...textGenerator.configValues] }
-                                  : {}),
-                                commitStyle: textGenerator.style,
-                              }
-                            : {}),
-                        },
-                      )
+                      .request<DaemonGitRunStackedActionResult>("git.run_stacked_action", {
+                        actionId: input.actionId,
+                        cwd: input.cwd,
+                        action: input.action,
+                        ...(input.commitMessage !== undefined
+                          ? { commitMessage: input.commitMessage }
+                          : {}),
+                        ...(input.featureBranch !== undefined
+                          ? { featureBranch: input.featureBranch }
+                          : {}),
+                        ...(input.filePaths !== undefined
+                          ? { filePaths: [...input.filePaths] }
+                          : {}),
+                        ...(textGenerator
+                          ? {
+                              textGenerationAgentId: textGenerator.agentId,
+                              ...(textGenerator.model !== null
+                                ? { textGenerationModel: textGenerator.model }
+                                : {}),
+                              ...(textGenerator.configValues.length > 0
+                                ? { textGenerationConfigValues: [...textGenerator.configValues] }
+                                : {}),
+                              commitStyle: textGenerator.style,
+                            }
+                          : {}),
+                      })
                       .then((res) => {
                         if (cancelled) return;
                         Queue.offerUnsafe(queue, {

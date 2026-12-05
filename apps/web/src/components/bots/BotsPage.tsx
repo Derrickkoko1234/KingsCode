@@ -19,12 +19,13 @@ import { Toggle, ToggleGroup } from "../ui/toggle-group";
 import { BotActivityTab } from "./BotActivityTab";
 import { BotChatTab } from "./BotChatTab";
 import { BotSettingsTab } from "./BotSettingsTab";
+import { BotTriggersTab } from "./BotTriggersTab";
 import { NewBotDialog } from "./NewBotDialog";
 import { runBotNow, setBotPaused, useBots } from "./useBots";
 
 export interface BotsSearch {
   readonly bot?: string;
-  readonly tab?: "chat" | "activity" | "settings";
+  readonly tab?: "chat" | "activity" | "triggers" | "settings";
   readonly chat?: string;
 }
 
@@ -263,13 +264,19 @@ export function BotsPage() {
                     value={[tab]}
                     onValueChange={(next) => {
                       const chosen = next[0];
-                      if (chosen === "chat" || chosen === "activity" || chosen === "settings") {
+                      if (
+                        chosen === "chat" ||
+                        chosen === "activity" ||
+                        chosen === "triggers" ||
+                        chosen === "settings"
+                      ) {
                         select({ ...search, bot: selected.id, tab: chosen });
                       }
                     }}
                   >
                     <Toggle value="chat">{gt("Chat")}</Toggle>
                     <Toggle value="activity">{gt("Activity")}</Toggle>
+                    <Toggle value="triggers">{gt("Triggers")}</Toggle>
                     <Toggle value="settings">{gt("Settings")}</Toggle>
                   </ToggleGroup>
                 </div>
@@ -277,6 +284,8 @@ export function BotsPage() {
                   <BotChatTab key={selected.id} bot={selected} />
                 ) : tab === "activity" ? (
                   <BotActivityTab key={selected.id} bot={selected} bots={bots} />
+                ) : tab === "triggers" ? (
+                  <BotTriggersTab key={selected.id} bot={selected} bots={bots} />
                 ) : (
                   <div className="min-h-0 flex-1 overflow-y-auto pt-4">
                     <BotSettingsTab key={selected.id} bot={selected} />

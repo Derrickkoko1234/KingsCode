@@ -11,6 +11,14 @@ import type {
   BotCreateInput,
   BotDeleteInput,
   BotDeleteResult,
+  BotEventTrigger,
+  BotEventTriggerDeleteInput,
+  BotEventTriggerDeleteResult,
+  BotEventTriggerMutationResult,
+  BotEventTriggerRunNowInput,
+  BotEventTriggerUpsertInput,
+  BotEventTriggersListInput,
+  BotEventTriggersListResult,
   BotHomeFile,
   BotListResult,
   BotMutationResult,
@@ -20,6 +28,14 @@ import type {
   BotRunNowResult,
   BotRunsListInput,
   BotRunsListResult,
+  BotSchedule,
+  BotScheduleDeleteInput,
+  BotScheduleDeleteResult,
+  BotScheduleMutationResult,
+  BotScheduleRunNowInput,
+  BotScheduleUpsertInput,
+  BotSchedulesListInput,
+  BotSchedulesListResult,
   BotSetPausedInput,
   BotUpdateInput,
   BotWriteHomeInput,
@@ -169,4 +185,56 @@ export function runBotNow(id: string, prompt?: string): Promise<BotRunNowResult>
 export function createBotChat(id: string, title?: string): Promise<BotChatsNewResult> {
   const input: BotChatsNewInput = title === undefined ? { id } : { id, title };
   return request<BotChatsNewResult>("bots.chats.new", input);
+}
+
+/** A bot's time, reminder and webhook triggers, newest first. */
+export function listBotSchedules(id: string): Promise<BotSchedulesListResult> {
+  const input: BotSchedulesListInput = { id };
+  return request<BotSchedulesListResult>("bots.schedules.list", input);
+}
+
+/** Create a schedule, or edit one of the bot's own when `input.id` is set. */
+export async function upsertBotSchedule(input: BotScheduleUpsertInput): Promise<BotSchedule> {
+  const result = await request<BotScheduleMutationResult>("bots.schedules.upsert", input);
+  return result.schedule;
+}
+
+/** Delete one of a bot's schedules. */
+export function deleteBotSchedule(id: string): Promise<BotScheduleDeleteResult> {
+  const input: BotScheduleDeleteInput = { id };
+  return request<BotScheduleDeleteResult>("bots.schedules.delete", input);
+}
+
+/** Wake the bot for one of its schedules at once, leaving the schedule itself alone. */
+export async function runBotScheduleNow(id: string): Promise<BotSchedule> {
+  const input: BotScheduleRunNowInput = { id };
+  const result = await request<BotScheduleMutationResult>("bots.schedules.runNow", input);
+  return result.schedule;
+}
+
+/** A bot's KingsCode event triggers, oldest first. */
+export function listBotEventTriggers(id: string): Promise<BotEventTriggersListResult> {
+  const input: BotEventTriggersListInput = { id };
+  return request<BotEventTriggersListResult>("bots.eventTriggers.list", input);
+}
+
+/** Create an event trigger, or edit one of the bot's own when `input.id` is set. */
+export async function upsertBotEventTrigger(
+  input: BotEventTriggerUpsertInput,
+): Promise<BotEventTrigger> {
+  const result = await request<BotEventTriggerMutationResult>("bots.eventTriggers.upsert", input);
+  return result.trigger;
+}
+
+/** Delete one of a bot's event triggers. */
+export function deleteBotEventTrigger(id: string): Promise<BotEventTriggerDeleteResult> {
+  const input: BotEventTriggerDeleteInput = { id };
+  return request<BotEventTriggerDeleteResult>("bots.eventTriggers.delete", input);
+}
+
+/** Run an event trigger's prompt now, as if its event had just happened. */
+export async function runBotEventTriggerNow(id: string): Promise<BotEventTrigger> {
+  const input: BotEventTriggerRunNowInput = { id };
+  const result = await request<BotEventTriggerMutationResult>("bots.eventTriggers.runNow", input);
+  return result.trigger;
 }

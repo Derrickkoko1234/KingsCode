@@ -1,0 +1,153 @@
+/**
+ * What a bot is doing, in plain words: the mood its avatar shows, the one-line status under its
+ * name, and when it works. Pure, so the wording can be tested without the daemon.
+ */
+import type {
+  Bot,
+  BotEventTrigger,
+  BotItem,
+  BotRun,
+  BotSchedule,
+  TaskModelSelection,
+} from "@kingscode/protocol";
+import { msg } from "gt-react";
+
+import { m, type MessageResolver } from "../../i18n/messages";
+import type { BotMood } from "./botAvatar.logic";
+import { eventTriggerDescription, nextRunLabel, scheduleDescription } from "./botTriggers.logic";
+
+/** What the page knows about one bot beyond its row: its latest runs, open items and triggers. */
+export interface BotSummary {
+  /** Newest first. */
+  readonly runs: ReadonlyArray<BotRun>;
+  /** Open items only. */
+  readonly items: ReadonlyArray<BotItem>;
+  readonly schedules: ReadonlyArray<BotSchedule>;
+  readonly triggers: ReadonlyArray<BotEventTrigger>;
+}
+
+export const EMPTY_BOT_SUMMARY: BotSummary = { runs: [], items: [], schedules: [], triggers: [] };
+
+export function needsYouItems(summary: BotSummary): ReadonlyArray<BotItem> {
+  return summary.items.filter((item) => item.status === "needs_you");
+}
+
+/** The mood a bot's avatar shows: paused beats working, which beats a question, then failure. */
+export function botMood(bot: Bot, summary: BotSummary): BotMood {
+  if (bot.paused) return "paused";
+  if (summary.runs.some((run) => run.status === "running" || run.status === "queued")) {
+    return "working";
+  }
+  if (needsYouItems(summary).length > 0) return "needs-you";
+  const latest = summary.runs[0];
+  if (bot.consecutiveFailures > 0 || latest?.status === "failed") return "failing";
+  return "idle";
+}
+
+/** The switched-on schedules, soonest first. */
+function activeSchedules(summary: BotSummary): ReadonlyArray<BotSchedule> {
+  return summary.schedules
+    .filter((schedule) => schedule.task.enabled)
+    .toSorted((a, b) => {
+      const at = a.task.nextRunAt === undefined ? Infinity : Date.parse(a.task.nextRunAt);
+      const bt = b.task.nextRunAt === undefined ? Infinity : Date.parse(b.task.nextRunAt);
+      return at - bt;
+    });
+}
+
+/** Whether anything wakes the bot besides Run now. */
+export function hasActiveTriggers(summary: BotSummary): boolean {
+  return (
+    summary.schedules.some((schedule) => schedule.task.enabled) ||
+    summary.triggers.some((trigger) => trigger.automation.enabled)
+  );
+}
+
+/** Each switched-on trigger in plain words, such as "Weekdays at 09:00". */
+export function wakeDescriptions(
+  summary: BotSummary,
+  resolve: MessageResolver = m,
+): ReadonlyArray<string> {
+  return [
+    ...activeSchedules(summary).map((schedule) =>
+      schedule.task.schedule.type === "webhook"
+        ? resolve(msg("When its webhook is called"))
+        : scheduleDescription(schedule.task.schedule, resolve),
+    ),
+    ...summary.triggers
+      .filter((trigger) => trigger.automation.enabled)
+      .map((trigger) => eventTriggerDescription(trigger.automation.trigger, resolve)),
+  ];
+}
+
+/** The one line under a bot's name: what it is doing now, or when it works next. */
+export function botStatusLine(
+  bot: Bot,
+  summary: BotSummary,
+  nowMs: number,
+  resolve: MessageResolver = m,
+): string {
+  switch (botMood(bot, summary)) {
+    case "paused":
+      return bot.disabledReason === null
+        ? resolve(msg("Paused"))
+        : resolve(msg("Paused: {reason}", { reason: bot.disabledReason }));
+    case "working":
+      return resolve(msg("Working now"));
+    case "needs-you": {
+      const count = needsYouItems(summary).length;
+      return resolve(
+        msg("{count, plural, one {Needs your answer} other {Needs # answers from you}}", {
+          count,
+        }),
+      );
+    }
+    case "failing":
+      return resolve(msg("Its last run didn't finish"));
+    case "idle":
+      break;
+  }
+  const next = activeSchedules(summary).find((schedule) => schedule.task.nextRunAt !== undefined);
+  if (next?.task.nextRunAt !== undefined) {
+    return resolve(
+      msg("Next run {when}", { when: nextRunLabel(next.task.nextRunAt, nowMs, resolve) }),
+    );
+  }
+  const [first] = wakeDescriptions(summary, resolve);
+  if (first !== undefined) return first;
+  return resolve(msg("Runs when you ask it to"));
+}
+
+/** How a model reads in a summary: the agent's name, then the model's. */
+export interface ModelNamer {
+  readonly agentName: (agentId: string) => string | null;
+  readonly modelName: (agentId: string, model: string) => string | null;
+}
+
+export function modelSelectionLabel(selection: TaskModelSelection, namer: ModelNamer): string {
+  const agentId = selection.instanceId ?? selection.agentId;
+  const agent = namer.agentName(agentId) ?? agentId;
+  if (selection.model === null || selection.model.length === 0) return agent;
+  const model = namer.modelName(agentId, selection.model) ?? selection.model;
+  return `${agent} · ${model}`;
+}
+
+/** The reasoning level saved in a selection's options, when it has one. */
+export function selectionEffort(selection: TaskModelSelection): string | null {
+  const options = selection.options;
+  if (!Array.isArray(options)) return null;
+  for (const option of options) {
+    if (
+      option !== null &&
+      typeof option === "object" &&
+      "id" in option &&
+      "value" in option &&
+      typeof option.id === "string" &&
+      /effort|reasoning|thinking/i.test(option.id) &&
+      typeof option.value === "string"
+    ) {
+      return option.value;
+    }
+  }
+  return null;
+}

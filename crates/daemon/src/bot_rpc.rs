@@ -13,11 +13,11 @@ use kingscode_protocol::{
     BotChatsListResult, BotChatsNewInput, BotChatsNewResult, BotCreateInput, BotDeleteInput,
     BotDeleteResult, BotEventTrigger, BotEventTriggerDeleteInput, BotEventTriggerDeleteResult,
     BotEventTriggerMutationResult, BotEventTriggerRunNowInput, BotEventTriggerUpsertInput,
-    BotEventTriggersListInput, BotEventTriggersListResult, BotHomeFile, BotItemAnswerInput,
-    BotItemCommentInput, BotItemMutationResult, BotItemSetStatusInput, BotItemShowInput,
-    BotItemShowResult, BotItemStatus, BotItemsListInput, BotItemsListResult, BotListResult,
-    BotMutationResult, BotReadHomeInput, BotReadHomeResult, BotResultsTo, BotRunNowInput,
-    BotRunNowResult, BotRunsIn, BotRunsListInput, BotRunsListResult, BotSchedule,
+    BotEventTriggersListInput, BotEventTriggersListResult, BotFallback, BotHomeFile,
+    BotItemAnswerInput, BotItemCommentInput, BotItemMutationResult, BotItemSetStatusInput,
+    BotItemShowInput, BotItemShowResult, BotItemStatus, BotItemsListInput, BotItemsListResult,
+    BotListResult, BotMutationResult, BotReadHomeInput, BotReadHomeResult, BotResultsTo,
+    BotRunNowInput, BotRunNowResult, BotRunsIn, BotRunsListInput, BotRunsListResult, BotSchedule,
     BotScheduleDeleteInput, BotScheduleDeleteResult, BotScheduleMutationResult,
     BotScheduleRunNowInput, BotScheduleUpsertInput, BotSchedulesListInput, BotSchedulesListResult,
     BotSetPausedInput, BotTemplatesResult, BotUpdateInput, BotWriteHomeInput, BotWriteHomeResult,
@@ -64,6 +64,27 @@ fn internal_error(message: String) -> RpcError {
         code: "internal_error".to_string(),
         message,
     }
+}
+
+/// The most backup models a bot may keep.
+const MAX_BACKUP_MODELS: usize = 3;
+
+/// Checks a bot's backup models: each names an agent, and there are at most
+/// [`MAX_BACKUP_MODELS`].
+fn validate_fallback(fallback: BotFallback) -> Result<BotFallback, RpcError> {
+    if fallback.models.len() > MAX_BACKUP_MODELS {
+        return Err(invalid_params(format!(
+            "A bot can keep at most {MAX_BACKUP_MODELS} backup models."
+        )));
+    }
+    if fallback
+        .models
+        .iter()
+        .any(|model| model.resolved_agent_id().trim().is_empty())
+    {
+        return Err(invalid_params("Each backup model needs an agent."));
+    }
+    Ok(fallback)
 }
 
 fn invalid_params(message: impl Into<String>) -> RpcError {
@@ -149,15 +170,10 @@ pub(crate) async fn open_bot_chat(
         Ok(thread) => thread,
         Err(err) => return Err(err),
     };
-    let soul = match crate::bot_home::read_home_file(&home, BotHomeFile::Soul).await {
-        Ok(soul) => soul,
+    let preamble = match bot_preamble_text(bot, &home).await {
+        Ok(preamble) => preamble,
         Err(err) => return Err(internal_error(err)),
     };
-    let memory = match crate::bot_home::read_home_file(&home, BotHomeFile::Memory).await {
-        Ok(memory) => memory,
-        Err(err) => return Err(internal_error(err)),
-    };
-    let preamble = crate::bot_preamble::build_preamble(bot, &soul, &memory);
     match state
         .store
         .assign_thread_to_bot(&thread.id, &bot.id, Some(&preamble))
@@ -166,6 +182,20 @@ pub(crate) async fn open_bot_chat(
         Ok(thread) => Ok(thread),
         Err(err) => Err(map_core_error(err)),
     }
+}
+
+/// The hidden preamble a bot chat's next turn starts with: who the bot is, from its SOUL.md and
+/// MEMORY.md in `home`.
+pub(crate) async fn bot_preamble_text(bot: &Bot, home: &Path) -> Result<String, String> {
+    let soul = match crate::bot_home::read_home_file(home, BotHomeFile::Soul).await {
+        Ok(soul) => soul,
+        Err(err) => return Err(err),
+    };
+    let memory = match crate::bot_home::read_home_file(home, BotHomeFile::Memory).await {
+        Ok(memory) => memory,
+        Err(err) => return Err(err),
+    };
+    Ok(crate::bot_preamble::build_preamble(bot, &soul, &memory))
 }
 
 /// Every bot, in sidebar order.
@@ -192,14 +222,16 @@ async fn create_template_triggers(
     state: &Arc<DaemonState>,
     bot: &Bot,
     template: &crate::bot_templates::Template,
+    enabled: &[String],
 ) -> Result<(), RpcError> {
+    let starts_on = |name: &str| enabled.iter().any(|wanted| wanted == name);
     for entry in &template.template.schedules {
         let input = BotScheduleUpsertInput {
             bot_id: bot.id.clone(),
             id: None,
             title: entry.title.clone(),
             prompt: entry.prompt.clone(),
-            enabled: false,
+            enabled: starts_on(&entry.title),
             schedule: entry.schedule.clone(),
             runs_in: Some(entry.runs_in),
             results_to: Some(entry.results_to),
@@ -213,7 +245,7 @@ async fn create_template_triggers(
             bot_id: bot.id.clone(),
             id: None,
             name: entry.name.clone(),
-            enabled: false,
+            enabled: starts_on(&entry.name),
             trigger: entry.trigger.clone(),
             conditions: Vec::new(),
             prompt: entry.prompt.clone(),
@@ -232,7 +264,8 @@ async fn create_template_triggers(
 }
 
 /// `bots.create`: stores the row, makes the home folder, and opens the bot's first chat. A
-/// template also seeds SOUL.md and its skills, and adds its triggers (off).
+/// template also seeds SOUL.md and its skills, and adds its triggers: the ones the owner picked
+/// start on, the rest off.
 async fn create_bot(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcError> {
     let input: BotCreateInput = match parse(params) {
         Ok(input) => input,
@@ -260,6 +293,13 @@ async fn create_bot(state: &Arc<DaemonState>, params: Value) -> Result<Value, Rp
                 options: None,
             }
         }
+    };
+    let fallback = match input.fallback {
+        Some(fallback) => match validate_fallback(fallback) {
+            Ok(fallback) => fallback,
+            Err(err) => return Err(err),
+        },
+        None => BotFallback::default(),
     };
     let runtime_mode = match input.runtime_mode {
         Some(runtime_mode) => runtime_mode,
@@ -289,6 +329,7 @@ async fn create_bot(state: &Arc<DaemonState>, params: Value) -> Result<Value, Rp
         template_id: input.template_id,
         project_ids,
         model_selection,
+        fallback,
         runtime_mode,
         home_root: root.clone(),
     };
@@ -334,8 +375,12 @@ async fn create_bot(state: &Arc<DaemonState>, params: Value) -> Result<Value, Rp
         delete_half_made_bot(state, &bot.id).await;
         return Err(map_core_error(err));
     }
+    let enabled_triggers = match input.enabled_template_triggers {
+        Some(names) => names,
+        None => Vec::new(),
+    };
     if let Some(template) = &template
-        && let Err(err) = create_template_triggers(state, &bot, template).await
+        && let Err(err) = create_template_triggers(state, &bot, template, &enabled_triggers).await
     {
         delete_half_made_bot(state, &bot.id).await;
         return Err(err);
@@ -355,6 +400,13 @@ async fn update_bot(state: &Arc<DaemonState>, params: Value) -> Result<Value, Rp
         Ok(input) => input,
         Err(err) => return Err(err),
     };
+    let fallback = match input.fallback {
+        Some(fallback) => match validate_fallback(fallback) {
+            Ok(fallback) => Some(fallback),
+            Err(err) => return Err(err),
+        },
+        None => None,
+    };
     let patch = BotPatch {
         name: input.name,
         purpose: input.purpose,
@@ -362,6 +414,7 @@ async fn update_bot(state: &Arc<DaemonState>, params: Value) -> Result<Value, Rp
         avatar: input.avatar.map(Some),
         project_ids: input.project_ids,
         model_selection: input.model_selection,
+        fallback,
         runtime_mode: input.runtime_mode,
         tools: input.tools,
         notifications: input.notifications,

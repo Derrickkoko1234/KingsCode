@@ -245,10 +245,13 @@ function EventTriggerRow({
 export function BotTriggersTab({
   bot,
   bots,
+  embedded = false,
 }: {
   readonly bot: Bot;
   /** The `useBots` snapshot; its identity changes whenever the daemon pushes on the `bots` topic. */
   readonly bots: ReadonlyArray<Bot>;
+  /** Drawn inside another page's scroll area, without its own. */
+  readonly embedded?: boolean;
 }) {
   const gt = useGT();
   const [schedules, setSchedules] = useState<ReadonlyArray<BotSchedule> | null>(null);
@@ -351,8 +354,8 @@ export function BotTriggersTab({
     });
 
   return (
-    <div className="min-h-0 flex-1 overflow-y-auto">
-      <div className="space-y-6 pb-10">
+    <div className={embedded ? undefined : "min-h-0 flex-1 overflow-y-auto"}>
+      <div className={embedded ? "space-y-6" : "space-y-6 pb-10"}>
         {error === null ? null : (
           <p
             role="alert"
@@ -363,7 +366,7 @@ export function BotTriggersTab({
         )}
 
         <SettingsSection
-          title={gt("Schedules & webhooks")}
+          title={gt("On a schedule")}
           variant="plain"
           headerAction={
             <Button
@@ -406,7 +409,7 @@ export function BotTriggersTab({
         </SettingsSection>
 
         <SettingsSection
-          title={gt("KingsCode events")}
+          title={gt("When something happens")}
           variant="plain"
           headerAction={
             <Button size="sm" variant="outline" onClick={() => setEventEditor({ trigger: null })}>

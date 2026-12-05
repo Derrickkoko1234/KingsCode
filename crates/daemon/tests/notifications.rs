@@ -116,6 +116,7 @@ fn notification(title: &str, actions: Vec<NotificationAction>) -> NewNotificatio
         title: title.to_string(),
         body: None,
         actions,
+        sound: None,
     }
 }
 

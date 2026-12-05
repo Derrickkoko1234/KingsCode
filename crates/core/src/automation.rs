@@ -16,9 +16,7 @@ use sqlx::sqlite::SqliteRow;
 use uuid::Uuid;
 
 use crate::CoreError;
-use crate::store::{
-    CoreStore, db_err, now_epoch_ms, row_i64, row_opt_i64, row_opt_str, row_str,
-};
+use crate::store::{CoreStore, db_err, now_epoch_ms, row_i64, row_opt_i64, row_opt_str, row_str};
 
 /// ISO 8601 with a `Z` suffix, the shape the UI's `IsoDateTime` expects.
 pub fn iso_from_ms(ms: i64) -> String {
@@ -922,7 +920,7 @@ impl CoreStore {
         .await
         {
             Ok(done) if done.rows_affected() == 0 => {
-                return Err(CoreError::NotFound(format!("scheduled task '{id}'")))
+                return Err(CoreError::NotFound(format!("scheduled task '{id}'")));
             }
             Ok(_) => (),
             Err(err) => return Err(db_err("set_scheduled_task_enabled", err)),
@@ -1059,7 +1057,11 @@ impl CoreStore {
             return Ok(None);
         }
         let run_id = Uuid::new_v4().to_string();
-        let status = if skip_reason.is_some() { "skipped" } else { "running" };
+        let status = if skip_reason.is_some() {
+            "skipped"
+        } else {
+            "running"
+        };
         if let Err(err) = sqlx::query(
             "INSERT INTO scheduled_task_runs (id, task_id, scheduled_for_ms, started_at_ms, \
              finished_at_ms, status, error) VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -1068,7 +1070,11 @@ impl CoreStore {
         .bind(id)
         .bind(scheduled_for_ms)
         .bind(now_ms)
-        .bind(if skip_reason.is_some() { Some(now_ms) } else { None })
+        .bind(if skip_reason.is_some() {
+            Some(now_ms)
+        } else {
+            None
+        })
         .bind(status)
         .bind(skip_reason)
         .execute(&mut *tx)
@@ -1683,23 +1689,27 @@ impl CoreStore {
         project_id: Option<&str>,
     ) -> Result<Vec<AutomationRecord>, CoreError> {
         let rows = match project_id {
-            Some(project_id) => sqlx::query(
-                "SELECT id, project_id, name, enabled, trigger_kind, trigger_json, \
+            Some(project_id) => {
+                sqlx::query(
+                    "SELECT id, project_id, name, enabled, trigger_kind, trigger_json, \
                  conditions_json, actions_json, max_iterations, consecutive_failures, \
                  disabled_reason, run_count, created_at_ms, updated_at_ms, bot_id FROM automations \
                  WHERE project_id = ? OR project_id IS NULL ORDER BY created_at_ms",
-            )
-            .bind(project_id)
-            .fetch_all(self.db().reader())
-            .await,
-            None => sqlx::query(
-                "SELECT id, project_id, name, enabled, trigger_kind, trigger_json, \
+                )
+                .bind(project_id)
+                .fetch_all(self.db().reader())
+                .await
+            }
+            None => {
+                sqlx::query(
+                    "SELECT id, project_id, name, enabled, trigger_kind, trigger_json, \
                  conditions_json, actions_json, max_iterations, consecutive_failures, \
                  disabled_reason, run_count, created_at_ms, updated_at_ms, bot_id FROM automations \
                  ORDER BY created_at_ms",
-            )
-            .fetch_all(self.db().reader())
-            .await,
+                )
+                .fetch_all(self.db().reader())
+                .await
+            }
         };
         let rows = match rows {
             Ok(rows) => rows,
@@ -1834,7 +1844,7 @@ impl CoreStore {
         .await
         {
             Ok(done) if done.rows_affected() == 0 => {
-                return Err(CoreError::NotFound(format!("automation '{id}'")))
+                return Err(CoreError::NotFound(format!("automation '{id}'")));
             }
             Ok(_) => (),
             Err(err) => return Err(db_err("set_automation_enabled", err)),
@@ -2006,24 +2016,25 @@ impl CoreStore {
         automation_id: Option<&str>,
         limit: i64,
     ) -> Result<Vec<AutomationRun>, CoreError> {
-        let rows = match automation_id {
-            Some(id) => sqlx::query(
-                "SELECT id, automation_id, trigger_event_json, status, detail, started_at_ms, \
+        let rows =
+            match automation_id {
+                Some(id) => sqlx::query(
+                    "SELECT id, automation_id, trigger_event_json, status, detail, started_at_ms, \
                  finished_at_ms FROM automation_runs WHERE automation_id = ? \
                  ORDER BY started_at_ms DESC LIMIT ?",
-            )
-            .bind(id)
-            .bind(limit)
-            .fetch_all(self.db().reader())
-            .await,
-            None => sqlx::query(
-                "SELECT id, automation_id, trigger_event_json, status, detail, started_at_ms, \
+                )
+                .bind(id)
+                .bind(limit)
+                .fetch_all(self.db().reader())
+                .await,
+                None => sqlx::query(
+                    "SELECT id, automation_id, trigger_event_json, status, detail, started_at_ms, \
                  finished_at_ms FROM automation_runs ORDER BY started_at_ms DESC LIMIT ?",
-            )
-            .bind(limit)
-            .fetch_all(self.db().reader())
-            .await,
-        };
+                )
+                .bind(limit)
+                .fetch_all(self.db().reader())
+                .await,
+            };
         let rows = match rows {
             Ok(rows) => rows,
             Err(err) => return Err(db_err("list_automation_runs", err)),
@@ -2166,16 +2177,15 @@ impl CoreStore {
             Ok(tx) => tx,
             Err(err) => return Err(db_err("cancel_workflow_run begin", err)),
         };
-        let exists = match sqlx::query_scalar::<_, i64>(
-            "SELECT COUNT(*) FROM workflow_runs WHERE id = ?",
-        )
-        .bind(run_id)
-        .fetch_one(&mut *tx)
-        .await
-        {
-            Ok(count) => count > 0,
-            Err(err) => return Err(db_err("cancel_workflow_run find", err)),
-        };
+        let exists =
+            match sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM workflow_runs WHERE id = ?")
+                .bind(run_id)
+                .fetch_one(&mut *tx)
+                .await
+            {
+                Ok(count) => count > 0,
+                Err(err) => return Err(db_err("cancel_workflow_run find", err)),
+            };
         if !exists {
             let _ = tx.rollback().await;
             return Err(CoreError::NotFound(format!("workflow run '{run_id}'")));
@@ -2368,7 +2378,11 @@ impl CoreStore {
         .bind(&result_json)
         .bind(said)
         .bind(now_ms)
-        .bind(if status == "running" { None } else { Some(now_ms) })
+        .bind(if status == "running" {
+            None
+        } else {
+            Some(now_ms)
+        })
         .execute(self.db().writer())
         .await
         {
@@ -2377,10 +2391,7 @@ impl CoreStore {
         Ok(())
     }
 
-    pub async fn list_workflow_steps(
-        &self,
-        run_id: &str,
-    ) -> Result<Vec<WorkflowStep>, CoreError> {
+    pub async fn list_workflow_steps(&self, run_id: &str) -> Result<Vec<WorkflowStep>, CoreError> {
         let rows = match sqlx::query(
             "SELECT name, kind, status, attempts, detail, thread_id, result_json, said, \
              started_at_ms, ended_at_ms FROM workflow_run_steps WHERE run_id = ? \

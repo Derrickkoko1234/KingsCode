@@ -7,9 +7,10 @@ use kingscode_core::{
     BotItemPatch, BotPatch, CoreDb, CoreError, CoreStore, NewBot, NewBotItem, NewNotification,
 };
 use kingscode_protocol::{
-    BotAvatar, BotItemLink, BotItemQuestion, BotItemStatus, BotRunStatus, BotTools,
-    NotificationAction, NotificationLevel, NotificationSourceKind, Project, ProjectAddParams,
-    RuntimeMode, TaskModelSelection, Thread, ThreadCreateParams,
+    BotAvatar, BotAvatarStyle, BotFallback, BotItemLink, BotItemQuestion, BotItemStatus,
+    BotNotificationTone, BotRunStatus, BotTools, NotificationAction, NotificationLevel,
+    NotificationSourceKind, Project, ProjectAddParams, RuntimeMode, TaskModelSelection, Thread,
+    ThreadCreateParams,
 };
 
 fn ok_or_panic<T, E: Debug>(res: Result<T, E>, ctx: &str) -> T {
@@ -32,6 +33,7 @@ fn new_bot(name: &str, home_root: &std::path::Path) -> NewBot {
             model: None,
             options: None,
         },
+        fallback: BotFallback::default(),
         runtime_mode: RuntimeMode::Auto,
         home_root: home_root.to_path_buf(),
     }
@@ -175,8 +177,9 @@ async fn update_bot_only_changes_given_fields() {
 
     let mut input = new_bot("PR Reviewer!", home_root.path());
     input.avatar = Some(BotAvatar {
-        emoji: "🤖".to_string(),
+        style: BotAvatarStyle::Face,
         color: "#123456".to_string(),
+        seed: 7,
     });
     let bot = ok_or_panic(store.create_bot(input).await, "create_bot");
 
@@ -385,6 +388,7 @@ async fn notifications_create_list_and_mark_read() {
                 title: "  Reviewed a pull request  ".to_string(),
                 body: None,
                 actions: Vec::new(),
+                sound: None,
             })
             .await,
         "create first notification",
@@ -403,6 +407,7 @@ async fn notifications_create_list_and_mark_read() {
                 actions: vec![NotificationAction::OpenThread {
                     thread_id: "t1".to_string(),
                 }],
+                sound: None,
             })
             .await,
         "create second notification",
@@ -445,6 +450,7 @@ async fn notifications_create_list_and_mark_read() {
                 title: "Done".to_string(),
                 body: None,
                 actions: Vec::new(),
+                sound: None,
             })
             .await,
         "create third notification",
@@ -479,6 +485,7 @@ async fn notifications_create_list_and_mark_read() {
             title: "   ".to_string(),
             body: None,
             actions: Vec::new(),
+            sound: None,
         })
         .await
     {
@@ -1309,4 +1316,134 @@ async fn deleting_a_bot_removes_its_items() {
     assert!(events.is_empty());
 
     db.close().await;
+}
+
+#[tokio::test]
+async fn a_bot_keeps_its_backup_models_and_a_run_records_its_model() {
+    let data_dir = ok_or_panic(tempfile::tempdir(), "tempdir");
+    let home_root = ok_or_panic(tempfile::tempdir(), "home root");
+    let db = ok_or_panic(CoreDb::open(data_dir.path()).await, "CoreDb::open");
+    let store = CoreStore::new(db.clone());
+
+    let bot = ok_or_panic(
+        store.create_bot(new_bot("Watcher", home_root.path())).await,
+        "create_bot",
+    );
+    assert_eq!(bot.fallback, BotFallback::default());
+    assert!(bot.fallback.wait_for_reset);
+
+    let fallback = BotFallback {
+        models: vec![TaskModelSelection {
+            agent_id: "codex".to_string(),
+            instance_id: None,
+            model: Some("gpt-5".to_string()),
+            options: Some(serde_json::json!([{ "id": "effort", "value": "high" }])),
+        }],
+        wait_for_reset: false,
+    };
+    let updated = ok_or_panic(
+        store
+            .update_bot(
+                &bot.id,
+                BotPatch {
+                    fallback: Some(fallback.clone()),
+                    ..BotPatch::default()
+                },
+                home_root.path(),
+            )
+            .await,
+        "update fallback",
+    );
+    assert_eq!(updated.fallback, fallback);
+
+    let renamed = ok_or_panic(
+        store
+            .update_bot(
+                &bot.id,
+                BotPatch {
+                    name: Some("Deploy watcher".to_string()),
+                    ..BotPatch::default()
+                },
+                home_root.path(),
+            )
+            .await,
+        "rename",
+    );
+    assert_eq!(renamed.fallback, fallback);
+
+    let run = ok_or_panic(
+        store.begin_bot_run(&bot.id, None, None).await,
+        "begin_bot_run",
+    );
+    assert_eq!(run.agent_id, None);
+    assert!(!run.used_backup);
+    ok_or_panic(
+        store
+            .set_bot_run_model(&run.id, "codex", Some("gpt-5"), true)
+            .await,
+        "set_bot_run_model",
+    );
+    let read = ok_or_panic(store.get_bot_run(&run.id).await, "get_bot_run");
+    assert_eq!(read.agent_id.as_deref(), Some("codex"));
+    assert_eq!(read.model.as_deref(), Some("gpt-5"));
+    assert!(read.used_backup);
+}
+
+#[tokio::test]
+async fn an_emoji_avatar_reads_as_an_orb_in_its_color() {
+    let data_dir = ok_or_panic(tempfile::tempdir(), "tempdir");
+    let home_root = ok_or_panic(tempfile::tempdir(), "home root");
+    let db = ok_or_panic(CoreDb::open(data_dir.path()).await, "CoreDb::open");
+    let store = CoreStore::new(db.clone());
+
+    let bot = ok_or_panic(
+        store.create_bot(new_bot("Old bot", home_root.path())).await,
+        "create_bot",
+    );
+    // An avatar saved before avatars were drawn.
+    ok_or_panic(
+        sqlx::query("UPDATE bots SET avatar_json = ? WHERE id = ?")
+            .bind(r##"{"emoji":"🤖","color":"#123456"}"##)
+            .bind(&bot.id)
+            .execute(db.writer())
+            .await,
+        "write legacy avatar",
+    );
+    let read = ok_or_panic(store.get_bot(&bot.id, home_root.path()).await, "get_bot");
+    assert_eq!(
+        read.avatar,
+        Some(BotAvatar {
+            style: BotAvatarStyle::Orb,
+            color: "#123456".to_string(),
+            seed: 0,
+        })
+    );
+}
+
+#[tokio::test]
+async fn a_notification_keeps_its_sound() {
+    let data_dir = ok_or_panic(tempfile::tempdir(), "tempdir");
+    let db = ok_or_panic(CoreDb::open(data_dir.path()).await, "CoreDb::open");
+    let store = CoreStore::new(db.clone());
+
+    let loud = ok_or_panic(
+        store
+            .create_notification(NewNotification {
+                source_kind: NotificationSourceKind::Bot,
+                source_id: None,
+                level: NotificationLevel::Info,
+                title: "Done".to_string(),
+                body: None,
+                actions: Vec::new(),
+                sound: Some(BotNotificationTone::Bell),
+            })
+            .await,
+        "create loud notification",
+    );
+    assert_eq!(loud.sound, Some(BotNotificationTone::Bell));
+    let listed = ok_or_panic(store.list_notifications(10).await, "list_notifications");
+    assert_eq!(
+        listed.first().and_then(|notification| notification.sound),
+        Some(BotNotificationTone::Bell)
+    );
 }

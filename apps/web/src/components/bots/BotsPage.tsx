@@ -1,15 +1,17 @@
 /**
- * Bots: named helpers with a home folder, their own chats, and notifications. The page lists
- * them, shows the selected bot's chats, and edits its settings.
+ * Bots: helpers with one job each, that work on their own schedule and check in with you. The
+ * page opens on every bot as a card; a bot opens on its Overview, with its Chat and its Setup
+ * one tab away.
  */
 import type { Bot } from "@kingscode/protocol";
 import { useNavigate, useSearch } from "@tanstack/react-router";
-import { T, useGT } from "gt-react";
-import { BotIcon, PauseIcon, PlayIcon, PlusIcon } from "lucide-react";
-import { useEffect, useState } from "react";
+import { T, useGT, useMessages } from "gt-react";
+import { CalendarPlusIcon, PauseIcon, PlayIcon, PlusIcon } from "lucide-react";
+import { useState } from "react";
 
 import { isKingsCodeDaemonActive } from "../../client/daemonBootstrap";
 import { isElectron } from "~/env";
+import { useNowMinute } from "../../hooks/useNowMinute";
 import { cn } from "../../lib/utils";
 import { WorkspaceBreadcrumb, WorkspaceBreadcrumbItem } from "../WorkspaceBreadcrumb";
 import { WorkspacePageHeader } from "../WorkspacePageHeader";
@@ -17,296 +19,243 @@ import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { SidebarInset } from "../ui/sidebar";
 import { Toggle, ToggleGroup } from "../ui/toggle-group";
-import { BotActivityTab } from "./BotActivityTab";
-import { BotAvatarBadge } from "./BotAvatarBadge";
+import { BotAvatar } from "./BotAvatar";
 import { BotChatTab } from "./BotChatTab";
-import { BotItemsTab } from "./BotItemsTab";
-import { BotSettingsTab } from "./BotSettingsTab";
-import { BotTriggersTab } from "./BotTriggersTab";
+import { BotOverviewTab } from "./BotOverviewTab";
+import { BotSetupTab } from "./BotSetupTab";
+import { BotsHome } from "./BotsHome";
 import { NewBotDialog } from "./NewBotDialog";
-import { groupBotItems } from "./botItems.logic";
-import { listBotItems, runBotNow, setBotPaused, useBots } from "./useBots";
+import { botMood, botStatusLine, hasActiveTriggers, needsYouItems } from "./botStatus.logic";
+import { useBotSummary } from "./useBotSummary";
+import { runBotNow, setBotPaused, useBots } from "./useBots";
+
+export type BotTab = "overview" | "chat" | "setup";
 
 export interface BotsSearch {
   readonly bot?: string;
-  readonly tab?: "chat" | "items" | "activity" | "triggers" | "settings";
+  readonly tab?: BotTab;
   readonly chat?: string;
   readonly item?: string;
+  /** A Setup section to scroll to. */
+  readonly section?: string;
 }
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function botStatus(bot: Bot, gt: ReturnType<typeof useGT>): string | null {
-  if (bot.paused) return gt("Paused");
-  if (bot.firstRun) return gt("Setting up");
-  return null;
-}
-
-/** The bot's emoji on a rounded square tinted with its color; a neutral robot when it has none. */
 export function BotsPage() {
   const search = useSearch({ from: "/_chat/bots" });
   const navigate = useNavigate();
   const gt = useGT();
   const { bots, loaded, error } = useBots();
   const daemonActive = isKingsCodeDaemonActive();
-  const [newBotOpen, setNewBotOpen] = useState(false);
-  const [pausing, setPausing] = useState(false);
-  const [pauseError, setPauseError] = useState<string | null>(null);
-  const [runningNow, setRunningNow] = useState(false);
-  const [runError, setRunError] = useState<string | null>(null);
-  const [needsYouCount, setNeedsYouCount] = useState(0);
-
-  const selected = bots.find((bot) => bot.id === search.bot) ?? bots[0] ?? null;
-  const selectedId = selected?.id ?? null;
-  const tab = search.tab ?? "chat";
-
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reads the selected bot's needs-you count for the Items tab badge whenever the bots topic pushes
-  useEffect(() => {
-    if (selectedId === null) {
-      setNeedsYouCount(0);
-      return;
-    }
-    let active = true;
-    listBotItems(selectedId)
-      .then((result) => {
-        if (active) setNeedsYouCount(groupBotItems(result.items).needsYou.length);
-      })
-      .catch(() => undefined);
-    return () => {
-      active = false;
-    };
-  }, [selectedId, bots]);
-
-  const select = (next: BotsSearch) => void navigate({ to: "/bots", search: next });
-
-  const togglePaused = async () => {
-    if (selected === null) return;
-    setPausing(true);
-    setPauseError(null);
-    try {
-      await setBotPaused(selected.id, !selected.paused);
-    } catch (cause) {
-      setPauseError(errorText(cause));
-    }
-    setPausing(false);
-  };
-
-  const runNow = async () => {
-    if (selected === null) return;
-    setRunningNow(true);
-    setRunError(null);
-    try {
-      await runBotNow(selected.id);
-      select({ ...search, bot: selected.id, tab: "activity" });
-    } catch (cause) {
-      setRunError(errorText(cause));
-    }
-    setRunningNow(false);
-  };
+  const [newBot, setNewBot] = useState<{ readonly templateId?: string } | null>(null);
+  const selected =
+    search.bot === undefined ? null : (bots.find((bot) => bot.id === search.bot) ?? null);
 
   return (
     <SidebarInset className="h-dvh min-h-0 overflow-hidden overscroll-y-none">
       <div className="flex min-h-0 flex-1 flex-col">
         <WorkspacePageHeader electron={isElectron} className="border-b">
           <WorkspaceBreadcrumb ariaLabel={gt("Bots breadcrumb")}>
-            <WorkspaceBreadcrumbItem current>
-              <h1 className="truncate">
-                <T>Bots</T>
-              </h1>
-            </WorkspaceBreadcrumbItem>
-          </WorkspaceBreadcrumb>
-          <div className="min-w-0 flex-1" />
-        </WorkspacePageHeader>
-        <div className="flex min-h-0 flex-1 flex-col md:flex-row">
-          <aside
-            aria-label={gt("Bot list")}
-            className="flex max-h-64 w-full shrink-0 flex-col border-b bg-muted/20 md:max-h-none md:w-64 md:border-e md:border-b-0"
-          >
-            <div className="p-2">
-              <Button
-                size="sm"
-                variant="outline"
-                className="w-full justify-start"
-                onClick={() => setNewBotOpen(true)}
-              >
-                <PlusIcon className="size-3.5" />
-                {gt("New bot")}
-              </Button>
-            </div>
-            <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-2">
-              {!daemonActive ? (
-                <p className="px-2 py-3 text-xs text-muted-foreground">
-                  {gt("Bots run in the KingsCode app.")}
-                </p>
-              ) : error !== null ? (
-                <p role="alert" className="px-2 py-3 text-xs text-destructive">
-                  {error}
-                </p>
-              ) : !loaded ? (
-                <p className="px-2 py-3 text-xs text-muted-foreground" role="status">
-                  {gt("Loading bots…")}
-                </p>
-              ) : bots.length === 0 ? (
-                <p className="px-2 py-3 text-xs text-muted-foreground">{gt("No bots yet.")}</p>
-              ) : (
-                <ul className="space-y-0.5">
-                  {bots.map((bot) => {
-                    const status = botStatus(bot, gt);
-                    const current = selected?.id === bot.id;
-                    return (
-                      <li key={bot.id}>
-                        <button
-                          type="button"
-                          aria-current={current ? "true" : undefined}
-                          className={cn(
-                            "flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-sidebar-row-hover",
-                            current && "bg-sidebar-row-hover",
-                          )}
-                          onClick={() =>
-                            select({
-                              ...(search.tab === undefined ? {} : { tab: search.tab }),
-                              bot: bot.id,
-                            })
-                          }
-                        >
-                          <BotAvatarBadge avatar={bot.avatar} />
-                          <span className="min-w-0 flex-1">
-                            <span className="block truncate text-sm font-medium">{bot.name}</span>
-                            {status === null ? null : (
-                              <span className="block truncate text-xs text-muted-foreground">
-                                {status}
-                              </span>
-                            )}
-                          </span>
-                        </button>
-                      </li>
-                    );
-                  })}
-                </ul>
-              )}
-            </div>
-          </aside>
-          <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-            {!daemonActive || error !== null ? null : !loaded ? (
-              <p className="p-4 text-xs text-muted-foreground" role="status">
-                {gt("Loading bots…")}
-              </p>
-            ) : selected === null ? (
-              <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 p-8 text-center">
-                <BotIcon aria-hidden="true" className="size-8 text-muted-foreground" />
-                <p className="max-w-sm text-sm text-muted-foreground">
-                  {gt(
-                    "Bots are named helpers with their own chats, memory, and notifications. Make one to take on a recurring job.",
-                  )}
-                </p>
-                <Button onClick={() => setNewBotOpen(true)}>
-                  <PlusIcon className="size-3.5" />
-                  {gt("New bot")}
-                </Button>
-              </div>
+            {selected === null ? (
+              <WorkspaceBreadcrumbItem current>
+                <h1 className="truncate">
+                  <T>Bots</T>
+                </h1>
+              </WorkspaceBreadcrumbItem>
             ) : (
               <>
-                <div className="flex flex-wrap items-center gap-3 border-b px-3 py-3 sm:px-4">
-                  <BotAvatarBadge avatar={selected.avatar} size="lg" />
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-2">
-                      <h2 className="truncate text-base font-semibold">{selected.name}</h2>
-                      {botStatus(selected, gt) === null ? null : (
-                        <span className="shrink-0 rounded-full bg-muted px-2 py-0.5 text-2xs text-muted-foreground">
-                          {botStatus(selected, gt)}
-                        </span>
-                      )}
-                    </div>
-                    {selected.purpose.length === 0 ? null : (
-                      <p className="truncate text-xs text-muted-foreground">{selected.purpose}</p>
-                    )}
-                    {pauseError === null ? null : (
-                      <p role="alert" className="mt-1 text-xs text-destructive">
-                        {pauseError}
-                      </p>
-                    )}
-                    {runError === null ? null : (
-                      <p role="alert" className="mt-1 text-xs text-destructive">
-                        {runError}
-                      </p>
-                    )}
-                  </div>
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    disabled={selected.paused || runningNow}
-                    onClick={() => void runNow()}
+                <WorkspaceBreadcrumbItem>
+                  <button
+                    type="button"
+                    className="truncate hover:text-foreground"
+                    onClick={() => void navigate({ to: "/bots", search: {} })}
                   >
-                    <PlayIcon className="size-3.5" />
-                    {gt("Run now")}
-                  </Button>
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    disabled={pausing}
-                    onClick={() => void togglePaused()}
-                  >
-                    {selected.paused ? (
-                      <PlayIcon className="size-3.5" />
-                    ) : (
-                      <PauseIcon className="size-3.5" />
-                    )}
-                    {selected.paused ? gt("Resume") : gt("Pause")}
-                  </Button>
-                </div>
-                <div className="flex items-center gap-2 border-b px-3 py-2 sm:px-4">
-                  <ToggleGroup
-                    aria-label={gt("Bot sections")}
-                    variant="segmented"
-                    value={[tab]}
-                    onValueChange={(next) => {
-                      const chosen = next[0];
-                      if (
-                        chosen === "chat" ||
-                        chosen === "items" ||
-                        chosen === "activity" ||
-                        chosen === "triggers" ||
-                        chosen === "settings"
-                      ) {
-                        select({ ...search, bot: selected.id, tab: chosen });
-                      }
-                    }}
-                  >
-                    <Toggle value="chat">{gt("Chat")}</Toggle>
-                    <Toggle value="items">
-                      {gt("Items")}
-                      {needsYouCount > 0 ? (
-                        <Badge size="sm" variant="warning" className="tabular-nums">
-                          {needsYouCount}
-                        </Badge>
-                      ) : null}
-                    </Toggle>
-                    <Toggle value="activity">{gt("Activity")}</Toggle>
-                    <Toggle value="triggers">{gt("Triggers")}</Toggle>
-                    <Toggle value="settings">{gt("Settings")}</Toggle>
-                  </ToggleGroup>
-                </div>
-                {tab === "chat" ? (
-                  <BotChatTab key={selected.id} bot={selected} />
-                ) : tab === "items" ? (
-                  <BotItemsTab key={selected.id} bot={selected} bots={bots} />
-                ) : tab === "activity" ? (
-                  <BotActivityTab key={selected.id} bot={selected} bots={bots} />
-                ) : tab === "triggers" ? (
-                  <BotTriggersTab key={selected.id} bot={selected} bots={bots} />
-                ) : (
-                  <div className="min-h-0 flex-1 overflow-y-auto pt-4">
-                    <BotSettingsTab key={selected.id} bot={selected} />
-                  </div>
-                )}
+                    {gt("Bots")}
+                  </button>
+                </WorkspaceBreadcrumbItem>
+                <WorkspaceBreadcrumbItem current>
+                  <h1 className="truncate">{selected.name}</h1>
+                </WorkspaceBreadcrumbItem>
               </>
             )}
+          </WorkspaceBreadcrumb>
+          <div className="min-w-0 flex-1" />
+          {selected === null && daemonActive && bots.length > 0 ? (
+            <Button size="sm" onClick={() => setNewBot({})}>
+              <PlusIcon className="size-3.5" />
+              {gt("New bot")}
+            </Button>
+          ) : null}
+        </WorkspacePageHeader>
+        {!daemonActive ? (
+          <p className="p-6 text-sm text-muted-foreground">
+            {gt("Bots run in the KingsCode app.")}
+          </p>
+        ) : error !== null ? (
+          <p role="alert" className="p-6 text-sm text-destructive">
+            {error}
+          </p>
+        ) : !loaded ? (
+          <p className="p-6 text-sm text-muted-foreground" role="status">
+            {gt("Loading bots…")}
+          </p>
+        ) : selected === null ? (
+          <BotsHome
+            bots={bots}
+            onNewBot={(templateId) => setNewBot(templateId === undefined ? {} : { templateId })}
+          />
+        ) : (
+          <BotDetail key={selected.id} bot={selected} bots={bots} />
+        )}
+      </div>
+      <NewBotDialog
+        open={newBot !== null}
+        {...(newBot?.templateId === undefined ? {} : { initialTemplateId: newBot.templateId })}
+        onOpenChange={(open) => {
+          if (!open) setNewBot(null);
+        }}
+      />
+    </SidebarInset>
+  );
+}
+
+/** One bot: its live avatar and status, what to do about it, and its three tabs. */
+function BotDetail({ bot, bots }: { readonly bot: Bot; readonly bots: ReadonlyArray<Bot> }) {
+  const gt = useGT();
+  const messages = useMessages();
+  const search = useSearch({ from: "/_chat/bots" });
+  const navigate = useNavigate();
+  const nowMinute = useNowMinute();
+  const nowMs = Date.parse(`${nowMinute}:00.000Z`);
+  const { summary, loaded } = useBotSummary(bot.id, bots);
+  const [busy, setBusy] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const tab: BotTab = search.tab ?? "overview";
+  const mood = botMood(bot, summary);
+  const questions = needsYouItems(summary).length;
+  const unscheduled = loaded && !bot.paused && !hasActiveTriggers(summary);
+
+  const select = (next: BotTab) =>
+    void navigate({ to: "/bots", search: { bot: bot.id, tab: next } });
+
+  const act = async (work: () => Promise<unknown>) => {
+    setBusy(true);
+    setActionError(null);
+    try {
+      await work();
+    } catch (cause) {
+      setActionError(errorText(cause));
+    }
+    setBusy(false);
+  };
+
+  return (
+    <div className="flex min-h-0 flex-1 flex-col">
+      <div className="border-b">
+        <div className="mx-auto flex w-full max-w-5xl flex-wrap items-center gap-4 px-4 py-4 sm:px-6">
+          <BotAvatar avatar={bot.avatar} avatarKey={bot.id} size="xl" mood={mood} />
+          <div className="min-w-0 flex-1 space-y-0.5">
+            <h2 className="truncate text-lg font-semibold">{bot.name}</h2>
+            <p
+              className={cn(
+                "text-sm",
+                mood === "needs-you"
+                  ? "text-warning-foreground"
+                  : mood === "failing"
+                    ? "text-destructive"
+                    : "text-muted-foreground",
+              )}
+            >
+              {botStatusLine(bot, summary, nowMs, messages)}
+            </p>
+            {bot.purpose.length === 0 ? null : (
+              <p className="line-clamp-2 text-xs text-muted-foreground">{bot.purpose}</p>
+            )}
+            {actionError === null ? null : (
+              <p role="alert" className="text-xs text-destructive">
+                {actionError}
+              </p>
+            )}
+          </div>
+          <div className="flex items-center gap-2">
+            <Button
+              size="sm"
+              disabled={bot.paused || busy || mood === "working"}
+              onClick={() =>
+                void act(async () => {
+                  await runBotNow(bot.id);
+                })
+              }
+            >
+              <PlayIcon className="size-3.5" />
+              {gt("Run now")}
+            </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={busy}
+              onClick={() => void act(() => setBotPaused(bot.id, !bot.paused))}
+            >
+              {bot.paused ? <PlayIcon className="size-3.5" /> : <PauseIcon className="size-3.5" />}
+              {bot.paused ? gt("Resume") : gt("Pause")}
+            </Button>
           </div>
         </div>
+        {unscheduled ? (
+          <div className="mx-auto flex w-full max-w-5xl flex-wrap items-center gap-2 px-4 pb-3 text-xs text-muted-foreground sm:px-6">
+            <CalendarPlusIcon aria-hidden="true" className="size-3.5" />
+            <span className="min-w-0 flex-1">
+              {gt("Nothing wakes {bot} yet, so it only works when you press Run now.", {
+                bot: bot.name,
+              })}
+            </span>
+            <Button
+              size="xs"
+              variant="outline"
+              onClick={() =>
+                void navigate({
+                  to: "/bots",
+                  search: { bot: bot.id, tab: "setup", section: "schedule" },
+                })
+              }
+            >
+              {gt("Choose when it works")}
+            </Button>
+          </div>
+        ) : null}
+        <div className="mx-auto w-full max-w-5xl px-4 pb-2 sm:px-6">
+          <ToggleGroup
+            aria-label={gt("Bot sections")}
+            variant="segmented"
+            value={[tab]}
+            onValueChange={(next) => {
+              const chosen = next[0];
+              if (chosen === "overview" || chosen === "chat" || chosen === "setup") select(chosen);
+            }}
+          >
+            <Toggle value="overview">
+              {gt("Overview")}
+              {questions > 0 ? (
+                <Badge size="sm" variant="warning" className="tabular-nums">
+                  {questions}
+                </Badge>
+              ) : null}
+            </Toggle>
+            <Toggle value="chat">{gt("Chat")}</Toggle>
+            <Toggle value="setup">{gt("Setup")}</Toggle>
+          </ToggleGroup>
+        </div>
       </div>
-      <NewBotDialog open={newBotOpen} onOpenChange={setNewBotOpen} />
-    </SidebarInset>
+      {tab === "overview" ? (
+        <BotOverviewTab bot={bot} bots={bots} summary={summary} />
+      ) : tab === "chat" ? (
+        <BotChatTab bot={bot} />
+      ) : (
+        <BotSetupTab bot={bot} bots={bots} />
+      )}
+    </div>
   );
 }

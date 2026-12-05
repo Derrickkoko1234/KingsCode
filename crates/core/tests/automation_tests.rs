@@ -160,7 +160,10 @@ async fn a_skipped_claim_leaves_the_last_run_status_unchanged() {
         "finish",
     );
     let before = ok_or_panic(store.get_scheduled_task(&saved.task.id).await, "get");
-    assert_eq!(before.task.last_run_status, ScheduledTaskRunStatus::Succeeded);
+    assert_eq!(
+        before.task.last_run_status,
+        ScheduledTaskRunStatus::Succeeded
+    );
 
     let skipped = ok_or_panic(
         store
@@ -175,7 +178,10 @@ async fn a_skipped_claim_leaves_the_last_run_status_unchanged() {
     );
     assert!(skipped.is_some());
     let after = ok_or_panic(store.get_scheduled_task(&saved.task.id).await, "get");
-    assert_eq!(after.task.last_run_status, ScheduledTaskRunStatus::Succeeded);
+    assert_eq!(
+        after.task.last_run_status,
+        ScheduledTaskRunStatus::Succeeded
+    );
     assert_eq!(after.task.last_run_error, None);
     assert_eq!(after.task.run_count, 1);
 }
@@ -198,15 +204,22 @@ async fn a_claim_marks_the_task_running_and_a_crash_reconciles_it() {
         .is_some()
     );
     let claimed = ok_or_panic(store.get_scheduled_task(&saved.task.id).await, "get");
-    assert_eq!(claimed.task.last_run_status, ScheduledTaskRunStatus::Running);
+    assert_eq!(
+        claimed.task.last_run_status,
+        ScheduledTaskRunStatus::Running
+    );
 
     let stranded = ok_or_panic(store.reconcile_scheduled_runs().await, "reconcile");
     assert_eq!(stranded, 1);
     let reconciled = ok_or_panic(store.get_scheduled_task(&saved.task.id).await, "get");
-    assert_eq!(reconciled.task.last_run_status, ScheduledTaskRunStatus::Failed);
-    assert!(
-        !ok_or_panic(store.scheduled_task_has_running_run(&saved.task.id).await, "busy")
+    assert_eq!(
+        reconciled.task.last_run_status,
+        ScheduledTaskRunStatus::Failed
     );
+    assert!(!ok_or_panic(
+        store.scheduled_task_has_running_run(&saved.task.id).await,
+        "busy"
+    ));
 }
 
 #[tokio::test]
@@ -250,9 +263,10 @@ async fn a_finished_run_records_its_thread_and_counts() {
             .await,
         "create_thread",
     );
-    assert!(
-        ok_or_panic(store.scheduled_task_has_running_run(&saved.task.id).await, "busy")
-    );
+    assert!(ok_or_panic(
+        store.scheduled_task_has_running_run(&saved.task.id).await,
+        "busy"
+    ));
     ok_or_panic(
         store
             .finish_scheduled_task_run(&claim.run_id, &saved.task.id, Some(&thread.id), true, None)
@@ -261,11 +275,15 @@ async fn a_finished_run_records_its_thread_and_counts() {
     );
     let reloaded = ok_or_panic(store.get_scheduled_task(&saved.task.id).await, "get");
     assert_eq!(reloaded.task.run_count, 1);
-    assert_eq!(reloaded.task.last_run_status, ScheduledTaskRunStatus::Succeeded);
-    assert_eq!(reloaded.task.thread_id.as_deref(), Some(thread.id.as_str()));
-    assert!(
-        !ok_or_panic(store.scheduled_task_has_running_run(&saved.task.id).await, "busy")
+    assert_eq!(
+        reloaded.task.last_run_status,
+        ScheduledTaskRunStatus::Succeeded
     );
+    assert_eq!(reloaded.task.thread_id.as_deref(), Some(thread.id.as_str()));
+    assert!(!ok_or_panic(
+        store.scheduled_task_has_running_run(&saved.task.id).await,
+        "busy"
+    ));
 }
 
 #[tokio::test]
@@ -286,9 +304,10 @@ async fn a_crashed_run_is_reconciled_as_failed() {
     );
     let stranded = ok_or_panic(store.reconcile_scheduled_runs().await, "reconcile");
     assert_eq!(stranded, 1);
-    assert!(
-        !ok_or_panic(store.scheduled_task_has_running_run(&saved.task.id).await, "busy")
-    );
+    assert!(!ok_or_panic(
+        store.scheduled_task_has_running_run(&saved.task.id).await,
+        "busy"
+    ));
 }
 
 #[tokio::test]
@@ -351,7 +370,9 @@ async fn an_automation_run_is_keyed_once() {
     assert_eq!(reloaded.automation.run_count, 1);
     assert_eq!(reloaded.automation.consecutive_failures, 0);
     let runs = ok_or_panic(
-        store.list_automation_runs(Some(&saved.automation.id), 10).await,
+        store
+            .list_automation_runs(Some(&saved.automation.id), 10)
+            .await,
         "runs",
     );
     assert_eq!(runs.len(), 1);
@@ -390,7 +411,9 @@ async fn a_stranded_automation_run_is_reconciled_as_failed() {
     let stranded = ok_or_panic(store.reconcile_automation_runs().await, "reconcile");
     assert_eq!(stranded, 1);
     let runs = ok_or_panic(
-        store.list_automation_runs(Some(&saved.automation.id), 10).await,
+        store
+            .list_automation_runs(Some(&saved.automation.id), 10)
+            .await,
         "runs",
     );
     let reconciled = match runs.first() {
@@ -466,7 +489,10 @@ async fn a_workflow_run_saves_its_state_and_question() {
         0
     );
     assert_eq!(
-        ok_or_panic(store.workflow_question_answer(&run_id, "ship").await, "read"),
+        ok_or_panic(
+            store.workflow_question_answer(&run_id, "ship").await,
+            "read"
+        ),
         Some(serde_json::json!({"choice": "yes"}))
     );
 }
@@ -539,7 +565,10 @@ async fn a_manual_run_leaves_the_schedule_and_refuses_to_overlap() {
     };
     assert!(claim.manual);
     assert_eq!(claim.task.next_run_at_ms, None);
-    assert_eq!(claim.task.task.last_run_status, ScheduledTaskRunStatus::Running);
+    assert_eq!(
+        claim.task.task.last_run_status,
+        ScheduledTaskRunStatus::Running
+    );
 
     // While it is going, another manual run is refused.
     let again = ok_or_panic(
@@ -561,7 +590,12 @@ async fn a_manual_run_leaves_the_schedule_and_refuses_to_overlap() {
     assert!(after.is_some());
 
     // A missing task is an error, not "busy".
-    assert!(store.claim_manual_scheduled_task_run("missing").await.is_err());
+    assert!(
+        store
+            .claim_manual_scheduled_task_run("missing")
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -588,23 +622,26 @@ async fn saving_a_task_without_a_thread_unbinds_it() {
     let saved = save_task(&store, &project_id, "Bound", None).await;
     let thread = ok_or_panic(
         store
-            .create_thread(kingscode_protocol::ThreadCreateParams {
-                id: None,
-                project_id: project_id.clone(),
-                title: Some("t".to_string()),
-                provider: None,
-                provider_agent_id: None,
-                model: None,
-                workspace_mode: None,
-                runtime_mode: None,
-                interaction_mode: None,
-                branch: None,
-                base_ref: None,
-                worktree_path: None,
-                start_from_origin: None,
-                initial_message: None,
-                worktree_submodules: None,
-            }, "opencode")
+            .create_thread(
+                kingscode_protocol::ThreadCreateParams {
+                    id: None,
+                    project_id: project_id.clone(),
+                    title: Some("t".to_string()),
+                    provider: None,
+                    provider_agent_id: None,
+                    model: None,
+                    workspace_mode: None,
+                    runtime_mode: None,
+                    interaction_mode: None,
+                    branch: None,
+                    base_ref: None,
+                    worktree_path: None,
+                    start_from_origin: None,
+                    initial_message: None,
+                    worktree_submodules: None,
+                },
+                "opencode",
+            )
             .await,
         "create_thread",
     );
@@ -686,7 +723,10 @@ async fn a_cancelled_workflow_run_is_not_overwritten_and_drops_its_questions() {
     assert!(!ok_or_panic(store.active_workflow_run_ids().await, "active").contains(&run_id));
 
     // Cancelling a finished run leaves it alone; a missing run is an error.
-    ok_or_panic(store.cancel_workflow_run(&run_id, "again").await, "cancel again");
+    ok_or_panic(
+        store.cancel_workflow_run(&run_id, "again").await,
+        "cancel again",
+    );
     let run = ok_or_panic(store.get_workflow_run(&run_id).await, "get again");
     assert_eq!(run.detail.as_deref(), Some("stop"));
     assert!(store.cancel_workflow_run("missing", "x").await.is_err());
@@ -724,7 +764,10 @@ async fn a_user_message_leads_to_the_turn_it_started() {
         "create_thread",
     );
     assert_eq!(
-        ok_or_panic(store.turn_for_user_message(&thread.id, "m1").await, "before"),
+        ok_or_panic(
+            store.turn_for_user_message(&thread.id, "m1").await,
+            "before"
+        ),
         None
     );
     let turn = ok_or_panic(store.create_turn(&thread.id).await, "create_turn");
@@ -750,7 +793,10 @@ async fn a_user_message_leads_to_the_turn_it_started() {
         Some(turn.id)
     );
     assert_eq!(
-        ok_or_panic(store.turn_for_user_message(&thread.id, "other").await, "other"),
+        ok_or_panic(
+            store.turn_for_user_message(&thread.id, "other").await,
+            "other"
+        ),
         None
     );
 }

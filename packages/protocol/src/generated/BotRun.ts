@@ -18,6 +18,18 @@ threadId: string | null,
  */
 subject: string | null, status: BotRunStatus, summary: string | null, error: string | null, 
 /**
+ * The agent the run's last turn ran on; null until a turn starts.
+ */
+agentId: string | null, 
+/**
+ * The model the run's last turn ran on, when one was chosen.
+ */
+model: string | null, 
+/**
+ * True when the main model was at its usage limit and the run used a backup.
+ */
+usedBackup: boolean, 
+/**
  * ISO 8601.
  */
 startedAt: string, 

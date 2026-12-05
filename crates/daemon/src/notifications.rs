@@ -44,14 +44,36 @@ pub fn handles(method: &str) -> bool {
 /// Adds one notification to the inbox and tells live subscribers it changed.
 pub(crate) async fn notify(
     state: &Arc<DaemonState>,
-    input: NewNotification,
+    mut input: NewNotification,
 ) -> Result<Notification, String> {
+    if input.sound.is_none() {
+        input.sound = bot_tone(state, &input).await;
+    }
     let notification = match state.store.create_notification(input).await {
         Ok(notification) => notification,
         Err(err) => return Err(err.to_string()),
     };
     state.automation_hub.publish(HubEvent::NotificationsChanged);
     Ok(notification)
+}
+
+/// The sound a bot's notification plays, from the bot's own settings; `None` for other sources,
+/// for a bot with sound off, and for a bot that can no longer be read.
+async fn bot_tone(
+    state: &Arc<DaemonState>,
+    input: &NewNotification,
+) -> Option<kingscode_protocol::BotNotificationTone> {
+    if input.source_kind != kingscode_protocol::NotificationSourceKind::Bot {
+        return None;
+    }
+    let Some(bot_id) = input.source_id.as_deref() else {
+        return None;
+    };
+    let home_root = crate::bot_home::bots_root(state.store.data_dir());
+    match state.store.get_bot(bot_id, &home_root).await {
+        Ok(bot) if bot.notifications.sound => Some(bot.notifications.tone),
+        _ => None,
+    }
 }
 
 /// The newest notifications and how many of them are unread.

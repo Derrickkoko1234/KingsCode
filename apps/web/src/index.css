@@ -2870,3 +2870,150 @@ code {
     animation: none !important;
   }
 }
+
+/* Bot avatars (components/bots/BotAvatar.tsx): idle breathing, a faster swirl while working,
+   an amber ring that pulses while the bot needs you, and gray stillness while paused. Only
+   transforms and opacity move, so many avatars on one page stay cheap. */
+.bot-avatar {
+  --bot-avatar-speed: 1;
+}
+.bot-avatar[data-mood="working"] {
+  --bot-avatar-speed: 0.35;
+}
+.bot-avatar[data-mood="paused"] .bot-avatar-art {
+  filter: grayscale(1);
+  opacity: 0.55;
+}
+.bot-avatar-ring {
+  position: absolute;
+  inset: -3px;
+  border-radius: 9999px;
+  border-width: 2px;
+  border-style: solid;
+  opacity: 0;
+  pointer-events: none;
+}
+.bot-avatar[data-mood="needs-you"] .bot-avatar-ring,
+.bot-avatar[data-mood="failing"] .bot-avatar-ring {
+  opacity: 1;
+}
+.bot-avatar-spin {
+  transform-box: view-box;
+  transform-origin: 32px 32px;
+}
+.bot-avatar-breathe,
+.bot-avatar-glow,
+.bot-avatar-eye,
+.bot-avatar-eyes,
+.bot-avatar-dot,
+.bot-avatar-antenna {
+  transform-box: fill-box;
+  transform-origin: center;
+}
+.bot-avatar[data-animate="true"] .bot-avatar-breathe {
+  animation: bot-avatar-breathe calc(4.2s * var(--bot-avatar-speed)) ease-in-out infinite;
+}
+.bot-avatar[data-animate="true"] .bot-avatar-glow {
+  animation: bot-avatar-glow calc(4.2s * var(--bot-avatar-speed)) ease-in-out infinite;
+}
+.bot-avatar[data-animate="true"] .bot-avatar-spin {
+  animation: bot-avatar-spin calc(14s * var(--bot-avatar-speed)) linear infinite;
+}
+.bot-avatar[data-animate="true"] .bot-avatar-eye {
+  animation: bot-avatar-blink 5.5s ease-in-out infinite;
+}
+.bot-avatar[data-animate="true"][data-mood="working"] .bot-avatar-eyes {
+  animation: bot-avatar-look 2.6s ease-in-out infinite;
+}
+.bot-avatar[data-animate="true"] .bot-avatar-antenna {
+  transform-origin: 50% 100%;
+  animation: bot-avatar-sway calc(3.2s * var(--bot-avatar-speed)) ease-in-out infinite;
+}
+.bot-avatar[data-animate="true"] .bot-avatar-dot {
+  animation: bot-avatar-dot calc(1.6s * var(--bot-avatar-speed) + 0.6s) ease-in-out infinite;
+}
+.bot-avatar[data-animate="true"][data-mood="needs-you"] .bot-avatar-ring {
+  animation: bot-avatar-ring 1.8s ease-out infinite;
+}
+@keyframes bot-avatar-breathe {
+  0%,
+  100% {
+    scale: 1;
+  }
+  50% {
+    scale: 1.04;
+  }
+}
+@keyframes bot-avatar-glow {
+  0%,
+  100% {
+    opacity: 0.15;
+    scale: 0.96;
+  }
+  50% {
+    opacity: 0.35;
+    scale: 1.06;
+  }
+}
+@keyframes bot-avatar-spin {
+  to {
+    rotate: 360deg;
+  }
+}
+@keyframes bot-avatar-blink {
+  0%,
+  92%,
+  100% {
+    scale: 1 1;
+  }
+  95% {
+    scale: 1 0.12;
+  }
+}
+@keyframes bot-avatar-look {
+  0%,
+  100% {
+    translate: 0 0;
+  }
+  30% {
+    translate: -2.5px 0;
+  }
+  65% {
+    translate: 2.5px 0;
+  }
+}
+@keyframes bot-avatar-sway {
+  0%,
+  100% {
+    rotate: -6deg;
+  }
+  50% {
+    rotate: 6deg;
+  }
+}
+@keyframes bot-avatar-dot {
+  0%,
+  100% {
+    scale: 0.82;
+    opacity: 0.7;
+  }
+  40% {
+    scale: 1.08;
+    opacity: 1;
+  }
+}
+@keyframes bot-avatar-ring {
+  0% {
+    scale: 0.92;
+    opacity: 1;
+  }
+  100% {
+    scale: 1.25;
+    opacity: 0;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .bot-avatar * {
+    animation: none !important;
+  }
+}

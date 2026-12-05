@@ -192,13 +192,14 @@ fn cap_memory(memory: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use kingscode_protocol::{
-        BotLimits, BotNotificationPolicy, BotTools, RuntimeMode, TaskModelSelection,
+        BotFallback, BotLimits, BotNotificationPolicy, BotTools, RuntimeMode, TaskModelSelection,
     };
 
-    fn sample_bot() -> Bot {
+    /// A bot for unit tests: Claude as its only model, no backups.
+    pub(crate) fn sample_bot() -> Bot {
         Bot {
             id: "bot-1".to_string(),
             slug: "pr-reviewer".to_string(),
@@ -213,6 +214,7 @@ mod tests {
                 model: None,
                 options: None,
             },
+            fallback: BotFallback::default(),
             runtime_mode: RuntimeMode::Auto,
             tools: BotTools::default(),
             notifications: BotNotificationPolicy::default(),

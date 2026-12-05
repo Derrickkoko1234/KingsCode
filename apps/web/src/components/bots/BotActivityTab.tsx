@@ -11,6 +11,8 @@ import { formatRelativeTime } from "../../timestampFormat";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { runDurationText, runSubjectLabel } from "./botActivity.logic";
+import { useBotModelChoices } from "./BotModelPicker";
+import { modelSelectionLabel } from "./botStatus.logic";
 import { listBotRuns } from "./useBots";
 
 function errorText(error: unknown): string {
@@ -64,11 +66,18 @@ function RunStatusBadge({ status }: { readonly status: BotRunStatus }) {
 export function BotActivityTab({
   bot,
   bots,
+  embedded = false,
+  limit,
 }: {
   readonly bot: Bot;
   /** The `useBots` snapshot; its identity changes whenever the daemon pushes on the `bots` topic. */
   readonly bots: ReadonlyArray<Bot>;
+  /** Drawn inside another page's scroll area, without its own. */
+  readonly embedded?: boolean;
+  /** At most this many runs. */
+  readonly limit?: number;
 }) {
+  const { namer } = useBotModelChoices();
   const gt = useGT();
   const messages = useMessages();
   const navigate = useNavigate();
@@ -80,7 +89,7 @@ export function BotActivityTab({
   useEffect(() => {
     let active = true;
     setError(null);
-    listBotRuns(bot.id)
+    listBotRuns(bot.id, limit)
       .then((result) => {
         if (active) setRuns(result.runs);
       })
@@ -90,19 +99,20 @@ export function BotActivityTab({
     return () => {
       active = false;
     };
-  }, [bot.id, bots]);
+  }, [bot.id, bots, limit]);
 
   const openChat = (threadId: string) => {
     void navigate({ to: "/bots", search: { ...search, bot: bot.id, tab: "chat", chat: threadId } });
   };
 
+  const pad = embedded ? "py-1" : "p-3";
   if (runs === null) {
     return error === null ? (
-      <p className="p-3 text-xs text-muted-foreground" role="status">
+      <p className={`${pad} text-xs text-muted-foreground`} role="status">
         {gt("Loading…")}
       </p>
     ) : (
-      <p role="alert" className="p-3 text-xs text-destructive">
+      <p role="alert" className={`${pad} text-xs text-destructive`}>
         {error}
       </p>
     );
@@ -110,14 +120,14 @@ export function BotActivityTab({
 
   if (runs.length === 0) {
     return (
-      <p className="p-3 text-xs text-muted-foreground">
-        {gt("No runs yet. Bots run when a trigger fires or when you press Run now.")}
+      <p className={`${pad} text-xs text-muted-foreground`}>
+        {gt("Nothing yet. The bot's work shows up here each time it runs.")}
       </p>
     );
   }
 
   return (
-    <div className="min-h-0 flex-1 overflow-y-auto">
+    <div className={embedded ? undefined : "min-h-0 flex-1 overflow-y-auto"}>
       {error === null ? null : (
         <p role="alert" className="px-3 pt-3 text-xs text-destructive sm:px-4">
           {error}
@@ -128,7 +138,7 @@ export function BotActivityTab({
           const duration = runDurationText(run.startedAt, run.finishedAt);
           const threadId = run.threadId;
           return (
-            <li key={run.id} className="px-3 py-3 sm:px-4">
+            <li key={run.id} className={embedded ? "py-2.5" : "px-3 py-3 sm:px-4"}>
               <div className="flex flex-wrap items-center gap-2">
                 <RunStatusBadge status={run.status} />
                 <span className="text-xs text-muted-foreground">
@@ -140,6 +150,21 @@ export function BotActivityTab({
                 {duration === null ? null : (
                   <span className="text-xs text-muted-foreground">{duration}</span>
                 )}
+                {run.usedBackup && run.agentId !== null ? (
+                  <Badge size="sm" variant="outline">
+                    {gt("On backup: {model}", {
+                      model: modelSelectionLabel(
+                        {
+                          agentId: run.agentId,
+                          instanceId: run.agentId,
+                          model: run.model,
+                          options: null,
+                        },
+                        namer,
+                      ),
+                    })}
+                  </Badge>
+                ) : null}
                 {threadId === null ? null : (
                   <Button
                     size="xs"

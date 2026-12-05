@@ -106,11 +106,20 @@ async fn persists_subagent_lineage_and_claims_completion_once() {
         store.get_thread_by_delegated_task_id("task-abc-123").await,
         "lookup by task_id",
     );
-    assert_eq!(by_task.as_ref().map(|t| t.id.as_str()), Some(child.id.as_str()));
+    assert_eq!(
+        by_task.as_ref().map(|t| t.id.as_str()),
+        Some(child.id.as_str())
+    );
 
-    let children = ok(store.list_subagent_children(&parent.id).await, "list children");
+    let children = ok(
+        store.list_subagent_children(&parent.id).await,
+        "list children",
+    );
     assert_eq!(children.len(), 1);
-    assert_eq!(children.first().map(|t| t.id.as_str()), Some(child.id.as_str()));
+    assert_eq!(
+        children.first().map(|t| t.id.as_str()),
+        Some(child.id.as_str())
+    );
 
     let turn = ok(store.create_turn(&child.id).await, "create turn");
     ok(
@@ -159,9 +168,15 @@ async fn persists_subagent_lineage_and_claims_completion_once() {
             .await,
         "second claim",
     );
-    assert!(second_claim.is_none(), "completion should be delivered once");
+    assert!(
+        second_claim.is_none(),
+        "completion should be delivered once"
+    );
 
-    let after = ok(store.get_thread(&child.id).await, "reload after second claim");
+    let after = ok(
+        store.get_thread(&child.id).await,
+        "reload after second claim",
+    );
     assert_eq!(
         after
             .subagent

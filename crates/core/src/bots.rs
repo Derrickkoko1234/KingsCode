@@ -6,9 +6,10 @@
 use std::path::{Path, PathBuf};
 
 use kingscode_protocol::{
-    Bot, BotAvatar, BotItem, BotItemEvent, BotItemLink, BotItemQuestion, BotItemStatus, BotLimits,
-    BotNotificationPolicy, BotRun, BotRunStatus, BotTools, Notification, NotificationAction,
-    NotificationLevel, NotificationSourceKind, RuntimeMode, TaskModelSelection, Thread,
+    Bot, BotAvatar, BotFallback, BotItem, BotItemEvent, BotItemLink, BotItemQuestion,
+    BotItemStatus, BotLimits, BotNotificationPolicy, BotNotificationTone, BotRun, BotRunStatus,
+    BotTools, Notification, NotificationAction, NotificationLevel, NotificationSourceKind,
+    RuntimeMode, TaskModelSelection, Thread,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -21,17 +22,17 @@ use crate::store::{CoreStore, db_err, now_epoch_ms, row_i64, row_opt_i64, row_op
 
 /// Columns `row_to_bot` reads, in `SELECT` order.
 const BOT_COLUMNS: &str = "id, slug, name, purpose, avatar_json, template_id, project_ids_json, \
-    model_selection_json, runtime_mode, tools_json, notification_json, limits_json, \
-    home_thread_id, first_run, paused, disabled_reason, consecutive_failures, sidebar_order, \
+    model_selection_json, fallback_json, runtime_mode, tools_json, notification_json, \
+    limits_json, home_thread_id, first_run, paused, disabled_reason, consecutive_failures, sidebar_order, \
     created_at_ms, updated_at_ms";
 
 /// Columns `row_to_notification` reads, in `SELECT` order.
 const NOTIFICATION_COLUMNS: &str = "id, source_kind, source_id, level, title, body, actions_json, \
-    read_at_ms, created_at_ms";
+    sound, read_at_ms, created_at_ms";
 
 /// Columns `row_to_bot_run` reads, in `SELECT` order.
 const BOT_RUN_COLUMNS: &str = "id, bot_id, automation_id, thread_id, subject, status, summary, \
-    error, started_at_ms, finished_at_ms";
+    error, agent_id, model, used_backup, started_at_ms, finished_at_ms";
 
 /// Columns `row_to_bot_item` reads, in `SELECT` order.
 const BOT_ITEM_COLUMNS: &str = "id, bot_id, number, title, done_means, status, question_json, \
@@ -147,6 +148,26 @@ fn parse_notification_level(raw: &str) -> NotificationLevel {
         "attention" => NotificationLevel::Attention,
         "error" => NotificationLevel::Error,
         _ => NotificationLevel::Info,
+    }
+}
+
+fn notification_tone_str(tone: BotNotificationTone) -> &'static str {
+    match tone {
+        BotNotificationTone::Chime => "chime",
+        BotNotificationTone::Ping => "ping",
+        BotNotificationTone::Bell => "bell",
+        BotNotificationTone::Bubble => "bubble",
+    }
+}
+
+/// A stored tone; an unknown one (from a newer build) plays nothing rather than failing the read.
+fn parse_notification_tone(raw: &str) -> Option<BotNotificationTone> {
+    match raw {
+        "chime" => Some(BotNotificationTone::Chime),
+        "ping" => Some(BotNotificationTone::Ping),
+        "bell" => Some(BotNotificationTone::Bell),
+        "bubble" => Some(BotNotificationTone::Bubble),
+        _ => None,
     }
 }
 
@@ -383,6 +404,7 @@ pub struct NewBot {
     /// Empty means every project.
     pub project_ids: Vec<String>,
     pub model_selection: TaskModelSelection,
+    pub fallback: BotFallback,
     pub runtime_mode: RuntimeMode,
     /// The folder bot homes live in; the bot's own home is `home_root/slug`.
     pub home_root: PathBuf,
@@ -396,6 +418,7 @@ pub struct BotPatch {
     pub avatar: Option<Option<BotAvatar>>,
     pub project_ids: Option<Vec<String>>,
     pub model_selection: Option<TaskModelSelection>,
+    pub fallback: Option<BotFallback>,
     pub runtime_mode: Option<RuntimeMode>,
     pub tools: Option<BotTools>,
     pub notifications: Option<BotNotificationPolicy>,
@@ -412,6 +435,8 @@ pub struct NewNotification {
     pub title: String,
     pub body: Option<String>,
     pub actions: Vec<NotificationAction>,
+    /// The sound the app plays when it arrives; `None` is silent.
+    pub sound: Option<BotNotificationTone>,
 }
 
 /// One of a bot's tracked commitments to create.
@@ -478,6 +503,10 @@ fn row_to_bot(row: &SqliteRow, home_root: &Path) -> Result<Bot, CoreError> {
             Ok(value) => value,
             Err(err) => return Err(err),
         };
+    let fallback: BotFallback = match decode_row(row, "fallback_json", "bot fallback") {
+        Ok(value) => value,
+        Err(err) => return Err(err),
+    };
     let runtime_raw = match row_str(row, "runtime_mode") {
         Ok(value) => value,
         Err(err) => return Err(err),
@@ -537,6 +566,7 @@ fn row_to_bot(row: &SqliteRow, home_root: &Path) -> Result<Bot, CoreError> {
         template_id,
         project_ids,
         model_selection,
+        fallback,
         runtime_mode: parse_runtime_mode(&runtime_raw),
         tools,
         notifications,
@@ -583,6 +613,10 @@ fn row_to_notification(row: &SqliteRow) -> Result<Notification, CoreError> {
             Ok(value) => value,
             Err(err) => return Err(err),
         };
+    let sound = match row_opt_str(row, "sound") {
+        Ok(value) => value.and_then(|raw| parse_notification_tone(&raw)),
+        Err(err) => return Err(err),
+    };
     let read_at_ms = match row_opt_i64(row, "read_at_ms") {
         Ok(value) => value,
         Err(err) => return Err(err),
@@ -599,6 +633,7 @@ fn row_to_notification(row: &SqliteRow) -> Result<Notification, CoreError> {
         title,
         body,
         actions,
+        sound,
         read_at: read_at_ms.map(iso_from_ms),
         created_at: iso_from_ms(created_at_ms),
     })
@@ -637,6 +672,18 @@ fn row_to_bot_run(row: &SqliteRow) -> Result<BotRun, CoreError> {
         Ok(value) => value,
         Err(err) => return Err(err),
     };
+    let agent_id = match row_opt_str(row, "agent_id") {
+        Ok(value) => value,
+        Err(err) => return Err(err),
+    };
+    let model = match row_opt_str(row, "model") {
+        Ok(value) => value,
+        Err(err) => return Err(err),
+    };
+    let used_backup = match row_bool(row, "used_backup") {
+        Ok(value) => value,
+        Err(err) => return Err(err),
+    };
     let started_at_ms = match row_i64(row, "started_at_ms") {
         Ok(value) => value,
         Err(err) => return Err(err),
@@ -654,6 +701,9 @@ fn row_to_bot_run(row: &SqliteRow) -> Result<BotRun, CoreError> {
         status: parse_bot_run_status(&status_raw),
         summary,
         error,
+        agent_id,
+        model,
+        used_backup,
         started_at: iso_from_ms(started_at_ms),
         finished_at: finished_at_ms.map(iso_from_ms),
     })
@@ -822,6 +872,10 @@ impl CoreStore {
             Ok(json) => json,
             Err(err) => return Err(err),
         };
+        let fallback_json = match encode_json(&input.fallback, "bot fallback") {
+            Ok(json) => json,
+            Err(err) => return Err(err),
+        };
         let tools_json = match encode_json(&BotTools::default(), "bot tools") {
             Ok(json) => json,
             Err(err) => return Err(err),
@@ -870,9 +924,9 @@ impl CoreStore {
 
         if let Err(err) = sqlx::query(
             "INSERT INTO bots (id, slug, name, purpose, avatar_json, template_id, \
-             project_ids_json, agent_id, model_selection_json, runtime_mode, tools_json, \
-             notification_json, limits_json, created_at_ms, updated_at_ms) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             project_ids_json, agent_id, model_selection_json, fallback_json, runtime_mode, \
+             tools_json, notification_json, limits_json, created_at_ms, updated_at_ms) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&bot_id)
         .bind(&slug)
@@ -883,6 +937,7 @@ impl CoreStore {
         .bind(&project_ids_json)
         .bind(&agent_id)
         .bind(&model_selection_json)
+        .bind(&fallback_json)
         .bind(runtime_mode_str(input.runtime_mode))
         .bind(&tools_json)
         .bind(&notification_json)
@@ -976,6 +1031,10 @@ impl CoreStore {
             Some(model_selection) => model_selection,
             None => existing.model_selection,
         };
+        let fallback = match patch.fallback {
+            Some(fallback) => fallback,
+            None => existing.fallback,
+        };
         let runtime_mode = match patch.runtime_mode {
             Some(runtime_mode) => runtime_mode,
             None => existing.runtime_mode,
@@ -1012,6 +1071,10 @@ impl CoreStore {
             Ok(json) => json,
             Err(err) => return Err(err),
         };
+        let fallback_json = match encode_json(&fallback, "bot fallback") {
+            Ok(json) => json,
+            Err(err) => return Err(err),
+        };
         let tools_json = match encode_json(&tools, "bot tools") {
             Ok(json) => json,
             Err(err) => return Err(err),
@@ -1027,7 +1090,8 @@ impl CoreStore {
 
         match sqlx::query(
             "UPDATE bots SET name = ?, purpose = ?, avatar_json = ?, project_ids_json = ?, \
-             agent_id = ?, model_selection_json = ?, runtime_mode = ?, tools_json = ?, \
+             agent_id = ?, model_selection_json = ?, fallback_json = ?, runtime_mode = ?, \
+             tools_json = ?, \
              notification_json = ?, limits_json = ?, sidebar_order = ?, updated_at_ms = ? \
              WHERE id = ?",
         )
@@ -1037,6 +1101,7 @@ impl CoreStore {
         .bind(&project_ids_json)
         .bind(model_selection.resolved_agent_id())
         .bind(&model_selection_json)
+        .bind(&fallback_json)
         .bind(runtime_mode_str(runtime_mode))
         .bind(&tools_json)
         .bind(&notification_json)
@@ -1293,6 +1358,35 @@ impl CoreStore {
             }
             Ok(_) => Ok(()),
             Err(err) => Err(db_err("set_bot_run_thread", err)),
+        }
+    }
+
+    /// Records the agent and model the run's latest turn started on, and whether it is a backup.
+    ///
+    /// # Errors
+    /// `NotFound` when no run has `run_id`.
+    pub async fn set_bot_run_model(
+        &self,
+        run_id: &str,
+        agent_id: &str,
+        model: Option<&str>,
+        used_backup: bool,
+    ) -> Result<(), CoreError> {
+        match sqlx::query(
+            "UPDATE bot_runs SET agent_id = ?, model = ?, used_backup = ? WHERE id = ?",
+        )
+        .bind(agent_id)
+        .bind(model)
+        .bind(i64::from(used_backup))
+        .bind(run_id)
+        .execute(self.db().writer())
+        .await
+        {
+            Ok(done) if done.rows_affected() == 0 => {
+                Err(CoreError::NotFound(format!("bot run '{run_id}'")))
+            }
+            Ok(_) => Ok(()),
+            Err(err) => Err(db_err("set_bot_run_model", err)),
         }
     }
 
@@ -1992,6 +2086,7 @@ impl CoreStore {
             title,
             body,
             actions,
+            sound,
         } = input;
         let title = title.trim();
         if title.is_empty() {
@@ -2008,7 +2103,7 @@ impl CoreStore {
         let id = Uuid::new_v4().to_string();
         if let Err(err) = sqlx::query(
             "INSERT INTO notifications (id, source_kind, source_id, level, title, body, \
-             actions_json, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+             actions_json, sound, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&id)
         .bind(notification_source_kind_str(source_kind))
@@ -2017,6 +2112,7 @@ impl CoreStore {
         .bind(title)
         .bind(&body)
         .bind(&actions_json)
+        .bind(sound.map(notification_tone_str))
         .bind(now_epoch_ms())
         .execute(self.db().writer())
         .await

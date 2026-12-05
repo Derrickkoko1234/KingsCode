@@ -3,8 +3,9 @@ import type { JsonValue } from "./serde_json/JsonValue";
 
 /**
  * Model and agent choice for a run. The UI sends a full `ModelSelection`
- * (`instanceId`, `model`, `options`); the daemon keeps the agent id and model, and ignores
- * the options it does not support. `agent_id` alone is accepted too, for the MCP tools.
+ * (`instanceId`, `model`, `options`); the daemon keeps the agent id and model, and sends the
+ * string options (the reasoning level) with each turn. `agent_id` alone is accepted too, for
+ * the MCP tools.
  */
 export type TaskModelSelection = { agentId: string, 
 /**
@@ -12,6 +13,8 @@ export type TaskModelSelection = { agentId: string,
  */
 instanceId: string | null, model: string | null, 
 /**
- * Provider option selections the daemon does not apply; kept so the UI's payload parses.
+ * The UI's provider option selections: `[{ "id", "value" }]`. String values (the
+ * reasoning level, for one) are sent to the agent with [`Self::config_values`]; booleans
+ * have no agent setting to go to and are kept only so the UI reads back what it saved.
  */
 options: JsonValue | null, };

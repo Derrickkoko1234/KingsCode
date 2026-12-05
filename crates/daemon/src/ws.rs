@@ -12,10 +12,10 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::response::Response;
 use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
-use kingscode_agents::{AgentError, TurnStartSignal};
 use kingscode_agents::text_generation::{
     BranchNamingMode, branch_name_prompt, thread_title_prompt,
 };
+use kingscode_agents::{AgentError, TurnStartSignal};
 use kingscode_core::queue::NewQueuedMessage;
 use kingscode_core::{CoreError, ThreadBroadcastItem};
 use kingscode_protocol::{
@@ -46,12 +46,11 @@ use kingscode_protocol::{
     ThreadSetRuntimeModeParams, ThreadSetRuntimeModeResult, ThreadStatus, ThreadSubscribeParams,
     ThreadToolOutputParams, ThreadUnsubscribeParams, ThreadUnsubscribeResult,
     ThreadUpdateModelParams, ThreadUpdateModelResult, ThreadUpdateWorkspaceParams,
-    ThreadUpdateWorkspaceResult, ThreadsSubscribeResult, TurnForceStopParams, TurnForceStopResult,
-    TurnInterruptParams, TurnInterruptResult, TurnQueueCancelParams, TurnQueueCancelResult,
-    TurnQueueEditParams, TurnQueueReorderParams, TurnQueueResult, TurnQueueStartParams,
-    TurnFollowUpResult, TurnRollbackParams, TurnRollbackResult, TurnSendParams, TurnSendResult,
-    TurnStatus,
-    UsageSummaryParams, UserInputRespondParams, UserInputRespondResult, WorkspaceMode,
+    ThreadUpdateWorkspaceResult, ThreadsSubscribeResult, TurnFollowUpResult, TurnForceStopParams,
+    TurnForceStopResult, TurnInterruptParams, TurnInterruptResult, TurnQueueCancelParams,
+    TurnQueueCancelResult, TurnQueueEditParams, TurnQueueReorderParams, TurnQueueResult,
+    TurnQueueStartParams, TurnRollbackParams, TurnRollbackResult, TurnSendParams, TurnSendResult,
+    TurnStatus, UsageSummaryParams, UserInputRespondParams, UserInputRespondResult, WorkspaceMode,
 };
 use kingscode_usage::{UsageDirectories, UsageError};
 use parking_lot::Mutex;

@@ -158,7 +158,10 @@ mod tests {
             sessions.revoke(&token).map(|info| info.thread_id.clone()),
             Some("t1".to_string())
         );
-        assert!(sessions.revoke(&token).is_none(), "revoking twice is a no-op");
+        assert!(
+            sessions.revoke(&token).is_none(),
+            "revoking twice is a no-op"
+        );
         assert!(sessions.lookup_bearer(&format!("Bearer {token}")).is_none());
         assert!(*active.ended.borrow(), "waiters are told the session ended");
         assert!(sessions.is_empty());

@@ -3,6 +3,8 @@ import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { m } from "~/i18n/messages";
 import { RegistryContext } from "@effect/atom-react";
 import { scopedThreadKey } from "@t3tools/client-runtime/environment";
+import { createModelSelection, draftModelPickMatchesThread } from "@t3tools/shared/model";
+import type { ModelSelection } from "@t3tools/contracts";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
@@ -13,6 +15,15 @@ import { type ComposerThreadTarget, useComposerDraftStore } from "../../composer
 import { environmentThreadShells, threadEnvironment } from "../../state/threads";
 import { useOrchestrationCommand } from "../../state/use-orchestration-command";
 import { stackedThreadToast, toastManager } from "../ui/toast";
+
+/**
+ * Whether the thread record holds all of a saved pick. The daemon stores only a thread's model and
+ * agent, so a pick with options such as an effort level must stay in the draft: releasing it would
+ * drop those options from the composer and from the next message.
+ */
+export function threadRecordKeepsPick(pick: ModelSelection): boolean {
+  return draftModelPickMatchesThread(pick, createModelSelection(pick.instanceId, pick.model));
+}
 
 /** Sets an existing thread's composer pick on the thread, so any next turn runs on it. */
 export function useApplyThreadModelPick() {
@@ -35,7 +46,7 @@ export function useApplyThreadModelPick() {
       environmentId: target.environmentId,
       input: { threadId: target.threadId, modelSelection: pick },
     });
-    if (result._tag === "Success") {
+    if (result._tag === "Success" && threadRecordKeepsPick(pick)) {
       useComposerDraftStore.getState().releaseModelSelection(target, pick);
     } else if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
       const error = squashAtomCommandFailure(result);

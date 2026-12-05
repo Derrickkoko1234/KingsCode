@@ -308,6 +308,12 @@ fn lookup_process_start_time(pid: u32) -> i64 {
 /// closes a dead process's handles. Call it right after spawning, before the shell runs
 /// anything.
 ///
+/// Trade-off: GUI apps the shell launches (`start notepad`, `explorer .`, a browser that
+/// `vite --open` starts when none is running) join the job too, so they close with the
+/// terminal, unlike on macOS and Linux. While one is open the terminal also counts as
+/// running a subprocess. Stopping orphaned dev servers and watchers is the more common need,
+/// so this is the default.
+///
 /// Returns `None` (after logging) when the job cannot be created or the shell cannot join it.
 #[cfg(windows)]
 fn assign_kill_on_close_job(child: &(dyn Child + Send + Sync)) -> Option<win32job::Job> {

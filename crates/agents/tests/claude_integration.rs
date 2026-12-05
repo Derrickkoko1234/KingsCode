@@ -768,6 +768,24 @@ async fn claude_probe_reports_models_effort_commands_account_and_logout() {
     fx.manager.shutdown_all().await;
 }
 
+#[tokio::test]
+async fn claude_probe_waits_for_a_slow_cold_start() {
+    let fx = setup(None).await;
+    let fake_bin = ok_or_panic(fake_claude_cli_bin_path(), "fake bin");
+    // Longer than the old 8 s limit, as seen on Windows with antivirus scanning the CLI.
+    fx.manager.set_agent_override(
+        AGENT_ID,
+        fake_bin.to_string_lossy().into_owned(),
+        vec!["--fake-startup-delay-ms".to_string(), "10000".to_string()],
+    );
+    let probe = ok_or_panic(fx.manager.probe(AGENT_ID, true).await, "probe");
+    assert_eq!(probe.error, None);
+    assert_eq!(probe.agent_version.as_deref(), Some("2.1.332"));
+    let option_ids: Vec<&str> = probe.config_options.iter().map(|o| o.id.as_str()).collect();
+    assert_eq!(option_ids, ["model", "effort"]);
+    fx.manager.shutdown_all().await;
+}
+
 /// Records hook calls and returns fixed checkpoint outcomes.
 #[derive(Default)]
 struct RecordingHook {

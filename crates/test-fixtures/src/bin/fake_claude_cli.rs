@@ -24,6 +24,9 @@ struct CliOptions {
     permission_prompt_tool: Option<String>,
     has_system_note: bool,
     mcp_config: Option<String>,
+    /// `--fake-startup-delay-ms`: wait this long before reading stdin, like a cold start
+    /// on a busy machine.
+    startup_delay_ms: Option<u64>,
 }
 
 fn parse_flag_value(
@@ -83,6 +86,10 @@ fn parse_cli_options() -> CliOptions {
         }
         if let Some(val) = parse_flag_value(&arg, "--mcp-config", &mut args) {
             opts.mcp_config = val;
+            continue;
+        }
+        if let Some(val) = parse_flag_value(&arg, "--fake-startup-delay-ms", &mut args) {
+            opts.startup_delay_ms = val.and_then(|ms| ms.parse().ok());
             continue;
         }
         if let Some(val) = parse_flag_value(&arg, "--append-system-prompt", &mut args) {
@@ -1194,6 +1201,10 @@ fn main() {
         signed_out,
         transient_result_failed: false,
     };
+
+    if let Some(ms) = opts.startup_delay_ms {
+        thread::sleep(Duration::from_millis(ms));
+    }
 
     let (tx, rx) = mpsc::channel::<Value>();
     thread::spawn(move || {

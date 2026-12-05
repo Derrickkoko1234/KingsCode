@@ -59,7 +59,10 @@ const MAX_INLINE_IMAGE_BYTES_U64: u64 = 10 * 1024 * 1024;
 const INTERRUPT_SIGINT_AFTER: Duration = Duration::from_secs(1);
 /// Further wait after `SIGINT` before killing the process group.
 const INTERRUPT_KILL_AFTER: Duration = Duration::from_secs(2);
-const PROBE_INIT_TIMEOUT: Duration = Duration::from_secs(8);
+/// How long the probe waits for Claude Code to answer `initialize`. A cold start can take
+/// several seconds on a busy machine (antivirus scanning the CLI, other probes starting at
+/// the same time), so this matches the time ACP agents get to finish their probe.
+const PROBE_INIT_TIMEOUT: Duration = Duration::from_secs(20);
 const AUTH_COMMAND_TIMEOUT: Duration = Duration::from_secs(20);
 const STDERR_IN_ERROR_MAX_BYTES: usize = 1024;
 

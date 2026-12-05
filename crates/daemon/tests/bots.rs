@@ -12,8 +12,8 @@ use axum::http::{Method, Request, StatusCode, header};
 use futures_util::{SinkExt, StreamExt};
 use kingscode_daemon::{DaemonConfig, DaemonHandle, DaemonState, build_router};
 use kingscode_protocol::{
-    ClientFrame, NotificationAction, NotificationSourceKind, ProjectAddParams, ServerFrame,
-    ThreadCreateParams, ThreadStatus, TurnStatus,
+    ClientFrame, NotificationAction, NotificationLevel, NotificationSourceKind, ProjectAddParams,
+    ServerFrame, ThreadCreateParams, ThreadStatus, TurnStatus,
 };
 use kingscode_test_fixtures::fake_claude_cli_bin_path;
 use serde_json::{Value, json};
@@ -329,6 +329,183 @@ async fn bot_chat_sends_preamble_once() {
         reply.contains("<kingscode-bot>"),
         "the prompt should carry the bot preamble, got: {reply}"
     );
+}
+
+/// Polls `bots.runs.list` until the run is no longer running, and returns its row.
+async fn wait_for_run_end(ws: &mut WsStream, bot_id: &str, run_id: &str) -> Value {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let listed = call_ok(ws, "bots.runs.list", json!({ "id": bot_id })).await;
+        let runs = some_or_panic(
+            listed.get("runs").and_then(Value::as_array),
+            "runs snapshot",
+        );
+        if let Some(run) = runs
+            .iter()
+            .find(|run| run.get("id").and_then(Value::as_str) == Some(run_id))
+        {
+            let status = str_field(run, "status", "run");
+            if status != "running" && status != "queued" {
+                return run.clone();
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "run {run_id} did not finish"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Creates a bot running `claude-code` and returns its id.
+async fn create_claude_bot(ws: &mut WsStream) -> String {
+    let created = call_ok(
+        ws,
+        "bots.create",
+        json!({ "name": "PR Reviewer", "modelSelection": { "agentId": "claude-code" } }),
+    )
+    .await;
+    let bot = some_or_panic(created.get("bot"), "created bot");
+    str_field(bot, "id", "created").to_string()
+}
+
+#[tokio::test]
+async fn bot_run_now_finishes_done() {
+    let (data_dir, handle) = start_daemon().await;
+    let mut ws = connect(&handle).await;
+    let bot_id = create_claude_bot(&mut ws).await;
+
+    let started = call_ok(&mut ws, "bots.runNow", json!({ "id": bot_id })).await;
+    let run = some_or_panic(started.get("run"), "started run");
+    let run_id = str_field(run, "id", "run").to_string();
+    assert_eq!(str_field(run, "status", "run"), "running");
+
+    let finished = wait_for_run_end(&mut ws, &bot_id, &run_id).await;
+    assert_eq!(str_field(&finished, "status", "run"), "done");
+    let thread_id = str_field(&finished, "threadId", "run");
+    assert!(!thread_id.is_empty());
+    let summary = str_field(&finished, "summary", "run");
+    assert!(summary.contains("fake-claude"), "{summary}");
+
+    // The run wrote to a fresh chat, so the bot now has its home chat and this one.
+    let chats = call_ok(&mut ws, "bots.chats.list", json!({ "id": bot_id })).await;
+    assert_eq!(
+        chats.get("threads").and_then(Value::as_array).map(Vec::len),
+        Some(2)
+    );
+
+    // Its journal records the run for today.
+    let date = jiff::Zoned::now().strftime("%Y-%m-%d").to_string();
+    let journal = data_dir
+        .path()
+        .join("bots")
+        .join("pr-reviewer")
+        .join("memory")
+        .join("journal")
+        .join(format!("{date}.md"));
+    assert!(journal.is_file(), "{} should exist", journal.display());
+    let contents = ok_or_panic(tokio::fs::read_to_string(&journal).await, "read journal");
+    assert!(contents.contains("done:"), "{contents}");
+}
+
+#[tokio::test]
+async fn bot_run_quiet_and_paused_limits() {
+    let (_data_dir, handle) = start_daemon().await;
+    let mut ws = connect(&handle).await;
+    let bot_id = create_claude_bot(&mut ws).await;
+
+    // The fake CLI answers this prompt with exactly the quiet marker, as a bot would when it has
+    // nothing worth reporting.
+    let started = call_ok(
+        &mut ws,
+        "bots.runNow",
+        json!({ "id": bot_id, "prompt": "trigger_quiet_reply" }),
+    )
+    .await;
+    let run = some_or_panic(started.get("run"), "started run");
+    let run_id = str_field(run, "id", "run").to_string();
+    let finished = wait_for_run_end(&mut ws, &bot_id, &run_id).await;
+    assert_eq!(str_field(&finished, "status", "run"), "quiet");
+    assert!(
+        finished
+            .get("summary")
+            .and_then(Value::as_str)
+            .is_none_or(str::is_empty),
+        "{finished}"
+    );
+
+    call_ok(
+        &mut ws,
+        "bots.setPaused",
+        json!({ "id": bot_id, "paused": true }),
+    )
+    .await;
+    match call(&mut ws, "bots.runNow", json!({ "id": bot_id })).await {
+        Ok(value) => panic!("a paused bot must refuse a run, got {value}"),
+        Err((code, message)) => {
+            assert_eq!(code, "invalid_params");
+            assert!(message.contains("paused"), "{message}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn three_failed_runs_pause_the_bot_and_notify() {
+    let (_data_dir, handle) = start_daemon().await;
+    let mut ws = connect(&handle).await;
+    let bot_id = create_claude_bot(&mut ws).await;
+
+    for _ in 0..3 {
+        let started = call_ok(
+            &mut ws,
+            "bots.runNow",
+            json!({ "id": bot_id, "prompt": "trigger_auth_required" }),
+        )
+        .await;
+        let run = some_or_panic(started.get("run"), "started run");
+        let run_id = str_field(run, "id", "run").to_string();
+        let finished = wait_for_run_end(&mut ws, &bot_id, &run_id).await;
+        assert_eq!(str_field(&finished, "status", "run"), "failed");
+        assert!(
+            finished.get("error").and_then(Value::as_str).is_some(),
+            "{finished}"
+        );
+    }
+
+    let subscribed = call_ok(&mut ws, "bots.subscribe", Value::Null).await;
+    let bots = some_or_panic(
+        subscribed.get("bots").and_then(Value::as_array),
+        "bots snapshot",
+    );
+    let bot = some_or_panic(bots.first(), "subscribed bot");
+    assert!(bool_field(bot, "paused", "bot"));
+
+    let notifications = ok_or_panic(
+        handle.state().store.list_notifications(50).await,
+        "notifications",
+    );
+    let paused = some_or_panic(
+        notifications
+            .iter()
+            .find(|notification| notification.title == "PR Reviewer was paused"),
+        "paused notification",
+    );
+    assert_eq!(paused.level, NotificationLevel::Attention);
+    assert_eq!(
+        paused.actions,
+        vec![NotificationAction::OpenBot {
+            bot_id: bot_id.clone(),
+        }]
+    );
+
+    // A paused bot refuses the next run, with the reason the UI can show.
+    match call(&mut ws, "bots.runNow", json!({ "id": bot_id })).await {
+        Ok(value) => panic!("a paused bot must refuse a run, got {value}"),
+        Err((code, message)) => {
+            assert_eq!(code, "invalid_params");
+            assert!(message.contains("paused"), "{message}");
+        }
+    }
 }
 
 /// A bearer token for an MCP session of `thread_id`, as the agent manager would issue.

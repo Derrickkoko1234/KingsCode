@@ -11,6 +11,7 @@ pub mod background;
 mod bot_home;
 mod bot_preamble;
 pub mod bot_rpc;
+mod bot_runner;
 pub mod diagnostics;
 pub mod git_rpc;
 pub mod http;

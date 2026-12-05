@@ -558,6 +558,13 @@ fn handle_user_turn(msg: &Value, rx: &Receiver<Value>, state: &mut SessionState)
         return;
     }
 
+    // A run with nothing to report: the bot's whole final message is the quiet marker.
+    if prompt_text.contains("trigger_quiet_reply") {
+        send_assistant_text(&state.session_id, "[[kingscode:quiet]]");
+        send_result_success(&state.session_id);
+        return;
+    }
+
     if prompt_text.contains("trigger_auth_required") {
         let err_msg = "Authentication required: run claude auth login";
         send_assistant_text(&state.session_id, err_msg);

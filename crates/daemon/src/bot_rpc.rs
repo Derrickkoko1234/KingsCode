@@ -11,7 +11,8 @@ use kingscode_core::{BotPatch, NewBot};
 use kingscode_protocol::{
     Bot, BotChatsListInput, BotChatsListResult, BotChatsNewInput, BotChatsNewResult,
     BotCreateInput, BotDeleteInput, BotDeleteResult, BotHomeFile, BotListResult, BotMutationResult,
-    BotReadHomeInput, BotReadHomeResult, BotSetPausedInput, BotUpdateInput, BotWriteHomeInput,
+    BotReadHomeInput, BotReadHomeResult, BotResultsTo, BotRunNowInput, BotRunNowResult, BotRunsIn,
+    BotRunsListInput, BotRunsListResult, BotSetPausedInput, BotUpdateInput, BotWriteHomeInput,
     BotWriteHomeResult, RpcError, RuntimeMode, TaskModelSelection, Thread, ThreadCreateParams,
     WorkspaceMode,
 };
@@ -25,6 +26,13 @@ use crate::ws::{WsOutbound, map_core_error};
 
 /// The topic a subscribed client receives bot-list snapshots on.
 pub const TOPIC_BOTS: &str = "bots";
+
+/// How many runs `bots.runs.list` returns when the caller names no limit.
+const DEFAULT_RUNS_LIMIT: i64 = 50;
+
+/// The prompt for `bots.runNow` when the caller does not write one.
+const DEFAULT_RUN_NOW_PROMPT: &str = "This is a manual run. Do what your SOUL.md says you do when \
+                                       you wake up, then report briefly.";
 
 fn parse<T: serde::de::DeserializeOwned>(params: Value) -> Result<T, RpcError> {
     serde_json::from_value(params).map_err(|err| RpcError {
@@ -76,7 +84,7 @@ async fn delete_half_made_bot(state: &Arc<DaemonState>, id: &str) {
 
 /// Creates a bot's first chat: a thread in the scratch project whose working directory is the
 /// bot's home, tagged with the bot id and primed with the hidden preamble.
-async fn open_bot_chat(
+pub(crate) async fn open_bot_chat(
     state: &Arc<DaemonState>,
     bot: &Bot,
     title: Option<String>,
@@ -395,6 +403,57 @@ async fn new_chat(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcE
     serialize(BotChatsNewResult { thread })
 }
 
+/// `bots.runs.list`: the bot's runs, newest first.
+async fn list_runs(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcError> {
+    let input: BotRunsListInput = match parse(params) {
+        Ok(input) => input,
+        Err(err) => return Err(err),
+    };
+    let limit = match input.limit {
+        Some(limit) => limit,
+        None => DEFAULT_RUNS_LIMIT,
+    };
+    let runs = match state.store.list_bot_runs(&input.id, limit).await {
+        Ok(runs) => runs,
+        Err(err) => return Err(map_core_error(err)),
+    };
+    serialize(BotRunsListResult { runs })
+}
+
+/// `bots.runNow`: starts a manual run in a fresh chat, with the caller's prompt or the default.
+async fn run_now(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcError> {
+    let input: BotRunNowInput = match parse(params) {
+        Ok(input) => input,
+        Err(err) => return Err(err),
+    };
+    let prompt = match input.prompt {
+        Some(prompt) if !prompt.trim().is_empty() => prompt,
+        _ => DEFAULT_RUN_NOW_PROMPT.to_string(),
+    };
+    let request = crate::bot_runner::BotRunRequest {
+        bot_id: input.id,
+        prompt,
+        runs_in: BotRunsIn::NewChat,
+        results_to: BotResultsTo::Chat,
+        automation_id: None,
+        event: Some(crate::bot_preamble::BotEvent {
+            source: "manual".to_string(),
+            kind: "run_now".to_string(),
+            subject: None,
+            facts: Vec::new(),
+            untrusted: None,
+        }),
+    };
+    match crate::bot_runner::start_bot_run(state, request).await {
+        Ok(run) => serialize(BotRunNowResult { run }),
+        // An admission refusal is something the caller can fix, such as a paused bot.
+        Err(message) => Err(RpcError {
+            code: "invalid_params".to_string(),
+            message,
+        }),
+    }
+}
+
 /// Dispatches one `bots.*` RPC. `reply_tx`/`req_seq` are for the streaming methods.
 pub(crate) async fn dispatch(
     state: &Arc<DaemonState>,
@@ -434,6 +493,8 @@ pub(crate) async fn dispatch(
         "bots.writeHome" => write_home(state, params).await,
         "bots.chats.list" => list_chats(state, params).await,
         "bots.chats.new" => new_chat(state, params).await,
+        "bots.runs.list" => list_runs(state, params).await,
+        "bots.runNow" => run_now(state, params).await,
         other => Err(RpcError {
             code: "internal_error".to_string(),
             message: format!("no bots handler for {other}"),

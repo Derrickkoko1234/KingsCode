@@ -17,8 +17,11 @@
   --text-muted: #8a8881;
   --border: rgba(20, 20, 18, 0.09);
   --border-strong: rgba(20, 20, 18, 0.16);
-  --accent: #4353e8;
-  --accent-soft: rgba(67, 83, 232, 0.09);
+  /* KingsCode royal brand gradient (see docs/brand/logo-gradient.svg). */
+  --brand-from: #0236d8;
+  --brand-to: #49d4ff;
+  --accent: #0236d8;
+  --accent-soft: rgba(2, 54, 216, 0.08);
   --cta-bg: #141413;
   --cta-fg: #faf9f6;
   --cta-hover: #292926;
@@ -35,8 +38,10 @@
   --text-muted: #6f6e69;
   --border: rgba(255, 255, 255, 0.09);
   --border-strong: rgba(255, 255, 255, 0.17);
-  --accent: #7c8cff;
-  --accent-soft: rgba(124, 140, 255, 0.13);
+  --brand-from: #0236d8;
+  --brand-to: #49d4ff;
+  --accent: #49d4ff;
+  --accent-soft: rgba(73, 212, 255, 0.12);
   --cta-bg: #f5f4f0;
   --cta-fg: #0c0c0e;
   --cta-hover: #ffffff;
@@ -250,7 +255,7 @@
 }
 
 .text-gradient-accent {
-  background-image: linear-gradient(100deg, var(--text-primary) 10%, var(--accent) 60%, #b07cff 100%);
+  background-image: linear-gradient(100deg, var(--text-primary) 10%, var(--brand-from) 60%, var(--brand-to) 100%);
   -webkit-background-clip: text;
   background-clip: text;
   color: transparent;

@@ -25,6 +25,7 @@ export const metadata: Metadata = {
     "Run Claude Code, Codex, Antigravity, OpenCode, and any local ACP agent in isolated Git worktrees. Built with a fast Rust daemon and native Tauri v2 shell.",
   icons: {
     icon: [
+      { url: "/favicon.svg", type: "image/svg+xml" },
       { url: "/favicon.ico" },
       { url: "/favicon-32x32.png", sizes: "32x32", type: "image/png" },
     ],

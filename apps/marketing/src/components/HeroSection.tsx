@@ -13,6 +13,7 @@ import { AGENT_PROVIDERS, GITHUB_REPO_URL } from "@/lib/kingscode-data";
 import { HeroWorkspaceDemo } from "./HeroWorkspaceDemo";
 import { EASE_SHARP, GitHubMark, MaskedWords } from "./MotionPrimitives";
 import { useReleases } from "./ReleaseProvider";
+import { StarsBadge } from "./StarsProvider";
 import { StageBackdrop } from "./StageBackdrop";
 
 function getOsDownloadLabel(): string {
@@ -174,6 +175,7 @@ export function HeroSection() {
             >
               <GitHubMark className="h-4 w-4" />
               <span>View Source</span>
+              <StarsBadge className="text-white/85" starClassName="text-[#ffd6b3]" />
             </motion.a>
 
             <motion.button

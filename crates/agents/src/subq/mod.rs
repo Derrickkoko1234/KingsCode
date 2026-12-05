@@ -83,6 +83,9 @@ struct Shared {
     approvals: Mutex<HashMap<String, oneshot::Sender<ApprovalDecision>>>,
     /// Grants the session KingsCode's own tools (subagent delegation, messaging the user, ...).
     mcp_provider: Option<Arc<dyn McpSessionProvider>>,
+    /// KingsCode's MCP tools, connected by the first turn that needs them. Their token is
+    /// revoked when the session (and so this) is dropped.
+    kingscode_tools: tokio::sync::Mutex<Option<Arc<KingsCodeTools>>>,
 }
 
 impl Shared {
@@ -117,6 +120,23 @@ impl Shared {
         }
     }
 
+    /// KingsCode's MCP tools, connecting them if the session doesn't have them yet. A failed
+    /// attempt is retried by the next turn; the turn runs without them meanwhile.
+    async fn kingscode_tools(&self) -> Option<Arc<KingsCodeTools>> {
+        let mut connected = self.kingscode_tools.lock().await;
+        if connected.is_none()
+            && let Some(provider) = self.mcp_provider.as_ref()
+        {
+            *connected = KingsCodeTools::connect(
+                provider,
+                &self.config.thread_id,
+                &self.config.provider_agent_id,
+            )
+            .await;
+        }
+        connected.clone()
+    }
+
     async fn set_thread_status(&self, status: ThreadStatus, message: Option<String>) {
         let _ = self
             .store
@@ -146,6 +166,7 @@ pub fn spawn_subq_session_actor(
         checkpoint_hook,
         approvals: Mutex::new(HashMap::new()),
         mcp_provider,
+        kingscode_tools: tokio::sync::Mutex::new(None),
     });
     tokio::spawn(async move {
         let actor = SubqActor {
@@ -155,7 +176,6 @@ pub fn spawn_subq_session_actor(
             history: Vec::new(),
             history_loaded: false,
             running: None,
-            kingscode_tools: None,
         };
         actor.run(cmd_rx).await;
     });
@@ -187,9 +207,6 @@ struct SubqActor {
     history: Vec<Value>,
     history_loaded: bool,
     running: Option<RunningTurn>,
-    /// KingsCode's MCP tools, connected on the first turn. Its token is revoked when the actor
-    /// (and so this) is dropped.
-    kingscode_tools: Option<Arc<KingsCodeTools>>,
 }
 
 impl SubqActor {
@@ -416,20 +433,6 @@ impl SubqActor {
         }
     }
 
-    /// Connects KingsCode's MCP tools if the session doesn't have them yet; a failed attempt is
-    /// retried on the next turn, and the turn runs without them meanwhile.
-    async fn ensure_kingscode_tools(&mut self) -> Option<Arc<KingsCodeTools>> {
-        if self.kingscode_tools.is_none()
-            && let Some(provider) = self.shared.mcp_provider.as_ref()
-        {
-            let config = &self.shared.config;
-            self.kingscode_tools =
-                KingsCodeTools::connect(provider, &config.thread_id, &config.provider_agent_id)
-                    .await;
-        }
-        self.kingscode_tools.clone()
-    }
-
     async fn start_turn(&mut self, request: TurnRequest) {
         self.shared.change_active_turns(true);
         let plan_mode = request.interaction_mode == InteractionMode::Plan;
@@ -486,7 +489,6 @@ impl SubqActor {
             None => String::new(),
         };
 
-        let kingscode_tools = self.ensure_kingscode_tools().await;
         let user_message = user_message(&request.text, &request.attachments).await;
         let cancel = CancellationToken::new();
         let stop_reason = Arc::new(Mutex::new(None));
@@ -500,7 +502,7 @@ impl SubqActor {
                 extra_roots: config.extra_roots.clone(),
                 env: config.env.clone(),
             },
-            kingscode_tools,
+            kingscode_tools: None,
             model: api::chat_model(request.model.as_deref()),
             effort: api::reasoning_effort(&request.config_values),
             cancel: cancel.clone(),
@@ -861,6 +863,8 @@ struct TurnRunner {
     client: reqwest::Client,
     endpoint: api::Endpoint,
     tool_ctx: tools::ToolContext,
+    /// Set when the turn starts: connecting runs here, where Stop can cut it short, rather than
+    /// on the actor, which must stay free to handle Stop and shutdown.
     kingscode_tools: Option<Arc<KingsCodeTools>>,
     model: String,
     effort: &'static str,
@@ -880,6 +884,13 @@ impl TurnRunner {
     /// Runs the turn to its end and returns the conversation including it.
     async fn run(mut self, mut history: Vec<Value>, user_message: Value) -> Vec<Value> {
         history.push(user_message);
+        let shared = Arc::clone(&self.recorder.shared);
+        self.kingscode_tools = tokio::select! {
+            biased;
+            // The first request below sees the cancellation and ends the turn.
+            () = self.cancel.cancelled() => None,
+            tools = shared.kingscode_tools() => tools,
+        };
         let plan_mode = self.recorder.plan_mode;
         let system = system_prompt(&self.tool_ctx, plan_mode, self.kingscode_tools.is_some()).await;
         let mut tool_definitions = tools::definitions(plan_mode);

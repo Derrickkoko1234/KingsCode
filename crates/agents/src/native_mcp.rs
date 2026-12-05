@@ -22,6 +22,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 use crate::mcp_access::{MCP_SERVER_NAME, McpLease, McpSessionProvider, lease_for_native};
+use crate::tool_output::truncate_middle;
 
 /// Model-facing names are `mcp__kingscode__<tool>`, the names Claude Code gives the same tools,
 /// so the timeline, approvals and prompts read them the same way for every provider.
@@ -31,6 +32,10 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Setup calls (`initialize`, `tools/list`) answer at once; tool calls may wait on the user
 /// (`request_secret`) or a child (`delegate_task` in wait mode), so only cancellation ends them.
 const SETUP_TIMEOUT: Duration = Duration::from_secs(15);
+/// Tool output kept for the model, as for a native provider's own tools.
+const MAX_OUTPUT_BYTES: usize = 64 * 1024;
+/// Largest response body read from the server.
+const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
 /// KingsCode tools that only read state; they run without approval and in plan mode.
 const READ_ONLY_TOOLS: [&str; 4] = [
@@ -99,6 +104,14 @@ impl KingsCodeTools {
         else {
             return None;
         };
+        // The token is only ever sent to the daemon's own loopback listener.
+        if !is_loopback_http(&grant.url) {
+            warn!(
+                thread_id,
+                "refusing a KingsCode MCP grant that is not a loopback HTTP URL"
+            );
+            return None;
+        }
         // Building any reqwest client panics without a rustls provider, even for plain HTTP.
         if rustls::crypto::CryptoProvider::get_default().is_none() {
             let _ = rustls::crypto::ring::default_provider().install_default();
@@ -108,6 +121,8 @@ impl KingsCodeTools {
             .connect_timeout(CONNECT_TIMEOUT)
             // The server is the daemon's own loopback listener; a proxy must never see the token.
             .no_proxy()
+            // A redirect would resend the token to wherever it points.
+            .redirect(reqwest::redirect::Policy::none())
             .build()
         {
             Ok(http) => http,
@@ -156,7 +171,11 @@ impl KingsCodeTools {
             Ok(Err(err)) => return Err(err),
             Err(_) => return Err("the MCP server did not answer in time".to_string()),
         };
-        Ok(parse_tools(&listed))
+        let tools = parse_tools(&listed);
+        if tools.is_empty() {
+            return Err("the MCP server listed no usable tools".to_string());
+        }
+        Ok(tools)
     }
 
     /// The server's tools.
@@ -282,10 +301,20 @@ impl KingsCodeTools {
             Ok(response) => response,
             Err(err) => return Err(err),
         };
-        let bytes = match response.bytes().await {
-            Ok(bytes) => bytes,
-            Err(err) => return Err(format!("the MCP server's answer was cut off: {err}")),
-        };
+        let mut response = response;
+        let mut bytes = Vec::new();
+        loop {
+            match response.chunk().await {
+                Ok(Some(chunk)) => {
+                    if bytes.len() + chunk.len() > MAX_RESPONSE_BYTES {
+                        return Err("the MCP server's answer is too large".to_string());
+                    }
+                    bytes.extend_from_slice(&chunk);
+                }
+                Ok(None) => break,
+                Err(err) => return Err(format!("the MCP server's answer was cut off: {err}")),
+            }
+        }
         let reply: Value = match serde_json::from_slice(&bytes) {
             Ok(reply) => reply,
             Err(err) => return Err(format!("the MCP server's answer is not JSON: {err}")),
@@ -394,7 +423,28 @@ fn call_output(result: &Value) -> ToolCallOutput {
     } else {
         text
     };
-    ToolCallOutput { text, is_error }
+    ToolCallOutput {
+        text: truncate_middle(text, MAX_OUTPUT_BYTES),
+        is_error,
+    }
+}
+
+/// Whether `url` is plain HTTP to this machine.
+fn is_loopback_http(url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    if url.scheme() != "http" || !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    match host.parse::<std::net::IpAddr>() {
+        Ok(ip) => ip.is_loopback(),
+        Err(_) => host.eq_ignore_ascii_case("localhost"),
+    }
 }
 
 #[cfg(test)]
@@ -434,6 +484,31 @@ mod tests {
         let tools = parse_tools(&listed);
         let names: Vec<&str> = tools.iter().map(|tool| tool.name.as_str()).collect();
         assert_eq!(names, ["delegate_task"]);
+    }
+
+    #[test]
+    fn grants_must_point_at_loopback_http() {
+        assert!(is_loopback_http("http://127.0.0.1:4321/mcp"));
+        assert!(is_loopback_http("http://[::1]:4321/mcp"));
+        assert!(is_loopback_http("http://localhost:4321/mcp"));
+        assert!(!is_loopback_http("https://127.0.0.1:4321/mcp"));
+        assert!(!is_loopback_http("http://example.com/mcp"));
+        assert!(!is_loopback_http("http://10.0.0.2:4321/mcp"));
+        assert!(!is_loopback_http("http://user:pw@127.0.0.1:4321/mcp"));
+        assert!(!is_loopback_http("not a url"));
+    }
+
+    #[test]
+    fn long_call_output_keeps_its_head_and_tail() {
+        let text = format!(
+            "{}{}",
+            "a".repeat(MAX_OUTPUT_BYTES),
+            "b".repeat(MAX_OUTPUT_BYTES)
+        );
+        let out = call_output(&json!({ "content": [{ "type": "text", "text": text }] }));
+        assert!(out.text.len() < MAX_OUTPUT_BYTES + 100);
+        assert!(out.text.starts_with('a'));
+        assert!(out.text.ends_with('b'));
     }
 
     #[test]

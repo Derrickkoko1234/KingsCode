@@ -736,3 +736,68 @@ async fn subq_sessions_get_kingscode_tools_and_call_them_over_mcp() {
         ["native-token-0".to_string()]
     );
 }
+
+#[tokio::test]
+async fn subq_stop_cuts_short_a_hung_kingscode_tools_connection() {
+    // The MCP server accepts `initialize` and never answers.
+    let mcp = mock_subq(vec![HANG.to_string()]).await;
+    let model = mock_subq(Vec::new()).await;
+    let h = harness(subq_env(&model.base_url)).await;
+    let provider = Arc::new(StubMcpProvider {
+        url: mcp.base_url.trim_end_matches("/v1").to_string() + "/mcp",
+        config_dir: h.data_dir.path().join("mcp"),
+        granted: Mutex::new(Vec::new()),
+        revoked: Mutex::new(Vec::new()),
+    });
+    h.manager.set_mcp_provider(provider.clone());
+    let mut sub = ok_or_panic(h.store.subscribe_thread(&h.thread.id, 0).await, "subscribe");
+    let mut seen = Vec::new();
+    ok_or_panic(
+        h.manager
+            .send_turn(
+                &h.thread.id,
+                "Delegate something".to_string(),
+                Vec::new(),
+                None,
+                Vec::new(),
+                None,
+                None,
+                None,
+            )
+            .await,
+        "send_turn",
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while provider.granted.lock().is_empty() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the session never asked for a grant"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Stop works well inside the 15s setup timeout, and the abandoned token is revoked.
+    let stopped_at = tokio::time::Instant::now();
+    let interrupted = ok_or_panic(h.manager.interrupt_turn(&h.thread.id).await, "interrupt");
+    assert!(interrupted);
+    let ended = wait_for_event(&mut sub.live_rx, &mut seen, |ev| {
+        matches!(
+            ev,
+            DurableEvent::TurnInterrupted { .. }
+                | DurableEvent::TurnFailed { .. }
+                | DurableEvent::TurnCompleted { .. }
+        )
+    })
+    .await;
+    assert!(
+        matches!(ended, DurableEvent::TurnInterrupted { .. }),
+        "{ended:?}"
+    );
+    assert!(stopped_at.elapsed() < Duration::from_secs(3));
+    assert_eq!(
+        provider.revoked.lock().as_slice(),
+        ["native-token-0".to_string()]
+    );
+    // The model was never called.
+    assert!(model.requests.lock().is_empty());
+}

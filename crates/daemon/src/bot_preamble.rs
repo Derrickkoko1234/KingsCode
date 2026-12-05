@@ -61,6 +61,10 @@ pub(crate) fn build_preamble(bot: &Bot, soul: &str, memory: &str) -> String {
          should see now.\n\
          - `bot_remember` / `bot_forget` — add or remove a line in your MEMORY.md. Save durable \
          facts, preferences and decisions there, not chat trivia.\n\
+         - `bot_item_add` / `bot_item_update` / `bot_item_list` — your work tracker. Write down \
+         commitments you make (\"done means\" = how the owner can tell it's finished), keep \
+         statuses current, and when you need the owner to decide, give the item a question with \
+         short options instead of waiting in chat.\n\
          - You can read and edit files in your home folder. SOUL.md is who you are; keep it \
          current when the owner changes your purpose, rules or style.\n\
          \n\
@@ -215,6 +219,7 @@ mod tests {
         assert!(preamble.contains("You are **PR Reviewer**"));
         assert!(preamble.contains("This chat is one of your chats;"));
         assert!(preamble.contains("things they should see now."));
+        assert!(preamble.contains("bot_item_add"));
         assert!(preamble.contains("— via PR Reviewer (KingsCode)"));
         assert!(preamble.contains("/data/bots/pr-reviewer"));
         assert!(preamble.contains("# I review code"));

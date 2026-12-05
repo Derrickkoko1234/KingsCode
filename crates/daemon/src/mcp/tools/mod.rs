@@ -100,6 +100,9 @@ pub async fn call(ctx: &ToolContext, name: &str, args: Value) -> Option<ToolResu
         "bot_notify" => bots::bot_notify(ctx, &args).await,
         "bot_remember" => bots::bot_remember(ctx, &args).await,
         "bot_forget" => bots::bot_forget(ctx, &args).await,
+        "bot_item_add" => bots::bot_item_add(ctx, &args).await,
+        "bot_item_update" => bots::bot_item_update(ctx, &args).await,
+        "bot_item_list" => bots::bot_item_list(ctx, &args).await,
         _ => return None,
     })
 }

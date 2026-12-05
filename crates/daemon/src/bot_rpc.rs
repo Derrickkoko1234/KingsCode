@@ -7,13 +7,15 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use kingscode_core::{AutomationRecord, BotPatch, NewBot};
+use kingscode_core::{AutomationRecord, BotItemPatch, BotPatch, NewBot};
 use kingscode_protocol::{
     AutomationAction, AutomationRunNowInput, AutomationUpsertInput, Bot, BotChatsListInput,
     BotChatsListResult, BotChatsNewInput, BotChatsNewResult, BotCreateInput, BotDeleteInput,
     BotDeleteResult, BotEventTrigger, BotEventTriggerDeleteInput, BotEventTriggerDeleteResult,
     BotEventTriggerMutationResult, BotEventTriggerRunNowInput, BotEventTriggerUpsertInput,
-    BotEventTriggersListInput, BotEventTriggersListResult, BotHomeFile, BotListResult,
+    BotEventTriggersListInput, BotEventTriggersListResult, BotHomeFile, BotItemAnswerInput,
+    BotItemCommentInput, BotItemMutationResult, BotItemSetStatusInput, BotItemShowInput,
+    BotItemShowResult, BotItemStatus, BotItemsListInput, BotItemsListResult, BotListResult,
     BotMutationResult, BotReadHomeInput, BotReadHomeResult, BotResultsTo, BotRunNowInput,
     BotRunNowResult, BotRunsIn, BotRunsListInput, BotRunsListResult, BotSchedule,
     BotScheduleDeleteInput, BotScheduleDeleteResult, BotScheduleMutationResult,
@@ -35,6 +37,9 @@ pub const TOPIC_BOTS: &str = "bots";
 
 /// How many runs `bots.runs.list` returns when the caller names no limit.
 const DEFAULT_RUNS_LIMIT: i64 = 50;
+
+/// How much text an item comment or answer may carry.
+const MAX_ITEM_BODY_CHARS: usize = 4_000;
 
 /// The prompt for `bots.runNow` when the caller does not write one.
 const DEFAULT_RUN_NOW_PROMPT: &str = "This is a manual run. Do what your SOUL.md says you do when \
@@ -431,6 +436,176 @@ async fn list_runs(state: &Arc<DaemonState>, params: Value) -> Result<Value, Rpc
         Err(err) => return Err(map_core_error(err)),
     };
     serialize(BotRunsListResult { runs })
+}
+
+/// `bots.items.list`: the bot's items, open ones first.
+async fn list_items(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcError> {
+    let input: BotItemsListInput = match parse(params) {
+        Ok(input) => input,
+        Err(err) => return Err(err),
+    };
+    let include_closed = match input.include_closed {
+        Some(include_closed) => include_closed,
+        None => false,
+    };
+    let items = match state.store.list_bot_items(&input.id, include_closed).await {
+        Ok(items) => items,
+        Err(err) => return Err(map_core_error(err)),
+    };
+    serialize(BotItemsListResult { items })
+}
+
+/// `bots.items.show`: one item and its history.
+async fn show_item(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcError> {
+    let input: BotItemShowInput = match parse(params) {
+        Ok(input) => input,
+        Err(err) => return Err(err),
+    };
+    let item = match state.store.get_bot_item(&input.id).await {
+        Ok(item) => item,
+        Err(err) => return Err(map_core_error(err)),
+    };
+    let events = match state.store.list_bot_item_events(&item.id).await {
+        Ok(events) => events,
+        Err(err) => return Err(map_core_error(err)),
+    };
+    serialize(BotItemShowResult { item, events })
+}
+
+/// `bots.items.setStatus`: the owner moves an item, as the bot can with its own tools.
+async fn set_item_status(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcError> {
+    let input: BotItemSetStatusInput = match parse(params) {
+        Ok(input) => input,
+        Err(err) => return Err(err),
+    };
+    let patch = BotItemPatch {
+        status: Some(input.status),
+        ..BotItemPatch::default()
+    };
+    let item = match state
+        .store
+        .update_bot_item(&input.id, patch, None, "user")
+        .await
+    {
+        Ok(item) => item,
+        Err(err) => return Err(map_core_error(err)),
+    };
+    state.automation_hub.publish(HubEvent::BotsChanged);
+    serialize(BotItemMutationResult { item })
+}
+
+/// Reads a comment or answer body: trimmed, non-empty and length-limited.
+fn item_body(text: String, what: &str) -> Result<String, RpcError> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(invalid_params(format!("An item {what} cannot be empty.")));
+    }
+    if trimmed.chars().count() > MAX_ITEM_BODY_CHARS {
+        return Err(invalid_params(format!(
+            "An item {what} is at most {MAX_ITEM_BODY_CHARS} characters."
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// `bots.items.comment`: adds the owner's note to an item's history.
+async fn comment_item(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcError> {
+    let input: BotItemCommentInput = match parse(params) {
+        Ok(input) => input,
+        Err(err) => return Err(err),
+    };
+    let body = match item_body(input.body, "comment") {
+        Ok(body) => body,
+        Err(err) => return Err(err),
+    };
+    if let Err(err) = state
+        .store
+        .add_bot_item_event(&input.id, "user", "comment", Some(&body))
+        .await
+    {
+        return Err(map_core_error(err));
+    }
+    let item = match state.store.get_bot_item(&input.id).await {
+        Ok(item) => item,
+        Err(err) => return Err(map_core_error(err)),
+    };
+    state.automation_hub.publish(HubEvent::BotsChanged);
+    serialize(BotItemMutationResult { item })
+}
+
+/// `bots.items.answer`: records the owner's answer, clears the question and wakes the bot so it
+/// can continue. A run the bot's limits refuse still leaves the answer saved.
+async fn answer_item(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcError> {
+    let input: BotItemAnswerInput = match parse(params) {
+        Ok(input) => input,
+        Err(err) => return Err(err),
+    };
+    let answer = match item_body(input.answer, "answer") {
+        Ok(answer) => answer,
+        Err(err) => return Err(err),
+    };
+    let item = match state.store.get_bot_item(&input.id).await {
+        Ok(item) => item,
+        Err(err) => return Err(map_core_error(err)),
+    };
+    if item.status != BotItemStatus::NeedsYou {
+        return Err(invalid_params("That item is not waiting on an answer."));
+    }
+    let ask = match &item.question {
+        Some(question) => question.ask.clone(),
+        // The store keeps the two together, so a `needs_you` item always has its question.
+        None => {
+            return Err(internal_error(format!(
+                "item '{}' is needs_you without a question",
+                item.id
+            )));
+        }
+    };
+    if let Err(err) = state
+        .store
+        .add_bot_item_event(&item.id, "user", "answer", Some(&answer))
+        .await
+    {
+        return Err(map_core_error(err));
+    }
+    let patch = BotItemPatch {
+        status: Some(BotItemStatus::Working),
+        ..BotItemPatch::default()
+    };
+    let item = match state
+        .store
+        .update_bot_item(&item.id, patch, None, "user")
+        .await
+    {
+        Ok(item) => item,
+        Err(err) => return Err(map_core_error(err)),
+    };
+    state.automation_hub.publish(HubEvent::BotsChanged);
+
+    // The owner's answer is their own words, so it rides in the prompt unfenced.
+    let prompt = format!(
+        "The owner answered item #{} ({}).\nQuestion: {}\nAnswer: {}\nContinue that work.",
+        item.number, item.title, ask, answer
+    );
+    let request = crate::bot_runner::BotRunRequest {
+        bot_id: item.bot_id.clone(),
+        prompt,
+        runs_in: BotRunsIn::HomeChat,
+        results_to: BotResultsTo::Chat,
+        automation_id: None,
+        event: Some(crate::bot_preamble::BotEvent {
+            source: "user".to_string(),
+            kind: "item_answered".to_string(),
+            subject: Some(format!("item:{}", item.id)),
+            facts: Vec::new(),
+            untrusted: None,
+        }),
+    };
+    if let Err(message) = crate::bot_runner::start_bot_run(state, request).await {
+        // The answer is saved either way; a paused bot or a reached limit only stops the wake-up.
+        tracing::warn!(error = %message, item_id = %item.id, "could not wake a bot for an answered item");
+    }
+    serialize(BotItemMutationResult { item })
 }
 
 /// One saved task as the bot's schedule shape.
@@ -879,6 +1054,11 @@ pub(crate) async fn dispatch(
         "bots.schedules.runNow" => run_schedule_now(state, params).await,
         "bots.runs.list" => list_runs(state, params).await,
         "bots.runNow" => run_now(state, params).await,
+        "bots.items.list" => list_items(state, params).await,
+        "bots.items.show" => show_item(state, params).await,
+        "bots.items.setStatus" => set_item_status(state, params).await,
+        "bots.items.comment" => comment_item(state, params).await,
+        "bots.items.answer" => answer_item(state, params).await,
         "bots.eventTriggers.list" => list_event_triggers(state, params).await,
         "bots.eventTriggers.upsert" => upsert_event_trigger(state, params).await,
         "bots.eventTriggers.delete" => delete_event_trigger(state, params).await,

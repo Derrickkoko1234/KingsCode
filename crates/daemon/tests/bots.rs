@@ -1158,3 +1158,211 @@ async fn deleting_event_triggers_and_their_bot() {
         ),
     }
 }
+
+/// A bot's home chat id, as `bots.chats.list` reports it.
+async fn bot_home_thread_id(ws: &mut WsStream, bot_id: &str) -> String {
+    let chats = call_ok(ws, "bots.chats.list", json!({ "id": bot_id })).await;
+    some_or_panic(
+        chats
+            .get("homeThreadId")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        "bot home thread",
+    )
+}
+
+/// Polls `bots.runs.list` until the newest finished run appears, and returns its row.
+async fn wait_for_latest_run_end(ws: &mut WsStream, bot_id: &str) -> Value {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let listed = call_ok(ws, "bots.runs.list", json!({ "id": bot_id })).await;
+        let runs = some_or_panic(
+            listed.get("runs").and_then(Value::as_array),
+            "runs snapshot",
+        );
+        for run in runs {
+            let status = str_field(run, "status", "run");
+            if status != "running" && status != "queued" {
+                return run.clone();
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no bot run finished"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[tokio::test]
+async fn bot_items_via_tools_and_answer() {
+    let (_data_dir, handle) = start_daemon().await;
+    let mut ws = connect(&handle).await;
+    let bot_id = create_claude_bot(&mut ws).await;
+    let home_thread_id = bot_home_thread_id(&mut ws, &bot_id).await;
+
+    let app = build_router(handle.state().clone());
+    let state = handle.state();
+    let token = mcp_token(&handle, &home_thread_id).await;
+
+    // A question makes the item wait on the owner.
+    let (is_error, added) = mcp_call_tool(
+        &app,
+        state,
+        &token,
+        "bot_item_add",
+        json!({
+            "title": "Pick a release day",
+            "question": { "ask": "Which day?", "options": ["Mon", "Fri"], "recommended": "Fri" },
+        }),
+    )
+    .await;
+    assert!(!is_error, "{added}");
+    assert_eq!(added.get("number").and_then(Value::as_i64), Some(1));
+    assert_eq!(str_field(&added, "status", "added"), "needs_you");
+
+    // Listing shows it first, so the owner can open its item page.
+    let listed = call_ok(&mut ws, "bots.items.list", json!({ "id": bot_id })).await;
+    let items = some_or_panic(listed.get("items").and_then(Value::as_array), "items");
+    let first = some_or_panic(items.first(), "first item");
+    let item_id = str_field(first, "id", "item").to_string();
+    assert_eq!(first.get("number").and_then(Value::as_i64), Some(1));
+    assert_eq!(str_field(first, "status", "item"), "needs_you");
+    assert_eq!(
+        first.pointer("/question/ask").and_then(Value::as_str),
+        Some("Which day?")
+    );
+
+    // The needs-you notification asks for attention and offers both actions.
+    let notifications = ok_or_panic(state.store.list_notifications(10).await, "notifications");
+    let notification = some_or_panic(
+        notifications
+            .iter()
+            .find(|notification| notification.title == "PR Reviewer needs you"),
+        "needs-you notification",
+    );
+    assert_eq!(notification.level, NotificationLevel::Attention);
+    assert_eq!(notification.body.as_deref(), Some("Which day?"));
+    assert_eq!(
+        notification.actions,
+        vec![
+            NotificationAction::OpenItem {
+                bot_id: bot_id.clone(),
+                item_id: item_id.clone(),
+            },
+            NotificationAction::OpenThread {
+                thread_id: home_thread_id.clone(),
+            },
+        ]
+    );
+
+    // Answering records the answer, clears the question and moves the item back to work.
+    let answered = call_ok(
+        &mut ws,
+        "bots.items.answer",
+        json!({ "id": item_id, "answer": "Fri" }),
+    )
+    .await;
+    let item = some_or_panic(answered.get("item"), "answered item");
+    assert_eq!(str_field(item, "status", "answered"), "working");
+    assert!(item.get("question").is_none_or(Value::is_null), "{item}");
+
+    let shown = call_ok(&mut ws, "bots.items.show", json!({ "id": item_id })).await;
+    let events = some_or_panic(shown.get("events").and_then(Value::as_array), "events");
+    let answer_event = some_or_panic(
+        events
+            .iter()
+            .find(|event| str_field(event, "kind", "event") == "answer"),
+        "answer event",
+    );
+    assert_eq!(str_field(answer_event, "actor", "event"), "user");
+    assert_eq!(
+        answer_event.get("body").and_then(Value::as_str),
+        Some("Fri")
+    );
+
+    // The answer wakes the bot, whose chat now carries the prompt it was given.
+    let run = wait_for_latest_run_end(&mut ws, &bot_id).await;
+    assert_eq!(str_field(&run, "status", "run"), "done");
+    let run_thread_id = str_field(&run, "threadId", "run").to_string();
+    let reply = match state
+        .store
+        .latest_assistant_message_text(&run_thread_id)
+        .await
+    {
+        Ok(Some(reply)) => reply,
+        Ok(None) => panic!("the run has no assistant reply"),
+        Err(err) => panic!("could not read the run's reply: {err}"),
+    };
+    assert!(reply.contains("Answer: Fri"), "{reply}");
+}
+
+#[tokio::test]
+async fn bot_item_update_done_and_comment_hides_it() {
+    let (_data_dir, handle) = start_daemon().await;
+    let mut ws = connect(&handle).await;
+    let bot_id = create_claude_bot(&mut ws).await;
+    let home_thread_id = bot_home_thread_id(&mut ws, &bot_id).await;
+
+    let app = build_router(handle.state().clone());
+    let state = handle.state();
+    let token = mcp_token(&handle, &home_thread_id).await;
+
+    let (is_error, added) = mcp_call_tool(
+        &app,
+        state,
+        &token,
+        "bot_item_add",
+        json!({ "title": "Ship the release", "done_means": "The release is tagged" }),
+    )
+    .await;
+    assert!(!is_error, "{added}");
+    assert_eq!(str_field(&added, "status", "added"), "planned");
+
+    let (is_error, updated) = mcp_call_tool(
+        &app,
+        state,
+        &token,
+        "bot_item_update",
+        json!({ "number": 1, "status": "done", "comment": "Tagged v1.2.0." }),
+    )
+    .await;
+    assert!(!is_error, "{updated}");
+    assert_eq!(str_field(&updated, "status", "updated"), "done");
+
+    // Closed items leave the default list and return only when asked for.
+    let open = call_ok(&mut ws, "bots.items.list", json!({ "id": bot_id })).await;
+    assert_eq!(
+        open.get("items").and_then(Value::as_array).map(Vec::len),
+        Some(0)
+    );
+    let all = call_ok(
+        &mut ws,
+        "bots.items.list",
+        json!({ "id": bot_id, "includeClosed": true }),
+    )
+    .await;
+    let items = some_or_panic(all.get("items").and_then(Value::as_array), "items");
+    assert_eq!(items.len(), 1);
+    let closed = some_or_panic(items.first(), "closed item");
+    assert_eq!(str_field(closed, "status", "item"), "done");
+}
+
+#[tokio::test]
+async fn bot_item_tools_are_refused_outside_bot_chats() {
+    let (data_dir, handle) = start_daemon().await;
+    let thread_id = add_normal_thread(&handle, data_dir.path()).await;
+
+    let app = build_router(handle.state().clone());
+    let state = handle.state();
+    let token = mcp_token(&handle, &thread_id).await;
+
+    let (is_error, text) =
+        mcp_call_tool(&app, state, &token, "bot_item_add", json!({ "title": "x" })).await;
+    assert!(is_error);
+    assert!(
+        text.as_str()
+            .is_some_and(|text| text.contains("only works in a bot's chat")),
+        "{text}"
+    );
+}

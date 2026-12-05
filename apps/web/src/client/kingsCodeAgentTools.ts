@@ -93,7 +93,9 @@ export function readSecretCard(requestedSchema: unknown): SecretCard | null {
   return {
     label,
     reason: typeof card.reason === "string" ? card.reason : "",
-    delivery: "file",
+    // Cards an agent asked for itself hand the value to that agent; KingsCode's own
+    // `request_secret` saves it to a file.
+    delivery: card.delivery === "agent" ? "agent" : "file",
     ...(url === undefined ? {} : { url }),
     ...(placeholder === undefined ? {} : { placeholder }),
     ...(fields.length === 0 ? {} : { fields }),

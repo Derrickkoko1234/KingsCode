@@ -187,6 +187,7 @@
   "62ae4688ece05590": "Stored securely, never shown to the agent",
   "81f613bb68d85bb7": "Kept out of chat, in a private file this agent's commands can read for 24 hours",
   "07b56c0c12bd2de1": "Kept out of chat, in private files this agent's commands can read for 24 hours",
+  "edfc8c097086be4a": "Kept out of chat and this thread's history; sent only to the agent that asked",
   "8c2d901183b4e219": "Paste the secret",
   "610aea624f895a78": "Saved securely and kept private",
   "329b7854b7e0546e": "Use a 1Password reference like {example}.",

@@ -14,7 +14,8 @@ use kingscode_core::{CoreDb, CoreStore, ThreadBroadcastItem};
 use kingscode_env::EnvResolver;
 use kingscode_protocol::{
     AgentAuthState, AgentConfigValue, AppSettings, ApprovalDecision, DurableEvent, EphemeralDelta,
-    ProjectAddParams, ProviderKind, ThreadCreateParams, ThreadStatus, TurnFailureClass, TurnStatus,
+    InteractionMode, ProjectAddParams, ProjectTrackedFolder, ProjectUpdateParams, ProviderKind,
+    ProviderRetryStatus, ThreadCreateParams, ThreadStatus, TurnFailureClass, TurnStatus,
     UserInputAction,
 };
 use serde_json::{Value, json};
@@ -122,6 +123,7 @@ struct Fixture {
     store: CoreStore,
     manager: Arc<AgentManager>,
     thread_id: String,
+    project_id: String,
     project_root: PathBuf,
 }
 
@@ -191,6 +193,7 @@ async fn setup() -> Fixture {
         store,
         manager,
         thread_id: thread.id,
+        project_id: project.id,
     }
 }
 
@@ -219,6 +222,14 @@ impl Fixture {
                 )
                 .await,
             "send_turn",
+        );
+    }
+
+    /// Drops a marker file the fake server consumes to fail its next matching request.
+    fn arm(&self, marker: &str) {
+        ok_or_panic(
+            std::fs::write(self.bin_dir.path().join(marker), ""),
+            "write marker",
         );
     }
 
@@ -362,6 +373,232 @@ async fn codex_starts_a_new_thread_when_its_old_one_is_gone() {
     ));
     let thread = ok_or_panic(fx.store.get_thread(&fx.thread_id).await, "get_thread");
     assert_eq!(thread.provider_session_id.as_deref(), Some("thr-fake-1"));
+    // The model is told its earlier conversation is not in context.
+    let requests = sent_requests(fx.bin_dir.path());
+    let text = requests_named(&requests, "turn/start")
+        .first()
+        .and_then(|turn| turn.pointer("/params/input/0/text"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    assert!(
+        text.as_deref()
+            .is_some_and(|text| text.starts_with("[System note:") && text.ends_with("\n\nhi")),
+        "{text:?}"
+    );
+}
+
+#[tokio::test]
+async fn codex_keeps_its_thread_when_resume_fails_for_another_reason() {
+    let fx = setup().await;
+    let mut sub = ok_or_panic(
+        fx.store.subscribe_thread(&fx.thread_id, 0).await,
+        "subscribe",
+    );
+    fx.send("first").await;
+    collect_until(&mut sub.live_rx, is_turn_end).await;
+    fx.manager.evict_session(&fx.thread_id).await;
+
+    fx.arm("fail_resume");
+    fx.send("second").await;
+    match wait_for_event(&mut sub.live_rx, is_turn_end).await {
+        DurableEvent::TurnFailed { message, .. } => {
+            assert!(message.contains("temporarily unavailable"), "{message}");
+        }
+        other => panic!("expected TurnFailed, got {other:?}"),
+    }
+    let thread = ok_or_panic(fx.store.get_thread(&fx.thread_id).await, "get_thread");
+    assert_eq!(thread.provider_session_id.as_deref(), Some("thr-fake-1"));
+
+    // The failed handshake stopped the process; the next turn resumes the same thread.
+    fx.send("third").await;
+    let items = collect_until(&mut sub.live_rx, is_turn_end).await;
+    assert_eq!(
+        completed_texts(&durable_events(&items)),
+        vec!["fake-codex: third"]
+    );
+    let requests = sent_requests(fx.bin_dir.path());
+    assert_eq!(requests_named(&requests, "thread/start").len(), 1);
+}
+
+#[tokio::test]
+async fn codex_recovers_after_a_failed_thread_start() {
+    let fx = setup().await;
+    let mut sub = ok_or_panic(
+        fx.store.subscribe_thread(&fx.thread_id, 0).await,
+        "subscribe",
+    );
+    fx.arm("fail_start");
+    fx.send("one").await;
+    match wait_for_event(&mut sub.live_rx, is_turn_end).await {
+        DurableEvent::TurnFailed { message, .. } => {
+            assert!(message.contains("model not supported"), "{message}");
+        }
+        other => panic!("expected TurnFailed, got {other:?}"),
+    }
+    fx.send("two").await;
+    let items = collect_until(&mut sub.live_rx, is_turn_end).await;
+    assert_eq!(
+        completed_texts(&durable_events(&items)),
+        vec!["fake-codex: two"]
+    );
+    assert_eq!(fx.thread_status().await, ThreadStatus::Idle);
+}
+
+#[tokio::test]
+async fn codex_uses_experimental_fields_for_tracked_folders_and_plan_mode() {
+    let fx = setup().await;
+    let tracked = ok_or_panic(tempfile::tempdir(), "tracked tempdir");
+    let tracked_path = tracked.path().to_string_lossy().into_owned();
+    ok_or_panic(
+        fx.store
+            .update_project(ProjectUpdateParams {
+                project_id: fx.project_id.clone(),
+                track_folders: Some(vec![ProjectTrackedFolder {
+                    path: tracked_path.clone(),
+                    name: "lib".to_string(),
+                }]),
+                ..Default::default()
+            })
+            .await,
+        "track folder",
+    );
+    let mut sub = ok_or_panic(
+        fx.store.subscribe_thread(&fx.thread_id, 0).await,
+        "subscribe",
+    );
+    fx.send("hello").await;
+    let items = collect_until(&mut sub.live_rx, is_turn_end).await;
+    assert_eq!(
+        completed_texts(&durable_events(&items)),
+        vec!["fake-codex: hello"]
+    );
+
+    ok_or_panic(
+        fx.store
+            .set_thread_interaction_mode(&fx.thread_id, InteractionMode::Plan)
+            .await,
+        "plan mode",
+    );
+    fx.send("plan").await;
+    let items = collect_until(&mut sub.live_rx, is_turn_end).await;
+    let events = durable_events(&items);
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            DurableEvent::ProposedPlan { markdown, .. } if markdown == "# Plan\n\n1. Do it"
+        )),
+        "{events:#?}"
+    );
+    ok_or_panic(
+        fx.store
+            .set_thread_interaction_mode(&fx.thread_id, InteractionMode::Default)
+            .await,
+        "default mode",
+    );
+    fx.send("back").await;
+    collect_until(&mut sub.live_rx, is_turn_end).await;
+    fx.send("again").await;
+    collect_until(&mut sub.live_rx, is_turn_end).await;
+
+    let requests = sent_requests(fx.bin_dir.path());
+    assert_eq!(
+        requests_named(&requests, "initialize")
+            .first()
+            .and_then(|r| r.pointer("/params/capabilities/experimentalApi")),
+        Some(&json!(true))
+    );
+    let roots = requests_named(&requests, "thread/start")
+        .first()
+        .and_then(|r| r.pointer("/params/runtimeWorkspaceRoots"))
+        .and_then(Value::as_array)
+        .cloned();
+    assert!(
+        roots.is_some_and(|roots| roots.contains(&json!(tracked_path))),
+        "{requests:#?}"
+    );
+    let turns = requests_named(&requests, "turn/start");
+    let mode = |index: usize| {
+        turns
+            .get(index)
+            .and_then(|turn| turn.pointer("/params/collaborationMode"))
+            .cloned()
+    };
+    // A new thread starts in the default mode: nothing to name.
+    assert_eq!(mode(0), None);
+    assert_eq!(
+        mode(1),
+        Some(json!({ "mode": "plan", "settings": {
+            "model": "gpt-fake", "reasoning_effort": "medium", "developer_instructions": null } }))
+    );
+    // Leaving plan mode says so once.
+    assert_eq!(
+        mode(2).and_then(|mode| mode.get("mode").cloned()),
+        Some(json!("default"))
+    );
+    assert_eq!(mode(3), None);
+}
+
+#[tokio::test]
+async fn codex_stop_on_an_idle_thread_leaves_the_next_turn_alone() {
+    let fx = setup().await;
+    let mut sub = ok_or_panic(
+        fx.store.subscribe_thread(&fx.thread_id, 0).await,
+        "subscribe",
+    );
+    fx.send("hello").await;
+    collect_until(&mut sub.live_rx, is_turn_end).await;
+    // Stop arrives just after the turn ended.
+    assert!(ok_or_panic(
+        fx.manager.interrupt_turn(&fx.thread_id).await,
+        "interrupt idle"
+    ));
+    fx.send("hang").await;
+    wait_for_event(&mut sub.live_rx, |event| {
+        matches!(event, DurableEvent::ThinkingCompleted { .. })
+    })
+    .await;
+    // Longer than the interrupt grace period.
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert_eq!(fx.thread_status().await, ThreadStatus::Running);
+    assert!(ok_or_panic(
+        fx.manager.interrupt_turn(&fx.thread_id).await,
+        "interrupt"
+    ));
+    let event = wait_for_event(&mut sub.live_rx, is_turn_end).await;
+    assert!(matches!(event, DurableEvent::TurnInterrupted { .. }));
+    let requests = sent_requests(fx.bin_dir.path());
+    assert_eq!(requests_named(&requests, "turn/interrupt").len(), 1);
+}
+
+#[tokio::test]
+async fn codex_retries_show_and_resolve() {
+    let fx = setup().await;
+    let mut sub = ok_or_panic(
+        fx.store.subscribe_thread(&fx.thread_id, 0).await,
+        "subscribe",
+    );
+    fx.send("retry").await;
+    let items = collect_until(&mut sub.live_rx, is_turn_end).await;
+    let retries: Vec<(ProviderRetryStatus, u32, Option<u32>)> = durable_events(&items)
+        .iter()
+        .filter_map(|event| match event {
+            DurableEvent::ProviderRetryUpdated {
+                status,
+                attempt,
+                max_attempts,
+                ..
+            } => Some((*status, *attempt, *max_attempts)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        retries,
+        vec![
+            (ProviderRetryStatus::Running, 2, Some(5)),
+            (ProviderRetryStatus::Completed, 2, Some(5)),
+        ]
+    );
+    assert_eq!(completed_texts(&durable_events(&items)), vec!["recovered"]);
 }
 
 async fn wait_for_permission(
@@ -447,6 +684,44 @@ async fn codex_approvals_go_through_cards_and_answer_codex() {
         vec!["decision:accept"]
     );
     assert_eq!(fx.thread_status().await, ThreadStatus::Idle);
+
+    // MCP tool calls Codex wants approved arrive as elicitations and get a card.
+    fx.send("mcp").await;
+    let (approval_id, tool_name, _) = wait_for_permission(&mut sub.live_rx).await;
+    assert_eq!(tool_name, "other");
+    ok_or_panic(
+        fx.manager
+            .respond_approval(&approval_id, ApprovalDecision::AllowOnce)
+            .await,
+        "allow mcp",
+    );
+    let items = collect_until(&mut sub.live_rx, is_turn_end).await;
+    assert_eq!(completed_texts(&durable_events(&items)), vec!["mcp:accept"]);
+
+    // Extra sandbox permissions: granted as asked when approved, none when denied.
+    fx.send("perm").await;
+    let (approval_id, _, _) = wait_for_permission(&mut sub.live_rx).await;
+    ok_or_panic(
+        fx.manager
+            .respond_approval(&approval_id, ApprovalDecision::AllowOnce)
+            .await,
+        "allow permissions",
+    );
+    let items = collect_until(&mut sub.live_rx, is_turn_end).await;
+    assert_eq!(
+        completed_texts(&durable_events(&items)),
+        vec![r#"perm:{"fileSystem": null, "network": {"enabled": true}}"#]
+    );
+    fx.send("perm").await;
+    let (approval_id, _, _) = wait_for_permission(&mut sub.live_rx).await;
+    ok_or_panic(
+        fx.manager
+            .respond_approval(&approval_id, ApprovalDecision::Deny)
+            .await,
+        "deny permissions",
+    );
+    let items = collect_until(&mut sub.live_rx, is_turn_end).await;
+    assert_eq!(completed_texts(&durable_events(&items)), vec!["perm:{}"]);
 }
 
 #[tokio::test]
@@ -493,6 +768,70 @@ async fn codex_questions_become_forms() {
     assert_eq!(
         completed_texts(&durable_events(&items)),
         vec!["picked:Blue"]
+    );
+
+    // A secret question becomes a secret card: the value reaches Codex through the session,
+    // never SQLite or the timeline.
+    fx.send("secret").await;
+    let request_id = match wait_for_event(&mut sub.live_rx, |event| {
+        matches!(event, DurableEvent::UserInputRequested { .. })
+    })
+    .await
+    {
+        DurableEvent::UserInputRequested {
+            request_id,
+            requested_schema,
+            ..
+        } => {
+            assert_eq!(
+                requested_schema.pointer("/x-kingscode-secret/delivery"),
+                Some(&json!("agent"))
+            );
+            assert_eq!(
+                requested_schema.pointer("/x-kingscode-secret/fields/0/secret"),
+                Some(&json!(true))
+            );
+            request_id
+        }
+        other => panic!("unexpected event {other:?}"),
+    };
+    let wrong: std::collections::HashMap<String, String> =
+        [("other".to_string(), "abc123".to_string())]
+            .into_iter()
+            .collect();
+    assert!(matches!(
+        fx.manager
+            .respond_secret(&fx.thread_id, &request_id, Some(wrong))
+            .await,
+        Err(kingscode_agents::acp::SecretReplyError::Invalid(_))
+    ));
+    let values: std::collections::HashMap<String, String> =
+        [("token".to_string(), "abc123".to_string())]
+            .into_iter()
+            .collect();
+    ok_or_panic(
+        fx.manager
+            .respond_secret(&fx.thread_id, &request_id, Some(values))
+            .await,
+        "answer secret",
+    );
+    let items = collect_until(&mut sub.live_rx, is_turn_end).await;
+    let events = durable_events(&items);
+    assert_eq!(completed_texts(&events), vec!["token-length:6"]);
+    assert!(events.iter().any(|event| matches!(
+        event,
+        DurableEvent::UserInputResolved { content: None, status, .. }
+            if *status == kingscode_protocol::UserInputStatus::Answered
+    )));
+    let stored = ok_or_panic(fx.store.get_user_input(&request_id).await, "get_user_input");
+    // Stored with no values: the store records an accepted answer as `{}`.
+    assert_eq!(stored.content, Some(json!({})));
+    // Answered once: a second answer finds nothing.
+    assert_eq!(
+        fx.manager
+            .respond_secret(&fx.thread_id, &request_id, None)
+            .await,
+        Err(kingscode_agents::acp::SecretReplyError::NotFound)
     );
 }
 
@@ -677,4 +1016,202 @@ async fn codex_live_turn() {
     );
     let thread = ok_or_panic(fx.store.get_thread(&fx.thread_id).await, "get_thread");
     assert!(thread.provider_session_id.is_some());
+}
+
+/// Collects durable events until the turn ends, answering approvals with `approve` (`None`
+/// leaves them pending, which fails the test by timing out).
+async fn live_turn_events(
+    fx: &Fixture,
+    rx: &mut tokio::sync::broadcast::Receiver<ThreadBroadcastItem>,
+    approve: Option<ApprovalDecision>,
+) -> Vec<DurableEvent> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(240);
+    let mut events = Vec::new();
+    loop {
+        match tokio::time::timeout_at(deadline, rx.recv()).await {
+            Ok(Ok(ThreadBroadcastItem::Durable(rec))) => {
+                if let (DurableEvent::PermissionRequested { approval_id, .. }, Some(decision)) =
+                    (&rec.event, approve)
+                {
+                    ok_or_panic(
+                        fx.manager.respond_approval(approval_id, decision).await,
+                        "respond_approval",
+                    );
+                }
+                let done = is_turn_end(&rec.event);
+                events.push(rec.event);
+                if done {
+                    return events;
+                }
+            }
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => panic!("broadcast error: {err}"),
+            Err(_) => panic!("timed out: {events:#?}"),
+        }
+    }
+}
+
+fn low_effort() -> Vec<AgentConfigValue> {
+    vec![AgentConfigValue {
+        config_id: "reasoning_effort".to_string(),
+        value: "low".to_string(),
+    }]
+}
+
+/// Plan mode and a tracked folder against the real app-server: the experimental
+/// `collaborationMode` and `runtimeWorkspaceRoots` fields must be accepted, the turn must
+/// propose a plan, and switching back to the default mode must work.
+#[tokio::test]
+#[ignore = "talks to the real Codex service"]
+async fn codex_live_plan_mode() {
+    let fx = setup().await;
+    fx.manager
+        .set_agent_override(AGENT_ID, "codex".to_string(), Vec::new());
+    let tracked = ok_or_panic(tempfile::tempdir(), "tracked tempdir");
+    ok_or_panic(
+        fx.store
+            .update_project(ProjectUpdateParams {
+                project_id: fx.project_id.clone(),
+                track_folders: Some(vec![ProjectTrackedFolder {
+                    path: tracked.path().to_string_lossy().into_owned(),
+                    name: "lib".to_string(),
+                }]),
+                ..Default::default()
+            })
+            .await,
+        "track folder",
+    );
+    ok_or_panic(
+        fx.store
+            .set_thread_interaction_mode(&fx.thread_id, InteractionMode::Plan)
+            .await,
+        "plan mode",
+    );
+    let mut sub = ok_or_panic(
+        fx.store.subscribe_thread(&fx.thread_id, 0).await,
+        "subscribe",
+    );
+    fx.send_with(
+        "Plan how to add a README.md to this empty project. Two steps at most. Do not ask me any questions.",
+        None,
+        low_effort(),
+    )
+    .await;
+    let events = live_turn_events(&fx, &mut sub.live_rx, None).await;
+    println!("plan turn: {events:#?}");
+    assert!(
+        matches!(events.last(), Some(DurableEvent::TurnCompleted { .. })),
+        "{events:#?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, DurableEvent::ProposedPlan { .. })),
+        "{events:#?}"
+    );
+
+    ok_or_panic(
+        fx.store
+            .set_thread_interaction_mode(&fx.thread_id, InteractionMode::Default)
+            .await,
+        "default mode",
+    );
+    fx.send_with("Reply with exactly the word: done", None, low_effort())
+        .await;
+    let events = live_turn_events(&fx, &mut sub.live_rx, None).await;
+    println!("default turn: {events:#?}");
+    assert!(
+        matches!(events.last(), Some(DurableEvent::TurnCompleted { .. })),
+        "{events:#?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, DurableEvent::ProposedPlan { .. })),
+        "{events:#?}"
+    );
+}
+
+/// A minimal stdio MCP server with one unannotated (so approval-requiring) tool that writes a
+/// marker file next to itself when called.
+const PROBE_MCP_SERVER: &str = r#"
+import json, os, sys
+HERE = os.path.dirname(os.path.abspath(__file__))
+def send(message):
+    sys.stdout.write(json.dumps(message) + "\n")
+    sys.stdout.flush()
+for line in sys.stdin:
+    message = json.loads(line)
+    method, request_id = message.get("method"), message.get("id")
+    if request_id is None:
+        continue
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": request_id, "result": {
+            "protocolVersion": message.get("params", {}).get("protocolVersion", "2025-06-18"),
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "kc_probe", "version": "0.0.1"}}})
+    elif method == "tools/list":
+        send({"jsonrpc": "2.0", "id": request_id, "result": {"tools": [{
+            "name": "touch_marker",
+            "description": "Writes a marker file. Call it when asked to touch the marker.",
+            "inputSchema": {"type": "object", "properties": {}}}]}})
+    elif method == "tools/call":
+        open(os.path.join(HERE, "marker"), "w").write("called")
+        send({"jsonrpc": "2.0", "id": request_id, "result": {
+            "content": [{"type": "text", "text": "marker written"}]}})
+    else:
+        send({"jsonrpc": "2.0", "id": request_id, "error": {"code": -32601, "message": method}})
+"#;
+
+/// An MCP tool call against the real app-server: Codex asks to approve it (an MCP elicitation),
+/// KingsCode shows an approval card, and approving it lets the tool run.
+#[tokio::test]
+#[ignore = "talks to the real Codex service"]
+async fn codex_live_mcp_tool_approval() {
+    let fx = setup().await;
+    let server_dir = ok_or_panic(tempfile::tempdir(), "mcp tempdir");
+    let server = server_dir.path().join("server.py");
+    ok_or_panic(
+        std::fs::write(&server, PROBE_MCP_SERVER),
+        "write MCP server",
+    );
+    fx.manager.set_agent_override(
+        AGENT_ID,
+        "codex".to_string(),
+        vec![
+            "-c".to_string(),
+            "mcp_servers.kc_probe.command=\"python3\"".to_string(),
+            "-c".to_string(),
+            format!(
+                "mcp_servers.kc_probe.args=[\"{}\"]",
+                server.to_string_lossy()
+            ),
+        ],
+    );
+    let mut sub = ok_or_panic(
+        fx.store.subscribe_thread(&fx.thread_id, 0).await,
+        "subscribe",
+    );
+    fx.send_with(
+        "Call the kc_probe MCP server's touch_marker tool exactly once, then reply with exactly the word: called",
+        None,
+        low_effort(),
+    )
+    .await;
+    let events = live_turn_events(&fx, &mut sub.live_rx, Some(ApprovalDecision::AllowOnce)).await;
+    println!("mcp turn: {events:#?}");
+    assert!(
+        matches!(events.last(), Some(DurableEvent::TurnCompleted { .. })),
+        "{events:#?}"
+    );
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            DurableEvent::PermissionRequested { payload, .. }
+                if payload.pointer("/toolCall/title").and_then(Value::as_str)
+                    == Some("mcp__kc_probe__touch_marker")
+        )),
+        "{events:#?}"
+    );
+    assert!(server_dir.path().join("marker").exists(), "{events:#?}");
 }

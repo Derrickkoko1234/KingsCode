@@ -18,7 +18,8 @@ use kingscode_protocol::{
     AcpAgentConfig, AgentAccount, AgentAuthMethod, AgentAuthMethodKind, AgentAuthState,
     AgentConfigChoice, AgentConfigOption, AgentConfigValue, AgentProbe, ApprovalDecision,
     ApprovalStatus, AttachmentRef, DurableEvent, EphemeralDelta, InteractionMode, PlanEntry,
-    ThreadStatus, TurnFailureClass, TurnStatus, UserInputAction, UserInputStatus,
+    ProviderRetryStatus, ThreadStatus, TurnFailureClass, TurnStatus, UserInputAction,
+    UserInputStatus,
 };
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -27,8 +28,8 @@ use tracing::{debug, warn};
 use uuid::Uuid;
 
 use crate::acp::{
-    RunningProcess, SessionCommand, TurnEndedHook, TurnOutcome, format_prompt_with_attachments,
-    now_epoch_ms, spawn_acp_process,
+    RunningProcess, SecretReplyError, SessionCommand, TurnEndedHook, TurnOutcome,
+    format_prompt_with_attachments, now_epoch_ms, spawn_acp_process,
 };
 use crate::mcp_access::{MCP_SERVER_NAME, McpGrant, McpSessionProvider, lease_for_native};
 use crate::probe::wait_for_cancel;
@@ -70,10 +71,43 @@ pub fn app_server_args(extra_args: &[String]) -> Vec<String> {
     args
 }
 
-/// `initialize` params: who is connecting.
+/// `initialize` params: who is connecting. The driver uses experimental fields
+/// (`collaborationMode`, `runtimeWorkspaceRoots`) and the `request_user_input` questions, which
+/// the app-server rejects or withholds unless the client opts into the experimental API.
 fn initialize_params() -> Value {
     json!({
         "clientInfo": { "name": "kingscode", "title": "KingsCode", "version": env!("CARGO_PKG_VERSION") },
+        "capabilities": { "experimentalApi": true },
+    })
+}
+
+/// Whether a `thread/resume` error means the Codex thread cannot be resumed at all (its
+/// rollout is gone, or the stored id is not a Codex thread id), so starting a new thread is
+/// the only way on. Other errors fail the turn and leave the stored thread for the next one.
+fn is_unresumable_thread_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("no rollout found")
+        || lower.contains("invalid session id")
+        || lower.contains("thread not found")
+}
+
+/// Prepended to the first prompt of a thread that had to start over, so the model knows the
+/// conversation before it is not in its context.
+const FRESH_THREAD_NOTE: &str = "[System note: The previous Codex conversation for this thread \
+could not be resumed, so this is a new conversation. Earlier messages in this thread are not in \
+your context; ask the user if you need them.]";
+
+/// `(attempt, max_attempts)` from a Codex retry message such as `Reconnecting... 2/5`.
+fn retry_progress(message: &str) -> Option<(u32, Option<u32>)> {
+    message.split_whitespace().find_map(|word| {
+        let word = word.trim_matches(|c: char| !c.is_ascii_digit() && c != '/');
+        let Some((attempt, max)) = word.split_once('/') else {
+            return None;
+        };
+        match attempt.parse::<u32>() {
+            Ok(attempt) => Some((attempt, max.parse::<u32>().ok())),
+            Err(_) => None,
+        }
     })
 }
 
@@ -357,6 +391,149 @@ fn questions_schema(questions: &[Value]) -> Value {
     json!({ "type": "object", "properties": properties, "required": required })
 }
 
+/// Whether Codex marked a question's answer as secret.
+fn is_secret_question(question: &Value) -> bool {
+    question.get("isSecret").and_then(Value::as_bool) == Some(true)
+}
+
+/// Key in a user-input request's schema that marks it as a secret card. The web app shows it as
+/// private inputs and answers through `secret_request.respond`, so the values reach Codex
+/// without passing through SQLite or the event log.
+const SECRET_SCHEMA_MARKER: &str = "x-kingscode-secret";
+const MAX_SECRET_LABEL_CHARS: usize = 100;
+const MAX_SECRET_REASON_CHARS: usize = 1_000;
+const MAX_SECRET_PLACEHOLDER_CHARS: usize = 200;
+const MAX_SECRET_FIELD_NAME_CHARS: usize = 64;
+/// Longest value one card input accepts.
+const MAX_SECRET_CHARS: usize = 16_384;
+
+/// One input of a secret card and the Codex question it answers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SecretCardField {
+    name: String,
+    question_id: String,
+}
+
+fn truncate_chars(text: &str, max: usize) -> String {
+    text.chars().take(max).collect()
+}
+
+/// A secret card for questions some of which Codex marked secret: one input per question
+/// (masked when secret), and the mapping from inputs back to question ids. Every question goes
+/// on the card so no answer of the request is stored.
+fn secret_card(questions: &[Value]) -> (Value, Vec<SecretCardField>) {
+    let mut fields = Vec::new();
+    let mut card_fields = Vec::new();
+    for question in questions {
+        let Some(question_id) = string_field(question, "id") else {
+            continue;
+        };
+        // Field names are letters, digits, `_` and `-`, unique within the card.
+        let mut name: String = question_id
+            .chars()
+            .map(|ch| {
+                if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+                    ch
+                } else {
+                    '_'
+                }
+            })
+            .take(MAX_SECRET_FIELD_NAME_CHARS)
+            .collect();
+        if name.is_empty()
+            || fields
+                .iter()
+                .any(|field: &SecretCardField| field.name == name)
+        {
+            name = format!("q{}", fields.len() + 1);
+        }
+        let label =
+            match string_field(question, "header").or_else(|| string_field(question, "question")) {
+                Some(label) => label,
+                None => question_id.clone(),
+            };
+        let mut entry = serde_json::Map::new();
+        entry.insert("name".to_string(), json!(name));
+        entry.insert(
+            "label".to_string(),
+            json!(truncate_chars(&label, MAX_SECRET_LABEL_CHARS)),
+        );
+        let options: Vec<String> = match question.get("options").and_then(Value::as_array) {
+            Some(options) => options
+                .iter()
+                .filter_map(|option| string_field(option, "label"))
+                .collect(),
+            None => Vec::new(),
+        };
+        if !options.is_empty() {
+            entry.insert(
+                "placeholder".to_string(),
+                json!(truncate_chars(
+                    &options.join(" / "),
+                    MAX_SECRET_PLACEHOLDER_CHARS
+                )),
+            );
+        }
+        entry.insert("secret".to_string(), json!(is_secret_question(question)));
+        card_fields.push(Value::Object(entry));
+        fields.push(SecretCardField { name, question_id });
+    }
+    let texts: Vec<String> = questions
+        .iter()
+        .filter_map(|question| string_field(question, "question"))
+        .collect();
+    let label = match questions {
+        [only] => match string_field(only, "header") {
+            Some(header) => header,
+            None => "Codex needs a value".to_string(),
+        },
+        _ => "Codex needs some values".to_string(),
+    };
+    let reason = if texts.is_empty() {
+        "Codex asked for this to continue.".to_string()
+    } else {
+        texts.join("\n")
+    };
+    let card = json!({
+        "label": truncate_chars(&label, MAX_SECRET_LABEL_CHARS),
+        "reason": truncate_chars(&reason, MAX_SECRET_REASON_CHARS),
+        // The values go to the agent that asked, not to a file.
+        "delivery": "agent",
+        "fields": card_fields,
+    });
+    let mut schema = serde_json::Map::new();
+    schema.insert("type".to_string(), json!("object"));
+    schema.insert("properties".to_string(), json!({}));
+    schema.insert(SECRET_SCHEMA_MARKER.to_string(), card);
+    (Value::Object(schema), fields)
+}
+
+/// The `request_user_input` reply for a secret card's values, after checking they fill exactly
+/// the card's inputs.
+fn secret_answers(
+    fields: &[SecretCardField],
+    values: &HashMap<String, String>,
+) -> Result<Value, String> {
+    if values.len() != fields.len() || fields.iter().any(|field| !values.contains_key(&field.name))
+    {
+        return Err("The answer does not match the requested inputs".to_string());
+    }
+    let mut answers = serde_json::Map::new();
+    for field in fields {
+        let Some(value) = values.get(&field.name) else {
+            return Err("The answer does not match the requested inputs".to_string());
+        };
+        if value.trim().is_empty() {
+            return Err("A value is empty".to_string());
+        }
+        if value.chars().count() > MAX_SECRET_CHARS {
+            return Err("A value is too long".to_string());
+        }
+        answers.insert(field.question_id.clone(), json!({ "answers": [value] }));
+    }
+    Ok(json!({ "answers": answers }))
+}
+
 /// The `request_user_input` reply for the form's answers.
 fn questions_answers(question_ids: &[String], content: Option<&Value>) -> Value {
     let mut answers = serde_json::Map::new();
@@ -421,7 +598,10 @@ pub fn spawn_codex_session_actor(
             pending_inputs: HashMap::new(),
             interrupt_deadline: None,
             thread_model: None,
+            thread_effort: None,
             plan_mode_active: false,
+            mode_known: false,
+            fresh_thread_note: false,
             file_changes: HashMap::new(),
         };
         actor.run(cmd_rx).await;
@@ -435,7 +615,12 @@ enum Outgoing {
     ThreadOpen {
         resumed: bool,
     },
-    TurnStart,
+    TurnStart {
+        /// Plan mode the turn asked for with `collaborationMode`, if it set one.
+        plan_mode: Option<bool>,
+        /// The effort the turn asked for, which Codex keeps for later turns.
+        effort: Option<String>,
+    },
     TurnSteer {
         turn_id: String,
         user_message: Box<DurableEvent>,
@@ -477,6 +662,8 @@ struct TurnState {
     error: Option<(String, Option<Value>)>,
     context_used: Option<i64>,
     context_size: Option<i64>,
+    /// Codex is retrying the model request: `(attempt, max attempts, message)`.
+    retry: Option<(u32, Option<u32>, String)>,
 }
 
 impl TurnState {
@@ -501,6 +688,7 @@ impl TurnState {
             error: None,
             context_used: None,
             context_size: None,
+            retry: None,
         }
     }
 }
@@ -509,6 +697,49 @@ impl TurnState {
 enum ApprovalKind {
     Command,
     FileChange,
+    /// An MCP tool call Codex asks about through an MCP elicitation.
+    McpTool,
+    /// Extra sandbox permissions from Codex's `request_permissions` tool.
+    Permissions {
+        /// The profile asked for, granted back as is when approved.
+        requested: Value,
+    },
+}
+
+impl ApprovalKind {
+    /// The reply that approves (or declines) the request.
+    fn reply(&self, approved: bool) -> Value {
+        match self {
+            Self::Command | Self::FileChange => {
+                json!({ "decision": if approved { "accept" } else { "decline" } })
+            }
+            Self::McpTool => json!({ "action": if approved { "accept" } else { "decline" } }),
+            Self::Permissions { requested } => {
+                if approved {
+                    json!({ "permissions": requested, "scope": "turn" })
+                } else {
+                    json!({ "permissions": {}, "scope": "turn" })
+                }
+            }
+        }
+    }
+
+    /// The reply for a request dropped because its turn ended or was interrupted.
+    fn cancel_reply(&self) -> Value {
+        match self {
+            Self::Command | Self::FileChange => json!({ "decision": "cancel" }),
+            Self::McpTool => json!({ "action": "cancel" }),
+            Self::Permissions { .. } => json!({ "permissions": {}, "scope": "turn" }),
+        }
+    }
+}
+
+/// Whether an MCP elicitation is Codex asking to approve an MCP tool call.
+fn is_mcp_tool_approval(params: &Value) -> bool {
+    params
+        .pointer("/_meta/codex_approval_kind")
+        .and_then(Value::as_str)
+        == Some("mcp_tool_call")
 }
 
 struct PendingApprovalEntry {
@@ -521,6 +752,9 @@ struct PendingInputEntry {
     jsonrpc_id: Value,
     turn_id: Option<String>,
     question_ids: Vec<String>,
+    /// The card's inputs when the request is a secret card, answered through
+    /// [`SessionCommand::RespondSecret`] so its values are never stored.
+    secret_card: Option<Vec<SecretCardField>>,
 }
 
 /// How a turn ended, from Codex's `turn/completed` or a local failure.
@@ -556,8 +790,16 @@ struct CodexActor {
     interrupt_deadline: Option<Instant>,
     /// The model the thread runs, from `thread/start|resume`; plan mode names it.
     thread_model: Option<String>,
+    /// The effort the thread runs at, from `thread/start|resume` or the last turn that set one.
+    /// A collaboration mode replaces the thread's effort, so it carries this one along.
+    thread_effort: Option<String>,
     /// Plan mode was switched on with `collaborationMode` and is still in effect.
     plan_mode_active: bool,
+    /// Whether the thread's collaboration mode is known: a new thread starts in the default
+    /// mode, but a resumed one may still be in plan mode from an earlier process.
+    mode_known: bool,
+    /// The thread had to start over, so its next prompt says so.
+    fresh_thread_note: bool,
     /// Changes of `fileChange` items seen so far, by item id, for their approval requests.
     file_changes: HashMap<String, Value>,
 }
@@ -771,6 +1013,38 @@ impl CodexActor {
 
     // ----- turn lifecycle ---------------------------------------------------------------
 
+    async fn emit_retry(
+        &self,
+        turn: &TurnState,
+        status: ProviderRetryStatus,
+        message: String,
+        attempt: u32,
+        max_attempts: Option<u32>,
+    ) {
+        self.append_event(
+            Some(&turn.turn_id),
+            DurableEvent::ProviderRetryUpdated {
+                thread_id: self.config.thread_id.clone(),
+                turn_id: turn.turn_id.clone(),
+                status,
+                message,
+                attempt,
+                max_attempts,
+                retry_delay_ms: None,
+                updated_at_ms: now_epoch_ms(),
+            },
+        )
+        .await;
+    }
+
+    /// Closes the turn's retry item, if Codex was retrying.
+    async fn resolve_retry(&self, turn: &mut TurnState, status: ProviderRetryStatus) {
+        if let Some((attempt, max_attempts, message)) = turn.retry.take() {
+            self.emit_retry(turn, status, message, attempt, max_attempts)
+                .await;
+        }
+    }
+
     async fn end_turn(&mut self, end: TurnEnd) {
         self.pending_prompt = None;
         self.interrupt_deadline = None;
@@ -778,6 +1052,12 @@ impl CodexActor {
         let Some(mut turn) = self.turn.take() else {
             return;
         };
+        let retry_status = match end {
+            TurnEnd::Completed => ProviderRetryStatus::Completed,
+            TurnEnd::Interrupted(_) => ProviderRetryStatus::Interrupted,
+            TurnEnd::Failed { .. } => ProviderRetryStatus::Failed,
+        };
+        self.resolve_retry(&mut turn, retry_status).await;
         self.flush_buffers(&mut turn).await;
         record_post_checkpoint(
             &self.store,
@@ -912,6 +1192,8 @@ impl CodexActor {
         pre_commit_sha: Option<String>,
         prompt: PendingPrompt,
     ) {
+        // A Stop that arrived with no turn running must not cut this one short.
+        self.interrupt_deadline = None;
         self.increment_active_turns();
         self.turn = Some(TurnState::new(
             turn_id,
@@ -926,6 +1208,13 @@ impl CodexActor {
         if self.thread_ready {
             self.send_pending_prompt().await;
         }
+    }
+
+    /// Fails the turn when the app-server could not be started or its thread opened, and stops
+    /// the process: one left without an open thread would leave every later turn waiting.
+    async fn fail_handshake(&mut self, message: String) {
+        self.fail_turn(message).await;
+        self.stop_process(false).await;
     }
 
     async fn spawn_process(&mut self) {
@@ -947,7 +1236,7 @@ impl CodexActor {
                     .send_request("initialize", initialize_params(), Outgoing::Initialize)
                     .await
                 {
-                    self.fail_turn(err).await;
+                    self.fail_handshake(err).await;
                 }
             }
             Err(err) => self.fail_turn(err).await,
@@ -1010,13 +1299,13 @@ impl CodexActor {
             .send_request(method, params, Outgoing::ThreadOpen { resumed })
             .await
         {
-            self.fail_turn(err).await;
+            self.fail_handshake(err).await;
         }
     }
 
-    async fn on_thread_opened(&mut self, result: &Value) {
+    async fn on_thread_opened(&mut self, result: &Value, resumed: bool) {
         let Some(thread_id) = result.pointer("/thread/id").and_then(Value::as_str) else {
-            self.fail_turn("Codex did not open a thread".to_string())
+            self.fail_handshake("Codex did not open a thread".to_string())
                 .await;
             return;
         };
@@ -1031,7 +1320,10 @@ impl CodexActor {
             }
         }
         self.thread_model = string_field(result, "model");
+        self.thread_effort = string_field(result, "reasoningEffort");
         self.plan_mode_active = false;
+        // A resumed thread keeps whatever mode its last turn set, so the next turn names one.
+        self.mode_known = !resumed;
         self.thread_ready = true;
         self.send_pending_prompt().await;
     }
@@ -1041,14 +1333,20 @@ impl CodexActor {
             return;
         };
         let Some(thread_id) = self.codex_thread_id.clone() else {
-            self.fail_turn("Codex thread is not open".to_string()).await;
+            self.fail_handshake("Codex thread is not open".to_string())
+                .await;
             return;
         };
         let model = requested_model(prompt.model.as_deref());
         let effort = requested_effort(&prompt.config_values);
+        let text = if std::mem::take(&mut self.fresh_thread_note) {
+            format!("{FRESH_THREAD_NOTE}\n\n{}", prompt.text)
+        } else {
+            prompt.text
+        };
         let mut params = json!({
             "threadId": thread_id,
-            "input": turn_input(&prompt.text, &prompt.attachments),
+            "input": turn_input(&text, &prompt.attachments),
         });
         if let Some(ref model) = model {
             set_field(&mut params, "model", json!(model));
@@ -1057,8 +1355,9 @@ impl CodexActor {
             set_field(&mut params, "effort", json!(effort));
         }
         let wants_plan = prompt.interaction_mode == InteractionMode::Plan;
-        if wants_plan || self.plan_mode_active {
-            // Collaboration modes carry their own model and effort, so name them.
+        let mut plan_mode = None;
+        if wants_plan || self.plan_mode_active || !self.mode_known {
+            // A collaboration mode replaces the turn's model and effort, so it names both.
             let mode_model = match model.clone().or_else(|| self.thread_model.clone()) {
                 Some(model) => model,
                 None => String::new(),
@@ -1071,19 +1370,23 @@ impl CodexActor {
                         "mode": if wants_plan { "plan" } else { "default" },
                         "settings": {
                             "model": mode_model,
-                            "reasoning_effort": effort,
+                            "reasoning_effort": effort.clone().or_else(|| self.thread_effort.clone()),
                             "developer_instructions": Value::Null,
                         },
                     }),
                 );
-                self.plan_mode_active = wants_plan;
+                plan_mode = Some(wants_plan);
             }
         }
         if let Some(model) = model {
             self.thread_model = Some(model);
         }
         if let Err(err) = self
-            .send_request("turn/start", params, Outgoing::TurnStart)
+            .send_request(
+                "turn/start",
+                params,
+                Outgoing::TurnStart { plan_mode, effort },
+            )
             .await
         {
             self.fail_turn(err).await;
@@ -1091,6 +1394,10 @@ impl CodexActor {
     }
 
     async fn request_interrupt(&mut self) {
+        // Nothing is running: a deadline set now would cut the next turn short.
+        if self.turn.is_none() {
+            return;
+        }
         let ids = match (&self.codex_thread_id, &self.turn) {
             (Some(thread_id), Some(turn)) => turn
                 .codex_turn_id
@@ -1133,7 +1440,7 @@ impl CodexActor {
         let approvals: Vec<(String, PendingApprovalEntry)> =
             self.pending_approvals.drain().collect();
         for (approval_id, entry) in approvals {
-            self.reply(entry.jsonrpc_id, json!({ "decision": "cancel" }))
+            self.reply(entry.jsonrpc_id, entry.kind.cancel_reply())
                 .await;
             let _ = self.store.cancel_pending_approval(&approval_id).await;
             self.append_event(
@@ -1166,7 +1473,8 @@ impl CodexActor {
         }
     }
 
-    /// Handles a command or file-change approval request through the approval rules, then a card.
+    /// Handles an approval Codex asks for (a command, file changes, an MCP tool call or extra
+    /// sandbox permissions) through the approval rules, then a card.
     async fn request_approval(&mut self, jsonrpc_id: Value, kind: ApprovalKind, params: &Value) {
         let item_id = match str_field(params, "itemId") {
             Some(id) => id.to_string(),
@@ -1180,9 +1488,11 @@ impl CodexActor {
                     Some(command) => command,
                     None => String::new(),
                 };
-                let summary = match reason.clone() {
-                    Some(reason) => format!("{command}\n{reason}"),
-                    None => command.clone(),
+                let summary = match (command.is_empty(), reason.clone()) {
+                    (true, Some(reason)) => reason,
+                    (true, None) => "Run a command".to_string(),
+                    (false, Some(reason)) => format!("{command}\n{reason}"),
+                    (false, None) => command.clone(),
                 };
                 (
                     "execute",
@@ -1224,6 +1534,51 @@ impl CodexActor {
                     }),
                 )
             }
+            ApprovalKind::McpTool => {
+                let server = match string_field(params, "serverName") {
+                    Some(server) => server,
+                    None => "mcp".to_string(),
+                };
+                let tool = match params.pointer("/_meta/tool_name").and_then(Value::as_str) {
+                    Some(tool) => tool.to_string(),
+                    None => "tool".to_string(),
+                };
+                let title = format!("mcp__{server}__{tool}");
+                let summary = match string_field(params, "message") {
+                    Some(message) => message,
+                    None => format!("Run {title}"),
+                };
+                let arguments = match params.pointer("/_meta/tool_params") {
+                    Some(arguments) => arguments.clone(),
+                    None => Value::Null,
+                };
+                (
+                    "other",
+                    summary,
+                    json!({
+                        "toolCall": { "kind": "other", "title": title, "rawInput": arguments },
+                        "codex": params,
+                    }),
+                )
+            }
+            ApprovalKind::Permissions { .. } => {
+                let summary = match reason.clone() {
+                    Some(reason) => format!("Grant extra sandbox permissions\n{reason}"),
+                    None => "Grant extra sandbox permissions".to_string(),
+                };
+                (
+                    "other",
+                    summary,
+                    json!({
+                        "toolCall": {
+                            "kind": "other",
+                            "title": "Grant extra sandbox permissions",
+                            "rawInput": params.get("permissions"),
+                        },
+                        "codex": params,
+                    }),
+                )
+            }
         };
         let turn_id = self.turn.as_ref().map(|turn| turn.turn_id.clone());
         if let Some(mut turn) = self.turn.take() {
@@ -1257,8 +1612,7 @@ impl CodexActor {
             Ok(approval) => approval,
             Err(err) => {
                 warn!(error = %err, "failed to persist pending approval; declining");
-                self.reply(jsonrpc_id, json!({ "decision": "decline" }))
-                    .await;
+                self.reply(jsonrpc_id, kind.reply(false)).await;
                 return;
             }
         };
@@ -1289,6 +1643,11 @@ impl CodexActor {
             },
         )
         .await;
+        let entry = PendingApprovalEntry {
+            jsonrpc_id,
+            turn_id,
+            kind,
+        };
         match auto_decision {
             Some(decision) => {
                 if let Err(err) = self
@@ -1298,43 +1657,35 @@ impl CodexActor {
                 {
                     warn!(error = %err, "failed to record rule-based approval");
                 }
-                self.answer_approval(jsonrpc_id, turn_id, approval_id, decision)
-                    .await;
+                self.answer_approval(entry, approval_id, decision).await;
             }
             None => {
-                self.pending_approvals.insert(
-                    approval_id,
-                    PendingApprovalEntry {
-                        jsonrpc_id,
-                        turn_id,
-                        kind,
-                    },
-                );
+                self.pending_approvals.insert(approval_id, entry);
             }
         }
     }
 
     async fn answer_approval(
         &mut self,
-        jsonrpc_id: Value,
-        turn_id: Option<String>,
+        entry: PendingApprovalEntry,
         approval_id: String,
         decision: ApprovalDecision,
     ) {
-        let (reply, status) = match decision {
+        let (approved, status) = match decision {
             ApprovalDecision::AllowOnce | ApprovalDecision::AllowProject => {
-                ("accept", ApprovalStatus::Approved)
+                (true, ApprovalStatus::Approved)
             }
-            ApprovalDecision::Deny => ("decline", ApprovalStatus::Denied),
+            ApprovalDecision::Deny => (false, ApprovalStatus::Denied),
         };
-        self.reply(jsonrpc_id, json!({ "decision": reply })).await;
+        self.reply(entry.jsonrpc_id, entry.kind.reply(approved))
+            .await;
         self.resume_running_status().await;
-        let event_turn_id = turn_id.clone();
+        let event_turn_id = entry.turn_id.clone();
         self.append_event(
             event_turn_id.as_deref(),
             DurableEvent::PermissionResolved {
                 thread_id: self.config.thread_id.clone(),
-                turn_id,
+                turn_id: entry.turn_id,
                 approval_id,
                 status,
                 decision: Some(decision),
@@ -1343,17 +1694,21 @@ impl CodexActor {
         .await;
     }
 
-    /// Back to "running" once nothing waits on the user.
+    /// Back to "running" once nothing waits on the user, or "idle" when the request came in
+    /// with no KingsCode turn running (for example from a Codex subagent thread).
     async fn resume_running_status(&self) {
-        if self.pending_approvals.is_empty()
-            && self.pending_inputs.is_empty()
-            && self.turn.is_some()
-        {
-            let _ = self
-                .store
-                .update_thread_status(&self.config.thread_id, ThreadStatus::Running, None)
-                .await;
+        if !self.pending_approvals.is_empty() || !self.pending_inputs.is_empty() {
+            return;
         }
+        let status = if self.turn.is_some() {
+            ThreadStatus::Running
+        } else {
+            ThreadStatus::Idle
+        };
+        let _ = self
+            .store
+            .update_thread_status(&self.config.thread_id, status, None)
+            .await;
     }
 
     async fn request_user_input(&mut self, jsonrpc_id: Value, params: &Value) {
@@ -1365,6 +1720,12 @@ impl CodexActor {
             .iter()
             .filter_map(|question| string_field(question, "id"))
             .collect();
+        let (requested_schema, secret_card) = if questions.iter().any(is_secret_question) {
+            let (schema, fields) = secret_card(&questions);
+            (schema, Some(fields))
+        } else {
+            (questions_schema(&questions), None)
+        };
         let message = match questions.as_slice() {
             [only] => match string_field(only, "question") {
                 Some(text) => text,
@@ -1383,7 +1744,7 @@ impl CodexActor {
                 &self.config.thread_id,
                 turn_id.as_deref(),
                 &message,
-                questions_schema(&questions),
+                requested_schema,
             )
             .await
         {
@@ -1401,6 +1762,7 @@ impl CodexActor {
                 jsonrpc_id,
                 turn_id: turn_id.clone(),
                 question_ids,
+                secret_card,
             },
         );
         let _ = self
@@ -1416,6 +1778,68 @@ impl CodexActor {
                 request_id,
                 message: pending.message,
                 requested_schema: pending.requested_schema,
+            },
+        )
+        .await;
+    }
+
+    /// Answers a secret card: the values go to Codex and nowhere else.
+    async fn respond_secret(
+        &mut self,
+        request_id: String,
+        values: Option<HashMap<String, String>>,
+        reply: oneshot::Sender<Result<(), SecretReplyError>>,
+    ) {
+        let answer = match self.pending_inputs.get(&request_id) {
+            Some(PendingInputEntry {
+                secret_card: Some(fields),
+                ..
+            }) => match values {
+                Some(ref values) => match secret_answers(fields, values) {
+                    Ok(answer) => Some(answer),
+                    Err(message) => {
+                        let _ = reply.send(Err(SecretReplyError::Invalid(message)));
+                        return;
+                    }
+                },
+                None => None,
+            },
+            _ => {
+                let _ = reply.send(Err(SecretReplyError::NotFound));
+                return;
+            }
+        };
+        let Some(entry) = self.pending_inputs.remove(&request_id) else {
+            let _ = reply.send(Err(SecretReplyError::NotFound));
+            return;
+        };
+        let (payload, action, status) = match answer {
+            Some(answer) => (answer, UserInputAction::Accept, UserInputStatus::Answered),
+            None => (
+                json!({ "answers": {} }),
+                UserInputAction::Decline,
+                UserInputStatus::Declined,
+            ),
+        };
+        self.reply(entry.jsonrpc_id, payload).await;
+        let _ = reply.send(Ok(()));
+        if let Err(err) = self
+            .store
+            .resolve_pending_user_input(&self.config.thread_id, &request_id, action, None)
+            .await
+        {
+            warn!(error = %err, "failed to close the secret card");
+        }
+        self.resume_running_status().await;
+        let event_turn_id = entry.turn_id.clone();
+        self.append_event(
+            event_turn_id.as_deref(),
+            DurableEvent::UserInputResolved {
+                thread_id: self.config.thread_id.clone(),
+                turn_id: entry.turn_id,
+                request_id,
+                status,
+                content: None,
             },
         )
         .await;
@@ -1463,7 +1887,7 @@ impl CodexActor {
         match kind {
             Outgoing::Initialize => {
                 if let Some(error) = error {
-                    self.fail_turn(format!("Codex app-server failed to start: {error}"))
+                    self.fail_handshake(format!("Codex app-server failed to start: {error}"))
                         .await;
                     return;
                 }
@@ -1471,29 +1895,39 @@ impl CodexActor {
                     .send_json(&json!({ "jsonrpc": "2.0", "method": "initialized" }))
                     .await
                 {
-                    self.fail_turn(err).await;
+                    self.fail_handshake(err).await;
                     return;
                 }
                 self.open_thread().await;
             }
             Outgoing::ThreadOpen { resumed } => match error {
-                Some(error) if resumed => {
-                    // The rollout may be gone (deleted, or another `CODEX_HOME`): start over.
+                Some(error) if resumed && is_unresumable_thread_error(&error) => {
+                    // The rollout is gone (deleted, or another `CODEX_HOME`): start over, and
+                    // tell the model its earlier conversation is not in context.
                     warn!(error = %error, "could not resume the Codex thread; starting a new one");
                     self.codex_thread_id = None;
+                    self.fresh_thread_note = true;
                     self.open_thread().await;
                 }
                 Some(error) => {
-                    self.fail_turn(format!("Codex could not open a thread: {error}"))
+                    self.fail_handshake(format!("Codex could not open a thread: {error}"))
                         .await
                 }
-                None => self.on_thread_opened(&result).await,
+                None => self.on_thread_opened(&result, resumed).await,
             },
-            Outgoing::TurnStart => {
+            Outgoing::TurnStart { plan_mode, effort } => {
                 if let Some(error) = error {
                     let end = Self::failure_from(error, None);
                     self.end_turn(end).await;
                     return;
+                }
+                // Codex keeps a turn's mode and effort for the turns after it.
+                if let Some(plan) = plan_mode {
+                    self.plan_mode_active = plan;
+                    self.mode_known = true;
+                }
+                if effort.is_some() {
+                    self.thread_effort = effort;
                 }
                 let codex_turn_id = string_field(&result, "turn").or_else(|| {
                     result
@@ -1559,9 +1993,18 @@ impl CodexActor {
                     .await;
             }
             "item/tool/requestUserInput" => self.request_user_input(id, &params).await,
-            // Extra sandbox permissions: none are granted; Codex continues without them.
             "item/permissions/requestApproval" => {
-                self.reply(id, json!({ "permissions": {} })).await;
+                let requested = match params.get("permissions") {
+                    Some(permissions) => permissions.clone(),
+                    None => json!({}),
+                };
+                self.request_approval(id, ApprovalKind::Permissions { requested }, &params)
+                    .await;
+            }
+            // MCP tool approvals come as elicitations; any other form is declined.
+            "mcpServer/elicitation/request" if is_mcp_tool_approval(&params) => {
+                self.request_approval(id, ApprovalKind::McpTool, &params)
+                    .await;
             }
             "mcpServer/elicitation/request" => {
                 self.reply(id, json!({ "action": "decline" })).await;
@@ -1601,6 +2044,11 @@ impl CodexActor {
         let Some(mut turn) = self.turn.take() else {
             return;
         };
+        // Output after a retry means the retried request went through.
+        if turn.retry.is_some() && (method.starts_with("item/") || method == "turn/plan/updated") {
+            self.resolve_retry(&mut turn, ProviderRetryStatus::Completed)
+                .await;
+        }
         let mut end: Option<TurnEnd> = None;
         match method.as_str() {
             "item/agentMessage/delta" => {
@@ -1698,11 +2146,30 @@ impl CodexActor {
             }
             "error" => {
                 let will_retry = params.get("willRetry").and_then(Value::as_bool) == Some(true);
-                if !will_retry && let Some(error) = params.get("error") {
-                    let message = match string_field(error, "message") {
-                        Some(message) => message,
-                        None => "Codex reported an error".to_string(),
+                let error = params.get("error");
+                let message = match error.and_then(|error| string_field(error, "message")) {
+                    Some(message) => message,
+                    None => "Codex reported an error".to_string(),
+                };
+                if will_retry {
+                    // Codex retries the request itself; show it like other providers' retries.
+                    let (attempt, max_attempts) = match retry_progress(&message) {
+                        Some(progress) => progress,
+                        None => match turn.retry.as_ref() {
+                            Some((attempt, max, _)) => (attempt.saturating_add(1), *max),
+                            None => (1, None),
+                        },
                     };
+                    turn.retry = Some((attempt, max_attempts, message.clone()));
+                    self.emit_retry(
+                        &turn,
+                        ProviderRetryStatus::Running,
+                        message,
+                        attempt,
+                        max_attempts,
+                    )
+                    .await;
+                } else if let Some(error) = error {
                     turn.error = Some((message, error.get("codexErrorInfo").cloned()));
                 }
             }
@@ -1876,6 +2343,19 @@ impl CodexActor {
                         .store
                         .finish_turn(&turn_id, TurnStatus::Failed, None, None, None)
                         .await;
+                    self.append_event(
+                        Some(&turn_id),
+                        DurableEvent::TurnFailed {
+                            thread_id: self.config.thread_id.clone(),
+                            turn_id: turn_id.clone(),
+                            message: "Another turn is still running".to_string(),
+                            auth_required: false,
+                            failure_class: None,
+                            usage_limit_reset_at_ms: None,
+                            finished_at_ms: now_epoch_ms(),
+                        },
+                    )
+                    .await;
                     return None;
                 }
                 self.start_turn(
@@ -1945,9 +2425,7 @@ impl CodexActor {
                 decision,
             } => {
                 if let Some(entry) = self.pending_approvals.remove(&approval_id) {
-                    let _ = &entry.kind;
-                    self.answer_approval(entry.jsonrpc_id, entry.turn_id, approval_id, decision)
-                        .await;
+                    self.answer_approval(entry, approval_id, decision).await;
                 }
                 None
             }
@@ -1961,7 +2439,12 @@ impl CodexActor {
                         UserInputAction::Accept => (
                             questions_answers(&entry.question_ids, content.as_ref()),
                             UserInputStatus::Answered,
-                            content,
+                            // A secret card's values never go in the log.
+                            if entry.secret_card.is_some() {
+                                None
+                            } else {
+                                content
+                            },
                         ),
                         UserInputAction::Decline => {
                             (json!({ "answers": {} }), UserInputStatus::Declined, None)
@@ -1982,6 +2465,14 @@ impl CodexActor {
                     )
                     .await;
                 }
+                None
+            }
+            SessionCommand::RespondSecret {
+                request_id,
+                values,
+                reply,
+            } => {
+                self.respond_secret(request_id, values, reply).await;
                 None
             }
             SessionCommand::Shutdown { reply } => Some(reply),
@@ -2601,6 +3092,87 @@ mod tests {
             app_server_args(&["-c".to_string(), "a=1".to_string()]),
             vec!["app-server", "-c", "a=1"]
         );
+    }
+
+    #[test]
+    fn retry_messages_and_resume_errors() {
+        assert_eq!(
+            retry_progress("Reconnecting... 2/5 (stream disconnected)"),
+            Some((2, Some(5)))
+        );
+        assert_eq!(retry_progress("stream disconnected"), None);
+        assert!(is_unresumable_thread_error(
+            "no rollout found for thread id 01a2"
+        ));
+        assert!(is_unresumable_thread_error(
+            "invalid session id: invalid character"
+        ));
+        assert!(!is_unresumable_thread_error(
+            "thread/resume.runtimeWorkspaceRoots requires experimentalApi capability"
+        ));
+    }
+
+    #[test]
+    fn approval_replies_match_each_request() {
+        assert_eq!(
+            ApprovalKind::Command.reply(true),
+            json!({ "decision": "accept" })
+        );
+        assert_eq!(
+            ApprovalKind::FileChange.cancel_reply(),
+            json!({ "decision": "cancel" })
+        );
+        assert_eq!(
+            ApprovalKind::McpTool.reply(false),
+            json!({ "action": "decline" })
+        );
+        let requested = json!({ "network": { "enabled": true } });
+        let permissions = ApprovalKind::Permissions {
+            requested: requested.clone(),
+        };
+        assert_eq!(
+            permissions.reply(true),
+            json!({ "permissions": requested, "scope": "turn" })
+        );
+        assert_eq!(
+            permissions.reply(false),
+            json!({ "permissions": {}, "scope": "turn" })
+        );
+        assert!(is_mcp_tool_approval(
+            &json!({ "_meta": { "codex_approval_kind": "mcp_tool_call" } })
+        ));
+        assert!(!is_mcp_tool_approval(&json!({ "message": "Your name?" })));
+        let (card, fields) = secret_card(&[
+            json!({ "id": "api.token", "header": "Token", "question": "API token?", "isSecret": true }),
+            json!({ "id": "region", "header": "Region", "question": "Which region?", "isSecret": false,
+                "options": [{ "label": "us" }, { "label": "eu" }] }),
+        ]);
+        assert_eq!(
+            card.pointer("/x-kingscode-secret/fields"),
+            Some(&json!([
+                { "name": "api_token", "label": "Token", "secret": true },
+                { "name": "region", "label": "Region", "placeholder": "us / eu", "secret": false },
+            ]))
+        );
+        assert_eq!(
+            card.pointer("/x-kingscode-secret/delivery"),
+            Some(&json!("agent"))
+        );
+        let values: HashMap<String, String> = [
+            ("api_token".to_string(), "abc".to_string()),
+            ("region".to_string(), "eu".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(
+            secret_answers(&fields, &values),
+            Ok(json!({ "answers": {
+                "api.token": { "answers": ["abc"] }, "region": { "answers": ["eu"] } } }))
+        );
+        let missing: HashMap<String, String> = [("api_token".to_string(), "abc".to_string())]
+            .into_iter()
+            .collect();
+        assert!(secret_answers(&fields, &missing).is_err());
     }
 
     #[test]

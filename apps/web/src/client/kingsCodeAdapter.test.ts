@@ -103,6 +103,7 @@ import {
   modelsForAgent,
   providerInstanceOverlay,
   providerInstancesFromAgents,
+  instanceIdForAgentId,
   resolveCommitMessageWriter,
   resolveTextGenerationAgent,
   subscribeKingsCodeEnvHealth,
@@ -1409,6 +1410,26 @@ describe("kingsCodeAdapter", () => {
         instance: { driver: ProviderDriverKind.make("amp") },
       }),
     ).toThrow();
+  });
+
+  it("stores Claude's auto-compact window as the variable Claude Code reads", () => {
+    const claudeId = ProviderInstanceId.make("claudeAgent");
+    const claudeDriver = ProviderDriverKind.make("claudeAgent");
+    const saved = applyProviderInstanceMutationToAgents(sampleAppSettings().acpAgents, {
+      operation: "upsert",
+      instanceId: claudeId,
+      instance: { driver: claudeDriver, enabled: true, config: { autoCompactWindow: "400000" } },
+    });
+    const claudeAgent = saved.find((agent) => instanceIdForAgentId(agent.id) === claudeId);
+    expect(claudeAgent?.env).toContainEqual({
+      name: "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
+      value: "400000",
+    });
+    const projected = providerInstancesFromAgents(saved)[claudeId];
+    expect(projected?.config).toMatchObject({ autoCompactWindow: "400000" });
+    expect(projected?.environment ?? []).not.toContainEqual(
+      expect.objectContaining({ name: "CLAUDE_CODE_AUTO_COMPACT_WINDOW" }),
+    );
   });
 
   it("round-trips provider settings through the daemon agent and the UI overlay", () => {
@@ -6598,6 +6619,7 @@ describe("usage mapping", () => {
             used: 4500,
             size: 200_000,
             cost_usd: 0.004,
+            auto_compact_threshold: 117_000,
           },
         },
       ],
@@ -6607,6 +6629,7 @@ describe("usage mapping", () => {
     expect(eventProjection.providerTurns[0]?.tokenUsage).toEqual({
       usedTokens: 4500,
       maxTokens: 200_000,
+      autoCompactThreshold: 117_000,
       updatedAt: new Date(1_700_000_005_000).toISOString(),
     });
     const activeProviderThread = eventProjection.providerThreads.find(
@@ -6626,6 +6649,7 @@ describe("usage mapping", () => {
       usedTokens: 4500,
       maxTokens: 200_000,
       usedPercentage: 2.25,
+      autoCompactThreshold: 117_000,
     });
 
     const zeroSizeProjection = buildThreadProjection({

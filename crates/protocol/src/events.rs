@@ -167,6 +167,10 @@ pub enum DurableEvent {
         #[ts(type = "number")]
         size: u64,
         cost_usd: Option<f64>,
+        /// Context size at which the agent compacts on its own, when it is below `size`.
+        #[serde(default)]
+        #[ts(optional = nullable, type = "number")]
+        auto_compact_threshold: Option<u64>,
     },
     TurnCompleted {
         thread_id: String,

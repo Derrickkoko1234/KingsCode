@@ -1392,6 +1392,31 @@ mod windows_job_tests {
         let Some(job) = assign_kill_on_close_job(shell.as_ref()) else {
             panic!("the shell should join a job");
         };
+        // Act as the terminal: drain the output and answer the cursor-position query (`ESC[6n`)
+        // the pseudo console sends at startup. Until it gets an answer, the shell does not run.
+        let mut reader = match pair.master.try_clone_reader() {
+            Ok(reader) => reader,
+            Err(err) => panic!("clone PTY reader failed: {err}"),
+        };
+        let mut writer = match pair.master.take_writer() {
+            Ok(writer) => writer,
+            Err(err) => panic!("take PTY writer failed: {err}"),
+        };
+        std::thread::spawn(move || {
+            let mut buf = [0_u8; 4096];
+            let mut seen = Vec::new();
+            while let Ok(read) = reader.read(&mut buf) {
+                if read == 0 {
+                    break;
+                }
+                seen.extend(buf.iter().take(read));
+                if seen.windows(4).any(|window| window == b"\x1b[6n") {
+                    seen.clear();
+                    let _ = writer.write_all(b"\x1b[1;1R");
+                    let _ = writer.flush();
+                }
+            }
+        });
         // The pseudo console must stay open while the shell runs.
         let _master = pair.master;
 

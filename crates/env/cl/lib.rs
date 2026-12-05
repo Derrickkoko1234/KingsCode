@@ -3,6 +3,8 @@
 pub mod cache;
 pub mod probe;
 pub mod shell;
+#[cfg(any(windows, test))]
+mod windows_env;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -67,6 +69,9 @@ impl EnvResolver {
         if let Err(err) = ensure_secure_dir(&data_dir) {
             warn!(error = %err, "failed to prepare data dir permissions");
         }
+        // The baseline for picking up environment changes made after launch.
+        #[cfg(windows)]
+        windows_env::remember_launch_registry_env();
 
         let initial_state = if let Some(cached) = load_cached_env(&data_dir) {
             EnvState {

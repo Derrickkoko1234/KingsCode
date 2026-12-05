@@ -5833,6 +5833,47 @@ describe("usage mapping", () => {
     ]);
   });
 
+  it("maps a bot's chat to a lineage with its botId", () => {
+    const botThread: Thread = {
+      id: "thread-bot",
+      projectId: "proj-1",
+      title: "Bot chat",
+      botId: "bot-1",
+      sideChat: false,
+      provider: "acp",
+      providerAgentId: "opencode",
+      model: null,
+      providerSessionId: null,
+      workspaceMode: "local",
+      runtimeMode: "approval-required",
+      interactionMode: "default",
+      branch: null,
+      baseRef: null,
+      worktreePath: null,
+      status: "idle",
+      archived: false,
+      lastSeq: 0,
+      createdAtMs: 1_700_000_000_000,
+      updatedAtMs: 1_700_000_000_000,
+      latestTurnId: null,
+      latestTurnStatus: null,
+      latestTurnStartedAtMs: null,
+      latestTurnFinishedAtMs: null,
+    };
+    const projection = buildThreadProjection({
+      thread: botThread,
+      turns: [],
+      events: [],
+      inFlight: { messages: [], pendingApprovals: [] },
+    });
+    expect(projection.thread.lineage).toEqual({
+      parentThreadId: null,
+      relationshipToParent: null,
+      rootThreadId: "thread-bot",
+      botId: "bot-1",
+    });
+  });
+
   it("maps daemon thread runtimeMode into shell and thread projections and forwards runtime mode commands", async () => {
     const storedThread: Thread = {
       id: "thread-rt",

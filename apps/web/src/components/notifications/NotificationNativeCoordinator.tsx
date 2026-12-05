@@ -1,6 +1,7 @@
 /**
  * Presents the daemon's new inbox notifications while the app is open: a desktop notification
- * when the window is in the background, a toast when it is in front. No UI of its own.
+ * when the window is in the background, a toast when it is in front, and the sending bot's
+ * sound when it has one. No UI of its own.
  */
 import type { NotificationLevel } from "@kingscode/protocol";
 import { useGT } from "gt-react";
@@ -8,6 +9,7 @@ import { useEffect, useRef } from "react";
 
 import { getClientSettings } from "../../hooks/useSettings";
 import { hasDesktopNotifications } from "../../threadNotifications";
+import { playBotTone } from "../bots/botSounds";
 import { toastManager } from "../ui/toast";
 import { NotificationLevelIcon } from "./notificationPresentation";
 import { useNotifications } from "./useNotifications";
@@ -38,6 +40,9 @@ export function NotificationNativeCoordinator() {
       if (seen.has(notification.id)) continue;
       seen.add(notification.id);
       if (notification.readAt !== null) continue;
+      // The bot's own sound setting decides this, whatever the app's notification mode is;
+      // notifications arriving together play once.
+      if (notification.sound !== null) playBotTone(notification.sound);
       if (focused && inAppNotificationsEnabled) {
         const toastId = toastManager.add({
           type: TOAST_TYPE[notification.level],

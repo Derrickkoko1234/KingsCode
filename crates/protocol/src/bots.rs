@@ -18,13 +18,56 @@ use crate::domain::{RuntimeMode, Thread};
 // Shared settings
 // ---------------------------------------------------------------------------------------------
 
-/// A bot's sidebar icon: one emoji and the color behind it.
+/// The look of a bot's drawn avatar.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum BotAvatarStyle {
+    /// A glowing sphere that breathes.
+    #[default]
+    Orb,
+    /// A soft shape that slowly changes form.
+    Blob,
+    /// A rounded face that blinks.
+    Face,
+    /// A small cluster of dots that pulse in turn.
+    Dots,
+}
+
+/// A bot's avatar: a drawn style, its main color, and a seed that varies the details. Avatars
+/// saved before styles existed (an emoji and a color) read as an orb in their color.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct BotAvatar {
-    pub emoji: String,
+    #[serde(default)]
+    pub style: BotAvatarStyle,
+    /// A `#rrggbb` color.
     pub color: String,
+    /// Varies the shape, so two bots with the same style and color still look different.
+    #[serde(default)]
+    pub seed: u32,
+}
+
+/// What a bot does when its model hits a usage limit.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(default, rename_all = "camelCase")]
+#[ts(export)]
+pub struct BotFallback {
+    /// Backup models, tried in order once the bot's main model hits its usage limit.
+    pub models: Vec<TaskModelSelection>,
+    /// When every model is at its limit, wait for the first one to reset and try again
+    /// instead of giving up on the run.
+    pub wait_for_reset: bool,
+}
+
+impl Default for BotFallback {
+    fn default() -> Self {
+        Self {
+            models: Vec::new(),
+            wait_for_reset: true,
+        }
+    }
 }
 
 /// The GitHub tools a bot may use: reading is harmless, writing changes the repository.
@@ -80,6 +123,22 @@ impl Default for BotTools {
     }
 }
 
+/// The sound a bot's notifications play.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum BotNotificationTone {
+    /// Two soft rising notes.
+    #[default]
+    Chime,
+    /// One short, bright note.
+    Ping,
+    /// A ringing bell.
+    Bell,
+    /// A quick, light pop.
+    Bubble,
+}
+
 /// When a bot tells the user about its work.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(default, rename_all = "camelCase")]
@@ -95,6 +154,8 @@ pub struct BotNotificationPolicy {
     pub native: bool,
     /// Play a sound with the notification.
     pub sound: bool,
+    /// Which sound to play.
+    pub tone: BotNotificationTone,
 }
 
 impl Default for BotNotificationPolicy {
@@ -104,7 +165,8 @@ impl Default for BotNotificationPolicy {
             needs_you: true,
             could_not_finish: true,
             native: true,
-            sound: false,
+            sound: true,
+            tone: BotNotificationTone::default(),
         }
     }
 }
@@ -159,7 +221,10 @@ pub struct Bot {
     pub template_id: Option<String>,
     /// Projects the bot works in; empty means every project.
     pub project_ids: Vec<String>,
+    /// The bot's main model, with its reasoning level in `options`.
     pub model_selection: TaskModelSelection,
+    /// The backup models runs switch to when the main model hits its usage limit.
+    pub fallback: BotFallback,
     pub runtime_mode: RuntimeMode,
     pub tools: BotTools,
     pub notifications: BotNotificationPolicy,
@@ -277,6 +342,11 @@ pub struct BotCreateInput {
     #[serde(default)]
     #[ts(optional)]
     pub template_id: Option<String>,
+    /// The template's triggers to create switched on, by schedule title or event trigger name.
+    /// Every other trigger the template brings is created off.
+    #[serde(default)]
+    #[ts(optional)]
+    pub enabled_template_triggers: Option<Vec<String>>,
     /// Omitted or empty: a global bot.
     #[serde(default)]
     #[ts(optional)]
@@ -284,6 +354,9 @@ pub struct BotCreateInput {
     #[serde(default)]
     #[ts(optional)]
     pub model_selection: Option<TaskModelSelection>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub fallback: Option<BotFallback>,
     #[serde(default)]
     #[ts(optional)]
     pub runtime_mode: Option<RuntimeMode>,
@@ -310,6 +383,9 @@ pub struct BotUpdateInput {
     #[serde(default)]
     #[ts(optional)]
     pub model_selection: Option<TaskModelSelection>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub fallback: Option<BotFallback>,
     #[serde(default)]
     #[ts(optional)]
     pub runtime_mode: Option<RuntimeMode>,
@@ -483,6 +559,12 @@ pub struct BotRun {
     pub status: BotRunStatus,
     pub summary: Option<String>,
     pub error: Option<String>,
+    /// The agent the run's last turn ran on; null until a turn starts.
+    pub agent_id: Option<String>,
+    /// The model the run's last turn ran on, when one was chosen.
+    pub model: Option<String>,
+    /// True when the main model was at its usage limit and the run used a backup.
+    pub used_backup: bool,
     /// ISO 8601.
     pub started_at: String,
     /// ISO 8601; null while the run is still going.
@@ -911,6 +993,8 @@ pub struct Notification {
     pub title: String,
     pub body: Option<String>,
     pub actions: Vec<NotificationAction>,
+    /// The sound the app plays when the notification arrives; null plays none.
+    pub sound: Option<BotNotificationTone>,
     /// ISO 8601; null while unread.
     pub read_at: Option<String>,
     /// ISO 8601.

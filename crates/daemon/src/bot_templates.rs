@@ -6,8 +6,8 @@
 //! in the bot's Triggers tab, so a new bot never starts waking up on its own.
 
 use kingscode_protocol::{
-    AutomationTrigger, BotAvatar, BotResultsTo, BotRunsIn, BotTemplate, BotTemplateCategory,
-    BotTemplateEventTrigger, BotTemplateSchedule, ScheduledTaskUpsertSchedule,
+    AutomationTrigger, BotAvatar, BotAvatarStyle, BotResultsTo, BotRunsIn, BotTemplate,
+    BotTemplateCategory, BotTemplateEventTrigger, BotTemplateSchedule, ScheduledTaskUpsertSchedule,
 };
 
 use crate::bot_preamble::QUIET_MARKER;
@@ -75,10 +75,11 @@ fn event_trigger(
     }
 }
 
-fn avatar(emoji: &str, color: &str) -> BotAvatar {
+fn avatar(style: BotAvatarStyle, color: &str, seed: u32) -> BotAvatar {
     BotAvatar {
-        emoji: emoji.to_string(),
+        style,
         color: color.to_string(),
+        seed,
     }
 }
 
@@ -93,7 +94,7 @@ pub(crate) fn templates() -> Vec<Template> {
                 summary: "Writes your morning standup from what changed in your repos \
                      and chats."
                     .to_string(),
-                avatar: avatar("📝", "#4F86C6"),
+                avatar: avatar(BotAvatarStyle::Face, "#4F86C6", 11),
                 wakes_on: "Weekdays at 09:00".to_string(),
                 schedules: vec![schedule(
                     "Morning standup",
@@ -116,7 +117,7 @@ pub(crate) fn templates() -> Vec<Template> {
                 summary: "Keeps track of promises and nudges you when something is \
                      due."
                     .to_string(),
-                avatar: avatar("⏰", "#E0A458"),
+                avatar: avatar(BotAvatarStyle::Dots, "#E0A458", 23),
                 wakes_on: "When you set a reminder".to_string(),
                 schedules: Vec::new(),
                 event_triggers: Vec::new(),
@@ -132,7 +133,7 @@ pub(crate) fn templates() -> Vec<Template> {
                 summary: "Watches deploy webhooks and turns a failing rollout into a \
                      clear timeline."
                     .to_string(),
-                avatar: avatar("🚀", "#C65D5D"),
+                avatar: avatar(BotAvatarStyle::Orb, "#C65D5D", 37),
                 wakes_on: "When your deploy tool calls its webhook".to_string(),
                 schedules: vec![schedule(
                     "Deploy webhook",
@@ -155,7 +156,7 @@ pub(crate) fn templates() -> Vec<Template> {
                 summary: "Tidies stale worktrees, branches and half-finished notes \
                      every Friday."
                     .to_string(),
-                avatar: avatar("🧹", "#6BAF8D"),
+                avatar: avatar(BotAvatarStyle::Blob, "#6BAF8D", 41),
                 wakes_on: "Fridays at 16:00".to_string(),
                 schedules: vec![schedule(
                     "Friday cleanup",
@@ -178,7 +179,7 @@ pub(crate) fn templates() -> Vec<Template> {
                 summary: "Finds agent work that settled without a review and asks what \
                      to do with it."
                     .to_string(),
-                avatar: avatar("🔍", "#7C6FD6"),
+                avatar: avatar(BotAvatarStyle::Face, "#7C6FD6", 53),
                 wakes_on: "Weekdays at 09:00, and when a thread settles".to_string(),
                 schedules: vec![schedule(
                     "Morning review sweep",
@@ -210,7 +211,7 @@ pub(crate) fn templates() -> Vec<Template> {
                 summary: "Lists outdated dependencies and why they matter; it does not \
                      upgrade them for you."
                     .to_string(),
-                avatar: avatar("📦", "#B08968"),
+                avatar: avatar(BotAvatarStyle::Blob, "#B08968", 67),
                 wakes_on: "Mondays at 09:00".to_string(),
                 schedules: vec![schedule(
                     "Monday dependency check",
@@ -231,7 +232,7 @@ pub(crate) fn templates() -> Vec<Template> {
                 name: "Project briefing".to_string(),
                 category: BotTemplateCategory::Planning,
                 summary: "Gives you a Monday briefing on where each project stands.".to_string(),
-                avatar: avatar("🗂️", "#5A9BA6"),
+                avatar: avatar(BotAvatarStyle::Orb, "#5A9BA6", 71),
                 wakes_on: "Mondays at 09:00".to_string(),
                 schedules: vec![schedule(
                     "Monday project briefing",
@@ -254,7 +255,7 @@ pub(crate) fn templates() -> Vec<Template> {
                 summary: "Checks the release branch, CI and open fixes before \
                      Thursday's cut."
                     .to_string(),
-                avatar: avatar("✅", "#4C9A6A"),
+                avatar: avatar(BotAvatarStyle::Dots, "#4C9A6A", 83),
                 wakes_on: "Thursdays at 10:00".to_string(),
                 schedules: vec![schedule(
                     "Release readiness check",
@@ -275,7 +276,7 @@ pub(crate) fn templates() -> Vec<Template> {
                 name: "Release notes".to_string(),
                 category: BotTemplateCategory::Releases,
                 summary: "Turns merged work into release notes in your house style.".to_string(),
-                avatar: avatar("📰", "#A56CC1"),
+                avatar: avatar(BotAvatarStyle::Face, "#A56CC1", 97),
                 wakes_on: "Fridays at 15:00".to_string(),
                 schedules: vec![schedule(
                     "Friday release notes",
@@ -296,7 +297,7 @@ pub(crate) fn templates() -> Vec<Template> {
                 name: "Spec drafting".to_string(),
                 category: BotTemplateCategory::Planning,
                 summary: "Turns a rough idea into a short, reviewable spec.".to_string(),
-                avatar: avatar("✍️", "#C27C88"),
+                avatar: avatar(BotAvatarStyle::Blob, "#C27C88", 101),
                 wakes_on: "When you ask for a spec".to_string(),
                 schedules: Vec::new(),
                 event_triggers: Vec::new(),
@@ -312,7 +313,7 @@ pub(crate) fn templates() -> Vec<Template> {
                 summary: "Sorts stale issues and asks about the ones nobody has \
                      touched in months."
                     .to_string(),
-                avatar: avatar("🧾", "#8C8C5A"),
+                avatar: avatar(BotAvatarStyle::Dots, "#8C8C5A", 113),
                 wakes_on: "Tuesdays at 10:00".to_string(),
                 schedules: vec![schedule(
                     "Tuesday backlog cleanup",
@@ -335,7 +336,7 @@ pub(crate) fn templates() -> Vec<Template> {
                 summary: "Reviews merged changes for risky patterns and reports \
                      anything that needs a look."
                     .to_string(),
-                avatar: avatar("🔒", "#B05A5A"),
+                avatar: avatar(BotAvatarStyle::Orb, "#B05A5A", 127),
                 wakes_on: "Every day at 08:00, and when a pull request merges".to_string(),
                 schedules: vec![schedule(
                     "Morning security sweep",
@@ -364,7 +365,7 @@ pub(crate) fn templates() -> Vec<Template> {
                 name: "Docs upkeep".to_string(),
                 category: BotTemplateCategory::Planning,
                 summary: "Finds docs that drifted from the code and drafts the fixes.".to_string(),
-                avatar: avatar("📚", "#6C8EBF"),
+                avatar: avatar(BotAvatarStyle::Face, "#6C8EBF", 131),
                 wakes_on: "Wednesdays at 11:00".to_string(),
                 schedules: vec![schedule(
                     "Wednesday docs sweep",

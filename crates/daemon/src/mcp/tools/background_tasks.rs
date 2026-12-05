@@ -461,11 +461,18 @@ mod tests {
             "removing returns the set that is left"
         );
         assert_eq!(registry.remove("t1", "a"), None, "finish is idempotent");
-        assert_eq!(registry.remove("t9", "a"), None, "an unknown thread has none");
+        assert_eq!(
+            registry.remove("t9", "a"),
+            None,
+            "an unknown thread has none"
+        );
 
         assert!(registry.clear_thread("t1"));
         assert!(registry.tasks_for("t1").is_empty());
-        assert!(!registry.clear_thread("t1"), "clearing twice changes nothing");
+        assert!(
+            !registry.clear_thread("t1"),
+            "clearing twice changes nothing"
+        );
         assert_eq!(registry.tasks_for("t2"), vec![task("c", "Other thread")]);
     }
 
@@ -490,7 +497,10 @@ mod tests {
             Err(message) => panic!("replace at the cap: {message}"),
         };
         assert_eq!(set.len(), MAX_TASKS_PER_THREAD);
-        assert_eq!(set.first().map(|task| task.description.as_str()), Some("replaced"));
+        assert_eq!(
+            set.first().map(|task| task.description.as_str()),
+            Some("replaced")
+        );
 
         // The cap is per thread.
         match registry.upsert("t2", task("fresh", "work")) {
@@ -626,7 +636,11 @@ mod tests {
             resolve_task(
                 "update",
                 "watch-1",
-                patch(Some("local_bash"), Some("Run the dev server"), Some("pnpm dev")),
+                patch(
+                    Some("local_bash"),
+                    Some("Run the dev server"),
+                    Some("pnpm dev")
+                ),
                 Some(task("watch-1", "Watch CI")),
             ),
             Ok(AgentBackgroundTask {

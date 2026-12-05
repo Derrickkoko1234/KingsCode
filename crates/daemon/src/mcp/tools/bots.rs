@@ -414,6 +414,7 @@ pub(super) async fn bot_notify(ctx: &ToolContext, args: &Value) -> ToolResult {
         title,
         body,
         actions,
+        sound: None,
     };
     match crate::notifications::notify(&ctx.state, input).await {
         Ok(notification) => ToolResult::Ok(json!({ "notificationId": notification.id })),
@@ -761,6 +762,7 @@ async fn notify_needs_you(ctx: &ToolContext, bot: &Bot, item: &BotItem) {
                 thread_id: ctx.session.thread_id.clone(),
             },
         ],
+        sound: None,
     };
     if let Err(err) = crate::notifications::notify(&ctx.state, input).await {
         tracing::warn!(error = %err, bot_id = %bot.id, "failed to post a needs-you notification");

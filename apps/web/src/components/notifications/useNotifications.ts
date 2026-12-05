@@ -138,7 +138,7 @@ export function useNotifications(): NotificationsState {
           if (action.type === "open_item") {
             void navigate({
               to: "/bots",
-              search: { bot: action.botId, tab: "items", item: action.itemId },
+              search: { bot: action.botId, tab: "overview", item: action.itemId },
             });
             return;
           }

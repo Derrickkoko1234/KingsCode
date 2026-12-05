@@ -11,8 +11,8 @@ use std::sync::Arc;
 use kingscode_core::NewNotification;
 use kingscode_protocol::{
     Automation, AutomationAction, AutomationCondition, AutomationRun, AutomationRunStatus,
-    AutomationTrigger, NotificationAction, NotificationLevel, NotificationSourceKind, ScheduledTask,
-    TaskThreadMode, ThreadCreateParams,
+    AutomationTrigger, NotificationAction, NotificationLevel, NotificationSourceKind,
+    ScheduledTask, TaskThreadMode, ThreadCreateParams,
 };
 use serde_json::{Value, json};
 use tracing::{info, warn};
@@ -595,6 +595,7 @@ impl AutomationEngine {
                     title: automation.name.clone(),
                     body: Some(message.clone()),
                     actions,
+                    sound: None,
                 };
                 if let Err(err) = crate::notifications::notify(state, input).await {
                     return Err(format!("notify failed: {err}"));

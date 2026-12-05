@@ -27,8 +27,9 @@ pub enum TaskThreadMode {
 }
 
 /// Model and agent choice for a run. The UI sends a full `ModelSelection`
-/// (`instanceId`, `model`, `options`); the daemon keeps the agent id and model, and ignores
-/// the options it does not support. `agent_id` alone is accepted too, for the MCP tools.
+/// (`instanceId`, `model`, `options`); the daemon keeps the agent id and model, and sends the
+/// string options (the reasoning level) with each turn. `agent_id` alone is accepted too, for
+/// the MCP tools.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
@@ -40,12 +41,37 @@ pub struct TaskModelSelection {
     pub instance_id: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
-    /// Provider option selections the daemon does not apply; kept so the UI's payload parses.
+    /// The UI's provider option selections: `[{ "id", "value" }]`. String values (the
+    /// reasoning level, for one) are sent to the agent with [`Self::config_values`]; booleans
+    /// have no agent setting to go to and are kept only so the UI reads back what it saved.
     #[serde(default)]
     pub options: Option<serde_json::Value>,
 }
 
 impl TaskModelSelection {
+    /// The string-valued option selections, as the agent config values a turn applies.
+    pub fn config_values(&self) -> Vec<crate::rpc::AgentConfigValue> {
+        let Some(serde_json::Value::Array(selections)) = self.options.as_ref() else {
+            return Vec::new();
+        };
+        selections
+            .iter()
+            .filter_map(|selection| {
+                let id = selection.get("id").and_then(serde_json::Value::as_str);
+                let value = selection.get("value").and_then(serde_json::Value::as_str);
+                match (id, value) {
+                    (Some(id), Some(value)) if !id.trim().is_empty() => {
+                        Some(crate::rpc::AgentConfigValue {
+                            config_id: id.to_string(),
+                            value: value.to_string(),
+                        })
+                    }
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+
     /// The agent id, from either field the UI may send.
     pub fn resolved_agent_id(&self) -> String {
         if !self.agent_id.trim().is_empty() {
@@ -65,7 +91,11 @@ impl TaskModelSelection {
 
 /// How often a scheduled task runs. Mirrors `ScheduledTaskSchedule`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(tag = "type", rename_all = "snake_case", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 #[ts(export)]
 pub enum ScheduledTaskSchedule {
     /// Every `every_ms`, at least one minute.
@@ -223,7 +253,11 @@ pub struct ScheduledTaskListResult {
 /// interval through the generic form. Webhook schedules carry the UI's optional fields, which
 /// this daemon accepts and ignores (its webhook support is the URL token only).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(tag = "type", rename_all = "snake_case", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 #[ts(export)]
 pub enum ScheduledTaskUpsertSchedule {
     Interval {
@@ -235,7 +269,9 @@ pub enum ScheduledTaskUpsertSchedule {
         #[serde(default)]
         weekdays: Vec<u8>,
     },
-    Once { run_at: String },
+    Once {
+        run_at: String,
+    },
     Webhook {
         #[serde(default)]
         signature: Option<serde_json::Value>,
@@ -407,7 +443,11 @@ pub struct ScheduledTaskGetWebhookDeliveryResult {
 
 /// What starts an automation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(tag = "type", rename_all = "snake_case", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 #[ts(export)]
 pub enum AutomationTrigger {
     /// Only `runNow`.
@@ -436,20 +476,36 @@ pub enum AutomationTrigger {
 
 /// One condition an event must meet. Every condition must match.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(tag = "type", rename_all = "snake_case", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 #[ts(export)]
 pub enum AutomationCondition {
-    ProjectIs { project_id: String },
-    ThreadTitleContains { text: String },
+    ProjectIs {
+        project_id: String,
+    },
+    ThreadTitleContains {
+        text: String,
+    },
     /// The thread's agent id is `agent_id`.
-    AgentIs { agent_id: String },
+    AgentIs {
+        agent_id: String,
+    },
     /// The event's detail text (an error, a state) contains `text`.
-    DetailContains { text: String },
+    DetailContains {
+        text: String,
+    },
 }
 
 /// What an automation does when it fires.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[serde(tag = "type", rename_all = "snake_case", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 #[ts(export)]
 pub enum AutomationAction {
     /// Send a prompt to the event's thread.
@@ -1005,4 +1061,46 @@ pub struct WorkflowRunsSubscribeInput {
     /// Send what changed after the first list instead of the whole list every time.
     #[serde(default)]
     pub changes: Option<bool>,
+}
+
+#[cfg(test)]
+mod task_model_selection_tests {
+    use super::TaskModelSelection;
+
+    fn with_options(options: Option<serde_json::Value>) -> TaskModelSelection {
+        TaskModelSelection {
+            agent_id: "claude".to_string(),
+            instance_id: None,
+            model: None,
+            options,
+        }
+    }
+
+    #[test]
+    fn string_options_become_config_values() {
+        let selection = with_options(Some(serde_json::json!([
+            { "id": "effort", "value": "high" },
+            { "id": "fastMode", "value": true },
+            { "id": "", "value": "ignored" },
+            { "value": "no id" },
+        ])));
+        let values = selection.config_values();
+        assert_eq!(values.len(), 1);
+        assert_eq!(
+            values
+                .first()
+                .map(|value| (value.config_id.as_str(), value.value.as_str())),
+            Some(("effort", "high"))
+        );
+    }
+
+    #[test]
+    fn missing_or_odd_options_give_no_config_values() {
+        assert!(with_options(None).config_values().is_empty());
+        assert!(
+            with_options(Some(serde_json::json!({ "effort": "high" })))
+                .config_values()
+                .is_empty()
+        );
+    }
 }

@@ -12,8 +12,9 @@ use axum::http::{Method, Request, StatusCode, header};
 use futures_util::{SinkExt, StreamExt};
 use kingscode_daemon::{DaemonConfig, DaemonHandle, DaemonState, build_router};
 use kingscode_protocol::{
-    ClientFrame, NotificationAction, NotificationLevel, NotificationSourceKind, ProjectAddParams,
-    ServerFrame, ThreadCreateParams, ThreadStatus, TurnStatus,
+    BotNotificationTone, ClientFrame, NotificationAction, NotificationLevel,
+    NotificationSourceKind, ProjectAddParams, ServerFrame, ThreadCreateParams, ThreadStatus,
+    TurnStatus,
 };
 use kingscode_test_fixtures::fake_claude_cli_bin_path;
 use serde_json::{Value, json};
@@ -1637,4 +1638,145 @@ async fn bot_templates_create_a_bot_with_its_triggers_off() {
             assert!(message.contains("nope"), "{message}");
         }
     }
+}
+
+#[tokio::test]
+async fn a_run_moves_to_the_backup_model_when_the_main_one_is_limited() {
+    let (_data_dir, handle) = start_daemon().await;
+    let mut ws = connect(&handle).await;
+    let bot_id = create_claude_bot(&mut ws).await;
+    call_ok(
+        &mut ws,
+        "bots.update",
+        json!({
+            "id": bot_id,
+            "fallback": {
+                "models": [{ "agentId": "claude-code", "model": "backup-model" }],
+                "waitForReset": true,
+            },
+        }),
+    )
+    .await;
+
+    // The fake CLI answers this prompt with a usage limit; the backup is told to carry on.
+    let started = call_ok(
+        &mut ws,
+        "bots.runNow",
+        json!({ "id": bot_id, "prompt": "trigger_usage_limit" }),
+    )
+    .await;
+    let run_id = str_field(
+        some_or_panic(started.get("run"), "started run"),
+        "id",
+        "run",
+    )
+    .to_string();
+    let finished = wait_for_run_end(&mut ws, &bot_id, &run_id).await;
+    assert_eq!(str_field(&finished, "status", "run"), "done", "{finished}");
+    assert!(bool_field(&finished, "usedBackup", "run"));
+    assert_eq!(str_field(&finished, "agentId", "run"), "claude-code");
+    assert_eq!(str_field(&finished, "model", "run"), "backup-model");
+
+    // The limit is remembered, so the next run goes straight to the backup.
+    let reset = handle
+        .state()
+        .bot_agent_limits
+        .lock()
+        .get("claude-code")
+        .copied();
+    assert!(reset.is_some());
+}
+
+#[tokio::test]
+async fn a_limited_run_without_a_backup_says_to_add_one() {
+    let (_data_dir, handle) = start_daemon().await;
+    let mut ws = connect(&handle).await;
+    let bot_id = create_claude_bot(&mut ws).await;
+
+    let started = call_ok(
+        &mut ws,
+        "bots.runNow",
+        json!({ "id": bot_id, "prompt": "trigger_usage_limit" }),
+    )
+    .await;
+    let run_id = str_field(
+        some_or_panic(started.get("run"), "started run"),
+        "id",
+        "run",
+    )
+    .to_string();
+    // The fake's limit resets in 2100, far past the longest wait, so the run gives up at once.
+    let finished = wait_for_run_end(&mut ws, &bot_id, &run_id).await;
+    assert_eq!(str_field(&finished, "status", "run"), "failed");
+    assert!(!bool_field(&finished, "usedBackup", "run"));
+    let error = str_field(&finished, "error", "run");
+    assert!(error.contains("Add a backup model"), "{error}");
+}
+
+#[tokio::test]
+async fn bot_create_rejects_too_many_backup_models() {
+    let (_data_dir, handle) = start_daemon().await;
+    let mut ws = connect(&handle).await;
+    let backup = json!({ "agentId": "claude-code" });
+    let refused = call(
+        &mut ws,
+        "bots.create",
+        json!({
+            "name": "Greedy",
+            "fallback": { "models": [backup, backup, backup, backup] },
+        }),
+    )
+    .await;
+    match refused {
+        Err((code, _)) => assert_eq!(code, "invalid_params"),
+        Ok(value) => panic!("expected an error, got {value}"),
+    }
+}
+
+#[tokio::test]
+async fn a_bot_notification_carries_the_bot_sound() {
+    let (_data_dir, handle) = start_daemon().await;
+    let mut ws = connect(&handle).await;
+    let bot_id = create_claude_bot(&mut ws).await;
+    call_ok(
+        &mut ws,
+        "bots.update",
+        json!({
+            "id": bot_id,
+            "notifications": {
+                "taskComplete": true,
+                "needsYou": true,
+                "couldNotFinish": true,
+                "native": true,
+                "sound": true,
+                "tone": "bell",
+            },
+        }),
+    )
+    .await;
+    // A failed run notifies the owner.
+    let started = call_ok(
+        &mut ws,
+        "bots.runNow",
+        json!({ "id": bot_id, "prompt": "trigger_usage_limit" }),
+    )
+    .await;
+    let run_id = str_field(
+        some_or_panic(started.get("run"), "started run"),
+        "id",
+        "run",
+    )
+    .to_string();
+    wait_for_run_end(&mut ws, &bot_id, &run_id).await;
+    let notifications = ok_or_panic(
+        handle.state().store.list_notifications(20).await,
+        "list notifications",
+    );
+    let from_bot = some_or_panic(
+        notifications
+            .iter()
+            .find(|notification| notification.source_id.as_deref() == Some(bot_id.as_str())),
+        "the bot's notification",
+    );
+    assert_eq!(from_bot.sound, Some(BotNotificationTone::Bell));
 }

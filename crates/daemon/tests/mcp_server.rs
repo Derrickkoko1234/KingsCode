@@ -447,7 +447,9 @@ fn assert_background_delta(
     expected: &[AgentBackgroundTask],
 ) {
     match live.try_recv() {
-        Ok(ThreadBroadcastItem::Delta(EphemeralDelta::BackgroundTasksChanged { tasks, .. })) => {
+        Ok(ThreadBroadcastItem::Delta(EphemeralDelta::BackgroundTasksChanged {
+            tasks, ..
+        })) => {
             assert_eq!(tasks, expected.to_vec());
         }
         other => panic!("expected a background-tasks delta, got {other:?}"),
@@ -534,7 +536,13 @@ async fn report_background_task_shows_running_work_until_the_session_ends() {
     assert_background_delta(
         &mut live,
         &[
-            agent_task("watch-1", "monitor", "Watch CI", Some("gh run watch 1234"), Some("toolu_1")),
+            agent_task(
+                "watch-1",
+                "monitor",
+                "Watch CI",
+                Some("gh run watch 1234"),
+                Some("toolu_1"),
+            ),
             agent_task("bash-1", "local_bash", "Dev server", None, None),
         ],
     );
@@ -583,7 +591,11 @@ async fn report_background_task_shows_running_work_until_the_session_ends() {
 
     // Another thread's session only ever sees and touches its own tasks.
     let (is_error, result) = h
-        .call_tool(&other_token, "report_background_task", json!({ "action": "list" }))
+        .call_tool(
+            &other_token,
+            "report_background_task",
+            json!({ "action": "list" }),
+        )
         .await;
     assert!(!is_error, "{result}");
     assert_eq!(result.get("runningTasks"), Some(&json!([])));

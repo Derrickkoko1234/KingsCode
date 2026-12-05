@@ -16,8 +16,7 @@ use kingscode_protocol::{
     ProviderKind, RuntimeMode, Thread, ThreadCreateParams, ThreadEventRecord,
     ThreadHistoryPageResult, ThreadSearchMatch, ThreadSearchMessagesParams,
     ThreadSearchMessagesResult, ThreadStatus, ThreadSubagentMeta, ThreadSubscribeResult,
-    ThreadToolOutputResult, Turn,
-    TurnStatus, UserInputAction, UserInputStatus, WorkspaceMode,
+    ThreadToolOutputResult, Turn, TurnStatus, UserInputAction, UserInputStatus, WorkspaceMode,
 };
 use sqlx::{Row, sqlite::SqliteRow};
 use tokio::process::Command;
@@ -2186,7 +2185,8 @@ impl CoreStore {
                     Err(err) => return Err(db_err("update_subagent_result_summary", err)),
                 };
                 if updated && let Ok(thread) = self.get_thread(child_thread_id).await {
-                    self.bus.publish_global(DurableEvent::ThreadUpdated { thread });
+                    self.bus
+                        .publish_global(DurableEvent::ThreadUpdated { thread });
                 }
             }
             return Ok(None);

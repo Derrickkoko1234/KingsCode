@@ -10,9 +10,9 @@ pub mod automation_rpc;
 pub mod background;
 mod bot_home;
 mod bot_preamble;
-mod bot_templates;
 pub mod bot_rpc;
 mod bot_runner;
+mod bot_templates;
 pub mod diagnostics;
 pub mod git_rpc;
 pub mod http;
@@ -139,6 +139,9 @@ pub struct DaemonState {
     pub telemetry: Arc<telemetry::TelemetryService>,
     /// The feed of scheduled task, automation, and workflow changes.
     pub automation_hub: Arc<automation_hub::AutomationHub>,
+    /// Agents (and agent models) a bot run found at their usage limit, and when each limit
+    /// resets (epoch ms), so later runs go straight to a backup instead of hitting it again.
+    pub bot_agent_limits: Mutex<HashMap<String, i64>>,
     /// Scheduled tasks and workflows, installed just after the state is built, since they hold
     /// it only weakly.
     pub services: ServiceHooks,
@@ -411,6 +414,7 @@ impl DaemonHandle {
             local_servers: Arc::new(local_servers::LocalServerMonitor::new()),
             telemetry,
             automation_hub: hub,
+            bot_agent_limits: Mutex::new(HashMap::new()),
             services: ServiceHooks::default(),
         });
         // The services act on the daemon through a weak reference, so the daemon can own them.

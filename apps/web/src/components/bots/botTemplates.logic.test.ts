@@ -40,7 +40,7 @@ function template(
     name: id,
     category,
     summary: `${id} summary`,
-    avatar: { emoji: "🤖", color: "#4F86C6" },
+    avatar: { style: "orb", color: "#4F86C6", seed: 1 },
     wakesOn: "Weekdays at 09:00",
     schedules: [...schedules],
     eventTriggers: [...eventTriggers],

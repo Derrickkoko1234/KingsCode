@@ -12,6 +12,8 @@ export type TaskModelSelection = { agentId: string,
  */
 instanceId: string | null, model: string | null, 
 /**
- * Provider option selections the daemon does not apply; kept so the UI's payload parses.
+ * The UI's provider option selections: `[{ "id", "value" }]`. String values (the
+ * reasoning level, for one) are sent to the agent with [`Self::config_values`]; booleans
+ * have no agent setting to go to and are kept only so the UI reads back what it saved.
  */
 options: JsonValue | null, };

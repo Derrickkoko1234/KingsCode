@@ -1117,7 +1117,10 @@ pub struct AgentProbe {
     /// model-specific options (such as per-model reasoning levels). Models absent
     /// from this map fall back to `config_options`.
     #[serde(default)]
-    #[ts(optional, as = "Option<std::collections::BTreeMap<String, Vec<AgentConfigOption>>>")]
+    #[ts(
+        optional,
+        as = "Option<std::collections::BTreeMap<String, Vec<AgentConfigOption>>>"
+    )]
     pub model_config_options: std::collections::BTreeMap<String, Vec<AgentConfigOption>>,
     #[serde(default)]
     pub slash_commands: Vec<AgentSlashCommand>,

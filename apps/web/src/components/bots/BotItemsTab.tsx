@@ -436,10 +436,14 @@ function BotItemDetail({
 export function BotItemsTab({
   bot,
   bots,
+  embedded = false,
 }: {
   readonly bot: Bot;
   /** The `useBots` snapshot; its identity changes whenever the daemon pushes on the `bots` topic. */
   readonly bots: ReadonlyArray<Bot>;
+  /** Drawn inside another page's scroll area, without its own, and without the questions the
+   * page already shows. */
+  readonly embedded?: boolean;
 }) {
   const gt = useGT();
   const navigate = useNavigate();
@@ -474,8 +478,13 @@ export function BotItemsTab({
   };
 
   return (
-    <div className="min-h-0 flex-1 overflow-y-auto">
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b px-3 py-3 sm:px-4">
+    <div className={embedded ? undefined : "min-h-0 flex-1 overflow-y-auto"}>
+      <div
+        className={cn(
+          "flex flex-wrap items-center justify-between gap-2",
+          embedded ? "pb-2" : "border-b px-3 py-3 sm:px-4",
+        )}
+      >
         <label className="flex items-center gap-2 text-xs text-muted-foreground">
           <Switch
             size="sm"
@@ -496,17 +505,19 @@ export function BotItemsTab({
             {gt("Loading…")}
           </p>
         ) : null
-      ) : groups.needsYou.length === 0 &&
+      ) : (embedded || groups.needsYou.length === 0) &&
         groups.open.length === 0 &&
         groups.finished.length === 0 ? (
-        <p className="p-3 text-xs text-muted-foreground">
-          {gt("No items yet. When {bot} commits to something, it shows up here.", {
+        <p className={cn("text-xs text-muted-foreground", embedded ? "py-1" : "p-3")}>
+          {gt("No tasks yet. When {bot} takes something on, it shows up here.", {
             bot: bot.name,
           })}
         </p>
       ) : (
-        <div className="space-y-5 px-3 py-4 sm:px-4">
-          <ItemSection title={gt("Needs you")} items={groups.needsYou} onOpen={openItem} />
+        <div className={cn("space-y-5", !embedded && "px-3 py-4 sm:px-4")}>
+          {embedded ? null : (
+            <ItemSection title={gt("Needs you")} items={groups.needsYou} onOpen={openItem} />
+          )}
           <ItemSection title={gt("Open")} items={groups.open} onOpen={openItem} />
           <ItemSection title={gt("Finished")} items={groups.finished} onOpen={openItem} />
         </div>

@@ -1440,3 +1440,113 @@ async fn delegation_tools_expose_capabilities_and_enforce_permission_cap() {
 
     h.handle.shutdown().await;
 }
+
+/// A native provider (SubQ) reaches the same tools over real HTTP through `KingsCodeTools`:
+/// it lists them under Claude Code's names, delegates a subagent, and its token dies with it.
+#[tokio::test]
+async fn a_native_provider_session_delegates_through_kingscode_tools() {
+    use kingscode_agents::native_mcp::KingsCodeTools;
+    use tokio_util::sync::CancellationToken;
+
+    let h = Harness::start().await;
+    let project = h.add_project("repo").await;
+    let parent = h
+        .add_thread(&project, Some(RuntimeMode::ApprovalRequired))
+        .await;
+    let provider = h.state().mcp.provider();
+    let tools = some_or_panic(
+        KingsCodeTools::connect(&provider, &parent.id, "opencode").await,
+        "connect",
+    );
+    let names: Vec<String> = tools
+        .openai_functions(false)
+        .iter()
+        .filter_map(|f| f.pointer("/function/name").and_then(Value::as_str))
+        .map(str::to_string)
+        .collect();
+    for expected in [
+        "mcp__kingscode__delegate_task",
+        "mcp__kingscode__task_status",
+        "mcp__kingscode__task_cancel",
+        "mcp__kingscode__send_to_user",
+    ] {
+        assert!(
+            names.iter().any(|name| name == expected),
+            "{expected} missing from {names:?}"
+        );
+    }
+    // Plan mode only offers tools that read.
+    let plan_names: Vec<Value> = tools
+        .openai_functions(true)
+        .iter()
+        .filter_map(|f| f.pointer("/function/name").cloned())
+        .collect();
+    assert!(plan_names.contains(&json!("mcp__kingscode__task_status")));
+    assert!(!plan_names.contains(&json!("mcp__kingscode__delegate_task")));
+    assert!(tools.owns("mcp__kingscode__delegate_task"));
+    assert!(!tools.owns("delegate_task"));
+    assert!(!tools.owns("mcp__kingscode__no_such_tool"));
+
+    let cancel = CancellationToken::new();
+    let caps = tools
+        .call(
+            "mcp__kingscode__orchestrator_capabilities",
+            json!({}),
+            &cancel,
+        )
+        .await;
+    assert!(!caps.is_error, "capabilities failed: {}", caps.text);
+    let caps: Value = ok_or_panic(serde_json::from_str(&caps.text), "capabilities JSON");
+    assert_eq!(
+        caps.get("threadId").and_then(Value::as_str),
+        Some(parent.id.as_str())
+    );
+
+    let delegated = tools
+        .call(
+            "mcp__kingscode__delegate_task",
+            json!({ "task": "Say hello", "title": "Hello child" }),
+            &cancel,
+        )
+        .await;
+    assert!(
+        !delegated.is_error,
+        "delegate_task failed: {}",
+        delegated.text
+    );
+    let delegated: Value = ok_or_panic(serde_json::from_str(&delegated.text), "delegate JSON");
+    let task_id = some_or_panic(
+        delegated.get("taskId").and_then(Value::as_str),
+        "taskId in delegate_task result",
+    )
+    .to_string();
+    let status = tools
+        .call(
+            "mcp__kingscode__task_status",
+            json!({ "taskId": task_id }),
+            &cancel,
+        )
+        .await;
+    assert!(!status.is_error, "task_status failed: {}", status.text);
+
+    // Errors from the server come back as tool errors, not panics or protocol failures.
+    let escalate = tools
+        .call(
+            "mcp__kingscode__delegate_task",
+            json!({ "task": "x", "runtimeMode": "full-access" }),
+            &cancel,
+        )
+        .await;
+    assert!(
+        escalate.is_error,
+        "expected the permission cap: {}",
+        escalate.text
+    );
+
+    // Dropping the session revokes its token.
+    let grant_count_before = h.state().mcp.sessions.len();
+    drop(tools);
+    assert_eq!(h.state().mcp.sessions.len() + 1, grant_count_before);
+
+    h.handle.shutdown().await;
+}

@@ -232,6 +232,21 @@ impl AgentManager {
 
     /// Installs the provider that gives every Claude Code and ACP session the KingsCode MCP
     /// server. Only the first provider set is kept; sessions started earlier run without it.
+    /// The KingsCode MCP grant source handed to a new session of `kind`. Every provider gets it;
+    /// the match is exhaustive so a new provider kind can't be added without deciding how its
+    /// sessions reach KingsCode's tools (subagent delegation, messaging the user, ...).
+    fn session_mcp_provider(&self, kind: ProviderKind) -> Option<Arc<dyn McpSessionProvider>> {
+        match kind {
+            // Claude Code reads a private `--mcp-config` file.
+            ProviderKind::ClaudeCode => {}
+            // ACP agents get an `mcpServers` entry when they advertise HTTP MCP.
+            ProviderKind::Acp => {}
+            // Native providers call the server through `native_mcp::KingsCodeTools`.
+            ProviderKind::Subq => {}
+        }
+        self.mcp_provider.get().cloned()
+    }
+
     pub fn set_mcp_provider(&self, provider: Arc<dyn McpSessionProvider>) {
         if self.mcp_provider.set(provider).is_err() {
             warn!("MCP provider already set; keeping the first one");
@@ -1222,6 +1237,7 @@ impl AgentManager {
                     self.active_turns_hook.clone(),
                     Some(turn_ended_hook),
                     checkpoint_hook,
+                    self.session_mcp_provider(ProviderKind::Subq),
                 );
                 SessionHandle {
                     tx,
@@ -1257,7 +1273,7 @@ impl AgentManager {
                         self.active_turns_hook.clone(),
                         Some(turn_ended_hook),
                         checkpoint_hook,
-                        self.mcp_provider.get().cloned(),
+                        self.session_mcp_provider(ProviderKind::ClaudeCode),
                     );
                 SessionHandle {
                     tx,
@@ -1280,7 +1296,7 @@ impl AgentManager {
                     self.active_turns_hook.clone(),
                     Some(turn_ended_hook),
                     checkpoint_hook,
-                    self.mcp_provider.get().cloned(),
+                    self.session_mcp_provider(ProviderKind::Acp),
                 );
                 SessionHandle {
                     tx,

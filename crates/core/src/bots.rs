@@ -6,9 +6,9 @@
 use std::path::{Path, PathBuf};
 
 use kingscode_protocol::{
-    Bot, BotAvatar, BotLimits, BotNotificationPolicy, BotRun, BotRunStatus, BotTools, Notification,
-    NotificationAction, NotificationLevel, NotificationSourceKind, RuntimeMode, TaskModelSelection,
-    Thread,
+    Bot, BotAvatar, BotItem, BotItemEvent, BotItemLink, BotItemQuestion, BotItemStatus, BotLimits,
+    BotNotificationPolicy, BotRun, BotRunStatus, BotTools, Notification, NotificationAction,
+    NotificationLevel, NotificationSourceKind, RuntimeMode, TaskModelSelection, Thread,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -32,6 +32,19 @@ const NOTIFICATION_COLUMNS: &str = "id, source_kind, source_id, level, title, bo
 /// Columns `row_to_bot_run` reads, in `SELECT` order.
 const BOT_RUN_COLUMNS: &str = "id, bot_id, automation_id, thread_id, subject, status, summary, \
     error, started_at_ms, finished_at_ms";
+
+/// Columns `row_to_bot_item` reads, in `SELECT` order.
+const BOT_ITEM_COLUMNS: &str = "id, bot_id, number, title, done_means, status, question_json, \
+    links_json, version, created_at_ms, updated_at_ms";
+
+/// Columns `row_to_bot_item_event` reads, in `SELECT` order.
+const BOT_ITEM_EVENT_COLUMNS: &str = "id, item_id, actor, kind, body, created_at_ms";
+
+/// How many links one item may carry.
+const BOT_ITEM_LINK_LIMIT: usize = 20;
+
+/// How many choices an item's question may offer.
+const BOT_ITEM_OPTION_LIMIT: usize = 6;
 
 /// How many notifications the inbox keeps before the oldest are pruned.
 const NOTIFICATION_KEEP: i64 = 500;
@@ -160,6 +173,29 @@ fn parse_bot_run_status(raw: &str) -> BotRunStatus {
     }
 }
 
+/// Stores `BotItemStatus` as the lowercase word the migration documents.
+fn bot_item_status_str(status: BotItemStatus) -> &'static str {
+    match status {
+        BotItemStatus::Planned => "planned",
+        BotItemStatus::Working => "working",
+        BotItemStatus::Waiting => "waiting",
+        BotItemStatus::NeedsYou => "needs_you",
+        BotItemStatus::Done => "done",
+        BotItemStatus::Canceled => "canceled",
+    }
+}
+
+fn parse_bot_item_status(raw: &str) -> BotItemStatus {
+    match raw {
+        "working" => BotItemStatus::Working,
+        "waiting" => BotItemStatus::Waiting,
+        "needs_you" => BotItemStatus::NeedsYou,
+        "done" => BotItemStatus::Done,
+        "canceled" => BotItemStatus::Canceled,
+        _ => BotItemStatus::Planned,
+    }
+}
+
 /// A name cut to `max_chars` characters without splitting one.
 fn truncate_chars(text: &str, max_chars: usize) -> &str {
     match text.char_indices().nth(max_chars) {
@@ -185,6 +221,134 @@ fn validate_bot_name(name: &str) -> Result<String, CoreError> {
         ));
     }
     Ok(trimmed.to_string())
+}
+
+/// Validates an item title and returns it trimmed.
+fn validate_item_title(title: &str) -> Result<String, CoreError> {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return Err(CoreError::InvalidInput(
+            "item title cannot be empty".to_string(),
+        ));
+    }
+    if trimmed.chars().count() > 200 {
+        return Err(CoreError::InvalidInput(
+            "item title must be 200 characters or fewer".to_string(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Validates what finishing an item means; blank text means nothing at all.
+fn normalize_done_means(text: Option<String>) -> Result<Option<String>, CoreError> {
+    match text {
+        Some(text) => {
+            let trimmed = text.trim();
+            if trimmed.chars().count() > 1000 {
+                return Err(CoreError::InvalidInput(
+                    "done means must be 1000 characters or fewer".to_string(),
+                ));
+            }
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(trimmed.to_string()))
+            }
+        }
+        None => Ok(None),
+    }
+}
+
+/// Validates a question and returns it with its text trimmed.
+fn validate_item_question(question: BotItemQuestion) -> Result<BotItemQuestion, CoreError> {
+    let ask = question.ask.trim();
+    if ask.is_empty() {
+        return Err(CoreError::InvalidInput(
+            "an item question cannot be empty".to_string(),
+        ));
+    }
+    if ask.chars().count() > 1000 {
+        return Err(CoreError::InvalidInput(
+            "an item question must be 1000 characters or fewer".to_string(),
+        ));
+    }
+    if question.options.len() > BOT_ITEM_OPTION_LIMIT {
+        return Err(CoreError::InvalidInput(format!(
+            "an item question offers at most {BOT_ITEM_OPTION_LIMIT} options"
+        )));
+    }
+    let mut options = Vec::with_capacity(question.options.len());
+    for option in &question.options {
+        let trimmed = option.trim();
+        if trimmed.is_empty() {
+            return Err(CoreError::InvalidInput(
+                "item question options cannot be empty".to_string(),
+            ));
+        }
+        if trimmed.chars().count() > 100 {
+            return Err(CoreError::InvalidInput(
+                "item question options must be 100 characters or fewer".to_string(),
+            ));
+        }
+        options.push(trimmed.to_string());
+    }
+    let recommended = match question.recommended {
+        Some(recommended) => {
+            let trimmed = recommended.trim();
+            if !options.iter().any(|option| option == trimmed) {
+                return Err(CoreError::InvalidInput(
+                    "the recommended option must be one of the options".to_string(),
+                ));
+            }
+            Some(trimmed.to_string())
+        }
+        None => None,
+    };
+    Ok(BotItemQuestion {
+        ask: ask.to_string(),
+        options,
+        recommended,
+    })
+}
+
+/// Applies an item's invariant: a question always travels with `NeedsYou`, and `NeedsYou`
+/// always carries a question. So asking forces the status, and any other status clears it.
+fn normalize_item_state(
+    status: BotItemStatus,
+    question: Option<BotItemQuestion>,
+) -> Result<(BotItemStatus, Option<BotItemQuestion>), CoreError> {
+    let question = match question {
+        Some(question) => match validate_item_question(question) {
+            Ok(question) => Some(question),
+            Err(err) => return Err(err),
+        },
+        None => None,
+    };
+    if question.is_some() {
+        return Ok((BotItemStatus::NeedsYou, question));
+    }
+    if status == BotItemStatus::NeedsYou {
+        return Err(CoreError::InvalidInput(
+            "a needs_you item must carry a question".to_string(),
+        ));
+    }
+    Ok((status, None))
+}
+
+/// Deduplicates an item's links, keeping their order, and enforces the per-item limit.
+fn normalize_item_links(links: Vec<BotItemLink>) -> Result<Vec<BotItemLink>, CoreError> {
+    let mut unique: Vec<BotItemLink> = Vec::with_capacity(links.len());
+    for link in links {
+        if !unique.contains(&link) {
+            unique.push(link);
+        }
+    }
+    if unique.len() > BOT_ITEM_LINK_LIMIT {
+        return Err(CoreError::InvalidInput(format!(
+            "an item carries at most {BOT_ITEM_LINK_LIMIT} links"
+        )));
+    }
+    Ok(unique)
 }
 
 /// Turns a bot name into a stable, URL-safe slug: lowercase ASCII alphanumerics with runs of
@@ -246,6 +410,27 @@ pub struct NewNotification {
     pub title: String,
     pub body: Option<String>,
     pub actions: Vec<NotificationAction>,
+}
+
+/// One of a bot's tracked commitments to create.
+#[derive(Debug, Clone)]
+pub struct NewBotItem {
+    pub title: String,
+    pub done_means: Option<String>,
+    pub status: BotItemStatus,
+    pub question: Option<BotItemQuestion>,
+    pub links: Vec<BotItemLink>,
+}
+
+/// The fields an item update may change. `None` keeps a field; `Some(None)` clears one.
+#[derive(Debug, Clone, Default)]
+pub struct BotItemPatch {
+    pub title: Option<String>,
+    pub done_means: Option<Option<String>>,
+    pub status: Option<BotItemStatus>,
+    pub question: Option<Option<BotItemQuestion>>,
+    /// Links to append; links the item already has are ignored.
+    pub add_links: Vec<BotItemLink>,
 }
 
 /// How a recorded run result changed the bot's failure streak.
@@ -470,6 +655,139 @@ fn row_to_bot_run(row: &SqliteRow) -> Result<BotRun, CoreError> {
         started_at: iso_from_ms(started_at_ms),
         finished_at: finished_at_ms.map(iso_from_ms),
     })
+}
+
+fn row_to_bot_item(row: &SqliteRow) -> Result<BotItem, CoreError> {
+    let id = match row_str(row, "id") {
+        Ok(value) => value,
+        Err(err) => return Err(err),
+    };
+    let bot_id = match row_str(row, "bot_id") {
+        Ok(value) => value,
+        Err(err) => return Err(err),
+    };
+    let number = match row_i64(row, "number") {
+        Ok(value) => value,
+        Err(err) => return Err(err),
+    };
+    let title = match row_str(row, "title") {
+        Ok(value) => value,
+        Err(err) => return Err(err),
+    };
+    let done_means = match row_opt_str(row, "done_means") {
+        Ok(value) => value,
+        Err(err) => return Err(err),
+    };
+    let status_raw = match row_str(row, "status") {
+        Ok(value) => value,
+        Err(err) => return Err(err),
+    };
+    let question: Option<BotItemQuestion> =
+        match decode_opt_row(row, "question_json", "item question") {
+            Ok(value) => value,
+            Err(err) => return Err(err),
+        };
+    let links: Vec<BotItemLink> = match decode_row(row, "links_json", "item links") {
+        Ok(value) => value,
+        Err(err) => return Err(err),
+    };
+    let version = match row_i64(row, "version") {
+        Ok(value) => value,
+        Err(err) => return Err(err),
+    };
+    let created_at_ms = match row_i64(row, "created_at_ms") {
+        Ok(value) => value,
+        Err(err) => return Err(err),
+    };
+    let updated_at_ms = match row_i64(row, "updated_at_ms") {
+        Ok(value) => value,
+        Err(err) => return Err(err),
+    };
+    Ok(BotItem {
+        id,
+        bot_id,
+        number,
+        title,
+        done_means,
+        status: parse_bot_item_status(&status_raw),
+        question,
+        links,
+        version,
+        created_at: iso_from_ms(created_at_ms),
+        updated_at: iso_from_ms(updated_at_ms),
+    })
+}
+
+fn row_to_bot_item_event(row: &SqliteRow) -> Result<BotItemEvent, CoreError> {
+    let id = match row_str(row, "id") {
+        Ok(value) => value,
+        Err(err) => return Err(err),
+    };
+    let item_id = match row_str(row, "item_id") {
+        Ok(value) => value,
+        Err(err) => return Err(err),
+    };
+    let actor = match row_str(row, "actor") {
+        Ok(value) => value,
+        Err(err) => return Err(err),
+    };
+    let kind = match row_str(row, "kind") {
+        Ok(value) => value,
+        Err(err) => return Err(err),
+    };
+    let body = match row_opt_str(row, "body") {
+        Ok(value) => value,
+        Err(err) => return Err(err),
+    };
+    let created_at_ms = match row_i64(row, "created_at_ms") {
+        Ok(value) => value,
+        Err(err) => return Err(err),
+    };
+    Ok(BotItemEvent {
+        id,
+        item_id,
+        actor,
+        kind,
+        body,
+        created_at: iso_from_ms(created_at_ms),
+    })
+}
+
+/// The text a link carries, used as the body of its `link` event.
+fn bot_item_link_target(link: &BotItemLink) -> &str {
+    match link {
+        BotItemLink::Thread { thread_id } => thread_id,
+        BotItemLink::Url { url } => url,
+    }
+}
+
+/// Inserts one item event inside an open transaction, so a mutation and its history commit
+/// together.
+async fn insert_bot_item_event(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    item_id: &str,
+    actor: &str,
+    kind: &str,
+    body: Option<&str>,
+    now_ms: i64,
+) -> Result<(), CoreError> {
+    let id = Uuid::new_v4().to_string();
+    if let Err(err) = sqlx::query(
+        "INSERT INTO bot_item_events (id, item_id, actor, kind, body, created_at_ms) \
+         VALUES (?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&id)
+    .bind(item_id)
+    .bind(actor)
+    .bind(kind)
+    .bind(body)
+    .bind(now_ms)
+    .execute(&mut **tx)
+    .await
+    {
+        return Err(db_err("insert bot item event", err));
+    }
+    Ok(())
 }
 
 impl CoreStore {
@@ -1206,6 +1524,449 @@ impl CoreStore {
         {
             Ok(done) => Ok(done.rows_affected()),
             Err(err) => Err(db_err("reconcile_bot_runs", err)),
+        }
+    }
+
+    // ---- Bot items -------------------------------------------------------------------------
+
+    /// Creates an item, numbered after the bot's existing ones.
+    ///
+    /// The numbering, the insert and the opening `status` event share one transaction, so two
+    /// runs creating items at once cannot hand out the same number.
+    ///
+    /// # Errors
+    /// `InvalidInput` when a field breaks the item rules; `Serialization` when a value cannot be
+    /// encoded; `Database` when the rows cannot be written or read back.
+    pub async fn create_bot_item(
+        &self,
+        bot_id: &str,
+        input: NewBotItem,
+        actor: &str,
+    ) -> Result<BotItem, CoreError> {
+        let NewBotItem {
+            title,
+            done_means,
+            status,
+            question,
+            links,
+        } = input;
+        let title = match validate_item_title(&title) {
+            Ok(title) => title,
+            Err(err) => return Err(err),
+        };
+        let done_means = match normalize_done_means(done_means) {
+            Ok(done_means) => done_means,
+            Err(err) => return Err(err),
+        };
+        let (status, question) = match normalize_item_state(status, question) {
+            Ok(state) => state,
+            Err(err) => return Err(err),
+        };
+        let links = match normalize_item_links(links) {
+            Ok(links) => links,
+            Err(err) => return Err(err),
+        };
+        let question_json = match &question {
+            Some(question) => match encode_json(question, "item question") {
+                Ok(json) => Some(json),
+                Err(err) => return Err(err),
+            },
+            None => None,
+        };
+        let links_json = match encode_json(&links, "item links") {
+            Ok(json) => json,
+            Err(err) => return Err(err),
+        };
+        let item_id = Uuid::new_v4().to_string();
+        let now_ms = now_epoch_ms();
+
+        let mut tx = match self.db().writer().begin().await {
+            Ok(tx) => tx,
+            Err(err) => return Err(db_err("create_bot_item begin", err)),
+        };
+        let number = match sqlx::query_scalar::<_, i64>(
+            "SELECT COALESCE(MAX(number), 0) + 1 FROM bot_items WHERE bot_id = ?",
+        )
+        .bind(bot_id)
+        .fetch_one(&mut *tx)
+        .await
+        {
+            Ok(number) => number,
+            Err(err) => return Err(db_err("create_bot_item number", err)),
+        };
+        if let Err(err) = sqlx::query(
+            "INSERT INTO bot_items (id, bot_id, number, title, done_means, status, question_json, \
+             links_json, version, created_at_ms, updated_at_ms) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&item_id)
+        .bind(bot_id)
+        .bind(number)
+        .bind(&title)
+        .bind(&done_means)
+        .bind(bot_item_status_str(status))
+        .bind(&question_json)
+        .bind(&links_json)
+        .bind(1_i64)
+        .bind(now_ms)
+        .bind(now_ms)
+        .execute(&mut *tx)
+        .await
+        {
+            return Err(db_err("create_bot_item insert", err));
+        }
+        if let Err(err) = insert_bot_item_event(
+            &mut tx,
+            &item_id,
+            actor,
+            "status",
+            Some(bot_item_status_str(status)),
+            now_ms,
+        )
+        .await
+        {
+            return Err(err);
+        }
+        if let Err(err) = tx.commit().await {
+            return Err(db_err("create_bot_item commit", err));
+        }
+        self.get_bot_item(&item_id).await
+    }
+
+    /// Applies `patch` to an item; omitted fields keep their stored value.
+    ///
+    /// A question and the `NeedsYou` status always move together, so a status move away from
+    /// `NeedsYou` clears the question and asking a new one forces `NeedsYou`. Every update bumps
+    /// the version, which a caller can pin with `expected_version`.
+    ///
+    /// # Errors
+    /// `NotFound` when no item has `item_id`; `InvalidInput` when the patch breaks the item
+    /// rules or `expected_version` is stale; `Serialization` when a value cannot be encoded;
+    /// `Database` when the rows cannot be written or read back.
+    pub async fn update_bot_item(
+        &self,
+        item_id: &str,
+        patch: BotItemPatch,
+        expected_version: Option<i64>,
+        actor: &str,
+    ) -> Result<BotItem, CoreError> {
+        let mut tx = match self.db().writer().begin().await {
+            Ok(tx) => tx,
+            Err(err) => return Err(db_err("update_bot_item begin", err)),
+        };
+        let row_opt = match sqlx::query(&format!(
+            "SELECT {BOT_ITEM_COLUMNS} FROM bot_items WHERE id = ?"
+        ))
+        .bind(item_id)
+        .fetch_optional(&mut *tx)
+        .await
+        {
+            Ok(row_opt) => row_opt,
+            Err(err) => return Err(db_err("update_bot_item read", err)),
+        };
+        let existing = match row_opt {
+            Some(row) => match row_to_bot_item(&row) {
+                Ok(item) => item,
+                Err(err) => return Err(err),
+            },
+            None => return Err(CoreError::NotFound(format!("bot item '{item_id}'"))),
+        };
+        if let Some(expected) = expected_version
+            && expected != existing.version
+        {
+            return Err(CoreError::InvalidInput(
+                "the item changed; read it again".to_string(),
+            ));
+        }
+
+        let title = match patch.title {
+            Some(title) => match validate_item_title(&title) {
+                Ok(title) => title,
+                Err(err) => return Err(err),
+            },
+            None => existing.title.clone(),
+        };
+        let done_means = match patch.done_means {
+            Some(done_means) => match normalize_done_means(done_means) {
+                Ok(done_means) => done_means,
+                Err(err) => return Err(err),
+            },
+            None => existing.done_means.clone(),
+        };
+        let status = match patch.status {
+            Some(status) => status,
+            None => existing.status,
+        };
+        let question = match patch.question {
+            Some(question) => question,
+            None => existing.question.clone(),
+        };
+        // A move out of `NeedsYou` answers nothing, so the question goes with the status.
+        let question = match patch.status {
+            Some(status) if status != BotItemStatus::NeedsYou => None,
+            _ => question,
+        };
+        let (status, question) = match normalize_item_state(status, question) {
+            Ok(state) => state,
+            Err(err) => return Err(err),
+        };
+
+        let requested_links = match normalize_item_links(patch.add_links) {
+            Ok(links) => links,
+            Err(err) => return Err(err),
+        };
+        let mut new_links = Vec::new();
+        for link in requested_links {
+            if !existing.links.contains(&link) {
+                new_links.push(link);
+            }
+        }
+        if existing.links.len() + new_links.len() > BOT_ITEM_LINK_LIMIT {
+            return Err(CoreError::InvalidInput(format!(
+                "an item carries at most {BOT_ITEM_LINK_LIMIT} links"
+            )));
+        }
+        let mut links = existing.links.clone();
+        links.extend(new_links.iter().cloned());
+
+        let question_json = match &question {
+            Some(question) => match encode_json(question, "item question") {
+                Ok(json) => Some(json),
+                Err(err) => return Err(err),
+            },
+            None => None,
+        };
+        let links_json = match encode_json(&links, "item links") {
+            Ok(json) => json,
+            Err(err) => return Err(err),
+        };
+        let version = existing.version + 1;
+        let now_ms = now_epoch_ms();
+
+        if let Err(err) = sqlx::query(
+            "UPDATE bot_items SET title = ?, done_means = ?, status = ?, question_json = ?, \
+             links_json = ?, version = ?, updated_at_ms = ? WHERE id = ?",
+        )
+        .bind(&title)
+        .bind(&done_means)
+        .bind(bot_item_status_str(status))
+        .bind(&question_json)
+        .bind(&links_json)
+        .bind(version)
+        .bind(now_ms)
+        .bind(item_id)
+        .execute(&mut *tx)
+        .await
+        {
+            return Err(db_err("update_bot_item update", err));
+        }
+        if status != existing.status
+            && let Err(err) = insert_bot_item_event(
+                &mut tx,
+                item_id,
+                actor,
+                "status",
+                Some(bot_item_status_str(status)),
+                now_ms,
+            )
+            .await
+        {
+            return Err(err);
+        }
+        for link in &new_links {
+            if let Err(err) = insert_bot_item_event(
+                &mut tx,
+                item_id,
+                actor,
+                "link",
+                Some(bot_item_link_target(link)),
+                now_ms,
+            )
+            .await
+            {
+                return Err(err);
+            }
+        }
+        if let Err(err) = tx.commit().await {
+            return Err(db_err("update_bot_item commit", err));
+        }
+        self.get_bot_item(item_id).await
+    }
+
+    /// Appends one event to an item's history, keeping at most 4000 characters of body.
+    ///
+    /// # Errors
+    /// `NotFound` when no item has `item_id`; `Database` when the row cannot be written or read
+    /// back.
+    pub async fn add_bot_item_event(
+        &self,
+        item_id: &str,
+        actor: &str,
+        kind: &str,
+        body: Option<&str>,
+    ) -> Result<BotItemEvent, CoreError> {
+        if let Err(err) = self.get_bot_item(item_id).await {
+            return Err(err);
+        }
+        let body = body.map(|text| truncate_chars(text, 4000).to_string());
+        let id = Uuid::new_v4().to_string();
+        if let Err(err) = sqlx::query(
+            "INSERT INTO bot_item_events (id, item_id, actor, kind, body, created_at_ms) \
+             VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&id)
+        .bind(item_id)
+        .bind(actor)
+        .bind(kind)
+        .bind(&body)
+        .bind(now_epoch_ms())
+        .execute(self.db().writer())
+        .await
+        {
+            return Err(db_err("add_bot_item_event", err));
+        }
+        self.get_bot_item_event(&id).await
+    }
+
+    /// Reads one item.
+    ///
+    /// # Errors
+    /// `NotFound` when no item has `item_id`.
+    pub async fn get_bot_item(&self, item_id: &str) -> Result<BotItem, CoreError> {
+        let row_opt = match sqlx::query(&format!(
+            "SELECT {BOT_ITEM_COLUMNS} FROM bot_items WHERE id = ?"
+        ))
+        .bind(item_id)
+        .fetch_optional(self.db().reader())
+        .await
+        {
+            Ok(row_opt) => row_opt,
+            Err(err) => return Err(db_err("get_bot_item", err)),
+        };
+        match row_opt {
+            Some(row) => row_to_bot_item(&row),
+            None => Err(CoreError::NotFound(format!("bot item '{item_id}'"))),
+        }
+    }
+
+    /// Reads one of a bot's items by its `number`.
+    ///
+    /// # Errors
+    /// `NotFound` when the bot has no item with that number.
+    pub async fn get_bot_item_by_number(
+        &self,
+        bot_id: &str,
+        number: i64,
+    ) -> Result<BotItem, CoreError> {
+        let row_opt = match sqlx::query(&format!(
+            "SELECT {BOT_ITEM_COLUMNS} FROM bot_items WHERE bot_id = ? AND number = ?"
+        ))
+        .bind(bot_id)
+        .bind(number)
+        .fetch_optional(self.db().reader())
+        .await
+        {
+            Ok(row_opt) => row_opt,
+            Err(err) => return Err(db_err("get_bot_item_by_number", err)),
+        };
+        match row_opt {
+            Some(row) => row_to_bot_item(&row),
+            None => Err(CoreError::NotFound(format!(
+                "bot item #{number} of bot '{bot_id}'"
+            ))),
+        }
+    }
+
+    /// A bot's items: the ones needing the user first, then the rest by how recently they
+    /// changed. Closed items come last and only when `include_closed` is set.
+    ///
+    /// # Errors
+    /// `Database` when the rows cannot be read.
+    pub async fn list_bot_items(
+        &self,
+        bot_id: &str,
+        include_closed: bool,
+    ) -> Result<Vec<BotItem>, CoreError> {
+        let rows = match sqlx::query(&format!(
+            "SELECT {BOT_ITEM_COLUMNS} FROM bot_items WHERE bot_id = ? \
+             AND (? = 1 OR status NOT IN ('done', 'canceled')) \
+             ORDER BY CASE status \
+                 WHEN 'needs_you' THEN 0 \
+                 WHEN 'working' THEN 1 \
+                 WHEN 'waiting' THEN 2 \
+                 WHEN 'planned' THEN 3 \
+                 ELSE 4 END, \
+             updated_at_ms DESC, rowid DESC"
+        ))
+        .bind(bot_id)
+        .bind(i64::from(include_closed))
+        .fetch_all(self.db().reader())
+        .await
+        {
+            Ok(rows) => rows,
+            Err(err) => return Err(db_err("list_bot_items", err)),
+        };
+        rows.iter().map(row_to_bot_item).collect()
+    }
+
+    /// An item's events, oldest first.
+    ///
+    /// # Errors
+    /// `Database` when the rows cannot be read.
+    pub async fn list_bot_item_events(
+        &self,
+        item_id: &str,
+    ) -> Result<Vec<BotItemEvent>, CoreError> {
+        let rows = match sqlx::query(&format!(
+            "SELECT {BOT_ITEM_EVENT_COLUMNS} FROM bot_item_events WHERE item_id = ? \
+             ORDER BY created_at_ms, rowid"
+        ))
+        .bind(item_id)
+        .fetch_all(self.db().reader())
+        .await
+        {
+            Ok(rows) => rows,
+            Err(err) => return Err(db_err("list_bot_item_events", err)),
+        };
+        rows.iter().map(row_to_bot_item_event).collect()
+    }
+
+    /// How many of a bot's items are waiting on the user.
+    ///
+    /// # Errors
+    /// `Database` when the count cannot be read.
+    pub async fn count_bot_items_needing_you(&self, bot_id: &str) -> Result<i64, CoreError> {
+        match sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM bot_items WHERE bot_id = ? AND status = ?",
+        )
+        .bind(bot_id)
+        .bind(bot_item_status_str(BotItemStatus::NeedsYou))
+        .fetch_one(self.db().reader())
+        .await
+        {
+            Ok(count) => Ok(count),
+            Err(err) => Err(db_err("count_bot_items_needing_you", err)),
+        }
+    }
+
+    /// Reads one event.
+    ///
+    /// # Errors
+    /// `NotFound` when no event has `event_id`.
+    async fn get_bot_item_event(&self, event_id: &str) -> Result<BotItemEvent, CoreError> {
+        let row_opt = match sqlx::query(&format!(
+            "SELECT {BOT_ITEM_EVENT_COLUMNS} FROM bot_item_events WHERE id = ?"
+        ))
+        .bind(event_id)
+        .fetch_optional(self.db().reader())
+        .await
+        {
+            Ok(row_opt) => row_opt,
+            Err(err) => return Err(db_err("get_bot_item_event", err)),
+        };
+        match row_opt {
+            Some(row) => row_to_bot_item_event(&row),
+            None => Err(CoreError::NotFound(format!("bot item event '{event_id}'"))),
         }
     }
 

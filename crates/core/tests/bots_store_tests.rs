@@ -3,11 +3,13 @@
 use std::fmt::Debug;
 
 use kingscode_core::bots::bot_slug_from_name;
-use kingscode_core::{BotPatch, CoreDb, CoreError, CoreStore, NewBot, NewNotification};
+use kingscode_core::{
+    BotItemPatch, BotPatch, CoreDb, CoreError, CoreStore, NewBot, NewBotItem, NewNotification,
+};
 use kingscode_protocol::{
-    BotAvatar, BotRunStatus, BotTools, NotificationAction, NotificationLevel,
-    NotificationSourceKind, Project, ProjectAddParams, RuntimeMode, TaskModelSelection, Thread,
-    ThreadCreateParams,
+    BotAvatar, BotItemLink, BotItemQuestion, BotItemStatus, BotRunStatus, BotTools,
+    NotificationAction, NotificationLevel, NotificationSourceKind, Project, ProjectAddParams,
+    RuntimeMode, TaskModelSelection, Thread, ThreadCreateParams,
 };
 
 fn ok_or_panic<T, E: Debug>(res: Result<T, E>, ctx: &str) -> T {
@@ -31,6 +33,24 @@ fn new_bot(name: &str, home_root: &std::path::Path) -> NewBot {
         },
         runtime_mode: RuntimeMode::Auto,
         home_root: home_root.to_path_buf(),
+    }
+}
+
+fn new_item(title: &str) -> NewBotItem {
+    NewBotItem {
+        title: title.to_string(),
+        done_means: None,
+        status: BotItemStatus::Planned,
+        question: None,
+        links: Vec::new(),
+    }
+}
+
+fn new_question(ask: &str, options: &[&str], recommended: Option<&str>) -> BotItemQuestion {
+    BotItemQuestion {
+        ask: ask.to_string(),
+        options: options.iter().map(|option| option.to_string()).collect(),
+        recommended: recommended.map(|value| value.to_string()),
     }
 }
 
@@ -728,6 +748,564 @@ async fn reconcile_bot_runs_fails_a_running_run() {
         ok_or_panic(store.reconcile_bot_runs().await, "reconcile again"),
         0
     );
+
+    db.close().await;
+}
+
+#[tokio::test]
+async fn bot_item_numbers_are_per_bot_and_read_back_by_number() {
+    let data_dir = ok_or_panic(tempfile::tempdir(), "tempdir");
+    let home_root = ok_or_panic(tempfile::tempdir(), "home root");
+    let db = ok_or_panic(CoreDb::open(data_dir.path()).await, "CoreDb::open");
+    let store = CoreStore::new(db.clone());
+
+    let first_bot = ok_or_panic(
+        store
+            .create_bot(new_bot("PR Reviewer!", home_root.path()))
+            .await,
+        "create first bot",
+    );
+    let second_bot = ok_or_panic(
+        store
+            .create_bot(new_bot("Issue Triager!", home_root.path()))
+            .await,
+        "create second bot",
+    );
+
+    let first = ok_or_panic(
+        store
+            .create_bot_item(&first_bot.id, new_item("  First item  "), "bot")
+            .await,
+        "create first item",
+    );
+    assert_eq!(first.number, 1);
+    assert_eq!(first.version, 1);
+    assert_eq!(first.bot_id, first_bot.id);
+    assert_eq!(first.title, "First item");
+    assert_eq!(first.done_means, None);
+    assert_eq!(first.status, BotItemStatus::Planned);
+    assert_eq!(first.question, None);
+    assert!(first.links.is_empty());
+    assert_eq!(first.created_at, first.updated_at);
+
+    let second = ok_or_panic(
+        store
+            .create_bot_item(&first_bot.id, new_item("Second item"), "bot")
+            .await,
+        "create second item",
+    );
+    let other_bot_item = ok_or_panic(
+        store
+            .create_bot_item(&second_bot.id, new_item("Other bot item"), "bot")
+            .await,
+        "create item for the other bot",
+    );
+    assert_eq!(second.number, 2);
+    assert_eq!(other_bot_item.number, 1);
+
+    let by_number = ok_or_panic(
+        store.get_bot_item_by_number(&first_bot.id, 2).await,
+        "get by number",
+    );
+    assert_eq!(by_number.id, second.id);
+
+    match store.get_bot_item_by_number(&first_bot.id, 9).await {
+        Err(CoreError::NotFound(_)) => {}
+        Ok(_) => panic!("expected an unknown number to be not found"),
+        Err(err) => panic!("expected NotFound, got: {err}"),
+    }
+
+    db.close().await;
+}
+
+#[tokio::test]
+async fn a_question_forces_needs_you_and_another_status_clears_it() {
+    let data_dir = ok_or_panic(tempfile::tempdir(), "tempdir");
+    let home_root = ok_or_panic(tempfile::tempdir(), "home root");
+    let db = ok_or_panic(CoreDb::open(data_dir.path()).await, "CoreDb::open");
+    let store = CoreStore::new(db.clone());
+
+    let bot = ok_or_panic(
+        store
+            .create_bot(new_bot("PR Reviewer!", home_root.path()))
+            .await,
+        "create_bot",
+    );
+
+    let mut input = new_item("Ask about the merge");
+    input.status = BotItemStatus::Working;
+    input.question = Some(new_question(
+        "Merge now or wait for CI?",
+        &["Merge now", "Wait for CI"],
+        Some("Wait for CI"),
+    ));
+    let asked = ok_or_panic(
+        store.create_bot_item(&bot.id, input, "bot").await,
+        "create item with a question",
+    );
+    assert_eq!(asked.status, BotItemStatus::NeedsYou);
+    let question = match &asked.question {
+        Some(question) => question,
+        None => panic!("expected the question to be kept"),
+    };
+    assert_eq!(question.ask, "Merge now or wait for CI?");
+    assert_eq!(question.options.len(), 2);
+    assert_eq!(question.recommended.as_deref(), Some("Wait for CI"));
+
+    let working = ok_or_panic(
+        store
+            .update_bot_item(
+                &asked.id,
+                BotItemPatch {
+                    status: Some(BotItemStatus::Working),
+                    ..BotItemPatch::default()
+                },
+                None,
+                "user",
+            )
+            .await,
+        "move to working",
+    );
+    assert_eq!(working.status, BotItemStatus::Working);
+    assert_eq!(working.question, None);
+    assert_eq!(working.version, 2);
+
+    db.close().await;
+}
+
+#[tokio::test]
+async fn bot_item_validation_rejects_bad_input() {
+    let data_dir = ok_or_panic(tempfile::tempdir(), "tempdir");
+    let home_root = ok_or_panic(tempfile::tempdir(), "home root");
+    let db = ok_or_panic(CoreDb::open(data_dir.path()).await, "CoreDb::open");
+    let store = CoreStore::new(db.clone());
+
+    let bot = ok_or_panic(
+        store
+            .create_bot(new_bot("PR Reviewer!", home_root.path()))
+            .await,
+        "create_bot",
+    );
+
+    match store.create_bot_item(&bot.id, new_item("   "), "bot").await {
+        Err(CoreError::InvalidInput(_)) => {}
+        Ok(_) => panic!("expected a blank title to be rejected"),
+        Err(err) => panic!("expected InvalidInput, got: {err}"),
+    }
+
+    match store
+        .create_bot_item(&bot.id, new_item(&"t".repeat(201)), "bot")
+        .await
+    {
+        Err(CoreError::InvalidInput(_)) => {}
+        Ok(_) => panic!("expected a long title to be rejected"),
+        Err(err) => panic!("expected InvalidInput, got: {err}"),
+    }
+
+    let mut needs_question = new_item("Blocked");
+    needs_question.status = BotItemStatus::NeedsYou;
+    match store.create_bot_item(&bot.id, needs_question, "bot").await {
+        Err(CoreError::InvalidInput(_)) => {}
+        Ok(_) => panic!("expected needs_you without a question to be rejected"),
+        Err(err) => panic!("expected InvalidInput, got: {err}"),
+    }
+
+    let mut wrong_recommendation = new_item("Pick one");
+    wrong_recommendation.question = Some(new_question(
+        "Which one?",
+        &["Left", "Right"],
+        Some("Middle"),
+    ));
+    match store
+        .create_bot_item(&bot.id, wrong_recommendation, "bot")
+        .await
+    {
+        Err(CoreError::InvalidInput(_)) => {}
+        Ok(_) => panic!("expected a recommended option outside the options to be rejected"),
+        Err(err) => panic!("expected InvalidInput, got: {err}"),
+    }
+
+    let mut too_many_options = new_item("Too many choices");
+    too_many_options.question = Some(new_question(
+        "Which one?",
+        &["one", "two", "three", "four", "five", "six", "seven"],
+        None,
+    ));
+    match store
+        .create_bot_item(&bot.id, too_many_options, "bot")
+        .await
+    {
+        Err(CoreError::InvalidInput(_)) => {}
+        Ok(_) => panic!("expected seven options to be rejected"),
+        Err(err) => panic!("expected InvalidInput, got: {err}"),
+    }
+
+    let mut too_many_links = new_item("Too many links");
+    too_many_links.links = (0..21)
+        .map(|index| BotItemLink::Url {
+            url: format!("https://example.com/{index}"),
+        })
+        .collect();
+    match store.create_bot_item(&bot.id, too_many_links, "bot").await {
+        Err(CoreError::InvalidInput(_)) => {}
+        Ok(_) => panic!("expected 21 links to be rejected"),
+        Err(err) => panic!("expected InvalidInput, got: {err}"),
+    }
+
+    let mut duplicate_links = new_item("One link, twice");
+    duplicate_links.links = vec![
+        BotItemLink::Thread {
+            thread_id: "t1".to_string(),
+        },
+        BotItemLink::Thread {
+            thread_id: "t1".to_string(),
+        },
+    ];
+    let deduplicated = ok_or_panic(
+        store.create_bot_item(&bot.id, duplicate_links, "bot").await,
+        "create item with duplicate links",
+    );
+    assert_eq!(deduplicated.links.len(), 1);
+
+    db.close().await;
+}
+
+#[tokio::test]
+async fn bot_item_version_conflict_is_refused() {
+    let data_dir = ok_or_panic(tempfile::tempdir(), "tempdir");
+    let home_root = ok_or_panic(tempfile::tempdir(), "home root");
+    let db = ok_or_panic(CoreDb::open(data_dir.path()).await, "CoreDb::open");
+    let store = CoreStore::new(db.clone());
+
+    let bot = ok_or_panic(
+        store
+            .create_bot(new_bot("PR Reviewer!", home_root.path()))
+            .await,
+        "create_bot",
+    );
+    let item = ok_or_panic(
+        store
+            .create_bot_item(&bot.id, new_item("Versioned"), "bot")
+            .await,
+        "create item",
+    );
+
+    let patch = || BotItemPatch {
+        title: Some("Renamed".to_string()),
+        ..BotItemPatch::default()
+    };
+
+    match store
+        .update_bot_item(&item.id, patch(), Some(item.version + 1), "user")
+        .await
+    {
+        Err(CoreError::InvalidInput(_)) => {}
+        Ok(_) => panic!("expected a stale version to be refused"),
+        Err(err) => panic!("expected InvalidInput, got: {err}"),
+    }
+
+    let updated = ok_or_panic(
+        store
+            .update_bot_item(&item.id, patch(), Some(item.version), "user")
+            .await,
+        "update with the current version",
+    );
+    assert_eq!(updated.title, "Renamed");
+    assert_eq!(updated.version, item.version + 1);
+
+    db.close().await;
+}
+
+#[tokio::test]
+async fn bot_items_list_orders_by_status_and_hides_closed_ones() {
+    let data_dir = ok_or_panic(tempfile::tempdir(), "tempdir");
+    let home_root = ok_or_panic(tempfile::tempdir(), "home root");
+    let db = ok_or_panic(CoreDb::open(data_dir.path()).await, "CoreDb::open");
+    let store = CoreStore::new(db.clone());
+
+    let bot = ok_or_panic(
+        store
+            .create_bot(new_bot("PR Reviewer!", home_root.path()))
+            .await,
+        "create_bot",
+    );
+
+    let statuses = [
+        BotItemStatus::Planned,
+        BotItemStatus::Planned,
+        BotItemStatus::Working,
+        BotItemStatus::Waiting,
+        BotItemStatus::Done,
+        BotItemStatus::Canceled,
+    ];
+    for (index, status) in statuses.iter().enumerate() {
+        let mut input = new_item(&format!("Item {index}"));
+        input.status = *status;
+        ok_or_panic(
+            store.create_bot_item(&bot.id, input, "bot").await,
+            "create item",
+        );
+    }
+    let mut blocked = new_item("Blocked");
+    blocked.question = Some(new_question("Which way?", &["Left", "Right"], None));
+    ok_or_panic(
+        store.create_bot_item(&bot.id, blocked, "bot").await,
+        "create blocked item",
+    );
+
+    let open = ok_or_panic(store.list_bot_items(&bot.id, false).await, "list open");
+    let open_statuses: Vec<BotItemStatus> = open.iter().map(|item| item.status).collect();
+    assert_eq!(
+        open_statuses,
+        vec![
+            BotItemStatus::NeedsYou,
+            BotItemStatus::Working,
+            BotItemStatus::Waiting,
+            BotItemStatus::Planned,
+            BotItemStatus::Planned,
+        ]
+    );
+    // Within a group the most recently changed item comes first; the second planned item
+    // was created after the first.
+    let planned_numbers: Vec<i64> = open
+        .iter()
+        .filter(|item| item.status == BotItemStatus::Planned)
+        .map(|item| item.number)
+        .collect();
+    assert_eq!(planned_numbers, vec![2, 1]);
+
+    let all = ok_or_panic(store.list_bot_items(&bot.id, true).await, "list all");
+    let all_statuses: Vec<BotItemStatus> = all.iter().map(|item| item.status).collect();
+    assert_eq!(
+        all_statuses,
+        vec![
+            BotItemStatus::NeedsYou,
+            BotItemStatus::Working,
+            BotItemStatus::Waiting,
+            BotItemStatus::Planned,
+            BotItemStatus::Planned,
+            BotItemStatus::Canceled,
+            BotItemStatus::Done,
+        ]
+    );
+
+    db.close().await;
+}
+
+#[tokio::test]
+async fn bot_item_events_track_create_status_and_links() {
+    let data_dir = ok_or_panic(tempfile::tempdir(), "tempdir");
+    let home_root = ok_or_panic(tempfile::tempdir(), "home root");
+    let db = ok_or_panic(CoreDb::open(data_dir.path()).await, "CoreDb::open");
+    let store = CoreStore::new(db.clone());
+
+    let bot = ok_or_panic(
+        store
+            .create_bot(new_bot("PR Reviewer!", home_root.path()))
+            .await,
+        "create_bot",
+    );
+    let item = ok_or_panic(
+        store
+            .create_bot_item(&bot.id, new_item("Tracked"), "bot")
+            .await,
+        "create item",
+    );
+
+    let created_events = ok_or_panic(
+        store.list_bot_item_events(&item.id).await,
+        "list events after create",
+    );
+    assert_eq!(created_events.len(), 1);
+    let created = match created_events.first() {
+        Some(event) => event,
+        None => panic!("expected the item's opening event"),
+    };
+    assert_eq!(created.kind, "status");
+    assert_eq!(created.actor, "bot");
+    assert_eq!(created.body.as_deref(), Some("planned"));
+
+    // A title-only change records no status event.
+    ok_or_panic(
+        store
+            .update_bot_item(
+                &item.id,
+                BotItemPatch {
+                    title: Some("Tracked again".to_string()),
+                    ..BotItemPatch::default()
+                },
+                None,
+                "user",
+            )
+            .await,
+        "rename item",
+    );
+
+    let thread_link = BotItemLink::Thread {
+        thread_id: "t1".to_string(),
+    };
+    let url_link = BotItemLink::Url {
+        url: "https://example.com/pr/1".to_string(),
+    };
+    ok_or_panic(
+        store
+            .update_bot_item(
+                &item.id,
+                BotItemPatch {
+                    status: Some(BotItemStatus::Working),
+                    add_links: vec![thread_link.clone(), url_link.clone()],
+                    ..BotItemPatch::default()
+                },
+                None,
+                "user",
+            )
+            .await,
+        "move to working and add links",
+    );
+
+    // Re-adding a link the item already carries records no event.
+    ok_or_panic(
+        store
+            .update_bot_item(
+                &item.id,
+                BotItemPatch {
+                    add_links: vec![thread_link.clone()],
+                    ..BotItemPatch::default()
+                },
+                None,
+                "user",
+            )
+            .await,
+        "re-add the same link",
+    );
+
+    ok_or_panic(
+        store
+            .add_bot_item_event(&item.id, "user", "comment", Some(&"c".repeat(5000)))
+            .await,
+        "add comment",
+    );
+
+    let events = ok_or_panic(store.list_bot_item_events(&item.id).await, "list events");
+    let kinds: Vec<&str> = events.iter().map(|event| event.kind.as_str()).collect();
+    assert_eq!(kinds, vec!["status", "status", "link", "link", "comment"]);
+    let bodies: Vec<Option<String>> = events.iter().map(|event| event.body.clone()).collect();
+    assert_eq!(
+        bodies,
+        vec![
+            Some("planned".to_string()),
+            Some("working".to_string()),
+            Some("t1".to_string()),
+            Some("https://example.com/pr/1".to_string()),
+            Some("c".repeat(4000)),
+        ]
+    );
+
+    let reread = ok_or_panic(store.get_bot_item(&item.id).await, "get item");
+    assert_eq!(reread.links.len(), 2);
+    assert_eq!(reread.version, 4);
+
+    db.close().await;
+}
+
+#[tokio::test]
+async fn count_bot_items_needing_you_tracks_open_questions() {
+    let data_dir = ok_or_panic(tempfile::tempdir(), "tempdir");
+    let home_root = ok_or_panic(tempfile::tempdir(), "home root");
+    let db = ok_or_panic(CoreDb::open(data_dir.path()).await, "CoreDb::open");
+    let store = CoreStore::new(db.clone());
+
+    let bot = ok_or_panic(
+        store
+            .create_bot(new_bot("PR Reviewer!", home_root.path()))
+            .await,
+        "create_bot",
+    );
+
+    let mut first = new_item("First question");
+    first.question = Some(new_question("Which way?", &["Left", "Right"], None));
+    let first = ok_or_panic(
+        store.create_bot_item(&bot.id, first, "bot").await,
+        "create first question",
+    );
+    let mut second = new_item("Second question");
+    second.question = Some(new_question("When?", &["Now", "Later"], None));
+    ok_or_panic(
+        store.create_bot_item(&bot.id, second, "bot").await,
+        "create second question",
+    );
+    ok_or_panic(
+        store
+            .create_bot_item(&bot.id, new_item("No question"), "bot")
+            .await,
+        "create plain item",
+    );
+
+    assert_eq!(
+        ok_or_panic(
+            store.count_bot_items_needing_you(&bot.id).await,
+            "count before"
+        ),
+        2
+    );
+
+    ok_or_panic(
+        store
+            .update_bot_item(
+                &first.id,
+                BotItemPatch {
+                    status: Some(BotItemStatus::Working),
+                    ..BotItemPatch::default()
+                },
+                None,
+                "user",
+            )
+            .await,
+        "answer the first question",
+    );
+    assert_eq!(
+        ok_or_panic(
+            store.count_bot_items_needing_you(&bot.id).await,
+            "count after"
+        ),
+        1
+    );
+
+    db.close().await;
+}
+
+#[tokio::test]
+async fn deleting_a_bot_removes_its_items() {
+    let data_dir = ok_or_panic(tempfile::tempdir(), "tempdir");
+    let home_root = ok_or_panic(tempfile::tempdir(), "home root");
+    let db = ok_or_panic(CoreDb::open(data_dir.path()).await, "CoreDb::open");
+    let store = CoreStore::new(db.clone());
+
+    let bot = ok_or_panic(
+        store
+            .create_bot(new_bot("PR Reviewer!", home_root.path()))
+            .await,
+        "create_bot",
+    );
+    let item = ok_or_panic(
+        store
+            .create_bot_item(&bot.id, new_item("Goes away"), "bot")
+            .await,
+        "create item",
+    );
+
+    ok_or_panic(store.delete_bot(&bot.id).await, "delete_bot");
+
+    match store.get_bot_item(&item.id).await {
+        Err(CoreError::NotFound(_)) => {}
+        Ok(_) => panic!("expected the item to be deleted with its bot"),
+        Err(err) => panic!("expected NotFound, got: {err}"),
+    }
+    let events = ok_or_panic(
+        store.list_bot_item_events(&item.id).await,
+        "list events of deleted item",
+    );
+    assert!(events.is_empty());
 
     db.close().await;
 }

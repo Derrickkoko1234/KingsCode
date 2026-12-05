@@ -464,6 +464,172 @@ pub struct BotRunNowResult {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Bot items
+// ---------------------------------------------------------------------------------------------
+
+/// Where one of a bot's tracked commitments stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum BotItemStatus {
+    /// Agreed to, not started.
+    Planned,
+    /// The bot is on it now.
+    Working,
+    /// Waiting on something that is not the user.
+    Waiting,
+    /// The bot is blocked on the user's answer.
+    NeedsYou,
+    Done,
+    Canceled,
+}
+
+impl BotItemStatus {
+    /// True once the item is over and no longer on the bot's plate.
+    pub fn is_closed(self) -> bool {
+        matches!(self, Self::Done | Self::Canceled)
+    }
+}
+
+/// The question an item asks the user, with the choices the bot suggests.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BotItemQuestion {
+    pub ask: String,
+    pub options: Vec<String>,
+    /// One of `options`, when the bot has a preference.
+    pub recommended: Option<String>,
+}
+
+/// Something related to an item: a chat or a page.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+#[ts(export)]
+pub enum BotItemLink {
+    Thread { thread_id: String },
+    Url { url: String },
+}
+
+/// One of a bot's tracked commitments, as the UI shows it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BotItem {
+    pub id: String,
+    pub bot_id: String,
+    /// The bot's own counter for its items; the user reads it as `#12`.
+    #[ts(type = "number")]
+    pub number: i64,
+    pub title: String,
+    /// What finishing the item looks like, in the user's words.
+    pub done_means: Option<String>,
+    pub status: BotItemStatus,
+    /// Set exactly when the status is `NeedsYou`.
+    pub question: Option<BotItemQuestion>,
+    pub links: Vec<BotItemLink>,
+    /// Bumped on every change, so a stale edit can be refused.
+    #[ts(type = "number")]
+    pub version: i64,
+    /// ISO 8601.
+    pub created_at: String,
+    /// ISO 8601.
+    pub updated_at: String,
+}
+
+/// One change to an item: a comment, a status move, an answer or a new link.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BotItemEvent {
+    pub id: String,
+    pub item_id: String,
+    /// `"bot"` or `"user"`.
+    pub actor: String,
+    /// `"comment"`, `"status"`, `"answer"` or `"link"`.
+    pub kind: String,
+    pub body: Option<String>,
+    /// ISO 8601.
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BotItemsListInput {
+    /// The bot id.
+    pub id: String,
+    #[serde(default)]
+    #[ts(optional)]
+    pub include_closed: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BotItemsListResult {
+    /// The bot's open items first, then closed ones when asked for.
+    pub items: Vec<BotItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BotItemShowInput {
+    /// The item id.
+    pub id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BotItemShowResult {
+    pub item: BotItem,
+    /// The item's events, oldest first.
+    pub events: Vec<BotItemEvent>,
+}
+
+/// `bots.items.answer`: answer the item's question.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BotItemAnswerInput {
+    /// The item id.
+    pub id: String,
+    pub answer: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BotItemSetStatusInput {
+    /// The item id.
+    pub id: String,
+    pub status: BotItemStatus,
+}
+
+/// `bots.items.comment`: add a comment to the item's history.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BotItemCommentInput {
+    /// The item id.
+    pub id: String,
+    pub body: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BotItemMutationResult {
+    pub item: BotItem,
+}
+
+// ---------------------------------------------------------------------------------------------
 // Bot schedules
 // ---------------------------------------------------------------------------------------------
 
@@ -757,6 +923,27 @@ mod tests {
             Err(err) => panic!("expected OpenThread to serialize: {err}"),
         };
         assert_eq!(json, r#"{"type":"open_thread","threadId":"t1"}"#);
+    }
+
+    #[test]
+    fn item_status_and_links_use_the_wire_spelling() {
+        let status = match serde_json::to_string(&BotItemStatus::NeedsYou) {
+            Ok(json) => json,
+            Err(err) => panic!("expected NeedsYou to serialize: {err}"),
+        };
+        assert_eq!(status, r#""needs_you""#);
+        assert!(!BotItemStatus::NeedsYou.is_closed());
+        assert!(BotItemStatus::Done.is_closed());
+        assert!(BotItemStatus::Canceled.is_closed());
+
+        let link = BotItemLink::Thread {
+            thread_id: "t".to_string(),
+        };
+        let json = match serde_json::to_string(&link) {
+            Ok(json) => json,
+            Err(err) => panic!("expected a thread link to serialize: {err}"),
+        };
+        assert_eq!(json, r#"{"type":"thread","threadId":"t"}"#);
     }
 
     #[test]

@@ -12,6 +12,8 @@ const { chromium } = require("playwright");
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "../../..");
 const WEB_DIST_DIR = path.join(REPO_ROOT, "apps/web/dist");
+// What each fake answers once its permission request is approved: fake-acp-agent, fake-claude-cli.
+const APPROVED_REPLY = /^(Approved and executed\.|permission_allowed)$/;
 
 const MIME_TYPES = {
   ".html": "text/html; charset=utf-8",
@@ -266,7 +268,15 @@ async function daemonWsRpcFromBrowser(page, ready, method, params = {}) {
 async function main() {
   const skipBuild = process.env.KINGSCODE_E2E_SKIP_BUILD === "1";
   if (!skipBuild) {
-    runCommand("cargo", ["build", "-p", "kingscode-test-fixtures", "--bin", "fake-acp-agent"]);
+    runCommand("cargo", [
+      "build",
+      "-p",
+      "kingscode-test-fixtures",
+      "--bin",
+      "fake-acp-agent",
+      "--bin",
+      "fake-claude-cli",
+    ]);
     runCommand("cargo", [
       "build",
       "-p",
@@ -282,9 +292,10 @@ async function main() {
   }
 
   const fakeAgentBin = path.join(REPO_ROOT, "target/debug/fake-acp-agent");
+  const fakeClaudeBin = path.join(REPO_ROOT, "target/debug/fake-claude-cli");
   const daemonBin = path.join(REPO_ROOT, "target/debug/kingscode-daemon-test");
-  if (!fs.existsSync(fakeAgentBin) || !fs.existsSync(daemonBin)) {
-    throw new Error("Missing built fake-acp-agent or kingscode-daemon-test binary");
+  if (!fs.existsSync(fakeAgentBin) || !fs.existsSync(fakeClaudeBin) || !fs.existsSync(daemonBin)) {
+    throw new Error("Missing built fake-acp-agent, fake-claude-cli or kingscode-daemon-test binary");
   }
 
   const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "kingscode-e2e-"));
@@ -304,6 +315,8 @@ async function main() {
       KINGSCODE_TEST_DATA_DIR: dataDir,
       KINGSCODE_TEST_ORIGINS: staticSrv.origin,
       KINGSCODE_FAKE_ACP_AGENT_BIN: fakeAgentBin,
+      // The built-in Claude Code agent would otherwise run a real `claude` on the machine.
+      KINGSCODE_FAKE_CLAUDE_CLI_BIN: fakeClaudeBin,
       KINGSCODE_TEST_SEED_PROJECT: seedRepo,
       // New threads default to Full access; this scenario exercises the approval card.
       KINGSCODE_TEST_UI_SETTINGS: JSON.stringify({ defaultRuntimeMode: "approval-required" }),
@@ -372,13 +385,13 @@ async function main() {
     await approveBtn.click();
     console.log("[e2e] Approved pending permission request");
 
-    await page.getByText("Approved and executed.").first().waitFor({ timeout: 20_000 });
-    console.log("[e2e] Observed fake-acp-agent streamed reply");
+    await page.getByText(APPROVED_REPLY).first().waitFor({ timeout: 20_000 });
+    console.log("[e2e] Observed the fake agent's reply after approval");
 
     // 3. Reload page and verify persisted prompt + reply reload from SQLite.
     await page.reload({ waitUntil: "domcontentloaded", timeout: 30_000 });
     await page.getByText("Please run trigger_permission now").first().waitFor({ timeout: 20_000 });
-    await page.getByText("Approved and executed.").first().waitFor({ timeout: 20_000 });
+    await page.getByText(APPROVED_REPLY).first().waitFor({ timeout: 20_000 });
     console.log("[e2e] Verified persistence across page reload");
 
     // 4. Verify workspace search & git diff preview in the UI and daemon.

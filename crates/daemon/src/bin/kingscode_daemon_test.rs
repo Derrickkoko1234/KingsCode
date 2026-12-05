@@ -65,19 +65,35 @@ async fn main() {
     let state = daemon.state();
 
     if let Some(fake_bin) = env_trimmed("KINGSCODE_FAKE_ACP_AGENT_BIN") {
+        let mut acp_agents = vec![AcpAgentConfig {
+            id: "claude-agent-acp".to_string(),
+            display_name: "Claude Code (ACP)".to_string(),
+            command: fake_bin,
+            args: Vec::new(),
+            default_model: Some("opus".to_string()),
+            enabled: true,
+            provider: kingscode_protocol::ProviderKind::Acp,
+            env: Vec::new(),
+        }];
+        // The UI runs Claude threads on the built-in `claude-code` agent, which the daemon always
+        // adds with the `claude` command; without this a machine with Claude Code installed would
+        // run the real CLI.
+        if let Some(fake_claude) = env_trimmed("KINGSCODE_FAKE_CLAUDE_CLI_BIN") {
+            acp_agents.push(AcpAgentConfig {
+                id: "claude-code".to_string(),
+                display_name: "Claude Code".to_string(),
+                command: fake_claude,
+                args: Vec::new(),
+                default_model: Some("default".to_string()),
+                enabled: true,
+                provider: kingscode_protocol::ProviderKind::ClaudeCode,
+                env: Vec::new(),
+            });
+        }
         let mut settings = AppSettings {
             default_agent_id: "claude-agent-acp".to_string(),
             worktrees_dir: None,
-            acp_agents: vec![AcpAgentConfig {
-                id: "claude-agent-acp".to_string(),
-                display_name: "Claude Code (ACP)".to_string(),
-                command: fake_bin,
-                args: Vec::new(),
-                default_model: Some("opus".to_string()),
-                enabled: true,
-                provider: kingscode_protocol::ProviderKind::Acp,
-                env: Vec::new(),
-            }],
+            acp_agents,
         };
         if let Err(err) = state.store.set_settings(&settings).await {
             eprintln!("kingscode-daemon-test: set_settings failed: {err}");

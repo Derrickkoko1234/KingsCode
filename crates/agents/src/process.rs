@@ -344,8 +344,10 @@ mod windows_tests {
         );
 
         drop(job);
+        // A job closed with KILL_ON_JOB_CLOSE ends its processes with exit code 0, so what shows
+        // the agent was stopped is that it exits now rather than when `ping` finishes (~29s).
         match tokio::time::timeout(Duration::from_secs(5), agent.wait()).await {
-            Ok(Ok(status)) => assert!(!status.success(), "the agent should be terminated"),
+            Ok(Ok(_)) => {}
             Ok(Err(err)) => panic!("failed to wait for the agent: {err}"),
             Err(_) => panic!("closing the job did not stop the agent"),
         }

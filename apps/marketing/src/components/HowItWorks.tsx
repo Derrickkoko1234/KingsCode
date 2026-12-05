@@ -76,7 +76,7 @@ export function HowItWorks() {
           <motion.div
             aria-hidden="true"
             style={{ scaleY: railScale }}
-            className="absolute top-2 bottom-2 left-[19px] w-px origin-top bg-gradient-to-b from-[var(--accent)] via-[#b07cff] to-[#e89b6c] will-change-transform"
+            className="absolute top-2 bottom-2 left-[19px] w-px origin-top bg-gradient-to-b from-[var(--accent)] via-[#2a8cff] to-[#e89b6c] will-change-transform"
           />
 
           {STEPS.map((step, index) => (

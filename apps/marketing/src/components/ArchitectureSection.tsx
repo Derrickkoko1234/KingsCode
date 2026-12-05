@@ -128,7 +128,7 @@ export function ArchitectureSection() {
                     onClick={() => setSelectedId(crate.id)}
                     className={`group relative flex flex-col justify-between rounded-2xl border p-5 text-left transition-colors duration-200 ${
                       isSelected
-                        ? "border-[var(--accent)] bg-[var(--surface)] shadow-[0_14px_34px_-16px_rgba(67,83,232,0.3)]"
+                        ? "border-[var(--accent)] bg-[var(--surface)] shadow-[0_14px_34px_-16px_rgba(2,54,216,0.25)]"
                         : "border-[var(--border)] bg-[var(--surface)]/80 hover:border-[var(--border-strong)] hover:bg-[var(--surface)]"
                     }`}
                   >

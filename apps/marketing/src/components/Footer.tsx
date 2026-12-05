@@ -14,7 +14,9 @@ import {
   RELEASES_ALL_URL,
 } from "@/lib/kingscode-data";
 import { GitHubMark, MaskedWords, Reveal } from "./MotionPrimitives";
+import { KingsCodeCrown } from "./KingsCodeMark";
 import { useReleases } from "./ReleaseProvider";
+import { StarsBadge } from "./StarsProvider";
 import { StageBackdrop } from "./StageBackdrop";
 
 export function Footer() {
@@ -89,6 +91,7 @@ export function Footer() {
                 >
                   <GitHubMark className="h-4 w-4" />
                   <span>Star on GitHub</span>
+                  <StarsBadge className="text-white/85" starClassName="text-[#ffd6b3]" />
                 </motion.a>
               </div>
             </div>
@@ -99,11 +102,7 @@ export function Footer() {
         <div className="mt-12 flex flex-col justify-between gap-8 border-t border-[var(--border)] pt-10 md:flex-row md:items-start">
           <div className="max-w-lg space-y-2.5">
             <div className="flex items-center gap-2">
-              <img
-                src="/kingscode-icon.png"
-                alt="KingsCode"
-                className="h-5 w-5 rounded-[5px] ring-1 ring-black/10 dark:ring-white/15"
-              />
+              <KingsCodeCrown tone="brand" aria-hidden="true" className="h-4 w-auto" />
               <span className="text-sm font-semibold text-[var(--text-primary)]">KingsCode</span>
               <span className="font-mono text-[11px] text-[var(--text-muted)]">
                 MIT License · Early Alpha

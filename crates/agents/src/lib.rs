@@ -8,6 +8,7 @@ mod install;
 mod login;
 pub mod manager;
 pub mod mcp_access;
+pub mod native_mcp;
 pub mod network_retry;
 pub mod probe;
 pub mod process;

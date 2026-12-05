@@ -34,6 +34,8 @@ use tracing::warn;
 use uuid::Uuid;
 
 use crate::acp::{SessionCommand, TurnEndedHook, TurnOutcome, now_epoch_ms};
+use crate::mcp_access::McpSessionProvider;
+use crate::native_mcp::KingsCodeTools;
 use crate::probe::wait_for_cancel;
 use crate::{TurnCheckpointHook, record_post_checkpoint};
 
@@ -79,6 +81,8 @@ struct Shared {
     checkpoint_hook: Option<Arc<dyn TurnCheckpointHook>>,
     /// Tool calls waiting on the user, by approval id.
     approvals: Mutex<HashMap<String, oneshot::Sender<ApprovalDecision>>>,
+    /// Grants the session KingsCode's own tools (subagent delegation, messaging the user, ...).
+    mcp_provider: Option<Arc<dyn McpSessionProvider>>,
 }
 
 impl Shared {
@@ -129,6 +133,7 @@ pub fn spawn_subq_session_actor(
     active_turns_hook: Option<Arc<dyn Fn(usize) + Send + Sync>>,
     turn_ended_hook: Option<TurnEndedHook>,
     checkpoint_hook: Option<Arc<dyn TurnCheckpointHook>>,
+    mcp_provider: Option<Arc<dyn McpSessionProvider>>,
 ) -> mpsc::Sender<SessionCommand> {
     let (cmd_tx, cmd_rx) = mpsc::channel::<SessionCommand>(64);
     let session_id = config.existing_session_id.clone();
@@ -140,6 +145,7 @@ pub fn spawn_subq_session_actor(
         turn_ended_hook,
         checkpoint_hook,
         approvals: Mutex::new(HashMap::new()),
+        mcp_provider,
     });
     tokio::spawn(async move {
         let actor = SubqActor {
@@ -149,6 +155,7 @@ pub fn spawn_subq_session_actor(
             history: Vec::new(),
             history_loaded: false,
             running: None,
+            kingscode_tools: None,
         };
         actor.run(cmd_rx).await;
     });
@@ -180,6 +187,9 @@ struct SubqActor {
     history: Vec<Value>,
     history_loaded: bool,
     running: Option<RunningTurn>,
+    /// KingsCode's MCP tools, connected on the first turn. Its token is revoked when the actor
+    /// (and so this) is dropped.
+    kingscode_tools: Option<Arc<KingsCodeTools>>,
 }
 
 impl SubqActor {
@@ -406,6 +416,20 @@ impl SubqActor {
         }
     }
 
+    /// Connects KingsCode's MCP tools if the session doesn't have them yet; a failed attempt is
+    /// retried on the next turn, and the turn runs without them meanwhile.
+    async fn ensure_kingscode_tools(&mut self) -> Option<Arc<KingsCodeTools>> {
+        if self.kingscode_tools.is_none()
+            && let Some(provider) = self.shared.mcp_provider.as_ref()
+        {
+            let config = &self.shared.config;
+            self.kingscode_tools =
+                KingsCodeTools::connect(provider, &config.thread_id, &config.provider_agent_id)
+                    .await;
+        }
+        self.kingscode_tools.clone()
+    }
+
     async fn start_turn(&mut self, request: TurnRequest) {
         self.shared.change_active_turns(true);
         let plan_mode = request.interaction_mode == InteractionMode::Plan;
@@ -462,6 +486,7 @@ impl SubqActor {
             None => String::new(),
         };
 
+        let kingscode_tools = self.ensure_kingscode_tools().await;
         let user_message = user_message(&request.text, &request.attachments).await;
         let cancel = CancellationToken::new();
         let stop_reason = Arc::new(Mutex::new(None));
@@ -475,6 +500,7 @@ impl SubqActor {
                 extra_roots: config.extra_roots.clone(),
                 env: config.env.clone(),
             },
+            kingscode_tools,
             model: api::chat_model(request.model.as_deref()),
             effort: api::reasoning_effort(&request.config_values),
             cancel: cancel.clone(),
@@ -835,6 +861,7 @@ struct TurnRunner {
     client: reqwest::Client,
     endpoint: api::Endpoint,
     tool_ctx: tools::ToolContext,
+    kingscode_tools: Option<Arc<KingsCodeTools>>,
     model: String,
     effort: &'static str,
     cancel: CancellationToken,
@@ -853,8 +880,14 @@ impl TurnRunner {
     /// Runs the turn to its end and returns the conversation including it.
     async fn run(mut self, mut history: Vec<Value>, user_message: Value) -> Vec<Value> {
         history.push(user_message);
-        let system = system_prompt(&self.tool_ctx, self.recorder.plan_mode).await;
-        let tool_definitions = tools::definitions(self.recorder.plan_mode);
+        let plan_mode = self.recorder.plan_mode;
+        let system = system_prompt(&self.tool_ctx, plan_mode, self.kingscode_tools.is_some()).await;
+        let mut tool_definitions = tools::definitions(plan_mode);
+        if let (Some(kingscode), Value::Array(list)) =
+            (self.kingscode_tools.as_ref(), &mut tool_definitions)
+        {
+            list.extend(kingscode.openai_functions(plan_mode));
+        }
         for _ in 0..MAX_ROUNDS {
             let mut messages = Vec::with_capacity(history.len() + 1);
             messages.push(json!({ "role": "system", "content": system }));
@@ -1083,7 +1116,23 @@ impl TurnRunner {
             Ok(value) => value.clone(),
             Err(_) => json!({ "arguments": call.arguments }),
         };
-        let presentation = tools::present(&call.name, &args, &self.tool_ctx);
+        let kingscode = self
+            .kingscode_tools
+            .as_ref()
+            .filter(|kingscode| kingscode.owns(&call.name))
+            .cloned();
+        let presentation = match kingscode {
+            Some(_) => {
+                let shown = KingsCodeTools::present(&call.name);
+                tools::Presentation {
+                    kind: shown.kind,
+                    title: shown.title,
+                    paths: Vec::new(),
+                    needs_approval: shown.needs_approval,
+                }
+            }
+            None => tools::present(&call.name, &args, &self.tool_ctx),
+        };
         let thread_id = self.recorder.shared.thread_id().to_string();
         let turn_id = self.recorder.turn_id.clone();
         self.recorder
@@ -1155,8 +1204,19 @@ impl TurnRunner {
             };
             match approval {
                 Approval::Approved => {
-                    let outcome =
-                        tools::execute(&call.name, &args, &self.tool_ctx, &self.cancel).await;
+                    let outcome = match kingscode {
+                        Some(kingscode) => {
+                            let output =
+                                kingscode.call(&call.name, args.clone(), &self.cancel).await;
+                            tools::ToolOutcome {
+                                output: output.text,
+                                failed: output.is_error,
+                            }
+                        }
+                        None => {
+                            tools::execute(&call.name, &args, &self.tool_ctx, &self.cancel).await
+                        }
+                    };
                     let status = if self.cancel.is_cancelled() {
                         "cancelled"
                     } else if outcome.failed {
@@ -1428,7 +1488,11 @@ fn without_inline_images(message: &Value) -> Value {
 
 /// The system prompt: where the agent works, how to use its tools, and the project's own
 /// instructions file when it has one.
-async fn system_prompt(ctx: &tools::ToolContext, plan_mode: bool) -> String {
+async fn system_prompt(
+    ctx: &tools::ToolContext,
+    plan_mode: bool,
+    has_kingscode_tools: bool,
+) -> String {
     let today = jiff::Zoned::now().date();
     let os = std::env::consts::OS;
     let shell = if cfg!(windows) { "cmd" } else { "/bin/sh" };
@@ -1444,6 +1508,11 @@ async fn system_prompt(ctx: &tools::ToolContext, plan_mode: bool) -> String {
          - Reply concisely in Markdown. Refer to code as path:line.",
         cwd = ctx.cwd.display(),
     );
+    if has_kingscode_tools && !plan_mode {
+        prompt.push_str(
+            "\n\nKingsCode's own tools are the mcp__kingscode__* functions. To hand a self-contained subtask to a subagent, call mcp__kingscode__delegate_task: the child runs in its own thread and its completion wakes this thread, so don't poll it; continue other work or end your turn. Use mcp__kingscode__send_to_user to message the user and mcp__kingscode__request_secret to ask for a credential instead of asking in chat.",
+        );
+    }
     if plan_mode {
         prompt.push_str(
             "\n\nPlan mode is active. Investigate with the read-only tools, then call submit_plan once with a complete, step-by-step plan in Markdown. Don't try to change files or run commands.",

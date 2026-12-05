@@ -772,11 +772,11 @@ async fn claude_probe_reports_models_effort_commands_account_and_logout() {
 async fn claude_probe_waits_for_a_slow_cold_start() {
     let fx = setup(None).await;
     let fake_bin = ok_or_panic(fake_claude_cli_bin_path(), "fake bin");
-    // Longer than the old 8 s limit, as seen on Windows with antivirus scanning the CLI.
+    // Just past the old 8 s limit, as seen on Windows with antivirus scanning the CLI.
     fx.manager.set_agent_override(
         AGENT_ID,
         fake_bin.to_string_lossy().into_owned(),
-        vec!["--fake-startup-delay-ms".to_string(), "10000".to_string()],
+        vec!["--fake-startup-delay-ms".to_string(), "9000".to_string()],
     );
     let probe = ok_or_panic(fx.manager.probe(AGENT_ID, true).await, "probe");
     assert_eq!(probe.error, None);

@@ -1051,6 +1051,84 @@ fn handle_user_turn(msg: &Value, rx: &Receiver<Value>, state: &mut SessionState)
         }
     }
 
+    if prompt_text.contains("trigger_stray_after_result") {
+        // A plain turn with no background work, then a stray assistant frame after `result`
+        // that no further `result` closes.
+        send_assistant_text(&state.session_id, "plain answer");
+        send_result_success(&state.session_id);
+        send_assistant_text(&state.session_id, "stray after result");
+        return;
+    }
+
+    if prompt_text.contains("trigger_background_wake") {
+        // The turn starts a background command and settles while it still runs.
+        write_frame(&json!({
+            "type": "system",
+            "subtype": "task_started",
+            "task_id": "bg-wake-1",
+            "tool_use_id": "toolu_bg_wake",
+            "task_type": "local_bash",
+            "description": "Wait in the background"
+        }));
+        write_frame(&json!({
+            "type": "system",
+            "subtype": "background_tasks_changed",
+            "tasks": [{
+                "task_id": "bg-wake-1",
+                "task_type": "local_bash",
+                "description": "Wait in the background",
+                "command": "sleep 1"
+            }]
+        }));
+        send_assistant_text(&state.session_id, "waiting on background");
+        send_result_success(&state.session_id);
+
+        // The command finishes after the turn; the CLI wakes itself and streams a new turn.
+        write_frame(&json!({
+            "type": "system",
+            "subtype": "task_notification",
+            "task_id": "bg-wake-1",
+            "status": "completed",
+            "summary": "Wait in the background finished"
+        }));
+        write_frame(&json!({
+            "type": "system",
+            "subtype": "background_tasks_changed",
+            "tasks": []
+        }));
+        write_frame(&json!({
+            "type": "assistant",
+            "session_id": state.session_id,
+            "message": {
+                "role": "assistant",
+                "content": [{
+                    "type": "tool_use",
+                    "id": "toolu_bg_wake_check",
+                    "name": "Bash",
+                    "input": {
+                        "command": "echo woke",
+                        "description": "Check the wake result"
+                    }
+                }]
+            }
+        }));
+        write_frame(&json!({
+            "type": "user",
+            "session_id": state.session_id,
+            "message": {
+                "role": "user",
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "toolu_bg_wake_check",
+                    "content": "woke"
+                }]
+            }
+        }));
+        send_assistant_text(&state.session_id, "woke after background task");
+        send_result_success(&state.session_id);
+        return;
+    }
+
     if prompt_text.contains("report_args") {
         let report = json!({
             "session_id": state.session_id,

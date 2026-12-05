@@ -743,16 +743,17 @@ pub(crate) async fn wait_for_cancel(mut cancel: watch::Receiver<bool>) {
     }
 }
 
-/// Codex writes the account limits it last saw into its rollouts, so `codex-acp` probes read
-/// the newest report from disk. Antigravity's are asked for alongside the probe.
-async fn codex_usage_limits(
+/// Codex writes the account limits it last saw into its rollouts, so Codex probes (through
+/// `codex-acp` or the Codex CLI itself) read the newest report from disk. Antigravity's are
+/// asked for alongside the probe.
+pub(crate) async fn codex_usage_limits(
     agent: &AcpAgentConfig,
     env: &BTreeMap<String, String>,
 ) -> Option<AgentUsageLimits> {
     let command_name = Path::new(&agent.command)
         .file_stem()
         .and_then(|name| name.to_str());
-    if command_name != Some("codex-acp") {
+    if !matches!(command_name, Some("codex-acp") | Some("codex")) {
         return None;
     }
     let sessions_dir = codex_sessions_dir(env);

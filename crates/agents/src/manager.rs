@@ -431,6 +431,16 @@ impl AgentManager {
             ProviderKind::ClaudeCode => {
                 probe_claude_until_cancelled(&agent, &env, &self.store, &scratch.0, cancel).await
             }
+            ProviderKind::Acp if crate::codex::is_codex_cli_command(&agent.command) => {
+                crate::codex::probe_codex_until_cancelled(
+                    &agent,
+                    &env,
+                    &self.store,
+                    &scratch.0,
+                    cancel,
+                )
+                .await
+            }
             ProviderKind::Acp => {
                 probe_until_cancelled(&agent, &env, &self.store, &scratch.0, cancel).await
             }
@@ -597,6 +607,24 @@ impl AgentManager {
                     Err(err) => Err(err),
                 }
             }
+            ProviderKind::Acp if crate::codex::is_codex_cli_command(&agent.command) => {
+                match crate::codex::run_codex_json_until_cancelled(
+                    &agent,
+                    &env,
+                    &self.store,
+                    cwd,
+                    model,
+                    config_values,
+                    prompt,
+                    schema,
+                    cancel,
+                )
+                .await
+                {
+                    Ok(value) => Ok(TextGenerationReply::Json(value)),
+                    Err(err) => Err(err),
+                }
+            }
             ProviderKind::Acp => {
                 match prompt_once_until_cancelled(
                     &agent,
@@ -749,6 +777,9 @@ impl AgentManager {
             let outcome = match agent.provider {
                 ProviderKind::ClaudeCode => {
                     logout_claude_until_cancelled(&agent, &env, &scratch.0, cancel).await
+                }
+                ProviderKind::Acp if crate::codex::is_codex_cli_command(&agent.command) => {
+                    crate::codex::logout_codex(&agent, &env, &scratch.0).await
                 }
                 ProviderKind::Acp => {
                     logout_until_cancelled(&agent, &env, &self.store, &scratch.0, cancel).await
@@ -1277,6 +1308,34 @@ impl AgentManager {
                         checkpoint_hook,
                         self.session_mcp_provider(ProviderKind::ClaudeCode),
                     );
+                SessionHandle {
+                    tx,
+                    supports_mid_turn_input: true,
+                }
+            } else if crate::codex::is_codex_cli_command(&agent.command) {
+                let tx = crate::codex::spawn_codex_session_actor(
+                    crate::codex::CodexLaunchConfig {
+                        thread_id: thread_id.to_string(),
+                        provider_agent_id: thread.provider_agent_id,
+                        existing_session_id: thread.provider_session_id,
+                        cwd,
+                        command: agent.command,
+                        args: agent.args,
+                        env,
+                        // A project's tracked folders are writable like its own folder.
+                        extra_roots: project
+                            .tracked_folders
+                            .iter()
+                            .map(|folder| PathBuf::from(&folder.path))
+                            .collect(),
+                    },
+                    self.store.clone(),
+                    Arc::clone(&self.active_turns),
+                    self.active_turns_hook.clone(),
+                    Some(turn_ended_hook),
+                    checkpoint_hook,
+                    self.session_mcp_provider(ProviderKind::Acp),
+                );
                 SessionHandle {
                     tx,
                     supports_mid_turn_input: true,

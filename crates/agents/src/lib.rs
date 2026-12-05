@@ -4,6 +4,7 @@
 pub mod acp;
 mod antigravity_usage;
 pub mod claude;
+pub mod codex;
 mod install;
 mod login;
 pub mod manager;

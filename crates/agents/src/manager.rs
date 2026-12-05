@@ -584,8 +584,10 @@ impl AgentManager {
             ProviderKind::ClaudeCode => {
                 let effort = config_values
                     .iter()
-                    .find(|value| value.config_id == "effort")
-                    .map(|value| value.value.as_str());
+                    .find(|value| crate::probe::is_effort_config_id(&value.config_id))
+                    .map(|value| value.value.trim())
+                    .filter(|effort| !effort.is_empty())
+                    .or_else(|| crate::claude::default_claude_effort(model));
                 match run_claude_json_until_cancelled(
                     &agent, &env, cwd, model, effort, prompt, schema, cancel,
                 )

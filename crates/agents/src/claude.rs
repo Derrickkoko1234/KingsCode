@@ -103,6 +103,67 @@ pub struct ClaudeLaunchConfig {
     pub retry_policy: NetworkRetryPolicy,
 }
 
+/// The effort a model runs at when the user has not picked one. Without `--effort` the CLI uses
+/// a server-chosen level that can sit well above what everyday work needs, which drains plan
+/// limits faster for the same task. `None` (an unknown model, or one without effort levels)
+/// leaves the CLI's own choice. `default` and the bare aliases name the current models.
+pub fn default_claude_effort(model: Option<&str>) -> Option<&'static str> {
+    let model = match model {
+        Some(model) => model.trim(),
+        None => "",
+    };
+    // `claude-opus-5-5[1m]` names the same model with a larger context window.
+    let base = match model.split_once('[') {
+        Some((base, _)) => base,
+        None => model,
+    };
+    let base = base.to_ascii_lowercase();
+    // Dated ids (`claude-opus-5-5-20260101`) take their model's default.
+    let matches = |id: &str| base == id || base.starts_with(&format!("{id}-2"));
+    if base.is_empty() || base == "default" || base == "opus" || base == "fable" {
+        return Some("medium");
+    }
+    if base == "sonnet" {
+        return Some("high");
+    }
+    if base == "haiku" {
+        return Some("medium");
+    }
+    const MEDIUM: [&str; 5] = [
+        "claude-opus-5-5",
+        "claude-fable-5-2",
+        "claude-fable-5-1",
+        "claude-fable-5",
+        "claude-haiku-5-5",
+    ];
+    const HIGH: [&str; 7] = [
+        "claude-sonnet-5-5",
+        "claude-sonnet-5",
+        "claude-sonnet-4-6",
+        "claude-opus-5",
+        "claude-opus-4-8",
+        "claude-opus-4-6",
+        "claude-opus-4-5",
+    ];
+    if MEDIUM.iter().any(|id| matches(id)) {
+        Some("medium")
+    } else if HIGH.iter().any(|id| matches(id)) {
+        Some("high")
+    } else if matches("claude-opus-4-7") {
+        Some("xhigh")
+    } else {
+        None
+    }
+}
+
+/// The effort a session process launches with: the user's pick, else the model's default.
+fn launch_effort<'a>(model: Option<&str>, effort: Option<&'a str>) -> Option<&'a str> {
+    match effort.map(str::trim).filter(|effort| !effort.is_empty()) {
+        Some(effort) => Some(effort),
+        None => default_claude_effort(model),
+    }
+}
+
 /// CLI arguments for a session process. `--fork-session` is only meaningful with `--resume`,
 /// so it is dropped without a session id; `default` (or an empty value) means "no `--model`".
 pub fn claude_session_args(
@@ -815,7 +876,7 @@ impl ClaudeActor {
             resume.as_deref(),
             fork,
             self.model.as_deref(),
-            self.effort.as_deref(),
+            launch_effort(self.model.as_deref(), self.effort.as_deref()),
             &self.config.extra_args,
             self.config.trust_claude_settings,
         );
@@ -3001,6 +3062,49 @@ pub(crate) fn parse_claude_models(models: &[Value]) -> Vec<AgentConfigOption> {
     options
 }
 
+/// Each model's own effort levels, marking the level a session launches with when the user has
+/// not picked one (see [`default_claude_effort`]), so the picker shows what will run.
+pub(crate) fn claude_model_effort_options(
+    models: &[Value],
+) -> BTreeMap<String, Vec<AgentConfigOption>> {
+    let mut by_model = BTreeMap::new();
+    for model in models {
+        let Some(value) = string_field(model, "value") else {
+            continue;
+        };
+        let Some(levels) = model.get("supportedEffortLevels").and_then(Value::as_array) else {
+            continue;
+        };
+        let levels: Vec<&str> = levels.iter().filter_map(Value::as_str).collect();
+        if levels.is_empty() {
+            continue;
+        }
+        let resolved = string_field(model, "resolvedModel");
+        let default = default_claude_effort(Some(&value))
+            .or_else(|| default_claude_effort(resolved.as_deref()))
+            .filter(|effort| levels.contains(effort));
+        by_model.insert(
+            value,
+            vec![AgentConfigOption {
+                id: "effort".to_string(),
+                name: "Effort".to_string(),
+                description: None,
+                category: Some("thought_level".to_string()),
+                current_value: default.map(str::to_string),
+                choices: levels
+                    .into_iter()
+                    .map(|level| AgentConfigChoice {
+                        name: capitalize(level),
+                        value: level.to_string(),
+                        description: None,
+                    })
+                    .collect(),
+            }],
+        );
+    }
+    by_model
+}
+
 fn capitalize(text: &str) -> String {
     let mut chars = text.chars();
     match chars.next() {
@@ -3448,6 +3552,7 @@ fn apply_initialize(init: &Value, probe: &mut AgentProbe) {
     probe.agent_version = string_field(init, "claude_code_version");
     if let Some(models) = init.get("models").and_then(Value::as_array) {
         probe.config_options = parse_claude_models(models);
+        probe.model_config_options = claude_model_effort_options(models);
     }
     if let Some(commands) = init.get("commands").and_then(Value::as_array) {
         probe.slash_commands = parse_claude_commands(commands);
@@ -3613,9 +3718,10 @@ fn parse_claude_background_tasks(
 mod tests {
     use super::{
         BTreeMap, CLAUDE_AUTO_COMPACT_WINDOW_ENV, HashMap, apply_ask_elicitation_response,
-        ask_user_questions_to_schema, claude_auto_compact_threshold, claude_session_args,
-        extract_ask_user_questions, is_auth_error, parse_claude_background_tasks,
-        parse_claude_models, parse_result_usage, usage_limits_from_response,
+        ask_user_questions_to_schema, claude_auto_compact_threshold, claude_model_effort_options,
+        claude_session_args, default_claude_effort, extract_ask_user_questions, is_auth_error,
+        launch_effort, parse_claude_background_tasks, parse_claude_models, parse_result_usage,
+        usage_limits_from_response,
     };
     use kingscode_protocol::AgentBackgroundTask;
     use kingscode_protocol::AgentUsageLimitsUnavailableReason;
@@ -3773,6 +3879,69 @@ mod tests {
         };
         let efforts: Vec<&str> = effort.choices.iter().map(|c| c.value.as_str()).collect();
         assert_eq!(efforts, vec!["low", "high", "max"]);
+    }
+
+    #[test]
+    fn unpicked_effort_takes_the_model_default() {
+        assert_eq!(default_claude_effort(None), Some("medium"));
+        assert_eq!(default_claude_effort(Some("default")), Some("medium"));
+        assert_eq!(default_claude_effort(Some("opus")), Some("medium"));
+        assert_eq!(
+            default_claude_effort(Some("claude-opus-5-5[1m]")),
+            Some("medium")
+        );
+        assert_eq!(
+            default_claude_effort(Some("claude-opus-5-5-20260101")),
+            Some("medium")
+        );
+        assert_eq!(
+            default_claude_effort(Some("claude-fable-5-2")),
+            Some("medium")
+        );
+        assert_eq!(default_claude_effort(Some("haiku")), Some("medium"));
+        assert_eq!(default_claude_effort(Some("sonnet")), Some("high"));
+        assert_eq!(
+            default_claude_effort(Some("claude-sonnet-5-5")),
+            Some("high")
+        );
+        // `claude-opus-5` is its own model, not a prefix of `claude-opus-5-5`.
+        assert_eq!(default_claude_effort(Some("claude-opus-5")), Some("high"));
+        assert_eq!(
+            default_claude_effort(Some("claude-opus-4-7")),
+            Some("xhigh")
+        );
+        assert_eq!(
+            default_claude_effort(Some("claude-haiku-4-5-20251001")),
+            None
+        );
+        assert_eq!(default_claude_effort(Some("some-custom-model")), None);
+
+        // A pick wins; an empty pick falls back to the default.
+        assert_eq!(launch_effort(Some("opus"), Some("max")), Some("max"));
+        assert_eq!(launch_effort(Some("opus"), Some(" ")), Some("medium"));
+        assert_eq!(launch_effort(Some("some-custom-model"), None), None);
+    }
+
+    #[test]
+    fn each_model_marks_its_default_effort() {
+        let options = claude_model_effort_options(&[
+            json!({ "value": "default", "resolvedModel": "claude-opus-5-5", "supportedEffortLevels": ["low", "medium", "high"] }),
+            json!({ "value": "sonnet", "supportedEffortLevels": ["low", "medium", "high"] }),
+            json!({ "value": "claude-opus-4-7", "supportedEffortLevels": ["low", "high"] }),
+            json!({ "value": "claude-haiku-4-5-20251001" }),
+        ]);
+        let current = |model: &str| {
+            options
+                .get(model)
+                .and_then(|options| options.first())
+                .and_then(|option| option.current_value.clone())
+        };
+        assert_eq!(current("default").as_deref(), Some("medium"));
+        assert_eq!(current("sonnet").as_deref(), Some("high"));
+        // A default the model does not offer is not marked.
+        assert_eq!(current("claude-opus-4-7"), None);
+        assert!(options.contains_key("claude-opus-4-7"));
+        assert!(!options.contains_key("claude-haiku-4-5-20251001"));
     }
 
     #[test]

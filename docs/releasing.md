@@ -82,6 +82,7 @@ them releases still build, with the gaps noted.
 | `TAURI_UPDATER_PUBKEY`, `TAURI_SIGNING_PRIVATE_KEY`, `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | no in-app updates: Check for Updates and Update track are hidden |
 | `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY`, `APPLE_ID`, `APPLE_PASSWORD`, `APPLE_TEAM_ID` | macOS builds are ad-hoc signed and not notarized: users must right-click → Open (or clear the quarantine flag) the first time |
 | `DEEPSEEK_API_KEY`                                         | highlights are the newest commit subjects                     |
+| `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` | update downloads come from GitHub instead of the `updates.kingscode.dev` CDN (see `desktop-updates.md`) |
 
 Generate the updater key pair once with
 `pnpm --dir apps/desktop exec tauri signer generate -w ~/.tauri/kingscode.key` and keep the private

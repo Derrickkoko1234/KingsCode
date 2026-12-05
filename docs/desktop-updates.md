@@ -47,6 +47,13 @@ release. The Beta feed is a rolling `beta` release whose only asset is `latest.j
 release overwrites it, and so does a stable release that is newer than the current beta (so Beta
 users get stable releases too).
 
+The update files themselves download from a CDN, not GitHub: the release workflow copies every
+release's assets to the Cloudflare R2 bucket `kingscode-updates`, served at
+`https://updates.kingscode.dev/releases/<tag>/`, and the download URLs inside `latest.json` point
+there. This needs the `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY` secrets (an R2
+API token with Object Read & Write on that bucket); without them the URLs fall back to GitHub.
+Copies of the feeds are also kept at `https://updates.kingscode.dev/{stable,beta}/latest.json`.
+
 Resolution order for each track's feed, first one set wins: the run-time environment variable,
 the same variable at build time (`option_env!`), then — Stable only — `plugins.updater.endpoints`
 in `tauri.conf.json`. A track with no feed does not silently read the other one: Check for Updates

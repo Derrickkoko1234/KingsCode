@@ -2263,13 +2263,13 @@ impl ClaudeActor {
             .filter(|id| !id.is_empty())
             .map(str::to_string);
         // A subagent's requests run in their own context, so only the main thread's count.
-        if parent_call_id.is_none() {
-            if let Some(usage) = frame
+        if let (None, Some(usage)) = (
+            &parent_call_id,
+            frame
                 .pointer("/message/usage")
-                .filter(|usage| usage.is_object())
-            {
-                turn.last_request_context = Some(context_tokens(usage));
-            }
+                .filter(|usage| usage.is_object()),
+        ) {
+            turn.last_request_context = Some(context_tokens(usage));
         }
         for item in items {
             match item.get("type").and_then(Value::as_str) {
@@ -2434,7 +2434,10 @@ impl ClaudeActor {
         let is_interrupting = turn.is_interrupting;
         let rate_limit_reset_at_ms = turn.rate_limit_reset_at_ms;
         if let Some((summed, size, cost_usd)) = usage {
-            let used = turn.last_request_context.unwrap_or(summed);
+            let used = match turn.last_request_context {
+                Some(request) => request,
+                None => summed,
+            };
             turn.last_context_used = i64::try_from(used).ok();
             turn.last_context_size = if size > 0 {
                 i64::try_from(size).ok()

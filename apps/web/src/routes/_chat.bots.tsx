@@ -13,7 +13,9 @@ export const Route = createFileRoute("/_chat/bots")({
   },
   validateSearch: (raw: Record<string, unknown>): BotsSearch => ({
     ...(typeof raw.bot === "string" && raw.bot ? { bot: sliceParam(raw.bot) } : {}),
-    ...(raw.tab === "chat" || raw.tab === "settings" ? { tab: raw.tab } : {}),
+    ...(raw.tab === "chat" || raw.tab === "activity" || raw.tab === "settings"
+      ? { tab: raw.tab }
+      : {}),
     ...(typeof raw.chat === "string" && raw.chat ? { chat: sliceParam(raw.chat) } : {}),
   }),
   component: BotsPage,

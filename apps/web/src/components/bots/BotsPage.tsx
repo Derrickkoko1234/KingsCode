@@ -16,14 +16,15 @@ import { WorkspacePageHeader } from "../WorkspacePageHeader";
 import { Button } from "../ui/button";
 import { SidebarInset } from "../ui/sidebar";
 import { Toggle, ToggleGroup } from "../ui/toggle-group";
+import { BotActivityTab } from "./BotActivityTab";
 import { BotChatTab } from "./BotChatTab";
 import { BotSettingsTab } from "./BotSettingsTab";
 import { NewBotDialog } from "./NewBotDialog";
-import { setBotPaused, useBots } from "./useBots";
+import { runBotNow, setBotPaused, useBots } from "./useBots";
 
 export interface BotsSearch {
   readonly bot?: string;
-  readonly tab?: "chat" | "settings";
+  readonly tab?: "chat" | "activity" | "settings";
   readonly chat?: string;
 }
 
@@ -72,6 +73,8 @@ export function BotsPage() {
   const [newBotOpen, setNewBotOpen] = useState(false);
   const [pausing, setPausing] = useState(false);
   const [pauseError, setPauseError] = useState<string | null>(null);
+  const [runningNow, setRunningNow] = useState(false);
+  const [runError, setRunError] = useState<string | null>(null);
 
   const selected = bots.find((bot) => bot.id === search.bot) ?? bots[0] ?? null;
   const tab = search.tab ?? "chat";
@@ -88,6 +91,19 @@ export function BotsPage() {
       setPauseError(errorText(cause));
     }
     setPausing(false);
+  };
+
+  const runNow = async () => {
+    if (selected === null) return;
+    setRunningNow(true);
+    setRunError(null);
+    try {
+      await runBotNow(selected.id);
+      select({ ...search, bot: selected.id, tab: "activity" });
+    } catch (cause) {
+      setRunError(errorText(cause));
+    }
+    setRunningNow(false);
   };
 
   return (
@@ -211,7 +227,21 @@ export function BotsPage() {
                         {pauseError}
                       </p>
                     )}
+                    {runError === null ? null : (
+                      <p role="alert" className="mt-1 text-xs text-destructive">
+                        {runError}
+                      </p>
+                    )}
                   </div>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={selected.paused || runningNow}
+                    onClick={() => void runNow()}
+                  >
+                    <PlayIcon className="size-3.5" />
+                    {gt("Run now")}
+                  </Button>
                   <Button
                     size="sm"
                     variant="outline"
@@ -233,17 +263,20 @@ export function BotsPage() {
                     value={[tab]}
                     onValueChange={(next) => {
                       const chosen = next[0];
-                      if (chosen === "chat" || chosen === "settings") {
+                      if (chosen === "chat" || chosen === "activity" || chosen === "settings") {
                         select({ ...search, bot: selected.id, tab: chosen });
                       }
                     }}
                   >
                     <Toggle value="chat">{gt("Chat")}</Toggle>
+                    <Toggle value="activity">{gt("Activity")}</Toggle>
                     <Toggle value="settings">{gt("Settings")}</Toggle>
                   </ToggleGroup>
                 </div>
                 {tab === "chat" ? (
                   <BotChatTab key={selected.id} bot={selected} />
+                ) : tab === "activity" ? (
+                  <BotActivityTab key={selected.id} bot={selected} bots={bots} />
                 ) : (
                   <div className="min-h-0 flex-1 overflow-y-auto pt-4">
                     <BotSettingsTab key={selected.id} bot={selected} />

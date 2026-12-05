@@ -16,6 +16,10 @@ import type {
   BotMutationResult,
   BotReadHomeInput,
   BotReadHomeResult,
+  BotRunNowInput,
+  BotRunNowResult,
+  BotRunsListInput,
+  BotRunsListResult,
   BotSetPausedInput,
   BotUpdateInput,
   BotWriteHomeInput,
@@ -147,6 +151,18 @@ export function writeBotHome(
 export function listBotChats(id: string): Promise<BotChatsListResult> {
   const input: BotChatsListInput = { id };
   return request<BotChatsListResult>("bots.chats.list", input);
+}
+
+/** A bot's runs, newest first; `limit` caps how many come back. */
+export function listBotRuns(id: string, limit?: number): Promise<BotRunsListResult> {
+  const input: BotRunsListInput = limit === undefined ? { id } : { id, limit };
+  return request<BotRunsListResult>("bots.runs.list", input);
+}
+
+/** Start a run of a bot in a new chat; the daemon refuses while it is paused or over its limits. */
+export function runBotNow(id: string, prompt?: string): Promise<BotRunNowResult> {
+  const input: BotRunNowInput = prompt === undefined ? { id } : { id, prompt };
+  return request<BotRunNowResult>("bots.runNow", input);
 }
 
 /** Start another chat with a bot. */

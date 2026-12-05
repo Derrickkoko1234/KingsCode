@@ -26,14 +26,14 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{MethodRouter, post};
 use kingscode_agents::{McpGrant, McpGrantFuture, McpSessionProvider};
 use kingscode_core::CoreStore;
-use kingscode_protocol::{RpcError, ThreadStatus};
+use kingscode_protocol::{EphemeralDelta, RpcError, ThreadStatus};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::broadcast::error::RecvError;
 use tracing::{debug, warn};
 
 use self::sessions::{McpSessionInfo, McpSessions};
-use self::tools::{AnswerError, SecretAnswer, SecretRequests, ToolContext};
+use self::tools::{AnswerError, BackgroundTaskRegistry, SecretAnswer, SecretRequests, ToolContext};
 use crate::DaemonState;
 
 /// Largest request body: a message, a prompt, or one batch of them.
@@ -43,6 +43,9 @@ const MAX_REQUEST_BYTES: usize = 256 * 1024;
 pub struct McpHub {
     pub sessions: Arc<McpSessions>,
     pub secrets: SecretRequests,
+    /// Background tasks agents reported through `report_background_task`, per thread. Cleared
+    /// with the reporting session, never on turn end.
+    pub background_tasks: Arc<BackgroundTaskRegistry>,
     provider: Arc<McpProvider>,
 }
 
@@ -57,8 +60,10 @@ impl McpHub {
             warn!(error = %err, "failed to clear leftover MCP config files");
         }
         let sessions = Arc::new(McpSessions::default());
+        let background_tasks = Arc::new(BackgroundTaskRegistry::default());
         let provider = Arc::new(McpProvider {
             sessions: Arc::clone(&sessions),
+            background_tasks: Arc::clone(&background_tasks),
             store,
             url: format!("http://127.0.0.1:{port}/mcp"),
             config_dir,
@@ -66,6 +71,7 @@ impl McpHub {
         Self {
             sessions,
             secrets: SecretRequests::new(data_dir.join("mcp-secrets")),
+            background_tasks,
             provider,
         }
     }
@@ -79,6 +85,7 @@ impl McpHub {
 /// Issues tokens for agent sessions, tied to their thread's project and agent.
 struct McpProvider {
     sessions: Arc<McpSessions>,
+    background_tasks: Arc<BackgroundTaskRegistry>,
     store: CoreStore,
     url: String,
     config_dir: PathBuf,
@@ -113,7 +120,20 @@ impl McpSessionProvider for McpProvider {
     }
 
     fn revoke(&self, token: &str) {
-        self.sessions.revoke(token);
+        let Some(info) = self.sessions.revoke(token) else {
+            return;
+        };
+        // The session's agent process ended, so the work it reported ended with it. Clearing
+        // lets the thread's bar go idle; a session that reported nothing changes nothing.
+        if self.background_tasks.clear_thread(&info.thread_id) {
+            self.store.publish_ephemeral_delta(
+                &info.thread_id,
+                EphemeralDelta::BackgroundTasksChanged {
+                    thread_id: info.thread_id.clone(),
+                    tasks: Vec::new(),
+                },
+            );
+        }
     }
 
     fn config_dir(&self) -> PathBuf {
@@ -277,6 +297,9 @@ pub fn spawn_turn_end_watcher(state: Arc<DaemonState>) {
                         &item.event
                     {
                         state.mcp.secrets.delete_thread_files(thread_id);
+                        // The thread is gone, so its reported work is too. Turn ends never
+                        // reach here: background work outlives the turn that started it.
+                        state.mcp.background_tasks.clear_thread(thread_id);
                     }
                     if let kingscode_protocol::DurableEvent::ThreadStatusChanged {
                         thread_id,

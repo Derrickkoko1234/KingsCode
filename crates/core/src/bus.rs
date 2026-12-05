@@ -377,6 +377,7 @@ mod tests {
             task_id: task_id.to_string(),
             task_type: "local_bash".to_string(),
             description: format!("Task {task_id}"),
+            command: None,
             parent_task_id: None,
             call_id: None,
         }

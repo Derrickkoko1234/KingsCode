@@ -535,6 +535,10 @@ pub struct AgentBackgroundTask {
     /// The agent's own task type, e.g. Claude Code's `local_bash` or `local_agent`.
     pub task_type: String,
     pub description: String,
+    /// The command the task runs, when the reporting agent named one; shown in the bar's details.
+    #[serde(default)]
+    #[ts(optional)]
+    pub command: Option<String>,
     /// The background subagent task that started this one, if any.
     #[serde(default)]
     #[ts(optional)]

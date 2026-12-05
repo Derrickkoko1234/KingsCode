@@ -1051,6 +1051,15 @@ fn handle_user_turn(msg: &Value, rx: &Receiver<Value>, state: &mut SessionState)
         }
     }
 
+    if prompt_text.contains("trigger_stray_after_result") {
+        // A plain turn with no background work, then a stray assistant frame after `result`
+        // that no further `result` closes.
+        send_assistant_text(&state.session_id, "plain answer");
+        send_result_success(&state.session_id);
+        send_assistant_text(&state.session_id, "stray after result");
+        return;
+    }
+
     if prompt_text.contains("trigger_background_wake") {
         // The turn starts a background command and settles while it still runs.
         write_frame(&json!({

@@ -1277,9 +1277,13 @@ impl ClaudeActor {
             },
         };
         self.append_event(Some(&turn.turn_id), event).await;
-        // A completed turn leaves the CLI process alive; background work can make it start a
-        // turn by itself later. Any such output opens a continuation turn instead of vanishing.
-        self.wake_pending = completed && self.process.is_some();
+        // A completed turn leaves the CLI process alive; background work it left running can
+        // make it start a turn by itself later, and that output opens a continuation turn
+        // instead of vanishing. Without background work, stray output after the result must
+        // not open a turn that no `result` will ever close.
+        self.wake_pending = completed
+            && self.process.is_some()
+            && (!self.background_tasks.is_empty() || !self.background_task_calls.is_empty());
         self.notify_turn_ended(outcome);
     }
 

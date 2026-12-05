@@ -442,6 +442,46 @@ async fn claude_background_wake_opens_a_continuation_turn() {
     fx.manager.shutdown_all().await;
 }
 
+#[tokio::test]
+async fn claude_output_after_a_plain_turn_does_not_open_a_continuation() {
+    let fx = setup(None).await;
+    let mut sub = ok_or_panic(
+        fx.store.subscribe_thread(&fx.thread_id, 0).await,
+        "subscribe",
+    );
+
+    fx.send("trigger_stray_after_result").await;
+    let first_items = collect_until(&mut sub.live_rx, is_turn_end).await;
+    assert!(matches!(
+        durable_events(&first_items).last(),
+        Some(DurableEvent::TurnCompleted { .. })
+    ));
+
+    // Without background work the stray frame is dropped, so the next prompt runs normally
+    // instead of being rejected by a continuation turn that never ends.
+    fx.send("hello again").await;
+    let second_items = collect_until(&mut sub.live_rx, is_turn_end).await;
+    let second_events = durable_events(&second_items);
+    assert!(
+        !second_events
+            .iter()
+            .any(|event| completed_text(event) == Some("stray after result")),
+        "stray output is not recorded: {second_events:#?}"
+    );
+    assert!(
+        matches!(
+            second_events.last(),
+            Some(DurableEvent::TurnCompleted { .. })
+        ),
+        "the next prompt completes: {second_events:#?}"
+    );
+
+    let turns = ok_or_panic(fx.store.list_turns(&fx.thread_id).await, "list_turns");
+    assert_eq!(turns.len(), 2, "no continuation turn was opened");
+
+    fx.manager.shutdown_all().await;
+}
+
 async fn wait_for_permission(
     rx: &mut tokio::sync::broadcast::Receiver<ThreadBroadcastItem>,
 ) -> (

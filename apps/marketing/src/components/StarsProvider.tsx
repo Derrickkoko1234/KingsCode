@@ -38,7 +38,10 @@ async function fetchClientLiveStars(signal: AbortSignal): Promise<GitHubStarsSum
     if (signal.aborted) return null;
   }
 
-  // Fallback for local `next dev` where Cloudflare Pages Functions are not running.
+  // Fallback for local `next dev` where Cloudflare Pages Functions are not running. Never in
+  // production: when `/api/stars` fails (GitHub rate limit), every visitor polling GitHub
+  // directly would only make it worse.
+  if (process.env.NODE_ENV !== "development") return null;
   try {
     const githubResponse = await fetch(GITHUB_REPO_API_URL, {
       headers: { Accept: "application/vnd.github+json" },
@@ -71,12 +74,30 @@ export function StarsProvider({
       }
     }
 
-    void refresh();
-    const interval = setInterval(() => void refresh(), STARS_REFRESH_MS);
+    // Poll only while the tab is visible; catch up as soon as it is shown again.
+    let interval: ReturnType<typeof setInterval> | null = null;
+    function startPolling() {
+      if (interval !== null) return;
+      void refresh();
+      interval = setInterval(() => void refresh(), STARS_REFRESH_MS);
+    }
+    function stopPolling() {
+      if (interval === null) return;
+      clearInterval(interval);
+      interval = null;
+    }
+    function onVisibilityChange() {
+      if (document.visibilityState === "visible") startPolling();
+      else stopPolling();
+    }
+
+    onVisibilityChange();
+    document.addEventListener("visibilitychange", onVisibilityChange);
 
     return () => {
       controller.abort();
-      clearInterval(interval);
+      stopPolling();
+      document.removeEventListener("visibilitychange", onVisibilityChange);
     };
   }, []);
 

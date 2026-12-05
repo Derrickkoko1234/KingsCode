@@ -63,17 +63,21 @@ async function fetchJsonWithTimeout(
 
 /**
  * Fetches the live stargazer count from GitHub (server / edge runtime).
+ * Pass `token` where one is configured: unauthenticated calls share a
+ * 60-per-hour limit per IP, which Cloudflare's shared egress IPs often exhaust.
  */
 export async function fetchLiveGitHubStars(
   fetchImpl: typeof fetch = fetch,
+  token?: string,
 ): Promise<GitHubStarsSummary | null> {
-  const payload = await fetchJsonWithTimeout(GITHUB_REPO_API_URL, {
-    headers: {
-      Accept: "application/vnd.github+json",
-      "User-Agent": "kingscode-marketing",
-    },
-    fetchImpl,
-  });
+  const headers: Record<string, string> = {
+    Accept: "application/vnd.github+json",
+    "User-Agent": "kingscode-marketing",
+  };
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+  const payload = await fetchJsonWithTimeout(GITHUB_REPO_API_URL, { headers, fetchImpl });
   return resolveGitHubStarsFromRepoApi(payload);
 }
 
@@ -86,17 +90,16 @@ export function formatStarCount(stars: number): string {
   if (stars < 1000) return `${stars}`;
 
   const units: ReadonlyArray<readonly [divisor: number, suffix: string]> = [
-    [1_000_000, "M"],
     [1_000, "k"],
+    [1_000_000, "M"],
   ];
-  for (const [divisor, suffix] of units) {
-    if (stars >= divisor) {
-      const value = stars / divisor;
-      // One decimal below 100 (1.2k, 12.3k), none at or above (123k, 1.2M).
-      const text =
-        value >= 100
-          ? Math.round(value).toString()
-          : value.toFixed(1).replace(/\.0$/, "");
+  for (const [index, [divisor, suffix]] of units.entries()) {
+    const value = stars / divisor;
+    // One decimal below 100 (1.2k, 12.3k), none at or above (123k, 1.2M).
+    const text =
+      value >= 100 ? Math.round(value).toString() : value.toFixed(1).replace(/\.0$/, "");
+    // Rounding can reach the next unit (999_999 → "1000k"); move up to it instead.
+    if (Number(text) < 1000 || index === units.length - 1) {
       return `${text}${suffix}`;
     }
   }

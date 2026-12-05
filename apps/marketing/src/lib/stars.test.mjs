@@ -39,4 +39,7 @@ test("formatStarCount renders GitHub-style compact counts", () => {
   assert.equal(formatStarCount(12345), "12.3k");
   assert.equal(formatStarCount(123456), "123k");
   assert.equal(formatStarCount(1234567), "1.2M");
+  // Rounding up to the next unit moves to it instead of "1000k".
+  assert.equal(formatStarCount(999_499), "999k");
+  assert.equal(formatStarCount(999_999), "1M");
 });

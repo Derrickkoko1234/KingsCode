@@ -8,6 +8,8 @@ import { fetchLiveGitHubStars } from "../../src/lib/stars";
 
 interface PagesFunctionContext {
   request: Request;
+  /** Optional `GITHUB_TOKEN` secret: lifts the shared unauthenticated GitHub rate limit. */
+  env?: { GITHUB_TOKEN?: string };
   waitUntil(promise: Promise<unknown>): void;
 }
 
@@ -35,7 +37,7 @@ export async function onRequestGet(context: PagesFunctionContext): Promise<Respo
     }
   }
 
-  const summary = await fetchLiveGitHubStars();
+  const summary = await fetchLiveGitHubStars(fetch, context.env?.GITHUB_TOKEN);
   if (!summary) {
     return new Response(JSON.stringify({ error: "Unable to load star count from GitHub" }), {
       status: 502,

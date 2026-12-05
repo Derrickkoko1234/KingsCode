@@ -18,6 +18,7 @@ import { Button } from "../ui/button";
 import { SidebarInset } from "../ui/sidebar";
 import { Toggle, ToggleGroup } from "../ui/toggle-group";
 import { BotActivityTab } from "./BotActivityTab";
+import { BotAvatarBadge } from "./BotAvatarBadge";
 import { BotChatTab } from "./BotChatTab";
 import { BotItemsTab } from "./BotItemsTab";
 import { BotSettingsTab } from "./BotSettingsTab";
@@ -44,31 +45,6 @@ function botStatus(bot: Bot, gt: ReturnType<typeof useGT>): string | null {
 }
 
 /** The bot's emoji on a rounded square tinted with its color; a neutral robot when it has none. */
-function BotAvatarBadge({
-  avatar,
-  size = "sm",
-}: {
-  readonly avatar: Bot["avatar"];
-  readonly size?: "sm" | "lg";
-}) {
-  const emoji = avatar?.emoji ?? "🤖";
-  const color = avatar?.color ?? null;
-  // A plain hex color gets a quiet tint behind the emoji; anything else falls back to the theme.
-  const tint = color !== null && /^#[0-9a-fA-F]{6}$/.test(color) ? `${color}26` : null;
-  return (
-    <span
-      aria-hidden="true"
-      className={cn(
-        "flex shrink-0 items-center justify-center rounded-lg bg-muted",
-        size === "lg" ? "size-11 text-2xl" : "size-8 text-base",
-      )}
-      style={tint === null ? undefined : { backgroundColor: tint }}
-    >
-      {emoji}
-    </span>
-  );
-}
-
 export function BotsPage() {
   const search = useSearch({ from: "/_chat/bots" });
   const navigate = useNavigate();

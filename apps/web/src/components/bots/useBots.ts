@@ -47,6 +47,8 @@ import type {
   BotSchedulesListInput,
   BotSchedulesListResult,
   BotSetPausedInput,
+  BotTemplate,
+  BotTemplatesResult,
   BotUpdateInput,
   BotWriteHomeInput,
   BotWriteHomeResult,
@@ -130,6 +132,12 @@ export function useBots(): BotsState {
 
 function request<TResult>(method: string, params: unknown): Promise<TResult> {
   return getKingsCodeDaemonClient().request<TResult>(method, params);
+}
+
+/** The starter bots the gallery offers, in catalog order. */
+export async function listBotTemplates(): Promise<ReadonlyArray<BotTemplate>> {
+  const result = await request<BotTemplatesResult>("bots.templates", {});
+  return result.templates;
 }
 
 /** Create a bot; the daemon also creates its home chat. */

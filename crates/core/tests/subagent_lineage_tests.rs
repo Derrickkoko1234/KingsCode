@@ -169,4 +169,19 @@ async fn persists_subagent_lineage_and_claims_completion_once() {
             .and_then(|s| s.result_summary.as_deref()),
         Some("Updated summary")
     );
+
+    // An unchanged summary must not re-publish ThreadUpdated: the completion watcher reacts to
+    // that event, so publishing it again would loop forever.
+    let mut global_rx = store.subscribe_global_threads();
+    let repeat_claim = ok(
+        store
+            .claim_delegated_completion(&child.id, Some("Updated summary"))
+            .await,
+        "repeat claim with unchanged summary",
+    );
+    assert!(repeat_claim.is_none());
+    assert!(
+        global_rx.try_recv().is_err(),
+        "unchanged summary should not publish ThreadUpdated"
+    );
 }

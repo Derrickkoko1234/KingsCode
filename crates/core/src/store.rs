@@ -2161,13 +2161,19 @@ impl CoreStore {
         };
         if !claimed {
             if let Some(summary) = result_summary {
+                // Only write (and publish ThreadUpdated) when the summary actually changes. The
+                // completion watcher re-runs on every settled subagent ThreadUpdated, so an
+                // unconditional write here feeds its own event back into the watcher and spins
+                // forever, flooding SQLite and the threads broadcast.
                 let updated = match sqlx::query(
                     "UPDATE threads SET delegated_result_summary = ?, updated_at_ms = ? \
-                     WHERE id = ? AND relationship_to_parent = 'subagent'",
+                     WHERE id = ? AND relationship_to_parent = 'subagent' \
+                       AND delegated_result_summary IS NOT ?",
                 )
                 .bind(summary)
                 .bind(now_ms)
                 .bind(child_thread_id)
+                .bind(summary)
                 .execute(self.db.writer())
                 .await
                 {

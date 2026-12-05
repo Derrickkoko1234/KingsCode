@@ -156,6 +156,16 @@ pub fn default_claude_effort(model: Option<&str>) -> Option<&'static str> {
     }
 }
 
+/// Whether `args` set `flag`, as `--flag value` or `--flag=value`.
+fn has_flag(args: &[String], flag: &str) -> bool {
+    args.iter().any(|arg| {
+        arg == flag
+            || arg
+                .strip_prefix(flag)
+                .is_some_and(|rest| rest.starts_with('='))
+    })
+}
+
 /// The effort a session process launches with: the user's pick, else the model's default.
 fn launch_effort<'a>(model: Option<&str>, effort: Option<&'a str>) -> Option<&'a str> {
     match effort.map(str::trim).filter(|effort| !effort.is_empty()) {
@@ -199,6 +209,18 @@ pub fn claude_session_args(
         "--setting-sources".into(),
         setting_sources.into(),
     ];
+    // Adaptive thinking, as the Agent SDK requests it with summaries on, unless the extra args
+    // choose their own thinking mode or turn the summaries off. `--thinking-display summarized`
+    // above already shows the summaries, so no inline `--settings` JSON is needed.
+    let thinking_omitted = extra_args.windows(2).any(
+        |pair| matches!(pair, [flag, value] if flag == "--thinking-display" && value == "omitted"),
+    ) || extra_args
+        .iter()
+        .any(|arg| arg == "--thinking-display=omitted");
+    if !thinking_omitted && !has_flag(extra_args, "--thinking") {
+        args.push("--thinking".into());
+        args.push("adaptive".into());
+    }
     if let Some(sid) = resume_session_id
         .map(str::trim)
         .filter(|sid| !sid.is_empty())
@@ -3792,7 +3814,7 @@ mod tests {
             &[],
             false,
         );
-        let tail: Vec<&str> = args.iter().skip(16).map(String::as_str).collect();
+        let tail: Vec<&str> = args.iter().skip(18).map(String::as_str).collect();
         assert_eq!(
             tail,
             vec![
@@ -3826,6 +3848,30 @@ mod tests {
             .position(|arg| arg == "--thinking-display")
             .and_then(|index| args.get(index + 1));
         assert_eq!(display.map(String::as_str), Some("summarized"));
+    }
+
+    #[test]
+    fn session_args_request_adaptive_thinking_with_summaries() {
+        let thinking = |args: &[String]| {
+            args.iter()
+                .position(|arg| arg == "--thinking")
+                .and_then(|index| args.get(index + 1))
+                .cloned()
+        };
+        let args = claude_session_args(None, false, None, None, &[], false);
+        assert_eq!(thinking(&args).as_deref(), Some("adaptive"));
+        // No inline JSON settings on the command line.
+        assert!(!args.iter().any(|arg| arg == "--settings"));
+
+        // Extra args choosing their own mode keep it.
+        let own = ["--thinking=enabled".to_string()];
+        let args = claude_session_args(None, false, None, None, &own, false);
+        assert_eq!(thinking(&args), None);
+
+        // Summaries turned off: no thinking mode is added.
+        let omitted = ["--thinking-display".to_string(), "omitted".to_string()];
+        let args = claude_session_args(None, false, None, None, &omitted, false);
+        assert_eq!(thinking(&args), None);
     }
 
     #[test]

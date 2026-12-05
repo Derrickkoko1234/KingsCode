@@ -2,6 +2,7 @@ import {
   type DraftId,
   deriveEffectiveComposerModelState,
   useComposerDraftModelState,
+  useComposerStickyOptionsByModel,
 } from "../../composerDraftStore";
 import { draftModelSelectionApplies } from "../../lib/chatThreadActions";
 import {
@@ -53,6 +54,7 @@ export function useComposerProviderModel(
     threadStarted,
   } = input;
   const draftModelState = useComposerDraftModelState(threadRef);
+  const stickyOptionsByModelByProvider = useComposerStickyOptionsByModel();
   const providerInstanceEntries: ReadonlyArray<ProviderInstanceEntry> = providerInstanceEntriesFor(
     providerStatuses,
     settings,
@@ -82,6 +84,7 @@ export function useComposerProviderModel(
     requestedInstanceId: selection.requestedInstanceId,
     threadModelSelection,
     projectModelSelection,
+    stickyOptionsByModelByProvider,
     settings,
   });
   const selectedProviderModels = selection.selectedProviderEntry?.models ?? NO_PROVIDER_MODELS;

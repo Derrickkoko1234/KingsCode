@@ -621,6 +621,7 @@ fn retarget_event(event: DurableEvent, thread_id: &str, turn_id: &str) -> Option
             used,
             size,
             cost_usd,
+            auto_compact_threshold,
             ..
         } => Some(DurableEvent::ContextUsage {
             thread_id,
@@ -628,6 +629,7 @@ fn retarget_event(event: DurableEvent, thread_id: &str, turn_id: &str) -> Option
             used,
             size,
             cost_usd,
+            auto_compact_threshold,
         }),
         DurableEvent::TurnCompleted {
             stop_reason,

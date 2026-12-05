@@ -677,6 +677,7 @@ impl TurnRecorder {
             used,
             size: api::CONTEXT_WINDOW_TOKENS,
             cost_usd: Some(self.cost_usd),
+            auto_compact_threshold: None,
         })
         .await;
     }

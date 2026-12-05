@@ -2427,6 +2427,7 @@ impl ClaudeActor {
                     used,
                     size,
                     cost_usd,
+                    auto_compact_threshold: claude_auto_compact_threshold(&self.config.env, size),
                 },
             )
             .await;
@@ -2721,6 +2722,41 @@ fn tool_result_text(content: Option<&Value>) -> Option<String> {
         }
         _ => None,
     }
+}
+
+/// Environment variable that sets the context size Claude Code auto-compacts at.
+pub const CLAUDE_AUTO_COMPACT_WINDOW_ENV: &str = "CLAUDE_CODE_AUTO_COMPACT_WINDOW";
+/// Claude Code compacts this many tokens short of its auto-compact window.
+const CLAUDE_AUTO_COMPACT_RESERVE_TOKENS: u64 = 33_000;
+
+/// Claude Code's `isEnvTruthy`.
+fn is_claude_env_truthy(value: Option<&String>) -> bool {
+    value.is_some_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+/// The context size at which Claude Code auto-compacts under `env`, or `None` when the
+/// window is unset, invalid (outside 100,000 to 1,000,000), at or above the model's
+/// `context_window` (Claude caps it there, so it never applies), or auto-compaction is off.
+pub fn claude_auto_compact_threshold(
+    env: &BTreeMap<String, String>,
+    context_window: u64,
+) -> Option<u64> {
+    if ["DISABLE_COMPACT", "DISABLE_AUTO_COMPACT"]
+        .iter()
+        .any(|name| is_claude_env_truthy(env.get(*name)))
+    {
+        return None;
+    }
+    env.get(CLAUDE_AUTO_COMPACT_WINDOW_ENV)
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|window| (100_000..=1_000_000).contains(window))
+        .filter(|window| context_window == 0 || *window < context_window)
+        .map(|window| window - CLAUDE_AUTO_COMPACT_RESERVE_TOKENS)
 }
 
 /// `(used_tokens, context_window, cost_usd)` from a `result` frame, or `None` without `usage`.
@@ -3538,7 +3574,8 @@ fn parse_claude_background_tasks(
 #[cfg(test)]
 mod tests {
     use super::{
-        HashMap, apply_ask_elicitation_response, ask_user_questions_to_schema, claude_session_args,
+        BTreeMap, CLAUDE_AUTO_COMPACT_WINDOW_ENV, HashMap, apply_ask_elicitation_response,
+        ask_user_questions_to_schema, claude_auto_compact_threshold, claude_session_args,
         extract_ask_user_questions, parse_claude_background_tasks, parse_claude_models,
         parse_result_usage, usage_limits_from_response,
     };
@@ -3685,6 +3722,43 @@ mod tests {
         };
         let efforts: Vec<&str> = effort.choices.iter().map(|c| c.value.as_str()).collect();
         assert_eq!(efforts, vec!["low", "high", "max"]);
+    }
+
+    #[test]
+    fn auto_compact_threshold_follows_the_window_env() {
+        let env = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+            pairs
+                .iter()
+                .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+                .collect()
+        };
+        let window = |value: &str| env(&[(CLAUDE_AUTO_COMPACT_WINDOW_ENV, value)]);
+        assert_eq!(
+            claude_auto_compact_threshold(&window("400000"), 1_000_000),
+            Some(367_000)
+        );
+        // An unknown model window still reports the threshold.
+        assert_eq!(
+            claude_auto_compact_threshold(&window(" 150000 "), 0),
+            Some(117_000)
+        );
+        assert_eq!(claude_auto_compact_threshold(&env(&[]), 1_000_000), None);
+        // Claude caps the window at the model's, so it never applies there.
+        assert_eq!(
+            claude_auto_compact_threshold(&window("200000"), 200_000),
+            None
+        );
+        for invalid in ["99999", "1000001", "abc", ""] {
+            assert_eq!(
+                claude_auto_compact_threshold(&window(invalid), 1_000_000),
+                None
+            );
+        }
+        let disabled = env(&[
+            (CLAUDE_AUTO_COMPACT_WINDOW_ENV, "400000"),
+            ("DISABLE_AUTO_COMPACT", "true"),
+        ]);
+        assert_eq!(claude_auto_compact_threshold(&disabled, 1_000_000), None);
     }
 
     #[test]

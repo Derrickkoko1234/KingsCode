@@ -172,8 +172,6 @@ export const KINGSCODE_SUPPORTED_PROVIDER_DRIVERS: ReadonlySet<string> = new Set
 export const KINGSCODE_UNSUPPORTED_PROVIDER_SETTINGS: ReadonlySet<string> = new Set([
   // Separate auth.json per account on a shared CODEX_HOME.
   "codex.shadowHomePath",
-  // Claude Code's auto-compact window is set by a Node app server when it launches Claude.
-  "claudeAgent.autoCompactWindow",
   // KingsCode runs `opencode acp`, not an OpenCode server.
   "opencode.serverUrl",
   "opencode.serverPassword",

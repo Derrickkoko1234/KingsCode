@@ -970,7 +970,12 @@ function nonNegativeIntOrUndefined(value: number | null | undefined): number | u
 
 function buildProviderTurnTokenUsage(
   usageEvt:
-    | { readonly used: number; readonly size: number; readonly updatedAt: DateTime.Utc }
+    | {
+        readonly used: number;
+        readonly size: number;
+        readonly autoCompactThreshold: number | null;
+        readonly updatedAt: DateTime.Utc;
+      }
     | undefined,
   turn: DaemonTurn | undefined,
 ): OrchestrationV2ProviderTurnTokenUsage | undefined {
@@ -980,9 +985,11 @@ function buildProviderTurnTokenUsage(
     const usedTokens = Math.max(0, Math.trunc(usageEvt.used));
     const maxTokens =
       Number.isFinite(usageEvt.size) && usageEvt.size > 0 ? Math.trunc(usageEvt.size) : null;
+    const autoCompactThreshold = nonNegativeIntOrUndefined(usageEvt.autoCompactThreshold);
     return {
       usedTokens,
       maxTokens,
+      ...(autoCompactThreshold ? { autoCompactThreshold } : {}),
       ...(inputTokens !== undefined ? { inputTokens } : {}),
       ...(outputTokens !== undefined ? { outputTokens } : {}),
       updatedAt: DateTime.formatIso(usageEvt.updatedAt),
@@ -1495,7 +1502,11 @@ function envBackedConfigFields(
     case "codex":
       return [{ key: "homePath", name: "CODEX_HOME" }];
     case "claudeAgent":
-      return [{ key: "homePath", name: "CLAUDE_CONFIG_DIR" }];
+      return [
+        { key: "homePath", name: "CLAUDE_CONFIG_DIR" },
+        // Claude Code compacts once the context nears this many tokens.
+        { key: "autoCompactWindow", name: "CLAUDE_CODE_AUTO_COMPACT_WINDOW" },
+      ];
     case "antigravity":
       // The key's variable depends on the sign-in method,
       // and the daemon authenticates with the method before each session (agy picks its
@@ -3743,7 +3754,12 @@ function buildThreadProjectionWithClipping(
   const userInputSpecsById = new Map<string, UserInputPromptSpec>();
   const contextUsageByTurnId = new Map<
     string,
-    { readonly used: number; readonly size: number; readonly updatedAt: DateTime.Utc }
+    {
+      readonly used: number;
+      readonly size: number;
+      readonly autoCompactThreshold: number | null;
+      readonly updatedAt: DateTime.Utc;
+    }
   >();
 
   const toRunId = (turnId: string | null): RunId | null =>
@@ -4555,6 +4571,7 @@ function buildThreadProjectionWithClipping(
         contextUsageByTurnId.set(evt.turn_id, {
           used: evt.used,
           size: evt.size,
+          autoCompactThreshold: evt.auto_compact_threshold ?? null,
           updatedAt: evtTimestamp,
         });
         break;

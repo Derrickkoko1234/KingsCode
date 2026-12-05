@@ -59,7 +59,7 @@ describe("ProviderSettingsForm helpers", () => {
       );
     expect(keysFor("codex")).not.toContain("shadowHomePath");
     expect(keysFor("codex")).toContain("homePath");
-    expect(keysFor("claudeAgent")).not.toContain("autoCompactWindow");
+    expect(keysFor("claudeAgent")).toContain("autoCompactWindow");
     expect(keysFor("claudeAgent")).toContain("idleCompaction");
     expect(keysFor("opencode")).toEqual(["binaryPath"]);
   });
@@ -102,13 +102,7 @@ describe("ProviderSettingsForm helpers", () => {
   it("does not store a text value its field's schema rejects", () => {
     const claude = providerClients.get(ProviderDriverKind.make("claudeAgent"));
     expect(claude).toBeDefined();
-    // KingsCode hides this field for Claude, so read it through a renamed driver to test the
-    // schema check itself.
-    const unfilteredClaude = {
-      ...claude!,
-      driverKind: ProviderDriverKind.make("claudeSchemaOnly"),
-    };
-    const autoCompactWindow = deriveProviderSettingsFields(unfilteredClaude).find(
+    const autoCompactWindow = deriveProviderSettingsFields(claude!).find(
       (field) => field.key === "autoCompactWindow",
     );
     expect(autoCompactWindow).toBeDefined();

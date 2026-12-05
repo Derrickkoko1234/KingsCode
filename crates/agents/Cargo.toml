@@ -31,6 +31,9 @@ uuid.workspace = true
 [target.'cfg(unix)'.dependencies]
 nix.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+win32job = "2.1"
+
 [dev-dependencies]
 kingscode-test-fixtures = { path = "../test-fixtures" }
 tempfile.workspace = true

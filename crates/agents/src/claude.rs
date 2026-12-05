@@ -3614,8 +3614,8 @@ mod tests {
     use super::{
         BTreeMap, CLAUDE_AUTO_COMPACT_WINDOW_ENV, HashMap, apply_ask_elicitation_response,
         ask_user_questions_to_schema, claude_auto_compact_threshold, claude_session_args,
-        extract_ask_user_questions, parse_claude_background_tasks, parse_claude_models,
-        parse_result_usage, usage_limits_from_response,
+        extract_ask_user_questions, is_auth_error, parse_claude_background_tasks,
+        parse_claude_models, parse_result_usage, usage_limits_from_response,
     };
     use kingscode_protocol::AgentBackgroundTask;
     use kingscode_protocol::AgentUsageLimitsUnavailableReason;

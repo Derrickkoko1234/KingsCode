@@ -474,7 +474,7 @@ macro_rules! select_threads {
         concat!(
             "SELECT t.id, t.project_id, t.title, t.provider, t.provider_agent_id, t.model, \
              t.provider_session_id, t.workspace_mode, t.runtime_mode, t.interaction_mode, t.branch, t.base_ref, t.worktree_path, \
-             t.forked_from_thread_id, t.forked_from_turn_id, t.side_chat, \
+             t.forked_from_thread_id, t.forked_from_turn_id, t.side_chat, t.bot_id, \
              t.parent_thread_id, t.relationship_to_parent, t.delegated_task_id, \
              t.delegated_by_turn_id, t.delegated_prompt, t.delegated_role, \
              t.delegated_result_summary, \
@@ -636,6 +636,10 @@ fn row_to_thread(row: &SqliteRow) -> Result<Thread, CoreError> {
         },
         side_chat: match row_i64(row, "side_chat") {
             Ok(v) => v != 0,
+            Err(e) => return Err(e),
+        },
+        bot_id: match row_opt_str(row, "bot_id") {
+            Ok(v) => v,
             Err(e) => return Err(e),
         },
         organization: match crate::organize::row_to_thread_organization(row) {
@@ -2070,6 +2074,7 @@ impl CoreStore {
             forked_from_thread_id: None,
             forked_from_turn_id: None,
             side_chat: false,
+            bot_id: None,
             organization: None,
             links: None,
             usage_limit: None,

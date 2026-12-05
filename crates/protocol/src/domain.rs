@@ -205,6 +205,10 @@ pub struct Thread {
     /// thread lists.
     #[serde(default)]
     pub side_chat: bool,
+    /// The bot this thread is a chat of; bot chats are shown on the bot's page, not in project lists.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub bot_id: Option<String>,
     /// How the user filed the thread in the sidebar; all `None` until they pin, settle or
     /// snooze it.
     /// Boxed to keep `Thread` (and every event that carries one) small.

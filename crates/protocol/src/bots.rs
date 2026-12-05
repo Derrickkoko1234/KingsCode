@@ -1,0 +1,488 @@
+//! Bots: named long-lived helpers with their own instructions, memory, and chats, plus the
+//! notification inbox bots and automations write to.
+//!
+//! Bots are not automations: an automation reacts to an event, while a bot keeps a role, a
+//! memory, and a set of chats across many runs. These shapes are the wire model only; the
+//! `bots.*` and `notifications.*` RPCs and their store code live elsewhere.
+
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+
+use crate::automation::TaskModelSelection;
+use crate::domain::{RuntimeMode, Thread};
+
+// ---------------------------------------------------------------------------------------------
+// Shared settings
+// ---------------------------------------------------------------------------------------------
+
+/// A bot's sidebar icon: one emoji and the color behind it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BotAvatar {
+    pub emoji: String,
+    pub color: String,
+}
+
+/// The GitHub tools a bot may use: reading is harmless, writing changes the repository.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(default, rename_all = "camelCase")]
+#[ts(export)]
+pub struct BotGithubTools {
+    pub read: bool,
+    pub write: bool,
+}
+
+impl Default for BotGithubTools {
+    fn default() -> Self {
+        Self {
+            read: true,
+            write: false,
+        }
+    }
+}
+
+/// The code tools a bot may use. Workers are separate agent runs, so they stay off by default.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(default, rename_all = "camelCase")]
+#[ts(export)]
+pub struct BotCodeTools {
+    pub workers: bool,
+}
+
+/// What a bot may reach: GitHub, code tools, MCP servers, and the network.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(default, rename_all = "camelCase")]
+#[ts(export)]
+pub struct BotTools {
+    pub github: BotGithubTools,
+    pub code: BotCodeTools,
+    /// MCP servers the bot may use, by name.
+    pub mcp_servers: Vec<String>,
+    /// Whether the bot may use the daemon's own host MCP servers.
+    pub host_mcp_servers: bool,
+    /// Whether the bot's processes get network access.
+    pub network: bool,
+}
+
+impl Default for BotTools {
+    fn default() -> Self {
+        Self {
+            github: BotGithubTools::default(),
+            code: BotCodeTools::default(),
+            mcp_servers: Vec::new(),
+            host_mcp_servers: false,
+            network: true,
+        }
+    }
+}
+
+/// When a bot tells the user about its work.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(default, rename_all = "camelCase")]
+#[ts(export)]
+pub struct BotNotificationPolicy {
+    /// A run finished what it set out to do.
+    pub task_complete: bool,
+    /// The bot needs the user before it can continue.
+    pub needs_you: bool,
+    /// A run failed or stopped short.
+    pub could_not_finish: bool,
+    /// Use the desktop's native notifications.
+    pub native: bool,
+    /// Play a sound with the notification.
+    pub sound: bool,
+}
+
+impl Default for BotNotificationPolicy {
+    fn default() -> Self {
+        Self {
+            task_complete: true,
+            needs_you: true,
+            could_not_finish: true,
+            native: true,
+            sound: false,
+        }
+    }
+}
+
+/// How much a bot may run at once and in total.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(default, rename_all = "camelCase")]
+#[ts(export)]
+pub struct BotLimits {
+    #[ts(type = "number")]
+    pub max_concurrent_runs: i64,
+    #[ts(type = "number")]
+    pub max_runs_per_hour: i64,
+    #[ts(type = "number")]
+    pub max_runtime_seconds: i64,
+    #[ts(type = "number")]
+    pub max_workers_per_run: i64,
+    /// Pause the bot after this many failed runs in a row; `0` never pauses it.
+    #[ts(type = "number")]
+    pub stop_after_consecutive_failures: i64,
+}
+
+impl Default for BotLimits {
+    fn default() -> Self {
+        Self {
+            max_concurrent_runs: 2,
+            max_runs_per_hour: 20,
+            max_runtime_seconds: 1800,
+            max_workers_per_run: 4,
+            stop_after_consecutive_failures: 3,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Bots
+// ---------------------------------------------------------------------------------------------
+
+/// One bot, as the UI lists and edits it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct Bot {
+    pub id: String,
+    /// Stable URL and mention name; unique across bots.
+    pub slug: String,
+    pub name: String,
+    /// What the bot is for, in the user's words.
+    pub purpose: String,
+    pub avatar: Option<BotAvatar>,
+    /// The template the bot was created from, if any.
+    pub template_id: Option<String>,
+    /// Projects the bot works in; empty means every project.
+    pub project_ids: Vec<String>,
+    pub model_selection: TaskModelSelection,
+    pub runtime_mode: RuntimeMode,
+    pub tools: BotTools,
+    pub notifications: BotNotificationPolicy,
+    pub limits: BotLimits,
+    /// The bot's home chat thread, created on its first run.
+    pub home_thread_id: Option<String>,
+    /// The folder the bot's home files live in.
+    pub home_path: String,
+    /// True until the bot's first run; the UI shows setup hints until then.
+    pub first_run: bool,
+    pub paused: bool,
+    /// Why the bot cannot run regardless of `paused`.
+    pub disabled_reason: Option<String>,
+    #[ts(type = "number")]
+    pub consecutive_failures: i64,
+    /// Where the user filed the bot in the sidebar.
+    #[ts(type = "number | null")]
+    pub sidebar_order: Option<i64>,
+    /// ISO 8601.
+    pub created_at: String,
+    /// ISO 8601.
+    pub updated_at: String,
+}
+
+/// Which of a bot's home files a read or write touches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum BotHomeFile {
+    /// The bot's instructions: who it is and how it works.
+    Soul,
+    /// What the bot has learned and should remember.
+    Memory,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BotListResult {
+    pub bots: Vec<Bot>,
+}
+
+/// `bots.create`: every setting not given gets the bot defaults.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BotCreateInput {
+    pub name: String,
+    #[serde(default)]
+    #[ts(optional)]
+    pub purpose: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub avatar: Option<BotAvatar>,
+    /// Omitted or empty: a global bot.
+    #[serde(default)]
+    #[ts(optional)]
+    pub project_ids: Option<Vec<String>>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub model_selection: Option<TaskModelSelection>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub runtime_mode: Option<RuntimeMode>,
+}
+
+/// `bots.update`: omitted fields keep their stored value.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BotUpdateInput {
+    pub id: String,
+    #[serde(default)]
+    #[ts(optional)]
+    pub name: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub purpose: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub avatar: Option<BotAvatar>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub project_ids: Option<Vec<String>>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub model_selection: Option<TaskModelSelection>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub runtime_mode: Option<RuntimeMode>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub tools: Option<BotTools>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub notifications: Option<BotNotificationPolicy>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub limits: Option<BotLimits>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub sidebar_order: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BotMutationResult {
+    pub bot: Bot,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BotSetPausedInput {
+    pub id: String,
+    pub paused: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BotDeleteInput {
+    pub id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BotDeleteResult {
+    pub id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BotReadHomeInput {
+    pub id: String,
+    pub file: BotHomeFile,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BotReadHomeResult {
+    pub file: BotHomeFile,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BotWriteHomeInput {
+    pub id: String,
+    pub file: BotHomeFile,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BotWriteHomeResult {
+    pub file: BotHomeFile,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BotChatsListInput {
+    pub id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BotChatsListResult {
+    /// The bot's home chat; null before its first run.
+    pub home_thread_id: Option<String>,
+    /// The bot's chats, newest first.
+    pub threads: Vec<Thread>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BotChatsNewInput {
+    pub id: String,
+    #[serde(default)]
+    #[ts(optional)]
+    pub title: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BotChatsNewResult {
+    pub thread: Thread,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Notifications
+// ---------------------------------------------------------------------------------------------
+
+/// How loudly a notification asks for the user's attention.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum NotificationLevel {
+    Info,
+    Success,
+    Attention,
+    Error,
+}
+
+/// What wrote a notification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum NotificationSourceKind {
+    Bot,
+    Automation,
+    System,
+}
+
+/// What a notification's button does when clicked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+#[ts(export)]
+pub enum NotificationAction {
+    OpenThread { thread_id: String },
+    OpenUrl { url: String },
+    OpenBot { bot_id: String },
+    OpenItem { bot_id: String, item_id: String },
+}
+
+/// One notification in the user's inbox.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct Notification {
+    pub id: String,
+    pub source_kind: NotificationSourceKind,
+    /// The bot, automation, or system record that wrote it.
+    pub source_id: Option<String>,
+    pub level: NotificationLevel,
+    pub title: String,
+    pub body: Option<String>,
+    pub actions: Vec<NotificationAction>,
+    /// ISO 8601; null while unread.
+    pub read_at: Option<String>,
+    /// ISO 8601.
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct NotificationListResult {
+    pub notifications: Vec<Notification>,
+    /// How many of them are unread.
+    #[ts(type = "number")]
+    pub unread: i64,
+}
+
+/// `notifications.markRead`: an empty list marks every notification read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct NotificationMarkReadInput {
+    pub ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct NotificationMarkReadResult {
+    #[ts(type = "number")]
+    pub unread: i64,
+}
+
+/// `notifications.act`: run the action at `action_index` on the notification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct NotificationActInput {
+    pub id: String,
+    #[ts(type = "number")]
+    pub action_index: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct NotificationActResult {
+    /// The action the daemon ran; null when the notification had no such action.
+    pub action: Option<NotificationAction>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn limits_decode_partial_json_and_actions_are_tagged() {
+        let limits: BotLimits = match serde_json::from_str("{}") {
+            Ok(limits) => limits,
+            Err(err) => panic!("expected BotLimits to decode from {{}}: {err}"),
+        };
+        assert_eq!(limits, BotLimits::default());
+        assert_eq!(limits.max_concurrent_runs, 2);
+        assert_eq!(limits.max_runs_per_hour, 20);
+        assert_eq!(limits.max_runtime_seconds, 1800);
+        assert_eq!(limits.max_workers_per_run, 4);
+        assert_eq!(limits.stop_after_consecutive_failures, 3);
+
+        let action = NotificationAction::OpenThread {
+            thread_id: "t1".to_string(),
+        };
+        let json = match serde_json::to_string(&action) {
+            Ok(json) => json,
+            Err(err) => panic!("expected OpenThread to serialize: {err}"),
+        };
+        assert_eq!(json, r#"{"type":"open_thread","threadId":"t1"}"#);
+    }
+}

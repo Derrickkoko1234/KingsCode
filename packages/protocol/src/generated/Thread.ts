@@ -38,6 +38,10 @@ forkedFromTurnId?: string | null,
  */
 sideChat: boolean, 
 /**
+ * The bot this thread is a chat of; bot chats are shown on the bot's page, not in project lists.
+ */
+botId?: string | null, 
+/**
  * How the user filed the thread in the sidebar; all `None` until they pin, settle or
  * snooze it.
  * Boxed to keep `Thread` (and every event that carries one) small.

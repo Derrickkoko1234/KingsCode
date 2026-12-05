@@ -226,19 +226,16 @@ fn same_dir(a: &str, b: &str) -> bool {
         .eq_ignore_ascii_case(b.trim_end_matches(['\\', '/']))
 }
 
-/// Drops from `env`'s `Path` the folders `old_path` had and `new_path` lacks, and appends the
-/// folders `new_path` added.
+/// Drops from `env`'s `Path` the folders `old_path` had and `new_path` lacks, and adds the
+/// folders `new_path` added. Each added folder goes right before the next folder that
+/// follows it in `new_path` and is already in `env`'s `Path`, so one put first to override
+/// an older tool still wins; with no such folder it goes at the end.
 fn apply_path_change(env: &mut BTreeMap<String, String>, old_path: &str, new_path: &str) {
     let old_entries = path_entries(old_path);
     let new_entries = path_entries(new_path);
     let removed: Vec<&str> = old_entries
         .iter()
         .filter(|entry| !new_entries.iter().any(|kept| same_dir(kept, entry)))
-        .copied()
-        .collect();
-    let added: Vec<&str> = new_entries
-        .iter()
-        .filter(|entry| !old_entries.iter().any(|had| same_dir(had, entry)))
         .copied()
         .collect();
 
@@ -255,10 +252,25 @@ fn apply_path_change(env: &mut BTreeMap<String, String>, old_path: &str, new_pat
         .filter(|entry| !removed.iter().any(|gone| same_dir(gone, entry)))
         .map(str::to_string)
         .collect();
-    for entry in added {
-        if !entries.iter().any(|existing| same_dir(existing, entry)) {
-            entries.push(entry.to_string());
+    // Walk the new registry `Path` from the end, remembering the nearest later folder that
+    // is in `entries`: an added folder goes right before it.
+    let mut next_present: Option<&str> = None;
+    for entry in new_entries.iter().rev().copied() {
+        if entries.iter().any(|existing| same_dir(existing, entry)) {
+            next_present = Some(entry);
+            continue;
         }
+        if old_entries.iter().any(|had| same_dir(had, entry)) {
+            // The registry already had it at launch; the launching terminal dropped it.
+            continue;
+        }
+        let before = next_present
+            .and_then(|anchor| entries.iter().position(|existing| same_dir(existing, anchor)));
+        match before {
+            Some(index) => entries.insert(index, entry.to_string()),
+            None => entries.push(entry.to_string()),
+        }
+        next_present = Some(entry);
     }
     env.insert(target, entries.join(";"));
 }
@@ -361,6 +373,30 @@ mod tests {
             Some(
                 r"C:\venv\Scripts;C:\Windows\system32;C:\Users\me\AppData\Roaming\npm;C:\Users\me\.opencode\bin"
             )
+        );
+    }
+
+    #[test]
+    fn path_folders_added_first_go_ahead_of_the_ones_they_override() {
+        let launch = RegistryEnv {
+            machine: vec![var("Path", r"C:\Windows\system32")],
+            user: vec![var("Path", r"C:\npm;C:\Python311")],
+        };
+        let now = RegistryEnv {
+            machine: vec![var("Path", r"C:\Windows\system32")],
+            user: vec![var("Path", r"C:\Python313;C:\Python313\Scripts;C:\npm;C:\Python311")],
+        };
+        let mut env = env_of(&[(
+            "Path",
+            r"C:\venv\Scripts;C:\Windows\system32;C:\npm;C:\Python311",
+        )]);
+        apply_changes(&mut env, &launch, &now);
+        assert_eq!(
+            env,
+            env_of(&[(
+                "Path",
+                r"C:\venv\Scripts;C:\Windows\system32;C:\Python313;C:\Python313\Scripts;C:\npm;C:\Python311",
+            )])
         );
     }
 

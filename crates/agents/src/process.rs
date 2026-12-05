@@ -61,6 +61,40 @@ pub(crate) fn spawn_group_watchdog(pgid: u32) -> Option<Child> {
     }
 }
 
+/// Windows counterpart of [`spawn_group_watchdog`]: puts the agent in a Job Object that
+/// terminates every process in it when its last handle closes. Processes the agent starts
+/// afterwards (an npm `.cmd` shim's real CLI, MCP servers, tool commands) join the job
+/// automatically, so closing the returned handle stops the whole tree: when the caller drops
+/// it, or when this process dies in any way, since Windows closes a dead process's handles.
+/// Without it, an agent outlives the app and its children outlive the agent.
+///
+/// Call it right after spawning: a process the agent starts before it joins stays outside.
+///
+/// Returns `None` (after logging) when the job cannot be created or the agent cannot join it,
+/// for example because it already exited.
+#[cfg(windows)]
+pub(crate) fn assign_kill_on_close_job(child: &Child) -> Option<win32job::Job> {
+    let Some(handle) = child.raw_handle() else {
+        return None;
+    };
+    let mut info = win32job::ExtendedLimitInfo::new();
+    info.limit_kill_on_job_close();
+    let job = match win32job::Job::create_with_limit_info(&info) {
+        Ok(job) => job,
+        Err(err) => {
+            warn!(error = %err, "failed to create agent job object");
+            return None;
+        }
+    };
+    match job.assign_process(handle as isize) {
+        Ok(()) => Some(job),
+        Err(err) => {
+            warn!(error = %err, "failed to add agent to its job object");
+            None
+        }
+    }
+}
+
 /// Strips ANSI terminal escape sequences (CSI, OSC, and 2-byte ESC) so CLI error
 /// output renders cleanly in UI banners and logs.
 pub(crate) fn strip_ansi_escapes(input: &str) -> String {
@@ -261,6 +295,67 @@ mod ansi_tests {
         let raw = "\x1b]0;title\x07hello \x1b[38;5;208mworld\x1b[0m — ok\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\";
         assert_eq!(strip_ansi_escapes(raw), "hello world — oklink");
         assert_eq!(strip_ansi_escapes("plain text"), "plain text");
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    fn is_running(pid: usize) -> bool {
+        let mut sys = System::new();
+        let sys_pid = Pid::from(pid);
+        sys.refresh_processes(ProcessesToUpdate::Some(&[sys_pid]), true);
+        sys.process(sys_pid).is_some()
+    }
+
+    /// Dropping the job (as happens when KingsCode dies and Windows closes its handles) stops
+    /// the agent and the processes it started.
+    #[tokio::test]
+    async fn kill_on_close_job_stops_the_agent_and_its_children() {
+        // A stand-in agent that starts a child of its own, like an npm `.cmd` shim does.
+        let mut agent_cmd = tokio::process::Command::new("cmd.exe");
+        agent_cmd
+            .args(["/d", "/c", "ping -n 30 127.0.0.1 >nul"])
+            .kill_on_drop(true);
+        let mut agent = match agent_cmd.spawn() {
+            Ok(child) => child,
+            Err(err) => panic!("failed to spawn the stand-in agent: {err}"),
+        };
+        let Some(job) = assign_kill_on_close_job(&agent) else {
+            panic!("the stand-in agent should join a job");
+        };
+
+        // Wait for `ping` to start inside the job.
+        let mut pids = Vec::new();
+        for _ in 0..50 {
+            pids = match job.query_process_id_list() {
+                Ok(list) => list,
+                Err(err) => panic!("failed to list the job's processes: {err}"),
+            };
+            if pids.len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            pids.len() >= 2,
+            "the agent's child should join its job, found {pids:?}"
+        );
+
+        drop(job);
+        match tokio::time::timeout(Duration::from_secs(5), agent.wait()).await {
+            Ok(Ok(status)) => assert!(!status.success(), "the agent should be terminated"),
+            Ok(Err(err)) => panic!("failed to wait for the agent: {err}"),
+            Err(_) => panic!("closing the job did not stop the agent"),
+        }
+        for _ in 0..50 {
+            if !pids.iter().any(|pid| is_running(*pid)) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("closing the job left processes running: {pids:?}");
     }
 }
 

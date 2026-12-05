@@ -1006,3 +1006,155 @@ async fn deleting_a_bot_deletes_its_schedules() {
         ),
     }
 }
+
+/// Saves a bot event trigger and returns its automation id.
+async fn save_event_trigger(ws: &mut WsStream, bot_id: &str, prompt: &str) -> String {
+    let saved = call_ok(
+        ws,
+        "bots.eventTriggers.upsert",
+        json!({
+            "botId": bot_id,
+            "name": "Turn ended",
+            "enabled": true,
+            "trigger": { "type": "turn_ended" },
+            "conditions": [],
+            "prompt": prompt,
+        }),
+    )
+    .await;
+    let trigger = some_or_panic(saved.get("trigger"), "saved trigger");
+    assert_eq!(str_field(trigger, "prompt", "trigger"), prompt);
+    let automation = some_or_panic(trigger.get("automation"), "saved automation");
+    str_field(automation, "id", "saved automation").to_string()
+}
+
+#[tokio::test]
+async fn bot_event_trigger_wakes_on_turn_end() {
+    let (data_dir, handle) = start_daemon().await;
+    let mut ws = connect(&handle).await;
+    let bot_id = create_claude_bot(&mut ws).await;
+    let trigger_id = save_event_trigger(&mut ws, &bot_id, "Review what happened.").await;
+
+    // A bot's event trigger is hidden from Settings → Automations.
+    let listed = call_ok(&mut ws, "automations.subscribe", Value::Null).await;
+    let automations = some_or_panic(
+        listed.get("automations").and_then(Value::as_array),
+        "automations snapshot",
+    );
+    assert!(
+        !automations
+            .iter()
+            .any(|automation| automation.get("id").and_then(Value::as_str)
+                == Some(trigger_id.as_str())),
+        "{listed}"
+    );
+
+    let triggers = call_ok(&mut ws, "bots.eventTriggers.list", json!({ "id": bot_id })).await;
+    let triggers = some_or_panic(
+        triggers.get("triggers").and_then(Value::as_array),
+        "triggers",
+    );
+    assert_eq!(triggers.len(), 1);
+    assert_eq!(
+        triggers
+            .first()
+            .and_then(|trigger| trigger.pointer("/automation/id"))
+            .and_then(Value::as_str),
+        Some(trigger_id.as_str())
+    );
+
+    // A turn ending on an ordinary thread wakes the bot.
+    let thread_id = add_normal_thread(&handle, data_dir.path()).await;
+    call_ok(
+        &mut ws,
+        "turn.send",
+        json!({ "threadId": thread_id, "text": "Hello" }),
+    )
+    .await;
+    assert_eq!(
+        wait_for_turn_end(&handle, &thread_id).await,
+        TurnStatus::Completed
+    );
+
+    let finished = wait_for_automation_run(&mut ws, &bot_id, &trigger_id).await;
+    assert_eq!(str_field(&finished, "status", "run"), "done");
+    let run_thread_id = str_field(&finished, "threadId", "run").to_string();
+    let reply = match handle
+        .state()
+        .store
+        .latest_assistant_message_text(&run_thread_id)
+        .await
+    {
+        Ok(Some(reply)) => reply,
+        Ok(None) => panic!("the run has no assistant reply"),
+        Err(err) => panic!("could not read the run's reply: {err}"),
+    };
+    assert!(
+        reply.contains("<kingscode-event>"),
+        "the run should carry the event block: {reply}"
+    );
+    assert!(
+        reply.contains("kind: turn_ended"),
+        "the run should name the trigger kind: {reply}"
+    );
+}
+
+#[tokio::test]
+async fn bot_chat_events_never_wake_bots() {
+    let (_data_dir, handle) = start_daemon().await;
+    let mut ws = connect(&handle).await;
+    let bot_id = create_claude_bot(&mut ws).await;
+    save_event_trigger(&mut ws, &bot_id, "Review what happened.").await;
+
+    let started = call_ok(&mut ws, "bots.runNow", json!({ "id": bot_id })).await;
+    let run = some_or_panic(started.get("run"), "started run");
+    let run_id = str_field(run, "id", "run").to_string();
+    let finished = wait_for_run_end(&mut ws, &bot_id, &run_id).await;
+    assert_eq!(str_field(&finished, "status", "run"), "done");
+
+    // Its own chat's turn ending must not wake it a second time.
+    tokio::time::sleep(Duration::from_millis(1_000)).await;
+    let listed = call_ok(&mut ws, "bots.runs.list", json!({ "id": bot_id })).await;
+    let runs = some_or_panic(
+        listed.get("runs").and_then(Value::as_array),
+        "runs snapshot",
+    );
+    assert_eq!(runs.len(), 1, "{listed}");
+}
+
+#[tokio::test]
+async fn deleting_event_triggers_and_their_bot() {
+    let (_data_dir, handle) = start_daemon().await;
+    let mut ws = connect(&handle).await;
+    let bot_id = create_claude_bot(&mut ws).await;
+    let trigger_id = save_event_trigger(&mut ws, &bot_id, "Review what happened.").await;
+
+    let deleted = call_ok(
+        &mut ws,
+        "bots.eventTriggers.delete",
+        json!({ "id": trigger_id }),
+    )
+    .await;
+    assert_eq!(
+        deleted.get("id").and_then(Value::as_str),
+        Some(trigger_id.as_str())
+    );
+    match handle.state().store.get_automation(&trigger_id).await {
+        Ok(record) => panic!("the trigger should be deleted: {record:?}"),
+        Err(err) => assert!(
+            matches!(err, kingscode_core::CoreError::NotFound(_)),
+            "{err:?}"
+        ),
+    }
+
+    // A bot's automations go with it (the `automations.bot_id` cascade).
+    let trigger_id = save_event_trigger(&mut ws, &bot_id, "Review what happened.").await;
+    call_ok(&mut ws, "bots.delete", json!({ "id": bot_id })).await;
+    match handle.state().store.get_automation(&trigger_id).await {
+        Ok(record) => panic!("the trigger should be deleted with its bot: {record:?}"),
+        Err(err) => assert!(
+            matches!(err, kingscode_core::CoreError::NotFound(_)),
+            "{err:?}"
+        ),
+    }
+}

@@ -601,10 +601,71 @@ impl AutomationEngine {
                 }
                 Ok(())
             }
-            AutomationAction::RunBot { .. } => {
-                // Wired to the bot runner in the next task.
-                detail.push("run_bot is not wired yet".to_string());
-                Ok(())
+            AutomationAction::RunBot {
+                bot_id,
+                prompt,
+                runs_in,
+                results_to,
+            } => {
+                // A bot's own work must never wake bots: its chats are full of events (turns
+                // ending, threads settling) that would otherwise start more runs in a loop.
+                if let Some(thread_id) = event.thread_id.as_deref()
+                    && let Ok(thread) = state.store.get_thread(thread_id).await
+                    && thread.bot_id.is_some()
+                {
+                    detail.push("run_bot skipped: the event came from a bot's chat".to_string());
+                    return Ok(());
+                }
+                // The trigger kind's serde word is what the bot reads in its event block.
+                let kind = match event.kind {
+                    TriggerKind::ThreadStatus => "thread_status",
+                    TriggerKind::TurnEnded => "turn_ended",
+                    TriggerKind::ScheduledTaskRan => "scheduled_task_ran",
+                    TriggerKind::PullRequestState => "pull_request_state",
+                    TriggerKind::Manual => "manual",
+                };
+                // Facts KingsCode vouches for; the thread title is only fenced context, since
+                // either a person or an agent can have written it.
+                let mut facts: Vec<(String, String)> = Vec::new();
+                if let Some(project_id) = &event.project_id {
+                    facts.push(("project_id".to_string(), project_id.clone()));
+                }
+                if let Some(thread_id) = &event.thread_id {
+                    facts.push(("thread_id".to_string(), thread_id.clone()));
+                }
+                if let Some(agent_id) = &event.agent_id {
+                    facts.push(("agent_id".to_string(), agent_id.clone()));
+                }
+                if let Some(detail_text) = &event.detail {
+                    facts.push(("detail".to_string(), detail_text.clone()));
+                }
+                let bot_event = crate::bot_preamble::BotEvent {
+                    source: "kingscode".to_string(),
+                    kind: kind.to_string(),
+                    subject: event
+                        .thread_id
+                        .as_ref()
+                        .map(|thread_id| format!("thread:{thread_id}")),
+                    facts,
+                    untrusted: event.thread_title.clone(),
+                };
+                let request = crate::bot_runner::BotRunRequest {
+                    bot_id: bot_id.clone(),
+                    prompt: prompt.clone(),
+                    runs_in: *runs_in,
+                    results_to: *results_to,
+                    automation_id: Some(automation.id.clone()),
+                    event: Some(bot_event),
+                };
+                // The run is recorded before this returns, so the bot's turn never holds up
+                // the engine or the events behind this one.
+                match crate::bot_runner::start_bot_run(state, request).await {
+                    Ok(run) => {
+                        detail.push(format!("woke bot {bot_id} (run {})", run.id));
+                        Ok(())
+                    }
+                    Err(message) => Err(format!("run_bot failed: {message}")),
+                }
             }
         }
     }

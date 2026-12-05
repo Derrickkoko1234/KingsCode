@@ -952,6 +952,8 @@ async fn automation_list(
     Ok((
         records
             .into_iter()
+            // A bot's event triggers belong to the bot's page, not Settings → Automations.
+            .filter(|record| record.bot_id.is_none())
             .map(|record| record.automation)
             .collect(),
         runs,
@@ -959,7 +961,7 @@ async fn automation_list(
 }
 
 /// Validates and saves one automation, then returns it.
-async fn save_automation(
+pub(crate) async fn save_automation(
     state: &Arc<DaemonState>,
     input: AutomationUpsertInput,
 ) -> Result<Automation, RpcError> {
@@ -1023,7 +1025,7 @@ async fn save_automation(
 }
 
 /// Runs one automation now against `thread_id`, recording the run.
-async fn run_automation_now(
+pub(crate) async fn run_automation_now(
     state: &Arc<DaemonState>,
     input: AutomationRunNowInput,
 ) -> Result<AutomationRun, RpcError> {

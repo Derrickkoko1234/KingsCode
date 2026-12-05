@@ -8,7 +8,10 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use crate::automation::{ScheduledTask, ScheduledTaskUpsertSchedule, TaskModelSelection};
+use crate::automation::{
+    Automation, AutomationCondition, AutomationTrigger, ScheduledTask, ScheduledTaskUpsertSchedule,
+    TaskModelSelection,
+};
 use crate::domain::{RuntimeMode, Thread};
 
 // ---------------------------------------------------------------------------------------------
@@ -538,6 +541,91 @@ pub struct BotScheduleDeleteResult {
 #[ts(export)]
 pub struct BotScheduleRunNowInput {
     /// The scheduled task id.
+    pub id: String,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Bot event triggers
+// ---------------------------------------------------------------------------------------------
+
+/// One event that wakes a bot: a saved automation whose single action is `RunBot`. The prompt
+/// and where its work goes are read back from that action.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BotEventTrigger {
+    pub automation: Automation,
+    pub prompt: String,
+    pub runs_in: BotRunsIn,
+    pub results_to: BotResultsTo,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BotEventTriggersListInput {
+    /// The bot id.
+    pub id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BotEventTriggersListResult {
+    /// The bot's event triggers, oldest first.
+    pub triggers: Vec<BotEventTrigger>,
+}
+
+/// `bots.eventTriggers.upsert`: omitted `id` creates a trigger, otherwise it edits the bot's own.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BotEventTriggerUpsertInput {
+    pub bot_id: String,
+    #[serde(default)]
+    #[ts(optional)]
+    pub id: Option<String>,
+    pub name: String,
+    pub enabled: bool,
+    pub trigger: AutomationTrigger,
+    #[serde(default)]
+    pub conditions: Vec<AutomationCondition>,
+    pub prompt: String,
+    #[serde(default)]
+    #[ts(optional)]
+    pub runs_in: Option<BotRunsIn>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub results_to: Option<BotResultsTo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BotEventTriggerMutationResult {
+    pub trigger: BotEventTrigger,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BotEventTriggerDeleteInput {
+    /// The automation id.
+    pub id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BotEventTriggerDeleteResult {
+    pub id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BotEventTriggerRunNowInput {
+    /// The automation id.
     pub id: String,
 }
 

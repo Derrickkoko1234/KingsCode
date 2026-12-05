@@ -7,17 +7,20 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use kingscode_core::{BotPatch, NewBot};
+use kingscode_core::{AutomationRecord, BotPatch, NewBot};
 use kingscode_protocol::{
-    Bot, BotChatsListInput, BotChatsListResult, BotChatsNewInput, BotChatsNewResult,
-    BotCreateInput, BotDeleteInput, BotDeleteResult, BotHomeFile, BotListResult, BotMutationResult,
-    BotReadHomeInput, BotReadHomeResult, BotResultsTo, BotRunNowInput, BotRunNowResult, BotRunsIn,
-    BotRunsListInput, BotRunsListResult, BotSchedule, BotScheduleDeleteInput,
-    BotScheduleDeleteResult, BotScheduleMutationResult, BotScheduleRunNowInput,
-    BotScheduleUpsertInput, BotSchedulesListInput, BotSchedulesListResult, BotSetPausedInput,
-    BotUpdateInput, BotWriteHomeInput, BotWriteHomeResult, InteractionMode, RpcError, RuntimeMode,
-    ScheduledTaskUpsertInput, TaskModelSelection, TaskThreadMode, Thread, ThreadCreateParams,
-    WorkspaceMode,
+    AutomationAction, AutomationRunNowInput, AutomationUpsertInput, Bot, BotChatsListInput,
+    BotChatsListResult, BotChatsNewInput, BotChatsNewResult, BotCreateInput, BotDeleteInput,
+    BotDeleteResult, BotEventTrigger, BotEventTriggerDeleteInput, BotEventTriggerDeleteResult,
+    BotEventTriggerMutationResult, BotEventTriggerRunNowInput, BotEventTriggerUpsertInput,
+    BotEventTriggersListInput, BotEventTriggersListResult, BotHomeFile, BotListResult,
+    BotMutationResult, BotReadHomeInput, BotReadHomeResult, BotResultsTo, BotRunNowInput,
+    BotRunNowResult, BotRunsIn, BotRunsListInput, BotRunsListResult, BotSchedule,
+    BotScheduleDeleteInput, BotScheduleDeleteResult, BotScheduleMutationResult,
+    BotScheduleRunNowInput, BotScheduleUpsertInput, BotSchedulesListInput, BotSchedulesListResult,
+    BotSetPausedInput, BotUpdateInput, BotWriteHomeInput, BotWriteHomeResult, InteractionMode,
+    RpcError, RuntimeMode, ScheduledTaskUpsertInput, TaskModelSelection, TaskThreadMode, Thread,
+    ThreadCreateParams, WorkspaceMode,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -55,6 +58,13 @@ fn internal_error(message: String) -> RpcError {
     RpcError {
         code: "internal_error".to_string(),
         message,
+    }
+}
+
+fn invalid_params(message: impl Into<String>) -> RpcError {
+    RpcError {
+        code: "invalid_params".to_string(),
+        message: message.into(),
     }
 }
 
@@ -625,6 +635,205 @@ async fn run_now(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcEr
     }
 }
 
+/// One saved automation as the event-trigger shape, or `None` when it is not exactly one
+/// `RunBot` action (a row the bot's page cannot show or save).
+fn event_trigger_from_record(record: AutomationRecord) -> Option<BotEventTrigger> {
+    let mut actions = record.actions.into_iter();
+    let Some(AutomationAction::RunBot {
+        prompt,
+        runs_in,
+        results_to,
+        ..
+    }) = actions.next()
+    else {
+        tracing::warn!(automation_id = %record.automation.id, "bot automation is not a run_bot action");
+        return None;
+    };
+    if actions.next().is_some() {
+        tracing::warn!(automation_id = %record.automation.id, "bot automation has more than one action");
+        return None;
+    }
+    Some(BotEventTrigger {
+        automation: record.automation,
+        prompt,
+        runs_in,
+        results_to,
+    })
+}
+
+/// `bots.eventTriggers.list`: the bot's own event triggers.
+async fn list_event_triggers(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcError> {
+    let input: BotEventTriggersListInput = match parse(params) {
+        Ok(input) => input,
+        Err(err) => return Err(err),
+    };
+    let bot = match get_bot(state, &input.id).await {
+        Ok(bot) => bot,
+        Err(err) => return Err(err),
+    };
+    let records = match state.store.list_bot_automations(&bot.id).await {
+        Ok(records) => records,
+        Err(err) => return Err(map_core_error(err)),
+    };
+    serialize(BotEventTriggersListResult {
+        triggers: records
+            .into_iter()
+            .filter_map(event_trigger_from_record)
+            .collect(),
+    })
+}
+
+/// `bots.eventTriggers.upsert`: saves a `RunBot` automation owned by the bot, so an event wakes
+/// the bot instead of acting on a thread.
+async fn upsert_event_trigger(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcError> {
+    let input: BotEventTriggerUpsertInput = match parse(params) {
+        Ok(input) => input,
+        Err(err) => return Err(err),
+    };
+    let bot = match get_bot(state, &input.bot_id).await {
+        Ok(bot) => bot,
+        Err(err) => return Err(err),
+    };
+    if input.name.trim().is_empty() {
+        return Err(invalid_params("An event trigger needs a name."));
+    }
+    if input.prompt.trim().is_empty() {
+        return Err(invalid_params("An event trigger needs a prompt."));
+    }
+    // An edit may only change one of this bot's own triggers.
+    if let Some(id) = input.id.as_deref() {
+        let existing = match state.store.get_automation(id).await {
+            Ok(record) => record,
+            Err(err) => return Err(map_core_error(err)),
+        };
+        match existing.bot_id.as_deref() {
+            Some(owner) if owner == bot.id.as_str() => {}
+            _ => {
+                return Err(invalid_params(
+                    "That event trigger does not belong to this bot.",
+                ));
+            }
+        }
+    }
+    let runs_in = match input.runs_in {
+        Some(runs_in) => runs_in,
+        None => BotRunsIn::default(),
+    };
+    let results_to = match input.results_to {
+        Some(results_to) => results_to,
+        None => BotResultsTo::default(),
+    };
+    let upsert = AutomationUpsertInput {
+        id: input.id,
+        // Any project scoping is a condition, so a trigger can be one bot's for every project.
+        project_id: None,
+        name: input.name,
+        enabled: input.enabled,
+        trigger: input.trigger,
+        conditions: input.conditions,
+        actions: vec![AutomationAction::RunBot {
+            bot_id: bot.id.clone(),
+            prompt: input.prompt,
+            runs_in,
+            results_to,
+        }],
+        max_iterations: None,
+    };
+    let automation = match crate::automation_rpc::save_automation(state, upsert).await {
+        Ok(automation) => automation,
+        Err(err) => return Err(err),
+    };
+    if let Err(err) = state
+        .store
+        .set_automation_bot(&automation.id, &bot.id)
+        .await
+    {
+        return Err(map_core_error(err));
+    }
+    // The save's result is re-read so it carries the bot binding just written.
+    let record = match state.store.get_automation(&automation.id).await {
+        Ok(record) => record,
+        Err(err) => return Err(map_core_error(err)),
+    };
+    let trigger = match event_trigger_from_record(record) {
+        Some(trigger) => trigger,
+        None => {
+            return Err(internal_error(
+                "the saved trigger is not a run_bot action".to_string(),
+            ));
+        }
+    };
+    state.automation_hub.publish(HubEvent::BotsChanged);
+    serialize(BotEventTriggerMutationResult { trigger })
+}
+
+/// `bots.eventTriggers.delete`: removes one of the bot's own event triggers.
+async fn delete_event_trigger(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcError> {
+    let input: BotEventTriggerDeleteInput = match parse(params) {
+        Ok(input) => input,
+        Err(err) => return Err(err),
+    };
+    let record = match state.store.get_automation(&input.id).await {
+        Ok(record) => record,
+        Err(err) => return Err(map_core_error(err)),
+    };
+    if record.bot_id.is_none() {
+        return Err(invalid_params(
+            "That automation is not a bot event trigger.",
+        ));
+    }
+    match state.store.delete_automation(&input.id).await {
+        Ok(()) => {
+            state.automation_hub.reset_runs(&input.id);
+            state
+                .automation_hub
+                .publish(HubEvent::AutomationRemoved(input.id.clone()));
+            state.automation_hub.publish(HubEvent::BotsChanged);
+            serialize(BotEventTriggerDeleteResult { id: input.id })
+        }
+        Err(err) => Err(map_core_error(err)),
+    }
+}
+
+/// `bots.eventTriggers.runNow`: wakes the bot for one of its triggers at once, leaving the
+/// trigger's record of events alone.
+async fn run_event_trigger_now(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcError> {
+    let input: BotEventTriggerRunNowInput = match parse(params) {
+        Ok(input) => input,
+        Err(err) => return Err(err),
+    };
+    let record = match state.store.get_automation(&input.id).await {
+        Ok(record) => record,
+        Err(err) => return Err(map_core_error(err)),
+    };
+    if record.bot_id.is_none() {
+        return Err(invalid_params(
+            "That automation is not a bot event trigger.",
+        ));
+    }
+    match crate::automation_rpc::run_automation_now(
+        state,
+        AutomationRunNowInput {
+            id: input.id.clone(),
+            thread_id: None,
+        },
+    )
+    .await
+    {
+        // `run_automation_now` records the run; the trigger is re-read so its run count is fresh.
+        Ok(_run) => match state.store.get_automation(&input.id).await {
+            Ok(record) => match event_trigger_from_record(record) {
+                Some(trigger) => serialize(BotEventTriggerMutationResult { trigger }),
+                None => Err(internal_error(
+                    "the triggered automation is not a run_bot action".to_string(),
+                )),
+            },
+            Err(err) => Err(map_core_error(err)),
+        },
+        Err(err) => Err(err),
+    }
+}
+
 /// Dispatches one `bots.*` RPC. `reply_tx`/`req_seq` are for the streaming methods.
 pub(crate) async fn dispatch(
     state: &Arc<DaemonState>,
@@ -670,6 +879,10 @@ pub(crate) async fn dispatch(
         "bots.schedules.runNow" => run_schedule_now(state, params).await,
         "bots.runs.list" => list_runs(state, params).await,
         "bots.runNow" => run_now(state, params).await,
+        "bots.eventTriggers.list" => list_event_triggers(state, params).await,
+        "bots.eventTriggers.upsert" => upsert_event_trigger(state, params).await,
+        "bots.eventTriggers.delete" => delete_event_trigger(state, params).await,
+        "bots.eventTriggers.runNow" => run_event_trigger_now(state, params).await,
         other => Err(RpcError {
             code: "internal_error".to_string(),
             message: format!("no bots handler for {other}"),

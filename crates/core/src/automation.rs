@@ -380,6 +380,9 @@ pub struct AutomationRecord {
     pub conditions: Vec<AutomationCondition>,
     pub actions: Vec<AutomationAction>,
     pub max_iterations: Option<i64>,
+    /// The bot this automation wakes, when it is the bot's own event trigger; `None` for an
+    /// ordinary automation.
+    pub bot_id: Option<String>,
 }
 
 fn row_to_automation(row: &SqliteRow) -> Result<AutomationRecord, CoreError> {
@@ -401,6 +404,10 @@ fn row_to_automation(row: &SqliteRow) -> Result<AutomationRecord, CoreError> {
         Err(err) => return Err(err),
     };
     let max_iterations = match row_opt_i64(row, "max_iterations") {
+        Ok(value) => value,
+        Err(err) => return Err(err),
+    };
+    let bot_id = match row_opt_str(row, "bot_id") {
         Ok(value) => value,
         Err(err) => return Err(err),
     };
@@ -456,6 +463,7 @@ fn row_to_automation(row: &SqliteRow) -> Result<AutomationRecord, CoreError> {
         conditions,
         actions,
         max_iterations,
+        bot_id,
     })
 }
 
@@ -1678,7 +1686,7 @@ impl CoreStore {
             Some(project_id) => sqlx::query(
                 "SELECT id, project_id, name, enabled, trigger_kind, trigger_json, \
                  conditions_json, actions_json, max_iterations, consecutive_failures, \
-                 disabled_reason, run_count, created_at_ms, updated_at_ms FROM automations \
+                 disabled_reason, run_count, created_at_ms, updated_at_ms, bot_id FROM automations \
                  WHERE project_id = ? OR project_id IS NULL ORDER BY created_at_ms",
             )
             .bind(project_id)
@@ -1687,7 +1695,7 @@ impl CoreStore {
             None => sqlx::query(
                 "SELECT id, project_id, name, enabled, trigger_kind, trigger_json, \
                  conditions_json, actions_json, max_iterations, consecutive_failures, \
-                 disabled_reason, run_count, created_at_ms, updated_at_ms FROM automations \
+                 disabled_reason, run_count, created_at_ms, updated_at_ms, bot_id FROM automations \
                  ORDER BY created_at_ms",
             )
             .fetch_all(self.db().reader())
@@ -1700,11 +1708,32 @@ impl CoreStore {
         rows.iter().map(row_to_automation).collect()
     }
 
+    /// The bot's own event triggers, oldest first; they stay out of the normal automation list.
+    pub async fn list_bot_automations(
+        &self,
+        bot_id: &str,
+    ) -> Result<Vec<AutomationRecord>, CoreError> {
+        let rows = match sqlx::query(
+            "SELECT id, project_id, name, enabled, trigger_kind, trigger_json, \
+             conditions_json, actions_json, max_iterations, consecutive_failures, \
+             disabled_reason, run_count, created_at_ms, updated_at_ms, bot_id FROM automations \
+             WHERE bot_id = ? ORDER BY created_at_ms",
+        )
+        .bind(bot_id)
+        .fetch_all(self.db().reader())
+        .await
+        {
+            Ok(rows) => rows,
+            Err(err) => return Err(db_err("list_bot_automations", err)),
+        };
+        rows.iter().map(row_to_automation).collect()
+    }
+
     pub async fn get_automation(&self, id: &str) -> Result<AutomationRecord, CoreError> {
         let row = match sqlx::query(
             "SELECT id, project_id, name, enabled, trigger_kind, trigger_json, conditions_json, \
              actions_json, max_iterations, consecutive_failures, disabled_reason, run_count, \
-             created_at_ms, updated_at_ms FROM automations WHERE id = ?",
+             created_at_ms, updated_at_ms, bot_id FROM automations WHERE id = ?",
         )
         .bind(id)
         .fetch_optional(self.db().reader())
@@ -1720,6 +1749,8 @@ impl CoreStore {
     }
 
     /// Inserts or updates an automation and returns the saved row.
+    ///
+    /// The update leaves `bot_id` alone, so saving a bot's event trigger keeps it the bot's.
     #[allow(clippy::too_many_arguments)]
     pub async fn upsert_automation(
         &self,
@@ -1809,6 +1840,28 @@ impl CoreStore {
             Err(err) => return Err(db_err("set_automation_enabled", err)),
         }
         self.get_automation(id).await
+    }
+
+    /// Makes the automation one of `bot_id`'s event triggers. `upsert_automation` never touches
+    /// `bot_id`, so a later save keeps the binding.
+    pub async fn set_automation_bot(
+        &self,
+        automation_id: &str,
+        bot_id: &str,
+    ) -> Result<(), CoreError> {
+        match sqlx::query("UPDATE automations SET bot_id = ?, updated_at_ms = ? WHERE id = ?")
+            .bind(bot_id)
+            .bind(now_epoch_ms())
+            .bind(automation_id)
+            .execute(self.db().writer())
+            .await
+        {
+            Ok(done) if done.rows_affected() == 0 => {
+                Err(CoreError::NotFound(format!("automation '{automation_id}'")))
+            }
+            Ok(_) => Ok(()),
+            Err(err) => Err(db_err("set_automation_bot", err)),
+        }
     }
 
     pub async fn delete_automation(&self, id: &str) -> Result<(), CoreError> {

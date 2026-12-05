@@ -2508,6 +2508,11 @@ impl AcpActor {
                         used,
                         size,
                         cost_usd,
+                        // `claude-agent-acp` runs Claude Code, which reads the same window.
+                        auto_compact_threshold: crate::claude::claude_auto_compact_threshold(
+                            &self.config.env,
+                            size,
+                        ),
                     },
                 )
                 .await;

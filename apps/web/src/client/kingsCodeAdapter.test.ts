@@ -8583,4 +8583,110 @@ describe("network retry, connecting startupPhase, and mergeAgentProbe", () => {
     };
     expect(mergeAgentProbe(previous, recoveredProbe)).toEqual(recoveredProbe);
   });
+
+  it("projects update_steps and TodoWrite tool calls into todo_list plans instead of raw tool rows", () => {
+    const thread: DaemonThread = {
+      id: "thread-steps",
+      projectId: "proj-1",
+      title: "Release flow",
+      agentId: "antigravity-acp",
+      model: "gemini",
+      worktreePath: null,
+      branch: "main",
+      interactionMode: "default",
+      status: "running",
+      createdAtMs: 1_700_000_000_000,
+      updatedAtMs: 1_700_000_005_000,
+    };
+    const turns: Turn[] = [
+      {
+        id: "turn-1",
+        threadId: thread.id,
+        prompt: "Cut 0.2.4",
+        status: "running",
+        startedAtMs: 1_700_000_001_000,
+        endedAtMs: null,
+        error: null,
+      },
+    ];
+    const events: ThreadEventRecord[] = [
+      {
+        threadId: thread.id,
+        seq: 1,
+        turnId: "turn-1",
+        createdAtMs: 1_700_000_002_000,
+        event: {
+          kind: "tool_call_started",
+          thread_id: thread.id,
+          turn_id: "turn-1",
+          call_id: "call-steps-1",
+          title: "Run update_steps",
+          tool_kind: "other",
+          raw_input: {
+            steps: [
+              { title: "Fix drift", status: "done" },
+              { title: "Skip wait", status: "skipped" },
+              { title: "Merge PRs", status: "in_progress" },
+              { title: "Cut release", status: "pending" },
+            ],
+          },
+          parent_call_id: null,
+        },
+      },
+      {
+        threadId: thread.id,
+        seq: 2,
+        turnId: "turn-1",
+        createdAtMs: 1_700_000_003_000,
+        event: {
+          kind: "tool_call_finished",
+          thread_id: thread.id,
+          turn_id: "turn-1",
+          call_id: "call-steps-1",
+          status: "completed",
+          output: "OK",
+          raw_output: null,
+          images: [],
+        },
+      },
+      {
+        threadId: thread.id,
+        seq: 3,
+        turnId: "turn-1",
+        createdAtMs: 1_700_000_004_000,
+        event: {
+          kind: "tool_call_started",
+          thread_id: thread.id,
+          turn_id: "turn-1",
+          call_id: "call-subagent-steps",
+          title: "Run update_steps",
+          tool_kind: "other",
+          raw_input: {
+            steps: [{ title: "Subagent internal step", status: "in_progress" }],
+          },
+          parent_call_id: "call-parent-subagent",
+        },
+      },
+    ];
+
+    const projection = buildThreadProjection({ thread, turns, events });
+    expect(projection.plans).toEqual([
+      expect.objectContaining({
+        kind: "todo_list",
+        status: "active",
+        steps: [
+          { id: "turn-1-step-0", text: "Fix drift", status: "completed" },
+          { id: "turn-1-step-1", text: "Skip wait", status: "completed" },
+          { id: "turn-1-step-2", text: "Merge PRs", status: "running" },
+          { id: "turn-1-step-3", text: "Cut release", status: "pending" },
+        ],
+      }),
+    ]);
+    expect(
+      projection.turnItems.filter(
+        (item) => item.type === "dynamic_tool" && item.title.includes("update_steps"),
+      ),
+    ).toHaveLength(1);
+    expect(projection.turnItems.filter((item) => item.type === "todo_list")).toHaveLength(1);
+  });
 });

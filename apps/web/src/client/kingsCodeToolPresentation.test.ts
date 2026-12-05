@@ -6,6 +6,7 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   acpToolCallInputSummary,
   acpToolNameFromTitle,
+  extractPlanStepsFromToolCall,
   isWebFetchAgentCall,
   presentAcpToolItem,
   stripClaudeAgentReportMarkup,
@@ -196,5 +197,64 @@ describe("stripClaudeAgentReportMarkup", () => {
       stripClaudeAgentReportMarkup("Done.\n[Harness note, not part of the agent's report: x"),
     ).toBe("Done.");
     expect(stripClaudeAgentReportMarkup("Plain [report]")).toBe("Plain [report]");
+  });
+});
+
+describe("extractPlanStepsFromToolCall", () => {
+  it("extracts steps from Antigravity update_steps calls", () => {
+    expect(
+      extractPlanStepsFromToolCall({
+        title: "Run update_steps",
+        toolKind: "other",
+        rawInput: {
+          steps: [
+            { title: "Fix drift", status: "done" },
+            { title: "Wait for CI", status: "skipped" },
+            { title: "Merge PRs", status: "in_progress" },
+            { title: "Cut release", status: "pending" },
+          ],
+        },
+      }),
+    ).toEqual([
+      { text: "Fix drift", status: "done" },
+      { text: "Wait for CI", status: "skipped" },
+      { text: "Merge PRs", status: "in_progress" },
+      { text: "Cut release", status: "pending" },
+    ]);
+  });
+
+  it("extracts todos from Claude Code TodoWrite calls", () => {
+    expect(
+      extractPlanStepsFromToolCall({
+        title: "TodoWrite",
+        toolKind: "think",
+        rawInput: {
+          todos: [
+            { content: "Read files", status: "completed" },
+            { content: "Write tests", status: "in_progress" },
+          ],
+        },
+      }),
+    ).toEqual([
+      { text: "Read files", status: "completed" },
+      { text: "Write tests", status: "in_progress" },
+    ]);
+  });
+
+  it("returns null for non-checklist tools or malformed inputs", () => {
+    expect(
+      extractPlanStepsFromToolCall({
+        title: "Run command",
+        toolKind: "execute",
+        rawInput: { command: "git status" },
+      }),
+    ).toBeNull();
+    expect(
+      extractPlanStepsFromToolCall({
+        title: "Run update_steps",
+        toolKind: "other",
+        rawInput: { steps: "not-an-array" },
+      }),
+    ).toBeNull();
   });
 });

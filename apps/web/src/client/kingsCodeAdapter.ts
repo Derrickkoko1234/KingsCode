@@ -420,6 +420,7 @@ import {
 } from "./kingsCodeToolImages";
 import {
   acpToolCallInputSummary,
+  extractPlanStepsFromToolCall,
   isWebFetchAgentCall,
   presentAcpToolItem,
   stripClaudeAgentReportMarkup,
@@ -742,7 +743,7 @@ export function continuationDispatchText(cmd: {
 
 function mapPlanStepStatus(status: string): OrchestrationV2PlanStep["status"] {
   const normalized = status.toLowerCase();
-  if (normalized === "completed" || normalized === "done") {
+  if (normalized === "completed" || normalized === "done" || normalized === "skipped") {
     return "completed";
   }
   if (normalized === "in_progress" || normalized === "running" || normalized === "active") {
@@ -3716,6 +3717,8 @@ function buildThreadProjectionWithClipping(
   const parentCallIdByCallId = new Map<string, string>();
   // Calls that start Claude Code's `web-fetch` agent, shown as the page fetch they stand in for.
   const webFetchAgentCallIds = new Set<string>();
+  // Calls that update the thread's checklist directly (update_steps, TodoWrite, update_plan).
+  const planToolCallIds = new Set<string>();
   // A call that returned images is shown as a `dynamic_tool` item, the only item the UI reads
   // output images from. A subagent's Task call stays a subagent card, which has none.
   const imageWorkspaceRoot = thread.worktreePath?.trim() || projectRootPath?.trim() || undefined;
@@ -3779,6 +3782,62 @@ function buildThreadProjectionWithClipping(
 
   const toRunId = (turnId: string | null): RunId | null =>
     turnId && turnById.has(turnId) ? RunId.make(turnId) : turnId ? RunId.make(turnId) : null;
+
+  const upsertTodoListPlan = (
+    turnId: string,
+    evtTimestamp: DateTime.Utc,
+    entries: ReadonlyArray<{ readonly text: string; readonly status: string }>,
+  ) => {
+    const planId = PlanId.make(`plan-${turnId}`);
+    const runId = toRunId(turnId);
+    const nodeId = NodeId.make(`node-plan-${turnId}`);
+    const steps: OrchestrationV2PlanStep[] = entries.map((entry, idx) => ({
+      id: `${turnId}-step-${idx}`,
+      text: entry.text.trim() || `Step ${idx + 1}`,
+      status: mapPlanStepStatus(entry.status),
+    }));
+    if (steps.length === 0) {
+      plansById.delete(planId);
+      return;
+    }
+    const allDone = steps.every((s) => s.status === "completed");
+    plansById.set(planId, {
+      id: planId,
+      threadId,
+      runId,
+      nodeId,
+      status: allDone ? "completed" : "active",
+      kind: "todo_list",
+      steps,
+    });
+    const itemId = TurnItemId.make(`item-plan-${turnId}`);
+    const existingIdx = findRawItemIndex(itemId);
+    const existingItem = existingIdx === -1 ? undefined : rawItems[existingIdx];
+    const planItem: OrchestrationV2TurnItem = {
+      id: itemId,
+      threadId,
+      runId,
+      nodeId,
+      providerThreadId: appThread.activeProviderThreadId,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: existingIdx === -1 ? rawItems.length : existingIdx,
+      status: allDone ? "completed" : "running",
+      title: "Plan",
+      startedAt: existingItem?.startedAt ?? evtTimestamp,
+      completedAt: allDone ? evtTimestamp : null,
+      updatedAt: evtTimestamp,
+      type: "todo_list",
+      planId,
+      steps,
+    };
+    if (existingIdx === -1) {
+      rawItems.push(planItem);
+    } else {
+      rawItems[existingIdx] = planItem;
+    }
+  };
 
   // Each queue change stores the whole queue, so the latest one is the current queue.
   let latestQueue: ReadonlyArray<DaemonQueuedMessage> = [];
@@ -3949,6 +4008,18 @@ function buildThreadProjectionWithClipping(
       }
 
       case "tool_call_started": {
+        if (!evt.parent_call_id) {
+          const planSteps = extractPlanStepsFromToolCall({
+            title: evt.title,
+            toolKind: evt.tool_kind,
+            rawInput: evt.raw_input,
+          });
+          if (planSteps !== null) {
+            planToolCallIds.add(evt.call_id);
+            upsertTodoListPlan(evt.turn_id, evtTimestamp, planSteps);
+            break;
+          }
+        }
         const runId = toRunId(evt.turn_id);
         const nodeId = NodeId.make(`node-tool-${evt.call_id}`);
         const input = acpToolCallInputSummary({
@@ -4011,6 +4082,7 @@ function buildThreadProjectionWithClipping(
 
       case "tool_call_updated":
       case "tool_call_finished": {
+        if (planToolCallIds.has(evt.call_id)) break;
         const existing = toolAccumulators.get(evt.call_id);
         const eventImages = evt.images ?? [];
         // An image result's text is only its output text: its raw output holds image stubs.
@@ -4134,50 +4206,11 @@ function buildThreadProjectionWithClipping(
       }
 
       case "plan_updated": {
-        const planId = PlanId.make(`plan-${evt.turn_id}`);
-        const runId = toRunId(evt.turn_id);
-        const nodeId = NodeId.make(`node-plan-${evt.turn_id}`);
-        const steps: OrchestrationV2PlanStep[] = evt.entries.map((entry, idx) => ({
-          id: `${evt.turn_id}-step-${idx}`,
-          text: entry.content.trim() || `Step ${idx + 1}`,
-          status: mapPlanStepStatus(entry.status),
-        }));
-        const allDone = steps.length > 0 && steps.every((s) => s.status === "completed");
-        plansById.set(planId, {
-          id: planId,
-          threadId,
-          runId,
-          nodeId,
-          status: allDone ? "completed" : "active",
-          kind: "todo_list",
-          steps,
-        });
-        const itemId = TurnItemId.make(`item-plan-${evt.turn_id}`);
-        const existingIdx = findRawItemIndex(itemId);
-        const planItem: OrchestrationV2TurnItem = {
-          id: itemId,
-          threadId,
-          runId,
-          nodeId,
-          providerThreadId: appThread.activeProviderThreadId,
-          providerTurnId: null,
-          nativeItemRef: null,
-          parentItemId: null,
-          ordinal: existingIdx === -1 ? rawItems.length : existingIdx,
-          status: allDone ? "completed" : "running",
-          title: "Plan",
-          startedAt: evtTimestamp,
-          completedAt: allDone ? evtTimestamp : null,
-          updatedAt: evtTimestamp,
-          type: "todo_list",
-          planId,
-          steps,
-        };
-        if (existingIdx === -1) {
-          rawItems.push(planItem);
-        } else {
-          rawItems[existingIdx] = planItem;
-        }
+        upsertTodoListPlan(
+          evt.turn_id,
+          evtTimestamp,
+          evt.entries.map((entry) => ({ text: entry.content, status: entry.status })),
+        );
         break;
       }
 

@@ -8,6 +8,7 @@ mod install;
 mod login;
 pub mod manager;
 pub mod mcp_access;
+pub mod native_mcp;
 pub mod network_retry;
 pub mod probe;
 pub mod process;
@@ -15,6 +16,7 @@ pub mod skills;
 pub mod subq;
 pub mod text_generation;
 mod tool_images;
+mod tool_output;
 pub mod usage_limit;
 pub mod workspace_reservation;
 

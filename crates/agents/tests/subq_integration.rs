@@ -5,7 +5,7 @@ use std::fmt::Debug;
 use std::sync::Arc;
 use std::time::Duration;
 
-use kingscode_agents::AgentManager;
+use kingscode_agents::{AgentManager, McpGrant, McpGrantFuture, McpSessionProvider};
 use kingscode_core::{CoreDb, CoreStore, ThreadBroadcastItem};
 use kingscode_env::EnvResolver;
 use kingscode_protocol::{
@@ -562,4 +562,242 @@ async fn subq_interrupt_stops_a_streaming_turn_and_keeps_the_partial_text() {
     );
     assert!(seen.iter().any(|ev| matches!(ev,
         DurableEvent::MessageCompleted { text, .. } if text == "Working on it")));
+}
+
+/// Grants tokens for a mock KingsCode MCP server and remembers which were revoked.
+struct StubMcpProvider {
+    url: String,
+    config_dir: std::path::PathBuf,
+    granted: Mutex<Vec<(String, String)>>,
+    revoked: Mutex<Vec<String>>,
+}
+
+impl McpSessionProvider for StubMcpProvider {
+    fn grant(&self, thread_id: String, provider_agent_id: String) -> McpGrantFuture {
+        let token = format!("native-token-{}", self.granted.lock().len());
+        self.granted.lock().push((thread_id, provider_agent_id));
+        let url = self.url.clone();
+        Box::pin(async move { Some(McpGrant { url, token }) })
+    }
+    fn revoke(&self, token: &str) {
+        self.revoked.lock().push(token.to_string());
+    }
+    fn config_dir(&self) -> std::path::PathBuf {
+        self.config_dir.clone()
+    }
+}
+
+fn rpc_result(id: u64, result: Value) -> String {
+    json!({ "jsonrpc": "2.0", "id": id, "result": result }).to_string()
+}
+
+#[tokio::test]
+async fn subq_sessions_get_kingscode_tools_and_call_them_over_mcp() {
+    // KingsCode's MCP server: initialize, the initialized notification, tools/list, one call.
+    let mcp = mock_subq(vec![
+        rpc_result(1, json!({ "protocolVersion": "2025-06-18", "capabilities": { "tools": {} } })),
+        String::new(),
+        rpc_result(2, json!({ "tools": [
+            { "name": "delegate_task", "description": "Delegate a subtask.",
+              "inputSchema": { "type": "object", "properties": { "task": { "type": "string" } }, "required": ["task"] } },
+            { "name": "task_status", "description": "Check a task.",
+              "inputSchema": { "type": "object", "properties": { "taskId": { "type": "string" } } } },
+        ]})),
+        rpc_result(3, json!({
+            "content": [{ "type": "text", "text": "{\"taskId\":\"task-7\",\"status\":\"completed\"}" }],
+            "isError": false,
+        })),
+    ])
+    .await;
+    let model = mock_subq(vec![
+        sse(&[
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_k","type":"function","function":{"name":"mcp__kingscode__task_status","arguments":"{\"taskId\":\"task-7\"}"}}]}}]}),
+            json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+        ]),
+        sse(&[
+            json!({"choices":[{"delta":{"content":"The subagent finished."}}]}),
+            json!({"choices":[{"delta":{},"finish_reason":"stop"}]}),
+        ]),
+    ])
+    .await;
+    let h = harness(subq_env(&model.base_url)).await;
+    let provider = Arc::new(StubMcpProvider {
+        url: mcp.base_url.trim_end_matches("/v1").to_string() + "/mcp",
+        config_dir: h.data_dir.path().join("mcp"),
+        granted: Mutex::new(Vec::new()),
+        revoked: Mutex::new(Vec::new()),
+    });
+    h.manager.set_mcp_provider(provider.clone());
+    let mut sub = ok_or_panic(h.store.subscribe_thread(&h.thread.id, 0).await, "subscribe");
+    let mut seen = Vec::new();
+
+    ok_or_panic(
+        h.manager
+            .send_turn(
+                &h.thread.id,
+                "How is the subagent doing?".to_string(),
+                Vec::new(),
+                None,
+                Vec::new(),
+                None,
+                None,
+                None,
+            )
+            .await,
+        "send_turn",
+    );
+    let completed = wait_for_event(&mut sub.live_rx, &mut seen, |ev| {
+        matches!(
+            ev,
+            DurableEvent::TurnCompleted { .. } | DurableEvent::TurnFailed { .. }
+        )
+    })
+    .await;
+    assert!(
+        matches!(completed, DurableEvent::TurnCompleted { .. }),
+        "turn did not complete: {completed:?}\n{seen:#?}"
+    );
+
+    // The session was granted for its own thread and agent.
+    assert_eq!(
+        provider.granted.lock().as_slice(),
+        [(h.thread.id.clone(), "subq".to_string())]
+    );
+
+    // The model was offered the tools under Claude Code's names, and told how to delegate.
+    let requests = model.requests.lock().clone();
+    let Some(first) = requests.first() else {
+        panic!("no model request");
+    };
+    let Some(tools) = first.get("tools").and_then(Value::as_array) else {
+        panic!("no tools offered: {first}");
+    };
+    let offered: Vec<&str> = tools
+        .iter()
+        .filter_map(|tool| tool.pointer("/function/name").and_then(Value::as_str))
+        .collect();
+    assert!(offered.contains(&"read_file"), "{offered:?}");
+    assert!(
+        offered.contains(&"mcp__kingscode__delegate_task"),
+        "{offered:?}"
+    );
+    assert!(
+        offered.contains(&"mcp__kingscode__task_status"),
+        "{offered:?}"
+    );
+    let Some(system) = first.pointer("/messages/0/content").and_then(Value::as_str) else {
+        panic!("no system prompt: {first}");
+    };
+    assert!(system.contains("mcp__kingscode__delegate_task"), "{system}");
+
+    // The call ran on the server without asking, shown under the name the UI recognises.
+    assert!(seen.iter().any(|ev| matches!(ev,
+        DurableEvent::ToolCallStarted { title, tool_kind, .. }
+            if title == "mcp__kingscode__task_status" && tool_kind == "read")));
+    assert!(seen.iter().any(|ev| matches!(ev,
+        DurableEvent::ToolCallFinished { status, output: Some(output), .. }
+            if status == "completed" && output.contains("task-7"))));
+    assert!(
+        !seen
+            .iter()
+            .any(|ev| matches!(ev, DurableEvent::PermissionRequested { .. }))
+    );
+    let mcp_requests = mcp.requests.lock().clone();
+    let methods: Vec<&str> = mcp_requests
+        .iter()
+        .filter_map(|req| req.get("method").and_then(Value::as_str))
+        .collect();
+    assert_eq!(
+        methods,
+        [
+            "initialize",
+            "notifications/initialized",
+            "tools/list",
+            "tools/call"
+        ]
+    );
+    assert_eq!(
+        mcp_requests
+            .last()
+            .and_then(|req| req.pointer("/params/name")),
+        Some(&json!("task_status"))
+    );
+    // The model got the server's answer back.
+    let Some(second) = requests.get(1) else {
+        panic!("no second model request");
+    };
+    assert!(second.to_string().contains("task-7"));
+
+    // The token ends with the session.
+    assert!(provider.revoked.lock().is_empty());
+    h.manager.shutdown_all().await;
+    assert_eq!(
+        provider.revoked.lock().as_slice(),
+        ["native-token-0".to_string()]
+    );
+}
+
+#[tokio::test]
+async fn subq_stop_cuts_short_a_hung_kingscode_tools_connection() {
+    // The MCP server accepts `initialize` and never answers.
+    let mcp = mock_subq(vec![HANG.to_string()]).await;
+    let model = mock_subq(Vec::new()).await;
+    let h = harness(subq_env(&model.base_url)).await;
+    let provider = Arc::new(StubMcpProvider {
+        url: mcp.base_url.trim_end_matches("/v1").to_string() + "/mcp",
+        config_dir: h.data_dir.path().join("mcp"),
+        granted: Mutex::new(Vec::new()),
+        revoked: Mutex::new(Vec::new()),
+    });
+    h.manager.set_mcp_provider(provider.clone());
+    let mut sub = ok_or_panic(h.store.subscribe_thread(&h.thread.id, 0).await, "subscribe");
+    let mut seen = Vec::new();
+    ok_or_panic(
+        h.manager
+            .send_turn(
+                &h.thread.id,
+                "Delegate something".to_string(),
+                Vec::new(),
+                None,
+                Vec::new(),
+                None,
+                None,
+                None,
+            )
+            .await,
+        "send_turn",
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while provider.granted.lock().is_empty() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the session never asked for a grant"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Stop works well inside the 15s setup timeout, and the abandoned token is revoked.
+    let stopped_at = tokio::time::Instant::now();
+    let interrupted = ok_or_panic(h.manager.interrupt_turn(&h.thread.id).await, "interrupt");
+    assert!(interrupted);
+    let ended = wait_for_event(&mut sub.live_rx, &mut seen, |ev| {
+        matches!(
+            ev,
+            DurableEvent::TurnInterrupted { .. }
+                | DurableEvent::TurnFailed { .. }
+                | DurableEvent::TurnCompleted { .. }
+        )
+    })
+    .await;
+    assert!(
+        matches!(ended, DurableEvent::TurnInterrupted { .. }),
+        "{ended:?}"
+    );
+    assert!(stopped_at.elapsed() < Duration::from_secs(3));
+    assert_eq!(
+        provider.revoked.lock().as_slice(),
+        ["native-token-0".to_string()]
+    );
+    // The model was never called.
+    assert!(model.requests.lock().is_empty());
 }

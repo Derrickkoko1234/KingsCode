@@ -49,3 +49,4 @@ uuid.workspace = true
 kingscode-test-fixtures = { path = "../test-fixtures" }
 tempfile.workspace = true
 tokio-tungstenite = "0.26"
+tokio-util.workspace = true

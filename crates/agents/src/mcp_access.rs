@@ -179,6 +179,27 @@ pub async fn lease_for_acp(
     ))
 }
 
+/// Grants access for a native provider, whose agent loop the daemon runs and which calls the
+/// server itself: the lease to keep for the session and the grant to connect with.
+pub async fn lease_for_native(
+    provider: &Arc<dyn McpSessionProvider>,
+    thread_id: &str,
+    provider_agent_id: &str,
+) -> Option<(McpLease, McpGrant)> {
+    let Some(grant) = provider
+        .grant(thread_id.to_string(), provider_agent_id.to_string())
+        .await
+    else {
+        return None;
+    };
+    let lease = McpLease {
+        provider: Arc::clone(provider),
+        token: grant.token.clone(),
+        config_path: None,
+    };
+    Some((lease, grant))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

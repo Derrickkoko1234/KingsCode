@@ -8,6 +8,12 @@ pub mod automation_events;
 pub mod automation_hub;
 pub mod automation_rpc;
 pub mod background;
+// Used by the bots RPCs (next task).
+#[allow(dead_code)]
+mod bot_home;
+// Used by the bots RPCs (next task).
+#[allow(dead_code)]
+mod bot_preamble;
 pub mod diagnostics;
 pub mod git_rpc;
 pub mod http;

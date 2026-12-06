@@ -1,7 +1,7 @@
 import { SecretRequestError } from "@t3tools/contracts";
 import type { OrchestrationV2TurnItem, SecretRequestAnswerInput } from "@t3tools/contracts";
 import { resolveT3McpToolPresentation } from "@t3tools/shared/t3McpToolPresentation";
-import { sentMessageFromToolItem } from "@t3tools/shared/toolOutput";
+import { htmlRenderFromToolItem, sentMessageFromToolItem } from "@t3tools/shared/toolOutput";
 import { describe, expect, it } from "vite-plus/test";
 
 import { DaemonRpcError } from "./daemonClient";
@@ -188,8 +188,45 @@ describe("KingsCode tool calls", () => {
       "kingscode/send_to_user",
     );
     expect(kingsCodeToolNameFromTitle("kingscode_request_secret")).toBe("request_secret");
+    expect(kingsCodeToolNameFromTitle("html_render")).toBe("html_render");
+    expect(kingsCodeToolNameFromTitle("mcp__kingscode__html_render")).toBe(
+      "mcp__kingscode__html_render",
+    );
+    expect(kingsCodeToolNameFromTitle("mcp__kingscode__html_render: Architecture")).toBe(
+      "mcp__kingscode__html_render",
+    );
+    expect(kingsCodeToolNameFromTitle("kingscode.html_render")).toBe("kingscode.html_render");
+    expect(kingsCodeToolNameFromTitle("Tool: kingscode/html_render")).toBe("kingscode/html_render");
+    expect(kingsCodeToolNameFromTitle("kingscode_html_render: Chart")).toBe("html_render");
     expect(kingsCodeToolNameFromTitle("Bash: ls")).toBeNull();
     expect(kingsCodeToolNameFromTitle("mcp__other__request_secret")).toBeNull();
+    expect(kingsCodeToolNameFromTitle("mcp__other__html_render")).toBeNull();
+  });
+
+  it("presents html_render as a dynamic tool whose output resolves an HtmlRenderReference", () => {
+    const output = JSON.stringify({
+      htmlRender: { attachmentId: "blob-123", title: "Architecture", height: 420 },
+    });
+    const item = presentKingsCodeToolItem(command("mcp__kingscode__html_render", output), {
+      title: "Architecture",
+      html: "<div>Diagram</div>",
+      height: 420,
+    });
+    expect(item).toMatchObject({
+      type: "dynamic_tool",
+      toolName: "mcp__kingscode__html_render",
+      input: { title: "Architecture", html: "<div>Diagram</div>", height: 420 },
+      output,
+    });
+    expect(resolveT3McpToolPresentation("mcp__kingscode__html_render")?.displayName).toBe(
+      "Render an HTML page",
+    );
+    if (item.type !== "dynamic_tool") throw new Error("expected a dynamic tool");
+    expect(htmlRenderFromToolItem(item)).toEqual({
+      attachmentId: "blob-123",
+      title: "Architecture",
+      height: 420,
+    });
   });
 
   it("presents a call as a dynamic tool with T3's name, input and the agent's own words", () => {

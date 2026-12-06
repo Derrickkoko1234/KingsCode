@@ -75,6 +75,7 @@ export const WIRED_RPC_METHODS: ReadonlySet<string> = new Set<string>([
   ORCHESTRATION_V2_WS_METHODS.getTurnItem,
   ORCHESTRATION_V2_WS_METHODS.forceStopThread,
   ORCHESTRATION_V2_WS_METHODS.subscribeCommandOutput,
+  ORCHESTRATION_V2_WS_METHODS.subscribePromptSuggestion,
   ORCHESTRATION_V2_WS_METHODS.launchThread,
   WS_METHODS.agentSessionsScan,
   WS_METHODS.agentSessionsImport,
@@ -324,7 +325,6 @@ export const UNAVAILABLE_RPC_FEATURES: ReadonlyMap<string, string> = new Map<str
 
 /** Event feeds with nothing to report: they stay open and never emit. */
 export const IDLE_STREAM_RPC_METHODS: ReadonlySet<string> = new Set<string>([
-  ORCHESTRATION_V2_WS_METHODS.subscribePromptSuggestion,
   WS_METHODS.pullRequestsSubscribeRefreshes,
   WS_METHODS.pullRequestsSubscribeLinkedThreadRefreshes,
 ]);

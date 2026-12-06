@@ -34,7 +34,6 @@ describe("KingsCode feature gating", () => {
     const hiddenIds = [
       "mobile-app",
       "guest-links",
-      "prompt-suggestions-beta",
       "text-generators",
       "response-streaming",
       "telemetry-export",
@@ -44,7 +43,6 @@ describe("KingsCode feature gating", () => {
     const foundIds = [
       "mobile app",
       "guest",
-      "suggest next prompt",
       "text generators",
       "response streaming",
       "opentelemetry export",
@@ -55,6 +53,15 @@ describe("KingsCode feature gating", () => {
       .map((item) => item.id);
 
     expect(foundIds.filter((id) => hiddenIds.includes(id))).toEqual([]);
+    // Prompt suggestions and HTML preview width are now backed by the daemon.
+    expect(KINGSCODE_SUPPORTS.promptSuggestions).toBe(true);
+    expect(KINGSCODE_SUPPORTS.htmlPreviewWidth).toBe(true);
+    expect(
+      searchSettings("suggest next prompt").some((item) => item.id === "prompt-suggestions-beta"),
+    ).toBe(true);
+    expect(
+      searchSettings("html preview width").some((item) => item.id === "html-preview-width"),
+    ).toBe(true);
     // Scheduling is on: its page and the workflows labs switch are searchable.
     expect(searchSettings("scheduled tasks").some((item) => item.id === "scheduled-tasks")).toBe(
       true,
@@ -107,7 +114,6 @@ describe("KingsCode feature gating", () => {
 
   it("keeps settings rows that the daemon cannot back out of search", () => {
     const hiddenIds = [
-      "html-preview-width",
       "privacy-policy",
       "simlock-hosts",
       "agent-browser-access",
@@ -117,7 +123,6 @@ describe("KingsCode feature gating", () => {
     const foundIds = [
       "auto-settle inactive",
       "days before auto-settle",
-      "html preview width",
       "privacy policy",
       "simlock",
       "agent browser access",

@@ -101,6 +101,7 @@ import type {
   ThreadForkResult,
   ThreadGenerateBranchNameParams,
   ThreadGenerateTitleResult,
+  ThreadSuggestPromptResult,
   ThreadLimitRecoveryParams,
   ThreadLimitRecoveryResult,
   ThreadOrganizeAction,
@@ -6760,10 +6761,161 @@ export function createKingsCodeRpcSessionLayer(
             userRenamed: options?.userRenamed ?? existing?.userRenamed ?? false,
           });
           if ("createdAtMs" in thread && typeof thread.createdAtMs === "number") {
-            cachedDaemonThreadsById.set(thread.id, thread as DaemonThread);
+            const fullThread = thread as DaemonThread;
+            cachedDaemonThreadsById.set(thread.id, fullThread);
             notifyParentOfChildSubagent(thread.subagent?.parentThreadId);
+            notifyPromptSuggestionListeners(fullThread);
           }
         };
+
+        const MAX_PROMPT_SUGGESTION_CACHE = 64;
+        const promptSuggestionCache = new Map<
+          string,
+          { readonly runId: RunId; readonly text: string } | null
+        >();
+        const promptSuggestionInFlight = new Set<string>();
+        const promptSuggestionListeners = new Map<
+          string,
+          Set<(suggestion: { readonly runId: RunId; readonly text: string } | null) => void>
+        >();
+
+        const emitPromptSuggestion = (
+          threadId: string,
+          suggestion: { readonly runId: RunId; readonly text: string } | null,
+        ) => {
+          const listeners = promptSuggestionListeners.get(threadId);
+          if (!listeners) return;
+          for (const listener of listeners) {
+            listener(suggestion);
+          }
+        };
+
+        const evaluatePromptSuggestionForThread = (thread: DaemonThread) => {
+          const listeners = promptSuggestionListeners.get(thread.id);
+          if (!listeners || listeners.size === 0) return;
+
+          if (
+            cachedServerSettings.promptSuggestionsEnabled !== true ||
+            thread.latestTurnId === null ||
+            thread.latestTurnStatus !== "completed" ||
+            thread.status === "running" ||
+            thread.status === "waiting_approval" ||
+            thread.sideChat ||
+            thread.botId !== null
+          ) {
+            emitPromptSuggestion(thread.id, null);
+            return;
+          }
+
+          const turnId = thread.latestTurnId;
+          const runId = RunId.make(turnId);
+          const cacheKey = `${thread.id}:${turnId}`;
+          if (promptSuggestionCache.has(cacheKey)) {
+            emitPromptSuggestion(thread.id, promptSuggestionCache.get(cacheKey) ?? null);
+            return;
+          }
+          if (promptSuggestionInFlight.has(cacheKey)) {
+            return;
+          }
+
+          const generator =
+            resolveThreadTitleGenerator(thread.projectId) ??
+            (thread.providerAgentId.trim().length > 0
+              ? {
+                  agentId: thread.providerAgentId,
+                  model: thread.model ?? null,
+                  configValues: [] as ReadonlyArray<AgentConfigValue>,
+                }
+              : null);
+          if (!generator) {
+            emitPromptSuggestion(thread.id, null);
+            return;
+          }
+
+          promptSuggestionInFlight.add(cacheKey);
+          void daemonClient
+            .request<ThreadSuggestPromptResult>("thread.suggest_prompt", {
+              threadId: thread.id,
+              textGenerationAgentId: generator.agentId,
+              ...(generator.model !== null ? { textGenerationModel: generator.model } : {}),
+              ...(generator.configValues.length > 0
+                ? { textGenerationConfigValues: [...generator.configValues] }
+                : {}),
+            })
+            .then((result) => {
+              const text = result.suggestion?.trim() ?? "";
+              const value = text.length > 0 ? { runId, text } : null;
+              if (promptSuggestionCache.size >= MAX_PROMPT_SUGGESTION_CACHE) {
+                const oldestKey = promptSuggestionCache.keys().next().value;
+                if (oldestKey !== undefined) promptSuggestionCache.delete(oldestKey);
+              }
+              promptSuggestionCache.set(cacheKey, value);
+              const latest = cachedDaemonThreadsById.get(thread.id);
+              if (!latest || latest.latestTurnId === turnId) {
+                emitPromptSuggestion(thread.id, value);
+              }
+            })
+            .catch(() => {
+              // Best-effort: omit suggestion silently on provider/timeout errors.
+            })
+            .finally(() => {
+              promptSuggestionInFlight.delete(cacheKey);
+            });
+        };
+
+        const notifyPromptSuggestionListeners = (thread: DaemonThread) => {
+          evaluatePromptSuggestionForThread(thread);
+        };
+
+        const createPromptSuggestionStream = (
+          threadId: string,
+        ): Stream.Stream<{ readonly runId: RunId; readonly text: string } | null, Error> =>
+          Stream.callback<{ readonly runId: RunId; readonly text: string } | null, Error>((queue) =>
+            Effect.acquireRelease(
+              Effect.sync(() => {
+                let closed = false;
+                const listener = (
+                  suggestion: { readonly runId: RunId; readonly text: string } | null,
+                ) => {
+                  if (!closed) {
+                    Queue.offerUnsafe(queue, suggestion);
+                  }
+                };
+                let set = promptSuggestionListeners.get(threadId);
+                if (!set) {
+                  set = new Set();
+                  promptSuggestionListeners.set(threadId, set);
+                }
+                set.add(listener);
+                Queue.offerUnsafe(queue, null);
+
+                const cached = cachedDaemonThreadsById.get(threadId);
+                if (cached) {
+                  evaluatePromptSuggestionForThread(cached);
+                } else {
+                  void daemonClient
+                    .request<ThreadGetResult>("thread.get", { threadId })
+                    .then((res) => {
+                      if (closed) return;
+                      recordCachedThread(res.thread);
+                    })
+                    .catch(() => {
+                      // Thread may be a local draft not yet persisted on the daemon.
+                    });
+                }
+
+                return () => {
+                  closed = true;
+                  const current = promptSuggestionListeners.get(threadId);
+                  if (current) {
+                    current.delete(listener);
+                    if (current.size === 0) promptSuggestionListeners.delete(threadId);
+                  }
+                };
+              }),
+              (cleanup) => Effect.sync(cleanup),
+            ),
+          );
 
         const shellThreadListeners = new Set<(thread: DaemonThread) => void>();
         /**
@@ -10269,6 +10421,10 @@ export function createKingsCodeRpcSessionLayer(
           }
           if (method === ORCHESTRATION_V2_WS_METHODS.subscribeCommandOutput) {
             return createCommandOutputStream(payload as OrchestrationV2SubscribeCommandOutputInput);
+          }
+          if (method === ORCHESTRATION_V2_WS_METHODS.subscribePromptSuggestion) {
+            const { threadId } = payload as { readonly threadId: string };
+            return createPromptSuggestionStream(threadId);
           }
           if (method === WS_METHODS.providerAuthSubscribe) {
             return signIn.subscribe(payload as ProviderSetupInput);

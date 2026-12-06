@@ -12,6 +12,8 @@ const MAX_STYLE_INSTRUCTIONS_CHARS: usize = 20_000;
 const MAX_THREAD_TITLE_CHARS: usize = 60;
 const MAX_THREAD_TITLE_USER_MESSAGE_CHARS: usize = 4_000;
 const MAX_THREAD_TITLE_ASSISTANT_REPLY_CHARS: usize = 4_000;
+const MAX_PROMPT_SUGGESTION_CHARS: usize = 140;
+const MAX_PROMPT_SUGGESTION_CONTEXT_CHARS: usize = 4_000;
 
 /// Instructions for the Conventional Commits writing style.
 const CONVENTIONAL_COMMITS_INSTRUCTIONS: &str = "Use Conventional Commits when generating commit subjects. Prefer the narrowest accurate type and include a scope only when it is obvious from the diff. Start the description after the colon with a lowercase word, never a proper noun or acronym, because commitlint rejects a capitalized description.";
@@ -261,6 +263,113 @@ pub fn thread_title_from_text(text: &str) -> Result<String, String> {
     match extract_json_object(text) {
         Some(value) => thread_title_from_json(&value),
         None => Err("the reply was not a JSON object".to_string()),
+    }
+}
+
+/// The prompt asking for a concise predicted next user message after a settled assistant turn.
+pub fn prompt_suggestion_prompt(last_user_message: &str, last_assistant_reply: &str) -> String {
+    let lines: Vec<String> = vec![
+        "You predict the user's most likely next message in a coding assistant conversation."
+            .to_string(),
+        "Return a JSON object with key: suggestion.".to_string(),
+        "Rules:".to_string(),
+        "- suggestion must be a short, natural next prompt the user might type (<= 140 chars, one line)"
+            .to_string(),
+        "- write from the user's perspective (e.g., \"Run the tests\", \"Now wire this into the settings panel\")"
+            .to_string(),
+        "- no surrounding quotes, no markdown fences, no preamble".to_string(),
+        "- return an empty string if there is no clear next step".to_string(),
+        String::new(),
+        "Last user message:".to_string(),
+        limit_section(
+            last_user_message.trim(),
+            MAX_PROMPT_SUGGESTION_CONTEXT_CHARS,
+        ),
+        String::new(),
+        "Last assistant reply:".to_string(),
+        limit_section(
+            last_assistant_reply.trim(),
+            MAX_PROMPT_SUGGESTION_CONTEXT_CHARS,
+        ),
+    ];
+    lines.join("\n")
+}
+
+/// JSON Schema of the prompt suggestion reply, for providers that enforce structured output.
+pub fn prompt_suggestion_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "suggestion": { "type": "string" }
+        },
+        "required": ["suggestion"],
+        "additionalProperties": false
+    })
+}
+
+/// Reads a `{suggestion}` reply object and normalizes it to one concise line, or `Ok(None)` when
+/// the model declined to suggest a follow-up.
+///
+/// # Errors
+/// Fails when `suggestion` is missing or not a string.
+pub fn prompt_suggestion_from_json(value: &Value) -> Result<Option<String>, String> {
+    let Some(raw) = value.get("suggestion").and_then(Value::as_str) else {
+        return Err("the reply has no suggestion".to_string());
+    };
+    Ok(sanitize_prompt_suggestion(raw))
+}
+
+/// Reads a `{suggestion}` reply object out of free text.
+///
+/// # Errors
+/// Fails when the text holds no JSON object with a string `suggestion`.
+pub fn prompt_suggestion_from_text(text: &str) -> Result<Option<String>, String> {
+    match extract_json_object(text) {
+        Some(value) => prompt_suggestion_from_json(&value),
+        None => Err("the reply was not a JSON object".to_string()),
+    }
+}
+
+/// Normalizes a generated follow-up suggestion to one line without surrounding quotes, capped at
+/// 140 characters. Empty or sentinel `"none"` responses become `None`.
+fn sanitize_prompt_suggestion(raw: &str) -> Option<String> {
+    let first_line = match raw.trim().lines().next() {
+        Some(line) => line.trim(),
+        None => "",
+    };
+    let mut cleaned = first_line.split_whitespace().collect::<Vec<_>>().join(" ");
+    loop {
+        let before = cleaned.clone();
+        let trimmed = cleaned.trim();
+        let stripped = if let Some(inner) = trimmed
+            .strip_prefix('"')
+            .and_then(|rest| rest.strip_suffix('"'))
+        {
+            inner
+        } else if let Some(inner) = trimmed
+            .strip_prefix('\'')
+            .and_then(|rest| rest.strip_suffix('\''))
+        {
+            inner
+        } else if let Some(inner) = trimmed
+            .strip_prefix('`')
+            .and_then(|rest| rest.strip_suffix('`'))
+        {
+            inner
+        } else {
+            trimmed
+        };
+        cleaned = stripped.trim().to_string();
+        if cleaned == before {
+            break;
+        }
+    }
+    let truncated: String = cleaned.chars().take(MAX_PROMPT_SUGGESTION_CHARS).collect();
+    let final_text = truncated.trim();
+    if final_text.is_empty() || final_text.eq_ignore_ascii_case("none") {
+        None
+    } else {
+        Some(final_text.to_string())
     }
 }
 
@@ -864,5 +973,32 @@ mod branch_name_tests {
         assert!(prompt.contains("complete branch name"));
         assert!(prompt.contains("Use ABC-"));
         assert!(prompt.contains("Fix login"));
+    }
+
+    #[test]
+    fn parses_and_sanitizes_prompt_suggestions() {
+        assert_eq!(
+            prompt_suggestion_from_json(&json!({ "suggestion": "  \"Run the unit tests\"  " })),
+            Ok(Some("Run the unit tests".to_string()))
+        );
+        assert_eq!(
+            prompt_suggestion_from_text("```json\n{\"suggestion\": \"Commit these changes\"}\n```"),
+            Ok(Some("Commit these changes".to_string()))
+        );
+        assert_eq!(
+            prompt_suggestion_from_json(&json!({ "suggestion": "   " })),
+            Ok(None)
+        );
+        assert_eq!(
+            prompt_suggestion_from_json(&json!({ "suggestion": "none" })),
+            Ok(None)
+        );
+        assert!(prompt_suggestion_from_json(&json!({})).is_err());
+
+        let long = "a".repeat(200);
+        assert_eq!(
+            prompt_suggestion_from_json(&json!({ "suggestion": long })),
+            Ok(Some("a".repeat(MAX_PROMPT_SUGGESTION_CHARS)))
+        );
     }
 }

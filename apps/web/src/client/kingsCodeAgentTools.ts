@@ -196,11 +196,14 @@ export function secretRequestErrorFrom(error: unknown): SecretRequestError {
  */
 export function kingsCodeToolNameFromTitle(title: string): string | null {
   const colon = title.indexOf(":");
+  const beforeColon = colon === -1 ? "" : title.slice(0, colon).trim();
+  const afterColon = colon === -1 ? "" : title.slice(colon + 1).trim();
+  const rawCandidates = [title, beforeColon, afterColon];
   const candidates = [
-    title,
-    colon === -1 ? "" : title.slice(0, colon).trim(),
-    colon === -1 ? "" : title.slice(colon + 1).trim(),
-    /^kingscode[_-]/i.test(title) ? title.replace(/^kingscode[_-]/i, "") : "",
+    ...rawCandidates,
+    ...rawCandidates.map((part) =>
+      /^kingscode[_-]/i.test(part) ? part.replace(/^kingscode[_-]/i, "") : "",
+    ),
   ];
   for (const candidate of candidates) {
     if (candidate !== "" && resolveT3McpToolId(candidate) !== null) return candidate;

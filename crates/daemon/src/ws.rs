@@ -13,7 +13,7 @@ use axum::response::Response;
 use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
 use kingscode_agents::text_generation::{
-    BranchNamingMode, branch_name_prompt, thread_title_prompt,
+    BranchNamingMode, branch_name_prompt, prompt_suggestion_prompt, thread_title_prompt,
 };
 use kingscode_agents::{AgentError, TurnStartSignal};
 use kingscode_core::queue::NewQueuedMessage;
@@ -44,13 +44,14 @@ use kingscode_protocol::{
     ThreadOrganizeParams, ThreadOrganizeResult, ThreadRenameParams, ThreadRenameResult,
     ThreadSearchMessagesParams, ThreadSetInteractionModeParams, ThreadSetInteractionModeResult,
     ThreadSetRuntimeModeParams, ThreadSetRuntimeModeResult, ThreadStatus, ThreadSubscribeParams,
-    ThreadToolOutputParams, ThreadUnsubscribeParams, ThreadUnsubscribeResult,
-    ThreadUpdateModelParams, ThreadUpdateModelResult, ThreadUpdateWorkspaceParams,
-    ThreadUpdateWorkspaceResult, ThreadsSubscribeResult, TurnFollowUpResult, TurnForceStopParams,
-    TurnForceStopResult, TurnInterruptParams, TurnInterruptResult, TurnQueueCancelParams,
-    TurnQueueCancelResult, TurnQueueEditParams, TurnQueueReorderParams, TurnQueueResult,
-    TurnQueueStartParams, TurnRollbackParams, TurnRollbackResult, TurnSendParams, TurnSendResult,
-    TurnStatus, UsageSummaryParams, UserInputRespondParams, UserInputRespondResult, WorkspaceMode,
+    ThreadSuggestPromptParams, ThreadSuggestPromptResult, ThreadToolOutputParams,
+    ThreadUnsubscribeParams, ThreadUnsubscribeResult, ThreadUpdateModelParams,
+    ThreadUpdateModelResult, ThreadUpdateWorkspaceParams, ThreadUpdateWorkspaceResult,
+    ThreadsSubscribeResult, TurnFollowUpResult, TurnForceStopParams, TurnForceStopResult,
+    TurnInterruptParams, TurnInterruptResult, TurnQueueCancelParams, TurnQueueCancelResult,
+    TurnQueueEditParams, TurnQueueReorderParams, TurnQueueResult, TurnQueueStartParams,
+    TurnRollbackParams, TurnRollbackResult, TurnSendParams, TurnSendResult, TurnStatus,
+    UsageSummaryParams, UserInputRespondParams, UserInputRespondResult, WorkspaceMode,
 };
 use kingscode_usage::{UsageDirectories, UsageError};
 use parking_lot::Mutex;
@@ -1500,6 +1501,7 @@ async fn dispatch_rpc_inner(
             serialize_result(ThreadUpdateWorkspaceResult { thread })
         }
         "thread.generate_title" => dispatch_thread_generate_title(state, params).await,
+        "thread.suggest_prompt" => dispatch_thread_suggest_prompt(state, params).await,
         "thread.generate_branch_name" => dispatch_thread_generate_branch_name(state, params).await,
         "thread.update_model" => {
             let parsed: ThreadUpdateModelParams = match parse_params(params) {
@@ -2958,6 +2960,81 @@ async fn dispatch_thread_generate_title(
         Err(err) => return Err(map_core_error(err)),
     };
     serialize_result(ThreadGenerateTitleResult { thread: updated })
+}
+
+async fn dispatch_thread_suggest_prompt(
+    state: &Arc<DaemonState>,
+    params: Value,
+) -> Result<Value, RpcError> {
+    let parsed: ThreadSuggestPromptParams = match parse_params(params) {
+        Ok(p) => p,
+        Err(e) => return Err(e),
+    };
+    let agent_id = parsed.text_generation_agent_id.trim();
+    if agent_id.is_empty() {
+        return Err(rpc_error(
+            "invalid_params",
+            "textGenerationAgentId is required to suggest a follow-up prompt",
+        ));
+    }
+    let thread = match state.store.get_thread(&parsed.thread_id).await {
+        Ok(thread) => thread,
+        Err(err) => return Err(map_core_error(err)),
+    };
+    let project = match state.store.get_project(&thread.project_id).await {
+        Ok(project) => project,
+        Err(err) => return Err(map_core_error(err)),
+    };
+    let (last_user_message, last_assistant_reply) = match state
+        .store
+        .read_thread_recent_exchange(&parsed.thread_id)
+        .await
+    {
+        Ok(context) => context,
+        Err(err) => return Err(map_core_error(err)),
+    };
+    let (Some(user_message), Some(assistant_reply)) = (last_user_message, last_assistant_reply)
+    else {
+        return serialize_result(ThreadSuggestPromptResult { suggestion: None });
+    };
+
+    let cwd = match thread
+        .worktree_path
+        .as_deref()
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.exists())
+    {
+        Some(path) => path,
+        None => {
+            let root = std::path::PathBuf::from(&project.root_path);
+            if root.exists() {
+                root
+            } else {
+                state.store.data_dir().to_path_buf()
+            }
+        }
+    };
+
+    let prompt = prompt_suggestion_prompt(&user_message, &assistant_reply);
+    let suggestion = match state
+        .agent_manager
+        .generate_prompt_suggestion(
+            agent_id,
+            parsed.text_generation_model.as_deref(),
+            match parsed.text_generation_config_values.as_deref() {
+                Some(values) => values,
+                None => &[],
+            },
+            &cwd,
+            &prompt,
+        )
+        .await
+    {
+        Ok(suggestion) => suggestion,
+        Err(err) => return Err(map_agent_error(err)),
+    };
+
+    serialize_result(ThreadSuggestPromptResult { suggestion })
 }
 
 /// The branch `create_worktree` gives a worktree thread until it is named (`kc/<thread id>/…`).

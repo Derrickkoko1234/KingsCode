@@ -362,6 +362,8 @@ export type { ThreadStatus } from "./generated/ThreadStatus";
 export type { ThreadSubagentMeta } from "./generated/ThreadSubagentMeta";
 export type { ThreadSubscribeParams } from "./generated/ThreadSubscribeParams";
 export type { ThreadSubscribeResult } from "./generated/ThreadSubscribeResult";
+export type { ThreadSuggestPromptParams } from "./generated/ThreadSuggestPromptParams";
+export type { ThreadSuggestPromptResult } from "./generated/ThreadSuggestPromptResult";
 export type { ThreadToolOutputParams } from "./generated/ThreadToolOutputParams";
 export type { ThreadToolOutputResult } from "./generated/ThreadToolOutputResult";
 export type { ThreadUnsubscribeParams } from "./generated/ThreadUnsubscribeParams";

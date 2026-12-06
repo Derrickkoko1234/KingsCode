@@ -117,10 +117,9 @@ it("keeps a reasoning level picked after switching models in a started thread", 
   });
 
   // The effort column should offer Model B's levels. Pick Low.
-  await expect.element(page.getByRole("radio", { name: /^Medium/ })).toHaveAttribute(
-    "aria-checked",
-    "true",
-  );
+  await expect
+    .element(page.getByRole("radio", { name: /^Medium/ }))
+    .toHaveAttribute("aria-checked", "true");
   await page.getByRole("radio", { name: "Low" }).click();
   await vi.waitFor(() =>
     expect(modelSets().at(-1)).toEqual(
@@ -140,10 +139,9 @@ it("keeps a reasoning level picked after switching models in a started thread", 
   await emitShellThreadUpdate(thread.id, {
     modelSelection: { instanceId: CODEX, model: "model-b" },
   });
-  await expect.element(page.getByRole("radio", { name: "Low" })).toHaveAttribute(
-    "aria-checked",
-    "true",
-  );
+  await expect
+    .element(page.getByRole("radio", { name: "Low" }))
+    .toHaveAttribute("aria-checked", "true");
 
   await userEvent.keyboard("{Escape}");
   await expect.element(page.getByRole("button", { name: /Model B,? Low/ })).toBeInTheDocument();

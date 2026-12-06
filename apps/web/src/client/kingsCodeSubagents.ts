@@ -10,10 +10,7 @@
  * - Projects persisted daemon delegated subagent threads (`thread.subagent`) as `app_owned`
  *   entries in `projection.subagents` and durable `subagent` turn items.
  */
-import type {
-  NativeChildWork,
-  Thread as DaemonThread,
-} from "@kingscode/protocol";
+import type { NativeChildWork, Thread as DaemonThread } from "@kingscode/protocol";
 import {
   NodeId,
   ProviderThreadId,
@@ -88,9 +85,7 @@ export function makeNativeSubagentThreadId(parentThreadId: string, callId: strin
 }
 
 /** Parses a synthetic provider-native subagent thread ID, or returns `null` for ordinary threads. */
-export function parseNativeSubagentThreadId(
-  threadId: string,
-): ParsedNativeSubagentThreadId | null {
+export function parseNativeSubagentThreadId(threadId: string): ParsedNativeSubagentThreadId | null {
   if (!threadId.startsWith(NATIVE_SUBAGENT_PREFIX)) return null;
   const rest = threadId.slice(NATIVE_SUBAGENT_PREFIX.length);
   const markerIndex = rest.indexOf(NATIVE_SUBAGENT_CALL_MARKER);
@@ -126,14 +121,12 @@ export function readNativeSubagentCall(
   // 1. Claude Code `Task` / `Agent` tool calls.
   const subagentType = readNonEmptyString(rawInput, ["subagent_type"]);
   if (subagentType !== null) {
-    const prompt =
-      readNonEmptyString(rawInput, ["prompt", "description"]) ?? subagentType;
+    const prompt = readNonEmptyString(rawInput, ["prompt", "description"]) ?? subagentType;
     const description = readNonEmptyString(rawInput, ["description"]);
     const cleanedTitle = title.trim();
     const resolvedTitle =
       description ??
-      (cleanedTitle.length > 0 &&
-      !/^(?:run\s+)?(?:task|agent)$/i.test(cleanedTitle)
+      (cleanedTitle.length > 0 && !/^(?:run\s+)?(?:task|agent)$/i.test(cleanedTitle)
         ? cleanedTitle
         : subagentType);
     const model = readNonEmptyString(rawInput, ["model"]);
@@ -161,13 +154,9 @@ export function readNativeSubagentCall(
       agyType ??
       "Subagent";
     const resolvedTitle =
-      agyRole ??
-      agyType ??
-      readNonEmptyString(rawInput, ["role", "typeName"]) ??
-      "Subagent";
+      agyRole ?? agyType ?? readNonEmptyString(rawInput, ["role", "typeName"]) ?? "Subagent";
     const rawModel = readNonEmptyString(rawInput, ["Model", "model"]);
-    const model =
-      rawModel !== null && rawModel.toLowerCase() !== "inherit" ? rawModel : null;
+    const model = rawModel !== null && rawModel.toLowerCase() !== "inherit" ? rawModel : null;
     return {
       title: resolvedTitle,
       prompt,
@@ -184,9 +173,7 @@ export function readNativeSubagentCall(
     (lowerTitle.includes("spawn_agent") && spawnPrompt !== null)
   ) {
     const resolvedTitle =
-      readNonEmptyString(rawInput, ["role", "nickname", "title"]) ??
-      agentType ??
-      "Subagent";
+      readNonEmptyString(rawInput, ["role", "nickname", "title"]) ?? agentType ?? "Subagent";
     const model = readNonEmptyString(rawInput, ["model"]);
     return {
       title: resolvedTitle,
@@ -400,9 +387,7 @@ export function buildAppOwnedSubagentProjection(input: {
   const taskId = NodeId.make(meta.taskId);
   const childThreadId = ThreadId.make(input.child.id);
   const runId = meta.parentTurnId ? RunId.make(meta.parentTurnId) : input.fallbackRunId;
-  const startedAt = input.utcFromMs(
-    input.child.latestTurnStartedAtMs ?? input.child.createdAtMs,
-  );
+  const startedAt = input.utcFromMs(input.child.latestTurnStartedAtMs ?? input.child.createdAtMs);
   const isTerminal =
     status === "completed" ||
     status === "failed" ||
@@ -480,11 +465,10 @@ export function buildNativeSubagentChildShell(input: {
   readonly modelOverride?: string | null;
 }): OrchestrationV2ThreadShell {
   const { parentThread, subagent, childThreadId } = input;
-  const model = input.modelOverride?.trim() || subagent.model?.trim() || parentThread.modelSelection.model;
+  const model =
+    input.modelOverride?.trim() || subagent.model?.trim() || parentThread.modelSelection.model;
   const isActive =
-    subagent.status === "pending" ||
-    subagent.status === "running" ||
-    subagent.status === "waiting";
+    subagent.status === "pending" || subagent.status === "running" || subagent.status === "waiting";
   const runId = RunId.make(`run-native-${subagent.id}`);
   const createdAt = subagent.startedAt ?? subagent.updatedAt;
   const shellStatus: OrchestrationV2ThreadShell["status"] =
@@ -527,11 +511,7 @@ export function buildNativeSubagentChildShell(input: {
     latestRunStartedAt: createdAt,
     latestRunCompletedAt: subagent.completedAt,
     activeRunId: isActive ? runId : null,
-    activityRunStatus: isActive
-      ? subagent.status === "waiting"
-        ? "waiting"
-        : "running"
-      : null,
+    activityRunStatus: isActive ? (subagent.status === "waiting" ? "waiting" : "running") : null,
     status: shellStatus,
     pendingRuntimeRequest: null,
     latestVisibleMessage: subagent.result,
@@ -594,11 +574,7 @@ export function buildTurnItemsFromNativeChildWork(input: {
       continue;
     }
     const stepStatus: OrchestrationV2TurnItemStatus =
-      step.status === "DONE"
-        ? "completed"
-        : step.status === "CANCELED"
-          ? "cancelled"
-          : "running";
+      step.status === "DONE" ? "completed" : step.status === "CANCELED" ? "cancelled" : "running";
 
     if (step.type === "PLANNER_RESPONSE") {
       if (step.text && step.text.trim().length > 0) {

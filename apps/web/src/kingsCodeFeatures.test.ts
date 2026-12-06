@@ -134,6 +134,8 @@ describe("KingsCode feature gating", () => {
     expect(ids.filter((id) => hiddenIds.includes(id))).toEqual([]);
     expect(KINGSCODE_SUPPORTS.projectRepositories).toBe(true);
     expect(KINGSCODE_SUPPORTS.preview).toBe(true);
+    expect(KINGSCODE_SUPPORTS.previewElementPicker).toBe(true);
+    expect(KINGSCODE_SUPPORTS.voice).toBe(false);
     expect(KINGSCODE_SUPPORTS.devices).toBe(false);
     expect(searchSettings("browser profiles").some((item) => item.id === "browser-profiles")).toBe(
       true,

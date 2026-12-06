@@ -1,18 +1,22 @@
 import {
   EnvironmentId,
+  PreviewAnnotationSubmissionResultSchema,
   type DesktopPreviewOpenLinkEvent,
   type DesktopPreviewTabState,
 } from "@t3tools/contracts";
+import { Schema } from "effect";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import {
   TAURI_PREVIEW_NEW_WINDOW_EVENT,
   TAURI_PREVIEW_STATE_EVENT,
   createTauriPreviewBridge,
+  mapTauriPickedElementToSubmissionResult,
   mapTauriPreviewStateToDesktopTabState,
   primeTauriPreviewTabInit,
   stepPreviewZoomFactor,
   type TauriPreviewNewWindowPayload,
+  type TauriPreviewPickedElementPayload,
   type TauriPreviewTabStatePayload,
 } from "./tauriPreviewBridge";
 
@@ -201,5 +205,127 @@ describe("createTauriPreviewBridge", () => {
 
     unsubState();
     unsubLinks();
+  });
+
+  it("wires pickElement, cancelPickElement, and setAnnotationSendEnabled to Tauri commands", async () => {
+    const pickedPayload: TauriPreviewPickedElementPayload = {
+      pageUrl: "http://localhost:5173/dashboard",
+      pageTitle: "Dashboard",
+      tagName: "button",
+      selector: '[data-testid="save-btn"]',
+      htmlPreview: '<button data-testid="save-btn">Save</button>',
+      styles: "display: inline-flex;\ncolor: rgb(255, 255, 255);",
+      rect: { x: 10, y: 20, width: 96, height: 36 },
+      pickedAtMs: 1_700_000_000_000,
+    };
+    let nextPickResult: TauriPreviewPickedElementPayload | null = pickedPayload;
+    const invoke = vi.fn(async (cmd: string, _args?: Record<string, unknown>) => {
+      if (cmd === "preview_pick_element") return nextPickResult;
+      return undefined;
+    });
+    const listen = vi.fn(async () => () => undefined);
+
+    const bridge = createTauriPreviewBridge({
+      invoke: invoke as <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>,
+      listen,
+      isTauri: () => true,
+    });
+
+    await bridge.setAnnotationSendEnabled("tab-1", true);
+    expect(invoke).toHaveBeenCalledWith("preview_set_annotation_send_enabled", {
+      tabId: "tab-1",
+      enabled: true,
+    });
+
+    const result = await bridge.pickElement("tab-1");
+    expect(invoke).toHaveBeenCalledWith("preview_pick_element", { tabId: "tab-1" });
+    expect(result).not.toBeNull();
+    expect(Schema.is(PreviewAnnotationSubmissionResultSchema)(result)).toBe(true);
+    expect(result?.submission).toBe("attach");
+    expect(result?.screenshotFailed).toBeUndefined();
+    expect(result?.annotation.screenshot).toBeNull();
+    expect(result?.annotation.elements).toHaveLength(1);
+    expect(result?.annotation.elements[0]?.element).toEqual({
+      pageUrl: "http://localhost:5173/dashboard",
+      pageTitle: "Dashboard",
+      tagName: "button",
+      selector: '[data-testid="save-btn"]',
+      htmlPreview: '<button data-testid="save-btn">Save</button>',
+      componentName: null,
+      source: null,
+      stack: [],
+      styles: "display: inline-flex;\ncolor: rgb(255, 255, 255);",
+      pickedAt: new Date(1_700_000_000_000).toISOString(),
+    });
+
+    nextPickResult = null;
+    expect(await bridge.pickElement("tab-1")).toBeNull();
+
+    await bridge.cancelPickElement("tab-1");
+    expect(invoke).toHaveBeenCalledWith("preview_cancel_pick_element", { tabId: "tab-1" });
+  });
+});
+
+describe("mapTauriPickedElementToSubmissionResult", () => {
+  it("normalizes rect bounds, trims optional fields, and drops invalid payloads", () => {
+    const mapped = mapTauriPickedElementToSubmissionResult(
+      {
+        pageUrl: "  http://localhost:3000/app  ",
+        pageTitle: "   ",
+        tagName: "  DIV ",
+        selector: "  #root > main  ",
+        htmlPreview: "<main>Hello</main>",
+        styles: "display: block;",
+        rect: { x: Number.NaN, y: 12, width: -5, height: 42 },
+        pickedAtMs: 1_700_000_000_000,
+      },
+      "ann-fixed-id",
+    );
+    expect(mapped).toEqual({
+      annotation: {
+        id: "ann-fixed-id",
+        pageUrl: "http://localhost:3000/app",
+        pageTitle: null,
+        comment: "",
+        elements: [
+          {
+            id: "ann-fixed-id:el:0",
+            element: {
+              pageUrl: "http://localhost:3000/app",
+              pageTitle: null,
+              tagName: "div",
+              selector: "#root > main",
+              htmlPreview: "<main>Hello</main>",
+              componentName: null,
+              source: null,
+              stack: [],
+              styles: "display: block;",
+              pickedAt: new Date(1_700_000_000_000).toISOString(),
+            },
+            rect: { x: 0, y: 12, width: 0, height: 42 },
+          },
+        ],
+        regions: [],
+        strokes: [],
+        styleChanges: [],
+        screenshot: null,
+        createdAt: new Date(1_700_000_000_000).toISOString(),
+      },
+      submission: "attach",
+    });
+    expect(Schema.is(PreviewAnnotationSubmissionResultSchema)(mapped)).toBe(true);
+
+    expect(
+      mapTauriPickedElementToSubmissionResult({
+        pageUrl: "   ",
+        pageTitle: null,
+        tagName: "div",
+        selector: null,
+        htmlPreview: "",
+        styles: "",
+        rect: { x: 0, y: 0, width: 0, height: 0 },
+        pickedAtMs: 1_700_000_000_000,
+      }),
+    ).toBeNull();
   });
 });

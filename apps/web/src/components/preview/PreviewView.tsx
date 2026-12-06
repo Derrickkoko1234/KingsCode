@@ -71,6 +71,7 @@ import { effectiveShortcutsForCommand, shortcutLabelForCommand } from "~/keybind
 import { randomUUID } from "~/lib/utils";
 import { primaryServerKeybindingsAtom } from "~/state/server";
 import { PreviewAnnotationSpeech } from "./PreviewAnnotationSpeech";
+import { KINGSCODE_SUPPORTS } from "~/kingsCodeFeatures";
 import { isTauriRuntime } from "~/bridge/tauriNative";
 import { focusTauriPreviewTab } from "~/bridge/tauriPreviewBridge";
 import { previewBridge } from "./previewBridge";
@@ -940,6 +941,19 @@ export function PreviewView({
       .catch(() => undefined);
   }, [canSendAnnotation, pickActive, runtimeTabId]);
 
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- lets Escape in the host window cancel an active element pick if focus stays outside the preview webview
+  useEffect(() => {
+    if (!pickActive || !previewBridge || !runtimeTabId) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || !pickActiveRef.current) return;
+      event.preventDefault();
+      pickActiveRef.current.cancelled = true;
+      void previewBridge.cancelPickElement(runtimeTabId).catch(() => undefined);
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [pickActive, runtimeTabId]);
+
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- cancels an in-progress element pick on the preview bridge when the tab changes or on unmount
   useEffect(() => {
     return () => {
@@ -1039,7 +1053,7 @@ export function PreviewView({
       data-thread-key={scopedThreadKey(threadRef)}
       data-preview-view
     >
-      {pickActive && runtimeTabId && annotationVoice ? (
+      {KINGSCODE_SUPPORTS.voice && pickActive && runtimeTabId && annotationVoice ? (
         <PreviewAnnotationSpeech
           key={annotationVoice.sessionId}
           threadRef={threadRef}
@@ -1077,10 +1091,12 @@ export function PreviewView({
           isUnreachable || (!isServerTab && !desktopOverlay?.hasWebContents)
         }
         onPickElement={
-          !isTauriPreview && previewBridge && tabId && !isServerTab ? handlePickElement : undefined
+          KINGSCODE_SUPPORTS.previewElementPicker && previewBridge && tabId && !isServerTab
+            ? handlePickElement
+            : undefined
         }
         pickActive={pickActive}
-        pickDisabled={!tabId || isUnreachable}
+        pickDisabled={!tabId || isUnreachable || showEmptyState}
         pickDisabledReason={
           isUnreachable
             ? gt("Page didn't load. Pick is unavailable until the page renders")

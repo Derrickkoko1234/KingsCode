@@ -1292,6 +1292,9 @@ fn base_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Se
         preview::preview_open_devtools,
         preview::preview_focus,
         preview::preview_clear_browsing_data,
+        preview::preview_pick_element,
+        preview::preview_cancel_pick_element,
+        preview::preview_set_annotation_send_enabled,
     ]
 }
 

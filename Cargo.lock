@@ -2617,6 +2617,7 @@ name = "kingscode-desktop"
 version = "0.1.0"
 dependencies = [
  "block2",
+ "getrandom 0.3.4",
  "kingscode-core",
  "kingscode-daemon",
  "kingscode-env",

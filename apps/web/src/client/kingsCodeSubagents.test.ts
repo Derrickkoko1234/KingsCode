@@ -12,7 +12,10 @@ import {
   ThreadId,
   type OrchestrationV2Command,
 } from "@t3tools/contracts";
-import { PrimaryConnectionTarget, type PreparedConnection } from "@t3tools/client-runtime/connection";
+import {
+  PrimaryConnectionTarget,
+  type PreparedConnection,
+} from "@t3tools/client-runtime/connection";
 import { RpcSessionFactory } from "@t3tools/client-runtime/rpc";
 import * as Effect from "effect/Effect";
 
@@ -170,9 +173,7 @@ describe("kingsCodeSubagents", () => {
   "logAbsoluteUri": "file:///tmp/brain/13068a30-3598-413d-9b4d-c13cca10068e/.system_generated/logs/transcript.jsonl"
 }
 The subagent will send you a message when it has completed its task.`;
-    expect(extractNativeConversationId(launchOutput)).toBe(
-      "13068a30-3598-413d-9b4d-c13cca10068e",
-    );
+    expect(extractNativeConversationId(launchOutput)).toBe("13068a30-3598-413d-9b4d-c13cca10068e");
     expect(cleanNativeSubagentResult(launchOutput, true)).toBeNull();
     expect(cleanNativeSubagentResult("All 12 tests passed.", true)).toBe("All 12 tests passed.");
   });
@@ -380,7 +381,7 @@ The subagent will send you a message when it has completed its task.`;
       resetConnection: () => undefined,
       getState: () => ({ status: "connected", lastError: null, inboundFrames: 0 }),
       onStateChange: () => () => undefined,
-      request: async <T,>(method: string, params?: unknown): Promise<T> => {
+      request: async <T>(method: string, params?: unknown): Promise<T> => {
         requests.push({ method, params });
         if (method === "system.info") {
           return {
@@ -396,8 +397,24 @@ The subagent will send you a message when it has completed its task.`;
         }
         if (method === "system.env_health") {
           return {
-            git: { name: "git", command: "git", found: true, path: "/usr/bin/git", version: "2.40", meetsMinimum: true, error: null },
-            node: { name: "node", command: "node", found: true, path: "/usr/bin/node", version: "22.0", meetsMinimum: true, error: null },
+            git: {
+              name: "git",
+              command: "git",
+              found: true,
+              path: "/usr/bin/git",
+              version: "2.40",
+              meetsMinimum: true,
+              error: null,
+            },
+            node: {
+              name: "node",
+              command: "node",
+              found: true,
+              path: "/usr/bin/node",
+              version: "22.0",
+              meetsMinimum: true,
+              error: null,
+            },
             acpAgents: [],
             configuredAgents: [],
           } as T;

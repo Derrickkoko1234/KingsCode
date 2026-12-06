@@ -398,9 +398,7 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
       color-mix(in srgb, var(--alert-glass-tint) 4%, transparent),
       color-mix(in srgb, var(--alert-glass-tint) 4%, transparent)
     ),
-    color-mix(in srgb, var(--background) var(--glass-opacity), transparent) !important;
-  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
-  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
+    var(--background) !important;
 
   &[data-variant="error"] {
     --alert-glass-tint: var(--destructive);
@@ -416,10 +414,6 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
 
   &[data-variant="warning"] {
     --alert-glass-tint: var(--warning);
-  }
-
-  @supports not ((-webkit-backdrop-filter: blur(1px)) or (backdrop-filter: blur(1px))) {
-    background: var(--background) !important;
   }
 }
 
@@ -634,6 +628,16 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
   animation: var(--animate-spin);
   animation-play-state: var(--visible-animation-state, paused);
   will-change: var(--visible-animation-will-change, auto);
+}
+
+@utility visible-animate-pulse {
+  animation: var(--animate-pulse);
+  animation-play-state: var(--visible-animation-state, paused);
+}
+
+@utility visible-animate-skeleton {
+  animation: var(--animate-skeleton);
+  animation-play-state: var(--visible-animation-state, paused);
 }
 
 @keyframes live-activity-focus {

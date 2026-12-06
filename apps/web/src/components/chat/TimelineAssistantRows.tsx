@@ -18,6 +18,7 @@ import { readResponseSubagents, useAssistantMessageText } from "../../state/enti
 import { MessageCopyButton } from "./MessageCopyButton";
 import { AssistantCitationSource } from "./AssistantCitationSource";
 import { resolveAssistantMessageCopyState } from "./MessagesTimeline.logic";
+import { observeVisibleAnimation } from "~/lib/visibleAnimation";
 import { cn } from "~/lib/utils";
 import { formatChatTimestampTooltip, formatDayAwareTimestamp } from "../../timestampFormat";
 import { readThreadTurnItems } from "../../state/entities";
@@ -132,7 +133,8 @@ function AssistantForkButton({
 }) {
   const ctx = use(TimelineRowCtx);
   const gt = useGT();
-  const [busy, setBusy] = useState(false);
+  const [busyItemId, setBusyItemId] = useState<string | null>(null);
+  const busy = busyItemId === projectedItem.sourceItemId;
   const support = useV2ItemSupport({
     environmentId: ctx.activeThreadEnvironmentId,
     sourceThreadId: projectedItem.sourceThreadId,
@@ -156,9 +158,10 @@ function AssistantForkButton({
           variant="ghost"
           disabled={busy}
           onClick={() => {
-            setBusy(true);
+            const sourceItemId = projectedItem.sourceItemId;
+            setBusyItemId(sourceItemId);
             void onForkFromRun({ sourceThreadId: projectedItem.sourceThreadId, runId }).finally(
-              () => setBusy(false),
+              () => setBusyItemId((current) => (current === sourceItemId ? null : current)),
             );
           }}
           aria-label={gt("Fork from this response")}
@@ -170,7 +173,10 @@ function AssistantForkButton({
         </>
       }
     >
-      <GitForkIcon className={cn("size-3", busy && "animate-pulse")} />
+      <GitForkIcon
+        ref={busy ? observeVisibleAnimation : undefined}
+        className={cn("size-3", busy && "motion-safe:visible-animate-pulse")}
+      />
     </SharedTooltipTrigger>
   );
 }

@@ -279,6 +279,7 @@ impl CoreStore {
             Err(err) => return Err(db_err("read events to fork", err)),
         };
         let mut transcript = String::new();
+        let mut batch: Vec<(Option<String>, DurableEvent)> = Vec::new();
         for row in &rows {
             let record = match row_to_event_record(row) {
                 Ok(record) => record,
@@ -300,12 +301,10 @@ impl CoreStore {
                 }
                 _ => {}
             }
-            if let Err(err) = self
-                .append_durable_event(target_thread_id, Some(new_turn_id), event)
-                .await
-            {
-                return Err(err);
-            }
+            batch.push((Some(new_turn_id.clone()), event));
+        }
+        if let Err(err) = self.append_durable_events(target_thread_id, batch).await {
+            return Err(err);
         }
         Ok(transcript)
     }

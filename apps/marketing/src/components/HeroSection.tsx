@@ -79,23 +79,23 @@ export function HeroSection() {
         aria-hidden="true"
         className="pointer-events-none absolute inset-0 overflow-hidden rounded-b-[28px] sm:rounded-b-[44px]"
       >
-      <StageBackdrop variant="alpine-dusk" heroScrim stars />
+        <StageBackdrop variant="alpine-dusk" heroScrim stars />
 
-      <motion.div
-        aria-hidden="true"
-        style={{ x: smoothX, y: smoothY }}
-        animate={{ opacity: lightVisible ? 1 : 0 }}
-        transition={{ opacity: { duration: 0.5 } }}
-        className="pointer-events-none absolute top-0 left-0 z-[1] h-[720px] w-[720px] rounded-full"
-      >
-        <div
-          className="h-full w-full rounded-full"
-          style={{
-            background:
-              "radial-gradient(closest-side, rgba(255, 244, 228, 0.16), rgba(190, 205, 255, 0.07) 55%, transparent 100%)",
-          }}
-        />
-      </motion.div>
+        <motion.div
+          aria-hidden="true"
+          style={{ x: smoothX, y: smoothY }}
+          animate={{ opacity: lightVisible ? 1 : 0 }}
+          transition={{ opacity: { duration: 0.5 } }}
+          className="pointer-events-none absolute top-0 left-0 z-[1] h-[720px] w-[720px] rounded-full"
+        >
+          <div
+            className="h-full w-full rounded-full"
+            style={{
+              background:
+                "radial-gradient(closest-side, rgba(255, 244, 228, 0.16), rgba(190, 205, 255, 0.07) 55%, transparent 100%)",
+            }}
+          />
+        </motion.div>
       </div>
 
       <div className="relative z-10 mx-auto max-w-[1220px] px-4 sm:px-6">

@@ -30,7 +30,10 @@ use tracing::warn;
 
 use crate::aggregate::{AggregatorOptions, DayFormatter, UsageAggregator};
 use crate::pricing::{RateTable, is_unlisted_model, override_rates, parse_rate_table};
-use crate::records::UsageRecord;
+use crate::records::{
+    ROLLUP_SLOT_MS, RollupBuilder, UsageRecord, UsageRollup, merge_malformed_slots,
+    quarter_hour_slot, slot_start_ms,
+};
 use crate::scan::{
     CachedFile, directory_volume_id, list_files_for_provider, load_scan_cache, read_transcript,
     save_scan_cache, write_atomically,
@@ -120,10 +123,21 @@ struct RateState {
     checked_unlisted: HashSet<String>,
 }
 
-/// Records of one transcript that matter for the requested window.
-struct FileRecords {
-    records: Vec<UsageRecord>,
+/// Pre-aggregated rollups of one transcript that fall inside the requested window.
+struct FileRollups {
+    /// Original file path when the file still exists on disk; re-read if another file in the
+    /// same provider shares a session ID or if a rollup straddles an unaligned hourly boundary.
+    live_path: Option<PathBuf>,
+    rollups: Vec<UsageRollup>,
     malformed: u64,
+    /// Exact in-window records read from `opencode.db` when an unaligned hourly window straddles
+    /// one or more rollup boundaries.
+    exact_records: Option<Vec<UsageRecord>>,
+    /// True when at least one rollup or malformed slot overlaps an unaligned hourly boundary.
+    straddles_hourly_boundary: bool,
+    /// True when this out-of-window live file is included solely to seed cross-file deduplication
+    /// keys for a shared Claude/Codex session.
+    force_raw_dedup: bool,
 }
 
 struct DirectoryScan {
@@ -131,7 +145,8 @@ struct DirectoryScan {
     dir: String,
     volume_id: String,
     exists: bool,
-    files: Vec<FileRecords>,
+    files: Vec<FileRollups>,
+    shared_sessions: HashSet<String>,
     unread: u64,
 }
 
@@ -190,27 +205,85 @@ fn shared_event_key(record: &UsageRecord) -> String {
     .to_string()
 }
 
-/// Codex session IDs whose records appear in more than one rollout (forks and resumes).
-fn sessions_shared_across_files(scans: &[DirectoryScan]) -> HashSet<String> {
-    let mut first_file: HashMap<&str, usize> = HashMap::new();
+fn canonical_model_name<'a>(
+    model: &'a str,
+    aliases: impl FnOnce(&str) -> Option<&'a str>,
+) -> &'a str {
+    match aliases(model) {
+        Some(alias) => alias,
+        None => model,
+    }
+}
+
+fn slot_overlaps_hourly_window(slot: i64, since_ms: i64, until_ms: i64) -> bool {
+    let start = slot_start_ms(slot);
+    start.saturating_add(ROLLUP_SLOT_MS) > since_ms && start < until_ms
+}
+
+fn slot_straddles_hourly_boundary(slot: i64, since_ms: i64, until_ms: i64) -> bool {
+    let start = slot_start_ms(slot);
+    let end = start.saturating_add(ROLLUP_SLOT_MS);
+    (start < since_ms && end > since_ms) || (start < until_ms && end > until_ms)
+}
+
+fn is_aligned_hourly_window(hourly_window: Option<(i64, i64)>) -> bool {
+    match hourly_window {
+        None => true,
+        Some((since_ms, until_ms)) => {
+            since_ms.rem_euclid(ROLLUP_SLOT_MS) == 0 && until_ms.rem_euclid(ROLLUP_SLOT_MS) == 0
+        }
+    }
+}
+
+fn slot_in_window(
+    slot: i64,
+    hourly_window: Option<(i64, i64)>,
+    days: &mut DayFormatter,
+    since_day: &str,
+    until_day: &str,
+) -> bool {
+    match hourly_window {
+        Some((since_ms, until_ms)) => slot_overlaps_hourly_window(slot, since_ms, until_ms),
+        None => {
+            let day = days.day(slot_start_ms(slot));
+            day.as_str() >= since_day && day.as_str() <= until_day
+        }
+    }
+}
+
+/// Session IDs appearing in more than one file (live or retained) within a Claude or Codex
+/// directory scan (resumed or forked transcripts that may duplicate billed calls across files).
+fn shared_sessions_for_directory(
+    provider: UsageProviderKind,
+    cache: &HashMap<PathBuf, CachedFile>,
+    file_paths: &[PathBuf],
+) -> HashSet<String> {
+    if !matches!(
+        provider,
+        UsageProviderKind::Claude | UsageProviderKind::Codex
+    ) {
+        return HashSet::new();
+    }
+    let mut seen_once: HashSet<String> = HashSet::new();
     let mut shared: HashSet<String> = HashSet::new();
-    let codex_files = scans
-        .iter()
-        .filter(|scan| scan.provider == UsageProviderKind::Codex)
-        .flat_map(|scan| scan.files.iter());
-    for (index, file) in codex_files.enumerate() {
-        for record in &file.records {
-            if record.session_id.is_empty() {
-                continue;
+    for path in file_paths {
+        let Some(cached) = cache.get(path) else {
+            continue;
+        };
+        if cached.provider != provider {
+            continue;
+        }
+        let mut file_sessions: HashSet<&str> = HashSet::new();
+        for rollup in &cached.rollups {
+            for session_id in &rollup.session_ids {
+                if !session_id.is_empty() {
+                    file_sessions.insert(session_id.as_str());
+                }
             }
-            match first_file.get(record.session_id.as_str()) {
-                None => {
-                    first_file.insert(record.session_id.as_str(), index);
-                }
-                Some(first) if *first != index => {
-                    shared.insert(record.session_id.clone());
-                }
-                Some(_) => {}
+        }
+        for session_id in file_sessions {
+            if !seen_once.insert(session_id.to_string()) {
+                shared.insert(session_id.to_string());
             }
         }
     }
@@ -222,37 +295,80 @@ struct PendingOpenCodeDb {
     db_path: PathBuf,
     size: u64,
     mtime_ms: f64,
+    cache_hit: bool,
 }
 
-fn filter_for_window(
-    records: Vec<UsageRecord>,
-    malformed: Vec<i64>,
-    in_window: &mut dyn FnMut(i64) -> bool,
-) -> Option<FileRecords> {
-    // Keyed records outside the window still decide which copy of a message counts.
-    let records: Vec<UsageRecord> = records
-        .into_iter()
-        .filter(|record| record.dedupe_key.is_some() || in_window(record.timestamp_ms))
-        .collect();
-    let malformed = malformed
-        .into_iter()
-        .filter(|timestamp| in_window(*timestamp))
-        .count() as u64;
-    if records.is_empty() && malformed == 0 {
+#[allow(clippy::too_many_arguments)]
+fn filter_rollups_for_window(
+    live_path: Option<PathBuf>,
+    rollups: &[UsageRollup],
+    malformed_slots: &[(i64, u64)],
+    hourly_window: Option<(i64, i64)>,
+    days: &mut DayFormatter,
+    since_day: &str,
+    until_day: &str,
+) -> Option<FileRollups> {
+    let unaligned_bounds = if is_aligned_hourly_window(hourly_window) {
         None
     } else {
-        Some(FileRecords { records, malformed })
+        hourly_window
+    };
+    let mut matching_rollups = Vec::new();
+    let mut straddles = false;
+    for rollup in rollups {
+        if slot_in_window(
+            rollup.quarter_hour_slot,
+            hourly_window,
+            days,
+            since_day,
+            until_day,
+        ) {
+            if let Some((since_ms, until_ms)) = unaligned_bounds
+                && slot_straddles_hourly_boundary(rollup.quarter_hour_slot, since_ms, until_ms)
+            {
+                straddles = true;
+            }
+            matching_rollups.push(rollup.clone());
+        }
+    }
+    let mut malformed = 0u64;
+    for &(slot, count) in malformed_slots {
+        if slot_in_window(slot, hourly_window, days, since_day, until_day) {
+            if count > 0
+                && let Some((since_ms, until_ms)) = unaligned_bounds
+                && slot_straddles_hourly_boundary(slot, since_ms, until_ms)
+            {
+                straddles = true;
+            }
+            malformed = malformed.saturating_add(count);
+        }
+    }
+    if matching_rollups.is_empty() && malformed == 0 {
+        None
+    } else {
+        Some(FileRollups {
+            live_path,
+            rollups: matching_rollups,
+            malformed,
+            exact_records: None,
+            straddles_hourly_boundary: straddles,
+            force_raw_dedup: false,
+        })
     }
 }
 
-/// Scans every directory, reusing cached files whose size and mtime are unchanged and keeping
-/// cached files that no longer exist when they are newer than `retained_since_ms`.
+/// Scans every directory, reusing cached compact rollups whose size and mtime are unchanged and
+/// keeping cached entries that no longer exist when they are newer than `retained_since_ms`.
+#[allow(clippy::too_many_arguments)]
 fn scan_directories(
     cache: &mut HashMap<PathBuf, CachedFile>,
     directories: &[(UsageProviderKind, PathBuf)],
     window_start_ms: i64,
     retained_since_ms: i64,
-    in_window: &mut dyn FnMut(i64) -> bool,
+    hourly_window: Option<(i64, i64)>,
+    days: &mut DayFormatter,
+    since_day: &str,
+    until_day: &str,
 ) -> (Vec<DirectoryScan>, bool, Option<PendingOpenCodeDb>) {
     let mut dirty = false;
     let mut scans = Vec::new();
@@ -269,45 +385,78 @@ fn scan_directories(
             volume_id: directory_volume_id(&dir),
             exists: dir.is_dir(),
             files: Vec::new(),
+            shared_sessions: HashSet::new(),
             unread: 0,
         };
         let mut live: HashSet<PathBuf> = HashSet::new();
-        let mut all_records: Vec<(Vec<UsageRecord>, Vec<i64>)> = Vec::new();
+        let mut live_entries: Vec<(PathBuf, bool, Option<FileRollups>)> = Vec::new();
         if scan.exists {
             let listing = list_files_for_provider(&dir, provider, window_start_ms as f64);
             scan.unread += listing.failed_paths;
             for file in listing.files {
                 live.insert(file.path.clone());
-                let cached = cache
+                let cache_hit = cache
                     .get(&file.path)
-                    .filter(|cached| cached.provider == provider);
-                if let Some(cached) = cached
-                    && cached.size == file.size
-                    && cached.mtime_ms == file.mtime_ms
-                {
-                    all_records.push((cached.records.clone(), cached.malformed.clone()));
+                    .filter(|cached| {
+                        cached.provider == provider
+                            && cached.size == file.size
+                            && cached.mtime_ms == file.mtime_ms
+                    })
+                    .is_some();
+                if cache_hit {
+                    let filtered = cache.get(&file.path).and_then(|cached| {
+                        filter_rollups_for_window(
+                            Some(file.path.clone()),
+                            &cached.rollups,
+                            &cached.malformed_slots,
+                            hourly_window,
+                            days,
+                            since_day,
+                            until_day,
+                        )
+                    });
+                    live_entries.push((file.path, true, filtered));
                     continue;
                 }
                 match read_transcript(&file.path, provider) {
                     Some((records, malformed)) => {
-                        all_records.push((records.clone(), malformed.clone()));
-                        cache.insert(
-                            file.path,
-                            CachedFile {
-                                provider,
-                                size: file.size,
-                                mtime_ms: file.mtime_ms,
-                                records,
-                                malformed,
-                            },
+                        let cached_entry = CachedFile::from_raw_records(
+                            provider,
+                            file.size,
+                            file.mtime_ms,
+                            records,
+                            malformed,
                         );
+                        let filtered = filter_rollups_for_window(
+                            Some(file.path.clone()),
+                            &cached_entry.rollups,
+                            &cached_entry.malformed_slots,
+                            hourly_window,
+                            days,
+                            since_day,
+                            until_day,
+                        );
+                        cache.insert(file.path.clone(), cached_entry);
                         dirty = true;
+                        live_entries.push((file.path, true, filtered));
                     }
                     None => {
                         scan.unread += 1;
-                        if let Some(cached) = cached {
-                            all_records.push((cached.records.clone(), cached.malformed.clone()));
-                        }
+                        let filtered = cache
+                            .get(&file.path)
+                            .filter(|cached| cached.provider == provider)
+                            .and_then(|cached| {
+                                filter_rollups_for_window(
+                                    None,
+                                    &cached.rollups,
+                                    &cached.malformed_slots,
+                                    hourly_window,
+                                    days,
+                                    since_day,
+                                    until_day,
+                                )
+                            });
+                        live_entries.push((file.path, false, filtered));
                     }
                 }
             }
@@ -321,30 +470,105 @@ fn scan_directories(
                     if let Some(cached) = cached
                         && cached.size == size
                         && cached.mtime_ms == mtime_ms
+                        && cached.opencode_cursor.is_some()
+                        && !cached.opencode_has_pending
                     {
-                        all_records.push((cached.records.clone(), cached.malformed.clone()));
+                        if let Some(filtered) = filter_rollups_for_window(
+                            None,
+                            &cached.rollups,
+                            &cached.malformed_slots,
+                            hourly_window,
+                            days,
+                            since_day,
+                            until_day,
+                        ) {
+                            if filtered.straddles_hourly_boundary {
+                                pending_opencode_db = Some(PendingOpenCodeDb {
+                                    scan_index: scans.len(),
+                                    db_path,
+                                    size,
+                                    mtime_ms,
+                                    cache_hit: true,
+                                });
+                            } else {
+                                scan.files.push(filtered);
+                            }
+                        }
                     } else {
                         pending_opencode_db = Some(PendingOpenCodeDb {
                             scan_index: scans.len(),
                             db_path,
                             size,
                             mtime_ms,
+                            cache_hit: false,
                         });
                     }
                 }
             }
         }
-        for (path, cached) in cache.iter() {
-            if cached.provider == provider
-                && cached.mtime_ms >= retained_since_ms as f64
-                && !live.contains(path)
-                && path.starts_with(&dir)
+        // Include retained cache entries from deleted transcripts in deterministic path order.
+        let mut retained_paths: Vec<PathBuf> = cache
+            .iter()
+            .filter(|(path, cached)| {
+                cached.provider == provider
+                    && cached.mtime_ms >= retained_since_ms as f64
+                    && !live.contains(*path)
+                    && path.starts_with(&dir)
+            })
+            .map(|(path, _)| path.clone())
+            .collect();
+        retained_paths.sort();
+
+        if matches!(
+            provider,
+            UsageProviderKind::Claude | UsageProviderKind::Codex
+        ) {
+            let mut all_dir_paths: Vec<PathBuf> =
+                live_entries.iter().map(|(path, _, _)| path.clone()).collect();
+            all_dir_paths.extend(retained_paths.iter().cloned());
+            scan.shared_sessions = shared_sessions_for_directory(provider, cache, &all_dir_paths);
+        }
+
+        for (path, is_readable_live, filtered) in live_entries {
+            if let Some(file_rollups) = filtered {
+                scan.files.push(file_rollups);
+            } else if is_readable_live
+                && !scan.shared_sessions.is_empty()
+                && cache
+                    .get(&path)
+                    .filter(|cached| cached.provider == provider)
+                    .is_some_and(|cached| {
+                        cached.rollups.iter().any(|rollup| {
+                            rollup
+                                .session_ids
+                                .iter()
+                                .any(|sid| scan.shared_sessions.contains(sid))
+                        })
+                    })
             {
-                all_records.push((cached.records.clone(), cached.malformed.clone()));
+                scan.files.push(FileRollups {
+                    live_path: Some(path),
+                    rollups: Vec::new(),
+                    malformed: 0,
+                    exact_records: None,
+                    straddles_hourly_boundary: false,
+                    force_raw_dedup: true,
+                });
             }
         }
-        for (records, malformed) in all_records {
-            if let Some(filtered) = filter_for_window(records, malformed, in_window) {
+
+        for path in retained_paths {
+            if let Some(cached) = cache.get(&path)
+                && let Some(filtered) = filter_rollups_for_window(
+                    None,
+                    &cached.rollups,
+                    &cached.malformed_slots,
+                    hourly_window,
+                    days,
+                    since_day,
+                    until_day,
+                )
+            {
                 scan.files.push(filtered);
             }
         }
@@ -619,24 +843,24 @@ impl UsageService {
         let since_day = params.since_day.clone();
         let until_day = params.until_day.clone();
         let scanned = tokio::task::spawn_blocking(move || {
+            let mut migrated = false;
             if is_first_scan {
-                cache = load_scan_cache(&data_dir);
+                let (loaded, was_migrated) = load_scan_cache(&data_dir);
+                cache = loaded;
+                migrated = was_migrated;
             }
             let mut days = DayFormatter::new(&time_zone);
-            let mut in_window = |timestamp_ms: i64| match hourly_window {
-                Some((since_ms, until_ms)) => timestamp_ms >= since_ms && timestamp_ms < until_ms,
-                None => {
-                    let day = days.day(timestamp_ms);
-                    day >= since_day && day <= until_day
-                }
-            };
-            let (scans, dirty, pending_opencode_db) = scan_directories(
+            let (scans, mut dirty, pending_opencode_db) = scan_directories(
                 &mut cache,
                 &provider_dirs,
                 window_start_ms,
                 retained_since_ms,
-                &mut in_window,
+                hourly_window,
+                &mut days,
+                &since_day,
+                &until_day,
             );
+            dirty |= migrated;
             (cache, scans, dirty, pending_opencode_db)
         })
         .await;
@@ -649,60 +873,163 @@ impl UsageService {
             }
         };
         if let Some(pending) = pending_opencode_db {
-            match opencode::read_database(&pending.db_path).await {
-                Ok((records, malformed)) => {
-                    cache.insert(
-                        pending.db_path,
-                        CachedFile {
-                            provider: UsageProviderKind::OpenCode,
-                            size: pending.size,
-                            mtime_ms: pending.mtime_ms,
-                            records: records.clone(),
-                            malformed: malformed.clone(),
-                        },
+            let mut days = DayFormatter::new(&params.time_zone);
+            let mut resolved_filtered: Option<FileRollups> = None;
+            if pending.cache_hit {
+                if let Some(cached) = cache
+                    .get(&pending.db_path)
+                    .filter(|cached| cached.provider == UsageProviderKind::OpenCode)
+                {
+                    resolved_filtered = filter_rollups_for_window(
+                        None,
+                        &cached.rollups,
+                        &cached.malformed_slots,
+                        hourly_window,
+                        &mut days,
+                        &params.since_day,
+                        &params.until_day,
                     );
-                    dirty = true;
-                    let mut days = DayFormatter::new(&params.time_zone);
-                    let mut in_window = |timestamp_ms: i64| match hourly_window {
-                        Some((since_ms, until_ms)) => {
-                            timestamp_ms >= since_ms && timestamp_ms < until_ms
-                        }
-                        None => {
-                            let day = days.day(timestamp_ms);
-                            day >= params.since_day && day <= params.until_day
-                        }
-                    };
-                    if let Some(filtered) = filter_for_window(records, malformed, &mut in_window)
-                        && let Some(scan) = scans.get_mut(pending.scan_index)
-                    {
-                        scan.files.push(filtered);
-                    }
                 }
-                Err(error) => {
-                    warn!(%error, "could not read OpenCode SQLite database; skipping");
-                    if let Some(scan) = scans.get_mut(pending.scan_index) {
-                        scan.unread += 1;
-                        if let Some(cached) = cache
+            } else {
+                let existing_cursor = cache
+                    .get(&pending.db_path)
+                    .filter(|cached| cached.provider == UsageProviderKind::OpenCode)
+                    .and_then(|cached| cached.opencode_cursor.clone());
+                match opencode::read_database_incremental(
+                    &pending.db_path,
+                    existing_cursor.as_ref(),
+                    now,
+                )
+                .await
+                {
+                    Ok(delta) => {
+                        let opencode_has_pending = !delta.pending_rollups.is_empty()
+                            || !delta.pending_malformed.is_empty();
+                        let (merged_rollups, merged_malformed) = if delta.reset_cache {
+                            (delta.finalized_rollups, delta.finalized_malformed)
+                        } else if let Some(existing) = cache
                             .get(&pending.db_path)
                             .filter(|cached| cached.provider == UsageProviderKind::OpenCode)
                         {
-                            let mut days = DayFormatter::new(&params.time_zone);
-                            let mut in_window = |timestamp_ms: i64| match hourly_window {
-                                Some((since_ms, until_ms)) => {
-                                    timestamp_ms >= since_ms && timestamp_ms < until_ms
-                                }
-                                None => {
-                                    let day = days.day(timestamp_ms);
-                                    day >= params.since_day && day <= params.until_day
-                                }
-                            };
-                            if let Some(filtered) = filter_for_window(
-                                cached.records.clone(),
-                                cached.malformed.clone(),
-                                &mut in_window,
-                            ) {
+                            let mut builder = RollupBuilder::default();
+                            for rollup in &existing.rollups {
+                                builder.add_rollup(rollup.clone());
+                            }
+                            for rollup in delta.finalized_rollups {
+                                builder.add_rollup(rollup);
+                            }
+                            let malformed_slots = merge_malformed_slots(
+                                &existing.malformed_slots,
+                                &delta.finalized_malformed,
+                            );
+                            (builder.finish(), malformed_slots)
+                        } else {
+                            (delta.finalized_rollups, delta.finalized_malformed)
+                        };
+
+                        // Combine persisted finalized rollups with any in-flight rows for this query.
+                        let query_rollups = if delta.pending_rollups.is_empty() {
+                            merged_rollups.clone()
+                        } else {
+                            let mut builder = RollupBuilder::default();
+                            for rollup in &merged_rollups {
+                                builder.add_rollup(rollup.clone());
+                            }
+                            for rollup in delta.pending_rollups {
+                                builder.add_rollup(rollup);
+                            }
+                            builder.finish()
+                        };
+                        let query_malformed = if delta.pending_malformed.is_empty() {
+                            merged_malformed.clone()
+                        } else {
+                            merge_malformed_slots(&merged_malformed, &delta.pending_malformed)
+                        };
+
+                        cache.insert(
+                            pending.db_path.clone(),
+                            CachedFile {
+                                provider: UsageProviderKind::OpenCode,
+                                size: pending.size,
+                                mtime_ms: pending.mtime_ms,
+                                rollups: merged_rollups,
+                                malformed_slots: merged_malformed,
+                                opencode_cursor: Some(delta.cursor),
+                                opencode_has_pending,
+                            },
+                        );
+                        dirty = true;
+                        resolved_filtered = filter_rollups_for_window(
+                            None,
+                            &query_rollups,
+                            &query_malformed,
+                            hourly_window,
+                            &mut days,
+                            &params.since_day,
+                            &params.until_day,
+                        );
+                    }
+                    Err(error) => {
+                        warn!(%error, "could not read OpenCode SQLite database; skipping");
+                        if let Some(scan) = scans.get_mut(pending.scan_index) {
+                            scan.unread += 1;
+                            if let Some(cached) = cache
+                                .get(&pending.db_path)
+                                .filter(|cached| cached.provider == UsageProviderKind::OpenCode)
+                                && let Some(filtered) = filter_rollups_for_window(
+                                    None,
+                                    &cached.rollups,
+                                    &cached.malformed_slots,
+                                    hourly_window,
+                                    &mut days,
+                                    &params.since_day,
+                                    &params.until_day,
+                                )
+                            {
                                 scan.files.push(filtered);
                             }
+                        }
+                    }
+                }
+            }
+
+            if let Some(filtered) = resolved_filtered {
+                let exact_result = if filtered.straddles_hourly_boundary
+                    && let Some((since_ms, until_ms)) = hourly_window
+                {
+                    Some(
+                        opencode::read_database_records_in_window(
+                            &pending.db_path,
+                            since_ms,
+                            until_ms,
+                        )
+                        .await,
+                    )
+                } else {
+                    None
+                };
+                if let Some(scan) = scans.get_mut(pending.scan_index) {
+                    match exact_result {
+                        Some(Ok((records, malformed))) => {
+                            scan.files.push(FileRollups {
+                                live_path: None,
+                                rollups: Vec::new(),
+                                malformed,
+                                exact_records: Some(records),
+                                straddles_hourly_boundary: false,
+                                force_raw_dedup: false,
+                            });
+                        }
+                        Some(Err(error)) => {
+                            warn!(
+                                %error,
+                                "could not read OpenCode SQLite database for hourly boundary; using rollups"
+                            );
+                            scan.unread += 1;
+                            scan.files.push(filtered);
+                        }
+                        None => {
+                            scan.files.push(filtered);
                         }
                     }
                 }
@@ -713,32 +1040,48 @@ impl UsageService {
             cache.retain(|_, cached| cached.mtime_ms >= retention_cutoff_ms as f64);
             dirty |= cache.len() != before;
         }
+        // Move `cache` into `spawn_blocking` and get it back to avoid cloning the whole HashMap
+        // on every dirty cache flush.
         if dirty {
             let data_dir = self.data_dir.clone();
-            let cache_snapshot = cache.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                save_scan_cache(&data_dir, &cache_snapshot);
+            match tokio::task::spawn_blocking(move || {
+                save_scan_cache(&data_dir, &cache);
+                cache
             })
-            .await;
+            .await
+            {
+                Ok(returned_cache) => *files_guard = Some(returned_cache),
+                Err(error) => {
+                    warn!(%error, "usage scan cache flush task stopped unexpectedly");
+                }
+            }
+        } else {
+            *files_guard = Some(cache);
         }
-        *files_guard = Some(cache);
         drop(files_guard);
 
         // A model the saved prices lack may be new; look once for a newer price list.
         let unlisted: Vec<String> = {
             let state = self.rates.lock().await;
             let mut models: HashSet<&str> = HashSet::new();
-            for record in scans
-                .iter()
-                .flat_map(|scan| scan.files.iter())
-                .flat_map(|file| file.records.iter())
-            {
-                let model = match params.model_aliases.get(&record.model) {
-                    Some(alias) => alias.as_str(),
-                    None => record.model.as_str(),
-                };
-                if !params.price_overrides.contains_key(model.trim()) {
-                    models.insert(model);
+            for file in scans.iter().flat_map(|scan| scan.files.iter()) {
+                for rollup in &file.rollups {
+                    let model = canonical_model_name(&rollup.model, |name| {
+                        params.model_aliases.get(name).map(String::as_str)
+                    });
+                    if !params.price_overrides.contains_key(model.trim()) {
+                        models.insert(model);
+                    }
+                }
+                if let Some(exact_records) = file.exact_records.as_ref() {
+                    for record in exact_records {
+                        let model = canonical_model_name(&record.model, |name| {
+                            params.model_aliases.get(name).map(String::as_str)
+                        });
+                        if !params.price_overrides.contains_key(model.trim()) {
+                            models.insert(model);
+                        }
+                    }
                 }
             }
             models
@@ -774,36 +1117,189 @@ impl UsageService {
                 model_aliases: &aliases,
                 model_filter: params.model_filter.as_ref(),
             });
-            let shared_sessions = sessions_shared_across_files(&scans);
             let mut sources = Vec::with_capacity(scans.len());
             for scan in &scans {
+                let is_claude_or_codex = matches!(
+                    scan.provider,
+                    UsageProviderKind::Claude | UsageProviderKind::Codex
+                );
+                let mut live_covered_slots: HashSet<(String, i64, String)> = HashSet::new();
                 let mut scanned_files = 0u64;
                 let mut skipped_files = 0u64;
                 let mut malformed_records = 0u64;
-                let mut sessions: HashSet<&str> = HashSet::new();
-                for file in &scan.files {
-                    malformed_records += file.malformed;
-                    if file.records.is_empty() {
+                let mut sessions: HashSet<String> = HashSet::new();
+                let ordered_files = scan
+                    .files
+                    .iter()
+                    .filter(|file| file.live_path.is_some() || file.exact_records.is_some())
+                    .chain(
+                        scan.files
+                            .iter()
+                            .filter(|file| file.live_path.is_none() && file.exact_records.is_none()),
+                    );
+                for file in ordered_files {
+                    if let Some(exact_records) = file.exact_records.as_ref() {
+                        malformed_records += file.malformed;
+                        let mut any_counted = false;
+                        for record in exact_records {
+                            if aggregator.add(record, &scan.dir) {
+                                any_counted = true;
+                                if !record.session_id.is_empty() {
+                                    sessions.insert(record.session_id.clone());
+                                }
+                            }
+                        }
+                        if any_counted || !exact_records.is_empty() {
+                            scanned_files += 1;
+                        } else if file.malformed > 0 {
+                            skipped_files += 1;
+                        }
+                        continue;
+                    }
+
+                    if file.rollups.is_empty()
+                        && !file.force_raw_dedup
+                        && !(file.straddles_hourly_boundary && file.live_path.is_some())
+                    {
+                        malformed_records += file.malformed;
                         skipped_files += 1;
                         continue;
                     }
-                    scanned_files += 1;
-                    let mut occurrences: HashMap<String, u64> = HashMap::new();
-                    for record in &file.records {
-                        let counted = if scan.provider == UsageProviderKind::Codex
-                            && shared_sessions.contains(&record.session_id)
+
+                    // Re-read raw lines on the fly ONLY when two Claude/Codex files share a
+                    // session ID (forks/resumes) or when a rollup straddles an unaligned hourly
+                    // boundary so deduplication and window bounds stay exact without retaining raw
+                    // records in memory.
+                    let shares_session = !scan.shared_sessions.is_empty()
+                        && (file.force_raw_dedup
+                            || file.rollups.iter().any(|rollup| {
+                                rollup
+                                    .session_ids
+                                    .iter()
+                                    .any(|sid| scan.shared_sessions.contains(sid))
+                            }));
+                    let needs_raw_read =
+                        file.force_raw_dedup || file.straddles_hourly_boundary || shares_session;
+
+                    if needs_raw_read
+                        && let Some(live_path) = file.live_path.as_ref()
+                        && let Some((raw_records, raw_malformed)) =
+                            read_transcript(live_path, scan.provider)
+                    {
+                        let exact_malformed = if file.straddles_hourly_boundary
+                            && let Some((since_ms, until_ms)) = hourly_window
                         {
-                            let key = shared_event_key(record);
-                            let occurrence = occurrences.entry(key.clone()).or_insert(0);
-                            *occurrence += 1;
-                            let mut keyed = record.clone();
-                            keyed.dedupe_key = Some(format!("{key}:{occurrence}"));
-                            aggregator.add(&keyed, &scan.dir)
+                            raw_malformed
+                                .iter()
+                                .filter(|&&ts| ts >= since_ms && ts < until_ms)
+                                .count() as u64
                         } else {
-                            aggregator.add(record, &scan.dir)
+                            file.malformed
                         };
-                        if counted && !record.session_id.is_empty() {
-                            sessions.insert(record.session_id.as_str());
+                        malformed_records += exact_malformed;
+
+                        let mut occurrences: HashMap<String, u64> = HashMap::new();
+                        let mut any_counted = false;
+                        let mut any_in_exact_window = false;
+                        for record in &raw_records {
+                            if let Some((since_ms, until_ms)) = hourly_window
+                                && record.timestamp_ms >= since_ms
+                                && record.timestamp_ms < until_ms
+                            {
+                                any_in_exact_window = true;
+                            }
+                            if is_claude_or_codex
+                                && !record.session_id.is_empty()
+                                && scan.shared_sessions.contains(&record.session_id)
+                            {
+                                let canonical = canonical_model_name(&record.model, |name| {
+                                    aliases.get(name).map(String::as_str)
+                                })
+                                .to_string();
+                                live_covered_slots.insert((
+                                    record.session_id.clone(),
+                                    quarter_hour_slot(record.timestamp_ms),
+                                    canonical,
+                                ));
+                            }
+                            let counted = if scan.provider == UsageProviderKind::Codex
+                                && scan.shared_sessions.contains(&record.session_id)
+                            {
+                                let key = shared_event_key(record);
+                                let occurrence = occurrences.entry(key.clone()).or_insert(0);
+                                *occurrence += 1;
+                                let mut keyed = record.clone();
+                                keyed.dedupe_key = Some(format!("{key}:{occurrence}"));
+                                aggregator.add(&keyed, &scan.dir)
+                            } else {
+                                aggregator.add(record, &scan.dir)
+                            };
+                            if counted {
+                                any_counted = true;
+                                if !record.session_id.is_empty() {
+                                    sessions.insert(record.session_id.clone());
+                                }
+                            }
+                        }
+                        if any_counted
+                            || (!file.force_raw_dedup
+                                && !file.rollups.is_empty()
+                                && (!file.straddles_hourly_boundary || any_in_exact_window))
+                        {
+                            scanned_files += 1;
+                        } else if file.rollups.is_empty()
+                            && !file.force_raw_dedup
+                            && exact_malformed > 0
+                        {
+                            skipped_files += 1;
+                        }
+                        continue;
+                    }
+
+                    malformed_records += file.malformed;
+                    if file.rollups.is_empty() {
+                        if !file.force_raw_dedup {
+                            skipped_files += 1;
+                        }
+                        continue;
+                    }
+                    scanned_files += 1;
+                    let is_deleted_retained = file.live_path.is_none();
+                    for rollup in &file.rollups {
+                        let canonical = canonical_model_name(&rollup.model, |name| {
+                            aliases.get(name).map(String::as_str)
+                        });
+                        if is_deleted_retained
+                            && is_claude_or_codex
+                            && !rollup.session_ids.is_empty()
+                            && rollup.session_ids.iter().all(|sid| {
+                                scan.shared_sessions.contains(sid)
+                                    && live_covered_slots.contains(&(
+                                        sid.clone(),
+                                        rollup.quarter_hour_slot,
+                                        canonical.to_string(),
+                                    ))
+                            })
+                        {
+                            continue;
+                        }
+                        if file.live_path.is_some() && is_claude_or_codex {
+                            for sid in &rollup.session_ids {
+                                if scan.shared_sessions.contains(sid) {
+                                    live_covered_slots.insert((
+                                        sid.clone(),
+                                        rollup.quarter_hour_slot,
+                                        canonical.to_string(),
+                                    ));
+                                }
+                            }
+                        }
+                        if aggregator.add_rollup(rollup, &scan.dir) {
+                            for session_id in &rollup.session_ids {
+                                if !session_id.is_empty() {
+                                    sessions.insert(session_id.clone());
+                                }
+                            }
                         }
                     }
                 }
@@ -885,8 +1381,9 @@ pub fn codex_sessions_dir(env: &BTreeMap<String, String>) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::{RATES_CACHE_FILE_NAME, UsageDirectories, UsageService, now_ms};
+    use crate::aggregate::DayFormatter;
     use kingscode_protocol::{
-        UsageCostSource, UsageProviderKind, UsageSourceStatus, UsageSummaryParams,
+        UsageCostSource, UsageProviderKind, UsageResolution, UsageSourceStatus, UsageSummaryParams,
     };
     use serde_json::json;
     use sqlx::ConnectOptions;
@@ -1216,5 +1713,664 @@ mod tests {
             Some(UsageSourceStatus::Failed)
         );
         let _ = sqlx::query("ROLLBACK").execute(&mut writer).await;
+    }
+
+    #[tokio::test]
+    async fn migrates_v1_scan_cache_to_v2_rollups_and_incrementally_updates_opencode() {
+        let root = match tempdir() {
+            Ok(dir) => dir,
+            Err(error) => panic!("tempdir failed: {error}"),
+        };
+        let data_dir = root.path().join("data");
+        let subq_dir = root.path().join("subq-usage");
+        let opencode_dir = root.path().join("opencode");
+        for dir in [&data_dir, &subq_dir, &opencode_dir] {
+            if let Err(error) = fs::create_dir_all(dir) {
+                panic!("create_dir_all failed: {error}");
+            }
+        }
+        write_cached_rates(&data_dir);
+
+        // Seed a legacy v1 cache entry for a deleted SubQ transcript so migration must preserve it.
+        let canonical_subq = match fs::canonicalize(&subq_dir) {
+            Ok(path) => path,
+            Err(_) => subq_dir.clone(),
+        };
+        let deleted_path = canonical_subq.join("deleted-session.jsonl");
+        let legacy_cache = json!({
+            "version": 1,
+            "files": {
+                deleted_path.to_string_lossy().to_string(): {
+                    "provider": "subq",
+                    "size": 123,
+                    "mtimeMs": 1_795_867_200_000.0,
+                    "records": [
+                        {
+                            "p": "subq",
+                            "t": 1_795_867_200_000_i64,
+                            "m": "subq-savant-latest",
+                            "s": "deleted-session",
+                            "u": {
+                                "uncachedInputTokens": 400,
+                                "cachedInputTokens": 100,
+                                "cacheCreationTokens": 0,
+                                "outputTokens": 50,
+                                "reasoningTokens": 0
+                            },
+                            "c": 0.002,
+                            "k": "subq:deleted-session:r1"
+                        },
+                        {
+                            "p": "subq",
+                            "t": 1_795_867_200_000_i64,
+                            "m": "subq-savant-latest",
+                            "s": "deleted-session",
+                            "u": {
+                                "uncachedInputTokens": 400,
+                                "cachedInputTokens": 100,
+                                "cacheCreationTokens": 0,
+                                "outputTokens": 80,
+                                "reasoningTokens": 0
+                            },
+                            "c": 0.002,
+                            "k": "subq:deleted-session:r1"
+                        }
+                    ],
+                    "malformed": []
+                }
+            }
+        });
+        if let Err(error) = fs::write(
+            data_dir.join(crate::scan::SCAN_CACHE_FILE_NAME),
+            legacy_cache.to_string(),
+        ) {
+            panic!("write v1 cache failed: {error}");
+        }
+
+        // Seed OpenCode DB with 1 completed message.
+        let db_path = opencode_dir.join("opencode.db");
+        let options = SqliteConnectOptions::new()
+            .filename(&db_path)
+            .create_if_missing(true);
+        let mut conn = match options.connect().await {
+            Ok(conn) => conn,
+            Err(error) => panic!("sqlite create failed: {error}"),
+        };
+        if let Err(error) = sqlx::query(
+            "CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, type TEXT NOT NULL, seq INTEGER NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL)",
+        )
+        .execute(&mut conn)
+        .await
+        {
+            panic!("create table failed: {error}");
+        }
+        let msg1 = r#"{"model":{"id":"gemini-2.5-pro"},"cost":0,"tokens":{"input":1000,"output":100,"reasoning":0,"cache":{"read":0,"write":0}},"time":{"created":1795867200000,"completed":1795867205000}}"#;
+        if let Err(error) = sqlx::query(
+            "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES ('m1', 'ses_oc', 'assistant', 1, 1795867200000, 1795867205000, ?)",
+        )
+        .bind(msg1)
+        .execute(&mut conn)
+        .await
+        {
+            panic!("insert m1 failed: {error}");
+        }
+
+        let service = UsageService::new(data_dir.clone());
+        let make_params = || UsageSummaryParams {
+            since_day: "2026-11-28".to_string(),
+            until_day: "2026-11-28".to_string(),
+            time_zone: "UTC".to_string(),
+            resolution: None,
+            since_time: None,
+            until_time: None,
+            model_filter: None,
+            price_overrides: BTreeMap::new(),
+            model_aliases: BTreeMap::new(),
+            retention_days: None,
+        };
+        let make_dirs = || UsageDirectories {
+            claude_projects: root.path().join("missing_claude"),
+            codex_sessions: root.path().join("missing_codex"),
+            opencode_data: opencode_dir.clone(),
+            antigravity_brain: root.path().join("missing_agy"),
+            subq_usage: Some(subq_dir.clone()),
+        };
+
+        let first = match service.summary(make_params(), make_dirs()).await {
+            Ok(summary) => summary,
+            Err(error) => panic!("first summary failed: {error}"),
+        };
+        let subq_bucket = first
+            .buckets
+            .iter()
+            .find(|b| b.provider == UsageProviderKind::Subq);
+        let Some(subq_bucket) = subq_bucket else {
+            panic!("expected migrated v1 SubQ bucket");
+        };
+        // Duplicate r1 copies merged to max output (80) during v1->v2 migration.
+        assert_eq!(subq_bucket.records, 1);
+        assert_eq!(subq_bucket.totals.output_tokens, 80);
+
+        // Verify cache on disk was upgraded to v2.
+        let saved_raw = match fs::read_to_string(data_dir.join(crate::scan::SCAN_CACHE_FILE_NAME)) {
+            Ok(raw) => raw,
+            Err(error) => panic!("read upgraded cache failed: {error}"),
+        };
+        let saved_json: serde_json::Value = match serde_json::from_str(&saved_raw) {
+            Ok(val) => val,
+            Err(error) => panic!("parse upgraded cache failed: {error}"),
+        };
+        assert_eq!(saved_json.get("version").and_then(|v| v.as_u64()), Some(2));
+
+        // Append a second OpenCode message and re-run summary; incremental cursor must accumulate
+        // both m1 and m2 without double-counting m1.
+        let msg2 = r#"{"model":{"id":"gemini-2.5-pro"},"cost":0,"tokens":{"input":2000,"output":250,"reasoning":0,"cache":{"read":0,"write":0}},"time":{"created":1795867260000,"completed":1795867265000}}"#;
+        if let Err(error) = sqlx::query(
+            "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES ('m2', 'ses_oc', 'assistant', 2, 1795867260000, 1795867265000, ?)",
+        )
+        .bind(msg2)
+        .execute(&mut conn)
+        .await
+        {
+            panic!("insert m2 failed: {error}");
+        }
+        drop(conn);
+
+        let second = match service.summary(make_params(), make_dirs()).await {
+            Ok(summary) => summary,
+            Err(error) => panic!("second summary failed: {error}"),
+        };
+        let oc_bucket = second
+            .buckets
+            .iter()
+            .find(|b| b.provider == UsageProviderKind::OpenCode);
+        let Some(oc_bucket) = oc_bucket else {
+            panic!("expected OpenCode bucket");
+        };
+        assert_eq!(oc_bucket.records, 2);
+        assert_eq!(oc_bucket.totals.uncached_input_tokens, 3000);
+        assert_eq!(oc_bucket.totals.output_tokens, 350);
+    }
+
+    #[tokio::test]
+    async fn unaligned_hourly_window_filters_exact_boundaries_for_jsonl_and_opencode_db() {
+        let root = match tempdir() {
+            Ok(dir) => dir,
+            Err(error) => panic!("tempdir failed: {error}"),
+        };
+        let data_dir = root.path().join("data");
+        let claude_dir = root.path().join("claude");
+        let opencode_dir = root.path().join("opencode");
+        for dir in [&data_dir, &claude_dir, &opencode_dir] {
+            if let Err(error) = fs::create_dir_all(dir) {
+                panic!("create_dir_all failed: {error}");
+            }
+        }
+        write_cached_rates(&data_dir);
+
+        // Claude JSONL: 10:02 (out), 10:10 (in), 11:10 (out).
+        let claude_lines = [
+            r#"{"type":"assistant","timestamp":"2026-11-28T10:02:00Z","requestId":"r1","sessionId":"s_cl","message":{"id":"m1","model":"claude-opus-4-5","usage":{"input_tokens":11,"output_tokens":1}}}"#,
+            r#"{"type":"assistant","timestamp":"2026-11-28T10:10:00Z","requestId":"r2","sessionId":"s_cl","message":{"id":"m2","model":"claude-opus-4-5","usage":{"input_tokens":100,"output_tokens":20}}}"#,
+            r#"{"type":"assistant","timestamp":"2026-11-28T11:10:00Z","requestId":"r3","sessionId":"s_cl","message":{"id":"m3","model":"claude-opus-4-5","usage":{"input_tokens":22,"output_tokens":2}}}"#,
+        ];
+        if let Err(error) = fs::write(
+            claude_dir.join("session.jsonl"),
+            format!("{}\n", claude_lines.join("\n")),
+        ) {
+            panic!("write claude jsonl failed: {error}");
+        }
+
+        // OpenCode SQLite: 10:02 (out), 10:10 (in), 11:10 (out).
+        let db_path = opencode_dir.join("opencode.db");
+        let options = SqliteConnectOptions::new()
+            .filename(&db_path)
+            .create_if_missing(true);
+        let mut conn = match options.connect().await {
+            Ok(conn) => conn,
+            Err(error) => panic!("sqlite create failed: {error}"),
+        };
+        if let Err(error) = sqlx::query(
+            "CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, type TEXT NOT NULL, seq INTEGER NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL)",
+        )
+        .execute(&mut conn)
+        .await
+        {
+            panic!("create table failed: {error}");
+        }
+        let oc_before = r#"{"model":{"id":"gemini-2.5-pro"},"cost":0,"tokens":{"input":33,"output":3,"reasoning":0,"cache":{"read":0,"write":0}},"time":{"created":1795860120000,"completed":1795860120000}}"#;
+        let oc_inside = r#"{"model":{"id":"gemini-2.5-pro"},"cost":0,"tokens":{"input":300,"output":40,"reasoning":0,"cache":{"read":0,"write":0}},"time":{"created":1795860600000,"completed":1795860600000}}"#;
+        let oc_after = r#"{"model":{"id":"gemini-2.5-pro"},"cost":0,"tokens":{"input":44,"output":4,"reasoning":0,"cache":{"read":0,"write":0}},"time":{"created":1795864200000,"completed":1795864200000}}"#;
+        for (id, seq, tc, data) in [
+            ("oc1", 1, 1_795_860_120_000_i64, oc_before),
+            ("oc2", 2, 1_795_860_600_000_i64, oc_inside),
+            ("oc3", 3, 1_795_864_200_000_i64, oc_after),
+        ] {
+            if let Err(error) = sqlx::query(
+                "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES (?, 'ses_oc', 'assistant', ?, ?, ?, ?)",
+            )
+            .bind(id)
+            .bind(seq)
+            .bind(tc)
+            .bind(tc)
+            .bind(data)
+            .execute(&mut conn)
+            .await
+            {
+                panic!("insert failed: {error}");
+            }
+        }
+        drop(conn);
+
+        let service = UsageService::new(data_dir);
+        let make_params = || UsageSummaryParams {
+            since_day: "2026-11-28".to_string(),
+            until_day: "2026-11-28".to_string(),
+            time_zone: "UTC".to_string(),
+            resolution: Some(UsageResolution::Hour),
+            since_time: Some("2026-11-28T10:05:00Z".to_string()),
+            until_time: Some("2026-11-28T11:05:00Z".to_string()),
+            model_filter: None,
+            price_overrides: BTreeMap::new(),
+            model_aliases: BTreeMap::new(),
+            retention_days: None,
+        };
+        let make_dirs = || UsageDirectories {
+            claude_projects: claude_dir.clone(),
+            codex_sessions: root.path().join("missing_codex"),
+            opencode_data: opencode_dir.clone(),
+            antigravity_brain: root.path().join("missing_agy"),
+            subq_usage: Some(root.path().join("missing_subq")),
+        };
+
+        // Run twice: first cold (populates cache), second warm (hits cache with straddling slots).
+        for run in 0..2 {
+            let summary = match service.summary(make_params(), make_dirs()).await {
+                Ok(summary) => summary,
+                Err(error) => panic!("summary run {run} failed: {error}"),
+            };
+            assert_eq!(summary.buckets.len(), 2);
+
+            let claude_bucket = summary
+                .buckets
+                .iter()
+                .find(|b| b.provider == UsageProviderKind::Claude);
+            let Some(claude_bucket) = claude_bucket else {
+                panic!("expected Claude bucket on run {run}");
+            };
+            assert_eq!(claude_bucket.records, 1);
+            assert_eq!(claude_bucket.totals.uncached_input_tokens, 100);
+            assert_eq!(claude_bucket.totals.output_tokens, 20);
+
+            let oc_bucket = summary
+                .buckets
+                .iter()
+                .find(|b| b.provider == UsageProviderKind::OpenCode);
+            let Some(oc_bucket) = oc_bucket else {
+                panic!("expected OpenCode bucket on run {run}");
+            };
+            assert_eq!(oc_bucket.records, 1);
+            assert_eq!(oc_bucket.totals.uncached_input_tokens, 300);
+            assert_eq!(oc_bucket.totals.output_tokens, 40);
+        }
+    }
+
+    #[tokio::test]
+    async fn opencode_pending_message_survives_unchanged_fingerprint_until_finalized() {
+        let root = match tempdir() {
+            Ok(dir) => dir,
+            Err(error) => panic!("tempdir failed: {error}"),
+        };
+        let data_dir = root.path().join("data");
+        let opencode_dir = root.path().join("opencode");
+        for dir in [&data_dir, &opencode_dir] {
+            if let Err(error) = fs::create_dir_all(dir) {
+                panic!("create_dir_all failed: {error}");
+            }
+        }
+        write_cached_rates(&data_dir);
+
+        let recent_ms = now_ms() - 60_000;
+        let today = DayFormatter::new("UTC").day(recent_ms);
+        let db_path = opencode_dir.join("opencode.db");
+        let options = SqliteConnectOptions::new()
+            .filename(&db_path)
+            .create_if_missing(true);
+        let mut conn = match options.connect().await {
+            Ok(conn) => conn,
+            Err(error) => panic!("sqlite create failed: {error}"),
+        };
+        if let Err(error) = sqlx::query(
+            "CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, type TEXT NOT NULL, seq INTEGER NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL)",
+        )
+        .execute(&mut conn)
+        .await
+        {
+            panic!("create table failed: {error}");
+        }
+        let pending_data = format!(
+            r#"{{"model":{{"id":"gemini-2.5-pro"}},"cost":0,"tokens":{{"input":250,"output":25,"reasoning":0,"cache":{{"read":0,"write":0}}}},"time":{{"created":{recent_ms}}}}}"#
+        );
+        if let Err(error) = sqlx::query(
+            "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES ('m_pending', 'ses_oc', 'assistant', 1, ?, ?, ?)",
+        )
+        .bind(recent_ms)
+        .bind(recent_ms)
+        .bind(&pending_data)
+        .execute(&mut conn)
+        .await
+        {
+            panic!("insert pending failed: {error}");
+        }
+        drop(conn);
+
+        let service = UsageService::new(data_dir.clone());
+        let make_params = || UsageSummaryParams {
+            since_day: today.clone(),
+            until_day: today.clone(),
+            time_zone: "UTC".to_string(),
+            resolution: None,
+            since_time: None,
+            until_time: None,
+            model_filter: None,
+            price_overrides: BTreeMap::new(),
+            model_aliases: BTreeMap::new(),
+            retention_days: None,
+        };
+        let make_dirs = || UsageDirectories {
+            claude_projects: root.path().join("missing_claude"),
+            codex_sessions: root.path().join("missing_codex"),
+            opencode_data: opencode_dir.clone(),
+            antigravity_brain: root.path().join("missing_agy"),
+            subq_usage: Some(root.path().join("missing_subq")),
+        };
+
+        // First scan observes the pending message and records opencodeHasPending in cache.
+        let first = match service.summary(make_params(), make_dirs()).await {
+            Ok(summary) => summary,
+            Err(error) => panic!("first summary failed: {error}"),
+        };
+        let Some(first_bucket) = first
+            .buckets
+            .iter()
+            .find(|b| b.provider == UsageProviderKind::OpenCode)
+        else {
+            panic!("expected OpenCode bucket on first scan");
+        };
+        assert_eq!(first_bucket.records, 1);
+        assert_eq!(first_bucket.totals.uncached_input_tokens, 250);
+
+        let canonical_db = match fs::canonicalize(&db_path) {
+            Ok(path) => path,
+            Err(_) => db_path.clone(),
+        };
+        let cache_raw = match fs::read_to_string(data_dir.join(crate::scan::SCAN_CACHE_FILE_NAME)) {
+            Ok(raw) => raw,
+            Err(error) => panic!("read cache failed: {error}"),
+        };
+        let cache_json: serde_json::Value = match serde_json::from_str(&cache_raw) {
+            Ok(val) => val,
+            Err(error) => panic!("parse cache failed: {error}"),
+        };
+        let db_key = canonical_db.to_string_lossy().into_owned();
+        let has_pending_flag = cache_json
+            .get("files")
+            .and_then(|files| files.get(&db_key))
+            .and_then(|entry| entry.get("opencodeHasPending"))
+            .and_then(|val| val.as_bool());
+        assert_eq!(has_pending_flag, Some(true));
+
+        // Second scan with completely unchanged opencode.db (same size and mtime_ms) MUST still
+        // include the uncompleted message rather than hitting stale cache without pending_rollups.
+        let second = match service.summary(make_params(), make_dirs()).await {
+            Ok(summary) => summary,
+            Err(error) => panic!("second summary failed: {error}"),
+        };
+        let Some(second_bucket) = second
+            .buckets
+            .iter()
+            .find(|b| b.provider == UsageProviderKind::OpenCode)
+        else {
+            panic!("expected OpenCode bucket on second scan");
+        };
+        assert_eq!(second_bucket.records, 1);
+        assert_eq!(second_bucket.totals.uncached_input_tokens, 250);
+
+        // Finalize the message with `completed` and higher tokens.
+        let mut conn = match options.connect().await {
+            Ok(conn) => conn,
+            Err(error) => panic!("sqlite reopen failed: {error}"),
+        };
+        let completed_ms = recent_ms + 5_000;
+        let done_data = format!(
+            r#"{{"model":{{"id":"gemini-2.5-pro"}},"cost":0,"tokens":{{"input":500,"output":60,"reasoning":0,"cache":{{"read":0,"write":0}}}},"time":{{"created":{recent_ms},"completed":{completed_ms}}}}}"#
+        );
+        if let Err(error) = sqlx::query("UPDATE session_message SET data = ? WHERE id = 'm_pending'")
+            .bind(&done_data)
+            .execute(&mut conn)
+            .await
+        {
+            panic!("update finalized failed: {error}");
+        }
+        drop(conn);
+
+        let third = match service.summary(make_params(), make_dirs()).await {
+            Ok(summary) => summary,
+            Err(error) => panic!("third summary failed: {error}"),
+        };
+        let Some(third_bucket) = third
+            .buckets
+            .iter()
+            .find(|b| b.provider == UsageProviderKind::OpenCode)
+        else {
+            panic!("expected OpenCode bucket on third scan");
+        };
+        assert_eq!(third_bucket.records, 1);
+        assert_eq!(third_bucket.totals.uncached_input_tokens, 500);
+
+        let cache_raw_after =
+            match fs::read_to_string(data_dir.join(crate::scan::SCAN_CACHE_FILE_NAME)) {
+                Ok(raw) => raw,
+                Err(error) => panic!("read cache after finalize failed: {error}"),
+            };
+        let cache_json_after: serde_json::Value = match serde_json::from_str(&cache_raw_after) {
+            Ok(val) => val,
+            Err(error) => panic!("parse cache after finalize failed: {error}"),
+        };
+        let has_pending_after = cache_json_after
+            .get("files")
+            .and_then(|files| files.get(&db_key))
+            .and_then(|entry| entry.get("opencodeHasPending"))
+            .and_then(|val| val.as_bool());
+        assert_eq!(has_pending_after, None);
+
+        // Fourth scan hits cache cleanly and still returns the finalized tokens.
+        let fourth = match service.summary(make_params(), make_dirs()).await {
+            Ok(summary) => summary,
+            Err(error) => panic!("fourth summary failed: {error}"),
+        };
+        let Some(fourth_bucket) = fourth
+            .buckets
+            .iter()
+            .find(|b| b.provider == UsageProviderKind::OpenCode)
+        else {
+            panic!("expected OpenCode bucket on fourth scan");
+        };
+        assert_eq!(fourth_bucket.records, 1);
+        assert_eq!(fourth_bucket.totals.uncached_input_tokens, 500);
+    }
+
+    #[tokio::test]
+    async fn cross_file_dedup_suppresses_out_of_window_duplicate_without_inflating_scanned_files() {
+        let root = match tempdir() {
+            Ok(dir) => dir,
+            Err(error) => panic!("tempdir failed: {error}"),
+        };
+        let data_dir = root.path().join("data");
+        let claude_dir = root.path().join("claude");
+        for dir in [&data_dir, &claude_dir] {
+            if let Err(error) = fs::create_dir_all(dir) {
+                panic!("create_dir_all failed: {error}");
+            }
+        }
+        write_cached_rates(&data_dir);
+
+        // File 1 emitted m1:r1 yesterday (before since_day = 2026-11-28).
+        let file1 = r#"{"type":"assistant","timestamp":"2026-11-27T23:55:00Z","requestId":"r1","sessionId":"ses_shared","message":{"id":"m1","model":"claude-opus-4-5","usage":{"input_tokens":100,"output_tokens":10}}}"#;
+        // File 2 (fork/resume) re-logged m1:r1 inside 2026-11-28 and also emitted a new m2:r2.
+        let file2_lines = [
+            r#"{"type":"assistant","timestamp":"2026-11-28T00:05:00Z","requestId":"r1","sessionId":"ses_shared","message":{"id":"m1","model":"claude-opus-4-5","usage":{"input_tokens":100,"output_tokens":10}}}"#,
+            r#"{"type":"assistant","timestamp":"2026-11-28T00:10:00Z","requestId":"r2","sessionId":"ses_shared","message":{"id":"m2","model":"claude-opus-4-5","usage":{"input_tokens":200,"output_tokens":20}}}"#,
+        ];
+        if let Err(error) = fs::write(claude_dir.join("a-yesterday.jsonl"), format!("{file1}\n")) {
+            panic!("write file1 failed: {error}");
+        }
+        if let Err(error) = fs::write(
+            claude_dir.join("b-today.jsonl"),
+            format!("{}\n", file2_lines.join("\n")),
+        ) {
+            panic!("write file2 failed: {error}");
+        }
+
+        let service = UsageService::new(data_dir);
+        let make_params = || UsageSummaryParams {
+            since_day: "2026-11-28".to_string(),
+            until_day: "2026-11-28".to_string(),
+            time_zone: "UTC".to_string(),
+            resolution: None,
+            since_time: None,
+            until_time: None,
+            model_filter: None,
+            price_overrides: BTreeMap::new(),
+            model_aliases: BTreeMap::new(),
+            retention_days: None,
+        };
+        let make_dirs = || UsageDirectories {
+            claude_projects: claude_dir.clone(),
+            codex_sessions: root.path().join("missing_codex"),
+            opencode_data: root.path().join("missing_opencode"),
+            antigravity_brain: root.path().join("missing_agy"),
+            subq_usage: Some(root.path().join("missing_subq")),
+        };
+
+        for run in 0..2 {
+            let summary = match service.summary(make_params(), make_dirs()).await {
+                Ok(summary) => summary,
+                Err(error) => panic!("summary run {run} failed: {error}"),
+            };
+            let Some(bucket) = summary
+                .buckets
+                .iter()
+                .find(|b| b.provider == UsageProviderKind::Claude)
+            else {
+                panic!("expected Claude bucket on run {run}");
+            };
+            assert_eq!(bucket.records, 1);
+            assert_eq!(bucket.totals.uncached_input_tokens, 200);
+            assert_eq!(bucket.totals.output_tokens, 20);
+
+            let Some(source) = summary
+                .sources
+                .iter()
+                .find(|s| s.fingerprint.provider == UsageProviderKind::Claude)
+            else {
+                panic!("expected Claude source on run {run}");
+            };
+            assert_eq!(source.scanned_files, 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn deleted_retained_file_and_live_resumed_file_dedup_shared_slots_while_keeping_unique_slots()
+     {
+        let root = match tempdir() {
+            Ok(dir) => dir,
+            Err(error) => panic!("tempdir failed: {error}"),
+        };
+        let data_dir = root.path().join("data");
+        let claude_dir = root.path().join("claude");
+        for dir in [&data_dir, &claude_dir] {
+            if let Err(error) = fs::create_dir_all(dir) {
+                panic!("create_dir_all failed: {error}");
+            }
+        }
+        write_cached_rates(&data_dir);
+
+        // Scan 1: live file s1-part1 has slot 10:00 (k1) and slot 11:00 (k2).
+        let part1_path = claude_dir.join("s1-part1.jsonl");
+        let part1_lines = [
+            r#"{"type":"assistant","timestamp":"2026-11-28T10:05:00Z","requestId":"r1","sessionId":"ses_resumed","message":{"id":"m1","model":"claude-opus-4-5","usage":{"input_tokens":100,"output_tokens":10}}}"#,
+            r#"{"type":"assistant","timestamp":"2026-11-28T11:05:00Z","requestId":"r2","sessionId":"ses_resumed","message":{"id":"m2","model":"claude-opus-4-5","usage":{"input_tokens":200,"output_tokens":20}}}"#,
+        ];
+        if let Err(error) = fs::write(&part1_path, format!("{}\n", part1_lines.join("\n"))) {
+            panic!("write part1 failed: {error}");
+        }
+
+        let service = UsageService::new(data_dir);
+        let make_params = || UsageSummaryParams {
+            since_day: "2026-11-28".to_string(),
+            until_day: "2026-11-28".to_string(),
+            time_zone: "UTC".to_string(),
+            resolution: None,
+            since_time: None,
+            until_time: None,
+            model_filter: None,
+            price_overrides: BTreeMap::new(),
+            model_aliases: BTreeMap::new(),
+            retention_days: None,
+        };
+        let make_dirs = || UsageDirectories {
+            claude_projects: claude_dir.clone(),
+            codex_sessions: root.path().join("missing_codex"),
+            opencode_data: root.path().join("missing_opencode"),
+            antigravity_brain: root.path().join("missing_agy"),
+            subq_usage: Some(root.path().join("missing_subq")),
+        };
+
+        let first = match service.summary(make_params(), make_dirs()).await {
+            Ok(summary) => summary,
+            Err(error) => panic!("first summary failed: {error}"),
+        };
+        let Some(first_bucket) = first
+            .buckets
+            .iter()
+            .find(|b| b.provider == UsageProviderKind::Claude)
+        else {
+            panic!("expected Claude bucket on first scan");
+        };
+        assert_eq!(first_bucket.records, 2);
+        assert_eq!(first_bucket.totals.uncached_input_tokens, 300);
+
+        // Delete part1 (becomes a retained deleted cache entry) and create live resumed part2
+        // overlapping slot 10:00 (k1) plus a unique slot 12:00 (k3).
+        if let Err(error) = fs::remove_file(&part1_path) {
+            panic!("remove part1 failed: {error}");
+        }
+        let part2_lines = [
+            r#"{"type":"assistant","timestamp":"2026-11-28T10:05:00Z","requestId":"r1","sessionId":"ses_resumed","message":{"id":"m1","model":"claude-opus-4-5","usage":{"input_tokens":100,"output_tokens":10}}}"#,
+            r#"{"type":"assistant","timestamp":"2026-11-28T12:05:00Z","requestId":"r3","sessionId":"ses_resumed","message":{"id":"m3","model":"claude-opus-4-5","usage":{"input_tokens":400,"output_tokens":40}}}"#,
+        ];
+        if let Err(error) = fs::write(
+            claude_dir.join("s1-part2.jsonl"),
+            format!("{}\n", part2_lines.join("\n")),
+        ) {
+            panic!("write part2 failed: {error}");
+        }
+
+        let second = match service.summary(make_params(), make_dirs()).await {
+            Ok(summary) => summary,
+            Err(error) => panic!("second summary failed: {error}"),
+        };
+        let Some(second_bucket) = second
+            .buckets
+            .iter()
+            .find(|b| b.provider == UsageProviderKind::Claude)
+        else {
+            panic!("expected Claude bucket on second scan");
+        };
+        // k1 (100) counted once, k2 (200) preserved from deleted part1, k3 (400) from live part2.
+        assert_eq!(second_bucket.records, 3);
+        assert_eq!(second_bucket.totals.uncached_input_tokens, 700);
+        assert_eq!(second_bucket.totals.output_tokens, 70);
     }
 }

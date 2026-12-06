@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 use kingscode_protocol::{UsageCategoryCost, UsageCostSource, UsagePriceOverride};
 use serde_json::{Map, Value};
 
-use crate::records::{Speed, UsageRecord, prompt_tokens};
+use crate::records::{Speed, UsageRecord, UsageRollup, prompt_tokens};
 
 /// USD per token for each token category.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -334,8 +334,7 @@ pub(crate) fn override_rates(
 }
 
 /// The rates for this call's speed and prompt size; a missing fast rate falls back to standard.
-fn rates_at(rate: &ModelRate, speed: Speed, record: &UsageRecord) -> TokenRates {
-    let prompt = prompt_tokens(&record.totals);
+fn rates_at_prompt(rate: &ModelRate, speed: Speed, prompt: u64) -> TokenRates {
     let tier = rate
         .context_tiers
         .iter()
@@ -358,11 +357,12 @@ fn rates_at(rate: &ModelRate, speed: Speed, record: &UsageRecord) -> TokenRates 
     }
 }
 
-fn cost_by_category(record: &UsageRecord, rates: TokenRates) -> UsageCategoryCost {
-    let totals = &record.totals;
-    let one_hour = record
-        .cache_creation_1h_tokens
-        .min(totals.cache_creation_tokens);
+fn cost_by_category_from(
+    totals: &kingscode_protocol::UsageTokenTotals,
+    cache_creation_1h_tokens: u64,
+    rates: TokenRates,
+) -> UsageCategoryCost {
+    let one_hour = cache_creation_1h_tokens.min(totals.cache_creation_tokens);
     UsageCategoryCost {
         input: totals.uncached_input_tokens as f64 * rates.input,
         cache_read: totals.cached_input_tokens as f64 * rates.cache_read,
@@ -384,16 +384,19 @@ pub(crate) struct PricedRecord {
     pub(crate) cache_savings_usd: f64,
 }
 
-/// Prices one record. A cost the provider reported wins over list prices (but is split across
-/// categories in list-price proportions), unless the user overrode that model's price.
-/// Reasoning tokens are already in output tokens and are not charged twice.
-pub(crate) fn price_record(
+#[allow(clippy::too_many_arguments)]
+fn price_components(
     table: &RateTable,
     overrides: &HashMap<String, ModelRate>,
-    record: &UsageRecord,
+    model: &str,
+    totals: &kingscode_protocol::UsageTokenTotals,
+    cache_creation_1h_tokens: u64,
+    reported_cost_usd: Option<f64>,
+    speed: Speed,
+    prompt_for_tier: u64,
 ) -> PricedRecord {
-    let override_rate = overrides.get(record.model.trim());
-    let reported = match (override_rate, record.reported_cost_usd) {
+    let override_rate = overrides.get(model.trim());
+    let reported = match (override_rate, reported_cost_usd) {
         (None, Some(cost)) if cost.is_finite() => Some(cost),
         _ => None,
     };
@@ -406,7 +409,7 @@ pub(crate) fn price_record(
     };
     let rate = match override_rate {
         Some(rate) => Some(rate),
-        None => lookup_rate(table, &record.model),
+        None => lookup_rate(table, model),
     };
     let Some(rate) = rate else {
         return match reported {
@@ -414,21 +417,22 @@ pub(crate) fn price_record(
             None => unsplit(0.0, UsageCostSource::Unpriced),
         };
     };
-    let rates = rates_at(rate, record.speed, record);
-    let list_cost = cost_by_category(record, rates);
+    let rates = rates_at_prompt(rate, speed, prompt_for_tier);
+    let list_cost = cost_by_category_from(totals, cache_creation_1h_tokens, rates);
     let list_cost_usd = sum_categories(&list_cost);
     if let Some(cost) = reported
         && list_cost_usd <= 0.0
     {
         return unsplit(cost, UsageCostSource::ProviderReported);
     }
-    let premium_usd = if record.speed == Speed::Standard {
+    let premium_usd = if speed == Speed::Standard {
         0.0
     } else {
         list_cost_usd
-            - sum_categories(&cost_by_category(
-                record,
-                rates_at(rate, Speed::Standard, record),
+            - sum_categories(&cost_by_category_from(
+                totals,
+                cache_creation_1h_tokens,
+                rates_at_prompt(rate, Speed::Standard, prompt_for_tier),
             ))
     };
     let scale = match reported {
@@ -451,9 +455,47 @@ pub(crate) fn price_record(
             output: list_cost.output * scale,
         }),
         speed_premium_usd: premium_usd * scale,
-        cache_savings_usd: record.totals.cached_input_tokens as f64
-            * (rates.input - rates.cache_read),
+        cache_savings_usd: totals.cached_input_tokens as f64 * (rates.input - rates.cache_read),
     }
+}
+
+/// Prices one record. A cost the provider reported wins over list prices (but is split across
+/// categories in list-price proportions), unless the user overrode that model's price.
+/// Reasoning tokens are already in output tokens and are not charged twice.
+pub(crate) fn price_record(
+    table: &RateTable,
+    overrides: &HashMap<String, ModelRate>,
+    record: &UsageRecord,
+) -> PricedRecord {
+    price_components(
+        table,
+        overrides,
+        &record.model,
+        &record.totals,
+        record.cache_creation_1h_tokens,
+        record.reported_cost_usd,
+        record.speed,
+        prompt_tokens(&record.totals),
+    )
+}
+
+/// Prices a compact pre-aggregated [`UsageRollup`] using its representative single-call prompt
+/// size so long-context pricing tiers match per-record pricing.
+pub(crate) fn price_rollup(
+    table: &RateTable,
+    overrides: &HashMap<String, ModelRate>,
+    rollup: &UsageRollup,
+) -> PricedRecord {
+    price_components(
+        table,
+        overrides,
+        &rollup.model,
+        &rollup.totals,
+        rollup.cache_creation_1h_tokens,
+        rollup.reported_cost_usd,
+        rollup.speed,
+        rollup.representative_prompt_tokens,
+    )
 }
 
 #[cfg(test)]

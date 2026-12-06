@@ -231,7 +231,10 @@ mod tests {
         let Ok(dir) = tempfile::tempdir() else {
             return;
         };
-        assert_eq!(load_settings(dir.path(), "0.1.0"), ChannelSettings::default());
+        assert_eq!(
+            load_settings(dir.path(), "0.1.0"),
+            ChannelSettings::default()
+        );
 
         let saved = ChannelSettings {
             channel: UpdateChannel::Beta,
@@ -241,7 +244,10 @@ mod tests {
         assert_eq!(load_settings(dir.path(), "0.1.0"), saved);
 
         assert!(std::fs::write(dir.path().join(SETTINGS_FILE), "{not json").is_ok());
-        assert_eq!(load_settings(dir.path(), "0.1.0"), ChannelSettings::default());
+        assert_eq!(
+            load_settings(dir.path(), "0.1.0"),
+            ChannelSettings::default()
+        );
     }
 
     #[test]

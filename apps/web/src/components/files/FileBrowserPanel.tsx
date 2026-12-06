@@ -14,7 +14,7 @@ import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Cause from "effect/Cause";
 import { T, useGT, useMessages } from "gt-react";
 import { ChevronsDownUpIcon, ChevronsUpDownIcon } from "lucide-react";
-import { type Ref, useEffect, useEffectEvent, useRef, useState } from "react";
+import { type Ref, useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 
 import { Button } from "~/components/ui/button";
 import { InputGroup, InputGroupInput } from "~/components/ui/input-group";
@@ -204,8 +204,12 @@ export default function FileBrowserPanel({
     undefined,
     messages,
   );
-  const { entries, entryKinds, treePaths, directoryPaths, expandableDirectoryPaths } =
-    buildTreeEntries(directoryEntries, pathSearch.entries, pathSearch.isPending, query);
+  const searchEntries = pathSearch.entries;
+  const searchPending = pathSearch.isPending;
+  const { entries, entryKinds, treePaths, directoryPaths, expandableDirectoryPaths } = useMemo(
+    () => buildTreeEntries(directoryEntries, searchEntries, searchPending, query),
+    [directoryEntries, searchEntries, searchPending, query],
+  );
   const entryKindsRef = useRef(entryKinds);
   const previousTreePathsRef = useRef<readonly string[] | null>(null);
   const syncingSelectionRef = useRef(false);

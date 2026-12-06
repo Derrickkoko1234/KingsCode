@@ -168,7 +168,9 @@ fn lookup<'a>(vars: &'a BTreeMap<String, String>, name: &str) -> Option<&'a str>
 
 /// The key in `env` that names `name`, whatever its case.
 fn existing_key(env: &BTreeMap<String, String>, name: &str) -> Option<String> {
-    env.keys().find(|key| key.eq_ignore_ascii_case(name)).cloned()
+    env.keys()
+        .find(|key| key.eq_ignore_ascii_case(name))
+        .cloned()
 }
 
 /// Applies to `env` what changed between the `launch` and `now` registry environments:
@@ -264,8 +266,11 @@ fn apply_path_change(env: &mut BTreeMap<String, String>, old_path: &str, new_pat
             // The registry already had it at launch; the launching terminal dropped it.
             continue;
         }
-        let before = next_present
-            .and_then(|anchor| entries.iter().position(|existing| same_dir(existing, anchor)));
+        let before = next_present.and_then(|anchor| {
+            entries
+                .iter()
+                .position(|existing| same_dir(existing, anchor))
+        });
         match before {
             Some(index) => entries.insert(index, entry.to_string()),
             None => entries.push(entry.to_string()),
@@ -314,7 +319,10 @@ mod tests {
             machine: Vec::new(),
             user: vec![var("KEEP", "1")],
         };
-        let mut env = env_of(&[("ANTHROPIC_BASE_URL", "https://proxy.example"), ("KEEP", "1")]);
+        let mut env = env_of(&[
+            ("ANTHROPIC_BASE_URL", "https://proxy.example"),
+            ("KEEP", "1"),
+        ]);
         apply_changes(&mut env, &launch, &now);
         assert_eq!(env, env_of(&[("KEEP", "1")]));
     }
@@ -363,7 +371,10 @@ mod tests {
             )],
         };
         let mut env = env_of(&[
-            ("PATH", r"C:\venv\Scripts;C:\Windows\system32;C:\Users\me\AppData\Roaming\npm"),
+            (
+                "PATH",
+                r"C:\venv\Scripts;C:\Windows\system32;C:\Users\me\AppData\Roaming\npm",
+            ),
             ("SystemRoot", r"C:\Windows"),
             ("USERPROFILE", r"C:\Users\me"),
         ]);
@@ -384,7 +395,10 @@ mod tests {
         };
         let now = RegistryEnv {
             machine: vec![var("Path", r"C:\Windows\system32")],
-            user: vec![var("Path", r"C:\Python313;C:\Python313\Scripts;C:\npm;C:\Python311")],
+            user: vec![var(
+                "Path",
+                r"C:\Python313;C:\Python313\Scripts;C:\npm;C:\Python311",
+            )],
         };
         let mut env = env_of(&[(
             "Path",

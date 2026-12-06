@@ -24,10 +24,30 @@ const MARQUEE_ITEMS = [
 ];
 
 const STATS = [
-  { value: 5, suffix: "", label: "Agent runtimes", detail: "Claude Code, Codex, Antigravity, OpenCode & any ACP" },
-  { value: 0, suffix: "", label: "Tokens proxied", detail: "Your own CLIs and subscriptions. Zero markup." },
-  { value: 512, suffix: " KiB", label: "PTY scrollback", detail: "Per embedded terminal, on OS threads" },
-  { value: 100, suffix: "%", label: "Local-first", detail: "Threads live in SQLite on your machine" },
+  {
+    value: 5,
+    suffix: "",
+    label: "Agent runtimes",
+    detail: "Claude Code, Codex, Antigravity, OpenCode & any ACP",
+  },
+  {
+    value: 0,
+    suffix: "",
+    label: "Tokens proxied",
+    detail: "Your own CLIs and subscriptions. Zero markup.",
+  },
+  {
+    value: 512,
+    suffix: " KiB",
+    label: "PTY scrollback",
+    detail: "Per embedded terminal, on OS threads",
+  },
+  {
+    value: 100,
+    suffix: "%",
+    label: "Local-first",
+    detail: "Threads live in SQLite on your machine",
+  },
 ] as const;
 
 function MarqueeRow() {
@@ -72,23 +92,25 @@ export function ProofStrip() {
         <div className="grid grid-cols-2 gap-px overflow-hidden rounded-[22px] border border-[var(--border)] bg-[var(--border)] lg:grid-cols-4 [&>*]:bg-[var(--page-bg)]">
           {STATS.map((stat, index) => (
             <div key={stat.label} className="spotlight p-5 sm:p-7">
-            <motion.div
-              initial={{ opacity: 0, y: 14 }}
-              whileInView={{ opacity: 1, y: 0 }}
-              viewport={{ once: true, amount: 0.6 }}
-              transition={{ duration: 0.55, delay: index * 0.07, ease: EASE_SHARP }}
-            >
-              <div className="flex items-baseline text-[38px] font-semibold tracking-[-0.045em] text-[var(--text-primary)] tabular-nums sm:text-[52px]">
-                <CountUp to={stat.value} />
-                <span className="text-[0.55em] tracking-[-0.03em] text-[var(--text-secondary)]">
-                  {stat.suffix}
-                </span>
-              </div>
-              <div className="mt-1 text-sm font-semibold text-[var(--text-primary)]">
-                {stat.label}
-              </div>
-              <p className="mt-1 text-xs leading-relaxed text-[var(--text-muted)]">{stat.detail}</p>
-            </motion.div>
+              <motion.div
+                initial={{ opacity: 0, y: 14 }}
+                whileInView={{ opacity: 1, y: 0 }}
+                viewport={{ once: true, amount: 0.6 }}
+                transition={{ duration: 0.55, delay: index * 0.07, ease: EASE_SHARP }}
+              >
+                <div className="flex items-baseline text-[38px] font-semibold tracking-[-0.045em] text-[var(--text-primary)] tabular-nums sm:text-[52px]">
+                  <CountUp to={stat.value} />
+                  <span className="text-[0.55em] tracking-[-0.03em] text-[var(--text-secondary)]">
+                    {stat.suffix}
+                  </span>
+                </div>
+                <div className="mt-1 text-sm font-semibold text-[var(--text-primary)]">
+                  {stat.label}
+                </div>
+                <p className="mt-1 text-xs leading-relaxed text-[var(--text-muted)]">
+                  {stat.detail}
+                </p>
+              </motion.div>
             </div>
           ))}
         </div>

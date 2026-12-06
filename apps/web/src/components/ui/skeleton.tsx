@@ -1,8 +1,9 @@
 import { cva, type VariantProps } from "class-variance-authority";
 
+import { observeVisibleAnimation } from "~/lib/visibleAnimation";
 import { cn } from "~/lib/utils";
 
-const skeletonVariants = cva("bg-muted-foreground/15 motion-safe:animate-skeleton", {
+const skeletonVariants = cva("bg-muted-foreground/15 motion-safe:visible-animate-skeleton", {
   variants: {
     shape: {
       block: "rounded-sm",
@@ -17,9 +18,14 @@ function Skeleton({
   className,
   shape,
   ...props
-}: React.ComponentProps<"div"> & VariantProps<typeof skeletonVariants>) {
+}: React.ComponentPropsWithoutRef<"div"> & VariantProps<typeof skeletonVariants>) {
   return (
-    <div className={cn(skeletonVariants({ shape }), className)} data-slot="skeleton" {...props} />
+    <div
+      ref={observeVisibleAnimation}
+      className={cn(skeletonVariants({ shape }), className)}
+      data-slot="skeleton"
+      {...props}
+    />
   );
 }
 

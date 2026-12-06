@@ -48,6 +48,7 @@ const MAX_ATTEMPTS: u32 = 4;
 const MAX_RETRY_DELAY_SECS: u64 = 30;
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(4);
 const MAX_INLINE_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
+const MAX_RETAINED_INLINE_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 const INLINE_IMAGE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
 /// Project instruction files read into the system prompt, first found wins.
 const INSTRUCTION_FILES: [&str; 2] = ["AGENTS.md", "CLAUDE.md"];
@@ -294,6 +295,15 @@ impl SubqActor {
                 self.stop_running_turn("shutdown").await;
                 Some(reply)
             }
+            SessionCommand::ReportIdleState { reply } => {
+                let _ = reply.send(crate::acp::SessionIdleState {
+                    busy: self.running.is_some() || !self.shared.approvals.lock().is_empty(),
+                    // No subprocess: the conversation lives in this actor.
+                    has_process: true,
+                    can_resume: true,
+                });
+                None
+            }
         }
     }
 
@@ -321,7 +331,10 @@ impl SubqActor {
             return;
         };
         match joined {
-            Ok(history) => {
+            Ok(mut history) => {
+                // Keep the most recent turn's inline images in live memory (within budget) for
+                // follow-up turns while stripping older turns so memory stays bounded.
+                strip_older_inline_images(&mut history, 1, MAX_RETAINED_INLINE_IMAGE_BYTES);
                 self.history = history;
                 self.save_history().await;
             }
@@ -402,8 +415,7 @@ impl SubqActor {
             return;
         };
         let path = self.session_file(session_id);
-        let saved: Vec<Value> = self.history.iter().map(without_inline_images).collect();
-        let bytes = match serde_json::to_vec(&saved) {
+        let bytes = match encode_sanitized_history(&self.history) {
             Ok(bytes) => bytes,
             Err(err) => {
                 warn!(error = %err, "failed to encode SubQ session");
@@ -904,20 +916,24 @@ impl TurnRunner {
         {
             list.extend(kingscode.openai_functions(plan_mode));
         }
+        let system_message = json!({ "role": "system", "content": system });
+        let stream_options = json!({ "include_usage": true });
+        let model = self.model.clone();
         for _ in 0..MAX_ROUNDS {
-            let mut messages = Vec::with_capacity(history.len() + 1);
-            messages.push(json!({ "role": "system", "content": system }));
-            messages.extend(history.iter().cloned());
-            let body = json!({
-                "model": self.model,
-                "messages": messages,
-                "stream": true,
-                "stream_options": { "include_usage": true },
-                "max_tokens": MAX_OUTPUT_TOKENS,
-                "reasoning_effort": self.effort,
-                "tools": tool_definitions,
-                "tool_choice": "auto",
-            });
+            // Serialized straight from the history: no copy of the conversation per round.
+            let body = ChatRequest {
+                model: &model,
+                messages: ChatMessages {
+                    system: &system_message,
+                    history: &history,
+                },
+                stream: true,
+                stream_options: &stream_options,
+                max_tokens: MAX_OUTPUT_TOKENS,
+                reasoning_effort: self.effort,
+                tools: &tool_definitions,
+                tool_choice: "auto",
+            };
             let reply = match self.stream_reply(&body).await {
                 Ok(reply) => reply,
                 Err(StreamStop::Cancelled(partial)) => {
@@ -1011,7 +1027,10 @@ impl TurnRunner {
     }
 
     /// Streams one completion, retrying transient failures that happen before any output.
-    async fn stream_reply(&mut self, body: &Value) -> Result<api::StreamedReply, StreamStop> {
+    async fn stream_reply(
+        &mut self,
+        body: &ChatRequest<'_>,
+    ) -> Result<api::StreamedReply, StreamStop> {
         let mut attempt: u32 = 0;
         loop {
             attempt += 1;
@@ -1020,7 +1039,7 @@ impl TurnRunner {
                 () = self.cancel.cancelled() => {
                     return Err(StreamStop::Cancelled(Box::default()));
                 }
-                sent = api::post_chat(&self.client, &self.endpoint, body) => sent,
+                sent = api::post_chat(&self.client, &self.endpoint, body, true) => sent,
             };
             let mut response = match sent {
                 Ok(response) => response,
@@ -1480,26 +1499,137 @@ async fn inline_image(attachment: &AttachmentRef) -> Option<Value> {
     }))
 }
 
-/// `message` with inline image data replaced by a note, for saving to disk.
-fn without_inline_images(message: &Value) -> Value {
-    let Some(parts) = message.get("content").and_then(Value::as_array) else {
-        return message.clone();
-    };
-    let parts: Vec<Value> = parts
-        .iter()
-        .map(|part| {
-            if part.get("type").and_then(Value::as_str) == Some("image_url") {
-                json!({ "type": "text", "text": "[An image was attached here.]" })
-            } else {
-                part.clone()
+fn is_image_url_part(part: &Value) -> bool {
+    part.get("type").and_then(Value::as_str) == Some("image_url")
+}
+
+fn has_inline_images(messages: &[Value]) -> bool {
+    messages.iter().any(|message| {
+        message
+            .get("content")
+            .and_then(Value::as_array)
+            .is_some_and(|parts| parts.iter().any(is_image_url_part))
+    })
+}
+
+/// Keeps inline images in up to `keep_recent_user_turns` most recent image-bearing user
+/// messages whose cumulative `"image_url.url"` byte length fits within `max_kept_bytes`, and
+/// replaces all older (and any non-user) inline image parts with a note in place.
+fn strip_older_inline_images(
+    messages: &mut [Value],
+    keep_recent_user_turns: usize,
+    max_kept_bytes: usize,
+) {
+    let mut kept_turns: usize = 0;
+    let mut kept_bytes: usize = 0;
+    for message in messages.iter_mut().rev() {
+        let is_user = message.get("role").and_then(Value::as_str) == Some("user");
+        let Some(parts) = message.get_mut("content").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        let mut image_count: usize = 0;
+        let mut message_image_bytes: usize = 0;
+        for part in parts.iter() {
+            if is_image_url_part(part) {
+                image_count += 1;
+                let url_len = match part
+                    .get("image_url")
+                    .and_then(|value| value.get("url"))
+                    .and_then(Value::as_str)
+                {
+                    Some(url) => url.len(),
+                    None => 0,
+                };
+                message_image_bytes = message_image_bytes.saturating_add(url_len);
             }
-        })
-        .collect();
-    let mut saved = message.clone();
-    if let Some(object) = saved.as_object_mut() {
-        object.insert("content".to_string(), Value::Array(parts));
+        }
+        if image_count == 0 {
+            continue;
+        }
+        let keep = is_user
+            && kept_turns < keep_recent_user_turns
+            && kept_bytes.saturating_add(message_image_bytes) <= max_kept_bytes;
+        if keep {
+            kept_turns += 1;
+            kept_bytes = kept_bytes.saturating_add(message_image_bytes);
+        } else {
+            for part in parts {
+                if is_image_url_part(part) {
+                    *part = inline_image_note();
+                }
+            }
+        }
     }
-    saved
+}
+
+/// Replaces the inline image data in `messages` with a note, in place. Saved sessions hold the
+/// note, not the base64.
+fn strip_inline_images(messages: &mut [Value]) {
+    for message in messages {
+        let Some(parts) = message.get_mut("content").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for part in parts {
+            if is_image_url_part(part) {
+                *part = inline_image_note();
+            }
+        }
+    }
+}
+
+/// Encodes `history` for disk persistence, stripping any inline image blobs without mutating
+/// the caller's live in-memory history.
+fn encode_sanitized_history(history: &[Value]) -> Result<Vec<u8>, serde_json::Error> {
+    if has_inline_images(history) {
+        let mut sanitized = history.to_vec();
+        strip_inline_images(&mut sanitized);
+        serde_json::to_vec(&sanitized)
+    } else {
+        serde_json::to_vec(history)
+    }
+}
+
+fn inline_image_note() -> Value {
+    json!({ "type": "text", "text": "[An image was attached here.]" })
+}
+
+/// A Chat Completions request serialized from borrowed parts, so the conversation is not
+/// copied to build it.
+#[derive(serde::Serialize)]
+struct ChatRequest<'a> {
+    model: &'a str,
+    messages: ChatMessages<'a>,
+    stream: bool,
+    stream_options: &'a Value,
+    max_tokens: u32,
+    reasoning_effort: &'a str,
+    tools: &'a Value,
+    tool_choice: &'a str,
+}
+
+/// The system message followed by the conversation, as one JSON array.
+struct ChatMessages<'a> {
+    system: &'a Value,
+    history: &'a [Value],
+}
+
+impl serde::Serialize for ChatMessages<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let mut seq = match serializer.serialize_seq(Some(self.history.len() + 1)) {
+            Ok(seq) => seq,
+            Err(err) => return Err(err),
+        };
+        if let Err(err) = seq.serialize_element(self.system) {
+            return Err(err);
+        }
+        for message in self.history {
+            if let Err(err) = seq.serialize_element(message) {
+                return Err(err);
+            }
+        }
+        seq.end()
+    }
 }
 
 /// The system prompt: where the agent works, how to use its tools, and the project's own
@@ -1750,12 +1880,188 @@ mod tests {
             {"type": "text", "text": "look"},
             {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
         ]});
-        let saved = without_inline_images(&message);
+        let mut saved = message;
+        strip_inline_images(std::slice::from_mut(&mut saved));
         assert_eq!(
             saved.pointer("/content/1/text"),
             Some(&json!("[An image was attached here.]"))
         );
         assert_eq!(saved.pointer("/content/0/text"), Some(&json!("look")));
+    }
+
+    #[test]
+    fn finished_turn_history_keeps_a_note_instead_of_image_data() {
+        let image = json!({"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{}", "A".repeat(4096))}});
+        let mut history = vec![
+            json!({"role": "user", "content": [{"type": "text", "text": "see"}, image.clone()]}),
+            json!({"role": "assistant", "content": "ok"}),
+            json!({"role": "tool", "tool_call_id": "c1", "content": "done"}),
+            json!({"role": "user", "content": [image]}),
+        ];
+        strip_inline_images(&mut history);
+        let encoded = match serde_json::to_string(&history) {
+            Ok(text) => text,
+            Err(err) => panic!("history should encode: {err}"),
+        };
+        assert!(!encoded.contains("base64"), "no image data may remain");
+        assert_eq!(
+            history.first().and_then(|m| m.pointer("/content/1")),
+            Some(&json!({"type": "text", "text": "[An image was attached here.]"}))
+        );
+        assert_eq!(
+            history.get(1),
+            Some(&json!({"role": "assistant", "content": "ok"}))
+        );
+        // A later request built from the stripped history is still a valid conversation.
+        let system = json!({"role": "system", "content": "sys"});
+        let request = ChatRequest {
+            model: "m",
+            messages: ChatMessages {
+                system: &system,
+                history: &history,
+            },
+            stream: true,
+            stream_options: &json!({"include_usage": true}),
+            max_tokens: MAX_OUTPUT_TOKENS,
+            reasoning_effort: "high",
+            tools: &json!([]),
+            tool_choice: "auto",
+        };
+        let body = match serde_json::to_value(&request) {
+            Ok(body) => body,
+            Err(err) => panic!("request should encode: {err}"),
+        };
+        assert_eq!(body.pointer("/messages/0"), Some(&system));
+        assert_eq!(
+            body.pointer("/messages/4/content/0/text"),
+            Some(&json!("[An image was attached here.]"))
+        );
+    }
+
+    #[test]
+    fn recent_turn_inline_image_is_retained_in_memory_within_budget() {
+        let url_one = format!("data:image/png;base64,{}", "A".repeat(128));
+        let image_one = json!({"type": "image_url", "image_url": {"url": url_one.clone()}});
+        let mut history = vec![
+            json!({"role": "user", "content": [{"type": "text", "text": "see"}, image_one]}),
+            json!({"role": "assistant", "content": "looks good"}),
+        ];
+
+        strip_older_inline_images(&mut history, 1, MAX_RETAINED_INLINE_IMAGE_BYTES);
+        assert!(has_inline_images(&history));
+        assert_eq!(
+            history.first().and_then(|m| m.pointer("/content/1/image_url/url")),
+            Some(&json!(url_one))
+        );
+
+        // Over budget: even the latest turn's image is stripped when it exceeds max_kept_bytes.
+        let mut over_budget = history.clone();
+        strip_older_inline_images(&mut over_budget, 1, url_one.len().saturating_sub(1));
+        assert!(!has_inline_images(&over_budget));
+        assert_eq!(
+            over_budget.first().and_then(|m| m.pointer("/content/1/text")),
+            Some(&json!("[An image was attached here.]"))
+        );
+    }
+
+    #[test]
+    fn older_turn_inline_image_is_stripped_once_a_newer_image_arrives() {
+        let url_one = "data:image/png;base64,AAAA";
+        let url_two = "data:image/png;base64,BBBB";
+        let mut history = vec![
+            json!({"role": "user", "content": [
+                {"type": "text", "text": "first"},
+                {"type": "image_url", "image_url": {"url": url_one}},
+            ]}),
+            json!({"role": "assistant", "content": "ok"}),
+            json!({"role": "user", "content": [
+                {"type": "text", "text": "second"},
+                {"type": "image_url", "image_url": {"url": url_two}},
+            ]}),
+            json!({"role": "assistant", "content": "done"}),
+        ];
+
+        strip_older_inline_images(&mut history, 1, MAX_RETAINED_INLINE_IMAGE_BYTES);
+        assert_eq!(
+            history.first().and_then(|m| m.pointer("/content/1/text")),
+            Some(&json!("[An image was attached here.]"))
+        );
+        assert_eq!(
+            history.get(2).and_then(|m| m.pointer("/content/1/image_url/url")),
+            Some(&json!(url_two))
+        );
+    }
+
+    #[test]
+    fn sanitized_save_strips_retained_images_without_mutating_live_history() {
+        let url = "data:image/png;base64,CCCC";
+        let mut history = vec![
+            json!({"role": "user", "content": [
+                {"type": "text", "text": "inspect"},
+                {"type": "image_url", "image_url": {"url": url}},
+            ]}),
+            json!({"role": "assistant", "content": "working on it"}),
+        ];
+
+        strip_older_inline_images(&mut history, 1, MAX_RETAINED_INLINE_IMAGE_BYTES);
+        let saved_bytes = match encode_sanitized_history(&history) {
+            Ok(bytes) => bytes,
+            Err(err) => panic!("sanitized history should encode: {err}"),
+        };
+        let saved_json: Value = match serde_json::from_slice(&saved_bytes) {
+            Ok(value) => value,
+            Err(err) => panic!("saved history should decode: {err}"),
+        };
+        assert_eq!(
+            saved_json.pointer("/0/content/1/text"),
+            Some(&json!("[An image was attached here.]"))
+        );
+        // Live history still keeps the image for follow-up Turn 2.
+        assert!(has_inline_images(&history));
+        assert_eq!(
+            history.first().and_then(|m| m.pointer("/content/1/image_url/url")),
+            Some(&json!(url))
+        );
+    }
+
+    #[test]
+    fn borrowed_chat_requests_encode_like_the_json_body() {
+        let history = vec![
+            json!({"role": "user", "content": "hi"}),
+            json!({"role": "assistant", "content": null, "tool_calls": []}),
+        ];
+        let system = json!({"role": "system", "content": "sys"});
+        let stream_options = json!({"include_usage": true});
+        let tools = json!([{"type": "function"}]);
+        let request = ChatRequest {
+            model: "savant",
+            messages: ChatMessages {
+                system: &system,
+                history: &history,
+            },
+            stream: true,
+            stream_options: &stream_options,
+            max_tokens: MAX_OUTPUT_TOKENS,
+            reasoning_effort: "medium",
+            tools: &tools,
+            tool_choice: "auto",
+        };
+        let mut messages = vec![system.clone()];
+        messages.extend(history.iter().cloned());
+        let expected = json!({
+            "model": "savant",
+            "messages": messages,
+            "stream": true,
+            "stream_options": { "include_usage": true },
+            "max_tokens": MAX_OUTPUT_TOKENS,
+            "reasoning_effort": "medium",
+            "tools": tools,
+            "tool_choice": "auto",
+        });
+        match serde_json::to_value(&request) {
+            Ok(body) => assert_eq!(body, expected),
+            Err(err) => panic!("request should encode: {err}"),
+        }
     }
 
     #[tokio::test]

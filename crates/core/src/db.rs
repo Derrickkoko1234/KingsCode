@@ -19,6 +19,14 @@ pub const DB_FILENAME: &str = "kingscode.db";
 const WRITER_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(15);
 /// Statements slower than this are logged at `warn`, naming the SQL that held the database.
 const SLOW_STATEMENT_THRESHOLD: Duration = Duration::from_secs(1);
+/// Writer SQLite page cache budget (~16 MiB; negative value means KiB).
+const SQLITE_WRITER_CACHE_SIZE_PRAGMA: &str = "-16000";
+/// Reader SQLite page cache budget (~4 MiB per connection x 4 readers = ~16 MiB; negative value means KiB).
+const SQLITE_READER_CACHE_SIZE_PRAGMA: &str = "-4000";
+/// Store SQLite temporary tables and sort buffers in memory.
+const SQLITE_TEMP_STORE_PRAGMA: &str = "MEMORY";
+/// Memory-mapped I/O window per connection (64 MiB).
+const SQLITE_MMAP_SIZE_PRAGMA: &str = "67108864";
 
 /// Holds separated SQLite writer (`max_connections = 1`) and reader pools.
 #[derive(Clone)]
@@ -88,6 +96,9 @@ impl CoreDb {
             .busy_timeout(Duration::from_secs(5))
             .journal_mode(SqliteJournalMode::Wal)
             .synchronous(SqliteSynchronous::Normal)
+            .pragma("cache_size", SQLITE_WRITER_CACHE_SIZE_PRAGMA)
+            .pragma("temp_store", SQLITE_TEMP_STORE_PRAGMA)
+            .pragma("mmap_size", SQLITE_MMAP_SIZE_PRAGMA)
             .log_slow_statements(log::LevelFilter::Warn, SLOW_STATEMENT_THRESHOLD);
 
         let writer = match SqlitePoolOptions::new()
@@ -113,6 +124,9 @@ impl CoreDb {
             .read_only(true)
             .foreign_keys(true)
             .busy_timeout(Duration::from_secs(5))
+            .pragma("cache_size", SQLITE_READER_CACHE_SIZE_PRAGMA)
+            .pragma("temp_store", SQLITE_TEMP_STORE_PRAGMA)
+            .pragma("mmap_size", SQLITE_MMAP_SIZE_PRAGMA)
             .log_slow_statements(log::LevelFilter::Warn, SLOW_STATEMENT_THRESHOLD);
 
         let reader = match SqlitePoolOptions::new()
@@ -161,6 +175,23 @@ impl CoreDb {
             .await
         {
             return Err(CoreError::Database(format!("wal_checkpoint: {err}")));
+        }
+        if let Err(err) = sqlx::query("PRAGMA optimize;").execute(&self.writer).await {
+            return Err(CoreError::Database(format!("pragma optimize: {err}")));
+        }
+        Ok(())
+    }
+
+    /// Runs a non-blocking `PRAGMA wal_checkpoint(PASSIVE)` and `PRAGMA optimize` on the writer
+    /// pool. Safe to call periodically while readers and writers are active.
+    pub async fn passive_checkpoint_and_optimize(&self) -> Result<(), CoreError> {
+        if let Err(err) = sqlx::query("PRAGMA wal_checkpoint(PASSIVE);")
+            .execute(&self.writer)
+            .await
+        {
+            return Err(CoreError::Database(format!(
+                "passive wal_checkpoint: {err}"
+            )));
         }
         if let Err(err) = sqlx::query("PRAGMA optimize;").execute(&self.writer).await {
             return Err(CoreError::Database(format!("pragma optimize: {err}")));

@@ -264,7 +264,8 @@ export function DownloadHub() {
                         <span>
                           Install at least one agent on your{" "}
                           <code className="font-mono text-[var(--text-primary)]">PATH</code> (Claude
-                          Code, <code className="font-mono text-[var(--text-primary)]">codex-acp</code>,{" "}
+                          Code,{" "}
+                          <code className="font-mono text-[var(--text-primary)]">codex-acp</code>,{" "}
                           <code className="font-mono text-[var(--text-primary)]">agy</code>, or{" "}
                           <code className="font-mono text-[var(--text-primary)]">opencode</code>).
                         </span>
@@ -275,7 +276,9 @@ export function DownloadHub() {
                         </span>
                         <span>
                           Open any repository from the sidebar and check{" "}
-                          <strong className="text-[var(--text-primary)]">Settings → Providers</strong>{" "}
+                          <strong className="text-[var(--text-primary)]">
+                            Settings → Providers
+                          </strong>{" "}
                           to verify or sign in inside the app.
                         </span>
                       </li>

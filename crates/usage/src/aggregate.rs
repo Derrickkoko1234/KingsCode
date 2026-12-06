@@ -10,8 +10,8 @@ use kingscode_protocol::{
     UsageProviderKind, UsageTokenTotals,
 };
 
-use crate::pricing::{ModelRate, RateTable, price_record};
-use crate::records::{Speed, UsageRecord};
+use crate::pricing::{ModelRate, PricedRecord, RateTable, price_record, price_rollup};
+use crate::records::{Speed, UsageRecord, UsageRollup, merge_usage_copies, slot_start_ms};
 
 const HOUR_MS: i64 = 3_600_000;
 
@@ -73,53 +73,41 @@ pub(crate) fn iso_millis(timestamp_ms: i64) -> String {
     }
 }
 
-fn selector_matches(selector: &UsageModelSelector, record: &UsageRecord, model: &str) -> bool {
+fn selector_matches(
+    selector: &UsageModelSelector,
+    provider: UsageProviderKind,
+    model: &str,
+) -> bool {
     selector.model == model
         && match selector.provider.as_deref() {
-            Some(provider) => provider == record.provider.as_str(),
+            Some(expected) => expected == provider.as_str(),
             None => true,
         }
 }
 
 /// Matches original model IDs, so an alias cannot pull excluded usage into a kept model.
-fn keeps_record(filter: Option<&UsageModelFilter>, record: &UsageRecord) -> bool {
+fn keeps_model(
+    filter: Option<&UsageModelFilter>,
+    provider: UsageProviderKind,
+    raw_model: &str,
+) -> bool {
     let Some(filter) = filter else {
         return true;
     };
-    let model = record.model.trim();
+    let model = raw_model.trim();
     let included = match filter.include.as_ref() {
         Some(include) => include
             .iter()
-            .any(|selector| selector_matches(selector, record, model)),
+            .any(|selector| selector_matches(selector, provider, model)),
         None => true,
     };
     let excluded = match filter.exclude.as_ref() {
         Some(exclude) => exclude
             .iter()
-            .any(|selector| selector_matches(selector, record, model)),
+            .any(|selector| selector_matches(selector, provider, model)),
         None => false,
     };
     included && !excluded
-}
-
-/// Partial copies share a billed message's key: keep each token channel's maximum and the
-/// larger reported cost, and the first copy's time, model, session and speed.
-fn merge_copies(held: &mut UsageRecord, copy: &UsageRecord) {
-    let a = &mut held.totals;
-    let b = &copy.totals;
-    a.uncached_input_tokens = a.uncached_input_tokens.max(b.uncached_input_tokens);
-    a.cached_input_tokens = a.cached_input_tokens.max(b.cached_input_tokens);
-    a.cache_creation_tokens = a.cache_creation_tokens.max(b.cache_creation_tokens);
-    a.output_tokens = a.output_tokens.max(b.output_tokens);
-    a.reasoning_tokens = a.reasoning_tokens.max(b.reasoning_tokens);
-    held.cache_creation_1h_tokens = held
-        .cache_creation_1h_tokens
-        .max(copy.cache_creation_1h_tokens);
-    held.reported_cost_usd = match (held.reported_cost_usd, copy.reported_cost_usd) {
-        (Some(left), Some(right)) => Some(left.max(right)),
-        (Some(cost), None) | (None, Some(cost)) => Some(cost),
-        (None, None) => None,
-    };
 }
 
 #[derive(Default)]
@@ -183,7 +171,7 @@ impl<'a> UsageAggregator<'a> {
 
     /// True when the record counts toward a bucket in the window.
     pub(crate) fn add(&mut self, input: &UsageRecord, source: &str) -> bool {
-        if !keeps_record(self.options.model_filter, input) {
+        if !keeps_model(self.options.model_filter, input.provider, &input.model) {
             return false;
         }
         let mut record = input.clone();
@@ -193,43 +181,86 @@ impl<'a> UsageAggregator<'a> {
         if let Some(key) = record.dedupe_key.clone() {
             if let Some((held, bucket)) = self.seen.get_mut(&key) {
                 if bucket.is_some() {
-                    merge_copies(held, &record);
+                    merge_usage_copies(held, &record);
                 }
                 return false;
             }
-            let bucket = self.place_in_window(&record, source);
+            let bucket = self.place_in_window_at(
+                record.timestamp_ms,
+                record.provider,
+                &record.model,
+                source,
+            );
             let counted = bucket.is_some();
             if let Some(bucket_key) = bucket.as_ref() {
-                self.note_session(bucket_key, &record);
+                self.note_session(bucket_key, &record.session_id);
             }
             self.seen.insert(key, (record, bucket));
             return counted;
         }
-        let Some(bucket_key) = self.place_in_window(&record, source) else {
+        let Some(bucket_key) =
+            self.place_in_window_at(record.timestamp_ms, record.provider, &record.model, source)
+        else {
             return false;
         };
-        self.note_session(&bucket_key, &record);
+        self.note_session(&bucket_key, &record.session_id);
         self.accumulate(&bucket_key, &record);
         true
     }
 
-    fn note_session(&mut self, key: &BucketKey, record: &UsageRecord) {
-        if record.session_id.is_empty() {
+    /// Accumulates a compact pre-aggregated [`UsageRollup`] into the matching bucket; returns
+    /// `true` when the rollup falls inside the requested window and passes the model filter.
+    pub(crate) fn add_rollup(&mut self, input: &UsageRollup, source: &str) -> bool {
+        if !keeps_model(self.options.model_filter, input.provider, &input.model) {
+            return false;
+        }
+        let mut rollup = input.clone();
+        if let Some(alias) = self.options.model_aliases.get(&rollup.model) {
+            rollup.model = alias.clone();
+        }
+        let timestamp_ms = slot_start_ms(rollup.quarter_hour_slot);
+        let Some(bucket_key) =
+            self.place_in_window_at(timestamp_ms, rollup.provider, &rollup.model, source)
+        else {
+            return false;
+        };
+        for session_id in &rollup.session_ids {
+            self.note_session(&bucket_key, session_id);
+        }
+        let priced = price_rollup(self.options.rates, self.options.overrides, &rollup);
+        self.accumulate_priced(
+            &bucket_key,
+            &rollup.totals,
+            rollup.speed,
+            rollup.record_count,
+            priced,
+        );
+        true
+    }
+
+    fn note_session(&mut self, key: &BucketKey, session_id: &str) {
+        if session_id.is_empty() {
             return;
         }
         let bucket = self.buckets.entry(key.clone()).or_default();
-        bucket.sessions.insert(record.session_id.clone());
+        bucket.sessions.insert(session_id.to_string());
     }
 
-    fn place_in_window(&mut self, record: &UsageRecord, source: &str) -> Option<BucketKey> {
+    fn place_in_window_at(
+        &mut self,
+        timestamp_ms: i64,
+        provider: UsageProviderKind,
+        model: &str,
+        source: &str,
+    ) -> Option<BucketKey> {
         if let Some((since_ms, until_ms)) = self.options.hourly_window
-            && (record.timestamp_ms < since_ms || record.timestamp_ms >= until_ms)
+            && (timestamp_ms < since_ms || timestamp_ms >= until_ms)
         {
             return None;
         }
-        let day = self.days.day(record.timestamp_ms);
+        let day = self.days.day(timestamp_ms);
         let hour_index = match self.options.hourly_window {
-            Some((since_ms, _)) => (record.timestamp_ms - since_ms).div_euclid(HOUR_MS),
+            Some((since_ms, _)) => (timestamp_ms - since_ms).div_euclid(HOUR_MS),
             None => {
                 if day.as_str() < self.options.since_day || day.as_str() > self.options.until_day {
                     return None;
@@ -240,21 +271,32 @@ impl<'a> UsageAggregator<'a> {
         Some(BucketKey {
             day,
             hour_index,
-            provider: record.provider,
-            model: record.model.clone(),
+            provider,
+            model: model.to_string(),
             source: source.to_string(),
         })
     }
 
     fn accumulate(&mut self, key: &BucketKey, record: &UsageRecord) {
         let priced = price_record(self.options.rates, self.options.overrides, record);
+        self.accumulate_priced(key, &record.totals, record.speed, 1, priced);
+    }
+
+    fn accumulate_priced(
+        &mut self,
+        key: &BucketKey,
+        record_totals: &UsageTokenTotals,
+        speed: Speed,
+        record_count: u64,
+        priced: PricedRecord,
+    ) {
         let bucket = self.buckets.entry(key.clone()).or_default();
         let totals = &mut bucket.totals;
-        totals.uncached_input_tokens += record.totals.uncached_input_tokens;
-        totals.cached_input_tokens += record.totals.cached_input_tokens;
-        totals.cache_creation_tokens += record.totals.cache_creation_tokens;
-        totals.output_tokens += record.totals.output_tokens;
-        totals.reasoning_tokens += record.totals.reasoning_tokens;
+        totals.uncached_input_tokens += record_totals.uncached_input_tokens;
+        totals.cached_input_tokens += record_totals.cached_input_tokens;
+        totals.cache_creation_tokens += record_totals.cache_creation_tokens;
+        totals.output_tokens += record_totals.output_tokens;
+        totals.reasoning_tokens += record_totals.reasoning_tokens;
         bucket.cost_usd += priced.cost_usd;
         if let Some(add) = priced.category_cost_usd {
             bucket.category_cost_usd = Some(match bucket.category_cost_usd.take() {
@@ -267,23 +309,23 @@ impl<'a> UsageAggregator<'a> {
                 None => add,
             });
         }
-        match record.speed {
+        match speed {
             Speed::Fast => bucket.fast_cost_usd += priced.cost_usd,
             Speed::Ultrafast => bucket.ultrafast_cost_usd += priced.cost_usd,
             Speed::Standard => {}
         }
         bucket.speed_premium_usd += priced.speed_premium_usd;
         bucket.cache_savings_usd += priced.cache_savings_usd;
-        bucket.records += 1;
+        bucket.records += record_count;
         match priced.cost_source {
             UsageCostSource::Unpriced => {
-                bucket.unpriced_records += 1;
-                bucket.unpriced_tokens += record.totals.uncached_input_tokens
-                    + record.totals.cached_input_tokens
-                    + record.totals.cache_creation_tokens
-                    + record.totals.output_tokens;
+                bucket.unpriced_records += record_count;
+                bucket.unpriced_tokens += record_totals.uncached_input_tokens
+                    + record_totals.cached_input_tokens
+                    + record_totals.cache_creation_tokens
+                    + record_totals.output_tokens;
             }
-            UsageCostSource::ProviderReported => bucket.provider_reported_records += 1,
+            UsageCostSource::ProviderReported => bucket.provider_reported_records += record_count,
             UsageCostSource::ModelPriced => {}
         }
     }
@@ -429,5 +471,233 @@ mod tests {
         assert_eq!(bucket.records, 2);
         assert_eq!(bucket.sessions, 1);
         assert!((bucket.cost_usd - 0.00007).abs() < 1e-12);
+    }
+
+    #[test]
+    fn rollup_aggregation_matches_raw_record_aggregation() {
+        use crate::records::RollupBuilder;
+        use kingscode_protocol::{UsageModelFilter, UsageModelSelector};
+
+        let rates = parse_rate_table(&json!({
+            "claude-opus-4-5": {
+                "input_cost_per_token": 0.000003,
+                "output_cost_per_token": 0.000015,
+                "cache_read_input_token_cost": 0.0000003,
+                "cache_creation_input_token_cost": 0.00000375,
+                "cache_creation_input_token_cost_above_1hr": 0.000006,
+                "input_cost_per_token_above_200k_tokens": 0.000006,
+                "output_cost_per_token_above_200k_tokens": 0.0000225,
+                "provider_specific_entry": { "fast": 2.0 }
+            },
+            "gpt-5": {
+                "input_cost_per_token": 0.000001,
+                "output_cost_per_token": 0.000004
+            }
+        }));
+        let overrides = HashMap::new();
+        let mut aliases = HashMap::new();
+        aliases.insert("gpt-5-old".to_string(), "gpt-5".to_string());
+        let filter = UsageModelFilter {
+            include: None,
+            exclude: Some(vec![UsageModelSelector {
+                provider: Some("claude".to_string()),
+                model: "excluded-model".to_string(),
+            }]),
+        };
+
+        // Mix of:
+        // - base-tier records whose combined prompt exceeds 200k (must stay base tier!),
+        // - a genuine >200k long-context record,
+        // - fast-speed record,
+        // - duplicate keyed copies (max-merged),
+        // - 1h cache creation tokens,
+        // - provider-reported cost record,
+        // - aliased model, excluded model, and timezone boundary (UTC+05:30).
+        let raw_records = vec![
+            UsageRecord {
+                provider: UsageProviderKind::Claude,
+                timestamp_ms: 1_793_500_200_000, // 2026-11-01T02:30:00Z
+                model: "claude-opus-4-5".to_string(),
+                session_id: "s1".to_string(),
+                totals: UsageTokenTotals {
+                    uncached_input_tokens: 120_000,
+                    cached_input_tokens: 20_000,
+                    cache_creation_tokens: 10_000,
+                    output_tokens: 500,
+                    reasoning_tokens: 0,
+                },
+                cache_creation_1h_tokens: 4_000,
+                reported_cost_usd: None,
+                speed: Speed::Standard,
+                dedupe_key: Some("m1:r1".to_string()),
+            },
+            // Partial duplicate of m1:r1 with higher output -> must merge to max(500, 900) = 900.
+            UsageRecord {
+                provider: UsageProviderKind::Claude,
+                timestamp_ms: 1_793_500_205_000,
+                model: "claude-opus-4-5".to_string(),
+                session_id: "s1".to_string(),
+                totals: UsageTokenTotals {
+                    uncached_input_tokens: 120_000,
+                    cached_input_tokens: 20_000,
+                    cache_creation_tokens: 10_000,
+                    output_tokens: 900,
+                    reasoning_tokens: 0,
+                },
+                cache_creation_1h_tokens: 4_000,
+                reported_cost_usd: None,
+                speed: Speed::Standard,
+                dedupe_key: Some("m1:r1".to_string()),
+            },
+            // Second base-tier call in same 15-min slot: 150k + 150k = 300k > 200k, must NOT
+            // trigger the 200k long-context tier when rolled up!
+            UsageRecord {
+                provider: UsageProviderKind::Claude,
+                timestamp_ms: 1_793_500_300_000,
+                model: "claude-opus-4-5".to_string(),
+                session_id: "s2".to_string(),
+                totals: UsageTokenTotals {
+                    uncached_input_tokens: 150_000,
+                    cached_input_tokens: 0,
+                    cache_creation_tokens: 0,
+                    output_tokens: 300,
+                    reasoning_tokens: 0,
+                },
+                cache_creation_1h_tokens: 0,
+                reported_cost_usd: None,
+                speed: Speed::Standard,
+                dedupe_key: Some("m2:r2".to_string()),
+            },
+            // Genuine long-context (>200k prompt) fast-speed call.
+            UsageRecord {
+                provider: UsageProviderKind::Claude,
+                timestamp_ms: 1_793_500_400_000,
+                model: "claude-opus-4-5".to_string(),
+                session_id: "s2".to_string(),
+                totals: UsageTokenTotals {
+                    uncached_input_tokens: 250_000,
+                    cached_input_tokens: 10_000,
+                    cache_creation_tokens: 0,
+                    output_tokens: 200,
+                    reasoning_tokens: 0,
+                },
+                cache_creation_1h_tokens: 0,
+                reported_cost_usd: None,
+                speed: Speed::Fast,
+                dedupe_key: Some("m3:r3".to_string()),
+            },
+            // Aliased model with provider-reported cost.
+            UsageRecord {
+                provider: UsageProviderKind::OpenCode,
+                timestamp_ms: 1_793_500_500_000,
+                model: "gpt-5-old".to_string(),
+                session_id: "s3".to_string(),
+                totals: UsageTokenTotals {
+                    uncached_input_tokens: 1_000,
+                    cached_input_tokens: 0,
+                    cache_creation_tokens: 0,
+                    output_tokens: 100,
+                    reasoning_tokens: 0,
+                },
+                cache_creation_1h_tokens: 0,
+                reported_cost_usd: Some(0.05),
+                speed: Speed::Standard,
+                dedupe_key: None,
+            },
+            // Excluded model (filtered out on both paths).
+            UsageRecord {
+                provider: UsageProviderKind::Claude,
+                timestamp_ms: 1_793_500_600_000,
+                model: "excluded-model".to_string(),
+                session_id: "s4".to_string(),
+                totals: UsageTokenTotals {
+                    uncached_input_tokens: 500,
+                    ..UsageTokenTotals::default()
+                },
+                cache_creation_1h_tokens: 0,
+                reported_cost_usd: None,
+                speed: Speed::Standard,
+                dedupe_key: None,
+            },
+        ];
+
+        // Check both daily (half-hour timezone) and hourly windows.
+        for (time_zone, hourly_window) in [
+            ("Asia/Kolkata", None),
+            ("America/New_York", None),
+            ("UTC", Some((1_793_498_400_000_i64, 1_793_512_800_000_i64))),
+        ] {
+            let mut raw_agg = UsageAggregator::new(AggregatorOptions {
+                time_zone,
+                since_day: "2026-10-31",
+                until_day: "2026-11-02",
+                hourly_window,
+                rates: &rates,
+                overrides: &overrides,
+                model_aliases: &aliases,
+                model_filter: Some(&filter),
+            });
+            for record in &raw_records {
+                raw_agg.add(record, "/src");
+            }
+            let raw_buckets = raw_agg.finish();
+
+            let mut builder = RollupBuilder::default();
+            for record in &raw_records {
+                builder.add_record(record.clone());
+            }
+            let rollups = builder.finish();
+            assert!(
+                rollups.len() < raw_records.len(),
+                "rollups should compact duplicate and matching records"
+            );
+
+            let mut rollup_agg = UsageAggregator::new(AggregatorOptions {
+                time_zone,
+                since_day: "2026-10-31",
+                until_day: "2026-11-02",
+                hourly_window,
+                rates: &rates,
+                overrides: &overrides,
+                model_aliases: &aliases,
+                model_filter: Some(&filter),
+            });
+            for rollup in &rollups {
+                rollup_agg.add_rollup(rollup, "/src");
+            }
+            let rollup_buckets = rollup_agg.finish();
+
+            assert_eq!(raw_buckets.len(), rollup_buckets.len());
+            for (raw_bucket, rollup_bucket) in raw_buckets.iter().zip(rollup_buckets.iter()) {
+                assert_eq!(raw_bucket.day, rollup_bucket.day);
+                assert_eq!(raw_bucket.hour_start, rollup_bucket.hour_start);
+                assert_eq!(raw_bucket.provider, rollup_bucket.provider);
+                assert_eq!(raw_bucket.model, rollup_bucket.model);
+                assert_eq!(raw_bucket.source_path, rollup_bucket.source_path);
+                assert_eq!(raw_bucket.totals, rollup_bucket.totals);
+                assert_eq!(raw_bucket.cost_source, rollup_bucket.cost_source);
+                assert_eq!(raw_bucket.records, rollup_bucket.records);
+                assert_eq!(raw_bucket.unpriced_records, rollup_bucket.unpriced_records);
+                assert_eq!(raw_bucket.unpriced_tokens, rollup_bucket.unpriced_tokens);
+                assert_eq!(raw_bucket.sessions, rollup_bucket.sessions);
+                assert!((raw_bucket.cost_usd - rollup_bucket.cost_usd).abs() < 1e-10);
+                assert!(
+                    (raw_bucket.cache_savings_usd - rollup_bucket.cache_savings_usd).abs() < 1e-10
+                );
+                assert_eq!(
+                    raw_bucket.category_cost_usd,
+                    rollup_bucket.category_cost_usd
+                );
+                assert_eq!(raw_bucket.fast_cost_usd, rollup_bucket.fast_cost_usd);
+                assert_eq!(
+                    raw_bucket.ultrafast_cost_usd,
+                    rollup_bucket.ultrafast_cost_usd
+                );
+                assert_eq!(
+                    raw_bucket.speed_premium_usd,
+                    rollup_bucket.speed_premium_usd
+                );
+            }
+        }
     }
 }

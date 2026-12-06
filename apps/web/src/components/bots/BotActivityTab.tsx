@@ -7,6 +7,7 @@ import { useNavigate, useSearch } from "@tanstack/react-router";
 import { useGT, useMessages } from "gt-react";
 import { useEffect, useState } from "react";
 
+import { observeVisibleAnimation } from "~/lib/visibleAnimation";
 import { formatRelativeTime } from "../../timestampFormat";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
@@ -32,7 +33,11 @@ function RunStatusBadge({ status }: { readonly status: BotRunStatus }) {
     case "running":
       return (
         <Badge size="sm" variant="secondary">
-          <span aria-hidden="true" className="size-1.5 animate-pulse rounded-full bg-current" />
+          <span
+            ref={observeVisibleAnimation}
+            aria-hidden="true"
+            className="size-1.5 motion-safe:visible-animate-pulse rounded-full bg-current"
+          />
           {gt("Running")}
         </Badge>
       );

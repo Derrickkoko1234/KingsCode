@@ -2092,10 +2092,20 @@ function ChatMarkdown({
   ...props
 }: ChatMarkdownProps) {
   const { isStreaming, streamingId } = props;
-  const [textAtMount] = useState(text);
-  const [remounted] = useState(
-    () => streamingId !== undefined && shownStreamingIds.has(streamingId),
-  );
+  const streamScopeKey = streamingId ?? text;
+  const [streamMountState, setStreamMountState] = useState(() => ({
+    scopeKey: streamScopeKey,
+    textAtMount: text,
+    remounted: streamingId !== undefined && shownStreamingIds.has(streamingId),
+  }));
+  if (streamMountState.scopeKey !== streamScopeKey) {
+    setStreamMountState({
+      scopeKey: streamScopeKey,
+      textAtMount: text,
+      remounted: streamingId !== undefined && shownStreamingIds.has(streamingId),
+    });
+  }
+  const { textAtMount, remounted } = streamMountState;
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Records the reply outside React so the next mount after a thread switch or virtualized scroll knows it was shown.
   useEffect(() => {
     if (isStreaming && streamingId !== undefined) shownStreamingIds.add(streamingId);

@@ -124,10 +124,7 @@ export function acceptsTrackSwitchRelease(
   channel: "stable" | "beta",
   checked: string,
 ): boolean {
-  return (
-    cliReleaseChannelOf(found) === channel &&
-    compareSemverVersions(found, checked) >= 0
-  );
+  return cliReleaseChannelOf(found) === channel && compareSemverVersions(found, checked) >= 0;
 }
 
 /** Page until the channel matches; betas can push preview/stable releases past the first page. */

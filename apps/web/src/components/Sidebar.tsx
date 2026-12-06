@@ -78,6 +78,7 @@ import {
 } from "lucide-react";
 import {
   useEffect,
+  useEffectEvent,
   useLayoutEffect,
   useReducer,
   useRef,
@@ -86,6 +87,7 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
   type ReactNode,
+  type RefObject,
 } from "react";
 import { type AnyRouter, useRouter } from "@tanstack/react-router";
 
@@ -233,6 +235,20 @@ import {
   snoozeWakeLabel,
   type SnoozePreset,
 } from "./Sidebar.snooze";
+import {
+  buildSidebarVirtualSegments,
+  computeSidebarVirtualLayout,
+  computeSidebarVirtualRange,
+  resolveSidebarPinnedIndices,
+  shouldVirtualizeSidebarList,
+  SIDEBAR_DEFAULT_VIEWPORT_HEIGHT_PX,
+  SIDEBAR_ROW_ESTIMATED_HEIGHT_PX,
+  type SidebarVirtualLayout,
+  type SidebarVirtualLayoutItem,
+  type SidebarVirtualRange,
+  type SidebarVirtualSegment,
+} from "./Sidebar.virtualization";
+import { observeResize } from "~/lib/observeResize";
 import { ProjectFavicon } from "./ProjectFavicon";
 import { deriveProviderEntriesByEnvironment } from "../providerInstances";
 import { useStableCallback } from "../hooks/useStableCallback";
@@ -915,6 +931,181 @@ const SIDEBAR_DRAG_LABEL_HEIGHT = 24;
 
 const threadSearchResultId = (index: number) => `sidebar-thread-search-result-${index}`;
 
+const EMPTY_SIDEBAR_VIRTUAL_RANGE: SidebarVirtualRange = { startIndex: 0, endIndex: -1 };
+
+function useSidebarVirtualWindow(input: {
+  readonly enabled: boolean;
+  readonly entries: ReadonlyArray<SidebarVirtualLayoutItem>;
+  readonly listRef: RefObject<HTMLUListElement | null>;
+  readonly startMarkerRef: RefObject<HTMLLIElement | null>;
+  readonly pinnedItemIds: ReadonlySet<string>;
+  readonly focusedRowId: string | null;
+}): ReadonlyArray<SidebarVirtualSegment> | null {
+  const { enabled, entries, listRef, startMarkerRef, pinnedItemIds, focusedRowId } = input;
+  const [measuredHeightsById, setMeasuredHeightsById] = useState<ReadonlyMap<string, number>>(
+    () => new Map(),
+  );
+  const [virtualRange, setVirtualRange] = useState<SidebarVirtualRange>(
+    EMPTY_SIDEBAR_VIRTUAL_RANGE,
+  );
+  const layout = enabled ? computeSidebarVirtualLayout(entries, measuredHeightsById) : null;
+  const entriesLayoutKey = enabled
+    ? entries.map((entry) => `${entry.id}:${entry.estimatedHeightPx}`).join("\0")
+    : "";
+  const layoutRef = useRef<SidebarVirtualLayout | null>(null);
+
+  useLayoutEffect(() => {
+    layoutRef.current = layout;
+  }, [layout]);
+
+  const syncVirtualLayoutAndRange = useEffectEvent(() => {
+    if (!enabled || layout === null) {
+      setMeasuredHeightsById((current) => (current.size === 0 ? current : new Map()));
+      setVirtualRange((current) =>
+        current.startIndex === 0 && current.endIndex === -1 ? current : EMPTY_SIDEBAR_VIRTUAL_RANGE,
+      );
+      return;
+    }
+
+    const list = listRef.current;
+    if (list !== null) {
+      const entryIndexById = new Map<string, number>();
+      for (let index = 0; index < entries.length; index += 1) {
+        entryIndexById.set(entries[index]!.id, index);
+      }
+      const updates = new Map<string, number>();
+      for (const child of list.children) {
+        if (!(child instanceof HTMLElement)) continue;
+        const threadId = child.dataset.threadItem;
+        if (!threadId) continue;
+        const entryIndex = entryIndexById.get(threadId);
+        if (entryIndex === undefined) continue;
+        const measuredHeight = child.offsetHeight;
+        if (measuredHeight <= 0) continue;
+        const currentHeight = layout.heightsPx[entryIndex] ?? 0;
+        if (Math.abs(currentHeight - measuredHeight) > 0.5) {
+          updates.set(threadId, measuredHeight);
+        }
+      }
+      if (updates.size > 0) {
+        setMeasuredHeightsById((current) => {
+          const next = new Map<string, number>();
+          for (const [id, height] of current) {
+            if (entryIndexById.has(id)) next.set(id, height);
+          }
+          for (const [id, height] of updates) {
+            next.set(id, height);
+          }
+          return next;
+        });
+      }
+    }
+
+    const viewport = list?.closest<HTMLElement>('[data-slot="scroll-area-viewport"]') ?? null;
+    const viewportRect = viewport?.getBoundingClientRect();
+    const anchor = startMarkerRef.current ?? list;
+    const listOffsetTopPx =
+      viewport && viewportRect && anchor
+        ? anchor.getBoundingClientRect().top - viewportRect.top + viewport.scrollTop
+        : 0;
+    const nextRange = computeSidebarVirtualRange({
+      layout,
+      scrollTopPx: viewport?.scrollTop ?? 0,
+      viewportHeightPx: viewport?.clientHeight ?? SIDEBAR_DEFAULT_VIEWPORT_HEIGHT_PX,
+      listOffsetTopPx,
+    });
+    setVirtualRange((current) =>
+      current.startIndex === nextRange.startIndex && current.endIndex === nextRange.endIndex
+        ? current
+        : nextRange,
+    );
+  });
+
+  useLayoutEffect(() => {
+    syncVirtualLayoutAndRange();
+  }, [
+    enabled,
+    entriesLayoutKey,
+    measuredHeightsById,
+    virtualRange.startIndex,
+    virtualRange.endIndex,
+    focusedRowId,
+  ]);
+
+  useEffect(() => {
+    if (!enabled) return;
+    const list = listRef.current;
+    const viewport = list?.closest<HTMLElement>('[data-slot="scroll-area-viewport"]') ?? null;
+    if (!viewport) return;
+
+    let frameId: number | null = null;
+    const syncRange = () => {
+      const currentLayout = layoutRef.current;
+      if (currentLayout === null) return;
+      const viewportRect = viewport.getBoundingClientRect();
+      const anchor = startMarkerRef.current ?? listRef.current;
+      const listOffsetTopPx = anchor
+        ? anchor.getBoundingClientRect().top - viewportRect.top + viewport.scrollTop
+        : 0;
+      const nextRange = computeSidebarVirtualRange({
+        layout: currentLayout,
+        scrollTopPx: viewport.scrollTop,
+        viewportHeightPx: viewport.clientHeight,
+        listOffsetTopPx,
+      });
+      setVirtualRange((current) =>
+        current.startIndex === nextRange.startIndex && current.endIndex === nextRange.endIndex
+          ? current
+          : nextRange,
+      );
+    };
+    const scheduleSync = () => {
+      // Coalesce bursty scroll and resize ticks to at most one range update per animation frame.
+      if (frameId !== null) return;
+      frameId = requestAnimationFrame(() => {
+        frameId = null;
+        syncRange();
+      });
+    };
+
+    viewport.addEventListener("scroll", scheduleSync, { passive: true });
+    const stopObservingResize = observeResize(viewport, scheduleSync);
+    return () => {
+      viewport.removeEventListener("scroll", scheduleSync);
+      stopObservingResize();
+      if (frameId !== null) cancelAnimationFrame(frameId);
+    };
+  }, [enabled, listRef, startMarkerRef]);
+
+  if (!enabled || layout === null) {
+    return null;
+  }
+
+  const effectiveRange =
+    virtualRange.endIndex >= virtualRange.startIndex && virtualRange.startIndex < entries.length
+      ? {
+          startIndex: Math.min(virtualRange.startIndex, entries.length - 1),
+          endIndex: Math.min(virtualRange.endIndex, entries.length - 1),
+        }
+      : computeSidebarVirtualRange({
+          layout,
+          scrollTopPx: 0,
+          viewportHeightPx: SIDEBAR_DEFAULT_VIEWPORT_HEIGHT_PX,
+        });
+
+  const pinnedIndices = resolveSidebarPinnedIndices({
+    items: entries,
+    pinnedItemIds,
+    focusedRowId,
+  });
+
+  return buildSidebarVirtualSegments({
+    layout,
+    range: effectiveRange,
+    pinnedIndices,
+  });
+}
+
 // Continuations that outlive a render read the open thread from the router.
 function readRouteThreadKey(router: AnyRouter): string | null {
   const target = resolveThreadRouteTarget(router.state.matches.at(-1)?.params ?? {});
@@ -1064,6 +1255,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const renamingOriginalTitleRef = useRef("");
   const settlingThreadKeysRef = useRef(new Set<string>());
   const threadListRef = useRef<HTMLUListElement | null>(null);
+  const virtualListStartRef = useRef<HTMLLIElement | null>(null);
+  const [focusedSidebarRowId, setFocusedSidebarRowId] = useState<string | null>(null);
   const searchResultsListRef = useRef<HTMLUListElement | null>(null);
   const sidebarContentRef = useRef<HTMLDivElement | null>(null);
   const dragLabelOffsetRef = useRef(0);
@@ -2056,6 +2249,130 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       cancelThreadDrag();
     }
   }, [cancelThreadDrag, dragState, sidebarListItems]);
+  // Flatten the sidebar's rendered rows (both standard and folder modes) so long lists can window
+  // mounted rows while SortableContext still receives every sortable id.
+  type SidebarVirtualEntry =
+    | {
+        readonly kind: "thread";
+        readonly id: string;
+        readonly estimatedHeightPx: number;
+        readonly focusable: true;
+        readonly navigationParentId: string | undefined;
+        readonly thread: EnvironmentThreadShell;
+        readonly section: SidebarSection;
+        readonly folderRow: string | undefined;
+      }
+    | {
+        readonly kind: "folder-header";
+        readonly id: string;
+        readonly estimatedHeightPx: number;
+        readonly focusable: true;
+        readonly folder: NonNullable<typeof projectFolders>[number];
+      }
+    | {
+        readonly kind: "marker";
+        readonly id: string;
+        readonly estimatedHeightPx: number;
+        readonly focusable: boolean;
+        readonly alwaysMount: true;
+        readonly marker: Extract<SidebarListItem, { kind: "marker" }>["marker"];
+      };
+  const sidebarVirtualEntries: SidebarVirtualEntry[] = [];
+  let virtualThreadRowCount = 0;
+  for (const item of sidebarListItems) {
+    if (item.kind === "thread") {
+      // Folders draw active rows in their own place below.
+      if (projectFolders !== null && item.section === "active") continue;
+      const thread = threadByKey.get(item.key);
+      if (thread === undefined) continue;
+      const isCard =
+        item.section === "active" || item.section === "pinned" || item.section === "working";
+      sidebarVirtualEntries.push({
+        kind: "thread",
+        id: item.key,
+        estimatedHeightPx: isCard
+          ? SIDEBAR_ROW_ESTIMATED_HEIGHT_PX.card
+          : SIDEBAR_ROW_ESTIMATED_HEIGHT_PX.slim,
+        focusable: true,
+        navigationParentId:
+          item.section === "working" || item.section === "snoozed" || item.section === "settled"
+            ? `shelf:${item.section}`
+            : undefined,
+        thread,
+        section: item.section,
+        folderRow: undefined,
+      });
+      virtualThreadRowCount += 1;
+      continue;
+    }
+    if (projectFolders !== null && item.marker === "active-placeholder") {
+      for (const [folderIndex, folder] of projectFolders.entries()) {
+        const folderRow = sidebarFolderRowId(folder.group.projectKey);
+        sidebarVirtualEntries.push({
+          kind: "folder-header",
+          id: folderRow,
+          estimatedHeightPx:
+            folderIndex === 0 && sidebarVirtualEntries.length === 0
+              ? SIDEBAR_ROW_ESTIMATED_HEIGHT_PX["folder-header-first"]
+              : SIDEBAR_ROW_ESTIMATED_HEIGHT_PX["folder-header"],
+          focusable: true,
+          folder,
+        });
+        for (const thread of folder.threads) {
+          const threadKey = scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
+          sidebarVirtualEntries.push({
+            kind: "thread",
+            id: threadKey,
+            estimatedHeightPx: folderRowsMultiline
+              ? SIDEBAR_ROW_ESTIMATED_HEIGHT_PX["folder-multiline"]
+              : SIDEBAR_ROW_ESTIMATED_HEIGHT_PX.folder,
+            focusable: true,
+            navigationParentId: folderRow,
+            thread,
+            section: "active",
+            folderRow,
+          });
+          virtualThreadRowCount += 1;
+        }
+      }
+      continue;
+    }
+    const isShelfHeader =
+      item.marker === "working-header" ||
+      item.marker === "snoozed-header" ||
+      item.marker === "settled-header";
+    const markerId =
+      item.marker === "working-header"
+        ? "shelf:working"
+        : item.marker === "snoozed-header"
+          ? "shelf:snoozed"
+          : item.marker === "settled-header"
+            ? "shelf:settled"
+            : `marker:${item.marker}`;
+    sidebarVirtualEntries.push({
+      kind: "marker",
+      id: markerId,
+      estimatedHeightPx: isShelfHeader
+        ? SIDEBAR_ROW_ESTIMATED_HEIGHT_PX["section-header"]
+        : SIDEBAR_ROW_ESTIMATED_HEIGHT_PX["zero-marker"],
+      focusable: isShelfHeader,
+      alwaysMount: true,
+      marker: item.marker,
+    });
+  }
+  const isVirtualized = !isSearchingThreads && shouldVirtualizeSidebarList(virtualThreadRowCount);
+  const virtualPinnedItemIds = new Set<string>();
+  if (routeRowThreadKey !== null) virtualPinnedItemIds.add(routeRowThreadKey);
+  if (dragState !== null) virtualPinnedItemIds.add(dragState.activeKey);
+  if (renamingThreadKey !== null) virtualPinnedItemIds.add(renamingThreadKey);
+  const sidebarVirtualSegments = useSidebarVirtualWindow({
+    enabled: isVirtualized,
+    entries: sidebarVirtualEntries,
+    listRef: threadListRef,
+    startMarkerRef: virtualListStartRef,
+    pinnedItemIds: virtualPinnedItemIds,
+    focusedRowId: focusedSidebarRowId,
+  });
   // Only order, section, or draft changes need layout reads and motion.
   const listMotionLayoutKey = [
     sidebarListItemsKey,
@@ -2066,7 +2383,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     routeDraftIdForRows ?? "",
   ].join("\0");
   const listMotionAnimate =
-    dragState === null && sidebarListItems.length + visibleDraftSessionCount > 0;
+    !isVirtualized && dragState === null && sidebarListItems.length + visibleDraftSessionCount > 0;
   // Cache on both fields so layout-key changes trigger the effect even when animate is unchanged.
   const listMotionPass = { layoutKey: listMotionLayoutKey, animate: listMotionAnimate };
   const shelfExpansionKey = [workingShelfExpanded, snoozedShelfExpanded, settledShelfExpanded].join(
@@ -2075,12 +2392,17 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const previousShelfExpansionKeyRef = useRef(shelfExpansionKey);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- records moved rows and updates list motion after each layout-affecting commit
   useLayoutEffect(() => {
+    if (isVirtualized) {
+      // Suspend list motion while windowed so scrolled-out DOM nodes are not retained or faded.
+      listMotionRef.current?.suspend();
+      return;
+    }
     shiftGuardRef.current?.update();
     // Shelf rows would travel over stationary headers below the bottom-anchored shelf.
     const shelvesUnchanged = previousShelfExpansionKeyRef.current === shelfExpansionKey;
     previousShelfExpansionKeyRef.current = shelfExpansionKey;
     listMotionRef.current?.update(listMotionPass.animate && shelvesUnchanged);
-  }, [listMotionPass, shelfExpansionKey]);
+  }, [isVirtualized, listMotionPass, shelfExpansionKey]);
   const handleThreadDragOver = (event: DragOverEvent) => {
     const target = event.over
       ? resolveSidebarDropTarget(sidebarListItems, String(event.active.id), String(event.over.id))
@@ -3489,6 +3811,37 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                   // Presentation flattens VoiceOver's list interaction boundary while preserving descendant
                   // controls.
                   role="presentation"
+                  onFocusCapture={
+                    isVirtualized
+                      ? (event) => {
+                          const target = event.target;
+                          const rowId =
+                            target instanceof HTMLElement
+                              ? (target.closest<HTMLElement>("[data-sidebar-row]")?.dataset
+                                  .sidebarRow ??
+                                target.dataset.sidebarActionFor ??
+                                null)
+                              : null;
+                          setFocusedSidebarRowId((current) =>
+                            current === rowId ? current : rowId,
+                          );
+                        }
+                      : undefined
+                  }
+                  onBlurCapture={
+                    isVirtualized
+                      ? (event) => {
+                          const nextTarget = event.relatedTarget;
+                          if (
+                            nextTarget instanceof Node &&
+                            event.currentTarget.contains(nextTarget)
+                          ) {
+                            return;
+                          }
+                          setFocusedSidebarRowId((current) => (current === null ? current : null));
+                        }
+                      : undefined
+                  }
                   className={cn(
                     "relative flex flex-col gap-px",
                     sidebarListItems.length > 0 && "flex-1",
@@ -3609,77 +3962,46 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                       );
                     };
                     const from = isContextDrag ? null : (dragState?.activeSection ?? null);
-                    const items: ReactNode[] = [
-                      <SidebarDraftBlock
-                        key="draft-sessions"
-                        draftIds={draftIds}
-                        routeDraftComposer={routeDraftComposer}
-                        terminalLabels={draftTerminalLabels}
-                        jumpLabelByDraftId={draftJumpLabelById}
-                        projectByKey={projectByKey}
-                        projectDisplayNameByKey={projectDisplayNameByKey}
-                        routeDraftId={routeDraftIdForRows}
-                        onNavigateToDraft={navigateToDraft}
-                        onDraftContextMenu={handleDraftContextMenu}
-                      />,
-                    ];
-                    for (const item of sidebarListItems) {
-                      if (item.kind === "thread") {
-                        // Folders draw active rows in their own place below.
-                        if (projectFolders !== null && item.section === "active") continue;
-                        items.push(renderThreadRow(threadByKey.get(item.key)!, item.section));
-                        continue;
+                    const renderVirtualEntry = (entry: SidebarVirtualEntry): ReactNode => {
+                      if (entry.kind === "thread") {
+                        return renderThreadRow(entry.thread, entry.section, entry.folderRow);
                       }
-                      if (projectFolders !== null && item.marker === "active-placeholder") {
-                        for (const folder of projectFolders) {
-                          items.push(
-                            <SidebarProjectFolderHeader
-                              key={`project-folder:${folder.group.projectKey}`}
-                              group={folder.group}
-                              collapsed={folder.collapsed}
-                              hiddenThreads={folder.hiddenThreads}
-                              onToggle={toggleProjectFolder}
-                              onNewThread={startThreadInProjectFolder}
-                              onContextMenu={handleProjectFolderContextMenu}
-                            />,
-                          );
-                          for (const thread of folder.threads) {
-                            items.push(
-                              renderThreadRow(
-                                thread,
-                                "active",
-                                sidebarFolderRowId(folder.group.projectKey),
-                              ),
-                            );
-                          }
-                        }
-                        continue;
+                      if (entry.kind === "folder-header") {
+                        return (
+                          <SidebarProjectFolderHeader
+                            key={`project-folder:${entry.folder.group.projectKey}`}
+                            group={entry.folder.group}
+                            collapsed={entry.folder.collapsed}
+                            hiddenThreads={entry.folder.hiddenThreads}
+                            onToggle={toggleProjectFolder}
+                            onNewThread={startThreadInProjectFolder}
+                            onContextMenu={handleProjectFolderContextMenu}
+                          />
+                        );
                       }
-                      switch (item.marker) {
+                      switch (entry.marker) {
                         case "pinned-header":
-                          items.push(
+                          return (
                             <SidebarDragBoundary
                               key="pinned-header"
                               marker="pinned-header"
                               label={gt("Pinned", { $context: "sidebar section" })}
                               visible={from !== null}
                               isDropTarget={dragTargetSection === "pinned"}
-                            />,
+                            />
                           );
-                          break;
                         case "pinned-divider":
-                          items.push(
+                          return (
                             <SidebarDragBoundary
                               key="pinned-divider"
                               marker="pinned-divider"
                               label={gt("Active", { $context: "sidebar section" })}
                               visible={from !== null}
                               isDropTarget={dragTargetSection === "active"}
-                            />,
+                            />
                           );
-                          break;
                         case "active-placeholder":
-                          items.push(
+                          return (
                             <SidebarSectionPlaceholder
                               key="active-placeholder"
                               marker="active-placeholder"
@@ -3693,11 +4015,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                     dragTargetSection !== "active"))
                               }
                               isDropTarget={dragTargetSection === "active"}
-                            />,
+                            />
                           );
-                          break;
                         case "working-header":
-                          items.push(
+                          return (
                             <SidebarSectionHeader
                               key="working-shelf-header"
                               marker="working-header"
@@ -3708,11 +4029,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                 expanded: workingShelfExpanded,
                                 onToggle: toggleWorkingShelf,
                               }}
-                            />,
+                            />
                           );
-                          break;
                         case "snoozed-header":
-                          items.push(
+                          return (
                             <SidebarSectionHeader
                               key="snoozed-shelf-header"
                               marker="snoozed-header"
@@ -3723,11 +4043,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                 expanded: snoozedShelfExpanded,
                                 onToggle: toggleSnoozedShelf,
                               }}
-                            />,
+                            />
                           );
-                          break;
                         case "settled-header":
-                          items.push(
+                          return (
                             <SidebarSectionHeader
                               key="settled-shelf-header"
                               marker="settled-header"
@@ -3742,11 +4061,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                 expanded: settledShelfExpanded,
                                 onToggle: toggleSettledShelf,
                               }}
-                            />,
+                            />
                           );
-                          break;
                         case "settled-placeholder":
-                          items.push(
+                          return (
                             <SidebarSectionPlaceholder
                               key="settled-placeholder"
                               marker="settled-placeholder"
@@ -3760,9 +4078,53 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                     dragTargetSection !== "settled"))
                               }
                               isDropTarget={dragTargetSection === "settled"}
+                            />
+                          );
+                      }
+                    };
+                    const items: ReactNode[] = [
+                      <SidebarDraftBlock
+                        key="draft-sessions"
+                        draftIds={draftIds}
+                        routeDraftComposer={routeDraftComposer}
+                        terminalLabels={draftTerminalLabels}
+                        jumpLabelByDraftId={draftJumpLabelById}
+                        projectByKey={projectByKey}
+                        projectDisplayNameByKey={projectDisplayNameByKey}
+                        routeDraftId={routeDraftIdForRows}
+                        onNavigateToDraft={navigateToDraft}
+                        onDraftContextMenu={handleDraftContextMenu}
+                      />,
+                    ];
+                    if (sidebarVirtualSegments !== null) {
+                      items.push(
+                        <li
+                          key="virtual-list-start"
+                          ref={virtualListStartRef}
+                          aria-hidden="true"
+                          role="presentation"
+                          className="pointer-events-none -mb-px h-0 list-none"
+                        />,
+                      );
+                      for (const segment of sidebarVirtualSegments) {
+                        if (segment.kind === "spacer") {
+                          items.push(
+                            <li
+                              key={segment.key}
+                              aria-hidden="true"
+                              role="presentation"
+                              data-sidebar-virtual-spacer="true"
+                              className="pointer-events-none shrink-0 list-none"
+                              style={{ height: segment.heightPx }}
                             />,
                           );
-                          break;
+                        } else {
+                          items.push(renderVirtualEntry(sidebarVirtualEntries[segment.index]!));
+                        }
+                      }
+                    } else {
+                      for (const entry of sidebarVirtualEntries) {
+                        items.push(renderVirtualEntry(entry));
                       }
                     }
                     return items;

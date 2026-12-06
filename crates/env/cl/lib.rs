@@ -16,10 +16,10 @@ use parking_lot::RwLock;
 use tracing::warn;
 
 use crate::cache::{ensure_secure_dir, load_cached_env, save_cached_env};
-use crate::probe::{build_env_warnings, probe_environment};
 pub use crate::probe::{
     MIN_CLAUDE_VERSION, default_home_dir, inspect_claude_settings_sources, meets_claude_minimum,
 };
+use crate::probe::{build_env_warnings, probe_environment};
 use crate::shell::{capture_login_env, resolve_login_shell, sanitize_env};
 
 #[derive(Debug, Clone)]
@@ -131,7 +131,8 @@ impl EnvResolver {
         let agents = self.acp_agents.read().clone();
         let (login_shell, env_map) = capture_login_env(&agents, &self.managed_bin_dir()).await;
         let now_ms = now_epoch_ms();
-        let mut health = probe_environment(&login_shell, &env_map, &agents, false, Some(now_ms)).await;
+        let mut health =
+            probe_environment(&login_shell, &env_map, &agents, false, Some(now_ms)).await;
 
         {
             let mut guard = self.state.write();

@@ -30,14 +30,14 @@ export const secretRequestPrivacyNote = (
   item.delivery === "agent"
     ? resolve(msg("Kept out of chat and this thread's history; sent only to the agent that asked"))
     : item.delivery !== "file"
-    ? resolve(msg("Stored securely, never shown to the agent"))
-    : item.fields === undefined
-      ? resolve(
-          msg("Kept out of chat, in a private file this agent's commands can read for 24 hours"),
-        )
-      : resolve(
-          msg("Kept out of chat, in private files this agent's commands can read for 24 hours"),
-        );
+      ? resolve(msg("Stored securely, never shown to the agent"))
+      : item.fields === undefined
+        ? resolve(
+            msg("Kept out of chat, in a private file this agent's commands can read for 24 hours"),
+          )
+        : resolve(
+            msg("Kept out of chat, in private files this agent's commands can read for 24 hours"),
+          );
 const SECRET_REQUEST_DEFAULT_PLACEHOLDER = msg("Paste the secret");
 
 export interface SecretRequestInput {

@@ -906,12 +906,26 @@ pub async fn compute_checkpoint_unified_diff(
     }
     args.push(from_commit);
     args.push(to_commit);
-    let out = match git_raw(runner, repo_path, &args, None, &[], true).await {
+    let mut out = match runner
+        .run_raw_unlocked_with_stdout_limit(
+            repo_path,
+            &args,
+            None,
+            &[],
+            true,
+            DEFAULT_GIT_READ_TIMEOUT,
+            max_bytes,
+        )
+        .await
+    {
         Ok(out) => out,
         Err(err) => return Err(err),
     };
     if !out.success() {
         return Err(command_failed(&args, &out));
+    }
+    if out.truncated {
+        crate::runner::trim_incomplete_utf8_tail(&mut out.stdout);
     }
     let (mut text, clamped) = clamp_utf8(lossy(&out.stdout), max_bytes);
     let truncated = clamped || out.truncated;

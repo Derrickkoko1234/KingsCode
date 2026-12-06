@@ -19,10 +19,11 @@ pub use checkpoint::{
     RollbackRequest, capture_checkpoint, compute_checkpoint_files, compute_checkpoint_unified_diff,
     delete_thread_checkpoint_refs, gc_expired_trash, rollback_to_checkpoint,
 };
+pub use diff::StatusOptions;
 pub use error::GitError;
 pub use gh_cli::{GhCliOutput, run_gh_cli, validate_gh_cli_args};
 pub use pr::{GitPullRequestInfo, PrStatusCache, fetch_pr_status, parse_gh_pr_json};
-pub use runner::{GitRunner, RawGitOutput};
+pub use runner::{GitRunner, RawGitOutput, RepoMetadata};
 pub use source_control::{
     CloneJobManager, CloneJobSnapshot, GhAuthAccountInfo, GitRepositoryMetadata,
     PublishRepositoryOutput, PublishRepositoryRequest, SourceControlDiscovery, StartCloneParams,

@@ -41,6 +41,25 @@ const SHELL_STEP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1
 /// How much of each stream a shell step keeps in its result, so the run state stays small.
 const MAX_STEP_OUTPUT_BYTES: usize = 64 * 1024;
 
+/// Sweep unreferenced per-run locks opportunistically once the map reaches this size.
+const RUN_LOCKS_PRUNE_THRESHOLD: usize = 64;
+
+/// Minimum capacity before shrinking an over-allocated `run_locks` map after pruning.
+const RUN_LOCKS_SHRINK_THRESHOLD: usize = 64;
+
+/// Drops per-run lock entries that no other task holds or awaits (`Arc::strong_count == 1`).
+///
+/// Safe only while holding the outer `run_locks` mutex, which prevents any concurrent `lock_for`
+/// call from cloning an entry while its reference count is inspected.
+fn prune_unused_lock_entries(locks: &mut HashMap<String, Arc<Mutex<()>>>) -> usize {
+    let before = locks.len();
+    locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+    if locks.capacity() > RUN_LOCKS_SHRINK_THRESHOLD && locks.len() * 4 < locks.capacity() {
+        locks.shrink_to_fit();
+    }
+    before.saturating_sub(locks.len())
+}
+
 /// One step's saved result in a run's state.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -211,11 +230,36 @@ impl WorkflowService {
 
     async fn lock_for(&self, run_id: &str) -> Arc<Mutex<()>> {
         let mut guard = self.run_locks.lock().await;
+        if guard.len() >= RUN_LOCKS_PRUNE_THRESHOLD {
+            let _ = prune_unused_lock_entries(&mut guard);
+        }
         Arc::clone(
             guard
                 .entry(run_id.to_string())
                 .or_insert_with(|| Arc::new(Mutex::new(()))),
         )
+    }
+
+    /// Removes `run_id` from `run_locks` once the caller has dropped its guard and `Arc` handle
+    /// and no other task holds a reference to that lock.
+    async fn prune_run_lock_if_unused(&self, run_id: &str) {
+        let mut guard = self.run_locks.lock().await;
+        let is_unused = match guard.get(run_id) {
+            Some(lock) => Arc::strong_count(lock) == 1,
+            None => false,
+        };
+        if is_unused {
+            guard.remove(run_id);
+            if guard.capacity() > RUN_LOCKS_SHRINK_THRESHOLD && guard.len() * 4 < guard.capacity() {
+                guard.shrink_to_fit();
+            }
+        }
+    }
+
+    /// Sweeps all unreferenced per-run lock entries.
+    async fn prune_unused_run_locks(&self) -> usize {
+        let mut guard = self.run_locks.lock().await;
+        prune_unused_lock_entries(&mut guard)
     }
 
     // ---- Definitions -----------------------------------------------------------------------
@@ -526,7 +570,27 @@ impl WorkflowService {
             return Err(format!("question '{}' is not open", input.name));
         }
         let lock = self.lock_for(&input.run_id).await;
-        let _guard = lock.lock().await;
+        let guard = lock.lock().await;
+        let update_res = self.apply_answer_locked(input, &answer).await;
+        drop(guard);
+        drop(lock);
+        self.prune_run_lock_if_unused(&input.run_id).await;
+        if let Err(err) = update_res {
+            return Err(err);
+        }
+        self.publish_run_changed();
+        self.advance_in_background(&input.run_id);
+        match self.store.get_workflow_run(&input.run_id).await {
+            Ok(run) => Ok(run),
+            Err(err) => Err(err.to_string()),
+        }
+    }
+
+    async fn apply_answer_locked(
+        &self,
+        input: &WorkflowAnswerInput,
+        answer: &Value,
+    ) -> Result<(), String> {
         let mut state = match self.read_state(&input.run_id).await {
             Ok(state) => state,
             Err(err) => return Err(err),
@@ -546,7 +610,7 @@ impl WorkflowService {
                         "completed",
                         None,
                         last_thread_id(&state).as_deref(),
-                        Some(&answer),
+                        Some(answer),
                         None,
                     )
                     .await
@@ -590,13 +654,7 @@ impl WorkflowService {
                 return Err(err.to_string());
             }
         }
-        drop(_guard);
-        self.publish_run_changed();
-        self.advance_in_background(&input.run_id);
-        match self.store.get_workflow_run(&input.run_id).await {
-            Ok(run) => Ok(run),
-            Err(err) => Err(err.to_string()),
-        }
+        Ok(())
     }
 
     /// The runs waiting on a question, a sleep, or a person, as a list for `workflows.about`.
@@ -633,8 +691,12 @@ impl WorkflowService {
     /// Runs a run until it waits or ends, holding its lock.
     pub async fn advance(&self, run_id: &str) -> Result<WorkflowRun, String> {
         let lock = self.lock_for(run_id).await;
-        let _guard = lock.lock().await;
-        self.advance_locked(run_id).await
+        let guard = lock.lock().await;
+        let result = self.advance_locked(run_id).await;
+        drop(guard);
+        drop(lock);
+        self.prune_run_lock_if_unused(run_id).await;
+        result
     }
 
     /// Every run that can go on now: waiting runs whose sleep or question has arrived.
@@ -649,6 +711,7 @@ impl WorkflowService {
             Ok(ids) => ids,
             Err(err) => {
                 warn!(error = %err, "could not list active workflow runs");
+                let _ = self.prune_unused_run_locks().await;
                 return 0;
             }
         };
@@ -671,13 +734,16 @@ impl WorkflowService {
             };
             let workflows = self.clone_ref();
             tokio::spawn(async move {
-                let _guard = guard;
-                if let Err(err) = workflows.advance_locked(&run_id).await {
+                let result = workflows.advance_locked(&run_id).await;
+                drop(guard);
+                workflows.prune_run_lock_if_unused(&run_id).await;
+                if let Err(err) = result {
                     warn!(run = %run_id, error = %err, "could not advance a workflow run");
                 }
             });
             started += 1;
         }
+        let _ = self.prune_unused_run_locks().await;
         started
     }
 
@@ -1598,6 +1664,26 @@ mod tests {
         // Same second, half a second later: as text ".5Z" sorts before "Z", as instants it is later.
         assert!(state("2024-01-01T00:00:00.5Z").is_sleeping(at));
         assert!(!state("2024-01-01T00:00:00Z").is_sleeping(at + 500));
+    }
+
+    #[test]
+    fn prune_unused_run_locks_drops_finished_and_keeps_held_entries() {
+        let mut locks: HashMap<String, Arc<Mutex<()>>> = HashMap::new();
+        let active_lock = Arc::new(Mutex::new(()));
+        locks.insert("run-active".to_string(), Arc::clone(&active_lock));
+        for idx in 0..80 {
+            locks.insert(format!("run-done-{idx}"), Arc::new(Mutex::new(())));
+        }
+
+        let removed = prune_unused_lock_entries(&mut locks);
+        assert_eq!(removed, 80);
+        assert_eq!(locks.len(), 1);
+        assert!(locks.contains_key("run-active"));
+
+        drop(active_lock);
+        let removed_after_drop = prune_unused_lock_entries(&mut locks);
+        assert_eq!(removed_after_drop, 1);
+        assert!(locks.is_empty());
     }
 
     #[test]

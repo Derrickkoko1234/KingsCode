@@ -295,7 +295,9 @@ async function main() {
   const fakeClaudeBin = path.join(REPO_ROOT, "target/debug/fake-claude-cli");
   const daemonBin = path.join(REPO_ROOT, "target/debug/kingscode-daemon-test");
   if (!fs.existsSync(fakeAgentBin) || !fs.existsSync(fakeClaudeBin) || !fs.existsSync(daemonBin)) {
-    throw new Error("Missing built fake-acp-agent, fake-claude-cli or kingscode-daemon-test binary");
+    throw new Error(
+      "Missing built fake-acp-agent, fake-claude-cli or kingscode-daemon-test binary",
+    );
   }
 
   const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "kingscode-e2e-"));

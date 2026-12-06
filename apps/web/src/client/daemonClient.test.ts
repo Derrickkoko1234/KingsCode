@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
-import type { DaemonBootstrap } from "@kingscode/protocol";
+import type { DaemonBootstrap, DurableEvent, ThreadSubscribeResult } from "@kingscode/protocol";
 
 import { KingsCodeDaemonClient } from "./daemonClient";
 
@@ -223,6 +223,455 @@ describe("KingsCodeDaemonClient", () => {
     expect(client.getState()).toBe("disconnected");
     expect(ws.closeCalls).toBe(1);
 
+    client.dispose();
+  });
+
+  it("forwards incremental durable events, deduplicates old seqs, and resumes from lastSeq on reconnect without retaining snapshot arrays", async () => {
+    const client = new KingsCodeDaemonClient(() => SAMPLE_BOOTSTRAP);
+    const connectPromise = client.ensureConnected();
+    const ws1 = FakeWebSocket.instances[0]!;
+    authenticateSocket(ws1);
+    await connectPromise;
+
+    const snapshots: ThreadSubscribeResult[] = [];
+    const receivedEvents: Array<{ seq: number; event: DurableEvent }> = [];
+    const unsubscribe = client.subscribeThread("thread-1", {
+      onInitialSnapshot: (snapshot) => snapshots.push(snapshot),
+      onEvent: (seq, event) => receivedEvents.push({ seq, event }),
+      onDeltas: () => undefined,
+    });
+
+    await Promise.resolve();
+    const subReq = JSON.parse(String(ws1.sent.at(-1))) as {
+      id: string;
+      method: string;
+      params: { threadId: string; afterSeq: number };
+    };
+    expect(subReq.method).toBe("thread.subscribe");
+    expect(subReq.params).toEqual({ threadId: "thread-1", afterSeq: 0 });
+
+    const initialEvents = [
+      {
+        threadId: "thread-1",
+        seq: 1,
+        turnId: "turn-1",
+        event: {
+          kind: "user_message" as const,
+          turn_id: "turn-1",
+          message_id: "msg-1",
+          text: "hello",
+          attachments: [],
+        },
+        createdAtMs: 1_000,
+      },
+    ];
+    ws1.emitMessage(
+      JSON.stringify({
+        type: "res",
+        id: subReq.id,
+        ok: true,
+        result: {
+          thread: { id: "thread-1" },
+          turns: [],
+          events: initialEvents,
+          inFlight: { messages: [], pendingApprovals: [] },
+          lastReplayedSeq: 1,
+        },
+      }),
+    );
+    await Promise.resolve();
+    expect(snapshots).toHaveLength(1);
+
+    // Duplicate seq <= 1 is ignored.
+    ws1.emitMessage(
+      JSON.stringify({
+        type: "event",
+        topic: "thread:thread-1",
+        seq: 1,
+        event: {
+          kind: "message_completed",
+          turn_id: "turn-1",
+          message_id: "msg-a",
+          content_index: 0,
+          text: "duplicate",
+        },
+      }),
+    );
+    // New seq 2 and 3 are forwarded incrementally.
+    ws1.emitMessage(
+      JSON.stringify({
+        type: "event",
+        topic: "thread:thread-1",
+        seq: 2,
+        event: {
+          kind: "message_completed",
+          turn_id: "turn-1",
+          message_id: "msg-2",
+          content_index: 0,
+          text: "world",
+        },
+      }),
+    );
+    ws1.emitMessage(
+      JSON.stringify({
+        type: "event",
+        topic: "thread:thread-1",
+        seq: 3,
+        event: {
+          kind: "turn_completed",
+          turn_id: "turn-1",
+          finished_at_ms: 2_000,
+        },
+      }),
+    );
+
+    expect(receivedEvents.map((entry) => entry.seq)).toEqual([2, 3]);
+    // Verify the internal subscription entry keeps no retained snapshot object.
+    const internalSub = (
+      client as unknown as { threadSubs: Map<string, Record<string, unknown>> }
+    ).threadSubs.get("thread-1");
+    expect(internalSub).toBeDefined();
+    expect("latestSnapshot" in internalSub!).toBe(false);
+    expect(internalSub!.lastSeq).toBe(3);
+
+    // Trigger resync_required and verify afterSeq resumes from lastSeq (3).
+    ws1.emitMessage(JSON.stringify({ type: "resync_required", thread_id: "thread-1" }));
+    await Promise.resolve();
+    const resyncReq = JSON.parse(String(ws1.sent.at(-1))) as {
+      id: string;
+      method: string;
+      params: { threadId: string; afterSeq: number };
+    };
+    expect(resyncReq.method).toBe("thread.subscribe");
+    expect(resyncReq.params).toEqual({ threadId: "thread-1", afterSeq: 3 });
+
+    unsubscribe();
+    client.dispose();
+  });
+
+  it("hydrates late-joining listeners without retaining events and supports liveOnlyIfInitialized", async () => {
+    const client = new KingsCodeDaemonClient(() => SAMPLE_BOOTSTRAP);
+    const connectPromise = client.ensureConnected();
+    const ws = FakeWebSocket.instances[0]!;
+    authenticateSocket(ws);
+    await connectPromise;
+
+    const eventsA: number[] = [];
+    const unsubA = client.subscribeThread("thread-2", {
+      onInitialSnapshot: () => undefined,
+      onEvent: (seq) => eventsA.push(seq),
+      onDeltas: () => undefined,
+    });
+    await Promise.resolve();
+    const req1 = JSON.parse(String(ws.sent.at(-1))) as { id: string };
+    ws.emitMessage(
+      JSON.stringify({
+        type: "res",
+        id: req1.id,
+        ok: true,
+        result: {
+          thread: { id: "thread-2" },
+          turns: [],
+          events: [],
+          inFlight: { messages: [], pendingApprovals: [] },
+          lastReplayedSeq: 5,
+        },
+      }),
+    );
+    await Promise.resolve();
+
+    // liveOnlyIfInitialized joins immediately without sending another thread.subscribe RPC.
+    const sentBeforeLiveJoin = ws.sent.length;
+    const eventsLiveOnly: number[] = [];
+    const snapshotsLiveOnly: ThreadSubscribeResult[] = [];
+    const unsubLiveOnly = client.subscribeThread(
+      "thread-2",
+      {
+        onInitialSnapshot: (snapshot) => snapshotsLiveOnly.push(snapshot),
+        onEvent: (seq) => eventsLiveOnly.push(seq),
+        onDeltas: () => undefined,
+      },
+      { liveOnlyIfInitialized: true },
+    );
+    expect(ws.sent.length).toBe(sentBeforeLiveJoin);
+    expect(snapshotsLiveOnly).toHaveLength(0);
+
+    // Full late joiner triggers a fresh replay from afterSeq: 0 and bridges any gap to existing listeners.
+    const snapshotsB: ThreadSubscribeResult[] = [];
+    const eventsB: number[] = [];
+    const unsubB = client.subscribeThread("thread-2", {
+      onInitialSnapshot: (snapshot) => snapshotsB.push(snapshot),
+      onEvent: (seq) => eventsB.push(seq),
+      onDeltas: () => undefined,
+    });
+    await Promise.resolve();
+    const req2 = JSON.parse(String(ws.sent.at(-1))) as {
+      id: string;
+      method: string;
+      params: { threadId: string; afterSeq: number };
+    };
+    expect(req2.method).toBe("thread.subscribe");
+    expect(req2.params).toEqual({ threadId: "thread-2", afterSeq: 0 });
+
+    // Simulate seq 7 arriving live before the late-join snapshot (lastReplayedSeq: 6) resolves.
+    ws.emitMessage(
+      JSON.stringify({
+        type: "event",
+        topic: "thread:thread-2",
+        seq: 7,
+        event: { kind: "turn_completed", turn_id: "turn-1", finished_at_ms: 3_000 },
+      }),
+    );
+    ws.emitMessage(
+      JSON.stringify({
+        type: "res",
+        id: req2.id,
+        ok: true,
+        result: {
+          thread: { id: "thread-2" },
+          turns: [],
+          events: [
+            {
+              threadId: "thread-2",
+              seq: 6,
+              turnId: "turn-1",
+              event: {
+                kind: "message_completed",
+                turn_id: "turn-1",
+                message_id: "m-6",
+                content_index: 0,
+                text: "gap",
+              },
+              createdAtMs: 2_500,
+            },
+          ],
+          inFlight: { messages: [], pendingApprovals: [] },
+          lastReplayedSeq: 6,
+        },
+      }),
+    );
+    await Promise.resolve();
+
+    // `seq: 7` arrived live before `thread.subscribe` returned `lastReplayedSeq: 6`;
+    // the missing gap event (`seq: 6`) is still forwarded to existing listeners without duplicating `7`.
+    expect(snapshotsB).toHaveLength(1);
+    expect(eventsB).toEqual([7]);
+    expect(eventsA).toEqual([7, 6]);
+    expect(eventsLiveOnly).toEqual([7, 6]);
+
+    // Subsequent event seq 8 reaches all three listeners.
+    ws.emitMessage(
+      JSON.stringify({
+        type: "event",
+        topic: "thread:thread-2",
+        seq: 8,
+        event: { kind: "turn_completed", turn_id: "turn-2", finished_at_ms: 4_000 },
+      }),
+    );
+    expect(eventsA).toEqual([7, 6, 8]);
+    expect(eventsLiveOnly).toEqual([7, 6, 8]);
+    expect(eventsB).toEqual([7, 8]);
+
+    unsubA();
+    unsubLiveOnly();
+    unsubB();
+    client.dispose();
+  });
+
+  it("cleans up the subscription and sends thread.unsubscribe when a late joiner fails with DaemonRpcError after the original listener unsubscribes", async () => {
+    const client = new KingsCodeDaemonClient(() => SAMPLE_BOOTSTRAP);
+    const connectPromise = client.ensureConnected();
+    const ws = FakeWebSocket.instances[0]!;
+    authenticateSocket(ws);
+    await connectPromise;
+
+    const unsubA = client.subscribeThread("thread-rpc-err", {
+      onInitialSnapshot: () => undefined,
+      onEvent: () => undefined,
+      onDeltas: () => undefined,
+    });
+    await Promise.resolve();
+    const req1 = JSON.parse(String(ws.sent.at(-1))) as { id: string };
+    ws.emitMessage(
+      JSON.stringify({
+        type: "res",
+        id: req1.id,
+        ok: true,
+        result: {
+          thread: { id: "thread-rpc-err" },
+          turns: [],
+          events: [],
+          inFlight: { messages: [], pendingApprovals: [] },
+          lastReplayedSeq: 2,
+        },
+      }),
+    );
+    await Promise.resolve();
+
+    const errorsB: Error[] = [];
+    const unsubB = client.subscribeThread("thread-rpc-err", {
+      onInitialSnapshot: () => undefined,
+      onEvent: () => undefined,
+      onDeltas: () => undefined,
+      onError: (err) => errorsB.push(err),
+    });
+    await Promise.resolve();
+    const req2 = JSON.parse(String(ws.sent.at(-1))) as { id: string; method: string };
+    expect(req2.method).toBe("thread.subscribe");
+
+    // Original listener unsubscribes while late joiner hydration is in flight.
+    unsubA();
+    const sentBeforeError = ws.sent.length;
+
+    // Late joiner's subscribe RPC fails with DaemonRpcError.
+    ws.emitMessage(
+      JSON.stringify({
+        type: "res",
+        id: req2.id,
+        ok: false,
+        error: { code: "not_found", message: "Thread not found" },
+      }),
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(errorsB).toHaveLength(1);
+    expect(errorsB[0]?.message).toBe("Thread not found");
+
+    const postErrorFrames = ws.sent
+      .slice(sentBeforeError)
+      .map((raw) => JSON.parse(String(raw)) as { method: string; params?: { threadId?: string } });
+    expect(postErrorFrames).toEqual([
+      expect.objectContaining({
+        method: "thread.unsubscribe",
+        params: { threadId: "thread-rpc-err" },
+      }),
+    ]);
+
+    // A subsequent subscribe treats the thread as a fresh subscription rather than leaking the dead one.
+    const unsubC = client.subscribeThread("thread-rpc-err", {
+      onInitialSnapshot: () => undefined,
+      onEvent: () => undefined,
+      onDeltas: () => undefined,
+    });
+    await Promise.resolve();
+    const reqC = JSON.parse(String(ws.sent.at(-1))) as {
+      method: string;
+      params: { threadId: string; afterSeq: number };
+    };
+    expect(reqC.method).toBe("thread.subscribe");
+    expect(reqC.params).toEqual({ threadId: "thread-rpc-err", afterSeq: 0 });
+
+    unsubB();
+    unsubC();
+    client.dispose();
+  });
+
+  it("retries late-join hydration across WebSocket disconnect and reconnect without manual re-subscription", async () => {
+    vi.useFakeTimers();
+    const client = new KingsCodeDaemonClient(() => SAMPLE_BOOTSTRAP);
+    const connectPromise = client.ensureConnected();
+    const ws1 = FakeWebSocket.instances[0]!;
+    authenticateSocket(ws1);
+    await connectPromise;
+
+    const eventsA: number[] = [];
+    const unsubA = client.subscribeThread("thread-reconn", {
+      onInitialSnapshot: () => undefined,
+      onEvent: (seq) => eventsA.push(seq),
+      onDeltas: () => undefined,
+    });
+    await Promise.resolve();
+    const req1 = JSON.parse(String(ws1.sent.at(-1))) as { id: string };
+    ws1.emitMessage(
+      JSON.stringify({
+        type: "res",
+        id: req1.id,
+        ok: true,
+        result: {
+          thread: { id: "thread-reconn" },
+          turns: [],
+          events: [],
+          inFlight: { messages: [], pendingApprovals: [] },
+          lastReplayedSeq: 5,
+        },
+      }),
+    );
+    await Promise.resolve();
+
+    const snapshotsB: ThreadSubscribeResult[] = [];
+    const eventsB: number[] = [];
+    const errorsB: Error[] = [];
+    const unsubB = client.subscribeThread("thread-reconn", {
+      onInitialSnapshot: (snapshot) => snapshotsB.push(snapshot),
+      onEvent: (seq) => eventsB.push(seq),
+      onDeltas: () => undefined,
+      onError: (err) => errorsB.push(err),
+    });
+    await Promise.resolve();
+
+    // Disconnect mid-hydrateLateJoiner before req2 gets a response.
+    ws1.emitClose();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(errorsB).toHaveLength(0);
+    expect(snapshotsB).toHaveLength(0);
+
+    // Advance reconnect timer so ws2 connects and authenticates.
+    vi.advanceTimersByTime(250);
+    expect(FakeWebSocket.instances).toHaveLength(2);
+    const ws2 = FakeWebSocket.instances[1]!;
+    authenticateSocket(ws2);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const sentFrames = ws2.sent
+      .map(
+        (raw) =>
+          JSON.parse(String(raw)) as {
+            type: string;
+            id?: string;
+            method?: string;
+            params?: { threadId?: string; afterSeq?: number };
+          },
+      )
+      .filter((frame) => frame.type === "req" && frame.method === "thread.subscribe");
+    const lateJoinReq = sentFrames.find((frame) => frame.params?.afterSeq === 0);
+    expect(lateJoinReq).toBeDefined();
+
+    ws2.emitMessage(
+      JSON.stringify({
+        type: "res",
+        id: lateJoinReq!.id,
+        ok: true,
+        result: {
+          thread: { id: "thread-reconn" },
+          turns: [],
+          events: [],
+          inFlight: { messages: [], pendingApprovals: [] },
+          lastReplayedSeq: 5,
+        },
+      }),
+    );
+    await Promise.resolve();
+
+    expect(snapshotsB).toHaveLength(1);
+    expect(errorsB).toHaveLength(0);
+
+    // Subsequent live event on ws2 is delivered to the recovered late joiner.
+    ws2.emitMessage(
+      JSON.stringify({
+        type: "event",
+        topic: "thread:thread-reconn",
+        seq: 6,
+        event: { kind: "turn_completed", turn_id: "turn-2", finished_at_ms: 5_000 },
+      }),
+    );
+    expect(eventsB).toEqual([6]);
+    expect(eventsA).toEqual([6]);
+
+    unsubA();
+    unsubB();
     client.dispose();
   });
 });

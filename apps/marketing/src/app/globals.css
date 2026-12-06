@@ -196,12 +196,11 @@
     pointer-events: none;
     opacity: 0;
     transition: opacity 0.35s ease;
-    background:
-      radial-gradient(
-        420px circle at var(--mx, 50%) var(--my, 50%),
-        color-mix(in oklab, var(--accent) 13%, transparent),
-        transparent 46%
-      );
+    background: radial-gradient(
+      420px circle at var(--mx, 50%) var(--my, 50%),
+      color-mix(in oklab, var(--accent) 13%, transparent),
+      transparent 46%
+    );
   }
 
   .editorial-card::before,
@@ -255,7 +254,12 @@
 }
 
 .text-gradient-accent {
-  background-image: linear-gradient(100deg, var(--text-primary) 10%, var(--brand-from) 60%, var(--brand-to) 100%);
+  background-image: linear-gradient(
+    100deg,
+    var(--text-primary) 10%,
+    var(--brand-from) 60%,
+    var(--brand-to) 100%
+  );
   -webkit-background-clip: text;
   background-clip: text;
   color: transparent;

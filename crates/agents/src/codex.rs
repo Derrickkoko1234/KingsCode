@@ -33,7 +33,7 @@ use crate::acp::{
 };
 use crate::mcp_access::{MCP_SERVER_NAME, McpGrant, McpSessionProvider, lease_for_native};
 use crate::probe::wait_for_cancel;
-use crate::tool_output::truncate_middle;
+use crate::tool_output::{StreamedOutput, truncate_middle};
 use crate::usage_limit::acp_error_usage_limit;
 use crate::{TurnCheckpointHook, record_post_checkpoint};
 
@@ -317,23 +317,28 @@ fn tool_call_for(item: &Value) -> Option<(String, &'static str, Value)> {
 }
 
 /// `(status, output)` of a finished tool item.
-fn tool_result_for(item: &Value, streamed_output: Option<&String>) -> (String, Option<String>) {
+/// `streamed_output` is the command output streamed by `outputDelta`, already capped the way
+/// `truncate_middle` caps a finished output.
+fn tool_result_for(
+    item: &Value,
+    streamed_output: Option<StreamedOutput>,
+) -> (String, Option<String>) {
     let status = match str_field(item, "status") {
         Some("failed") | Some("declined") => "failed",
         _ => "completed",
     };
+    let cap = |text: String| truncate_middle(text, MAX_TOOL_OUTPUT_BYTES);
     let output = match str_field(item, "type") {
         Some("commandExecution") => match str_field(item, "aggregatedOutput").map(str::to_string) {
-            Some(output) => Some(output),
-            None => streamed_output.cloned(),
+            Some(output) => Some(cap(output)),
+            // Already cut exactly as `truncate_middle` cuts the whole output.
+            None => streamed_output.map(StreamedOutput::finish),
         },
-        Some("fileChange") => item.get("changes").map(change_diffs),
-        Some("mcpToolCall") => mcp_result_text(item),
+        Some("fileChange") => item.get("changes").map(change_diffs).map(cap),
+        Some("mcpToolCall") => mcp_result_text(item).map(cap),
         _ => None,
     };
-    let output = output
-        .filter(|text| !text.is_empty())
-        .map(|text| truncate_middle(text, MAX_TOOL_OUTPUT_BYTES));
+    let output = output.filter(|text| !text.is_empty());
     (status.to_string(), output)
 }
 
@@ -656,7 +661,8 @@ struct TurnState {
     thinking: Option<OpenBuffer>,
     content_index: u32,
     tool_calls: HashMap<String, String>,
-    tool_output: HashMap<String, String>,
+    /// Command output streamed so far, capped while it streams (see `StreamedOutput`).
+    tool_output: HashMap<String, StreamedOutput>,
     proposed_plan: bool,
     last_message: Option<String>,
     error: Option<(String, Option<Value>)>,
@@ -2081,7 +2087,7 @@ impl CodexActor {
                 {
                     turn.tool_output
                         .entry(item_id.to_string())
-                        .or_default()
+                        .or_insert_with(|| StreamedOutput::new(MAX_TOOL_OUTPUT_BYTES))
                         .push_str(delta);
                 }
             }
@@ -2305,7 +2311,7 @@ impl CodexActor {
                 }
                 self.file_changes.remove(&item_id);
                 let streamed = turn.tool_output.remove(&item_id);
-                let (status, output) = tool_result_for(item, streamed.as_ref());
+                let (status, output) = tool_result_for(item, streamed);
                 self.append_event(
                     Some(&turn.turn_id),
                     DurableEvent::ToolCallFinished {
@@ -2476,6 +2482,18 @@ impl CodexActor {
                 None
             }
             SessionCommand::Shutdown { reply } => Some(reply),
+            SessionCommand::ReportIdleState { reply } => {
+                let _ = reply.send(crate::acp::SessionIdleState {
+                    busy: self.turn.is_some()
+                        || self.pending_prompt.is_some()
+                        || self.interrupt_deadline.is_some()
+                        || !self.pending_approvals.is_empty()
+                        || !self.pending_inputs.is_empty(),
+                    has_process: self.process.is_some(),
+                    can_resume: true,
+                });
+                None
+            }
         }
     }
 
@@ -3256,9 +3274,10 @@ mod tests {
 
         let done =
             json!({ "type": "commandExecution", "status": "declined", "aggregatedOutput": null });
-        let streamed = "partial".to_string();
+        let mut streamed = StreamedOutput::new(MAX_TOOL_OUTPUT_BYTES);
+        streamed.push_str("partial");
         assert_eq!(
-            tool_result_for(&done, Some(&streamed)),
+            tool_result_for(&done, Some(streamed)),
             ("failed".to_string(), Some("partial".to_string()))
         );
         let mcp_done = json!({ "type": "mcpToolCall", "status": "completed",
@@ -3267,6 +3286,21 @@ mod tests {
             tool_result_for(&mcp_done, None),
             ("completed".to_string(), Some("sent".to_string()))
         );
+    }
+
+    #[test]
+    fn streamed_command_output_is_capped_while_streaming_like_at_completion() {
+        let delta = "line of output with ünïcödé and 😀\n";
+        let mut streamed = StreamedOutput::new(MAX_TOOL_OUTPUT_BYTES);
+        let mut whole = String::new();
+        for _ in 0..20_000 {
+            streamed.push_str(delta);
+            whole.push_str(delta);
+        }
+        let done = json!({ "type": "commandExecution", "status": "completed" });
+        let (status, output) = tool_result_for(&done, Some(streamed));
+        assert_eq!(status, "completed");
+        assert_eq!(output, Some(truncate_middle(whole, MAX_TOOL_OUTPUT_BYTES)));
     }
 
     #[test]

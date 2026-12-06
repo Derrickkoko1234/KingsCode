@@ -2,11 +2,13 @@
 //! managed worktrees, setup scripts, and live repository status subscriptions.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use kingscode_agents::text_generation::{CommitStyle, commit_message_prompt, pull_request_prompt};
-use kingscode_git::diff::{self, GitStatusSummary};
+use kingscode_git::diff::{self, GitStatusSummary, StatusOptions};
 use kingscode_git::pr::{self as pull_requests, PullRequestBranches, PullRequestDraft};
 use kingscode_git::source_control::{
     self, CloneJobSnapshot, GitRepositoryMetadata, PublishRepositoryRequest, StartCloneParams,
@@ -42,16 +44,316 @@ use kingscode_protocol::{
     WorkspaceWriteFileResult, WorktreeSetupCancelResult, WorktreeSetupSnapshot, WorktreeSetupStage,
     WorktreeSetupThreadParams, WorktreeSubmodulesMode,
 };
+use parking_lot::Mutex;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc, watch};
 use tracing::warn;
 use uuid::Uuid;
 
 use crate::DaemonState;
 use crate::project_folders;
 use crate::ws::{ConnectionSubscriptions, WsOutbound, map_agent_error};
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct InFlightStatusKey {
+    canonical_cwd: String,
+    max_untracked_line_count_files: Option<usize>,
+}
+
+type InFlightStatusResult = Result<Arc<GitStatusSummary>, GitError>;
+type InFlightStatusMap =
+    Mutex<HashMap<InFlightStatusKey, (u64, watch::Receiver<Option<InFlightStatusResult>>)>>;
+
+struct WatchedStatusStream {
+    tx: broadcast::Sender<Arc<GitStatusSummary>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+/// Deduplicates `diff::status` computations per watched worktree so multiple subscribers share
+/// one refresh broadcast, and coalesces concurrent in-flight status calls for the same path.
+pub struct GitStatusHub {
+    streams: Mutex<HashMap<String, WatchedStatusStream>>,
+    in_flight: Arc<InFlightStatusMap>,
+    next_in_flight_id: AtomicU64,
+}
+
+impl Default for GitStatusHub {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Subscription handle for a worktree's shared status refresh stream.
+/// Dropping the last subscription for a worktree aborts its shared watcher task and cleans up
+/// its map entry.
+pub struct WatchedStatusSubscription {
+    hub: Arc<GitStatusHub>,
+    watch_key: String,
+    rx: Option<broadcast::Receiver<Arc<GitStatusSummary>>>,
+}
+
+impl WatchedStatusSubscription {
+    /// Awaits the next shared status refresh for this worktree.
+    pub async fn recv(&mut self) -> Result<Arc<GitStatusSummary>, broadcast::error::RecvError> {
+        match self.rx.as_mut() {
+            Some(rx) => rx.recv().await,
+            None => Err(broadcast::error::RecvError::Closed),
+        }
+    }
+}
+
+impl Drop for WatchedStatusSubscription {
+    fn drop(&mut self) {
+        // Drop our receiver before checking `receiver_count()` so the count reflects our exit.
+        let _ = self.rx.take();
+        let removed_task = {
+            let mut guard = self.hub.streams.lock();
+            let should_remove = match guard.get(&self.watch_key) {
+                Some(entry) => entry.tx.receiver_count() == 0,
+                None => false,
+            };
+            if should_remove {
+                guard.remove(&self.watch_key).map(|entry| entry.task)
+            } else {
+                None
+            }
+        };
+        if let Some(task) = removed_task {
+            task.abort();
+        }
+    }
+}
+
+impl GitStatusHub {
+    /// Creates an empty status hub.
+    pub fn new() -> Self {
+        Self {
+            streams: Mutex::new(HashMap::new()),
+            in_flight: Arc::new(Mutex::new(HashMap::new())),
+            next_in_flight_id: AtomicU64::new(1),
+        }
+    }
+
+    /// Computes or joins an in-flight status computation for `(canonical_cwd, options)`.
+    ///
+    /// Runs `compute` inside a spawned task so cancelling one caller never aborts the shared
+    /// computation for other concurrent waiters.
+    pub async fn compute_status_with<F, Fut>(
+        &self,
+        canonical_cwd: String,
+        options: StatusOptions,
+        compute: F,
+    ) -> InFlightStatusResult
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = Result<GitStatusSummary, GitError>> + Send + 'static,
+    {
+        let key = InFlightStatusKey {
+            canonical_cwd,
+            max_untracked_line_count_files: options.max_untracked_line_count_files,
+        };
+        let mut rx = {
+            let mut guard = self.in_flight.lock();
+            if let Some((_, existing)) = guard.get(&key) {
+                existing.clone()
+            } else {
+                let my_id = self.next_in_flight_id.fetch_add(1, Ordering::Relaxed);
+                let (tx, rx) = watch::channel(None);
+                guard.insert(key.clone(), (my_id, rx.clone()));
+                let in_flight_map = Arc::clone(&self.in_flight);
+                let cleanup_key = key;
+                tokio::spawn(async move {
+                    let outcome = match compute().await {
+                        Ok(summary) => Ok(Arc::new(summary)),
+                        Err(err) => Err(err),
+                    };
+                    {
+                        let mut map = in_flight_map.lock();
+                        if let Some((current_id, _)) = map.get(&cleanup_key)
+                            && *current_id == my_id
+                        {
+                            map.remove(&cleanup_key);
+                        }
+                    }
+                    let _ = tx.send(Some(outcome));
+                });
+                rx
+            }
+        };
+        match rx.wait_for(|value| value.is_some()).await {
+            Ok(guard) => match guard.as_ref() {
+                Some(result) => result.clone(),
+                None => Err(GitError::Io("status refresh yielded no result".to_string())),
+            },
+            Err(_) => Err(GitError::Io("status refresh task aborted".to_string())),
+        }
+    }
+
+    /// Evicts any in-flight status entries for `cwd` so callers after a mutation start a fresh
+    /// computation instead of coalescing onto a pre-mutation run.
+    pub fn invalidate(&self, cwd: &str) {
+        let canonical_cwd = normalize_status_key(cwd);
+        let mut guard = self.in_flight.lock();
+        guard.retain(|k, _| k.canonical_cwd != canonical_cwd);
+    }
+
+    /// Async variant of [`Self::invalidate`] that offloads path canonicalization to a blocking
+    /// thread pool worker.
+    pub async fn invalidate_async(&self, cwd: &str) {
+        let canonical_cwd = normalize_status_key_async(cwd).await;
+        let mut guard = self.in_flight.lock();
+        guard.retain(|k, _| k.canonical_cwd != canonical_cwd);
+    }
+
+    /// Computes (or joins an in-flight computation of) `diff::status_with_options` for `cwd`.
+    pub async fn status(
+        &self,
+        state: &Arc<DaemonState>,
+        cwd: &str,
+        options: StatusOptions,
+    ) -> InFlightStatusResult {
+        let canonical_cwd = normalize_status_key_async(cwd).await;
+        let runner = Arc::clone(&state.git_runner);
+        let env_map = state.env_resolver.current_env();
+        let path = PathBuf::from(cwd);
+        self.compute_status_with(canonical_cwd, options, move || async move {
+            diff::status_with_options(&runner, &path, &env_map, options).await
+        })
+        .await
+    }
+
+    /// Subscribes to shared watcher-driven status refreshes for `watch_key`, spawning at most
+    /// one refresh task per watched worktree regardless of subscriber count.
+    pub fn subscribe_watched(
+        self: &Arc<Self>,
+        watch_key: String,
+        state: Arc<DaemonState>,
+    ) -> WatchedStatusSubscription {
+        let watcher_rx = state.workspace_watcher.subscribe();
+        let key_for_compute = watch_key.clone();
+        let compute_fn = Arc::new(move || {
+            let runner = Arc::clone(&state.git_runner);
+            let env_now = state.env_resolver.current_env();
+            let path = PathBuf::from(&key_for_compute);
+            async move {
+                diff::status_with_options(&runner, &path, &env_now, StatusOptions::WATCHED).await
+            }
+        });
+        self.subscribe_watched_with(watch_key, watcher_rx, compute_fn)
+    }
+
+    fn subscribe_watched_with<F, Fut>(
+        self: &Arc<Self>,
+        watch_key: String,
+        mut watcher_rx: broadcast::Receiver<String>,
+        compute_fn: Arc<F>,
+    ) -> WatchedStatusSubscription
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<GitStatusSummary, GitError>> + Send + 'static,
+    {
+        let mut guard = self.streams.lock();
+        if let Some(existing) = guard.get(&watch_key)
+            && !existing.task.is_finished()
+        {
+            let rx = existing.tx.subscribe();
+            return WatchedStatusSubscription {
+                hub: Arc::clone(self),
+                watch_key,
+                rx: Some(rx),
+            };
+        }
+
+        let (tx, rx) = broadcast::channel::<Arc<GitStatusSummary>>(16);
+        let tx_task = tx.clone();
+        let hub_weak = Arc::downgrade(self);
+        let key_for_task = watch_key.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                match watcher_rx.recv().await {
+                    Ok(changed_key) => {
+                        if changed_key != key_for_task {
+                            continue;
+                        }
+                        // Coalesce additional watcher ticks that queued while the previous refresh ran.
+                        while watcher_rx.try_recv().is_ok() {}
+                        if tx_task.receiver_count() == 0 {
+                            break;
+                        }
+                        let Some(hub) = hub_weak.upgrade() else {
+                            break;
+                        };
+                        let compute_clone = Arc::clone(&compute_fn);
+                        match hub
+                            .compute_status_with(
+                                key_for_task.clone(),
+                                StatusOptions::WATCHED,
+                                move || compute_clone(),
+                            )
+                            .await
+                        {
+                            Ok(summary) => {
+                                let _ = tx_task.send(summary);
+                            }
+                            Err(err) => {
+                                warn!(cwd = %key_for_task, error = %err, "failed refreshing watched git status");
+                            }
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            if let Some(hub) = hub_weak.upgrade() {
+                let mut streams = hub.streams.lock();
+                let should_remove = match streams.get(&key_for_task) {
+                    Some(entry) => entry.tx.receiver_count() == 0,
+                    None => false,
+                };
+                if should_remove {
+                    streams.remove(&key_for_task);
+                }
+            }
+        });
+
+        guard.insert(watch_key.clone(), WatchedStatusStream { tx, task });
+        WatchedStatusSubscription {
+            hub: Arc::clone(self),
+            watch_key,
+            rx: Some(rx),
+        }
+    }
+
+    /// Aborts all shared watched-status refresh tasks during daemon shutdown.
+    pub fn shutdown_all(&self) {
+        let mut guard = self.streams.lock();
+        for (_, stream) in guard.drain() {
+            stream.task.abort();
+        }
+    }
+
+    #[cfg(test)]
+    fn active_stream_count(&self) -> usize {
+        self.streams.lock().len()
+    }
+}
+
+fn normalize_status_key(cwd: &str) -> String {
+    let trimmed = cwd.trim();
+    kingscode_git::watcher::normalize_watch_path(Path::new(trimmed))
+        .to_string_lossy()
+        .into_owned()
+}
+
+async fn normalize_status_key_async(cwd: &str) -> String {
+    let owned = cwd.to_string();
+    match tokio::task::spawn_blocking(move || normalize_status_key(&owned)).await {
+        Ok(key) => key,
+        Err(_) => cwd.to_string(),
+    }
+}
 
 fn parse_params<T: DeserializeOwned>(params: Value) -> Result<T, RpcError> {
     match serde_json::from_value(params) {
@@ -914,12 +1216,15 @@ pub(crate) async fn dispatch_workspace_or_git_rpc(
                 Ok(p) => p,
                 Err(e) => return Err(e),
             };
-            let env_map = state.env_resolver.current_env();
-            let st = match diff::status(&state.git_runner, Path::new(&parsed.cwd), &env_map).await {
+            let st = match state
+                .git_status_hub
+                .status(state, &parsed.cwd, StatusOptions::FULL)
+                .await
+            {
                 Ok(s) => s,
                 Err(err) => return Err(map_git_error(err)),
             };
-            serialize_result(git_status_to_protocol(st))
+            serialize_result(git_status_to_protocol((*st).clone()))
         }
         "git.list_refs" => {
             let parsed: GitListRefsParams = match parse_params(params) {
@@ -981,6 +1286,7 @@ pub(crate) async fn dispatch_workspace_or_git_rpc(
                 Ok(r) => r,
                 Err(err) => return Err(map_git_error(err)),
             };
+            state.git_status_hub.invalidate_async(&parsed.cwd).await;
             serialize_result(GitCreateRefResult { ref_name })
         }
         "git.switch_ref" => {
@@ -1000,6 +1306,7 @@ pub(crate) async fn dispatch_workspace_or_git_rpc(
                 Ok(r) => r,
                 Err(err) => return Err(map_git_error(err)),
             };
+            state.git_status_hub.invalidate_async(&parsed.cwd).await;
             serialize_result(GitSwitchRefResult { ref_name })
         }
         "git.init" => {
@@ -1013,6 +1320,7 @@ pub(crate) async fn dispatch_workspace_or_git_rpc(
             {
                 return Err(map_git_error(err));
             }
+            state.git_status_hub.invalidate_async(&parsed.cwd).await;
             Ok(json!({}))
         }
         "git.pull" => {
@@ -1026,6 +1334,7 @@ pub(crate) async fn dispatch_workspace_or_git_rpc(
                     Ok(res) => res,
                     Err(err) => return Err(map_git_error(err)),
                 };
+            state.git_status_hub.invalidate_async(&parsed.cwd).await;
             serialize_result(GitPullResult {
                 status,
                 ref_name,
@@ -1069,6 +1378,8 @@ pub(crate) async fn dispatch_workspace_or_git_rpc(
                 Ok(c) => c,
                 Err(err) => return Err(map_git_error(err)),
             };
+            state.git_status_hub.invalidate_async(&parsed.cwd).await;
+            state.git_status_hub.invalidate_async(&created.path).await;
             serialize_result(GitCreateWorktreeResult {
                 path: created.path,
                 ref_name: created.branch,
@@ -1099,6 +1410,8 @@ pub(crate) async fn dispatch_workspace_or_git_rpc(
             {
                 return Err(map_git_error(err));
             }
+            state.git_status_hub.invalidate_async(&parsed.cwd).await;
+            state.git_status_hub.invalidate_async(&parsed.path).await;
             serialize_result(GitRemoveWorktreeResult { removed: true })
         }
         "git.branch_merged" => {
@@ -1256,6 +1569,7 @@ pub(crate) async fn dispatch_workspace_or_git_rpc(
             {
                 return Err(map_git_error(err));
             }
+            state.git_status_hub.invalidate_async(&parsed.cwd).await;
             Ok(json!({}))
         }
         "git.discard_file" => {
@@ -1274,6 +1588,7 @@ pub(crate) async fn dispatch_workspace_or_git_rpc(
             {
                 return Err(map_git_error(err));
             }
+            state.git_status_hub.invalidate_async(&parsed.cwd).await;
             Ok(json!({}))
         }
         "git.run_stacked_action" => {
@@ -1385,6 +1700,7 @@ pub(crate) async fn dispatch_workspace_or_git_rpc(
                         feature: "pr_created",
                     });
             }
+            state.git_status_hub.invalidate_async(&parsed.cwd).await;
             serialize_result(GitRunStackedActionResult {
                 action: parsed.action,
                 branch_created: outcome.branch_created,
@@ -1506,6 +1822,10 @@ pub(crate) async fn dispatch_workspace_or_git_rpc(
                 .track(crate::telemetry::TelemetryEvent::FeatureUsed {
                     feature: "pr_checkout",
                 });
+            state.git_status_hub.invalidate_async(&parsed.cwd).await;
+            if let Some(ref wt_path) = worktree_path {
+                state.git_status_hub.invalidate_async(wt_path).await;
+            }
             serialize_result(GitPreparePullRequestThreadResult {
                 pull_request: pull_request_status(info),
                 branch,
@@ -1532,53 +1852,29 @@ pub(crate) async fn dispatch_workspace_or_git_rpc(
             };
             if !watch_key.is_empty() {
                 if let Some(tx_clone) = reply_tx.upgrade() {
-                    let mut rx = state.workspace_watcher.subscribe();
-                    let st_clone = Arc::clone(state);
+                    let mut status_sub = state
+                        .git_status_hub
+                        .subscribe_watched(watch_key.clone(), Arc::clone(state));
                     let client_cwd = parsed.cwd.clone();
-                    let key_clone = watch_key.clone();
                     let handle = tokio::spawn(async move {
                         loop {
-                            match rx.recv().await {
-                                Ok(changed_key) => {
-                                    if changed_key != key_clone {
-                                        continue;
-                                    }
-                                    // Notifications that queued while the last refresh ran
-                                    // are covered by this one refresh.
-                                    while rx.try_recv().is_ok() {}
-                                    let env_now = st_clone.env_resolver.current_env();
-                                    match diff::status(
-                                        &st_clone.git_runner,
-                                        Path::new(&client_cwd),
-                                        &env_now,
-                                    )
-                                    .await
+                            match status_sub.recv().await {
+                                Ok(sum) => {
+                                    let dto = git_status_to_protocol((*sum).clone());
+                                    if let Ok(payload) = serde_json::to_value(dto)
+                                        && tx_clone
+                                            .send(WsOutbound::text(ServerFrame::TopicEvent {
+                                                topic: format!("git:{client_cwd}"),
+                                                payload,
+                                            }))
+                                            .await
+                                            .is_err()
                                     {
-                                        Ok(sum) => {
-                                            let dto = git_status_to_protocol(sum);
-                                            if let Ok(payload) = serde_json::to_value(dto)
-                                                && tx_clone
-                                                    .send(WsOutbound::text(
-                                                        ServerFrame::TopicEvent {
-                                                            topic: format!("git:{client_cwd}"),
-                                                            payload,
-                                                        },
-                                                    ))
-                                                    .await
-                                                    .is_err()
-                                            {
-                                                break;
-                                            }
-                                        }
-                                        Err(err) => {
-                                            warn!(cwd = %client_cwd, error = %err, "failed refreshing watched git status");
-                                        }
+                                        break;
                                     }
                                 }
-                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                                    continue;
-                                }
-                                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                                Err(broadcast::error::RecvError::Closed) => break,
                             }
                         }
                     });
@@ -1587,12 +1883,15 @@ pub(crate) async fn dispatch_workspace_or_git_rpc(
                     state.workspace_watcher.unwatch(&watch_key);
                 }
             }
-            let initial =
-                match diff::status(&state.git_runner, Path::new(&parsed.cwd), &env_map).await {
-                    Ok(s) => s,
-                    Err(err) => return Err(map_git_error(err)),
-                };
-            serialize_result(git_status_to_protocol(initial))
+            let initial = match state
+                .git_status_hub
+                .status(state, &parsed.cwd, StatusOptions::WATCHED)
+                .await
+            {
+                Ok(s) => s,
+                Err(err) => return Err(map_git_error(err)),
+            };
+            serialize_result(git_status_to_protocol((*initial).clone()))
         }
         "git.unsubscribe_status" => {
             let parsed: GitCwdParams = match parse_params(params) {
@@ -1791,6 +2090,7 @@ pub(crate) async fn dispatch_workspace_or_git_rpc(
                 Ok(res) => res,
                 Err(err) => return Err(map_git_error(err)),
             };
+            state.git_status_hub.invalidate_async(&parsed.cwd).await;
             serialize_result(GitPublishRepositoryResult {
                 provider: result.provider,
                 remote_name: result.remote_name,
@@ -2189,5 +2489,241 @@ mod tests {
             }
             assert_eq!(read_repository_instructions(repo.path(), "CLAUDE.md"), "");
         }
+    }
+
+    fn sample_status(ref_name: &str) -> GitStatusSummary {
+        GitStatusSummary {
+            is_repo: true,
+            has_primary_remote: true,
+            is_default_ref: true,
+            ref_name: Some(ref_name.to_string()),
+            has_working_tree_changes: false,
+            root_path: Some("/repo".to_string()),
+            files: Vec::new(),
+            insertions: 0,
+            deletions: 0,
+            default_base_ref: Some("main".to_string()),
+            branch_insertions: 0,
+            branch_deletions: 0,
+            has_upstream: true,
+            ahead_count: 0,
+            behind_count: 0,
+            ahead_of_default_count: 0,
+            refs_digest: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn git_status_hub_fans_out_one_refresh_to_multiple_subscribers_and_cleans_up() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let hub = Arc::new(GitStatusHub::new());
+        let (watcher_tx, _) = broadcast::channel::<String>(16);
+        let compute_calls = Arc::new(AtomicUsize::new(0));
+        let calls_for_fn = Arc::clone(&compute_calls);
+        let compute_fn = Arc::new(move || {
+            let counter = Arc::clone(&calls_for_fn);
+            async move {
+                let n = counter.fetch_add(1, Ordering::SeqCst) + 1;
+                Ok(sample_status(&format!("branch-{n}")))
+            }
+        });
+
+        let mut sub1 = hub.subscribe_watched_with(
+            "/repo/a".to_string(),
+            watcher_tx.subscribe(),
+            Arc::clone(&compute_fn),
+        );
+        let mut sub2 = hub.subscribe_watched_with(
+            "/repo/a".to_string(),
+            watcher_tx.subscribe(),
+            Arc::clone(&compute_fn),
+        );
+        let mut sub3 = hub.subscribe_watched_with(
+            "/repo/a".to_string(),
+            watcher_tx.subscribe(),
+            Arc::clone(&compute_fn),
+        );
+        assert_eq!(hub.active_stream_count(), 1);
+
+        let _ = watcher_tx.send("/repo/a".to_string());
+        let r1 = tokio::time::timeout(Duration::from_secs(2), sub1.recv()).await;
+        let r2 = tokio::time::timeout(Duration::from_secs(2), sub2.recv()).await;
+        let r3 = tokio::time::timeout(Duration::from_secs(2), sub3.recv()).await;
+        let (Ok(Ok(s1)), Ok(Ok(s2)), Ok(Ok(s3))) = (r1, r2, r3) else {
+            panic!("expected all 3 subscribers to receive fanned-out status");
+        };
+        assert_eq!(compute_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(s1.ref_name.as_deref(), Some("branch-1"));
+        assert_eq!(s2.ref_name.as_deref(), Some("branch-1"));
+        assert_eq!(s3.ref_name.as_deref(), Some("branch-1"));
+        assert!(Arc::ptr_eq(&s1, &s2));
+        assert!(Arc::ptr_eq(&s2, &s3));
+
+        // Dropping all subscribers cleans up the shared refresh stream.
+        drop(sub1);
+        drop(sub2);
+        assert_eq!(hub.active_stream_count(), 1);
+        drop(sub3);
+        assert_eq!(hub.active_stream_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn git_status_hub_coalesces_concurrent_in_flight_computations() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let hub = Arc::new(GitStatusHub::new());
+        let compute_calls = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new(tokio::sync::Notify::new());
+
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let h = Arc::clone(&hub);
+            let calls = Arc::clone(&compute_calls);
+            let g = Arc::clone(&gate);
+            handles.push(tokio::spawn(async move {
+                h.compute_status_with("/repo/shared".to_string(), StatusOptions::FULL, move || {
+                    let c = Arc::clone(&calls);
+                    let notify = Arc::clone(&g);
+                    async move {
+                        c.fetch_add(1, Ordering::SeqCst);
+                        notify.notified().await;
+                        Ok(sample_status("main"))
+                    }
+                })
+                .await
+            }));
+        }
+
+        // Wait briefly so all 4 callers register against the same in-flight key.
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        gate.notify_waiters();
+
+        for handle in handles {
+            let joined = match handle.await {
+                Ok(res) => res,
+                Err(err) => panic!("join: {err}"),
+            };
+            let summary = match joined {
+                Ok(s) => s,
+                Err(err) => panic!("status: {err}"),
+            };
+            assert_eq!(summary.ref_name.as_deref(), Some("main"));
+        }
+        assert_eq!(compute_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn git_status_hub_invalidate_prevents_joining_stale_in_flight_and_keeps_new_entry() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let hub = Arc::new(GitStatusHub::new());
+        let compute_calls = Arc::new(AtomicUsize::new(0));
+        let old_started = Arc::new(tokio::sync::Notify::new());
+        let old_gate = Arc::new(tokio::sync::Notify::new());
+        let new_started = Arc::new(tokio::sync::Notify::new());
+        let new_gate = Arc::new(tokio::sync::Notify::new());
+
+        let old_handle = {
+            let h = Arc::clone(&hub);
+            let calls = Arc::clone(&compute_calls);
+            let started = Arc::clone(&old_started);
+            let gate = Arc::clone(&old_gate);
+            tokio::spawn(async move {
+                h.compute_status_with("/repo/mutated".to_string(), StatusOptions::FULL, move || {
+                    let c = Arc::clone(&calls);
+                    async move {
+                        c.fetch_add(1, Ordering::SeqCst);
+                        started.notify_one();
+                        gate.notified().await;
+                        Ok(sample_status("before-mutation"))
+                    }
+                })
+                .await
+            })
+        };
+
+        old_started.notified().await;
+        assert_eq!(compute_calls.load(Ordering::SeqCst), 1);
+
+        // Mutating Git RPC invalidates the pre-mutation in-flight entry.
+        hub.invalidate("/repo/mutated");
+
+        let new_handle = {
+            let h = Arc::clone(&hub);
+            let calls = Arc::clone(&compute_calls);
+            let started = Arc::clone(&new_started);
+            let gate = Arc::clone(&new_gate);
+            tokio::spawn(async move {
+                h.compute_status_with("/repo/mutated".to_string(), StatusOptions::FULL, move || {
+                    let c = Arc::clone(&calls);
+                    async move {
+                        c.fetch_add(1, Ordering::SeqCst);
+                        started.notify_one();
+                        gate.notified().await;
+                        Ok(sample_status("after-mutation"))
+                    }
+                })
+                .await
+            })
+        };
+
+        new_started.notified().await;
+        assert_eq!(compute_calls.load(Ordering::SeqCst), 2);
+
+        // Completing the pre-mutation computation must NOT remove the newer entry from `in_flight`.
+        old_gate.notify_waiters();
+        let old_res = match tokio::time::timeout(Duration::from_secs(2), old_handle).await {
+            Ok(Ok(res)) => res,
+            other => panic!("unexpected old_handle join: {other:?}"),
+        };
+        let old_summary = match old_res {
+            Ok(s) => s,
+            Err(err) => panic!("old status error: {err}"),
+        };
+        assert_eq!(old_summary.ref_name.as_deref(), Some("before-mutation"));
+
+        // A third caller after old finishes must still coalesce onto the new computation.
+        let joined_handle = {
+            let h = Arc::clone(&hub);
+            let calls = Arc::clone(&compute_calls);
+            tokio::spawn(async move {
+                h.compute_status_with("/repo/mutated".to_string(), StatusOptions::FULL, move || {
+                    let c = Arc::clone(&calls);
+                    async move {
+                        c.fetch_add(1, Ordering::SeqCst);
+                        Ok(sample_status("unexpected-third"))
+                    }
+                })
+                .await
+            })
+        };
+
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert_eq!(compute_calls.load(Ordering::SeqCst), 2);
+        new_gate.notify_waiters();
+
+        let new_res = match tokio::time::timeout(Duration::from_secs(2), new_handle).await {
+            Ok(Ok(res)) => res,
+            other => panic!("unexpected new_handle join: {other:?}"),
+        };
+        let joined_res = match tokio::time::timeout(Duration::from_secs(2), joined_handle).await {
+            Ok(Ok(res)) => res,
+            other => panic!("unexpected joined_handle join: {other:?}"),
+        };
+        let new_summary = match new_res {
+            Ok(s) => s,
+            Err(err) => panic!("new status error: {err}"),
+        };
+        let joined_summary = match joined_res {
+            Ok(s) => s,
+            Err(err) => panic!("joined status error: {err}"),
+        };
+        assert_eq!(new_summary.ref_name.as_deref(), Some("after-mutation"));
+        assert_eq!(joined_summary.ref_name.as_deref(), Some("after-mutation"));
+        assert_eq!(compute_calls.load(Ordering::SeqCst), 2);
     }
 }

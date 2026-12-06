@@ -147,34 +147,41 @@ async fn pick_theme_files(app: tauri::AppHandle) -> Result<Option<Vec<PickedThem
         Err(err) => return Err(format!("File picker failed: {err}")),
     };
 
-    let mut files = Vec::new();
-    for file_path in paths {
-        let path = match file_path.into_path() {
-            Ok(path) => path,
-            Err(err) => return Err(format!("Unsupported file location: {err}")),
-        };
-        let metadata = match std::fs::metadata(&path) {
-            Ok(metadata) => metadata,
-            Err(err) => return Err(format!("Could not read file: {err}")),
-        };
-        if metadata.len() > MAX_PICKED_THEME_FILE_BYTES {
-            return Err("Theme file is too large.".to_string());
+    let read_result = tauri::async_runtime::spawn_blocking(move || {
+        let mut files = Vec::new();
+        for file_path in paths {
+            let path = match file_path.into_path() {
+                Ok(path) => path,
+                Err(err) => return Err(format!("Unsupported file location: {err}")),
+            };
+            let metadata = match std::fs::metadata(&path) {
+                Ok(metadata) => metadata,
+                Err(err) => return Err(format!("Could not read file: {err}")),
+            };
+            if metadata.len() > MAX_PICKED_THEME_FILE_BYTES {
+                return Err("Theme file is too large.".to_string());
+            }
+            let text = match std::fs::read_to_string(&path) {
+                Ok(text) => text,
+                Err(err) => return Err(format!("Could not read file: {err}")),
+            };
+            let name = match path.file_name() {
+                Some(name) => name.to_string_lossy().into_owned(),
+                None => continue,
+            };
+            files.push(PickedThemeFile {
+                name,
+                size: metadata.len(),
+                text,
+            });
         }
-        let text = match std::fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(err) => return Err(format!("Could not read file: {err}")),
-        };
-        let name = match path.file_name() {
-            Some(name) => name.to_string_lossy().into_owned(),
-            None => continue,
-        };
-        files.push(PickedThemeFile {
-            name,
-            size: metadata.len(),
-            text,
-        });
+        Ok(Some(files))
+    })
+    .await;
+    match read_result {
+        Ok(result) => result,
+        Err(err) => Err(format!("Could not read theme files: {err}")),
     }
-    Ok(Some(files))
 }
 
 /// Asks the user where to save `contents` and writes it there. Returns whether a file was saved.
@@ -203,8 +210,11 @@ async fn save_text_file(
         Ok(path) => path,
         Err(err) => return Err(format!("Unsupported file location: {err}")),
     };
-    match std::fs::write(&path, contents) {
-        Ok(()) => Ok(true),
+    let write_result =
+        tauri::async_runtime::spawn_blocking(move || std::fs::write(&path, contents)).await;
+    match write_result {
+        Ok(Ok(())) => Ok(true),
+        Ok(Err(err)) => Err(format!("Could not save file: {err}")),
         Err(err) => Err(format!("Could not save file: {err}")),
     }
 }
@@ -253,25 +263,31 @@ fn get_daemon_bootstrap(
 }
 
 #[tauri::command]
-fn list_available_editors(
+async fn list_available_editors(
     state: tauri::State<'_, DesktopDaemonState>,
-) -> Vec<editor::ExternalEditor> {
+    refresh: Option<bool>,
+) -> Result<Vec<editor::ExternalEditor>, String> {
     let env = state.daemon.state().env_resolver.current_env();
-    editor::detect_installed_editors(&env)
+    let force_refresh = matches!(refresh, Some(true));
+    match tauri::async_runtime::spawn_blocking(move || {
+        editor::detect_installed_editors_cached(&env, force_refresh)
+    })
+    .await
+    {
+        Ok(editors) => Ok(editors),
+        Err(err) => Err(format!("Failed to detect installed editors: {err}")),
+    }
 }
 
 #[tauri::command]
-fn open_in_editor(
+async fn open_in_editor(
     state: tauri::State<'_, DesktopDaemonState>,
     editor_id: editor::ExternalEditor,
     path: String,
 ) -> Result<(), String> {
     let store = &state.daemon.state().store;
-    let (projects_result, threads_result) = state.runtime_handle.block_on(async {
-        let projects = store.list_projects().await;
-        let threads = store.list_threads(None, true).await;
-        (projects, threads)
-    });
+    let (projects_result, threads_result) =
+        tokio::join!(store.list_projects(), store.list_threads(None, true));
     let projects = match projects_result {
         Ok(list) => list,
         Err(err) => return Err(format!("Failed to list registered workspaces: {err}")),
@@ -297,16 +313,20 @@ fn open_in_editor(
     ));
 
     let env = state.daemon.state().env_resolver.current_env();
-    editor::open_in_editor(editor_id, Path::new(&path), &roots, &env)
+    let launch_result = tauri::async_runtime::spawn_blocking(move || {
+        editor::open_in_editor(editor_id, Path::new(&path), &roots, &env)
+    })
+    .await;
+    match launch_result {
+        Ok(result) => result,
+        Err(err) => Err(format!("Failed to launch external editor: {err}")),
+    }
 }
 
-fn registered_workspace_roots(state: &DesktopDaemonState) -> Result<Vec<String>, String> {
+async fn registered_workspace_roots(state: &DesktopDaemonState) -> Result<Vec<String>, String> {
     let store = &state.daemon.state().store;
-    let (projects_result, threads_result) = state.runtime_handle.block_on(async {
-        let projects = store.list_projects().await;
-        let threads = store.list_threads(None, true).await;
-        (projects, threads)
-    });
+    let (projects_result, threads_result) =
+        tokio::join!(store.list_projects(), store.list_threads(None, true));
     let projects = match projects_result {
         Ok(projects) => projects,
         Err(error) => return Err(format!("Could not list registered projects: {error}")),
@@ -333,7 +353,7 @@ fn filesystem_browse(partial_path: String, cwd: Option<String>) -> Result<Value,
 }
 
 #[tauri::command]
-fn projects_list_entries(
+async fn projects_list_entries(
     state: tauri::State<'_, DesktopDaemonState>,
     cwd: String,
     directory_path: Option<String>,
@@ -342,11 +362,18 @@ fn projects_list_entries(
         Some(path) => path,
         None => String::new(),
     };
-    let roots = match registered_workspace_roots(&state) {
+    let roots = match registered_workspace_roots(&state).await {
         Ok(roots) => roots,
         Err(error) => return Err(error),
     };
-    local_fs::list_project_entries(&cwd, &directory_path, &roots)
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        local_fs::list_project_entries(&cwd, &directory_path, &roots)
+    })
+    .await;
+    match result {
+        Ok(listing) => listing,
+        Err(error) => Err(format!("Could not list project entries: {error}")),
+    }
 }
 
 #[derive(Deserialize)]
@@ -362,12 +389,13 @@ struct VcsListRefsCommandInput {
 }
 
 #[tauri::command]
-fn vcs_list_refs(
+async fn vcs_list_refs(
     state: tauri::State<'_, DesktopDaemonState>,
     input: VcsListRefsCommandInput,
 ) -> Result<Value, String> {
     // This command always reads Git directly, so the cache refresh hint needs no extra handling.
     let _ = input.refresh;
+    let cwd = input.cwd;
     let query = match input.query {
         Some(query) => query,
         None => String::new(),
@@ -388,19 +416,26 @@ fn vcs_list_refs(
         Some(limit) => limit,
         None => 100,
     };
-    let roots = match registered_workspace_roots(&state) {
+    let roots = match registered_workspace_roots(&state).await {
         Ok(roots) => roots,
         Err(error) => return Err(error),
     };
-    local_fs::list_git_refs(
-        &input.cwd,
-        &query,
-        cursor,
-        limit,
-        include_matching_remote_refs,
-        &ref_kind,
-        &roots,
-    )
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        local_fs::list_git_refs(
+            &cwd,
+            &query,
+            cursor,
+            limit,
+            include_matching_remote_refs,
+            &ref_kind,
+            &roots,
+        )
+    })
+    .await;
+    match result {
+        Ok(refs) => refs,
+        Err(error) => Err(format!("Could not list Git refs: {error}")),
+    }
 }
 
 const UPDATE_STATE_EVENT: &str = "kingscode://update-state";

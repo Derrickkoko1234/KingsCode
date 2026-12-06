@@ -5,19 +5,46 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
 use crate::GitError;
 use crate::checkpoint::{
-    TempIndexFile, command_failed, git_ok, git_raw, resolve_repo_context, trimmed_text,
+    TempIndexFile, command_failed, git_ok, resolve_repo_context, trimmed_text,
 };
-use crate::runner::{DEFAULT_GIT_READ_TIMEOUT, DEFAULT_GIT_WRITE_TIMEOUT, GitRunner};
-use crate::workspace_fs::write_file;
+use crate::runner::{
+    DEFAULT_GIT_READ_TIMEOUT, DEFAULT_GIT_WRITE_TIMEOUT, GitRunner, trim_incomplete_utf8_tail,
+};
+use crate::workspace_fs::{MAX_READ_FILE_BYTES, write_file};
 
 const MAX_DIFF_PATCH_BYTES: usize = 4 * 1024 * 1024;
 const MAX_UNTRACKED_DIFF_FILE_BYTES: usize = 512 * 1024;
+
+/// Controls how [`status_with_options`] computes repository status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StatusOptions {
+    /// Maximum number of untracked files for which [`status_with_options`] reads file bodies to
+    /// count added lines (`None` = unlimited, `Some(0)` = never read untracked file bodies).
+    pub max_untracked_line_count_files: Option<usize>,
+}
+
+impl StatusOptions {
+    /// Full status including line counts for untracked files.
+    pub const FULL: Self = Self {
+        max_untracked_line_count_files: None,
+    };
+
+    /// Lightweight status that reports untracked file paths without reading their contents.
+    pub const LIGHTWEIGHT: Self = Self {
+        max_untracked_line_count_files: Some(0),
+    };
+
+    /// Watcher refresh status that counts untracked lines when at most 32 untracked files exist.
+    pub const WATCHED: Self = Self {
+        max_untracked_line_count_files: Some(32),
+    };
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkingTreeFileStat {
@@ -164,70 +191,10 @@ pub(crate) async fn detect_default_branch(
     root: &Path,
     base_env: &BTreeMap<String, String>,
 ) -> Option<String> {
-    if let Ok(out) = runner
-        .run(
-            root,
-            base_env,
-            &[
-                "symbolic-ref",
-                "--quiet",
-                "--short",
-                "refs/remotes/origin/HEAD",
-            ],
-            true,
-            DEFAULT_GIT_READ_TIMEOUT,
-            None,
-        )
-        .await
-        && out.success
-    {
-        let raw = out.stdout_lossy().trim().to_string();
-        if let Some(stripped) = raw.strip_prefix("origin/")
-            && !stripped.is_empty()
-        {
-            return Some(stripped.to_string());
-        }
+    match runner.repo_metadata(root, base_env).await {
+        Ok(meta) => meta.default_branch,
+        Err(_) => None,
     }
-    for candidate in ["main", "master"] {
-        if runner
-            .run(
-                root,
-                base_env,
-                &[
-                    "show-ref",
-                    "--verify",
-                    "--quiet",
-                    &format!("refs/heads/{candidate}"),
-                ],
-                true,
-                DEFAULT_GIT_READ_TIMEOUT,
-                None,
-            )
-            .await
-            .is_ok_and(|o| o.success)
-        {
-            return Some(candidate.to_string());
-        }
-    }
-    None
-}
-
-async fn has_origin_remote(
-    runner: &GitRunner,
-    root: &Path,
-    base_env: &BTreeMap<String, String>,
-) -> bool {
-    runner
-        .run(
-            root,
-            base_env,
-            &["config", "--get", "remote.origin.url"],
-            true,
-            DEFAULT_GIT_READ_TIMEOUT,
-            None,
-        )
-        .await
-        .is_ok_and(|o| o.success)
 }
 
 fn parse_numstat_z(bytes: &[u8], out: &mut HashMap<String, (u32, u32)>) {
@@ -312,14 +279,29 @@ fn worktree_map(porcelain: &str) -> HashMap<String, String> {
     map
 }
 
-/// Computes local repository status summary (working tree changes, branch stats, ahead/behind).
+/// Computes local repository status summary (working tree changes, branch stats, ahead/behind),
+/// including untracked file line counts.
 pub async fn status(
     runner: &GitRunner,
     cwd: &Path,
     base_env: &BTreeMap<String, String>,
 ) -> Result<GitStatusSummary, GitError> {
-    let root = match runner.repo_root(cwd, base_env).await {
-        Ok(r) => r,
+    status_with_options(runner, cwd, base_env, StatusOptions::FULL).await
+}
+
+/// Computes local repository status summary with configurable [`StatusOptions`].
+///
+/// Uses cached stable repository metadata (`toplevel`, default branch, origin remote) to avoid
+/// redundant Git queries, and offloads untracked-file reads to a blocking worker thread when
+/// enabled by `options.max_untracked_line_count_files`.
+pub async fn status_with_options(
+    runner: &GitRunner,
+    cwd: &Path,
+    base_env: &BTreeMap<String, String>,
+    options: StatusOptions,
+) -> Result<GitStatusSummary, GitError> {
+    let metadata = match runner.repo_metadata(cwd, base_env).await {
+        Ok(meta) => meta,
         Err(GitError::NotARepository(_)) => {
             return Ok(GitStatusSummary {
                 is_repo: false,
@@ -343,8 +325,11 @@ pub async fn status(
         }
         Err(err) => return Err(err),
     };
+    let root = metadata.toplevel;
+    let default_branch = metadata.default_branch;
+    let has_primary_remote = metadata.origin_remote_url.is_some();
 
-    let (status_res, head_exists, default_branch, has_primary_remote, show_ref_res) = tokio::join!(
+    let (status_res, show_ref_res) = tokio::join!(
         runner.run_ok(
             &root,
             base_env,
@@ -352,9 +337,6 @@ pub async fn status(
             true,
             DEFAULT_GIT_READ_TIMEOUT,
         ),
-        has_head_commit(runner, &root, base_env),
-        detect_default_branch(runner, &root, base_env),
-        has_origin_remote(runner, &root, base_env),
         runner.run(
             &root,
             base_env,
@@ -370,6 +352,7 @@ pub async fn status(
         Err(err) => return Err(err),
     };
 
+    let mut head_exists_from_status: Option<bool> = None;
     let mut ref_name: Option<String> = None;
     let mut has_upstream = false;
     let mut ahead_count = 0u32;
@@ -385,7 +368,10 @@ pub async fn status(
             continue;
         }
         let line = String::from_utf8_lossy(rec);
-        if let Some(head) = line.strip_prefix("# branch.head ") {
+        if let Some(oid) = line.strip_prefix("# branch.oid ") {
+            let trimmed = oid.trim();
+            head_exists_from_status = Some(trimmed != "(initial)" && !trimmed.is_empty());
+        } else if let Some(head) = line.strip_prefix("# branch.head ") {
             let trimmed = head.trim();
             if trimmed != "(detached)" && !trimmed.is_empty() {
                 ref_name = Some(trimmed.to_string());
@@ -428,54 +414,61 @@ pub async fn status(
         }
     }
 
+    let head_exists = match head_exists_from_status {
+        Some(exists) => exists,
+        None => has_head_commit(runner, &root, base_env).await,
+    };
+
     let mut stats_map: HashMap<String, (u32, u32)> = HashMap::new();
-    if head_exists {
-        if let Ok(numstat) = runner
-            .run(
-                &root,
-                base_env,
-                &["diff", "--numstat", "-z", "HEAD"],
-                true,
-                DEFAULT_GIT_READ_TIMEOUT,
-                None,
-            )
-            .await
-            && numstat.success
-        {
-            parse_numstat_z(&numstat.stdout, &mut stats_map);
-        }
-    } else {
-        if let Ok(numstat) = runner
-            .run(
-                &root,
-                base_env,
-                &["diff", "--numstat", "-z", "--cached"],
-                true,
-                DEFAULT_GIT_READ_TIMEOUT,
-                None,
-            )
-            .await
-            && numstat.success
-        {
-            parse_numstat_z(&numstat.stdout, &mut stats_map);
-        }
-        if let Ok(numstat) = runner
-            .run(
-                &root,
-                base_env,
-                &["diff", "--numstat", "-z"],
-                true,
-                DEFAULT_GIT_READ_TIMEOUT,
-                None,
-            )
-            .await
-            && numstat.success
-        {
-            parse_numstat_z(&numstat.stdout, &mut stats_map);
+    if !changed_paths.is_empty() {
+        if head_exists {
+            if let Ok(numstat) = runner
+                .run(
+                    &root,
+                    base_env,
+                    &["diff", "--numstat", "-z", "HEAD"],
+                    true,
+                    DEFAULT_GIT_READ_TIMEOUT,
+                    None,
+                )
+                .await
+                && numstat.success
+            {
+                parse_numstat_z(&numstat.stdout, &mut stats_map);
+            }
+        } else {
+            if let Ok(numstat) = runner
+                .run(
+                    &root,
+                    base_env,
+                    &["diff", "--numstat", "-z", "--cached"],
+                    true,
+                    DEFAULT_GIT_READ_TIMEOUT,
+                    None,
+                )
+                .await
+                && numstat.success
+            {
+                parse_numstat_z(&numstat.stdout, &mut stats_map);
+            }
+            if let Ok(numstat) = runner
+                .run(
+                    &root,
+                    base_env,
+                    &["diff", "--numstat", "-z"],
+                    true,
+                    DEFAULT_GIT_READ_TIMEOUT,
+                    None,
+                )
+                .await
+                && numstat.success
+            {
+                parse_numstat_z(&numstat.stdout, &mut stats_map);
+            }
         }
     }
 
-    let mut files = Vec::new();
+    let mut files = Vec::with_capacity(changed_paths.len().saturating_add(untracked_paths.len()));
     let mut total_ins = 0u32;
     let mut total_del = 0u32;
 
@@ -492,17 +485,46 @@ pub async fn status(
             deletions: del,
         });
     }
-    for path in untracked_paths {
-        let ins = match count_file_lines_capped(&root.join(&path)) {
-            Some(lines) => lines,
-            None => 0,
+    if !untracked_paths.is_empty() {
+        let should_count_untracked = match options.max_untracked_line_count_files {
+            None => true,
+            Some(limit) => limit > 0 && untracked_paths.len() <= limit,
         };
-        total_ins = total_ins.saturating_add(ins);
-        files.push(WorkingTreeFileStat {
-            path,
-            insertions: ins,
-            deletions: 0,
-        });
+        if should_count_untracked {
+            let root_for_blocking = root.clone();
+            let paths_for_blocking = untracked_paths;
+            let counted = tokio::task::spawn_blocking(move || {
+                paths_for_blocking
+                    .into_iter()
+                    .map(|path| {
+                        let ins = match count_file_lines_capped(&root_for_blocking.join(&path)) {
+                            Some(lines) => lines,
+                            None => 0,
+                        };
+                        (path, ins)
+                    })
+                    .collect::<Vec<(String, u32)>>()
+            })
+            .await;
+            if let Ok(entries) = counted {
+                for (path, ins) in entries {
+                    total_ins = total_ins.saturating_add(ins);
+                    files.push(WorkingTreeFileStat {
+                        path,
+                        insertions: ins,
+                        deletions: 0,
+                    });
+                }
+            }
+        } else {
+            for path in untracked_paths {
+                files.push(WorkingTreeFileStat {
+                    path,
+                    insertions: 0,
+                    deletions: 0,
+                });
+            }
+        }
     }
 
     let has_working_tree_changes = !files.is_empty();
@@ -607,8 +629,8 @@ pub async fn list_refs(
     ref_kind: Option<&str>,
     limit: Option<u32>,
 ) -> Result<GitRefsList, GitError> {
-    let root = match runner.repo_root(cwd, base_env).await {
-        Ok(r) => r,
+    let metadata = match runner.repo_metadata(cwd, base_env).await {
+        Ok(meta) => meta,
         Err(GitError::NotARepository(_)) => {
             return Ok(GitRefsList {
                 is_at_repository_root: false,
@@ -621,12 +643,15 @@ pub async fn list_refs(
         }
         Err(err) => return Err(err),
     };
+    let root = metadata.toplevel;
+    let default_branch = metadata.default_branch;
+    let primary_remote = metadata.origin_remote_url.is_some();
     let cwd_canon = match dunce::canonicalize(cwd) {
         Ok(p) => p,
         Err(_) => cwd.to_path_buf(),
     };
 
-    let (current_res, default_branch, primary_remote, wt_res, refs_res) = tokio::join!(
+    let (current_res, wt_res, refs_res) = tokio::join!(
         runner.run(
             &root,
             base_env,
@@ -635,8 +660,6 @@ pub async fn list_refs(
             DEFAULT_GIT_READ_TIMEOUT,
             None,
         ),
-        detect_default_branch(runner, &root, base_env),
-        has_origin_remote(runner, &root, base_env),
         runner.run(
             &root,
             base_env,
@@ -1051,6 +1074,63 @@ fn synthesize_untracked_patch(root: &Path, rel_path: &str) -> Option<(String, u3
     Some((patch, clamp_u32(count)))
 }
 
+/// Reads untracked files on a blocking worker thread, building `DiffFileStatItem`s and
+/// (when `!metadata_only`) appending synthesized unified diff patches up to `remaining_patch_bytes`.
+/// Returns `(file_stats, synthesized_patch, patch_truncated)`.
+async fn collect_untracked_diff_entries(
+    root: PathBuf,
+    untracked_rel_paths: Vec<String>,
+    metadata_only: bool,
+    remaining_patch_bytes: usize,
+) -> (Vec<DiffFileStatItem>, String, bool) {
+    if untracked_rel_paths.is_empty() {
+        return (Vec::new(), String::new(), false);
+    }
+    let res = tokio::task::spawn_blocking(move || {
+        let mut stats = Vec::with_capacity(untracked_rel_paths.len());
+        let mut combined_patch = String::new();
+        let mut truncated = false;
+        for rel in untracked_rel_paths {
+            if metadata_only || truncated || combined_patch.len() >= remaining_patch_bytes {
+                if let Some(lines) = count_file_lines_capped(&root.join(&rel)) {
+                    stats.push(DiffFileStatItem {
+                        path: rel,
+                        previous_path: None,
+                        change_type: "new".to_string(),
+                        additions: lines,
+                        deletions: 0,
+                    });
+                    if !metadata_only {
+                        truncated = true;
+                    }
+                }
+            } else if let Some((patch, lines)) = synthesize_untracked_patch(&root, &rel) {
+                stats.push(DiffFileStatItem {
+                    path: rel,
+                    previous_path: None,
+                    change_type: "new".to_string(),
+                    additions: lines,
+                    deletions: 0,
+                });
+                let budget = remaining_patch_bytes.saturating_sub(combined_patch.len());
+                if patch.len() > budget {
+                    let (piece, _) = clamp_utf8(patch, budget);
+                    combined_patch.push_str(&piece);
+                    truncated = true;
+                } else {
+                    combined_patch.push_str(&patch);
+                }
+            }
+        }
+        (stats, combined_patch, truncated)
+    })
+    .await;
+    match res {
+        Ok(tuple) => tuple,
+        Err(_) => (Vec::new(), String::new(), false),
+    }
+}
+
 fn clamp_diff_patch(diff: String) -> (String, bool) {
     clamp_utf8(diff, MAX_DIFF_PATCH_BYTES)
 }
@@ -1247,6 +1327,7 @@ async fn build_working_tree_diff_source(
     let mut numstat_map = HashMap::new();
     let mut files = Vec::new();
     let mut full_diff = String::new();
+    let mut stream_truncated = false;
 
     if head_exists {
         let mut ns_args = vec!["diff", "--numstat", "-z"];
@@ -1313,18 +1394,22 @@ async fn build_working_tree_diff_source(
                 p_args.push("--");
                 p_args.push(path);
             }
-            if let Ok(p_out) = runner
-                .run(
+            if let Ok(mut p_out) = runner
+                .run_with_stdout_limit(
                     root,
                     base_env,
                     &p_args,
                     true,
                     DEFAULT_GIT_READ_TIMEOUT,
-                    None,
+                    MAX_DIFF_PATCH_BYTES,
                 )
                 .await
                 && p_out.success
             {
+                if p_out.truncated {
+                    trim_incomplete_utf8_tail(&mut p_out.stdout);
+                    stream_truncated = true;
+                }
                 full_diff.push_str(&p_out.stdout_lossy());
             }
         }
@@ -1343,6 +1428,7 @@ async fn build_working_tree_diff_source(
     if let Ok(u_out) = untracked_out
         && u_out.success
     {
+        let mut untracked_rel_paths = Vec::new();
         for slice in u_out.stdout.split(|b| *b == 0) {
             if slice.is_empty() {
                 continue;
@@ -1353,22 +1439,32 @@ async fn build_working_tree_diff_source(
             {
                 continue;
             }
-            if let Some((patch, lines)) = synthesize_untracked_patch(root, &rel) {
-                files.push(DiffFileStatItem {
-                    path: rel,
-                    previous_path: None,
-                    change_type: "new".to_string(),
-                    additions: lines,
-                    deletions: 0,
-                });
-                if !metadata_only {
-                    full_diff.push_str(&patch);
-                }
-            }
+            untracked_rel_paths.push(rel);
+        }
+        let remaining_bytes = if stream_truncated {
+            0
+        } else {
+            MAX_DIFF_PATCH_BYTES.saturating_sub(full_diff.len())
+        };
+        let (untracked_stats, untracked_patch, untracked_truncated) =
+            collect_untracked_diff_entries(
+                root.to_path_buf(),
+                untracked_rel_paths,
+                metadata_only,
+                remaining_bytes,
+            )
+            .await;
+        files.extend(untracked_stats);
+        if !metadata_only {
+            full_diff.push_str(&untracked_patch);
+        }
+        if untracked_truncated {
+            stream_truncated = true;
         }
     }
 
-    let (clamped_diff, truncated) = clamp_diff_patch(full_diff);
+    let (clamped_diff, clamped) = clamp_diff_patch(full_diff);
+    let truncated = stream_truncated || clamped;
     let diff_hash = compute_diff_hash(&clamped_diff, &files);
     Ok(DiffSourceItem {
         id: "working-tree".to_string(),
@@ -1429,6 +1525,7 @@ async fn build_branch_range_diff_source(
     let mut files = Vec::new();
     let mut seen_paths = HashSet::new();
     let mut full_diff = String::new();
+    let mut stream_truncated = false;
 
     if head_exists && !mb.is_empty() {
         let mut numstat_map = HashMap::new();
@@ -1499,18 +1596,22 @@ async fn build_branch_range_diff_source(
                 p_args.push("--");
                 p_args.push(path);
             }
-            if let Ok(p_out) = runner
-                .run(
+            if let Ok(mut p_out) = runner
+                .run_with_stdout_limit(
                     root,
                     base_env,
                     &p_args,
                     true,
                     DEFAULT_GIT_READ_TIMEOUT,
-                    None,
+                    MAX_DIFF_PATCH_BYTES,
                 )
                 .await
                 && p_out.success
             {
+                if p_out.truncated {
+                    trim_incomplete_utf8_tail(&mut p_out.stdout);
+                    stream_truncated = true;
+                }
                 full_diff.push_str(&p_out.stdout_lossy());
             }
         }
@@ -1529,6 +1630,7 @@ async fn build_branch_range_diff_source(
     if let Ok(u_out) = untracked_out
         && u_out.success
     {
+        let mut untracked_rel_paths = Vec::new();
         for slice in u_out.stdout.split(|b| *b == 0) {
             if slice.is_empty() {
                 continue;
@@ -1539,26 +1641,35 @@ async fn build_branch_range_diff_source(
             {
                 continue;
             }
-            if seen_paths.contains(&rel) {
+            if !seen_paths.insert(rel.clone()) {
                 continue;
             }
-            if let Some((patch, lines)) = synthesize_untracked_patch(root, &rel) {
-                seen_paths.insert(rel.clone());
-                files.push(DiffFileStatItem {
-                    path: rel,
-                    previous_path: None,
-                    change_type: "new".to_string(),
-                    additions: lines,
-                    deletions: 0,
-                });
-                if !metadata_only {
-                    full_diff.push_str(&patch);
-                }
-            }
+            untracked_rel_paths.push(rel);
+        }
+        let remaining_bytes = if stream_truncated {
+            0
+        } else {
+            MAX_DIFF_PATCH_BYTES.saturating_sub(full_diff.len())
+        };
+        let (untracked_stats, untracked_patch, untracked_truncated) =
+            collect_untracked_diff_entries(
+                root.to_path_buf(),
+                untracked_rel_paths,
+                metadata_only,
+                remaining_bytes,
+            )
+            .await;
+        files.extend(untracked_stats);
+        if !metadata_only {
+            full_diff.push_str(&untracked_patch);
+        }
+        if untracked_truncated {
+            stream_truncated = true;
         }
     }
 
-    let (clamped_diff, truncated) = clamp_diff_patch(full_diff);
+    let (clamped_diff, clamped) = clamp_diff_patch(full_diff);
+    let truncated = stream_truncated || clamped;
     let diff_hash = compute_diff_hash(&clamped_diff, &files);
     let mb_valid = if head_exists && is_valid_object_or_head(&mb) {
         Some(mb)
@@ -1674,6 +1785,7 @@ async fn build_commit_diff_source(
     }
 
     let mut full_diff = String::new();
+    let mut stream_truncated = false;
     if !metadata_only {
         let mut p_args = vec!["show", "--format=", "--no-color"];
         if ignore_whitespace {
@@ -1684,22 +1796,27 @@ async fn build_commit_diff_source(
             p_args.push("--");
             p_args.push(path);
         }
-        if let Ok(p_out) = runner
-            .run(
+        if let Ok(mut p_out) = runner
+            .run_with_stdout_limit(
                 root,
                 base_env,
                 &p_args,
                 true,
                 DEFAULT_GIT_READ_TIMEOUT,
-                None,
+                MAX_DIFF_PATCH_BYTES,
             )
             .await
             && p_out.success
         {
+            if p_out.truncated {
+                trim_incomplete_utf8_tail(&mut p_out.stdout);
+                stream_truncated = true;
+            }
             full_diff = p_out.stdout_lossy();
         }
     }
-    let (clamped_diff, truncated) = clamp_diff_patch(full_diff);
+    let (clamped_diff, clamped) = clamp_diff_patch(full_diff);
+    let truncated = stream_truncated || clamped;
     let diff_hash = compute_diff_hash(&clamped_diff, &files);
     let short_sha = match sha.get(..8) {
         Some(s) => s,
@@ -1727,21 +1844,32 @@ async fn git_show_file(
     base_env: &BTreeMap<String, String>,
     rev: &str,
     rel_path: &str,
-) -> String {
+) -> Result<String, GitError> {
     let spec = format!("{rev}:{rel_path}");
     match runner
-        .run(
+        .run_with_stdout_limit(
             root,
             base_env,
             &["show", &spec],
             true,
             DEFAULT_GIT_READ_TIMEOUT,
-            None,
+            MAX_READ_FILE_BYTES,
         )
         .await
     {
-        Ok(out) if out.success && !out.stdout.contains(&0) => out.stdout_lossy(),
-        _ => String::new(),
+        Ok(out) => {
+            if out.truncated {
+                return Err(GitError::InvalidInput(format!(
+                    "File '{rel_path}' exceeds the 2 MiB full-file diff limit."
+                )));
+            }
+            if out.success && !out.stdout.contains(&0) {
+                Ok(out.stdout_lossy())
+            } else {
+                Ok(String::new())
+            }
+        }
+        Err(_) => Ok(String::new()),
     }
 }
 
@@ -1787,14 +1915,24 @@ pub async fn diff_file_contents(
             "commit" => format!("{}^", non_empty_or(head_ref, "HEAD")),
             _ => "HEAD".to_string(),
         };
-        git_show_file(runner, &root, base_env, &rev, old_path).await
+        match git_show_file(runner, &root, base_env, &rev, old_path).await {
+            Ok(contents) => contents,
+            Err(err) => return Err(err),
+        }
     };
 
     let new_contents = if change_type == "deleted" {
         String::new()
     } else if source_kind == "working-tree" || source_kind == "branch-range" {
         match crate::workspace_fs::read_file(&root.to_string_lossy(), new_path, true) {
-            Ok(res) => res.contents,
+            Ok(res) => {
+                if res.truncated {
+                    return Err(GitError::InvalidInput(format!(
+                        "File '{new_path}' exceeds the 2 MiB full-file diff limit."
+                    )));
+                }
+                res.contents
+            }
             Err(_) => String::new(),
         }
     } else {
@@ -1802,7 +1940,10 @@ pub async fn diff_file_contents(
             Some(h) if !h.trim().is_empty() => h.trim(),
             _ => "HEAD",
         };
-        git_show_file(runner, &root, base_env, rev, new_path).await
+        match git_show_file(runner, &root, base_env, rev, new_path).await {
+            Ok(contents) => contents,
+            Err(err) => return Err(err),
+        }
     };
 
     Ok(DiffFileContents {
@@ -2062,8 +2203,24 @@ pub async fn prepare_commit_context(
         "--no-color",
         "--no-ext-diff",
     ];
-    let patch = match git_raw(runner, root, &patch_args, None, &env, true).await {
-        Ok(out) if out.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
+    let patch = match runner
+        .run_raw_unlocked_with_stdout_limit(
+            root,
+            &patch_args,
+            None,
+            &env,
+            true,
+            DEFAULT_GIT_READ_TIMEOUT,
+            MAX_DIFF_PATCH_BYTES,
+        )
+        .await
+    {
+        Ok(mut out) if out.success() => {
+            if out.truncated {
+                trim_incomplete_utf8_tail(&mut out.stdout);
+            }
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        }
         Ok(out) => return Err(command_failed(&patch_args, &out)),
         Err(err) => return Err(err),
     };
@@ -2295,4 +2452,184 @@ pub async fn run_stacked_action(
         upstream_branch,
         set_upstream,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::Command;
+
+    use super::*;
+
+    fn git_sync(cwd: &Path, args: &[&str]) {
+        let output = match Command::new("git").arg("-C").arg(cwd).args(args).output() {
+            Ok(out) => out,
+            Err(err) => panic!("git {}: {err}", args.join(" ")),
+        };
+        if !output.status.success() {
+            panic!(
+                "git {} failed: {}",
+                args.join(" "),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn lightweight_status_skips_untracked_line_counting_while_full_counts_them() {
+        let repo = match tempfile::tempdir() {
+            Ok(dir) => dir,
+            Err(err) => panic!("tempdir: {err}"),
+        };
+        git_sync(repo.path(), &["init", "-b", "main"]);
+        git_sync(repo.path(), &["config", "user.email", "test@local"]);
+        git_sync(repo.path(), &["config", "user.name", "Test"]);
+        if let Err(err) = fs::write(repo.path().join("README.md"), "hello\n") {
+            panic!("write README: {err}");
+        }
+        git_sync(repo.path(), &["add", "."]);
+        git_sync(repo.path(), &["commit", "-m", "init"]);
+        if let Err(err) = fs::write(repo.path().join("notes.txt"), "line1\nline2\nline3\n") {
+            panic!("write untracked: {err}");
+        }
+
+        let runner = GitRunner::new();
+        let env = BTreeMap::new();
+
+        let light =
+            match status_with_options(&runner, repo.path(), &env, StatusOptions::LIGHTWEIGHT).await
+            {
+                Ok(summary) => summary,
+                Err(err) => panic!("lightweight status: {err}"),
+            };
+        assert!(light.is_repo);
+        assert!(light.has_working_tree_changes);
+        assert_eq!(light.insertions, 0);
+        assert!(
+            light
+                .files
+                .iter()
+                .any(|f| f.path == "notes.txt" && f.insertions == 0)
+        );
+
+        let full = match status(&runner, repo.path(), &env).await {
+            Ok(summary) => summary,
+            Err(err) => panic!("full status: {err}"),
+        };
+        assert!(full.has_working_tree_changes);
+        assert_eq!(full.insertions, 3);
+        assert!(
+            full.files
+                .iter()
+                .any(|f| f.path == "notes.txt" && f.insertions == 3)
+        );
+    }
+
+    #[tokio::test]
+    async fn watched_status_counts_up_to_limit_and_skips_above_limit() {
+        let repo = match tempfile::tempdir() {
+            Ok(dir) => dir,
+            Err(err) => panic!("tempdir: {err}"),
+        };
+        git_sync(repo.path(), &["init", "-b", "main"]);
+        git_sync(repo.path(), &["config", "user.email", "test@local"]);
+        git_sync(repo.path(), &["config", "user.name", "Test"]);
+        if let Err(err) = fs::write(repo.path().join("README.md"), "hello\n") {
+            panic!("write README: {err}");
+        }
+        git_sync(repo.path(), &["add", "."]);
+        git_sync(repo.path(), &["commit", "-m", "init"]);
+
+        for i in 0..2 {
+            if let Err(err) = fs::write(repo.path().join(format!("note-{i}.txt")), "a\nb\n") {
+                panic!("write untracked: {err}");
+            }
+        }
+
+        let runner = GitRunner::new();
+        let env = BTreeMap::new();
+
+        let within =
+            match status_with_options(&runner, repo.path(), &env, StatusOptions::WATCHED).await {
+                Ok(summary) => summary,
+                Err(err) => panic!("watched status <= 32: {err}"),
+            };
+        assert_eq!(within.files.len(), 2);
+        assert_eq!(within.insertions, 4);
+
+        for i in 2..33 {
+            if let Err(err) = fs::write(repo.path().join(format!("note-{i}.txt")), "a\nb\n") {
+                panic!("write untracked {i}: {err}");
+            }
+        }
+
+        let above =
+            match status_with_options(&runner, repo.path(), &env, StatusOptions::WATCHED).await {
+                Ok(summary) => summary,
+                Err(err) => panic!("watched status > 32: {err}"),
+            };
+        assert_eq!(above.files.len(), 33);
+        assert_eq!(above.insertions, 0);
+        assert!(above.files.iter().all(|f| f.insertions == 0));
+    }
+
+    #[tokio::test]
+    async fn diff_file_contents_rejects_files_exceeding_two_mib_limit() {
+        let repo = match tempfile::tempdir() {
+            Ok(dir) => dir,
+            Err(err) => panic!("tempdir: {err}"),
+        };
+        git_sync(repo.path(), &["init", "-b", "main"]);
+        git_sync(repo.path(), &["config", "user.email", "test@local"]);
+        git_sync(repo.path(), &["config", "user.name", "Test"]);
+        if let Err(err) = fs::write(repo.path().join("big.txt"), "small\n") {
+            panic!("write initial big.txt: {err}");
+        }
+        git_sync(repo.path(), &["add", "."]);
+        git_sync(repo.path(), &["commit", "-m", "init"]);
+
+        let oversized = vec![b'a'; MAX_READ_FILE_BYTES + 1];
+        if let Err(err) = fs::write(repo.path().join("big.txt"), &oversized) {
+            panic!("write oversized big.txt: {err}");
+        }
+
+        let runner = GitRunner::new();
+        let env = BTreeMap::new();
+
+        let wt_res = diff_file_contents(
+            &runner,
+            repo.path(),
+            &env,
+            "working-tree",
+            "modified",
+            None,
+            None,
+            "big.txt",
+            "big.txt",
+        )
+        .await;
+        assert!(
+            matches!(wt_res, Err(GitError::InvalidInput(_))),
+            "expected working-tree >2 MiB file to return InvalidInput, got {wt_res:?}"
+        );
+
+        git_sync(repo.path(), &["add", "big.txt"]);
+        git_sync(repo.path(), &["commit", "-m", "oversized"]);
+
+        let commit_res = diff_file_contents(
+            &runner,
+            repo.path(),
+            &env,
+            "commit",
+            "modified",
+            None,
+            Some("HEAD"),
+            "big.txt",
+            "big.txt",
+        )
+        .await;
+        assert!(
+            matches!(commit_res, Err(GitError::InvalidInput(_))),
+            "expected committed >2 MiB file to return InvalidInput, got {commit_res:?}"
+        );
+    }
 }

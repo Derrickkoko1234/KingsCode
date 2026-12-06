@@ -95,6 +95,11 @@ import {
   type MessagesTimelineRow,
   type TimelineLatestRun,
 } from "./MessagesTimeline.logic";
+import {
+  areSelectedTimelineRowIdsEqual,
+  computeSelectedTimelineRowIds,
+  resolveTimelineItemType,
+} from "./MessagesTimeline.performance";
 import { type ThreadFindMatch } from "./threadFind";
 import { useThreadFindNavigation } from "./useThreadFindNavigation";
 import { TooltipScrollDismissArea } from "../ui/tooltip";
@@ -1610,27 +1615,34 @@ function useSelectedTimelineRowIds(viewport: HTMLElement | null) {
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- subscribes to document selectionchange to track which timeline rows a native selection covers
   useEffect(() => {
     if (!viewport) return;
-    const update = () => {
-      const selection = document.getSelection();
-      const range =
-        selection && !selection.isCollapsed && selection.rangeCount > 0
-          ? selection.getRangeAt(0)
-          : null;
-      const next: string[] = [];
-      if (range?.intersectsNode(viewport)) {
-        for (const row of viewport.querySelectorAll<HTMLElement>("[data-timeline-row-id]")) {
-          const rowId = row.dataset.timelineRowId;
-          if (rowId && range.intersectsNode(row)) next.push(rowId);
+    let frameId: number | null = null;
+    let latestRowIds: ReadonlyArray<string> = [];
+    const flush = () => {
+      frameId = null;
+      const next = computeSelectedTimelineRowIds(viewport, document.getSelection());
+      if (areSelectedTimelineRowIdsEqual(latestRowIds, next)) return;
+      latestRowIds = next;
+      setRowIds((current) => (areSelectedTimelineRowIdsEqual(current, next) ? current : next));
+    };
+    const onSelectionChange = () => {
+      // Skip scheduling a frame for collapsed/empty cursor moves when nothing was pinned.
+      if (latestRowIds.length === 0) {
+        const selection = document.getSelection();
+        if (!selection || selection.isCollapsed || selection.rangeCount === 0) {
+          return;
         }
       }
-      setRowIds((current) =>
-        current.length === next.length && current.every((id, i) => id === next[i]) ? current : next,
-      );
+      // Coalesce bursty pointer-drag selectionchange events to at most once per animation frame.
+      if (frameId !== null) return;
+      frameId = requestAnimationFrame(flush);
     };
-    document.addEventListener("selectionchange", update);
+    document.addEventListener("selectionchange", onSelectionChange);
     return () => {
-      document.removeEventListener("selectionchange", update);
-      setRowIds([]);
+      document.removeEventListener("selectionchange", onSelectionChange);
+      if (frameId !== null) {
+        cancelAnimationFrame(frameId);
+      }
+      setRowIds((current) => (current.length === 0 ? current : []));
     };
   }, [viewport]);
   return rowIds;
@@ -1653,14 +1665,10 @@ function keyExtractor(item: MessagesTimelineRow) {
   return item.id;
 }
 
-// LegendList estimates unmeasured rows from their type's average. Long messages of equal length
-// can differ in height by orders of magnitude, so each gets its own type to avoid nested-update loops.
+// Shared length buckets (including a shared long bucket for >= 4,000-char messages)
+// keep LegendList's recycled container pool bounded instead of leaking one slot per long message.
 function getItemType(item: MessagesTimelineRow) {
-  if (item.kind !== "message") return item.kind;
-  const lengthBucket = Math.max(0, Math.floor(Math.log2(item.message.text.length / 1000)));
-  return lengthBucket < 2
-    ? `message:${item.message.role}:${lengthBucket}`
-    : `message:${item.message.id}`;
+  return resolveTimelineItemType(item);
 }
 
 const TimelineRowContent = memo(function TimelineRowContent({ row }: { row: TimelineRow }) {
@@ -1732,7 +1740,7 @@ const TimelineRowContent = memo(function TimelineRowContent({ row }: { row: Time
           {row.kind === "thinking" ? <ThinkingTimelineRow row={row} /> : null}
         </WorkLogBlock>
       ) : null}
-      {row.kind === "turn-fold" ? <TurnFoldTimelineRow key={row.id} row={row} /> : null}
+      {row.kind === "turn-fold" ? <TurnFoldTimelineRow row={row} /> : null}
       {row.kind === "attempt-fold" ? <AttemptFoldTimelineRow row={row} /> : null}
       {row.kind === "context-compaction" ? <ContextCompactionTimelineRow row={row} /> : null}
       {row.kind === "message" && row.message.role === "user" ? <UserMessageRow row={row} /> : null}
@@ -1841,7 +1849,7 @@ function ContextCompactionTimelineRow({
 }
 
 function useDeferredWorkLoading(
-  row: { expanded: boolean; deferredWorkItemIds?: ReadonlyArray<string> },
+  row: { id: string; expanded: boolean; deferredWorkItemIds?: ReadonlyArray<string> },
   onToggle: () => void,
 ) {
   const gt = useGT();
@@ -1851,18 +1859,23 @@ function useDeferredWorkLoading(
   const environmentId = ref?.environmentId;
   const threadId = ref?.threadId;
   const anchorsKey = row.deferredWorkItemIds?.join("\n") ?? "";
-  const [failed, setFailed] = useState(false);
+  const [failedRowId, setFailedRowId] = useState<string | null>(null);
+  const failed = failedRowId === row.id;
   const load = () => {
     if (!anchorsKey || environmentId === undefined || threadId === undefined) return;
+    const targetRowId = row.id;
     void Promise.all(
       anchorsKey
         .split("\n")
         .map((workAnchorId) => loadWork({ environmentId, input: { threadId, workAnchorId } })),
-    ).then((results) =>
-      setFailed(
-        results.some((result) => result._tag === "Failure" || result.value._tag === "error"),
-      ),
-    );
+    ).then((results) => {
+      const hasFailure = results.some(
+        (result) => result._tag === "Failure" || result.value._tag === "error",
+      );
+      setFailedRowId((current) =>
+        hasFailure ? targetRowId : current === targetRowId ? null : current,
+      );
+    });
   };
   const loadOnExpand = useEffectEvent(load);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Restored expanded folds load their deferred server history on mount.
@@ -1872,7 +1885,7 @@ function useDeferredWorkLoading(
   const error = anchorsKey && failed ? gt("Couldn't load work. Click to retry.") : null;
   const loading = ref !== null && row.expanded && anchorsKey !== "" && !failed;
   const toggle = () => {
-    setFailed(false);
+    setFailedRowId((current) => (current === row.id ? null : current));
     if (error && row.expanded) load();
     else onToggle();
   };

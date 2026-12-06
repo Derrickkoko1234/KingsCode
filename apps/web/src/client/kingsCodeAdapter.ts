@@ -782,6 +782,39 @@ const COMMAND_OUTPUT_TAIL_MAX_BYTES = 1024 * 1024;
 const PROJECTION_REBUILD_GAP_PER_BUILD_MS = 3;
 /** …but never longer than this, so updates keep flowing on very long threads. */
 const MAX_PROJECTION_REBUILD_GAP_MS = 250;
+/**
+ * Slow fallback poll interval for native subagent streams only when no push source covers the
+ * transcript (e.g. Antigravity on-disk child work via `thread.native_child_work`).
+ */
+const NATIVE_SUBAGENT_FALLBACK_POLL_MS = 15_000;
+const DIRECT_PARENT_TOOL_DELTA_THROTTLE_MS = 100;
+
+function indexCoalescedLiveDeltas(
+  indexByKey: Map<string, number>,
+  deltas: ReadonlyArray<EphemeralDelta>,
+): void {
+  indexByKey.clear();
+  deltas.forEach((delta, index) => {
+    indexByKey.set(deltaCoalesceKey(delta), index);
+  });
+}
+
+function appendCoalescedLiveDelta(
+  target: EphemeralDelta[],
+  indexByKey: Map<string, number>,
+  delta: EphemeralDelta,
+): void {
+  const key = deltaCoalesceKey(delta);
+  const index = indexByKey.get(key);
+  const existing = index === undefined ? undefined : target[index];
+  const merged = existing === undefined ? null : mergeDeltaPair(existing, delta);
+  if (index !== undefined && merged !== null) {
+    target[index] = merged;
+  } else {
+    indexByKey.set(key, target.length);
+    target.push(delta);
+  }
+}
 
 /**
  * Turns a thread opens with and loads per "load earlier" page, for clients that page history
@@ -3499,249 +3532,271 @@ interface ToolAccumulator {
   updatedAt: DateTime.Utc;
 }
 
-/**
- * Projects a KingsCode thread's turns, durable `ThreadEventRecord` timeline,
- * mid-turn `InFlightSnapshot`, and coalesced `EphemeralDelta` frames into a
- * complete `OrchestrationV2ThreadProjection`, enforcing `truncateToolOutput`
- * on all tool outputs.
- */
-export function buildThreadProjection(
-  input: BuildThreadProjectionInput,
-): OrchestrationV2ThreadProjection {
-  return buildThreadProjectionWithClipping(input, true);
+/** Input for finalizing a projection snapshot from an `IncrementalThreadProjection` accumulator. */
+export type IncrementalThreadProjectionInput = Omit<BuildThreadProjectionInput, "events">;
+
+/** Counters exposing incremental folding vs. full rebuilds for diagnostics and tests. */
+export interface IncrementalThreadProjectionStats {
+  readonly fullRebuildCount: number;
+  readonly incrementalFoldCount: number;
 }
 
-function buildThreadProjectionWithClipping(
-  input: BuildThreadProjectionInput,
-  clipToolOutputs: boolean,
-): OrchestrationV2ThreadProjection {
-  const {
-    thread,
-    turns,
-    events,
-    inFlight,
-    liveDeltas = [],
-    projectRootPath,
-    subagentChildren = [],
-  } = input;
-  const threadId = ThreadId.make(thread.id);
-  const instanceId = instanceIdForAgentId(thread.providerAgentId || "opencode");
-  const modelSelection: ModelSelection = {
-    instanceId,
-    model: thread.model?.trim() || thread.providerAgentId || "default",
-  };
-  const createdAt = utcFromMs(thread.createdAtMs);
-  const updatedAt = utcFromMs(thread.updatedAtMs);
-  const resolvedProviderThreadId =
+interface ThreadProjectionFoldContext {
+  readonly threadId: ThreadId;
+  readonly rawThreadId: string;
+  readonly activeProviderThreadId: ProviderThreadId | null;
+  readonly providerSessionId: string | null;
+  readonly imageWorkspaceRoot: string | undefined;
+}
+
+function buildThreadProjectionFoldContext(
+  thread: DaemonThread,
+  turns: ReadonlyArray<DaemonTurn>,
+  projectRootPath: string | null | undefined,
+): ThreadProjectionFoldContext {
+  const activeProviderThreadId =
     turns.length > 0 || thread.providerSessionId
       ? ProviderThreadId.make(thread.providerSessionId || `session-${thread.id}`)
       : null;
-
-  const isDelegatedSubagent = Boolean(thread.subagent);
-  const appThread: OrchestrationV2AppThread = {
-    createdBy: isDelegatedSubagent ? "agent" : "user",
-    creationSource: isDelegatedSubagent ? "agent" : "web",
-    id: threadId,
-    projectId: ProjectId.make(thread.projectId),
-    title: thread.title.trim() || "New Thread",
-    providerInstanceId: instanceId,
-    modelSelection,
-    runtimeMode: thread.runtimeMode,
-    interactionMode: thread.interactionMode,
-    branch: thread.branch?.trim() ? thread.branch : null,
-    worktreePath: thread.worktreePath?.trim() ? thread.worktreePath : null,
-    ...threadLinkShellFields(thread),
-    activeProviderThreadId: resolvedProviderThreadId,
-    lineage: mapThreadForkLineage(thread, threadId),
-    forkedFrom: mapThreadForkedFrom(thread),
-    createdAt,
-    updatedAt,
-    archivedAt: thread.archived ? updatedAt : null,
-    ...mapThreadOrganization(thread),
-    lastVisitedAt: null,
-    deletedAt: null,
+  return {
+    threadId: ThreadId.make(thread.id),
+    rawThreadId: thread.id,
+    activeProviderThreadId,
+    providerSessionId: thread.providerSessionId ?? null,
+    imageWorkspaceRoot: thread.worktreePath?.trim() || projectRootPath?.trim() || undefined,
   };
+}
 
-  const sortedEvents = [...events].sort((left, right) => left.seq - right.seq);
-  const userMessageByTurn = new Map<string, MessageId>();
-  const completedTextKeys = new Set<string>();
-  const completedThinkingKeys = new Set<string>();
+function sameThreadProjectionFoldContext(
+  left: ThreadProjectionFoldContext,
+  right: ThreadProjectionFoldContext,
+): boolean {
+  return (
+    left.rawThreadId === right.rawThreadId &&
+    left.activeProviderThreadId === right.activeProviderThreadId &&
+    left.providerSessionId === right.providerSessionId &&
+    left.imageWorkspaceRoot === right.imageWorkspaceRoot
+  );
+}
 
-  for (const record of sortedEvents) {
-    const evt = record.event;
-    if (evt.kind === "user_message") {
-      userMessageByTurn.set(evt.turn_id, MessageId.make(evt.message_id));
-    } else if (evt.kind === "message_completed") {
-      completedTextKeys.add(`${evt.turn_id}:${evt.message_id}:${evt.content_index}`);
-    } else if (evt.kind === "thinking_completed") {
-      completedThinkingKeys.add(`${evt.turn_id}:${evt.message_id}:${evt.content_index}`);
+function isStrictlyIncreasingBySeq(records: ReadonlyArray<ThreadEventRecord>): boolean {
+  for (let index = 1; index < records.length; index += 1) {
+    if (records[index]!.seq <= records[index - 1]!.seq) {
+      return false;
     }
   }
+  return true;
+}
 
-  const hasZeroBasedTurns = turns.some((t) => t.turnIndex === 0);
-  const turnOrdinalFor = (turn: DaemonTurn, idx: number): number =>
-    hasZeroBasedTurns
-      ? Math.max(1, turn.turnIndex + 1, idx + 1)
-      : Math.max(1, turn.turnIndex, idx + 1);
-
-  const checkpointScopes: Array<OrchestrationV2CheckpointScope> = [];
-  const checkpoints: Array<OrchestrationV2Checkpoint> = [];
-  const checkpointIdByRunId = new Map<RunId, CheckpointId>();
-  const hasWorkspacePath = Boolean(thread.worktreePath?.trim() || projectRootPath?.trim());
-
-  if (turns.length > 0 || hasWorkspacePath) {
-    const rootScopeId = CheckpointScopeId.make(`scope:${thread.id}`);
-    const scopeCwd = thread.worktreePath?.trim() || projectRootPath?.trim() || "/";
-    checkpointScopes.push({
-      id: rootScopeId,
-      threadId,
-      runId: null,
-      nodeId: NodeId.make(`scope-node-${thread.id}`),
-      parentScopeId: null,
-      providerThreadId: resolvedProviderThreadId,
-      kind: "root_run",
-      ordinalWithinParent: 0,
-      advancesAppRunCount: true,
-      cwd: scopeCwd,
-      createdAt,
-    });
-
-    if (turns.length > 0) {
-      const firstTurn = turns[0]!;
-      const baselineCheckpointId = CheckpointId.make(`cp:${thread.id}:0`);
-      checkpoints.push({
-        id: baselineCheckpointId,
-        threadId,
-        scopeId: rootScopeId,
-        runId: null,
-        nodeId: NodeId.make(`cp-node-${thread.id}-0`),
-        parentCheckpointId: null,
-        ordinalWithinScope: 0,
-        appRunOrdinal: null,
-        ref: CheckpointRef.make(
-          firstTurn.preTurnRef?.trim() || `refs/kingscode/checkpoints/${thread.id}/baseline`,
-        ),
-        status: firstTurn.preTurnCommitSha ? "ready" : "missing",
-        files: [],
-        capturedAt: utcFromMs(firstTurn.startedAtMs),
-      });
-
-      let previousCheckpointId: CheckpointId = baselineCheckpointId;
-      for (const turn of turns) {
-        if (turn.status === "superseded" || turn.turnIndex < 1) continue;
-        const cpId = CheckpointId.make(`cp:${thread.id}:${turn.turnIndex}`);
-        const runId = RunId.make(turn.id);
-        const cpStatus: OrchestrationV2Checkpoint["status"] =
-          turn.postTurnCommitSha || turn.preTurnCommitSha
-            ? "ready"
-            : turn.checkpointStatus === "error" ||
-                turn.checkpointStatus === "aborted" ||
-                turn.checkpointStatus === "failed"
-              ? "error"
-              : "missing";
-        checkpoints.push({
-          id: cpId,
-          threadId,
-          scopeId: rootScopeId,
-          runId,
-          nodeId: NodeId.make(`root-${turn.id}`),
-          parentCheckpointId: previousCheckpointId,
-          ordinalWithinScope: turn.turnIndex,
-          appRunOrdinal: turn.turnIndex,
-          ref: CheckpointRef.make(
-            turn.postTurnRef?.trim() ||
-              turn.preTurnRef?.trim() ||
-              `refs/kingscode/checkpoints/${thread.id}/${turn.id}`,
-          ),
-          status: cpStatus,
-          files: mapCheckpointFiles(turn.checkpointFiles),
-          capturedAt: utcFromMs(turn.finishedAtMs ?? turn.startedAtMs),
-        });
-        previousCheckpointId = cpId;
-        checkpointIdByRunId.set(runId, cpId);
-      }
+function isNonDecreasingBySeq(records: ReadonlyArray<ThreadEventRecord>): boolean {
+  for (let index = 1; index < records.length; index += 1) {
+    if (records[index]!.seq < records[index - 1]!.seq) {
+      return false;
     }
   }
+  return true;
+}
 
-  const runs: OrchestrationV2Run[] = turns.map((turn, idx) => {
-    const runId = RunId.make(turn.id);
+function mergeEventsBySeq(
+  existing: ReadonlyArray<ThreadEventRecord>,
+  incoming: ReadonlyArray<ThreadEventRecord>,
+): ThreadEventRecord[] {
+  const bySeq = new Map<number, ThreadEventRecord>();
+  for (const record of existing) {
+    bySeq.set(record.seq, record);
+  }
+  for (const record of incoming) {
+    bySeq.set(record.seq, record);
+  }
+  return Array.from(bySeq.values()).sort((left, right) => left.seq - right.seq);
+}
+
+/**
+ * Incrementally folds durable `ThreadEventRecord`s into per-thread projection state so live
+ * event appends and streaming delta updates avoid O(events) sorting and full event-log replays.
+ * Falls back to a full rebuild automatically on out-of-order `seq`, history prepend, explicit
+ * `reset`, or when thread-level fold context (session id / workspace root) changes.
+ */
+export class IncrementalThreadProjection {
+  private readonly clipToolOutputs: boolean;
+  private events: ThreadEventRecord[] = [];
+  private foldContext: ThreadProjectionFoldContext | null = null;
+  private lastAppliedSeq: number | null = null;
+  private needsFullRebuild = true;
+  private fullRebuildCount = 0;
+  private incrementalFoldCount = 0;
+
+  private readonly userMessageByTurn = new Map<string, MessageId>();
+  private readonly completedTextKeys = new Set<string>();
+  private readonly completedThinkingKeys = new Set<string>();
+  private readonly messages: OrchestrationV2ConversationMessage[] = [];
+  private readonly rawItems: Array<OrchestrationV2TurnItem> = [];
+  private readonly rawItemIndexById = new Map<string, number>();
+  private rawItemsIndexedCount = 0;
+  private readonly plansById = new Map<string, OrchestrationV2PlanArtifact>();
+  private readonly toolAccumulators = new Map<string, ToolAccumulator>();
+  private readonly nativeSubagentInfoByCallId = new Map<string, NativeSubagentCallInfo>();
+  private readonly nativeConversationIdByCallId = new Map<string, string>();
+  private readonly parentCallIdByCallId = new Map<string, string>();
+  private readonly webFetchAgentCallIds = new Set<string>();
+  private readonly planToolCallIds = new Set<string>();
+  private readonly runtimeRequestsById = new Map<string, OrchestrationV2RuntimeRequest>();
+  private readonly approvalItemIndexById = new Map<string, number>();
+  private readonly userInputItemIndexById = new Map<string, number>();
+  private readonly providerRetryItemIndexByTurnId = new Map<string, number>();
+  private readonly userInputSpecsById = new Map<string, UserInputPromptSpec>();
+  private readonly contextUsageByTurnId = new Map<
+    string,
+    {
+      readonly used: number;
+      readonly size: number;
+      readonly autoCompactThreshold: number | null;
+      readonly updatedAt: DateTime.Utc;
+    }
+  >();
+  private latestQueue: ReadonlyArray<DaemonQueuedMessage> = [];
+  private setupFailure: { readonly message: string; readonly atMs: number } | null = null;
+
+  constructor(clipToolOutputs = true) {
+    this.clipToolOutputs = clipToolOutputs;
+  }
+
+  /** Returns the current ordered durable events retained for fallback rebuilds and live inspection. */
+  getEvents(): ReadonlyArray<ThreadEventRecord> {
+    return this.events;
+  }
+
+  /** Highest `seq` folded into the incremental state, or `null` before any event is folded. */
+  getLastAppliedSeq(): number | null {
+    return this.lastAppliedSeq;
+  }
+
+  /** Returns rebuild vs. incremental fold counters for diagnostics and unit tests. */
+  getStats(): IncrementalThreadProjectionStats {
     return {
-      id: runId,
-      threadId,
-      ordinal: turnOrdinalFor(turn, idx),
-      providerInstanceId: instanceId,
-      modelSelection,
-      providerThreadId: appThread.activeProviderThreadId,
-      userMessageId: userMessageByTurn.get(turn.id) ?? MessageId.make(`user-${turn.id}`),
-      rootNodeId: NodeId.make(`root-${turn.id}`),
-      activeAttemptId: null,
-      status: mapTurnStatusToRunStatus(turn.status),
-      requestedAt: utcFromMs(turn.startedAtMs),
-      startedAt: utcFromMs(turn.startedAtMs),
-      completedAt: turn.finishedAtMs !== null ? utcFromMs(turn.finishedAtMs) : null,
-      checkpointId: checkpointIdByRunId.get(runId) ?? null,
-      contextHandoffId: null,
+      fullRebuildCount: this.fullRebuildCount,
+      incrementalFoldCount: this.incrementalFoldCount,
     };
-  });
+  }
 
-  const turnById = new Map<string, DaemonTurn>(turns.map((t) => [t.id, t]));
-  const messages: OrchestrationV2ConversationMessage[] = [];
-  const rawItems: Array<OrchestrationV2TurnItem> = [];
-  // `rawItems.findIndex` per tool/plan update made a rebuild quadratic in the thread's length.
-  // While events are folded, items are only appended or replaced in place (same id), so an index
-  // of each id's first position, extended lazily, finds the same item.
-  const rawItemIndexById = new Map<string, number>();
-  let rawItemsIndexedCount = 0;
-  const findRawItemIndex = (itemId: string): number => {
-    for (; rawItemsIndexedCount < rawItems.length; rawItemsIndexedCount += 1) {
-      const indexedId = rawItems[rawItemsIndexedCount]?.id;
-      if (indexedId !== undefined && !rawItemIndexById.has(indexedId)) {
-        rawItemIndexById.set(indexedId, rawItemsIndexedCount);
+  /**
+   * Appends a single durable event. In-order appends (`seq > lastSeq`) fold incrementally in O(1);
+   * out-of-order or duplicate `seq` values merge into the event log and schedule a full rebuild.
+   */
+  appendEvent(record: ThreadEventRecord): void {
+    const tail = this.events.at(-1);
+    if (tail === undefined || record.seq > tail.seq) {
+      this.events.push(record);
+      if (!this.needsFullRebuild && this.foldContext !== null) {
+        this.foldSingleEvent(record, this.foldContext);
+        this.lastAppliedSeq = record.seq;
+        this.incrementalFoldCount += 1;
+      } else {
+        this.needsFullRebuild = true;
+      }
+      return;
+    }
+    this.events = mergeEventsBySeq(this.events, [record]);
+    this.needsFullRebuild = true;
+  }
+
+  /**
+   * Appends a batch of durable events (e.g. a resumed snapshot). Strictly increasing events past
+   * the current tail fold incrementally; overlapping or unsorted batches fall back to full rebuild.
+   */
+  appendEvents(records: ReadonlyArray<ThreadEventRecord>): void {
+    if (records.length === 0) {
+      return;
+    }
+    const tail = this.events.at(-1);
+    if (isStrictlyIncreasingBySeq(records) && (tail === undefined || records[0]!.seq > tail.seq)) {
+      for (const record of records) {
+        this.appendEvent(record);
+      }
+      return;
+    }
+    this.events = mergeEventsBySeq(this.events, records);
+    this.needsFullRebuild = true;
+  }
+
+  /** Merges older history page events before the current window and marks for a full rebuild. */
+  prependHistoryEvents(records: ReadonlyArray<ThreadEventRecord>): void {
+    if (records.length === 0) {
+      return;
+    }
+    this.events = mergeEventsBySeq(this.events, records);
+    this.needsFullRebuild = true;
+  }
+
+  /** Clears all folded state and replaces the event log, triggering a full rebuild on next `build`. */
+  reset(
+    records: ReadonlyArray<ThreadEventRecord> = [],
+    options: { readonly deduplicateBySeq?: boolean } = {},
+  ): void {
+    this.clearFoldedState();
+    const deduplicateBySeq = options.deduplicateBySeq ?? true;
+    if (deduplicateBySeq) {
+      this.events = isStrictlyIncreasingBySeq(records)
+        ? [...records]
+        : mergeEventsBySeq([], records);
+    } else {
+      this.events = isNonDecreasingBySeq(records)
+        ? [...records]
+        : [...records].sort((left, right) => left.seq - right.seq);
+    }
+    this.foldContext = null;
+    this.lastAppliedSeq = null;
+    this.needsFullRebuild = true;
+  }
+
+  private clearFoldedState(): void {
+    this.userMessageByTurn.clear();
+    this.completedTextKeys.clear();
+    this.completedThinkingKeys.clear();
+    this.messages.length = 0;
+    this.rawItems.length = 0;
+    this.rawItemIndexById.clear();
+    this.rawItemsIndexedCount = 0;
+    this.plansById.clear();
+    this.toolAccumulators.clear();
+    this.nativeSubagentInfoByCallId.clear();
+    this.nativeConversationIdByCallId.clear();
+    this.parentCallIdByCallId.clear();
+    this.webFetchAgentCallIds.clear();
+    this.planToolCallIds.clear();
+    this.runtimeRequestsById.clear();
+    this.approvalItemIndexById.clear();
+    this.userInputItemIndexById.clear();
+    this.providerRetryItemIndexByTurnId.clear();
+    this.userInputSpecsById.clear();
+    this.contextUsageByTurnId.clear();
+    this.latestQueue = [];
+    this.setupFailure = null;
+  }
+
+  private findRawItemIndex(itemId: string): number {
+    for (; this.rawItemsIndexedCount < this.rawItems.length; this.rawItemsIndexedCount += 1) {
+      const indexedId = this.rawItems[this.rawItemsIndexedCount]?.id;
+      if (indexedId !== undefined && !this.rawItemIndexById.has(indexedId)) {
+        this.rawItemIndexById.set(indexedId, this.rawItemsIndexedCount);
       }
     }
-    const known = rawItemIndexById.get(itemId);
+    const known = this.rawItemIndexById.get(itemId);
     if (known === undefined) {
       return -1;
     }
-    if (rawItems[known]?.id === itemId) {
+    if (this.rawItems[known]?.id === itemId) {
       return known;
     }
-    return rawItems.findIndex((item) => item.id === itemId);
-  };
-  const plansById = new Map<string, OrchestrationV2PlanArtifact>();
-  const toolAccumulators = new Map<string, ToolAccumulator>();
-  // Provider-native subagent calls (Claude Task/Agent, Antigravity invoke_subagent, Codex
-  // spawn_agent) and, for calls a subagent made, the parent call that ran it.
-  const nativeSubagentInfoByCallId = new Map<string, NativeSubagentCallInfo>();
-  const nativeConversationIdByCallId = new Map<string, string>();
-  const parentCallIdByCallId = new Map<string, string>();
-  // Calls that start Claude Code's `web-fetch` agent, shown as the page fetch they stand in for.
-  const webFetchAgentCallIds = new Set<string>();
-  // Calls that update the thread's checklist directly (update_steps, TodoWrite, update_plan).
-  const planToolCallIds = new Set<string>();
-  // A call that returned images is shown as a `dynamic_tool` item, the only item the UI reads
-  // output images from. A subagent's Task call stays a subagent card, which has none.
-  const imageWorkspaceRoot = thread.worktreePath?.trim() || projectRootPath?.trim() || undefined;
-  const presentToolItemWithImages = (
+    return this.rawItems.findIndex((item) => item.id === itemId);
+  }
+
+  private presentToolItem(
     item: OrchestrationV2TurnItem,
     acc: ToolAccumulator,
-  ): OrchestrationV2TurnItem =>
-    item.type === "command_execution" &&
-    acc.images.length > 0 &&
-    !nativeSubagentInfoByCallId.has(acc.callId)
-      ? toDynamicToolItemWithImages(item, {
-          toolKind: acc.toolKind,
-          rawInput: acc.rawInput,
-          images: acc.images,
-          workspaceRoot: imageWorkspaceRoot,
-        })
-      : presentToolItem(item, acc);
-  /** KingsCode's own tools first; any other call as a generic ACP tool call. */
-  const presentToolItem = (
-    item: OrchestrationV2TurnItem,
-    acc: ToolAccumulator,
-  ): OrchestrationV2TurnItem => {
-    if (item.type === "command_execution" && webFetchAgentCallIds.has(acc.callId)) {
+    imageWorkspaceRoot: string | undefined,
+  ): OrchestrationV2TurnItem {
+    if (item.type === "command_execution" && this.webFetchAgentCallIds.has(acc.callId)) {
       const report = stripClaudeAgentReportMarkup(item.output ?? "");
       const { output: _output, ...rest } = item;
       return presentAcpToolItem(
@@ -3755,7 +3810,7 @@ function buildThreadProjectionWithClipping(
     if (
       presented !== item ||
       item.type !== "command_execution" ||
-      nativeSubagentInfoByCallId.has(acc.callId)
+      this.nativeSubagentInfoByCallId.has(acc.callId)
     ) {
       return presented;
     }
@@ -3764,32 +3819,33 @@ function buildThreadProjectionWithClipping(
       { title: acc.title, toolKind: acc.toolKind, rawInput: acc.rawInput },
       imageWorkspaceRoot,
     );
-  };
-  const runtimeRequestsById = new Map<string, OrchestrationV2RuntimeRequest>();
-  const approvalItemIndexById = new Map<string, number>();
-  const userInputItemIndexById = new Map<string, number>();
-  const providerRetryItemIndexByTurnId = new Map<string, number>();
-  const userInputSpecsById = new Map<string, UserInputPromptSpec>();
-  const contextUsageByTurnId = new Map<
-    string,
-    {
-      readonly used: number;
-      readonly size: number;
-      readonly autoCompactThreshold: number | null;
-      readonly updatedAt: DateTime.Utc;
-    }
-  >();
+  }
 
-  const toRunId = (turnId: string | null): RunId | null =>
-    turnId && turnById.has(turnId) ? RunId.make(turnId) : turnId ? RunId.make(turnId) : null;
+  private presentToolItemWithImages(
+    item: OrchestrationV2TurnItem,
+    acc: ToolAccumulator,
+    imageWorkspaceRoot: string | undefined,
+  ): OrchestrationV2TurnItem {
+    return item.type === "command_execution" &&
+      acc.images.length > 0 &&
+      !this.nativeSubagentInfoByCallId.has(acc.callId)
+      ? toDynamicToolItemWithImages(item, {
+          toolKind: acc.toolKind,
+          rawInput: acc.rawInput,
+          images: acc.images,
+          workspaceRoot: imageWorkspaceRoot,
+        })
+      : this.presentToolItem(item, acc, imageWorkspaceRoot);
+  }
 
-  const upsertTodoListPlan = (
+  private upsertTodoListPlan(
+    ctx: ThreadProjectionFoldContext,
     turnId: string,
     evtTimestamp: DateTime.Utc,
     entries: ReadonlyArray<{ readonly text: string; readonly status: string }>,
-  ) => {
+  ): void {
     const planId = PlanId.make(`plan-${turnId}`);
-    const runId = toRunId(turnId);
+    const runId = turnId ? RunId.make(turnId) : null;
     const nodeId = NodeId.make(`node-plan-${turnId}`);
     const steps: OrchestrationV2PlanStep[] = entries.map((entry, idx) => ({
       id: `${turnId}-step-${idx}`,
@@ -3797,13 +3853,13 @@ function buildThreadProjectionWithClipping(
       status: mapPlanStepStatus(entry.status),
     }));
     if (steps.length === 0) {
-      plansById.delete(planId);
+      this.plansById.delete(planId);
       return;
     }
     const allDone = steps.every((s) => s.status === "completed");
-    plansById.set(planId, {
+    this.plansById.set(planId, {
       id: planId,
-      threadId,
+      threadId: ctx.threadId,
       runId,
       nodeId,
       status: allDone ? "completed" : "active",
@@ -3811,18 +3867,18 @@ function buildThreadProjectionWithClipping(
       steps,
     });
     const itemId = TurnItemId.make(`item-plan-${turnId}`);
-    const existingIdx = findRawItemIndex(itemId);
-    const existingItem = existingIdx === -1 ? undefined : rawItems[existingIdx];
+    const existingIdx = this.findRawItemIndex(itemId);
+    const existingItem = existingIdx === -1 ? undefined : this.rawItems[existingIdx];
     const planItem: OrchestrationV2TurnItem = {
       id: itemId,
-      threadId,
+      threadId: ctx.threadId,
       runId,
       nodeId,
-      providerThreadId: appThread.activeProviderThreadId,
+      providerThreadId: ctx.activeProviderThreadId,
       providerTurnId: null,
       nativeItemRef: null,
       parentItemId: null,
-      ordinal: existingIdx === -1 ? rawItems.length : existingIdx,
+      ordinal: existingIdx === -1 ? this.rawItems.length : existingIdx,
       status: allDone ? "completed" : "running",
       title: "Plan",
       startedAt: existingItem?.startedAt ?? evtTimestamp,
@@ -3833,24 +3889,22 @@ function buildThreadProjectionWithClipping(
       steps,
     };
     if (existingIdx === -1) {
-      rawItems.push(planItem);
+      this.rawItems.push(planItem);
     } else {
-      rawItems[existingIdx] = planItem;
+      this.rawItems[existingIdx] = planItem;
     }
-  };
+  }
 
-  // Each queue change stores the whole queue, so the latest one is the current queue.
-  let latestQueue: ReadonlyArray<DaemonQueuedMessage> = [];
-  // The latest failed worktree setup, shown as a failed run the UI offers to retry.
-  let setupFailure: { readonly message: string; readonly atMs: number } | null = null;
-
-  for (const record of sortedEvents) {
+  private foldSingleEvent(record: ThreadEventRecord, ctx: ThreadProjectionFoldContext): void {
     const evt: DurableEvent = record.event;
     const evtTimestamp = utcFromMs(record.createdAtMs);
+    const threadId = ctx.threadId;
+    const toRunId = (turnId: string | null): RunId | null => (turnId ? RunId.make(turnId) : null);
 
     switch (evt.kind) {
       case "user_message": {
         const messageId = MessageId.make(evt.message_id);
+        this.userMessageByTurn.set(evt.turn_id, messageId);
         const runId = toRunId(evt.turn_id);
         const nodeId = NodeId.make(`node-user-${evt.message_id}`);
         const mappedAttachments = mapDaemonAttachmentsToChat(evt.attachments);
@@ -3860,7 +3914,7 @@ function buildThreadProjectionWithClipping(
             : Option.none();
         const contextField = Option.isSome(decodedContext) ? { context: decodedContext.value } : {};
         const idleCompactionField = idleCompactionFieldOf(evt.context_json);
-        messages.push({
+        this.messages.push({
           createdBy: "user",
           creationSource: "web",
           ...idleCompactionField,
@@ -3876,18 +3930,18 @@ function buildThreadProjectionWithClipping(
           createdAt: evtTimestamp,
           updatedAt: evtTimestamp,
         });
-        rawItems.push({
+        this.rawItems.push({
           createdBy: "user",
           creationSource: "web",
           id: TurnItemId.make(`item-user-${evt.message_id}`),
           threadId,
           runId,
           nodeId,
-          providerThreadId: appThread.activeProviderThreadId,
+          providerThreadId: ctx.activeProviderThreadId,
           providerTurnId: null,
           nativeItemRef: null,
           parentItemId: null,
-          ordinal: rawItems.length,
+          ordinal: this.rawItems.length,
           status: "completed",
           title: null,
           startedAt: evtTimestamp,
@@ -3905,12 +3959,13 @@ function buildThreadProjectionWithClipping(
       }
 
       case "message_completed": {
+        this.completedTextKeys.add(`${evt.turn_id}:${evt.message_id}:${evt.content_index}`);
         const messageId = MessageId.make(
           evt.content_index === 0 ? evt.message_id : `${evt.message_id}-${evt.content_index}`,
         );
         const runId = toRunId(evt.turn_id);
         const nodeId = NodeId.make(`node-assistant-${messageId}`);
-        messages.push({
+        this.messages.push({
           createdBy: "agent",
           creationSource: "web",
           id: messageId,
@@ -3924,16 +3979,16 @@ function buildThreadProjectionWithClipping(
           createdAt: evtTimestamp,
           updatedAt: evtTimestamp,
         });
-        rawItems.push({
+        this.rawItems.push({
           id: TurnItemId.make(`item-assistant-${messageId}`),
           threadId,
           runId,
           nodeId,
-          providerThreadId: appThread.activeProviderThreadId,
+          providerThreadId: ctx.activeProviderThreadId,
           providerTurnId: null,
           nativeItemRef: null,
           parentItemId: null,
-          ordinal: rawItems.length,
+          ordinal: this.rawItems.length,
           status: "completed",
           title: null,
           startedAt: evtTimestamp,
@@ -3954,16 +4009,16 @@ function buildThreadProjectionWithClipping(
         const toInstanceId = instanceIdForAgentId(evt.to_agent_id);
         const fromModel = evt.from_model?.trim() || evt.from_agent_id;
         const toModel = evt.to_model?.trim();
-        rawItems.push({
+        this.rawItems.push({
           id: TurnItemId.make(`item-handoff-${evt.turn_id}`),
           threadId,
           runId: toRunId(evt.turn_id),
           nodeId: NodeId.make(`node-handoff-${evt.turn_id}`),
-          providerThreadId: appThread.activeProviderThreadId,
+          providerThreadId: ctx.activeProviderThreadId,
           providerTurnId: null,
           nativeItemRef: null,
           parentItemId: null,
-          ordinal: rawItems.length,
+          ordinal: this.rawItems.length,
           status: "completed",
           title: null,
           startedAt: evtTimestamp,
@@ -3972,7 +4027,7 @@ function buildThreadProjectionWithClipping(
           type: "handoff",
           contextHandoffId: ContextHandoffId.make(`handoff-${evt.turn_id}`),
           fromProviderThreadIds: [],
-          toProviderThreadId: ProviderThreadId.make(`session-${thread.id}`),
+          toProviderThreadId: ProviderThreadId.make(`session-${ctx.rawThreadId}`),
           fromProviderInstanceIds: [fromInstanceId],
           toProviderInstanceId: toInstanceId,
           fromModelSelections: [{ instanceId: fromInstanceId, model: fromModel }],
@@ -3983,18 +4038,19 @@ function buildThreadProjectionWithClipping(
       }
 
       case "thinking_completed": {
+        this.completedThinkingKeys.add(`${evt.turn_id}:${evt.message_id}:${evt.content_index}`);
         const runId = toRunId(evt.turn_id);
         const nodeId = NodeId.make(`node-thinking-${evt.message_id}-${evt.content_index}`);
-        rawItems.push({
+        this.rawItems.push({
           id: TurnItemId.make(`item-thinking-${evt.message_id}-${evt.content_index}`),
           threadId,
           runId,
           nodeId,
-          providerThreadId: appThread.activeProviderThreadId,
+          providerThreadId: ctx.activeProviderThreadId,
           providerTurnId: null,
           nativeItemRef: null,
           parentItemId: null,
-          ordinal: rawItems.length,
+          ordinal: this.rawItems.length,
           status: "completed",
           title: null,
           startedAt: evtTimestamp,
@@ -4015,8 +4071,8 @@ function buildThreadProjectionWithClipping(
             rawInput: evt.raw_input,
           });
           if (planSteps !== null) {
-            planToolCallIds.add(evt.call_id);
-            upsertTodoListPlan(evt.turn_id, evtTimestamp, planSteps);
+            this.planToolCallIds.add(evt.call_id);
+            this.upsertTodoListPlan(ctx, evt.turn_id, evtTimestamp, planSteps);
             break;
           }
         }
@@ -4029,10 +4085,10 @@ function buildThreadProjectionWithClipping(
         });
         const nativeSubagentInfo = readNativeSubagentCall(evt.title, evt.raw_input);
         if (nativeSubagentInfo !== null) {
-          nativeSubagentInfoByCallId.set(evt.call_id, nativeSubagentInfo);
+          this.nativeSubagentInfoByCallId.set(evt.call_id, nativeSubagentInfo);
         }
-        if (isWebFetchAgentCall(evt.raw_input)) webFetchAgentCallIds.add(evt.call_id);
-        if (evt.parent_call_id) parentCallIdByCallId.set(evt.call_id, evt.parent_call_id);
+        if (isWebFetchAgentCall(evt.raw_input)) this.webFetchAgentCallIds.add(evt.call_id);
+        if (evt.parent_call_id) this.parentCallIdByCallId.set(evt.call_id, evt.parent_call_id);
         const acc: ToolAccumulator = {
           callId: evt.call_id,
           turnId: evt.turn_id,
@@ -4053,17 +4109,17 @@ function buildThreadProjectionWithClipping(
           completedAt: null,
           updatedAt: evtTimestamp,
         };
-        toolAccumulators.set(evt.call_id, acc);
-        rawItems.push({
+        this.toolAccumulators.set(evt.call_id, acc);
+        this.rawItems.push({
           id: TurnItemId.make(`item-tool-${evt.call_id}`),
           threadId,
           runId,
           nodeId,
-          providerThreadId: appThread.activeProviderThreadId,
+          providerThreadId: ctx.activeProviderThreadId,
           providerTurnId: null,
           nativeItemRef: null,
           parentItemId: null,
-          ordinal: rawItems.length,
+          ordinal: this.rawItems.length,
           status: "running",
           title: evt.title,
           startedAt: evtTimestamp,
@@ -4073,17 +4129,21 @@ function buildThreadProjectionWithClipping(
           input: acc.input,
         });
         // Calls to KingsCode's own tools are shown as the `dynamic_tool` items T3's UI presents.
-        const startedItem = rawItems.at(-1);
+        const startedItem = this.rawItems.at(-1);
         if (startedItem !== undefined) {
-          rawItems[rawItems.length - 1] = presentToolItem(startedItem, acc);
+          this.rawItems[this.rawItems.length - 1] = this.presentToolItem(
+            startedItem,
+            acc,
+            ctx.imageWorkspaceRoot,
+          );
         }
         break;
       }
 
       case "tool_call_updated":
       case "tool_call_finished": {
-        if (planToolCallIds.has(evt.call_id)) break;
-        const existing = toolAccumulators.get(evt.call_id);
+        if (this.planToolCallIds.has(evt.call_id)) break;
+        const existing = this.toolAccumulators.get(evt.call_id);
         const eventImages = evt.images ?? [];
         // An image result's text is only its output text: its raw output holds image stubs.
         const nextOutput =
@@ -4095,10 +4155,10 @@ function buildThreadProjectionWithClipping(
         const mappedStatus = mapToolStatus(evt.status, defaultStatus);
         const failed = mappedStatus === "failed";
         const itemId = TurnItemId.make(`item-tool-${evt.call_id}`);
-        if (nativeSubagentInfoByCallId.has(evt.call_id)) {
+        if (this.nativeSubagentInfoByCallId.has(evt.call_id)) {
           const detectedConvId = extractNativeConversationId(evt.output, evt.raw_output);
           if (detectedConvId !== null) {
-            nativeConversationIdByCallId.set(evt.call_id, detectedConvId);
+            this.nativeConversationIdByCallId.set(evt.call_id, detectedConvId);
           }
         }
 
@@ -4119,20 +4179,20 @@ function buildThreadProjectionWithClipping(
           if (evt.kind === "tool_call_finished") {
             existing.completedAt = evtTimestamp;
           }
-          const idx = findRawItemIndex(itemId);
+          const idx = this.findRawItemIndex(itemId);
           if (idx !== -1) {
             const outputFields = formatToolItemOutputForSource(
               existing.rawOutputSource,
               existing.rawOutput,
               existing.spilledToBlob,
-              clipToolOutputs,
+              this.clipToolOutputs,
             );
             const toolItem: OrchestrationV2TurnItem = {
               id: itemId,
               threadId,
               runId: existing.runId,
               nodeId: existing.nodeId,
-              providerThreadId: appThread.activeProviderThreadId,
+              providerThreadId: ctx.activeProviderThreadId,
               providerTurnId: null,
               nativeItemRef: null,
               parentItemId: null,
@@ -4147,7 +4207,11 @@ function buildThreadProjectionWithClipping(
               ...outputFields,
               outputIndicatesFailure: existing.outputIndicatesFailure,
             };
-            rawItems[idx] = presentToolItemWithImages(toolItem, existing);
+            this.rawItems[idx] = this.presentToolItemWithImages(
+              toolItem,
+              existing,
+              ctx.imageWorkspaceRoot,
+            );
           }
         } else {
           const spilledToBlob = isSpilledBlobPayload(evt.output, evt.raw_output);
@@ -4155,7 +4219,7 @@ function buildThreadProjectionWithClipping(
             evt,
             nextOutput,
             spilledToBlob,
-            clipToolOutputs,
+            this.clipToolOutputs,
           );
           const runId = toRunId(evt.turn_id);
           const nodeId = NodeId.make(`node-tool-${evt.call_id}`);
@@ -4179,17 +4243,17 @@ function buildThreadProjectionWithClipping(
             completedAt: evt.kind === "tool_call_finished" ? evtTimestamp : null,
             updatedAt: evtTimestamp,
           };
-          toolAccumulators.set(evt.call_id, acc);
+          this.toolAccumulators.set(evt.call_id, acc);
           const orphanToolItem: OrchestrationV2TurnItem = {
             id: itemId,
             threadId,
             runId,
             nodeId,
-            providerThreadId: appThread.activeProviderThreadId,
+            providerThreadId: ctx.activeProviderThreadId,
             providerTurnId: null,
             nativeItemRef: null,
             parentItemId: null,
-            ordinal: rawItems.length,
+            ordinal: this.rawItems.length,
             status: acc.status,
             title: acc.title,
             startedAt: evtTimestamp,
@@ -4200,13 +4264,16 @@ function buildThreadProjectionWithClipping(
             ...outputFields,
             outputIndicatesFailure: acc.outputIndicatesFailure,
           };
-          rawItems.push(presentToolItemWithImages(orphanToolItem, acc));
+          this.rawItems.push(
+            this.presentToolItemWithImages(orphanToolItem, acc, ctx.imageWorkspaceRoot),
+          );
         }
         break;
       }
 
       case "plan_updated": {
-        upsertTodoListPlan(
+        this.upsertTodoListPlan(
+          ctx,
           evt.turn_id,
           evtTimestamp,
           evt.entries.map((entry) => ({ text: entry.content, status: entry.status })),
@@ -4218,12 +4285,12 @@ function buildThreadProjectionWithClipping(
         const planId = PlanId.make(evt.plan_id);
         const runId = toRunId(evt.turn_id);
         const nodeId = NodeId.make(`node-proposed-plan-${evt.plan_id}`);
-        for (const [existingId, existingPlan] of plansById.entries()) {
+        for (const [existingId, existingPlan] of this.plansById.entries()) {
           if (existingPlan.kind === "proposed_plan" && existingPlan.status !== "superseded") {
-            plansById.set(existingId, { ...existingPlan, status: "superseded" });
+            this.plansById.set(existingId, { ...existingPlan, status: "superseded" });
           }
         }
-        plansById.set(planId, {
+        this.plansById.set(planId, {
           id: planId,
           threadId,
           runId,
@@ -4232,16 +4299,16 @@ function buildThreadProjectionWithClipping(
           kind: "proposed_plan",
           markdown: evt.markdown,
         });
-        rawItems.push({
+        this.rawItems.push({
           id: TurnItemId.make(`item-proposed-plan-${evt.plan_id}`),
           threadId,
           runId,
           nodeId,
-          providerThreadId: appThread.activeProviderThreadId,
+          providerThreadId: ctx.activeProviderThreadId,
           providerTurnId: null,
           nativeItemRef: null,
           parentItemId: null,
-          ordinal: rawItems.length,
+          ordinal: this.rawItems.length,
           status: "completed",
           title: "Plan",
           startedAt: evtTimestamp,
@@ -4259,7 +4326,7 @@ function buildThreadProjectionWithClipping(
         const requestId = RuntimeRequestId.make(evt.approval_id);
         const runId = toRunId(evt.turn_id);
         const nodeId = NodeId.make(`node-approval-${evt.approval_id}`);
-        runtimeRequestsById.set(evt.approval_id, {
+        this.runtimeRequestsById.set(evt.approval_id, {
           id: requestId,
           nodeId,
           providerTurnId: null,
@@ -4269,21 +4336,21 @@ function buildThreadProjectionWithClipping(
           responseCapability: {
             type: "live",
             providerSessionId: ProviderSessionId.make(
-              thread.providerSessionId || `session-${thread.id}`,
+              ctx.providerSessionId || `session-${ctx.rawThreadId}`,
             ),
           },
           createdAt: evtTimestamp,
           resolvedAt: null,
         });
-        const idx = rawItems.length;
-        approvalItemIndexById.set(evt.approval_id, idx);
+        const idx = this.rawItems.length;
+        this.approvalItemIndexById.set(evt.approval_id, idx);
         const rawInput = extractUnredactedRawInput(evt.payload);
-        rawItems.push({
+        this.rawItems.push({
           id: TurnItemId.make(`item-approval-${evt.approval_id}`),
           threadId,
           runId,
           nodeId,
-          providerThreadId: appThread.activeProviderThreadId,
+          providerThreadId: ctx.activeProviderThreadId,
           providerTurnId: null,
           nativeItemRef: null,
           parentItemId: null,
@@ -4312,7 +4379,7 @@ function buildThreadProjectionWithClipping(
       }
 
       case "permission_resolved": {
-        const existingReq = runtimeRequestsById.get(evt.approval_id);
+        const existingReq = this.runtimeRequestsById.get(evt.approval_id);
         const nextReqStatus: OrchestrationV2RuntimeRequest["status"] =
           evt.status === "expired"
             ? "expired"
@@ -4329,18 +4396,18 @@ function buildThreadProjectionWithClipping(
                 : undefined;
 
         if (existingReq) {
-          runtimeRequestsById.set(evt.approval_id, {
+          this.runtimeRequestsById.set(evt.approval_id, {
             ...existingReq,
             status: nextReqStatus,
             resolvedAt: evtTimestamp,
             ...(decision !== undefined ? { decision } : {}),
           });
         }
-        const itemIdx = approvalItemIndexById.get(evt.approval_id);
+        const itemIdx = this.approvalItemIndexById.get(evt.approval_id);
         if (itemIdx !== undefined) {
-          const prevItem = rawItems[itemIdx];
+          const prevItem = this.rawItems[itemIdx];
           if (prevItem && prevItem.type === "approval_request") {
-            rawItems[itemIdx] = {
+            this.rawItems[itemIdx] = {
               ...prevItem,
               status: evt.status === "approved" ? "completed" : "cancelled",
               completedAt: evtTimestamp,
@@ -4355,16 +4422,16 @@ function buildThreadProjectionWithClipping(
         // A secret card (from the `request_secret` tool) is a `secret_request` item, not a question.
         const secretCard = readSecretCard(evt.requested_schema);
         if (secretCard !== null) {
-          const secretIdx = rawItems.length;
-          userInputItemIndexById.set(evt.request_id, secretIdx);
-          rawItems.push(
+          const secretIdx = this.rawItems.length;
+          this.userInputItemIndexById.set(evt.request_id, secretIdx);
+          this.rawItems.push(
             buildSecretRequestItem(
               {
                 id: TurnItemId.make(secretRequestItemId(evt.request_id)),
                 threadId,
                 runId: toRunId(evt.turn_id),
                 nodeId: NodeId.make(`node-secret-${evt.request_id}`),
-                providerThreadId: appThread.activeProviderThreadId,
+                providerThreadId: ctx.activeProviderThreadId,
                 providerTurnId: null,
                 nativeItemRef: null,
                 parentItemId: null,
@@ -4383,8 +4450,8 @@ function buildThreadProjectionWithClipping(
         const runId = toRunId(evt.turn_id);
         const nodeId = NodeId.make(`node-user-input-${evt.request_id}`);
         const spec = buildUserInputPromptSpec(evt.requested_schema, evt.message);
-        userInputSpecsById.set(evt.request_id, spec);
-        runtimeRequestsById.set(evt.request_id, {
+        this.userInputSpecsById.set(evt.request_id, spec);
+        this.runtimeRequestsById.set(evt.request_id, {
           id: requestId,
           nodeId,
           providerTurnId: null,
@@ -4394,20 +4461,20 @@ function buildThreadProjectionWithClipping(
           responseCapability: {
             type: "live",
             providerSessionId: ProviderSessionId.make(
-              thread.providerSessionId || `session-${thread.id}`,
+              ctx.providerSessionId || `session-${ctx.rawThreadId}`,
             ),
           },
           createdAt: evtTimestamp,
           resolvedAt: null,
         });
-        const idx = rawItems.length;
-        userInputItemIndexById.set(evt.request_id, idx);
-        rawItems.push({
+        const idx = this.rawItems.length;
+        this.userInputItemIndexById.set(evt.request_id, idx);
+        this.rawItems.push({
           id: TurnItemId.make(`item-user-input-${evt.request_id}`),
           threadId,
           runId,
           nodeId,
-          providerThreadId: appThread.activeProviderThreadId,
+          providerThreadId: ctx.activeProviderThreadId,
           providerTurnId: null,
           nativeItemRef: null,
           parentItemId: null,
@@ -4425,13 +4492,13 @@ function buildThreadProjectionWithClipping(
       }
 
       case "user_input_resolved": {
-        const secretIdx = userInputItemIndexById.get(evt.request_id);
-        const secretItem = secretIdx === undefined ? undefined : rawItems[secretIdx];
+        const secretIdx = this.userInputItemIndexById.get(evt.request_id);
+        const secretItem = secretIdx === undefined ? undefined : this.rawItems[secretIdx];
         if (secretIdx !== undefined && secretItem?.type === "secret_request") {
-          rawItems[secretIdx] = resolveSecretRequestItem(secretItem, evt.status, evtTimestamp);
+          this.rawItems[secretIdx] = resolveSecretRequestItem(secretItem, evt.status, evtTimestamp);
           break;
         }
-        const existingReq = runtimeRequestsById.get(evt.request_id);
+        const existingReq = this.runtimeRequestsById.get(evt.request_id);
         const nextReqStatus: OrchestrationV2RuntimeRequest["status"] =
           evt.status === "expired"
             ? "expired"
@@ -4440,24 +4507,24 @@ function buildThreadProjectionWithClipping(
               : "resolved";
         const resolvedAnswers =
           evt.status === "answered" && evt.content !== null && evt.content !== undefined
-            ? (userInputSpecsById.get(evt.request_id)?.toAnswers(evt.content) ??
+            ? (this.userInputSpecsById.get(evt.request_id)?.toAnswers(evt.content) ??
               (typeof evt.content === "object" && !Array.isArray(evt.content)
                 ? (evt.content as ProviderUserInputAnswers)
                 : undefined))
             : undefined;
         if (existingReq) {
-          runtimeRequestsById.set(evt.request_id, {
+          this.runtimeRequestsById.set(evt.request_id, {
             ...existingReq,
             status: nextReqStatus,
             resolvedAt: evtTimestamp,
             ...(resolvedAnswers !== undefined ? { answers: resolvedAnswers } : {}),
           });
         }
-        const itemIdx = userInputItemIndexById.get(evt.request_id);
+        const itemIdx = this.userInputItemIndexById.get(evt.request_id);
         if (itemIdx !== undefined) {
-          const prevItem = rawItems[itemIdx];
+          const prevItem = this.rawItems[itemIdx];
           if (prevItem && prevItem.type === "user_input_request") {
-            rawItems[itemIdx] = {
+            this.rawItems[itemIdx] = {
               ...prevItem,
               status: evt.status === "answered" ? "completed" : "cancelled",
               completedAt: evtTimestamp,
@@ -4506,10 +4573,10 @@ function buildThreadProjectionWithClipping(
           code: null,
           retryable: evt.status === "running",
         };
-        const existingIdx = providerRetryItemIndexByTurnId.get(evt.turn_id);
-        const prevItem = existingIdx !== undefined ? rawItems[existingIdx] : undefined;
+        const existingIdx = this.providerRetryItemIndexByTurnId.get(evt.turn_id);
+        const prevItem = existingIdx !== undefined ? this.rawItems[existingIdx] : undefined;
         if (existingIdx !== undefined && prevItem && prevItem.type === "error") {
-          rawItems[existingIdx] = {
+          this.rawItems[existingIdx] = {
             ...prevItem,
             status: itemStatus,
             title: itemTitle,
@@ -4519,17 +4586,17 @@ function buildThreadProjectionWithClipping(
             retry,
           };
         } else {
-          providerRetryItemIndexByTurnId.set(evt.turn_id, rawItems.length);
-          rawItems.push({
+          this.providerRetryItemIndexByTurnId.set(evt.turn_id, this.rawItems.length);
+          this.rawItems.push({
             id: TurnItemId.make(`item-error-${evt.turn_id}`),
             threadId,
             runId,
             nodeId: NodeId.make(`node-error-${evt.turn_id}`),
-            providerThreadId: appThread.activeProviderThreadId,
+            providerThreadId: ctx.activeProviderThreadId,
             providerTurnId: ProviderTurnId.make(`provider-turn-${evt.turn_id}`),
             nativeItemRef: null,
             parentItemId: null,
-            ordinal: rawItems.length,
+            ordinal: this.rawItems.length,
             status: itemStatus,
             title: itemTitle,
             startedAt: updatedAt,
@@ -4563,10 +4630,10 @@ function buildThreadProjectionWithClipping(
                 code: evt.auth_required ? "auth_required" : null,
                 retryable: false,
               };
-        const existingIdx = providerRetryItemIndexByTurnId.get(evt.turn_id);
-        const prevItem = existingIdx !== undefined ? rawItems[existingIdx] : undefined;
+        const existingIdx = this.providerRetryItemIndexByTurnId.get(evt.turn_id);
+        const prevItem = existingIdx !== undefined ? this.rawItems[existingIdx] : undefined;
         if (existingIdx !== undefined && prevItem && prevItem.type === "error") {
-          rawItems[existingIdx] = {
+          this.rawItems[existingIdx] = {
             ...prevItem,
             // The recovery banner and the sidebar's "limited" read the run's root failure.
             nodeId: NodeId.make(
@@ -4584,7 +4651,7 @@ function buildThreadProjectionWithClipping(
               : {}),
           };
         } else {
-          rawItems.push({
+          this.rawItems.push({
             id: TurnItemId.make(`item-error-${evt.turn_id}-${record.seq}`),
             threadId,
             runId,
@@ -4594,11 +4661,11 @@ function buildThreadProjectionWithClipping(
                 ? `root-${evt.turn_id}`
                 : `node-error-${evt.turn_id}`,
             ),
-            providerThreadId: appThread.activeProviderThreadId,
+            providerThreadId: ctx.activeProviderThreadId,
             providerTurnId: null,
             nativeItemRef: null,
             parentItemId: null,
-            ordinal: rawItems.length,
+            ordinal: this.rawItems.length,
             status: "failed",
             title: "Turn failed",
             startedAt: finishedAt,
@@ -4612,11 +4679,11 @@ function buildThreadProjectionWithClipping(
       }
 
       case "queue_updated":
-        latestQueue = evt.queued;
+        this.latestQueue = evt.queued;
         break;
 
       case "context_usage": {
-        contextUsageByTurnId.set(evt.turn_id, {
+        this.contextUsageByTurnId.set(evt.turn_id, {
           used: evt.used,
           size: evt.size,
           autoCompactThreshold: evt.auto_compact_threshold ?? null,
@@ -4627,8 +4694,8 @@ function buildThreadProjectionWithClipping(
 
       case "turn_completed":
       case "turn_interrupted": {
-        const existingIdx = providerRetryItemIndexByTurnId.get(evt.turn_id);
-        const prevItem = existingIdx !== undefined ? rawItems[existingIdx] : undefined;
+        const existingIdx = this.providerRetryItemIndexByTurnId.get(evt.turn_id);
+        const prevItem = existingIdx !== undefined ? this.rawItems[existingIdx] : undefined;
         if (
           existingIdx !== undefined &&
           prevItem &&
@@ -4636,7 +4703,7 @@ function buildThreadProjectionWithClipping(
           prevItem.status === "running"
         ) {
           const finishedAt = utcFromMs(evt.finished_at_ms);
-          rawItems[existingIdx] = {
+          this.rawItems[existingIdx] = {
             ...prevItem,
             status: evt.kind === "turn_completed" ? "completed" : "interrupted",
             title: evt.kind === "turn_completed" ? "Provider recovered" : "Provider retry stopped",
@@ -4647,7 +4714,7 @@ function buildThreadProjectionWithClipping(
               : {}),
           };
         }
-        setupFailure = null;
+        this.setupFailure = null;
         break;
       }
 
@@ -4655,7 +4722,7 @@ function buildThreadProjectionWithClipping(
       case "mode_changed":
       case "session_exited":
       case "thread_status_changed":
-        setupFailure =
+        this.setupFailure =
           evt.status === "setup_failed"
             ? { message: evt.message?.trim() || "Worktree setup failed.", atMs: record.createdAtMs }
             : null;
@@ -4670,529 +4737,760 @@ function buildThreadProjectionWithClipping(
     }
   }
 
-  const projectedSubagents = presentSubagentWork(
-    rawItems,
-    nativeSubagentInfoByCallId,
-    nativeConversationIdByCallId,
-    parentCallIdByCallId,
-    webFetchAgentCallIds,
-    {
-      threadId,
-      driver: driverForAgentId(thread.providerAgentId),
-      providerInstanceId: appThread.providerInstanceId,
-    },
-  );
+  /**
+   * Produces a complete `OrchestrationV2ThreadProjection` from the folded durable state plus
+   * live thread metadata, `inFlight`, `liveDeltas`, and subagent children. Never mutates folded
+   * durable state so repeated calls during streaming remain pure and incremental.
+   */
+  build(input: IncrementalThreadProjectionInput): OrchestrationV2ThreadProjection {
+    const {
+      thread,
+      turns,
+      inFlight,
+      liveDeltas = [],
+      projectRootPath,
+      subagentChildren = [],
+    } = input;
 
-  // Project persisted `app_owned` delegated subagent children into both `projection.subagents`
-  // and durable `subagent` timeline items (which `withoutSubagentDelegationRows` pairs with the
-  // `delegate_task` tool row in the same run).
-  if (subagentChildren.length > 0) {
-    const fallbackRunId = runs.at(-1)?.id ?? null;
-    for (const child of subagentChildren) {
-      if (child.subagent?.parentThreadId !== thread.id) continue;
-      const built = buildAppOwnedSubagentProjection({
-        parentThreadId: threadId,
-        fallbackRunId,
-        child,
-        driver: driverForAgentId(child.providerAgentId),
-        providerInstanceId: instanceIdForAgentId(child.providerAgentId || "opencode"),
-        ordinal: rawItems.length,
-        utcFromMs,
+    const nextContext = buildThreadProjectionFoldContext(thread, turns, projectRootPath);
+    if (
+      this.needsFullRebuild ||
+      this.foldContext === null ||
+      !sameThreadProjectionFoldContext(this.foldContext, nextContext)
+    ) {
+      this.clearFoldedState();
+      this.foldContext = nextContext;
+      for (const record of this.events) {
+        this.foldSingleEvent(record, nextContext);
+      }
+      this.lastAppliedSeq = this.events.at(-1)?.seq ?? null;
+      this.needsFullRebuild = false;
+      this.fullRebuildCount += 1;
+    }
+
+    const threadId = nextContext.threadId;
+    const instanceId = instanceIdForAgentId(thread.providerAgentId || "opencode");
+    const modelSelection: ModelSelection = {
+      instanceId,
+      model: thread.model?.trim() || thread.providerAgentId || "default",
+    };
+    const createdAt = utcFromMs(thread.createdAtMs);
+    const updatedAt = utcFromMs(thread.updatedAtMs);
+    const resolvedProviderThreadId = nextContext.activeProviderThreadId;
+
+    const isDelegatedSubagent = Boolean(thread.subagent);
+    const appThread: OrchestrationV2AppThread = {
+      createdBy: isDelegatedSubagent ? "agent" : "user",
+      creationSource: isDelegatedSubagent ? "agent" : "web",
+      id: threadId,
+      projectId: ProjectId.make(thread.projectId),
+      title: thread.title.trim() || "New Thread",
+      providerInstanceId: instanceId,
+      modelSelection,
+      runtimeMode: thread.runtimeMode,
+      interactionMode: thread.interactionMode,
+      branch: thread.branch?.trim() ? thread.branch : null,
+      worktreePath: thread.worktreePath?.trim() ? thread.worktreePath : null,
+      ...threadLinkShellFields(thread),
+      activeProviderThreadId: resolvedProviderThreadId,
+      lineage: mapThreadForkLineage(thread, threadId),
+      forkedFrom: mapThreadForkedFrom(thread),
+      createdAt,
+      updatedAt,
+      archivedAt: thread.archived ? updatedAt : null,
+      ...mapThreadOrganization(thread),
+      lastVisitedAt: null,
+      deletedAt: null,
+    };
+
+    const hasZeroBasedTurns = turns.some((t) => t.turnIndex === 0);
+    const turnOrdinalFor = (turn: DaemonTurn, idx: number): number =>
+      hasZeroBasedTurns
+        ? Math.max(1, turn.turnIndex + 1, idx + 1)
+        : Math.max(1, turn.turnIndex, idx + 1);
+
+    const checkpointScopes: Array<OrchestrationV2CheckpointScope> = [];
+    const checkpoints: Array<OrchestrationV2Checkpoint> = [];
+    const checkpointIdByRunId = new Map<RunId, CheckpointId>();
+    const hasWorkspacePath = Boolean(thread.worktreePath?.trim() || projectRootPath?.trim());
+
+    if (turns.length > 0 || hasWorkspacePath) {
+      const rootScopeId = CheckpointScopeId.make(`scope:${thread.id}`);
+      const scopeCwd = thread.worktreePath?.trim() || projectRootPath?.trim() || "/";
+      checkpointScopes.push({
+        id: rootScopeId,
+        threadId,
+        runId: null,
+        nodeId: NodeId.make(`scope-node-${thread.id}`),
+        parentScopeId: null,
+        providerThreadId: resolvedProviderThreadId,
+        kind: "root_run",
+        ordinalWithinParent: 0,
+        advancesAppRunCount: true,
+        cwd: scopeCwd,
+        createdAt,
       });
-      if (built === null) continue;
-      projectedSubagents.push(built.subagent);
-      // Place the card right after its `delegate_task` tool call in the timeline when present.
-      const taskIdStr = child.subagent.taskId;
-      let insertAt = -1;
-      for (let i = rawItems.length - 1; i >= 0; i -= 1) {
-        const candidate = rawItems[i];
-        if (
-          candidate?.type === "dynamic_tool" &&
-          typeof candidate.output === "string" &&
-          candidate.output.includes(taskIdStr)
-        ) {
-          insertAt = i + 1;
-          break;
+
+      if (turns.length > 0) {
+        const firstTurn = turns[0]!;
+        const baselineCheckpointId = CheckpointId.make(`cp:${thread.id}:0`);
+        checkpoints.push({
+          id: baselineCheckpointId,
+          threadId,
+          scopeId: rootScopeId,
+          runId: null,
+          nodeId: NodeId.make(`cp-node-${thread.id}-0`),
+          parentCheckpointId: null,
+          ordinalWithinScope: 0,
+          appRunOrdinal: null,
+          ref: CheckpointRef.make(
+            firstTurn.preTurnRef?.trim() || `refs/kingscode/checkpoints/${thread.id}/baseline`,
+          ),
+          status: firstTurn.preTurnCommitSha ? "ready" : "missing",
+          files: [],
+          capturedAt: utcFromMs(firstTurn.startedAtMs),
+        });
+
+        let previousCheckpointId: CheckpointId = baselineCheckpointId;
+        for (const turn of turns) {
+          if (turn.status === "superseded" || turn.turnIndex < 1) continue;
+          const cpId = CheckpointId.make(`cp:${thread.id}:${turn.turnIndex}`);
+          const runId = RunId.make(turn.id);
+          const cpStatus: OrchestrationV2Checkpoint["status"] =
+            turn.postTurnCommitSha || turn.preTurnCommitSha
+              ? "ready"
+              : turn.checkpointStatus === "error" ||
+                  turn.checkpointStatus === "aborted" ||
+                  turn.checkpointStatus === "failed"
+                ? "error"
+                : "missing";
+          checkpoints.push({
+            id: cpId,
+            threadId,
+            scopeId: rootScopeId,
+            runId,
+            nodeId: NodeId.make(`root-${turn.id}`),
+            parentCheckpointId: previousCheckpointId,
+            ordinalWithinScope: turn.turnIndex,
+            appRunOrdinal: turn.turnIndex,
+            ref: CheckpointRef.make(
+              turn.postTurnRef?.trim() ||
+                turn.preTurnRef?.trim() ||
+                `refs/kingscode/checkpoints/${thread.id}/${turn.id}`,
+            ),
+            status: cpStatus,
+            files: mapCheckpointFiles(turn.checkpointFiles),
+            capturedAt: utcFromMs(turn.finishedAtMs ?? turn.startedAtMs),
+          });
+          previousCheckpointId = cpId;
+          checkpointIdByRunId.set(runId, cpId);
         }
       }
-      if (insertAt !== -1) {
-        rawItems.splice(insertAt, 0, built.item);
-      } else {
-        rawItems.push(built.item);
+    }
+
+    const runs: OrchestrationV2Run[] = turns.map((turn, idx) => {
+      const runId = RunId.make(turn.id);
+      return {
+        id: runId,
+        threadId,
+        ordinal: turnOrdinalFor(turn, idx),
+        providerInstanceId: instanceId,
+        modelSelection,
+        providerThreadId: appThread.activeProviderThreadId,
+        userMessageId: this.userMessageByTurn.get(turn.id) ?? MessageId.make(`user-${turn.id}`),
+        rootNodeId: NodeId.make(`root-${turn.id}`),
+        activeAttemptId: null,
+        status: mapTurnStatusToRunStatus(turn.status),
+        requestedAt: utcFromMs(turn.startedAtMs),
+        startedAt: utcFromMs(turn.startedAtMs),
+        completedAt: turn.finishedAtMs !== null ? utcFromMs(turn.finishedAtMs) : null,
+        checkpointId: checkpointIdByRunId.get(runId) ?? null,
+        contextHandoffId: null,
+      };
+    });
+
+    const turnById = new Map<string, DaemonTurn>(turns.map((t) => [t.id, t]));
+    const toRunId = (turnId: string | null): RunId | null => (turnId ? RunId.make(turnId) : null);
+
+    // Clone the folded arrays before applying ephemeral/presentation transforms so durable state
+    // stays untouched across repeated builds during streaming.
+    const workingMessages: OrchestrationV2ConversationMessage[] = [...this.messages];
+    const workingRawItems: Array<OrchestrationV2TurnItem> = [...this.rawItems];
+
+    const projectedSubagents = presentSubagentWork(
+      workingRawItems,
+      this.nativeSubagentInfoByCallId,
+      this.nativeConversationIdByCallId,
+      this.parentCallIdByCallId,
+      this.webFetchAgentCallIds,
+      {
+        threadId,
+        driver: driverForAgentId(thread.providerAgentId),
+        providerInstanceId: appThread.providerInstanceId,
+      },
+    );
+
+    // Project persisted `app_owned` delegated subagent children into both `projection.subagents`
+    // and durable `subagent` timeline items (which `withoutSubagentDelegationRows` pairs with the
+    // `delegate_task` tool row in the same run).
+    if (subagentChildren.length > 0) {
+      const fallbackRunId = runs.at(-1)?.id ?? null;
+      for (const child of subagentChildren) {
+        if (child.subagent?.parentThreadId !== thread.id) continue;
+        const built = buildAppOwnedSubagentProjection({
+          parentThreadId: threadId,
+          fallbackRunId,
+          child,
+          driver: driverForAgentId(child.providerAgentId),
+          providerInstanceId: instanceIdForAgentId(child.providerAgentId || "opencode"),
+          ordinal: workingRawItems.length,
+          utcFromMs,
+        });
+        if (built === null) continue;
+        projectedSubagents.push(built.subagent);
+        // Place the card right after its `delegate_task` tool call in the timeline when present.
+        const taskIdStr = child.subagent.taskId;
+        let insertAt = -1;
+        for (let i = workingRawItems.length - 1; i >= 0; i -= 1) {
+          const candidate = workingRawItems[i];
+          if (
+            candidate?.type === "dynamic_tool" &&
+            typeof candidate.output === "string" &&
+            candidate.output.includes(taskIdStr)
+          ) {
+            insertAt = i + 1;
+            break;
+          }
+        }
+        if (insertAt !== -1) {
+          workingRawItems.splice(insertAt, 0, built.item);
+        } else {
+          workingRawItems.push(built.item);
+        }
       }
     }
-  }
 
-  // The daemon records a failed setup on the thread, not a run; the UI offers "Retry" on a
-  // failed run that prepared a workspace, which `prepared-run.retry` maps to `thread.retry_setup`.
-  if (thread.status === "setup_failed" && setupFailure !== null && thread.worktreePath) {
-    const runId = setupRetryRunId(thread.id);
-    const failedAt = utcFromMs(setupFailure.atMs);
-    runs.push({
-      id: runId,
-      threadId,
-      ordinal: runs.reduce((max, run) => Math.max(max, run.ordinal), 0) + 1,
-      providerInstanceId: instanceId,
-      modelSelection,
-      providerThreadId: appThread.activeProviderThreadId,
-      userMessageId: MessageId.make(`setup-${thread.id}`),
-      rootNodeId: null,
-      activeAttemptId: null,
-      status: "failed",
-      requestedAt: failedAt,
-      startedAt: failedAt,
-      completedAt: failedAt,
-      checkpointId: null,
-      contextHandoffId: null,
-      workspacePreparation: { type: "existing_worktree", worktreePath: thread.worktreePath },
-    });
-    rawItems.push({
-      id: TurnItemId.make(`item-setup-failed-${thread.id}-${setupFailure.atMs}`),
-      threadId,
-      runId,
-      nodeId: NodeId.make(`node-setup-${thread.id}`),
-      providerThreadId: appThread.activeProviderThreadId,
-      providerTurnId: null,
-      nativeItemRef: null,
-      parentItemId: null,
-      ordinal: rawItems.length,
-      status: "failed",
-      title: "Worktree setup failed",
-      startedAt: failedAt,
-      completedAt: failedAt,
-      updatedAt: failedAt,
-      type: "error",
-      failure: {
-        class: "provider_error",
-        message: setupFailure.message.slice(0, 4_096),
-        code: ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE,
-        retryable: true,
-      },
-    });
-  }
-
-  // Queued follow-ups become queued runs, which the composer's queue panel lists and acts on.
-  // The queue only waits on its own while a turn runs; otherwise it is paused (held) until the
-  // user resumes it. A message whose turn already started is skipped until the queue update
-  // that removes it arrives.
-  const isTurnActive = thread.status === "running" || thread.status === "waiting_approval";
-  const startedMessageIds = new Set<string>(messages.map((message) => message.id));
-  let queuedOrdinal = runs.reduce((max, run) => Math.max(max, run.ordinal), 0);
-  let queuePosition = 0;
-  for (const queued of latestQueue) {
-    const messageId = MessageId.make(queued.messageId ?? `queued-${queued.id}`);
-    if (startedMessageIds.has(messageId)) continue;
-    const runId = RunId.make(queued.id);
-    const queuedAt = utcFromMs(queued.createdAtMs);
-    queuedOrdinal += 1;
-    queuePosition += 1;
-    runs.push({
-      id: runId,
-      threadId,
-      ordinal: queuedOrdinal,
-      providerInstanceId: instanceId,
-      modelSelection,
-      providerThreadId: appThread.activeProviderThreadId,
-      userMessageId: messageId,
-      rootNodeId: null,
-      activeAttemptId: null,
-      status: "queued",
-      queuePosition,
-      queueHeld: !isTurnActive,
-      requestedAt: queuedAt,
-      startedAt: null,
-      completedAt: null,
-      checkpointId: null,
-      contextHandoffId: null,
-    });
-    messages.push({
-      createdBy: "user",
-      creationSource: "web",
-      id: messageId,
-      threadId,
-      runId,
-      nodeId: NodeId.make(`node-queued-${queued.id}`),
-      role: "user",
-      text: queued.text,
-      attachments: mapDaemonAttachmentsToChat(queued.attachments),
-      streaming: false,
-      createdAt: queuedAt,
-      updatedAt: queuedAt,
-    });
-  }
-
-  // Merge in-flight buffers and live deltas for unfinalized messages/thinking/tools.
-  const inFlightBufferMap = new Map<
-    string,
-    {
-      turnId: string;
-      messageId: string;
-      kind: "text" | "thinking";
-      contentIndex: number;
-      text: string;
+    // The daemon records a failed setup on the thread, not a run; the UI offers "Retry" on a
+    // failed run that prepared a workspace, which `prepared-run.retry` maps to `thread.retry_setup`.
+    if (thread.status === "setup_failed" && this.setupFailure !== null && thread.worktreePath) {
+      const runId = setupRetryRunId(thread.id);
+      const failedAt = utcFromMs(this.setupFailure.atMs);
+      runs.push({
+        id: runId,
+        threadId,
+        ordinal: runs.reduce((max, run) => Math.max(max, run.ordinal), 0) + 1,
+        providerInstanceId: instanceId,
+        modelSelection,
+        providerThreadId: appThread.activeProviderThreadId,
+        userMessageId: MessageId.make(`setup-${thread.id}`),
+        rootNodeId: null,
+        activeAttemptId: null,
+        status: "failed",
+        requestedAt: failedAt,
+        startedAt: failedAt,
+        completedAt: failedAt,
+        checkpointId: null,
+        contextHandoffId: null,
+        workspacePreparation: { type: "existing_worktree", worktreePath: thread.worktreePath },
+      });
+      workingRawItems.push({
+        id: TurnItemId.make(`item-setup-failed-${thread.id}-${this.setupFailure.atMs}`),
+        threadId,
+        runId,
+        nodeId: NodeId.make(`node-setup-${thread.id}`),
+        providerThreadId: appThread.activeProviderThreadId,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: workingRawItems.length,
+        status: "failed",
+        title: "Worktree setup failed",
+        startedAt: failedAt,
+        completedAt: failedAt,
+        updatedAt: failedAt,
+        type: "error",
+        failure: {
+          class: "provider_error",
+          message: this.setupFailure.message.slice(0, 4_096),
+          code: ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE,
+          retryable: true,
+        },
+      });
     }
-  >();
 
-  for (const buf of inFlight?.messages ?? []) {
-    const key = `${buf.turnId}:${buf.messageId}:${buf.contentIndex}`;
-    const kind = buf.kind === "thinking" ? "thinking" : "text";
-    if (
-      (kind === "text" && completedTextKeys.has(key)) ||
-      (kind === "thinking" && completedThinkingKeys.has(key))
-    ) {
-      continue;
+    // Queued follow-ups become queued runs, which the composer's queue panel lists and acts on.
+    // The queue only waits on its own while a turn runs; otherwise it is paused (held) until the
+    // user resumes it. A message whose turn already started is skipped until the queue update
+    // that removes it arrives.
+    if (this.latestQueue.length > 0) {
+      const isTurnActive = thread.status === "running" || thread.status === "waiting_approval";
+      const startedMessageIds = new Set<string>(workingMessages.map((message) => message.id));
+      let queuedOrdinal = runs.reduce((max, run) => Math.max(max, run.ordinal), 0);
+      let queuePosition = 0;
+      for (const queued of this.latestQueue) {
+        const messageId = MessageId.make(queued.messageId ?? `queued-${queued.id}`);
+        if (startedMessageIds.has(messageId)) continue;
+        const runId = RunId.make(queued.id);
+        const queuedAt = utcFromMs(queued.createdAtMs);
+        queuedOrdinal += 1;
+        queuePosition += 1;
+        runs.push({
+          id: runId,
+          threadId,
+          ordinal: queuedOrdinal,
+          providerInstanceId: instanceId,
+          modelSelection,
+          providerThreadId: appThread.activeProviderThreadId,
+          userMessageId: messageId,
+          rootNodeId: null,
+          activeAttemptId: null,
+          status: "queued",
+          queuePosition,
+          queueHeld: !isTurnActive,
+          requestedAt: queuedAt,
+          startedAt: null,
+          completedAt: null,
+          checkpointId: null,
+          contextHandoffId: null,
+        });
+        workingMessages.push({
+          createdBy: "user",
+          creationSource: "web",
+          id: messageId,
+          threadId,
+          runId,
+          nodeId: NodeId.make(`node-queued-${queued.id}`),
+          role: "user",
+          text: queued.text,
+          attachments: mapDaemonAttachmentsToChat(queued.attachments),
+          streaming: false,
+          createdAt: queuedAt,
+          updatedAt: queuedAt,
+        });
+      }
     }
-    inFlightBufferMap.set(`${kind}:${key}`, {
-      turnId: buf.turnId,
-      messageId: buf.messageId,
-      kind,
-      contentIndex: buf.contentIndex,
-      text: buf.text,
-    });
-  }
 
-  for (const delta of liveDeltas) {
-    if (delta.kind === "text_delta" || delta.kind === "thinking_delta") {
-      const kind = delta.kind === "thinking_delta" ? "thinking" : "text";
-      const baseKey = `${delta.turn_id}:${delta.message_id}:${delta.content_index}`;
+    // Merge in-flight buffers and live deltas for unfinalized messages/thinking/tools.
+    const inFlightBufferMap = new Map<
+      string,
+      {
+        turnId: string;
+        messageId: string;
+        kind: "text" | "thinking";
+        contentIndex: number;
+        text: string;
+      }
+    >();
+
+    for (const buf of inFlight?.messages ?? []) {
+      const key = `${buf.turnId}:${buf.messageId}:${buf.contentIndex}`;
+      const kind = buf.kind === "thinking" ? "thinking" : "text";
       if (
-        (kind === "text" && completedTextKeys.has(baseKey)) ||
-        (kind === "thinking" && completedThinkingKeys.has(baseKey))
+        (kind === "text" && this.completedTextKeys.has(key)) ||
+        (kind === "thinking" && this.completedThinkingKeys.has(key))
       ) {
         continue;
       }
-      const mapKey = `${kind}:${baseKey}`;
-      const current = inFlightBufferMap.get(mapKey);
-      if (current) {
-        current.text += delta.text;
-      } else {
-        inFlightBufferMap.set(mapKey, {
-          turnId: delta.turn_id,
-          messageId: delta.message_id,
-          kind,
-          contentIndex: delta.content_index,
-          text: delta.text,
-        });
-      }
-    } else if (delta.kind === "tool_output_delta") {
-      const acc = toolAccumulators.get(delta.call_id);
-      if (acc && acc.status === "running") {
-        acc.rawOutput += delta.chunk;
-        acc.spilledToBlob = false;
-        acc.rawOutputSource = null;
-        const itemId = TurnItemId.make(`item-tool-${delta.call_id}`);
-        const idx = rawItems.findIndex((item) => item.id === itemId);
-        if (idx !== -1) {
-          const prev = rawItems[idx];
-          if (prev && prev.type === "command_execution") {
-            const outputFields = formatToolItemOutput(acc.rawOutput, false, clipToolOutputs);
-            rawItems[idx] = {
-              ...prev,
-              ...outputFields,
-            };
+      inFlightBufferMap.set(`${kind}:${key}`, {
+        turnId: buf.turnId,
+        messageId: buf.messageId,
+        kind,
+        contentIndex: buf.contentIndex,
+        text: buf.text,
+      });
+    }
+
+    // Keep delta-appended tool output in a per-build map so `toolAccumulators` stays immutable.
+    const deltaToolOutputByCallId = new Map<string, string>();
+    for (const delta of liveDeltas) {
+      if (delta.kind === "text_delta" || delta.kind === "thinking_delta") {
+        const kind = delta.kind === "thinking_delta" ? "thinking" : "text";
+        const baseKey = `${delta.turn_id}:${delta.message_id}:${delta.content_index}`;
+        if (
+          (kind === "text" && this.completedTextKeys.has(baseKey)) ||
+          (kind === "thinking" && this.completedThinkingKeys.has(baseKey))
+        ) {
+          continue;
+        }
+        const mapKey = `${kind}:${baseKey}`;
+        const current = inFlightBufferMap.get(mapKey);
+        if (current) {
+          current.text += delta.text;
+        } else {
+          inFlightBufferMap.set(mapKey, {
+            turnId: delta.turn_id,
+            messageId: delta.message_id,
+            kind,
+            contentIndex: delta.content_index,
+            text: delta.text,
+          });
+        }
+      } else if (delta.kind === "tool_output_delta") {
+        const acc = this.toolAccumulators.get(delta.call_id);
+        if (acc && acc.status === "running") {
+          const nextOutput =
+            (deltaToolOutputByCallId.get(delta.call_id) ?? acc.rawOutput) + delta.chunk;
+          deltaToolOutputByCallId.set(delta.call_id, nextOutput);
+          const itemId = TurnItemId.make(`item-tool-${delta.call_id}`);
+          const hintedIdx = this.findRawItemIndex(itemId);
+          const idx =
+            hintedIdx !== -1 && workingRawItems[hintedIdx]?.id === itemId
+              ? hintedIdx
+              : workingRawItems.findIndex((item) => item.id === itemId);
+          if (idx !== -1) {
+            const prev = workingRawItems[idx];
+            if (prev && prev.type === "command_execution") {
+              const outputFields = formatToolItemOutput(nextOutput, false, this.clipToolOutputs);
+              workingRawItems[idx] = {
+                ...prev,
+                ...outputFields,
+              };
+            }
           }
         }
       }
     }
-  }
 
-  for (const buf of inFlightBufferMap.values()) {
-    const runId = toRunId(buf.turnId);
-    if (buf.kind === "text") {
-      const messageId = MessageId.make(
-        buf.contentIndex === 0 ? buf.messageId : `${buf.messageId}-${buf.contentIndex}`,
-      );
-      const nodeId = NodeId.make(`node-assistant-${messageId}`);
-      messages.push({
-        createdBy: "agent",
-        creationSource: "web",
-        id: messageId,
-        threadId,
-        runId,
-        nodeId,
-        role: "assistant",
-        text: buf.text,
-        attachments: [],
-        streaming: true,
-        createdAt: updatedAt,
-        updatedAt,
-      });
-      rawItems.push({
-        id: TurnItemId.make(`item-assistant-${messageId}`),
-        threadId,
-        runId,
-        nodeId,
-        providerThreadId: appThread.activeProviderThreadId,
-        providerTurnId: null,
-        nativeItemRef: null,
-        parentItemId: null,
-        ordinal: rawItems.length,
-        status: "running",
-        title: null,
-        startedAt: updatedAt,
-        completedAt: null,
-        updatedAt,
-        type: "assistant_message",
-        messageId,
-        text: buf.text,
-        attachments: [],
-        streaming: true,
-      });
-    } else {
-      rawItems.push({
-        id: TurnItemId.make(`item-thinking-${buf.messageId}-${buf.contentIndex}`),
-        threadId,
-        runId,
-        nodeId: NodeId.make(`node-thinking-${buf.messageId}-${buf.contentIndex}`),
-        providerThreadId: appThread.activeProviderThreadId,
-        providerTurnId: null,
-        nativeItemRef: null,
-        parentItemId: null,
-        ordinal: rawItems.length,
-        status: "running",
-        title: null,
-        startedAt: updatedAt,
-        completedAt: null,
-        updatedAt,
-        type: "reasoning",
-        text: buf.text,
-        streaming: true,
-      });
+    for (const buf of inFlightBufferMap.values()) {
+      const runId = toRunId(buf.turnId);
+      if (buf.kind === "text") {
+        const messageId = MessageId.make(
+          buf.contentIndex === 0 ? buf.messageId : `${buf.messageId}-${buf.contentIndex}`,
+        );
+        const nodeId = NodeId.make(`node-assistant-${messageId}`);
+        workingMessages.push({
+          createdBy: "agent",
+          creationSource: "web",
+          id: messageId,
+          threadId,
+          runId,
+          nodeId,
+          role: "assistant",
+          text: buf.text,
+          attachments: [],
+          streaming: true,
+          createdAt: updatedAt,
+          updatedAt,
+        });
+        workingRawItems.push({
+          id: TurnItemId.make(`item-assistant-${messageId}`),
+          threadId,
+          runId,
+          nodeId,
+          providerThreadId: appThread.activeProviderThreadId,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: workingRawItems.length,
+          status: "running",
+          title: null,
+          startedAt: updatedAt,
+          completedAt: null,
+          updatedAt,
+          type: "assistant_message",
+          messageId,
+          text: buf.text,
+          attachments: [],
+          streaming: true,
+        });
+      } else {
+        workingRawItems.push({
+          id: TurnItemId.make(`item-thinking-${buf.messageId}-${buf.contentIndex}`),
+          threadId,
+          runId,
+          nodeId: NodeId.make(`node-thinking-${buf.messageId}-${buf.contentIndex}`),
+          providerThreadId: appThread.activeProviderThreadId,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: workingRawItems.length,
+          status: "running",
+          title: null,
+          startedAt: updatedAt,
+          completedAt: null,
+          updatedAt,
+          type: "reasoning",
+          text: buf.text,
+          streaming: true,
+        });
+      }
     }
-  }
 
-  // Ensure any unresolved pending approvals from InFlightSnapshot are also represented.
-  for (const pending of inFlight?.pendingApprovals ?? []) {
-    if (pending.status !== "pending" || runtimeRequestsById.has(pending.id)) {
-      continue;
-    }
-    const requestId = RuntimeRequestId.make(pending.id);
-    const runId = toRunId(pending.turnId);
-    const nodeId = NodeId.make(`node-approval-${pending.id}`);
-    const reqTs = utcFromMs(pending.createdAtMs);
-    runtimeRequestsById.set(pending.id, {
-      id: requestId,
-      nodeId,
-      providerTurnId: null,
-      nativeRequestRef: null,
-      kind: "permission",
-      status: "pending",
-      responseCapability: {
-        type: "live",
-        providerSessionId: ProviderSessionId.make(
-          thread.providerSessionId || `session-${thread.id}`,
-        ),
-      },
-      createdAt: reqTs,
-      resolvedAt: null,
-    });
-    const rawInput = extractUnredactedRawInput(pending.payload);
-    rawItems.push({
-      id: TurnItemId.make(`item-approval-${pending.id}`),
-      threadId,
-      runId,
-      nodeId,
-      providerThreadId: appThread.activeProviderThreadId,
-      providerTurnId: null,
-      nativeItemRef: null,
-      parentItemId: null,
-      ordinal: rawItems.length,
-      status: "running",
-      title: pending.toolName,
-      startedAt: reqTs,
-      completedAt: null,
-      updatedAt: reqTs,
-      type: "approval_request",
-      requestId,
-      requestKind: "permission",
-      prompt: pending.summary || `Approve ${pending.toolName}?`,
-      ...(rawInput !== undefined ? { rawInput } : {}),
-      ...(pending.ruleCandidate
-        ? {
-            ruleCandidate: {
-              toolKind: pending.ruleCandidate.toolKind,
-              pattern: pending.ruleCandidate.pattern,
-            },
-          }
-        : {}),
-      options: approvalOptionsFor(pending.ruleCandidate),
-    });
-  }
-
-  for (const pending of inFlight?.pendingUserInputs ?? []) {
-    if (
-      pending.status !== "pending" ||
-      runtimeRequestsById.has(pending.id) ||
-      userInputItemIndexById.has(pending.id)
-    ) {
-      continue;
-    }
-    const requestId = RuntimeRequestId.make(pending.id);
-    const runId = toRunId(pending.turnId);
-    const nodeId = NodeId.make(`node-user-input-${pending.id}`);
-    const reqTs = utcFromMs(pending.createdAtMs);
-    const spec = buildUserInputPromptSpec(pending.requestedSchema, pending.message);
-    runtimeRequestsById.set(pending.id, {
-      id: requestId,
-      nodeId,
-      providerTurnId: null,
-      nativeRequestRef: null,
-      kind: "user_input",
-      status: "pending",
-      responseCapability: {
-        type: "live",
-        providerSessionId: ProviderSessionId.make(
-          thread.providerSessionId || `session-${thread.id}`,
-        ),
-      },
-      createdAt: reqTs,
-      resolvedAt: null,
-    });
-    rawItems.push({
-      id: TurnItemId.make(`item-user-input-${pending.id}`),
-      threadId,
-      runId,
-      nodeId,
-      providerThreadId: appThread.activeProviderThreadId,
-      providerTurnId: null,
-      nativeItemRef: null,
-      parentItemId: null,
-      ordinal: rawItems.length,
-      status: "running",
-      title: null,
-      startedAt: reqTs,
-      completedAt: null,
-      updatedAt: reqTs,
-      type: "user_input_request",
-      requestId,
-      questions: [...spec.questions],
-    });
-  }
-
-  const normalizedItems: OrchestrationV2TurnItem[] = rawItems.map((item, ordinal) => ({
-    ...item,
-    ordinal,
-  }));
-
-  const visibleTurnItems: OrchestrationV2ProjectedTurnItem[] = normalizedItems.map(
-    (item, position) => ({
-      position,
-      visibility: "local",
-      sourceThreadId: threadId,
-      sourceItemId: item.id,
-      item,
-    }),
-  );
-
-  // The client labels a running run "Starting <provider>" until it has a running provider turn.
-  // The daemon records none, so a run gets one once the agent has produced output.
-  // Settled runs also receive a providerTurn + activeAttemptId so `deriveAvailableRevertTurnCounts`
-  // allows rewinding to any completed/interrupted/failed turn.
-  const answeringRunIds = new Set<RunId>(
-    normalizedItems.flatMap((item) =>
-      item.runId !== null && item.type !== "user_message" ? [item.runId] : [],
-    ),
-  );
-  const providerTurns: Array<OrchestrationV2ThreadProjection["providerTurns"][number]> = [];
-  const providerThreadIdForTurns =
-    resolvedProviderThreadId ?? ProviderThreadId.make(`session-${thread.id}`);
-  const presentedRuns = runs.map((run) => {
-    const isAnsweredRunning =
-      run.status === "running" && (answeringRunIds.has(run.id) || contextUsageByTurnId.has(run.id));
-    const isSettled =
-      run.status === "completed" || run.status === "interrupted" || run.status === "failed";
-    if (!isAnsweredRunning && !isSettled) return run;
-    const activeAttemptId = RunAttemptId.make(`attempt-${run.id}`);
-    const tokenUsage = buildProviderTurnTokenUsage(
-      contextUsageByTurnId.get(run.id),
-      turnById.get(run.id),
+    const runtimeRequests: OrchestrationV2RuntimeRequest[] = Array.from(
+      this.runtimeRequestsById.values(),
     );
-    providerTurns.push({
-      id: ProviderTurnId.make(`provider-turn-${run.id}`),
-      providerThreadId: providerThreadIdForTurns,
-      nodeId: NodeId.make(`root-${run.id}`),
-      runAttemptId: activeAttemptId,
-      nativeTurnRef: null,
-      ordinal: run.ordinal,
-      status: run.status,
-      startedAt: run.startedAt,
-      completedAt: run.completedAt,
-      ...(tokenUsage !== undefined ? { tokenUsage } : {}),
-    });
-    return { ...run, activeAttemptId };
-  });
+    const extraRuntimeRequestIds = new Set<string>();
 
-  const activeTurnOrdinals = turns.flatMap((turn, idx) =>
-    turn.status === "superseded" ? [] : [turnOrdinalFor(turn, idx)],
-  );
-  const providerThreads: Array<OrchestrationV2ProviderThread> =
-    resolvedProviderThreadId === null
-      ? []
-      : [
-          {
-            id: resolvedProviderThreadId,
-            driver: driverForAgentId(thread.providerAgentId),
-            providerInstanceId: instanceId,
-            providerSessionId: ProviderSessionId.make(
-              thread.providerSessionId || `session-${thread.id}`,
-            ),
-            appThreadId: threadId,
-            ownerNodeId: null,
-            nativeThreadRef: null,
-            nativeConversationHeadRef: null,
-            status:
-              thread.status === "running" || thread.status === "waiting_approval"
-                ? "active"
-                : thread.status === "error"
-                  ? "error"
-                  : "idle",
-            firstRunOrdinal: activeTurnOrdinals.length > 0 ? Math.min(...activeTurnOrdinals) : null,
-            lastRunOrdinal: activeTurnOrdinals.length > 0 ? Math.max(...activeTurnOrdinals) : null,
-            handoffIds: [],
-            forkedFrom: null,
-            createdAt,
-            updatedAt,
-            pendingBackgroundTasks: pendingBackgroundTasksFromAgent(inFlight?.backgroundTasks),
-          },
-        ];
+    // Ensure any unresolved pending approvals from InFlightSnapshot are also represented.
+    for (const pending of inFlight?.pendingApprovals ?? []) {
+      if (
+        pending.status !== "pending" ||
+        this.runtimeRequestsById.has(pending.id) ||
+        extraRuntimeRequestIds.has(pending.id)
+      ) {
+        continue;
+      }
+      extraRuntimeRequestIds.add(pending.id);
+      const requestId = RuntimeRequestId.make(pending.id);
+      const runId = toRunId(pending.turnId);
+      const nodeId = NodeId.make(`node-approval-${pending.id}`);
+      const reqTs = utcFromMs(pending.createdAtMs);
+      runtimeRequests.push({
+        id: requestId,
+        nodeId,
+        providerTurnId: null,
+        nativeRequestRef: null,
+        kind: "permission",
+        status: "pending",
+        responseCapability: {
+          type: "live",
+          providerSessionId: ProviderSessionId.make(
+            thread.providerSessionId || `session-${thread.id}`,
+          ),
+        },
+        createdAt: reqTs,
+        resolvedAt: null,
+      });
+      const rawInput = extractUnredactedRawInput(pending.payload);
+      workingRawItems.push({
+        id: TurnItemId.make(`item-approval-${pending.id}`),
+        threadId,
+        runId,
+        nodeId,
+        providerThreadId: appThread.activeProviderThreadId,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: workingRawItems.length,
+        status: "running",
+        title: pending.toolName,
+        startedAt: reqTs,
+        completedAt: null,
+        updatedAt: reqTs,
+        type: "approval_request",
+        requestId,
+        requestKind: "permission",
+        prompt: pending.summary || `Approve ${pending.toolName}?`,
+        ...(rawInput !== undefined ? { rawInput } : {}),
+        ...(pending.ruleCandidate
+          ? {
+              ruleCandidate: {
+                toolKind: pending.ruleCandidate.toolKind,
+                pattern: pending.ruleCandidate.pattern,
+              },
+            }
+          : {}),
+        options: approvalOptionsFor(pending.ruleCandidate),
+      });
+    }
 
-  const isConnecting =
-    thread.status === "running" &&
-    runs.some(
-      (run) =>
+    for (const pending of inFlight?.pendingUserInputs ?? []) {
+      if (
+        pending.status !== "pending" ||
+        this.runtimeRequestsById.has(pending.id) ||
+        extraRuntimeRequestIds.has(pending.id) ||
+        this.userInputItemIndexById.has(pending.id)
+      ) {
+        continue;
+      }
+      extraRuntimeRequestIds.add(pending.id);
+      const requestId = RuntimeRequestId.make(pending.id);
+      const runId = toRunId(pending.turnId);
+      const nodeId = NodeId.make(`node-user-input-${pending.id}`);
+      const reqTs = utcFromMs(pending.createdAtMs);
+      const spec = buildUserInputPromptSpec(pending.requestedSchema, pending.message);
+      runtimeRequests.push({
+        id: requestId,
+        nodeId,
+        providerTurnId: null,
+        nativeRequestRef: null,
+        kind: "user_input",
+        status: "pending",
+        responseCapability: {
+          type: "live",
+          providerSessionId: ProviderSessionId.make(
+            thread.providerSessionId || `session-${thread.id}`,
+          ),
+        },
+        createdAt: reqTs,
+        resolvedAt: null,
+      });
+      workingRawItems.push({
+        id: TurnItemId.make(`item-user-input-${pending.id}`),
+        threadId,
+        runId,
+        nodeId,
+        providerThreadId: appThread.activeProviderThreadId,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: workingRawItems.length,
+        status: "running",
+        title: null,
+        startedAt: reqTs,
+        completedAt: null,
+        updatedAt: reqTs,
+        type: "user_input_request",
+        requestId,
+        questions: [...spec.questions],
+      });
+    }
+
+    const normalizedItems: OrchestrationV2TurnItem[] = workingRawItems.map((item, ordinal) =>
+      item.ordinal === ordinal ? item : { ...item, ordinal },
+    );
+
+    const visibleTurnItems: OrchestrationV2ProjectedTurnItem[] = normalizedItems.map(
+      (item, position) => ({
+        position,
+        visibility: "local",
+        sourceThreadId: threadId,
+        sourceItemId: item.id,
+        item,
+      }),
+    );
+
+    // The client labels a running run "Starting <provider>" until it has a running provider turn.
+    // The daemon records none, so a run gets one once the agent has produced output.
+    // Settled runs also receive a providerTurn + activeAttemptId so `deriveAvailableRevertTurnCounts`
+    // allows rewinding to any completed/interrupted/failed turn.
+    const answeringRunIds = new Set<RunId>(
+      normalizedItems.flatMap((item) =>
+        item.runId !== null && item.type !== "user_message" ? [item.runId] : [],
+      ),
+    );
+    const providerTurns: Array<OrchestrationV2ThreadProjection["providerTurns"][number]> = [];
+    const providerThreadIdForTurns =
+      resolvedProviderThreadId ?? ProviderThreadId.make(`session-${thread.id}`);
+    const presentedRuns = runs.map((run) => {
+      const isAnsweredRunning =
         run.status === "running" &&
-        !answeringRunIds.has(run.id) &&
-        !contextUsageByTurnId.has(run.id),
-    );
+        (answeringRunIds.has(run.id) || this.contextUsageByTurnId.has(run.id));
+      const isSettled =
+        run.status === "completed" || run.status === "interrupted" || run.status === "failed";
+      if (!isAnsweredRunning && !isSettled) return run;
+      const activeAttemptId = RunAttemptId.make(`attempt-${run.id}`);
+      const tokenUsage = buildProviderTurnTokenUsage(
+        this.contextUsageByTurnId.get(run.id),
+        turnById.get(run.id),
+      );
+      providerTurns.push({
+        id: ProviderTurnId.make(`provider-turn-${run.id}`),
+        providerThreadId: providerThreadIdForTurns,
+        nodeId: NodeId.make(`root-${run.id}`),
+        runAttemptId: activeAttemptId,
+        nativeTurnRef: null,
+        ordinal: run.ordinal,
+        status: run.status,
+        startedAt: run.startedAt,
+        completedAt: run.completedAt,
+        ...(tokenUsage !== undefined ? { tokenUsage } : {}),
+      });
+      return { ...run, activeAttemptId };
+    });
 
-  return {
-    thread: appThread,
-    runs: presentedRuns,
-    attempts: [],
-    nodes: [],
-    subagents: projectedSubagents,
-    providerSessions: kingsCodeProviderSessions(
-      thread,
-      instanceId,
-      thread.worktreePath?.trim() || projectRootPath?.trim() || "/",
-      modelSelection.model,
-      createdAt,
+    const activeTurnOrdinals = turns.flatMap((turn, idx) =>
+      turn.status === "superseded" ? [] : [turnOrdinalFor(turn, idx)],
+    );
+    const providerThreads: Array<OrchestrationV2ProviderThread> =
+      resolvedProviderThreadId === null
+        ? []
+        : [
+            {
+              id: resolvedProviderThreadId,
+              driver: driverForAgentId(thread.providerAgentId),
+              providerInstanceId: instanceId,
+              providerSessionId: ProviderSessionId.make(
+                thread.providerSessionId || `session-${thread.id}`,
+              ),
+              appThreadId: threadId,
+              ownerNodeId: null,
+              nativeThreadRef: null,
+              nativeConversationHeadRef: null,
+              status:
+                thread.status === "running" || thread.status === "waiting_approval"
+                  ? "active"
+                  : thread.status === "error"
+                    ? "error"
+                    : "idle",
+              firstRunOrdinal:
+                activeTurnOrdinals.length > 0 ? Math.min(...activeTurnOrdinals) : null,
+              lastRunOrdinal:
+                activeTurnOrdinals.length > 0 ? Math.max(...activeTurnOrdinals) : null,
+              handoffIds: [],
+              forkedFrom: null,
+              createdAt,
+              updatedAt,
+              pendingBackgroundTasks: pendingBackgroundTasksFromAgent(inFlight?.backgroundTasks),
+            },
+          ];
+
+    const isConnecting =
+      thread.status === "running" &&
+      runs.some(
+        (run) =>
+          run.status === "running" &&
+          !answeringRunIds.has(run.id) &&
+          !this.contextUsageByTurnId.has(run.id),
+      );
+
+    return {
+      thread: appThread,
+      runs: presentedRuns,
+      attempts: [],
+      nodes: [],
+      subagents: projectedSubagents,
+      providerSessions: kingsCodeProviderSessions(
+        thread,
+        instanceId,
+        thread.worktreePath?.trim() || projectRootPath?.trim() || "/",
+        modelSelection.model,
+        createdAt,
+        updatedAt,
+        isConnecting,
+      ),
+      providerThreads,
+      providerTurns,
+      runtimeRequests,
+      messages: workingMessages,
+      plans: Array.from(this.plansById.values()),
+      turnItems: normalizedItems,
+      checkpointScopes,
+      checkpoints,
+      contextHandoffs: [],
+      contextTransfers: [],
+      visibleTurnItems,
       updatedAt,
-      isConnecting,
-    ),
-    providerThreads,
-    providerTurns,
-    runtimeRequests: Array.from(runtimeRequestsById.values()),
-    messages,
-    plans: Array.from(plansById.values()),
-    turnItems: normalizedItems,
-    checkpointScopes,
-    checkpoints,
-    contextHandoffs: [],
-    contextTransfers: [],
-    visibleTurnItems,
-    updatedAt,
-  };
+    };
+  }
+}
+
+/** Creates an `IncrementalThreadProjection` accumulator with standard tool output clipping. */
+export function createIncrementalThreadProjection(
+  clipToolOutputs = true,
+): IncrementalThreadProjection {
+  return new IncrementalThreadProjection(clipToolOutputs);
+}
+
+/**
+ * Projects a KingsCode thread's turns, durable `ThreadEventRecord` timeline,
+ * mid-turn `InFlightSnapshot`, and coalesced `EphemeralDelta` frames into a
+ * complete `OrchestrationV2ThreadProjection`, enforcing `truncateToolOutput`
+ * on all tool outputs.
+ */
+export function buildThreadProjection(
+  input: BuildThreadProjectionInput,
+): OrchestrationV2ThreadProjection {
+  return buildThreadProjectionWithClipping(input, true);
+}
+
+function buildThreadProjectionWithClipping(
+  input: BuildThreadProjectionInput,
+  clipToolOutputs: boolean,
+): OrchestrationV2ThreadProjection {
+  const incremental = new IncrementalThreadProjection(clipToolOutputs);
+  incremental.reset(input.events, { deduplicateBySeq: false });
+  return incremental.build(input);
 }
 
 /**
@@ -7536,53 +7834,86 @@ export function createKingsCodeRpcSessionLayer(
           });
         };
 
+        const resolveParentProjectionForNative = async (
+          parentThreadId: string,
+        ): Promise<OrchestrationV2ThreadProjection | null> => {
+          const live = liveThreadProjections.get(parentThreadId)?.projection;
+          if (live) {
+            return live;
+          }
+          const parentState = await loadThreadDataForItem(parentThreadId);
+          if (!parentState) {
+            return null;
+          }
+          return buildThreadProjection({
+            thread: parentState.thread,
+            turns: parentState.turns,
+            events: parentState.events,
+            inFlight: parentState.inFlight,
+            liveDeltas: parentState.liveDeltas,
+            projectRootPath: cachedProjectsById.get(parentState.thread.projectId)?.rootPath,
+            subagentChildren: subagentChildrenFor(parentState.thread.id),
+          });
+        };
+
+        const fetchNativeSubagentChildProjection = async (
+          parentThreadId: string,
+          callId: string,
+          parentProjection: OrchestrationV2ThreadProjection,
+        ): Promise<{
+          readonly projection: OrchestrationV2ThreadProjection;
+          readonly hasExternalTranscript: boolean;
+        }> => {
+          const subagentItem = parentProjection.turnItems.find(
+            (item) =>
+              item.id === TurnItemId.make(`item-tool-${callId}`) && item.type === "subagent",
+          );
+          const subagentRecord =
+            subagentItem?.type === "subagent"
+              ? parentProjection.subagents.find((s) => s.id === subagentItem.subagentId)
+              : undefined;
+          let nativeWork: NativeChildWork | null = null;
+          const convId = subagentRecord?.nativeTaskRef?.nativeId ?? null;
+          if (convId !== null) {
+            const workRes = await daemonClient
+              .request<ThreadNativeChildWorkResult>("thread.native_child_work", {
+                threadId: parentThreadId,
+                conversationIds: [convId],
+              } satisfies ThreadNativeChildWorkParams)
+              .catch(() => null);
+            nativeWork = workRes?.children[0] ?? null;
+          }
+          const childProjection = buildNativeSubagentChildProjection({
+            parentProjection,
+            callId,
+            nativeWork,
+          });
+          if (!childProjection) {
+            throw new Error(`Subagent '${callId}' was not found.`);
+          }
+          return {
+            projection: childProjection,
+            hasExternalTranscript: convId !== null,
+          };
+        };
+
         const fetchThreadProjection = async (
           threadId: string,
         ): Promise<OrchestrationV2ThreadProjection> => {
           const parsedNative = parseNativeSubagentThreadId(threadId);
           if (parsedNative !== null) {
-            const parentState = await loadThreadDataForItem(parsedNative.parentThreadId);
-            if (!parentState) {
+            const parentProjection = await resolveParentProjectionForNative(
+              parsedNative.parentThreadId,
+            );
+            if (!parentProjection) {
               throw new Error(`Parent thread '${parsedNative.parentThreadId}' was not found.`);
             }
-            const parentProjection = buildThreadProjection({
-              thread: parentState.thread,
-              turns: parentState.turns,
-              events: parentState.events,
-              inFlight: parentState.inFlight,
-              liveDeltas: parentState.liveDeltas,
-              projectRootPath: cachedProjectsById.get(parentState.thread.projectId)?.rootPath,
-              subagentChildren: subagentChildrenFor(parentState.thread.id),
-            });
-            const subagentItem = parentProjection.turnItems.find(
-              (item) =>
-                item.id === TurnItemId.make(`item-tool-${parsedNative.callId}`) &&
-                item.type === "subagent",
-            );
-            const subagentRecord =
-              subagentItem?.type === "subagent"
-                ? parentProjection.subagents.find((s) => s.id === subagentItem.subagentId)
-                : undefined;
-            let nativeWork: NativeChildWork | null = null;
-            const convId = subagentRecord?.nativeTaskRef?.nativeId ?? null;
-            if (convId !== null) {
-              const workRes = await daemonClient
-                .request<ThreadNativeChildWorkResult>("thread.native_child_work", {
-                  threadId: parsedNative.parentThreadId,
-                  conversationIds: [convId],
-                } satisfies ThreadNativeChildWorkParams)
-                .catch(() => null);
-              nativeWork = workRes?.children[0] ?? null;
-            }
-            const childProjection = buildNativeSubagentChildProjection({
+            const { projection } = await fetchNativeSubagentChildProjection(
+              parsedNative.parentThreadId,
+              parsedNative.callId,
               parentProjection,
-              callId: parsedNative.callId,
-              nativeWork,
-            });
-            if (!childProjection) {
-              throw new Error(`Subagent '${parsedNative.callId}' was not found.`);
-            }
-            return childProjection;
+            );
+            return projection;
           }
           const res = await daemonClient.request<ThreadGetResult>("thread.get", { threadId });
           recordCachedThread(res.thread, { hasTurn: res.turns.length > 0 });
@@ -8413,13 +8744,151 @@ export function createKingsCodeRpcSessionLayer(
         interface LiveThreadState {
           thread: DaemonThread;
           turns: DaemonTurn[];
-          events: ThreadEventRecord[];
+          events: ReadonlyArray<ThreadEventRecord>;
           inFlight: InFlightSnapshot;
           liveDeltas: EphemeralDelta[];
           lastSeq: number;
         }
         const liveThreadStates = new Map<string, LiveThreadState>();
         const liveCommandOutputCounts = new Map<string, number>();
+
+        const applyDurableEventToLiveMetadata = (
+          event: DurableEvent,
+          state: {
+            currentThread: DaemonThread | null;
+            currentTurns: DaemonTurn[];
+            currentInFlight: InFlightSnapshot;
+            currentLiveDeltas: EphemeralDelta[];
+            setLiveDeltas: (next: EphemeralDelta[]) => void;
+          },
+        ): void => {
+          if (event.kind === "thread_updated") {
+            state.currentThread = event.thread;
+          } else if (event.kind === "agent_handed_off" && state.currentThread !== null) {
+            // The daemon announces the agent switch as a global ThreadUpdated, which
+            // this thread stream never sees. Without this the open thread keeps the
+            // old agent and its "Context handoff pending" footer never clears.
+            state.currentThread = {
+              ...state.currentThread,
+              providerAgentId: event.to_agent_id,
+              model: event.to_model,
+            };
+          } else if (event.kind === "turn_started") {
+            const existingTurn = state.currentTurns.find((t) => t.id === event.turn_id);
+            if (!existingTurn) {
+              state.currentTurns.push({
+                id: event.turn_id,
+                threadId: event.thread_id,
+                turnIndex: event.turn_index,
+                status: "running",
+                headSha: null,
+                preTurnCommitSha: null,
+                preTurnIndexSha: null,
+                preTurnRef: null,
+                postTurnCommitSha: null,
+                postTurnRef: null,
+                inputTokens: null,
+                outputTokens: null,
+                contextUsedTokens: null,
+                contextWindowTokens: null,
+                costUsd: null,
+                startedAtMs: event.started_at_ms,
+                finishedAtMs: null,
+                checkpointStatus: null,
+                checkpointWarning: null,
+                checkpointFiles: [],
+              });
+            }
+          } else if (event.kind === "checkpoint_captured") {
+            state.currentTurns = state.currentTurns.map((t) => {
+              if (t.id !== event.turn_id) return t;
+              if (event.stage === "pre") {
+                return {
+                  ...t,
+                  preTurnCommitSha: event.commit_sha ?? t.preTurnCommitSha,
+                  preTurnRef: event.ref_name ?? t.preTurnRef,
+                  checkpointStatus:
+                    event.warning && !event.commit_sha ? "error" : t.checkpointStatus,
+                  checkpointWarning: event.warning ?? t.checkpointWarning,
+                };
+              }
+              return {
+                ...t,
+                postTurnCommitSha: event.commit_sha ?? t.postTurnCommitSha,
+                postTurnRef: event.ref_name ?? t.postTurnRef,
+                checkpointFiles: event.files,
+                checkpointStatus: event.commit_sha
+                  ? "captured"
+                  : event.warning
+                    ? "error"
+                    : t.checkpointStatus,
+                checkpointWarning: event.warning ?? t.checkpointWarning,
+              };
+            });
+          } else if (event.kind === "thread_rolled_back") {
+            const supersededSet = new Set(event.superseded_turn_ids);
+            state.currentTurns = state.currentTurns.map((t) =>
+              supersededSet.has(t.id) || t.turnIndex > event.target_turn_index
+                ? { ...t, status: "superseded" }
+                : t,
+            );
+          } else if (
+            event.kind === "turn_completed" ||
+            event.kind === "turn_interrupted" ||
+            event.kind === "turn_failed"
+          ) {
+            state.currentTurns = state.currentTurns.map((t) =>
+              t.id === event.turn_id
+                ? {
+                    ...t,
+                    status:
+                      event.kind === "turn_completed"
+                        ? "completed"
+                        : event.kind === "turn_interrupted"
+                          ? "interrupted"
+                          : "failed",
+                    finishedAtMs: event.finished_at_ms,
+                  }
+                : t,
+            );
+            // Background tasks outlive the turn that started them, so they stay.
+            state.currentInFlight = { ...state.currentInFlight, messages: [] };
+            state.setLiveDeltas([]);
+          } else if (event.kind === "context_usage") {
+            state.currentTurns = state.currentTurns.map((t) =>
+              t.id === event.turn_id
+                ? {
+                    ...t,
+                    contextUsedTokens: event.used,
+                    contextWindowTokens: event.size > 0 ? event.size : t.contextWindowTokens,
+                    costUsd: event.cost_usd ?? t.costUsd,
+                  }
+                : t,
+            );
+          } else if (event.kind === "provider_retry_updated" && event.status === "running") {
+            state.currentInFlight = {
+              ...state.currentInFlight,
+              messages: state.currentInFlight.messages.filter((m) => m.turnId !== event.turn_id),
+            };
+            state.setLiveDeltas(
+              state.currentLiveDeltas.filter(
+                (d) =>
+                  (d.kind !== "text_delta" && d.kind !== "thinking_delta") ||
+                  d.turn_id !== event.turn_id,
+              ),
+            );
+          } else if (event.kind === "message_completed" || event.kind === "thinking_completed") {
+            state.setLiveDeltas(
+              state.currentLiveDeltas.filter(
+                (d) =>
+                  (d.kind !== "text_delta" && d.kind !== "thinking_delta") ||
+                  d.turn_id !== event.turn_id ||
+                  d.message_id !== event.message_id ||
+                  d.content_index !== event.content_index,
+              ),
+            );
+          }
+        };
 
         const createThreadStream = (
           threadId: string,
@@ -8430,34 +8899,108 @@ export function createKingsCodeRpcSessionLayer(
             return Stream.callback<OrchestrationV2ThreadStreamItem, Error>((queue) =>
               Effect.acquireRelease(
                 Effect.sync(() => {
+                  const parentThreadId = parsedNative.parentThreadId;
+                  const callId = parsedNative.callId;
                   let closed = false;
                   let seq = 0;
+                  let sentSynchronized = false;
                   let pollTimer: ReturnType<typeof setTimeout> | null = null;
-                  const emitNativeProjection = async (markSynchronized: boolean) => {
+                  let emitting = false;
+                  let pendingParentProjection: OrchestrationV2ThreadProjection | null = null;
+                  let latestParentProjection: OrchestrationV2ThreadProjection | null = null;
+                  let unsubscribeParentPush: (() => void) | null = null;
+                  let directParentPushReady = false;
+
+                  const cancelPollTimer = () => {
+                    if (pollTimer !== null) {
+                      clearTimeout(pollTimer);
+                      pollTimer = null;
+                    }
+                  };
+
+                  const hasParentPush = () =>
+                    directParentPushReady || (liveThreadStreamCounts.get(parentThreadId) ?? 0) > 0;
+
+                  const scheduleFallbackPoll = () => {
+                    if (closed || pollTimer !== null) return;
+                    pollTimer = setTimeout(() => {
+                      pollTimer = null;
+                      if (closed) return;
+                      const parentProjection =
+                        liveThreadProjections.get(parentThreadId)?.projection ??
+                        latestParentProjection;
+                      if (parentProjection) {
+                        void emitFromParentProjection(parentProjection);
+                      } else {
+                        void emitFromFetch();
+                      }
+                    }, NATIVE_SUBAGENT_FALLBACK_POLL_MS);
+                  };
+
+                  const emitFromParentProjection = async (
+                    parentProjection: OrchestrationV2ThreadProjection,
+                  ): Promise<void> => {
+                    if (closed) return;
+                    latestParentProjection = parentProjection;
+                    if (emitting) {
+                      pendingParentProjection = parentProjection;
+                      return;
+                    }
+                    emitting = true;
+                    try {
+                      let nextParent: OrchestrationV2ThreadProjection | null = parentProjection;
+                      while (nextParent !== null && !closed) {
+                        pendingParentProjection = null;
+                        const { projection, hasExternalTranscript } =
+                          await fetchNativeSubagentChildProjection(
+                            parentThreadId,
+                            callId,
+                            nextParent,
+                          );
+                        if (closed) return;
+                        seq += 1;
+                        Queue.offerUnsafe(queue, {
+                          kind: "snapshot",
+                          snapshotSequence: seq,
+                          projection,
+                        });
+                        if (!sentSynchronized) {
+                          sentSynchronized = true;
+                          Queue.offerUnsafe(queue, { kind: "synchronized" });
+                        }
+                        const runStatus = projection.runs[0]?.status;
+                        const isActive = runStatus === "running" || runStatus === "waiting";
+                        // Only poll slowly when an on-disk transcript (Antigravity) or absent
+                        // parent push cannot push updates; Claude/Codex subagents are fully push.
+                        if (isActive && (hasExternalTranscript || !hasParentPush())) {
+                          scheduleFallbackPoll();
+                        } else {
+                          cancelPollTimer();
+                        }
+                        nextParent = pendingParentProjection;
+                      }
+                    } catch (err) {
+                      if (!closed) {
+                        Queue.failCauseUnsafe(
+                          queue,
+                          Cause.fail(err instanceof Error ? err : new Error(String(err))),
+                        );
+                      }
+                    } finally {
+                      emitting = false;
+                    }
+                  };
+
+                  const emitFromFetch = async (): Promise<void> => {
                     if (closed) return;
                     try {
-                      const projection = await fetchThreadProjection(threadId);
+                      const parentProjection =
+                        await resolveParentProjectionForNative(parentThreadId);
                       if (closed) return;
-                      seq += 1;
-                      Queue.offerUnsafe(queue, {
-                        kind: "snapshot",
-                        snapshotSequence: seq,
-                        projection,
-                      });
-                      if (markSynchronized) {
-                        Queue.offerUnsafe(queue, { kind: "synchronized" });
+                      if (!parentProjection) {
+                        throw new Error(`Parent thread '${parentThreadId}' was not found.`);
                       }
-                      const runStatus = projection.runs[0]?.status;
-                      if (
-                        (runStatus === "running" || runStatus === "waiting") &&
-                        pollTimer === null &&
-                        !closed
-                      ) {
-                        pollTimer = setTimeout(() => {
-                          pollTimer = null;
-                          void emitNativeProjection(false);
-                        }, 2_000);
-                      }
+                      await emitFromParentProjection(parentProjection);
                     } catch (err) {
                       if (!closed) {
                         Queue.failCauseUnsafe(
@@ -8467,26 +9010,157 @@ export function createKingsCodeRpcSessionLayer(
                       }
                     }
                   };
-                  const refresh = () => {
-                    void emitNativeProjection(false);
+
+                  let cancelDirectToolDeltaTimer: (() => void) | null = null;
+                  const detachDirectParentPush = () => {
+                    cancelDirectToolDeltaTimer?.();
+                    cancelDirectToolDeltaTimer = null;
+                    if (unsubscribeParentPush !== null) {
+                      unsubscribeParentPush();
+                      unsubscribeParentPush = null;
+                    }
+                    directParentPushReady = false;
                   };
-                  let watchers = nativeChildWatchers.get(parsedNative.parentThreadId);
+
+                  const attachDirectParentPush = () => {
+                    if (closed || unsubscribeParentPush !== null) return;
+                    const parentProjectionBuilder = createIncrementalThreadProjection(true);
+                    const directLiveDeltaIndexByKey = new Map<string, number>();
+                    const liveMeta = {
+                      currentThread: null as DaemonThread | null,
+                      currentTurns: [] as DaemonTurn[],
+                      currentInFlight: {
+                        messages: [],
+                        pendingApprovals: [],
+                      } as InFlightSnapshot,
+                      currentLiveDeltas: [] as EphemeralDelta[],
+                      setLiveDeltas: (next: EphemeralDelta[]) => {
+                        liveMeta.currentLiveDeltas = next;
+                        indexCoalescedLiveDeltas(directLiveDeltaIndexByKey, next);
+                      },
+                    };
+                    let initializedDirect = false;
+                    let pendingToolDeltaTimer: ReturnType<typeof setTimeout> | null = null;
+                    const cancelPendingToolDeltaRebuild = () => {
+                      if (pendingToolDeltaTimer !== null) {
+                        clearTimeout(pendingToolDeltaTimer);
+                        pendingToolDeltaTimer = null;
+                      }
+                    };
+                    cancelDirectToolDeltaTimer = cancelPendingToolDeltaRebuild;
+                    const rebuildAndEmit = () => {
+                      cancelPendingToolDeltaRebuild();
+                      if (closed || !liveMeta.currentThread) return;
+                      const parentProjection = parentProjectionBuilder.build({
+                        thread: liveMeta.currentThread,
+                        turns: liveMeta.currentTurns,
+                        inFlight: liveMeta.currentInFlight,
+                        liveDeltas: liveMeta.currentLiveDeltas,
+                        projectRootPath: cachedProjectsById.get(liveMeta.currentThread.projectId)
+                          ?.rootPath,
+                        subagentChildren: subagentChildrenFor(liveMeta.currentThread.id),
+                      });
+                      void emitFromParentProjection(parentProjection);
+                    };
+                    const scheduleToolDeltaRebuild = () => {
+                      if (closed || !liveMeta.currentThread || pendingToolDeltaTimer !== null) {
+                        return;
+                      }
+                      pendingToolDeltaTimer = setTimeout(() => {
+                        pendingToolDeltaTimer = null;
+                        rebuildAndEmit();
+                      }, DIRECT_PARENT_TOOL_DELTA_THROTTLE_MS);
+                    };
+                    unsubscribeParentPush = daemonClient.subscribeThread(parentThreadId, {
+                      onInitialSnapshot: (snapshot: ThreadSubscribeResult) => {
+                        if (closed) return;
+                        directParentPushReady = true;
+                        liveMeta.currentThread = snapshot.thread;
+                        liveMeta.currentTurns = [...snapshot.turns];
+                        liveMeta.currentInFlight = snapshot.inFlight;
+                        liveMeta.setLiveDeltas([]);
+                        if (!initializedDirect) {
+                          initializedDirect = true;
+                          parentProjectionBuilder.reset(snapshot.events);
+                        } else {
+                          parentProjectionBuilder.appendEvents(snapshot.events);
+                        }
+                        rebuildAndEmit();
+                      },
+                      onEvent: (eventSeq: number, event: DurableEvent) => {
+                        if (closed) return;
+                        const turnId = "turn_id" in event ? event.turn_id : null;
+                        parentProjectionBuilder.appendEvent({
+                          threadId: parentThreadId,
+                          seq: eventSeq,
+                          turnId,
+                          event,
+                          createdAtMs: Date.now(),
+                        });
+                        applyDurableEventToLiveMetadata(event, liveMeta);
+                        rebuildAndEmit();
+                      },
+                      onDeltas: (deltas: ReadonlyArray<EphemeralDelta>) => {
+                        if (closed || deltas.length === 0) return;
+                        let sawToolOutputDelta = false;
+                        for (const delta of deltas) {
+                          if (delta.kind === "tool_output_delta") {
+                            sawToolOutputDelta = true;
+                            appendCoalescedLiveDelta(
+                              liveMeta.currentLiveDeltas,
+                              directLiveDeltaIndexByKey,
+                              delta,
+                            );
+                          }
+                        }
+                        if (sawToolOutputDelta) {
+                          scheduleToolDeltaRebuild();
+                        }
+                      },
+                      onError: (err) => {
+                        if (!closed) {
+                          Queue.failCauseUnsafe(queue, Cause.fail(err));
+                        }
+                      },
+                    });
+                  };
+
+                  const refresh = () => {
+                    if (closed) return;
+                    const liveParent = liveThreadProjections.get(parentThreadId)?.projection;
+                    if (liveParent) {
+                      // Parent thread has an active stream pushing projections; avoid duplicate
+                      // subscriptions while the parent stream drives updates.
+                      detachDirectParentPush();
+                      void emitFromParentProjection(liveParent);
+                    } else if ((liveThreadStreamCounts.get(parentThreadId) ?? 0) === 0) {
+                      // Parent stream closed while this native child pane stayed open; take over
+                      // push subscription directly on the parent thread.
+                      attachDirectParentPush();
+                    }
+                  };
+                  let watchers = nativeChildWatchers.get(parentThreadId);
                   if (!watchers) {
                     watchers = new Set();
-                    nativeChildWatchers.set(parsedNative.parentThreadId, watchers);
+                    nativeChildWatchers.set(parentThreadId, watchers);
                   }
                   watchers.add(refresh);
-                  void emitNativeProjection(true);
+
+                  const existingLiveParent = liveThreadProjections.get(parentThreadId)?.projection;
+                  if (existingLiveParent) {
+                    void emitFromParentProjection(existingLiveParent);
+                  } else if ((liveThreadStreamCounts.get(parentThreadId) ?? 0) === 0) {
+                    attachDirectParentPush();
+                  }
+
                   return () => {
                     closed = true;
-                    if (pollTimer !== null) {
-                      clearTimeout(pollTimer);
-                      pollTimer = null;
-                    }
-                    const existing = nativeChildWatchers.get(parsedNative.parentThreadId);
+                    cancelPollTimer();
+                    detachDirectParentPush();
+                    const existing = nativeChildWatchers.get(parentThreadId);
                     existing?.delete(refresh);
                     if (existing && existing.size === 0) {
-                      nativeChildWatchers.delete(parsedNative.parentThreadId);
+                      nativeChildWatchers.delete(parentThreadId);
                     }
                   };
                 }),
@@ -8497,39 +9171,34 @@ export function createKingsCodeRpcSessionLayer(
           return Stream.callback<OrchestrationV2ThreadStreamItem, Error>((queue) =>
             Effect.acquireRelease(
               Effect.sync(() => {
-                let currentThread: DaemonThread | null = null;
-                let currentTurns: DaemonTurn[] = [];
-                let currentEvents: ThreadEventRecord[] = [];
-                let currentInFlight: InFlightSnapshot = { messages: [], pendingApprovals: [] };
-                let currentLiveDeltas: EphemeralDelta[] = [];
+                const incrementalProjection = createIncrementalThreadProjection(true);
+                const liveMeta = {
+                  currentThread: null as DaemonThread | null,
+                  currentTurns: [] as DaemonTurn[],
+                  currentInFlight: { messages: [], pendingApprovals: [] } as InFlightSnapshot,
+                  currentLiveDeltas: [] as EphemeralDelta[],
+                  setLiveDeltas: (next: EphemeralDelta[]) => {
+                    liveMeta.currentLiveDeltas = next;
+                    indexCoalescedLiveDeltas(liveDeltaIndexByKey, next);
+                  },
+                };
                 // For a client that pages history: the oldest turn index whose content is
                 // loaded, or null once the whole thread is. Set by the first replay, then moved
                 // back only by history pages; later replays are resumes and keep it.
                 let historyStartTurnIndex: number | null = null;
                 let historyWindowInitialized = false;
+                let initializedEvents = false;
                 let lastProjection: OrchestrationV2ThreadProjection | null = null;
                 // One merged entry per streamed message, thinking block or tool call, so a
-                // rebuild folds one delta per stream instead of one per animation frame.
+                // build merges one delta per stream instead of one per animation frame.
                 const liveDeltaIndexByKey = new Map<string, number>();
-                const setLiveDeltas = (next: EphemeralDelta[]) => {
-                  currentLiveDeltas = next;
-                  liveDeltaIndexByKey.clear();
-                  next.forEach((delta, index) => {
-                    liveDeltaIndexByKey.set(deltaCoalesceKey(delta), index);
-                  });
-                };
                 const appendLiveDeltas = (deltas: ReadonlyArray<EphemeralDelta>) => {
                   for (const delta of deltas) {
-                    const key = deltaCoalesceKey(delta);
-                    const index = liveDeltaIndexByKey.get(key);
-                    const existing = index === undefined ? undefined : currentLiveDeltas[index];
-                    const merged = existing === undefined ? null : mergeDeltaPair(existing, delta);
-                    if (index !== undefined && merged !== null) {
-                      currentLiveDeltas[index] = merged;
-                    } else {
-                      liveDeltaIndexByKey.set(key, currentLiveDeltas.length);
-                      currentLiveDeltas.push(delta);
-                    }
+                    appendCoalescedLiveDelta(
+                      liveMeta.currentLiveDeltas,
+                      liveDeltaIndexByKey,
+                      delta,
+                    );
                   }
                 };
                 let currentLastSeq = 0;
@@ -8540,22 +9209,21 @@ export function createKingsCodeRpcSessionLayer(
                 );
 
                 const recordLiveState = () => {
-                  if (!currentThread) {
+                  if (!liveMeta.currentThread) {
                     return;
                   }
                   liveThreadStates.set(threadId, {
-                    thread: currentThread,
-                    turns: currentTurns,
-                    events: currentEvents,
-                    inFlight: currentInFlight,
-                    liveDeltas: currentLiveDeltas,
+                    thread: liveMeta.currentThread,
+                    turns: liveMeta.currentTurns,
+                    events: incrementalProjection.getEvents(),
+                    inFlight: liveMeta.currentInFlight,
+                    liveDeltas: liveMeta.currentLiveDeltas,
                     lastSeq: currentLastSeq,
                   });
                 };
 
-                // A rebuild folds every event of the thread, so bursts of events and streamed
-                // frames are coalesced into one rebuild, spaced by a multiple of how long the
-                // last rebuild took: long threads stay responsive while an agent streams.
+                // Coalesce bursts of events and streamed frames, spaced by a multiple of the last
+                // build time so long threads stay responsive while an agent streams.
                 let pendingSnapshotTimer: ReturnType<typeof setTimeout> | null = null;
                 let lastBuildFinishedAtMs = 0;
                 let lastBuildDurationMs = 0;
@@ -8582,27 +9250,27 @@ export function createKingsCodeRpcSessionLayer(
                 };
 
                 const emitProjectionSnapshot = (markSynchronized: boolean) => {
-                  if (!currentThread) {
+                  if (!liveMeta.currentThread) {
                     return;
                   }
                   cancelScheduledSnapshot();
                   recordLiveState();
                   const buildStartedAtMs = performance.now();
-                  const projection = buildThreadProjection({
-                    thread: currentThread,
-                    turns: currentTurns,
-                    events: currentEvents,
-                    inFlight: currentInFlight,
-                    liveDeltas: currentLiveDeltas,
-                    projectRootPath: cachedProjectsById.get(currentThread.projectId)?.rootPath,
-                    subagentChildren: subagentChildrenFor(currentThread.id),
+                  const projection = incrementalProjection.build({
+                    thread: liveMeta.currentThread,
+                    turns: liveMeta.currentTurns,
+                    inFlight: liveMeta.currentInFlight,
+                    liveDeltas: liveMeta.currentLiveDeltas,
+                    projectRootPath: cachedProjectsById.get(liveMeta.currentThread.projectId)
+                      ?.rootPath,
+                    subagentChildren: subagentChildrenFor(liveMeta.currentThread.id),
                   });
                   const snapshotSequence = ++streamSeq;
                   liveThreadProjections.set(threadId, {
                     projection,
                     snapshotSequence: Math.max(
                       0,
-                      Math.trunc(currentThread.lastSeq),
+                      Math.trunc(liveMeta.currentThread.lastSeq),
                       snapshotSequence,
                     ),
                   });
@@ -8652,7 +9320,7 @@ export function createKingsCodeRpcSessionLayer(
                     },
                   );
                   // Another page may have landed while this one loaded.
-                  if (historyStartTurnIndex !== before || !currentThread) {
+                  if (historyStartTurnIndex !== before || !liveMeta.currentThread) {
                     return {
                       snapshotSequence: streamSeq,
                       items: [],
@@ -8660,24 +9328,20 @@ export function createKingsCodeRpcSessionLayer(
                       hasMoreHistory: historyStartTurnIndex !== null,
                     };
                   }
-                  const bySeq = new Map<number, ThreadEventRecord>();
-                  for (const record of currentEvents) bySeq.set(record.seq, record);
-                  for (const record of page.events) bySeq.set(record.seq, record);
-                  currentEvents = Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
+                  incrementalProjection.prependHistoryEvents(page.events);
                   historyStartTurnIndex = page.historyStartTurnIndex ?? null;
                   recordLiveState();
                   const shownItemIds = new Set(
                     (lastProjection?.visibleTurnItems ?? []).map((row) => String(row.sourceItemId)),
                   );
-                  const projection = buildThreadProjection({
-                    thread: currentThread,
-                    turns: currentTurns,
-                    events: currentEvents,
-                    inFlight: currentInFlight,
-                    liveDeltas: currentLiveDeltas,
+                  const projection = incrementalProjection.build({
+                    thread: liveMeta.currentThread,
+                    turns: liveMeta.currentTurns,
+                    inFlight: liveMeta.currentInFlight,
+                    liveDeltas: liveMeta.currentLiveDeltas,
                     projectRootPath:
-                      cachedProjectsById.get(currentThread.projectId)?.rootPath ?? null,
-                    subagentChildren: subagentChildrenFor(currentThread.id),
+                      cachedProjectsById.get(liveMeta.currentThread.projectId)?.rootPath ?? null,
+                    subagentChildren: subagentChildrenFor(liveMeta.currentThread.id),
                   });
                   lastProjection = projection;
                   return {
@@ -8696,7 +9360,7 @@ export function createKingsCodeRpcSessionLayer(
 
                 // Refresh this parent stream whenever one of its `app_owned` subagent children updates.
                 const onChildSubagentChanged = () => {
-                  if (currentThread) {
+                  if (liveMeta.currentThread) {
                     scheduleProjectionSnapshot();
                   }
                 };
@@ -8715,17 +9379,15 @@ export function createKingsCodeRpcSessionLayer(
                         historyWindowInitialized = true;
                         historyStartTurnIndex = snapshot.historyStartTurnIndex ?? null;
                       }
-                      currentThread = snapshot.thread;
-                      currentTurns = [...snapshot.turns];
-                      const bySeq = new Map<number, ThreadEventRecord>();
-                      for (const prev of currentEvents) {
-                        bySeq.set(prev.seq, prev);
+                      liveMeta.currentThread = snapshot.thread;
+                      liveMeta.currentTurns = [...snapshot.turns];
+                      if (!initializedEvents) {
+                        initializedEvents = true;
+                        incrementalProjection.reset(snapshot.events);
+                      } else {
+                        incrementalProjection.appendEvents(snapshot.events);
                       }
-                      for (const incoming of snapshot.events) {
-                        bySeq.set(incoming.seq, incoming);
-                      }
-                      currentEvents = Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
-                      for (const rec of currentEvents) {
+                      for (const rec of snapshot.events) {
                         if (rec.event.kind === "user_input_requested") {
                           recordUserInputPrompt(
                             threadId,
@@ -8743,8 +9405,8 @@ export function createKingsCodeRpcSessionLayer(
                           pending.requestedSchema,
                         );
                       }
-                      currentInFlight = snapshot.inFlight;
-                      setLiveDeltas([]);
+                      liveMeta.currentInFlight = snapshot.inFlight;
+                      liveMeta.setLiveDeltas([]);
                       currentLastSeq = Math.max(currentLastSeq, snapshot.lastReplayedSeq);
                       emitProjectionSnapshot(true);
                     },
@@ -8761,148 +9423,14 @@ export function createKingsCodeRpcSessionLayer(
                           event.requested_schema,
                         );
                       }
-                      currentEvents.push({
+                      incrementalProjection.appendEvent({
                         threadId,
                         seq,
                         turnId,
                         event,
                         createdAtMs: Date.now(),
                       });
-                      if (event.kind === "thread_updated") {
-                        currentThread = event.thread;
-                      } else if (event.kind === "agent_handed_off" && currentThread !== null) {
-                        // The daemon announces the agent switch as a global ThreadUpdated, which
-                        // this thread stream never sees. Without this the open thread keeps the
-                        // old agent and its "Context handoff pending" footer never clears.
-                        currentThread = {
-                          ...currentThread,
-                          providerAgentId: event.to_agent_id,
-                          model: event.to_model,
-                        };
-                      } else if (event.kind === "turn_started") {
-                        const existingTurn = currentTurns.find((t) => t.id === event.turn_id);
-                        if (!existingTurn) {
-                          currentTurns.push({
-                            id: event.turn_id,
-                            threadId: event.thread_id,
-                            turnIndex: event.turn_index,
-                            status: "running",
-                            headSha: null,
-                            preTurnCommitSha: null,
-                            preTurnIndexSha: null,
-                            preTurnRef: null,
-                            postTurnCommitSha: null,
-                            postTurnRef: null,
-                            inputTokens: null,
-                            outputTokens: null,
-                            contextUsedTokens: null,
-                            contextWindowTokens: null,
-                            costUsd: null,
-                            startedAtMs: event.started_at_ms,
-                            finishedAtMs: null,
-                            checkpointStatus: null,
-                            checkpointWarning: null,
-                            checkpointFiles: [],
-                          });
-                        }
-                      } else if (event.kind === "checkpoint_captured") {
-                        currentTurns = currentTurns.map((t) => {
-                          if (t.id !== event.turn_id) return t;
-                          if (event.stage === "pre") {
-                            return {
-                              ...t,
-                              preTurnCommitSha: event.commit_sha ?? t.preTurnCommitSha,
-                              preTurnRef: event.ref_name ?? t.preTurnRef,
-                              checkpointStatus:
-                                event.warning && !event.commit_sha ? "error" : t.checkpointStatus,
-                              checkpointWarning: event.warning ?? t.checkpointWarning,
-                            };
-                          }
-                          return {
-                            ...t,
-                            postTurnCommitSha: event.commit_sha ?? t.postTurnCommitSha,
-                            postTurnRef: event.ref_name ?? t.postTurnRef,
-                            checkpointFiles: event.files,
-                            checkpointStatus: event.commit_sha
-                              ? "captured"
-                              : event.warning
-                                ? "error"
-                                : t.checkpointStatus,
-                            checkpointWarning: event.warning ?? t.checkpointWarning,
-                          };
-                        });
-                      } else if (event.kind === "thread_rolled_back") {
-                        const supersededSet = new Set(event.superseded_turn_ids);
-                        currentTurns = currentTurns.map((t) =>
-                          supersededSet.has(t.id) || t.turnIndex > event.target_turn_index
-                            ? { ...t, status: "superseded" }
-                            : t,
-                        );
-                      } else if (
-                        event.kind === "turn_completed" ||
-                        event.kind === "turn_interrupted" ||
-                        event.kind === "turn_failed"
-                      ) {
-                        currentTurns = currentTurns.map((t) =>
-                          t.id === event.turn_id
-                            ? {
-                                ...t,
-                                status:
-                                  event.kind === "turn_completed"
-                                    ? "completed"
-                                    : event.kind === "turn_interrupted"
-                                      ? "interrupted"
-                                      : "failed",
-                                finishedAtMs: event.finished_at_ms,
-                              }
-                            : t,
-                        );
-                        // Background tasks outlive the turn that started them, so they stay.
-                        currentInFlight = { ...currentInFlight, messages: [] };
-                        setLiveDeltas([]);
-                      } else if (event.kind === "context_usage") {
-                        currentTurns = currentTurns.map((t) =>
-                          t.id === event.turn_id
-                            ? {
-                                ...t,
-                                contextUsedTokens: event.used,
-                                contextWindowTokens:
-                                  event.size > 0 ? event.size : t.contextWindowTokens,
-                                costUsd: event.cost_usd ?? t.costUsd,
-                              }
-                            : t,
-                        );
-                      } else if (
-                        event.kind === "provider_retry_updated" &&
-                        event.status === "running"
-                      ) {
-                        currentInFlight = {
-                          ...currentInFlight,
-                          messages: currentInFlight.messages.filter(
-                            (m) => m.turnId !== event.turn_id,
-                          ),
-                        };
-                        setLiveDeltas(
-                          currentLiveDeltas.filter(
-                            (d) =>
-                              (d.kind !== "text_delta" && d.kind !== "thinking_delta") ||
-                              d.turn_id !== event.turn_id,
-                          ),
-                        );
-                      } else if (
-                        event.kind === "message_completed" ||
-                        event.kind === "thinking_completed"
-                      ) {
-                        setLiveDeltas(
-                          currentLiveDeltas.filter(
-                            (d) =>
-                              (d.kind !== "text_delta" && d.kind !== "thinking_delta") ||
-                              d.turn_id !== event.turn_id ||
-                              d.message_id !== event.message_id ||
-                              d.content_index !== event.content_index,
-                          ),
-                        );
-                      }
+                      applyDurableEventToLiveMetadata(event, liveMeta);
                       scheduleProjectionSnapshot();
                     },
                     onDeltas: (deltas: ReadonlyArray<EphemeralDelta>) => {
@@ -8913,8 +9441,8 @@ export function createKingsCodeRpcSessionLayer(
                       const streamed: EphemeralDelta[] = [];
                       for (const delta of deltas) {
                         if (delta.kind === "background_tasks_changed") {
-                          const { backgroundTasks: _previous, ...rest } = currentInFlight;
-                          currentInFlight =
+                          const { backgroundTasks: _previous, ...rest } = liveMeta.currentInFlight;
+                          liveMeta.currentInFlight =
                             delta.tasks.length > 0
                               ? { ...rest, backgroundTasks: delta.tasks }
                               : rest;
@@ -8945,6 +9473,8 @@ export function createKingsCodeRpcSessionLayer(
                     liveThreadProjections.delete(threadId);
                     liveThreadStates.delete(threadId);
                     liveUserInputPrompts.delete(threadId);
+                    // Let any open native child panes switch to a direct parent push subscription.
+                    notifyNativeChildrenOfParent(threadId);
                   } else {
                     liveThreadStreamCounts.set(threadId, remaining);
                   }
@@ -9151,7 +9681,9 @@ export function createKingsCodeRpcSessionLayer(
                   threadStatus: DaemonThread["status"] | undefined,
                 ): boolean => {
                   let isRunning = true;
-                  const sorted = [...events].sort((a, b) => a.seq - b.seq);
+                  const sorted = isNonDecreasingBySeq(events)
+                    ? events
+                    : [...events].sort((a, b) => a.seq - b.seq);
                   for (const rec of sorted) {
                     const nextRunning = applyDurableRecord(rec);
                     if (nextRunning !== null) {
@@ -9292,154 +9824,165 @@ export function createKingsCodeRpcSessionLayer(
                   void emitInitial(initialRunning);
                 }
 
-                const unsubscribeThread = daemonClient.subscribeThread(threadId, {
-                  onInitialSnapshot: (snapshot: ThreadSubscribeResult) => {
-                    if (closed) {
-                      return;
-                    }
-                    if (!seededFromLiveState && !initialized) {
-                      const initialRunning = foldInitialState(
-                        snapshot.events,
-                        [],
-                        snapshot.thread.status,
-                      );
-                      if (!initialRunning) {
-                        settled = true;
-                      }
-                      void emitInitial(initialRunning);
-                      return;
-                    }
-                    const sorted = [...snapshot.events].sort((a, b) => a.seq - b.seq);
-                    let nextRunning = !settled;
-                    let sawRelevant = false;
-                    const prevText = currentFullOutput;
-                    for (const rec of sorted) {
-                      const res = applyDurableRecord(rec);
-                      if (res !== null) {
-                        sawRelevant = true;
-                        nextRunning = res;
-                      }
-                    }
-                    if (sawRelevant || currentFullOutput !== prevText || !nextRunning !== settled) {
-                      if (initialized) {
-                        applyTextUpdate(currentFullOutput, nextRunning);
-                      } else if (!nextRunning) {
-                        settled = true;
-                      }
-                    }
-                  },
-                  onEvent: (seq: number, event: DurableEvent) => {
-                    if (closed || seq <= lastSeenSeq) {
-                      return;
-                    }
-                    lastSeenSeq = seq;
-                    if (
-                      (event.kind === "tool_call_updated" || event.kind === "tool_call_finished") &&
-                      event.call_id === callId
-                    ) {
-                      toolFound = true;
-                      toolTurnId = event.turn_id;
-                      const nextRunning = event.kind !== "tool_call_finished";
-                      if (isSpilledBlobPayload(event.output, event.raw_output)) {
-                        lastSpilled = true;
-                        const gen = ++resolvingGeneration;
-                        void daemonClient
-                          .request<ThreadToolOutputResult>("thread.tool_output", {
-                            threadId,
-                            callId,
-                          })
-                          .then((resolved) => {
-                            if (closed || gen !== resolvingGeneration) {
-                              return;
-                            }
-                            const resolvedText = resolved.found
-                              ? extractRawOutputText(resolved.output, resolved.rawOutput)
-                              : "";
-                            const finalText =
-                              resolvedText.length > 0
-                                ? resolvedText
-                                : extractRawOutputText(event.output, event.raw_output) ||
-                                  currentFullOutput;
-                            lastSpilled = false;
-                            if (initialized) {
-                              applyTextUpdate(finalText, nextRunning);
-                            } else {
-                              currentFullOutput = finalText;
-                              if (!nextRunning) {
-                                settled = true;
-                              }
-                            }
-                          })
-                          .catch(() => {
-                            if (closed || gen !== resolvingGeneration) {
-                              return;
-                            }
-                            const fallback =
-                              extractRawOutputText(event.output, event.raw_output) ||
-                              currentFullOutput;
-                            if (initialized) {
-                              applyTextUpdate(fallback, nextRunning);
-                            } else if (!nextRunning) {
-                              settled = true;
-                            }
-                          });
+                const unsubscribeThread = daemonClient.subscribeThread(
+                  threadId,
+                  {
+                    onInitialSnapshot: (snapshot: ThreadSubscribeResult) => {
+                      if (closed) {
                         return;
                       }
-                      const nextText = extractRawOutputText(event.output, event.raw_output);
-                      const targetText = nextText.length > 0 ? nextText : currentFullOutput;
-                      lastSpilled = false;
-                      if (initialized) {
-                        applyTextUpdate(targetText, nextRunning);
-                      } else {
-                        currentFullOutput = targetText;
-                        if (!nextRunning) {
+                      if (!seededFromLiveState && !initialized) {
+                        const initialRunning = foldInitialState(
+                          snapshot.events,
+                          [],
+                          snapshot.thread.status,
+                        );
+                        if (!initialRunning) {
+                          settled = true;
+                        }
+                        void emitInitial(initialRunning);
+                        return;
+                      }
+                      const sorted = isNonDecreasingBySeq(snapshot.events)
+                        ? snapshot.events
+                        : [...snapshot.events].sort((a, b) => a.seq - b.seq);
+                      let nextRunning = !settled;
+                      let sawRelevant = false;
+                      const prevText = currentFullOutput;
+                      for (const rec of sorted) {
+                        const res = applyDurableRecord(rec);
+                        if (res !== null) {
+                          sawRelevant = true;
+                          nextRunning = res;
+                        }
+                      }
+                      if (
+                        sawRelevant ||
+                        currentFullOutput !== prevText ||
+                        !nextRunning !== settled
+                      ) {
+                        if (initialized) {
+                          applyTextUpdate(currentFullOutput, nextRunning);
+                        } else if (!nextRunning) {
                           settled = true;
                         }
                       }
-                    } else if (event.kind === "tool_call_started" && event.call_id === callId) {
-                      toolFound = true;
-                      toolTurnId = event.turn_id;
-                    } else if (
-                      toolTurnId !== null &&
-                      (event.kind === "turn_completed" ||
-                        event.kind === "turn_interrupted" ||
-                        event.kind === "turn_failed") &&
-                      event.turn_id === toolTurnId
-                    ) {
-                      if (initialized && !settled) {
-                        applyTextUpdate(currentFullOutput, false);
-                      } else {
-                        settled = true;
+                    },
+                    onEvent: (seq: number, event: DurableEvent) => {
+                      if (closed || seq <= lastSeenSeq) {
+                        return;
                       }
-                    }
-                  },
-                  onDeltas: (deltas: ReadonlyArray<EphemeralDelta>) => {
-                    if (closed || settled) {
-                      return;
-                    }
-                    for (const delta of deltas) {
+                      lastSeenSeq = seq;
                       if (
-                        delta.kind === "tool_output_delta" &&
-                        delta.call_id === callId &&
-                        delta.chunk.length > 0
+                        (event.kind === "tool_call_updated" ||
+                          event.kind === "tool_call_finished") &&
+                        event.call_id === callId
                       ) {
+                        toolFound = true;
+                        toolTurnId = event.turn_id;
+                        const nextRunning = event.kind !== "tool_call_finished";
+                        if (isSpilledBlobPayload(event.output, event.raw_output)) {
+                          lastSpilled = true;
+                          const gen = ++resolvingGeneration;
+                          void daemonClient
+                            .request<ThreadToolOutputResult>("thread.tool_output", {
+                              threadId,
+                              callId,
+                            })
+                            .then((resolved) => {
+                              if (closed || gen !== resolvingGeneration) {
+                                return;
+                              }
+                              const resolvedText = resolved.found
+                                ? extractRawOutputText(resolved.output, resolved.rawOutput)
+                                : "";
+                              const finalText =
+                                resolvedText.length > 0
+                                  ? resolvedText
+                                  : extractRawOutputText(event.output, event.raw_output) ||
+                                    currentFullOutput;
+                              lastSpilled = false;
+                              if (initialized) {
+                                applyTextUpdate(finalText, nextRunning);
+                              } else {
+                                currentFullOutput = finalText;
+                                if (!nextRunning) {
+                                  settled = true;
+                                }
+                              }
+                            })
+                            .catch(() => {
+                              if (closed || gen !== resolvingGeneration) {
+                                return;
+                              }
+                              const fallback =
+                                extractRawOutputText(event.output, event.raw_output) ||
+                                currentFullOutput;
+                              if (initialized) {
+                                applyTextUpdate(fallback, nextRunning);
+                              } else if (!nextRunning) {
+                                settled = true;
+                              }
+                            });
+                          return;
+                        }
+                        const nextText = extractRawOutputText(event.output, event.raw_output);
+                        const targetText = nextText.length > 0 ? nextText : currentFullOutput;
                         lastSpilled = false;
-                        const nextText = currentFullOutput + delta.chunk;
                         if (initialized) {
-                          applyTextUpdate(nextText, true);
+                          applyTextUpdate(targetText, nextRunning);
                         } else {
-                          currentFullOutput = nextText;
+                          currentFullOutput = targetText;
+                          if (!nextRunning) {
+                            settled = true;
+                          }
+                        }
+                      } else if (event.kind === "tool_call_started" && event.call_id === callId) {
+                        toolFound = true;
+                        toolTurnId = event.turn_id;
+                      } else if (
+                        toolTurnId !== null &&
+                        (event.kind === "turn_completed" ||
+                          event.kind === "turn_interrupted" ||
+                          event.kind === "turn_failed") &&
+                        event.turn_id === toolTurnId
+                      ) {
+                        if (initialized && !settled) {
+                          applyTextUpdate(currentFullOutput, false);
+                        } else {
+                          settled = true;
                         }
                       }
-                    }
+                    },
+                    onDeltas: (deltas: ReadonlyArray<EphemeralDelta>) => {
+                      if (closed || settled) {
+                        return;
+                      }
+                      for (const delta of deltas) {
+                        if (
+                          delta.kind === "tool_output_delta" &&
+                          delta.call_id === callId &&
+                          delta.chunk.length > 0
+                        ) {
+                          lastSpilled = false;
+                          const nextText = currentFullOutput + delta.chunk;
+                          if (initialized) {
+                            applyTextUpdate(nextText, true);
+                          } else {
+                            currentFullOutput = nextText;
+                          }
+                        }
+                      }
+                    },
+                    onError: (err) => {
+                      if (!closed) {
+                        closed = true;
+                        Queue.failCauseUnsafe(queue, Cause.fail(err));
+                      }
+                    },
                   },
-                  onError: (err) => {
-                    if (!closed) {
-                      closed = true;
-                      Queue.failCauseUnsafe(queue, Cause.fail(err));
-                    }
-                  },
-                });
+                  { liveOnlyIfInitialized: seededFromLiveState },
+                );
 
                 return () => {
                   closed = true;
@@ -10281,18 +10824,10 @@ export function createKingsCodeRpcSessionLayer(
                   let conversationIds: string[] | undefined;
                   if (parsedNative !== null) {
                     targetThreadId = parsedNative.parentThreadId;
-                    const parentState = await loadThreadDataForItem(parsedNative.parentThreadId);
-                    if (parentState) {
-                      const parentProjection = buildThreadProjection({
-                        thread: parentState.thread,
-                        turns: parentState.turns,
-                        events: parentState.events,
-                        inFlight: parentState.inFlight,
-                        liveDeltas: parentState.liveDeltas,
-                        projectRootPath: cachedProjectsById.get(parentState.thread.projectId)
-                          ?.rootPath,
-                        subagentChildren: subagentChildrenFor(parentState.thread.id),
-                      });
+                    const parentProjection = await resolveParentProjectionForNative(
+                      parsedNative.parentThreadId,
+                    );
+                    if (parentProjection) {
                       const subItem = parentProjection.turnItems.find(
                         (item) =>
                           item.id === TurnItemId.make(`item-tool-${parsedNative.callId}`) &&
@@ -10355,16 +10890,18 @@ export function createKingsCodeRpcSessionLayer(
                       parentState.inFlight.pendingApprovals.length,
                       cachedServerSettings.autoResumeLimitedThreads,
                     );
-                    const parentProjection = buildThreadProjection({
-                      thread: parentState.thread,
-                      turns: parentState.turns,
-                      events: parentState.events,
-                      inFlight: parentState.inFlight,
-                      liveDeltas: parentState.liveDeltas,
-                      projectRootPath: cachedProjectsById.get(parentState.thread.projectId)
-                        ?.rootPath,
-                      subagentChildren: subagentChildrenFor(parentState.thread.id),
-                    });
+                    const parentProjection =
+                      liveThreadProjections.get(parsedNative.parentThreadId)?.projection ??
+                      buildThreadProjection({
+                        thread: parentState.thread,
+                        turns: parentState.turns,
+                        events: parentState.events,
+                        inFlight: parentState.inFlight,
+                        liveDeltas: parentState.liveDeltas,
+                        projectRootPath: cachedProjectsById.get(parentState.thread.projectId)
+                          ?.rootPath,
+                        subagentChildren: subagentChildrenFor(parentState.thread.id),
+                      });
                     const subItem = parentProjection.turnItems.find(
                       (item) =>
                         item.id === TurnItemId.make(`item-tool-${parsedNative.callId}`) &&

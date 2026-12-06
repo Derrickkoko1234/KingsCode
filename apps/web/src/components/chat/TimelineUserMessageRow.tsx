@@ -300,8 +300,9 @@ function UserMessageContent({ row }: { row: Extract<TimelineRow, { kind: "messag
 function AutomationMessageRow({ row }: { row: Extract<TimelineRow, { kind: "message" }> }) {
   const ctx = use(TimelineRowCtx);
   const gt = useGT();
-  const [expanded, setExpanded] = useState(false);
-  const revealRef = findRevealRef(() => setExpanded(true));
+  const [expandedMessageId, setExpandedMessageId] = useState<string | null>(null);
+  const expanded = expandedMessageId === row.message.id;
+  const revealRef = findRevealRef(() => setExpandedMessageId(row.message.id));
   const { text, scheduledTaskId } = resolveUserMessagePresentation(row.message);
   const summary =
     useScheduledTaskTitle(ctx.activeThreadEnvironmentId, scheduledTaskId) ??
@@ -337,7 +338,9 @@ function AutomationMessageRow({ row }: { row: Extract<TimelineRow, { kind: "mess
           fitLabel
           summary={summary}
           expanded={expanded}
-          onToggle={() => setExpanded((value) => !value)}
+          onToggle={() =>
+            setExpandedMessageId((current) => (current === row.message.id ? null : row.message.id))
+          }
         />
         {bodyMounted ? (
           // `beforematch` does not bubble, so the reveal listener sits on the hidden fold itself.
@@ -496,8 +499,9 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
   const userMessage = resolveUserMessagePresentation(row.message);
   // Messages from other agents fold to one line so the user's own messages stay easy to find.
   const folded = userMessage.attribution === "agent";
-  const [expanded, setExpanded] = useState(false);
-  const revealFoldRef = findRevealRef(() => setExpanded(true));
+  const [expandedMessageId, setExpandedMessageId] = useState<string | null>(null);
+  const expanded = expandedMessageId === row.message.id;
+  const revealFoldRef = findRevealRef(() => setExpandedMessageId(row.message.id));
   const senderShell = useQuietThreadShell(folded ? senderRef : null);
   const senderTitle = senderShell?.title.trim() || row.message.linkedSender?.title.trim();
   const senderLabel =
@@ -965,7 +969,11 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
             fitLabel={!senderTitle}
             summary={foldSummary}
             expanded={expanded}
-            onToggle={() => setExpanded((value) => !value)}
+            onToggle={() =>
+              setExpandedMessageId((current) =>
+                current === row.message.id ? null : row.message.id,
+              )
+            }
           />
         ) : null}
         {/* Find reads the DOM, so a folded message stays mounted but hidden while find is open. */}
@@ -1096,6 +1104,7 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
             {fileCardsOnly || audioOnly ? null : (
               <div onCopyCapture={onBodyCopyCapture}>
                 <CollapsibleUserMessageBody
+                  scopeKey={row.message.id}
                   text={resolvedContext.text}
                   renderContextReference={renderContextReference}
                   skills={ctx.skills}
@@ -1209,14 +1218,17 @@ const COLLAPSED_USER_MESSAGE_FADE_HEIGHT_REM = 1.75;
 const COLLAPSED_USER_MESSAGE_FADE_MASK = `linear-gradient(to bottom, black calc(100% - ${COLLAPSED_USER_MESSAGE_FADE_HEIGHT_REM}rem), transparent)`;
 
 const CollapsibleUserMessageBody = memo(function CollapsibleUserMessageBody(props: {
+  readonly scopeKey?: string;
   text: string;
   renderContextReference: (reference: ChatMarkdownContextReference) => ReactNode;
   skills: ReadonlyArray<ServerProviderSkill>;
   markdownCwd: string | undefined;
   collapsible?: boolean;
 }) {
-  const [expanded, setExpanded] = useState(false);
-  const revealForFind = () => setExpanded(true);
+  const scopeKey = props.scopeKey ?? props.text;
+  const [expandedScopeKey, setExpandedScopeKey] = useState<string | null>(null);
+  const expanded = expandedScopeKey === scopeKey;
+  const revealForFind = () => setExpandedScopeKey(scopeKey);
   const revealRef = findRevealRef(revealForFind);
   const hasVisibleBody = props.text.trim().length > 0;
   const { ref: contentRef, tallEnough: canCollapse } = useTallEnoughToFold(
@@ -1265,7 +1277,9 @@ const CollapsibleUserMessageBody = memo(function CollapsibleUserMessageBody(prop
               variant="ghost-muted"
               aria-expanded={expanded}
               data-scroll-anchor-ignore
-              onClick={() => setExpanded((value) => !value)}
+              onClick={() =>
+                setExpandedScopeKey((current) => (current === scopeKey ? null : scopeKey))
+              }
               className="-ml-1"
             >
               {expanded ? <T>Show less</T> : <T>Show full message</T>}

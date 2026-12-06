@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock, mpsc};
+use std::sync::{Arc, Condvar, Mutex, RwLock, Weak, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use kingscode_core::CoreStore;
@@ -14,7 +14,7 @@ use parking_lot::Mutex as ParkingMutex;
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use sysinfo::{Pid, ProcessesToUpdate, System};
 use thiserror::Error;
-use tokio::sync::{broadcast, mpsc as tokio_mpsc};
+use tokio::sync::{Notify, broadcast, mpsc as tokio_mpsc};
 use tracing::{debug, warn};
 use uuid::Uuid;
 
@@ -22,10 +22,31 @@ use crate::ring_buffer::{SCROLLBACK_CAPACITY_BYTES, ScrollbackRingBuffer};
 
 /// Initial un-credited byte allowance per active PTY attachment (256 KiB).
 pub const DEFAULT_INITIAL_CREDIT_BYTES: usize = 256 * 1024;
+/// Bounded output queue capacity (in coalesced batches) for attached interactive subscribers.
+/// Attached subscribers are credit-paced. When the channel is full the pump waits for the
+/// consumer (the same backpressure the credit gate already applies) instead of dropping an
+/// interactive terminal over a brief stall; a closed receiver ends the wait.
+pub const ATTACHED_OUTPUT_CHANNEL_CAPACITY: usize = 256;
+/// Maximum time the output pump waits for a stalled attached subscriber's bounded channel
+/// before dropping that slow subscriber so other attached terminals stay responsive.
+const ATTACHED_SEND_TIMEOUT: Duration = Duration::from_secs(5);
+/// Bounded output queue capacity (in coalesced batches) for read-only observers.
+///
+/// Overflow policy: the PTY protocol (`PtyLifecycleUpdate`) has no lagged/resync marker, so
+/// when an observer's bounded channel fills up, `pump_pty_output` never blocks — it drops
+/// that slow observer (removing its sender and closing its `output_rx`).
+pub const OBSERVER_OUTPUT_CHANNEL_CAPACITY: usize = 64;
+/// Idle TTL after which a running session with no subscribers is reaped (30 minutes).
+pub const INACTIVE_SESSION_IDLE_TTL: Duration = Duration::from_secs(30 * 60);
+/// Maximum number of inactive (unsubscribed) running sessions retained concurrently.
+pub const MAX_INACTIVE_SESSIONS: usize = 32;
 const READER_CHUNK_BYTES: usize = 8 * 1024;
 const COALESCE_WINDOW: Duration = Duration::from_millis(10);
 const MAX_COALESCED_BATCH_BYTES: usize = 32 * 1024;
 const SUBPROCESS_POLL_INTERVAL: Duration = Duration::from_millis(500);
+/// Window after the last write during which an unattached PTY is still polled for foreground
+/// subprocess state changes.
+const RECENT_WRITE_POLL_WINDOW: Duration = Duration::from_secs(10);
 
 /// Errors returned by `PtyManager` operations.
 #[derive(Debug, Error)]
@@ -157,7 +178,7 @@ pub enum PtyMetadataUpdate {
 pub struct PtyAttachHandle {
     pub pty_id: String,
     pub snapshot: PtySnapshot,
-    pub output_rx: tokio_mpsc::UnboundedReceiver<Vec<u8>>,
+    pub output_rx: tokio_mpsc::Receiver<Vec<u8>>,
     pub event_rx: broadcast::Receiver<PtyLifecycleUpdate>,
     pub subscriber_id: u64,
     pub is_attached: bool,
@@ -185,11 +206,13 @@ struct SessionMutable {
     error: Option<String>,
     label: String,
     updated_at_ms: i64,
+    last_active_at: Instant,
+    last_written_at: Option<Instant>,
     sequence: u64,
     scrollback: ScrollbackRingBuffer,
     writer_tx: Option<mpsc::SyncSender<Vec<u8>>>,
-    attached: HashMap<u64, tokio_mpsc::UnboundedSender<Vec<u8>>>,
-    observers: HashMap<u64, tokio_mpsc::UnboundedSender<Vec<u8>>>,
+    attached: HashMap<u64, tokio_mpsc::Sender<Vec<u8>>>,
+    observers: HashMap<u64, tokio_mpsc::Sender<Vec<u8>>>,
     /// The shell's kill-on-close job; see `assign_kill_on_close_job`. Dropping it stops the
     /// shell and everything it started.
     #[cfg(windows)]
@@ -217,7 +240,213 @@ pub struct PtyManager {
     metadata_tx: broadcast::Sender<PtyMetadataUpdate>,
     next_sub_id: AtomicU64,
     shutting_down: AtomicBool,
+    poller_started: AtomicBool,
+    poller_notify: Arc<Notify>,
     initial_credit_bytes: usize,
+    inactive_session_idle_ttl: Duration,
+    max_inactive_sessions: usize,
+}
+
+impl Drop for PtyManager {
+    fn drop(&mut self) {
+        self.poller_notify.notify_one();
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SessionReapCandidate {
+    pty_id: String,
+    is_running: bool,
+    has_subscribers: bool,
+    last_active_at: Instant,
+}
+
+/// Selects session IDs that should be reaped:
+/// 1. Exited sessions with no active subscribers.
+/// 2. Inactive (unsubscribed) running sessions idle for at least `idle_ttl`.
+/// 3. Excess inactive (unsubscribed) running sessions beyond `max_inactive` (LRU first).
+fn select_sessions_to_reap(
+    candidates: &[SessionReapCandidate],
+    now: Instant,
+    idle_ttl: Duration,
+    max_inactive: usize,
+) -> Vec<String> {
+    let mut to_reap = Vec::new();
+    let mut surviving_inactive: Vec<&SessionReapCandidate> = Vec::new();
+
+    for candidate in candidates {
+        if candidate.has_subscribers {
+            continue;
+        }
+        if !candidate.is_running {
+            to_reap.push(candidate.pty_id.clone());
+            continue;
+        }
+        if now.saturating_duration_since(candidate.last_active_at) >= idle_ttl {
+            to_reap.push(candidate.pty_id.clone());
+        } else {
+            surviving_inactive.push(candidate);
+        }
+    }
+
+    if surviving_inactive.len() > max_inactive {
+        surviving_inactive.sort_by(|a, b| {
+            a.last_active_at
+                .cmp(&b.last_active_at)
+                .then_with(|| a.pty_id.cmp(&b.pty_id))
+        });
+        let excess = surviving_inactive.len().saturating_sub(max_inactive);
+        for candidate in surviving_inactive.into_iter().take(excess) {
+            to_reap.push(candidate.pty_id.clone());
+        }
+    }
+
+    to_reap
+}
+
+/// Returns whether a session should be checked on the shared foreground-subprocess poller tick.
+fn should_poll_subprocess(
+    is_running: bool,
+    has_subscribers: bool,
+    last_written_at: Option<Instant>,
+    now: Instant,
+    recent_write_window: Duration,
+) -> bool {
+    if !is_running {
+        return false;
+    }
+    if has_subscribers {
+        return true;
+    }
+    match last_written_at {
+        Some(written_at) => now.saturating_duration_since(written_at) < recent_write_window,
+        None => false,
+    }
+}
+
+/// Sends a coalesced output batch to bounded subscriber channels without blocking.
+///
+/// Returns subscriber IDs whose channel is full or closed so the caller can drop them
+/// outside the hot send loop.
+fn fanout_output_batch(senders: &[(u64, tokio_mpsc::Sender<Vec<u8>>)], batch: &[u8]) -> Vec<u64> {
+    let mut dropped = Vec::new();
+    for (subscriber_id, tx) in senders {
+        match tx.try_send(batch.to_vec()) {
+            Ok(()) => {}
+            Err(tokio_mpsc::error::TrySendError::Full(_)) => {
+                debug!(
+                    subscriber_id,
+                    "dropping slow PTY subscriber whose bounded output channel is full"
+                );
+                dropped.push(*subscriber_id);
+            }
+            Err(tokio_mpsc::error::TrySendError::Closed(_)) => {
+                dropped.push(*subscriber_id);
+            }
+        }
+    }
+    dropped
+}
+
+struct PendingAttachedSend<'a> {
+    id: u64,
+    tx: &'a tokio_mpsc::Sender<Vec<u8>>,
+    payload: Vec<u8>,
+}
+
+/// Sends a coalesced output batch to attached (credit-paced) subscribers without letting a
+/// stalled subscriber block healthy peers, waiting up to `timeout` before dropping stalled
+/// channels. Must run on the pump's OS thread, never inside an async context.
+///
+/// Returns subscriber IDs whose receiver closed or stayed full past `timeout`.
+fn send_output_batch_to_attached_with_timeout(
+    senders: &[(u64, tokio_mpsc::Sender<Vec<u8>>)],
+    batch: &[u8],
+    timeout: Duration,
+    is_closed: &mut dyn FnMut() -> bool,
+) -> Vec<u64> {
+    let mut dropped = Vec::new();
+    let mut pending: Vec<PendingAttachedSend<'_>> = Vec::new();
+
+    // Pass 1: deliver immediately to every non-full channel so healthy subscribers never stall.
+    for (subscriber_id, tx) in senders {
+        match tx.try_send(batch.to_vec()) {
+            Ok(()) => {}
+            Err(tokio_mpsc::error::TrySendError::Closed(_)) => {
+                dropped.push(*subscriber_id);
+            }
+            Err(tokio_mpsc::error::TrySendError::Full(payload)) => {
+                pending.push(PendingAttachedSend {
+                    id: *subscriber_id,
+                    tx,
+                    payload,
+                });
+            }
+        }
+    }
+
+    if pending.is_empty() {
+        return dropped;
+    }
+
+    // Pass 2: bounded backoff wait only for subscribers whose channel was full.
+    let deadline = Instant::now() + timeout;
+    let mut sleep_dur = Duration::from_millis(1);
+    let max_sleep = Duration::from_millis(10);
+
+    while !pending.is_empty() {
+        if is_closed() {
+            break;
+        }
+        let mut still_pending = Vec::new();
+        for item in pending.drain(..) {
+            match item.tx.try_send(item.payload) {
+                Ok(()) => {}
+                Err(tokio_mpsc::error::TrySendError::Closed(_)) => {
+                    dropped.push(item.id);
+                }
+                Err(tokio_mpsc::error::TrySendError::Full(payload)) => {
+                    still_pending.push(PendingAttachedSend {
+                        id: item.id,
+                        tx: item.tx,
+                        payload,
+                    });
+                }
+            }
+        }
+        if still_pending.is_empty() {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            for item in still_pending {
+                debug!(
+                    subscriber_id = item.id,
+                    "dropping stalled PTY attached subscriber after send timeout"
+                );
+                dropped.push(item.id);
+            }
+            break;
+        }
+        pending = still_pending;
+        std::thread::sleep(sleep_dur.min(remaining));
+        sleep_dur = (sleep_dur * 2).min(max_sleep);
+    }
+
+    dropped
+}
+
+/// Sends a coalesced output batch to attached (credit-paced) subscribers, waiting up to
+/// [`ATTACHED_SEND_TIMEOUT`] while a channel is full. Must run on the pump's OS thread,
+/// never inside an async context.
+///
+/// Returns subscriber IDs whose receiver has closed or timed out.
+#[cfg(test)]
+fn send_output_batch_to_attached(
+    senders: &[(u64, tokio_mpsc::Sender<Vec<u8>>)],
+    batch: &[u8],
+) -> Vec<u64> {
+    send_output_batch_to_attached_with_timeout(senders, batch, ATTACHED_SEND_TIMEOUT, &mut || false)
 }
 
 fn now_epoch_ms() -> i64 {
@@ -466,7 +695,7 @@ impl PtyManager {
         initial_credit_bytes: usize,
     ) -> Arc<Self> {
         let (metadata_tx, _) = broadcast::channel(256);
-        Arc::new(Self {
+        let manager = Arc::new(Self {
             store,
             env_resolver,
             sessions: RwLock::new(HashMap::new()),
@@ -474,8 +703,33 @@ impl PtyManager {
             metadata_tx,
             next_sub_id: AtomicU64::new(1),
             shutting_down: AtomicBool::new(false),
+            poller_started: AtomicBool::new(false),
+            poller_notify: Arc::new(Notify::new()),
             initial_credit_bytes: initial_credit_bytes.max(64),
-        })
+            inactive_session_idle_ttl: INACTIVE_SESSION_IDLE_TTL,
+            max_inactive_sessions: MAX_INACTIVE_SESSIONS,
+        });
+        manager.ensure_shared_poller_started();
+        manager
+    }
+
+    fn ensure_shared_poller_started(self: &Arc<Self>) {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        if self
+            .poller_started
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        let manager_weak = Arc::downgrade(self);
+        let notify = Arc::clone(&self.poller_notify);
+        handle.spawn(run_shared_poller(manager_weak, notify));
     }
 
     /// Broadcast receiver for workspace-wide PTY session add/update/remove events.
@@ -509,8 +763,9 @@ impl PtyManager {
         let existing = self.find_session(&config.thread_id, &config.terminal_id);
         if let Some(session) = existing {
             let existing_snap = {
-                let mutable = session.mutable.lock();
+                let mut mutable = session.mutable.lock();
                 if mutable.status == "running" {
+                    mutable.last_active_at = Instant::now();
                     Some(snapshot_from_session(&session, &mutable, None))
                 } else {
                     None
@@ -596,20 +851,39 @@ impl PtyManager {
         let Ok(session) = self.get_session(pty_id) else {
             return;
         };
-        {
+        let (removed_attached, became_unsubscribed, is_exited_unsubscribed) = {
             let mut mutable = session.mutable.lock();
-            if is_attached {
-                mutable.attached.remove(&subscriber_id);
+            let had_subscribers = !mutable.attached.is_empty() || !mutable.observers.is_empty();
+            let removed_attached = if is_attached {
+                mutable.attached.remove(&subscriber_id).is_some()
             } else {
                 mutable.observers.remove(&subscriber_id);
+                false
+            };
+            let has_subscribers = !mutable.attached.is_empty() || !mutable.observers.is_empty();
+            let became_unsubscribed = had_subscribers && !has_subscribers;
+            if became_unsubscribed {
+                mutable.last_active_at = Instant::now();
             }
-        }
-        if is_attached {
+            let is_exited_unsubscribed = !has_subscribers && mutable.status != "running";
+            (
+                removed_attached,
+                became_unsubscribed,
+                is_exited_unsubscribed,
+            )
+        };
+        if removed_attached {
             let (lock, cvar) = &*session.credit;
             if let Ok(mut tracker) = lock.lock() {
                 tracker.attached_subscribers = tracker.attached_subscribers.saturating_sub(1);
                 cvar.notify_all();
             }
+        }
+        if is_exited_unsubscribed {
+            self.remove_if_exited_and_unsubscribed(&session);
+        }
+        if became_unsubscribed {
+            self.poller_notify.notify_one();
         }
     }
 
@@ -633,18 +907,34 @@ impl PtyManager {
             Ok(s) => s,
             Err(e) => return Err(e),
         };
-        let writer_tx = {
-            let mutable = session.mutable.lock();
+        let (writer_tx, needs_poller_wake) = {
+            let mut mutable = session.mutable.lock();
             if mutable.status != "running" {
                 return Err(PtyError::Io(format!("PTY {pty_id} is not running")));
             }
-            mutable.writer_tx.clone()
+            let now = Instant::now();
+            let has_subscribers = !mutable.attached.is_empty() || !mutable.observers.is_empty();
+            let was_polled = should_poll_subprocess(
+                true,
+                has_subscribers,
+                mutable.last_written_at,
+                now,
+                RECENT_WRITE_POLL_WINDOW,
+            );
+            mutable.last_active_at = now;
+            mutable.last_written_at = Some(now);
+            (mutable.writer_tx.clone(), !was_polled)
         };
         let Some(tx) = writer_tx else {
             return Err(PtyError::Io(format!("PTY {pty_id} writer is unavailable")));
         };
         match tx.try_send(bytes) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                if needs_poller_wake {
+                    self.poller_notify.notify_one();
+                }
+                Ok(())
+            }
             Err(mpsc::TrySendError::Full(_)) => {
                 Err(PtyError::Io(format!("PTY {pty_id} write queue is full")))
             }
@@ -679,6 +969,7 @@ impl PtyManager {
             mutable.rows = clamped_rows;
             mutable.sequence = mutable.sequence.saturating_add(1);
             mutable.updated_at_ms = now_epoch_ms();
+            mutable.last_active_at = Instant::now();
             let subproc = detect_foreground_subprocess(&mutable);
             mutable.has_running_subprocess = subproc;
             PtyLifecycleUpdate::Activity {
@@ -707,6 +998,7 @@ impl PtyManager {
             mutable.scrollback.clear();
             mutable.sequence = mutable.sequence.saturating_add(1);
             mutable.updated_at_ms = now_epoch_ms();
+            mutable.last_active_at = Instant::now();
             PtyLifecycleUpdate::Cleared {
                 pty_id: session.id.clone(),
                 thread_id: session.thread_id.clone(),
@@ -790,6 +1082,7 @@ impl PtyManager {
             mutable.writer_tx = None;
             mutable.attached.clear();
             mutable.observers.clear();
+            mutable.scrollback.clear();
             mutable.status = "exited".to_string();
             mutable.sequence = mutable.sequence.saturating_add(1);
             mutable.updated_at_ms = now_epoch_ms();
@@ -838,6 +1131,7 @@ impl PtyManager {
     /// Deterministic teardown of all running PTY sessions on daemon shutdown.
     pub async fn shutdown_all(&self) {
         self.shutting_down.store(true, Ordering::SeqCst);
+        self.poller_notify.notify_one();
         let ids: Vec<String> = match self.sessions.read() {
             Ok(guard) => guard.keys().cloned().collect(),
             Err(_) => Vec::new(),
@@ -845,6 +1139,156 @@ impl PtyManager {
         for id in ids {
             let _ = self.close_session_by_id(&id).await;
         }
+    }
+
+    fn remove_if_exited_and_unsubscribed(&self, session: &Arc<PtySession>) -> bool {
+        let removed = match self.sessions.write() {
+            Ok(mut guard) => {
+                let should_remove = {
+                    let mut mutable = session.mutable.lock();
+                    let ready = mutable.status != "running"
+                        && mutable.attached.is_empty()
+                        && mutable.observers.is_empty();
+                    if ready {
+                        mutable.scrollback.clear();
+                    }
+                    ready
+                };
+                if should_remove {
+                    guard.remove(&session.id).is_some()
+                } else {
+                    false
+                }
+            }
+            Err(_) => false,
+        };
+        if !removed {
+            return false;
+        }
+        if let Ok(mut guard) = self.by_key.write()
+            && guard
+                .get(&(session.thread_id.clone(), session.terminal_id.clone()))
+                .is_some_and(|id| id == &session.id)
+        {
+            guard.remove(&(session.thread_id.clone(), session.terminal_id.clone()));
+        }
+        let _ = self.metadata_tx.send(PtyMetadataUpdate::Remove {
+            thread_id: session.thread_id.clone(),
+            terminal_id: session.terminal_id.clone(),
+        });
+        true
+    }
+
+    async fn reap_inactive_sessions(&self) {
+        let sessions_list: Vec<Arc<PtySession>> = match self.sessions.read() {
+            Ok(guard) => guard.values().cloned().collect(),
+            Err(_) => return,
+        };
+        if sessions_list.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let candidates: Vec<SessionReapCandidate> = sessions_list
+            .iter()
+            .map(|session| {
+                let mutable = session.mutable.lock();
+                SessionReapCandidate {
+                    pty_id: session.id.clone(),
+                    is_running: mutable.status == "running",
+                    has_subscribers: !mutable.attached.is_empty() || !mutable.observers.is_empty(),
+                    last_active_at: mutable.last_active_at,
+                }
+            })
+            .collect();
+        let to_reap = select_sessions_to_reap(
+            &candidates,
+            now,
+            self.inactive_session_idle_ttl,
+            self.max_inactive_sessions,
+        );
+        for pty_id in to_reap {
+            // Re-check under the session lock so a concurrent attach is never closed.
+            let still_unsubscribed = match self.get_session(&pty_id) {
+                Ok(session) => {
+                    let mutable = session.mutable.lock();
+                    mutable.attached.is_empty() && mutable.observers.is_empty()
+                }
+                Err(_) => false,
+            };
+            if still_unsubscribed {
+                let _ = self.close_session_by_id(&pty_id).await;
+            }
+        }
+    }
+
+    fn poll_active_sessions(&self) -> (bool, Option<Duration>) {
+        let sessions_list: Vec<Arc<PtySession>> = match self.sessions.read() {
+            Ok(guard) => guard.values().cloned().collect(),
+            Err(_) => return (false, None),
+        };
+        if sessions_list.is_empty() {
+            return (false, None);
+        }
+
+        let now = Instant::now();
+        let mut has_active_poll_targets = false;
+        let mut earliest_idle_wakeup: Option<Duration> = None;
+
+        for session in sessions_list {
+            let (changed_event, changed_summary) = {
+                let mut mutable = session.mutable.lock();
+                if mutable.status != "running" {
+                    continue;
+                }
+                let has_subscribers = !mutable.attached.is_empty() || !mutable.observers.is_empty();
+                let should_poll = should_poll_subprocess(
+                    true,
+                    has_subscribers,
+                    mutable.last_written_at,
+                    now,
+                    RECENT_WRITE_POLL_WINDOW,
+                );
+                if !should_poll {
+                    let remaining = self
+                        .inactive_session_idle_ttl
+                        .saturating_sub(now.saturating_duration_since(mutable.last_active_at));
+                    earliest_idle_wakeup = Some(match earliest_idle_wakeup {
+                        Some(current) => current.min(remaining),
+                        None => remaining,
+                    });
+                    continue;
+                }
+                has_active_poll_targets = true;
+                let subproc = detect_foreground_subprocess(&mutable);
+                if subproc != mutable.has_running_subprocess {
+                    mutable.has_running_subprocess = subproc;
+                    mutable.sequence = mutable.sequence.saturating_add(1);
+                    mutable.updated_at_ms = now_epoch_ms();
+                    let ev = PtyLifecycleUpdate::Activity {
+                        pty_id: session.id.clone(),
+                        thread_id: session.thread_id.clone(),
+                        terminal_id: session.terminal_id.clone(),
+                        sequence: mutable.sequence,
+                        has_running_subprocess: subproc,
+                        label: mutable.label.clone(),
+                        cols: mutable.cols,
+                        rows: mutable.rows,
+                    };
+                    let sum = summary_from_session(&session, &mutable);
+                    (Some(ev), Some(sum))
+                } else {
+                    (None, None)
+                }
+            };
+            if let Some(ev) = changed_event {
+                let _ = session.event_tx.send(ev);
+            }
+            if let Some(sum) = changed_summary {
+                let _ = self.metadata_tx.send(PtyMetadataUpdate::Upsert(sum));
+            }
+        }
+
+        (has_active_poll_targets, earliest_idle_wakeup)
     }
 
     fn find_session(&self, thread_id: &str, terminal_id: &str) -> Option<Arc<PtySession>> {
@@ -883,7 +1327,12 @@ impl PtyManager {
         max_history_bytes: Option<usize>,
     ) -> Result<PtyAttachHandle, PtyError> {
         let subscriber_id = self.next_sub_id.fetch_add(1, Ordering::SeqCst);
-        let (output_tx, output_rx) = tokio_mpsc::unbounded_channel();
+        let channel_capacity = if is_attached {
+            ATTACHED_OUTPUT_CHANNEL_CAPACITY
+        } else {
+            OBSERVER_OUTPUT_CHANNEL_CAPACITY
+        };
+        let (output_tx, output_rx) = tokio_mpsc::channel(channel_capacity);
         let event_rx = session.event_tx.subscribe();
 
         if is_attached {
@@ -897,15 +1346,24 @@ impl PtyManager {
             }
         }
 
-        let snapshot = {
+        let (snapshot, became_subscribed) = {
             let mut mutable = session.mutable.lock();
+            let had_subscribers = !mutable.attached.is_empty() || !mutable.observers.is_empty();
+            mutable.last_active_at = Instant::now();
             if is_attached {
                 mutable.attached.insert(subscriber_id, output_tx);
             } else {
                 mutable.observers.insert(subscriber_id, output_tx);
             }
-            snapshot_from_session(session, &mutable, max_history_bytes)
+            (
+                snapshot_from_session(session, &mutable, max_history_bytes),
+                !had_subscribers,
+            )
         };
+
+        if became_subscribed {
+            self.poller_notify.notify_one();
+        }
 
         Ok(PtyAttachHandle {
             pty_id: session.id.clone(),
@@ -1020,7 +1478,11 @@ impl PtyManager {
         let pgid = master_group.or_else(|| leader_pid.and_then(|p| i32::try_from(p).ok()));
 
         let proc_record_id = if let Some(pid) = leader_pid {
-            let start_time = lookup_process_start_time(pid);
+            let start_time =
+                match tokio::task::spawn_blocking(move || lookup_process_start_time(pid)).await {
+                    Ok(t) => t,
+                    Err(_) => 0,
+                };
             let pgid_i32 = match pgid {
                 Some(v) => v,
                 None => match i32::try_from(pid) {
@@ -1071,6 +1533,7 @@ impl PtyManager {
 
         let (event_tx, _) = broadcast::channel(128);
         let now_ms = now_epoch_ms();
+        let now_instant = Instant::now();
         let session = Arc::new(PtySession {
             id: pty_id.clone(),
             thread_id: config.thread_id.clone(),
@@ -1101,6 +1564,8 @@ impl PtyManager {
                 error: None,
                 label,
                 updated_at_ms: now_ms,
+                last_active_at: now_instant,
+                last_written_at: None,
                 sequence: 0,
                 scrollback: ScrollbackRingBuffer::new(SCROLLBACK_CAPACITY_BYTES),
                 writer_tx: Some(writer_tx),
@@ -1111,6 +1576,9 @@ impl PtyManager {
             }),
             event_tx,
         });
+
+        self.ensure_shared_poller_started();
+        self.reap_inactive_sessions().await;
 
         {
             if let Ok(mut guard) = self.sessions.write() {
@@ -1123,6 +1591,7 @@ impl PtyManager {
                 );
             }
         }
+        self.poller_notify.notify_one();
 
         let summary = {
             let mutable = session.mutable.lock();
@@ -1190,55 +1659,37 @@ impl PtyManager {
             )));
         }
 
-        let mon_session = Arc::downgrade(session);
-        let mon_metadata_tx = self.metadata_tx.clone();
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(SUBPROCESS_POLL_INTERVAL);
-            loop {
-                interval.tick().await;
-                let Some(sess) = mon_session.upgrade() else {
-                    break;
-                };
-                let (running, changed_event, changed_summary) = {
-                    let mut mutable = sess.mutable.lock();
-                    if mutable.status != "running" {
-                        (false, None, None)
-                    } else {
-                        let subproc = detect_foreground_subprocess(&mutable);
-                        if subproc != mutable.has_running_subprocess {
-                            mutable.has_running_subprocess = subproc;
-                            mutable.sequence = mutable.sequence.saturating_add(1);
-                            mutable.updated_at_ms = now_epoch_ms();
-                            let ev = PtyLifecycleUpdate::Activity {
-                                pty_id: sess.id.clone(),
-                                thread_id: sess.thread_id.clone(),
-                                terminal_id: sess.terminal_id.clone(),
-                                sequence: mutable.sequence,
-                                has_running_subprocess: subproc,
-                                label: mutable.label.clone(),
-                                cols: mutable.cols,
-                                rows: mutable.rows,
-                            };
-                            let sum = summary_from_session(&sess, &mutable);
-                            (true, Some(ev), Some(sum))
-                        } else {
-                            (true, None, None)
-                        }
-                    }
-                };
-                if let Some(ev) = changed_event {
-                    let _ = sess.event_tx.send(ev);
-                }
-                if let Some(sum) = changed_summary {
-                    let _ = mon_metadata_tx.send(PtyMetadataUpdate::Upsert(sum));
-                }
-                if !running {
-                    break;
-                }
-            }
-        });
-
         Ok(())
+    }
+}
+
+/// Shared background poller for the entire `PtyManager`.
+///
+/// Enforces idle TTL / LRU reaping and polls `detect_foreground_subprocess` only for
+/// running sessions that have subscribers or were written to recently. Parks completely
+/// idle when there are no active poll targets.
+async fn run_shared_poller(manager_weak: Weak<PtyManager>, notify: Arc<Notify>) {
+    loop {
+        let Some(manager) = manager_weak.upgrade() else {
+            break;
+        };
+        if manager.shutting_down.load(Ordering::SeqCst) {
+            break;
+        }
+
+        manager.reap_inactive_sessions().await;
+        let (has_active_poll_targets, next_idle_wakeup) = manager.poll_active_sessions();
+
+        // Release strong Arc before sleeping so dropping `PtyManager` can stop this task.
+        drop(manager);
+
+        if has_active_poll_targets {
+            let _ = tokio::time::timeout(SUBPROCESS_POLL_INTERVAL, notify.notified()).await;
+        } else if let Some(delay) = next_idle_wakeup {
+            let _ = tokio::time::timeout(delay, notify.notified()).await;
+        } else {
+            notify.notified().await;
+        }
     }
 }
 
@@ -1268,6 +1719,9 @@ fn pump_pty_output(
     chunk_rx: mpsc::Receiver<Vec<u8>>,
     tokio_handle: &tokio::runtime::Handle,
 ) {
+    let mut attached_senders: Vec<(u64, tokio_mpsc::Sender<Vec<u8>>)> = Vec::new();
+    let mut observer_senders: Vec<(u64, tokio_mpsc::Sender<Vec<u8>>)> = Vec::new();
+
     while let Ok(first) = chunk_rx.recv() {
         let mut batch = first;
         let deadline = Instant::now() + COALESCE_WINDOW;
@@ -1292,17 +1746,68 @@ fn pump_pty_output(
             break;
         }
 
+        // Collect subscriber senders under the lock, release it immediately, then clone and
+        // non-blockingly send outside the lock so slow receivers never contend on `mutable`.
+        attached_senders.clear();
+        observer_senders.clear();
         {
             let mut mutable = session.mutable.lock();
             mutable.scrollback.push(&batch);
             mutable.sequence = mutable.sequence.saturating_add(1);
             mutable.updated_at_ms = now_epoch_ms();
-            mutable
-                .attached
-                .retain(|_, tx| tx.send(batch.clone()).is_ok());
-            mutable
-                .observers
-                .retain(|_, tx| tx.send(batch.clone()).is_ok());
+            attached_senders.extend(mutable.attached.iter().map(|(id, tx)| (*id, tx.clone())));
+            observer_senders.extend(mutable.observers.iter().map(|(id, tx)| (*id, tx.clone())));
+        }
+
+        let dropped_attached = send_output_batch_to_attached_with_timeout(
+            &attached_senders,
+            &batch,
+            ATTACHED_SEND_TIMEOUT,
+            &mut || {
+                let (lock, _) = &*session.credit;
+                match lock.lock() {
+                    Ok(g) => g.closed,
+                    Err(_) => true,
+                }
+            },
+        );
+        let dropped_observers = fanout_output_batch(&observer_senders, &batch);
+        // Drop local sender clones before removing dropped subscribers so their channels close.
+        attached_senders.clear();
+        observer_senders.clear();
+
+        if !dropped_attached.is_empty() || !dropped_observers.is_empty() {
+            let (removed_attached_count, became_unsubscribed) = {
+                let mut mutable = session.mutable.lock();
+                let had_subscribers = !mutable.attached.is_empty() || !mutable.observers.is_empty();
+                let mut removed_attached = 0usize;
+                for id in dropped_attached {
+                    if mutable.attached.remove(&id).is_some() {
+                        removed_attached = removed_attached.saturating_add(1);
+                    }
+                }
+                for id in dropped_observers {
+                    let _ = mutable.observers.remove(&id);
+                }
+                let has_subscribers = !mutable.attached.is_empty() || !mutable.observers.is_empty();
+                let became_unsubscribed = had_subscribers && !has_subscribers;
+                if became_unsubscribed {
+                    mutable.last_active_at = Instant::now();
+                }
+                (removed_attached, became_unsubscribed)
+            };
+            if removed_attached_count > 0 {
+                let (lock, cvar) = &*session.credit;
+                if let Ok(mut tracker) = lock.lock() {
+                    tracker.attached_subscribers = tracker
+                        .attached_subscribers
+                        .saturating_sub(removed_attached_count);
+                    cvar.notify_all();
+                }
+            }
+            if became_unsubscribed {
+                manager.poller_notify.notify_one();
+            }
         }
 
         if eof_after_batch {
@@ -1311,7 +1816,28 @@ fn pump_pty_output(
     }
 
     // Reap exit status if session wasn't already explicitly closed.
-    let (was_closed_explicitly, proc_id_opt, exited_event, exited_summary) = {
+    let child_to_wait = {
+        let mut mutable = session.mutable.lock();
+        let closed = {
+            let (lock, _) = &*session.credit;
+            match lock.lock() {
+                Ok(g) => g.closed,
+                Err(_) => false,
+            }
+        };
+        if closed { None } else { mutable.child.take() }
+    };
+
+    let waited_exit_code = if let Some(mut child) = child_to_wait {
+        match child.wait() {
+            Ok(status) => i32::try_from(status.exit_code()).ok(),
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+
+    let (was_closed_explicitly, has_subscribers, proc_id_opt, exited_event, exited_summary) = {
         let mut mutable = session.mutable.lock();
         let closed = {
             let (lock, _) = &*session.credit;
@@ -1321,17 +1847,18 @@ fn pump_pty_output(
             }
         };
         if closed {
-            (true, None, None, None)
+            (true, false, None, None, None)
         } else {
-            let mut exit_code: Option<i32> = None;
-            if let Some(mut child) = mutable.child.take()
-                && let Ok(status) = child.wait()
-            {
-                exit_code = i32::try_from(status.exit_code()).ok();
+            // Release master FD immediately on shell exit; only release scrollback memory
+            // right away when no subscribers remain so attached clients keep exited history.
+            let _ = mutable.master.take();
+            let has_subscribers = !mutable.attached.is_empty() || !mutable.observers.is_empty();
+            if !has_subscribers {
+                mutable.scrollback.clear();
             }
             mutable.writer_tx = None;
             mutable.status = "exited".to_string();
-            mutable.exit_code = exit_code;
+            mutable.exit_code = waited_exit_code;
             mutable.has_running_subprocess = false;
             mutable.sequence = mutable.sequence.saturating_add(1);
             mutable.updated_at_ms = now_epoch_ms();
@@ -1340,11 +1867,17 @@ fn pump_pty_output(
                 thread_id: session.thread_id.clone(),
                 terminal_id: session.terminal_id.clone(),
                 sequence: mutable.sequence,
-                exit_code,
+                exit_code: waited_exit_code,
                 exit_signal: mutable.exit_signal,
             };
             let sum = summary_from_session(session, &mutable);
-            (false, mutable.proc_record_id.take(), Some(ev), Some(sum))
+            (
+                false,
+                has_subscribers,
+                mutable.proc_record_id.take(),
+                Some(ev),
+                Some(sum),
+            )
         }
     };
 
@@ -1358,9 +1891,359 @@ fn pump_pty_output(
         if let Some(ev) = exited_event {
             let _ = session.event_tx.send(ev);
         }
-        if let Some(sum) = exited_summary {
-            let _ = manager.metadata_tx.send(PtyMetadataUpdate::Upsert(sum));
+        if has_subscribers {
+            if let Some(sum) = exited_summary {
+                let _ = manager.metadata_tx.send(PtyMetadataUpdate::Upsert(sum));
+            }
+        } else {
+            // Remove exited sessions from manager tables once no subscribers remain.
+            let removed = manager.remove_if_exited_and_unsubscribed(session);
+            if !removed && let Some(sum) = exited_summary {
+                let _ = manager.metadata_tx.send(PtyMetadataUpdate::Upsert(sum));
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+
+    #[test]
+    fn select_sessions_to_reap_reaps_exited_unsubscribed_only() {
+        let now = Instant::now();
+        let candidates = vec![
+            SessionReapCandidate {
+                pty_id: "exited-no-subs".to_string(),
+                is_running: false,
+                has_subscribers: false,
+                last_active_at: now,
+            },
+            SessionReapCandidate {
+                pty_id: "exited-with-subs".to_string(),
+                is_running: false,
+                has_subscribers: true,
+                last_active_at: now,
+            },
+            SessionReapCandidate {
+                pty_id: "running-no-subs".to_string(),
+                is_running: true,
+                has_subscribers: false,
+                last_active_at: now,
+            },
+        ];
+
+        let reaped = select_sessions_to_reap(&candidates, now, INACTIVE_SESSION_IDLE_TTL, 32);
+        assert_eq!(reaped, vec!["exited-no-subs".to_string()]);
+    }
+
+    #[test]
+    fn select_sessions_to_reap_enforces_idle_ttl_without_touching_subscribed() {
+        let base = Instant::now();
+        let ttl = Duration::from_secs(60);
+        let now = base + Duration::from_secs(120);
+
+        let candidates = vec![
+            SessionReapCandidate {
+                pty_id: "active-old".to_string(),
+                is_running: true,
+                has_subscribers: true,
+                last_active_at: base,
+            },
+            SessionReapCandidate {
+                pty_id: "idle-expired".to_string(),
+                is_running: true,
+                has_subscribers: false,
+                last_active_at: base + Duration::from_secs(10),
+            },
+            SessionReapCandidate {
+                pty_id: "idle-at-boundary".to_string(),
+                is_running: true,
+                has_subscribers: false,
+                last_active_at: base + Duration::from_secs(60),
+            },
+            SessionReapCandidate {
+                pty_id: "idle-fresh".to_string(),
+                is_running: true,
+                has_subscribers: false,
+                last_active_at: base + Duration::from_secs(90),
+            },
+        ];
+
+        let reaped = select_sessions_to_reap(&candidates, now, ttl, 32);
+        assert_eq!(
+            reaped,
+            vec!["idle-expired".to_string(), "idle-at-boundary".to_string(),]
+        );
+    }
+
+    #[test]
+    fn select_sessions_to_reap_enforces_lru_cap_on_inactive_sessions() {
+        let base = Instant::now();
+        let ttl = Duration::from_secs(1800);
+        let now = base + Duration::from_secs(100);
+
+        let candidates = vec![
+            SessionReapCandidate {
+                pty_id: "sub-oldest".to_string(),
+                is_running: true,
+                has_subscribers: true,
+                last_active_at: base,
+            },
+            SessionReapCandidate {
+                pty_id: "inactive-3".to_string(),
+                is_running: true,
+                has_subscribers: false,
+                last_active_at: base + Duration::from_secs(30),
+            },
+            SessionReapCandidate {
+                pty_id: "inactive-1".to_string(),
+                is_running: true,
+                has_subscribers: false,
+                last_active_at: base + Duration::from_secs(10),
+            },
+            SessionReapCandidate {
+                pty_id: "inactive-4".to_string(),
+                is_running: true,
+                has_subscribers: false,
+                last_active_at: base + Duration::from_secs(40),
+            },
+            SessionReapCandidate {
+                pty_id: "inactive-2".to_string(),
+                is_running: true,
+                has_subscribers: false,
+                last_active_at: base + Duration::from_secs(20),
+            },
+        ];
+
+        let reaped = select_sessions_to_reap(&candidates, now, ttl, 2);
+        assert_eq!(
+            reaped,
+            vec!["inactive-1".to_string(), "inactive-2".to_string()]
+        );
+    }
+
+    #[test]
+    fn should_poll_subprocess_only_checks_subscribed_or_recently_written_running_ptys() {
+        let base = Instant::now();
+        let window = Duration::from_secs(10);
+
+        // Exited sessions are never polled even with subscribers or recent writes.
+        assert!(!should_poll_subprocess(
+            false,
+            true,
+            Some(base),
+            base,
+            window
+        ));
+
+        // Subscribed running sessions are always polled.
+        assert!(should_poll_subprocess(true, true, None, base, window));
+
+        // Unsubscribed running sessions are polled only within the recent-write window.
+        assert!(!should_poll_subprocess(true, false, None, base, window));
+        assert!(should_poll_subprocess(
+            true,
+            false,
+            Some(base),
+            base + Duration::from_secs(9),
+            window
+        ));
+        assert!(!should_poll_subprocess(
+            true,
+            false,
+            Some(base),
+            base + Duration::from_secs(10),
+            window
+        ));
+    }
+
+    #[test]
+    fn attached_send_waits_for_full_channel_and_reports_closed_receivers() {
+        let (attached_tx, mut attached_rx) = tokio_mpsc::channel::<Vec<u8>>(1);
+        let (closed_tx, closed_rx) = tokio_mpsc::channel::<Vec<u8>>(1);
+        drop(closed_rx);
+        let senders = vec![(1, attached_tx), (2, closed_tx)];
+
+        assert_eq!(send_output_batch_to_attached(&senders, b"one"), vec![2]);
+
+        // The channel is now full: the next send must wait for the consumer, not drop it.
+        let drainer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            let first = attached_rx.blocking_recv();
+            let second = attached_rx.blocking_recv();
+            (first, second)
+        });
+        let live: Vec<(u64, tokio_mpsc::Sender<Vec<u8>>)> =
+            senders.into_iter().filter(|(id, _)| *id == 1).collect();
+        assert!(send_output_batch_to_attached(&live, b"two").is_empty());
+        drop(live);
+
+        match drainer.join() {
+            Ok((first, second)) => {
+                assert_eq!(first, Some(b"one".to_vec()));
+                assert_eq!(second, Some(b"two".to_vec()));
+            }
+            Err(_) => panic!("drainer thread panicked"),
+        }
+    }
+
+    #[test]
+    fn fanout_output_batch_drops_full_and_closed_channels_without_blocking() {
+        let (slow_tx, mut slow_rx) = tokio_mpsc::channel::<Vec<u8>>(2);
+        let (fast_tx, mut fast_rx) = tokio_mpsc::channel::<Vec<u8>>(8);
+        let (closed_tx, closed_rx) = tokio_mpsc::channel::<Vec<u8>>(2);
+        drop(closed_rx);
+
+        let senders = vec![(1, slow_tx), (2, fast_tx), (3, closed_tx)];
+
+        // Batch 1: slow (1/2) and fast (1/8) succeed; closed (3) is reported dropped.
+        let dropped_1 = fanout_output_batch(&senders, b"chunk-1");
+        assert_eq!(dropped_1, vec![3]);
+
+        // Batch 2: slow (2/2) fills to capacity; fast (2/8) succeeds.
+        let active_senders: Vec<(u64, tokio_mpsc::Sender<Vec<u8>>)> =
+            senders.into_iter().filter(|(id, _)| *id != 3).collect();
+        let dropped_2 = fanout_output_batch(&active_senders, b"chunk-2");
+        assert!(dropped_2.is_empty());
+
+        // Batch 3: slow is full and gets dropped without blocking; fast still receives chunk-3.
+        let dropped_3 = fanout_output_batch(&active_senders, b"chunk-3");
+        assert_eq!(dropped_3, vec![1]);
+
+        // Drop all senders for the slow observer, simulating removal from `SessionMutable`.
+        let remaining_senders: Vec<(u64, tokio_mpsc::Sender<Vec<u8>>)> = active_senders
+            .into_iter()
+            .filter(|(id, _)| *id != 1)
+            .collect();
+        let dropped_4 = fanout_output_batch(&remaining_senders, b"chunk-4");
+        assert!(dropped_4.is_empty());
+        drop(remaining_senders);
+
+        // Slow observer drains its 2 buffered batches and then sees channel close (`Disconnected`).
+        assert_eq!(slow_rx.try_recv().ok(), Some(b"chunk-1".to_vec()));
+        assert_eq!(slow_rx.try_recv().ok(), Some(b"chunk-2".to_vec()));
+        assert!(matches!(
+            slow_rx.try_recv(),
+            Err(tokio_mpsc::error::TryRecvError::Disconnected)
+        ));
+
+        // Fast subscriber received all 4 batches intact.
+        assert_eq!(fast_rx.try_recv().ok(), Some(b"chunk-1".to_vec()));
+        assert_eq!(fast_rx.try_recv().ok(), Some(b"chunk-2".to_vec()));
+        assert_eq!(fast_rx.try_recv().ok(), Some(b"chunk-3".to_vec()));
+        assert_eq!(fast_rx.try_recv().ok(), Some(b"chunk-4".to_vec()));
+    }
+
+    #[test]
+    fn stalled_attached_subscriber_does_not_block_healthy_peer_and_drops_on_timeout() {
+        let (stalled_tx, _stalled_rx) = tokio_mpsc::channel::<Vec<u8>>(1);
+        assert!(stalled_tx.try_send(b"full".to_vec()).is_ok());
+
+        let (healthy_tx, mut healthy_rx) = tokio_mpsc::channel::<Vec<u8>>(4);
+        let senders = vec![(1, stalled_tx), (2, healthy_tx)];
+
+        let started = Instant::now();
+        let dropped = send_output_batch_to_attached_with_timeout(
+            &senders,
+            b"batch",
+            Duration::from_millis(30),
+            &mut || false,
+        );
+        let elapsed = started.elapsed();
+
+        assert_eq!(dropped, vec![1]);
+        assert_eq!(healthy_rx.try_recv().ok(), Some(b"batch".to_vec()));
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "timed out send took unexpectedly long: {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn exited_session_retains_scrollback_while_subscribed_and_clears_when_unsubscribed() {
+        let dir = match tempfile::tempdir() {
+            Ok(dir) => dir,
+            Err(err) => panic!("failed to create tempdir: {err}"),
+        };
+        let db = match kingscode_core::CoreDb::open(dir.path()).await {
+            Ok(db) => db,
+            Err(err) => panic!("failed to open CoreDb: {err}"),
+        };
+        let store = CoreStore::new(db);
+        let env = EnvResolver::new(dir.path().to_path_buf(), Vec::new());
+        let manager = PtyManager::with_initial_credit(store, env, 64 * 1024);
+
+        let (event_tx, _) = broadcast::channel(8);
+        let (sub_tx, _sub_rx) = tokio_mpsc::channel::<Vec<u8>>(4);
+        let mut attached = HashMap::new();
+        attached.insert(1, sub_tx);
+        let mut scrollback = ScrollbackRingBuffer::new(SCROLLBACK_CAPACITY_BYTES);
+        scrollback.push(b"retained output\n");
+
+        let session = Arc::new(PtySession {
+            id: "pty-exited-1".to_string(),
+            thread_id: "thread-1".to_string(),
+            terminal_id: "term-1".to_string(),
+            cwd: dir.path().to_string_lossy().into_owned(),
+            worktree_path: None,
+            initial_credit_bytes: 64 * 1024,
+            credit: Arc::new((
+                Mutex::new(CreditTracker {
+                    attached_subscribers: 1,
+                    available_credit: 64 * 1024,
+                    closed: false,
+                }),
+                Condvar::new(),
+            )),
+            mutable: ParkingMutex::new(SessionMutable {
+                master: None,
+                child: None,
+                leader_pid: None,
+                pgid: None,
+                proc_record_id: None,
+                cols: 80,
+                rows: 24,
+                status: "exited".to_string(),
+                exit_code: Some(0),
+                exit_signal: None,
+                has_running_subprocess: false,
+                error: None,
+                label: "zsh".to_string(),
+                updated_at_ms: now_epoch_ms(),
+                last_active_at: Instant::now(),
+                last_written_at: None,
+                sequence: 1,
+                scrollback,
+                writer_tx: None,
+                attached,
+                observers: HashMap::new(),
+                #[cfg(windows)]
+                job: None,
+            }),
+            event_tx,
+        });
+
+        if let Ok(mut guard) = manager.sessions.write() {
+            guard.insert(session.id.clone(), Arc::clone(&session));
+        }
+        if let Ok(mut guard) = manager.by_key.write() {
+            guard.insert(
+                (session.thread_id.clone(), session.terminal_id.clone()),
+                session.id.clone(),
+            );
+        }
+
+        assert!(!manager.remove_if_exited_and_unsubscribed(&session));
+        assert_eq!(
+            session.mutable.lock().scrollback.snapshot_bytes(),
+            b"retained output\n"
+        );
+
+        manager.detach(&session.id, 1, true);
+
+        assert!(manager.get_session(&session.id).is_err());
+        assert!(session.mutable.lock().scrollback.snapshot_bytes().is_empty());
     }
 }
 

@@ -180,10 +180,7 @@ it.each([
       "`port:42-64`",
       "\n```text\n/tmp/notes.ts:42-64\n```",
     ].join(" "),
-    expected: [
-      "notes.ts relative web reverse notes.ts · L64 port:42-64",
-      "/tmp/notes.ts:42-64\n",
-    ],
+    expected: ["notes.ts relative web reverse notes.ts · L64 port:42-64", "/tmp/notes.ts:42-64\n"],
   },
   {
     source: "plan",

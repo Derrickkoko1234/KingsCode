@@ -252,6 +252,7 @@ function sampleEnvHealth(): EnvHealth {
       },
     ],
     anthropicApiKeySet: true,
+    anthropicBaseUrl: null,
     warnings: ["ANTHROPIC_API_KEY is set"],
     claudeSettingsSources: [],
   };

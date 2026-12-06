@@ -36,6 +36,7 @@ import { useAtomCommand } from "../../state/use-atom-command";
 import { Button } from "../ui/button";
 import { ServerUpdateAction, serverUpdateStageLabel } from "../ServerUpdateAction";
 import { useAutoBalanceUpdateBanner } from "./useAutoBalanceUpdateBanner";
+import { anthropicBaseUrlLocation } from "../settings/anthropicBaseUrl";
 import { ComposerServerUpdateIcon } from "./ComposerServerUpdateStatus";
 import {
   dismissServerUpdateFailure,
@@ -200,6 +201,7 @@ export function useSystemComposerBanners(input: SystemComposerBannersInput) {
     getNullEnvHealth,
   );
   const [dismissedAnthropicKeyWarning, setDismissedAnthropicKeyWarning] = useState(false);
+  const [dismissedAnthropicBaseUrlWarning, setDismissedAnthropicBaseUrlWarning] = useState(false);
   const routeTarget = resolveThreadRouteTarget(useParams({ strict: false }));
   const draftTarget =
     routeTarget?.kind === "server"
@@ -370,6 +372,30 @@ export function useSystemComposerBanners(input: SystemComposerBannersInput) {
         description: gt("Claude Code will use API billing instead of your subscription."),
         dismissLabel: gt("Dismiss billing warning"),
         onDismiss: () => setDismissedAnthropicKeyWarning(true),
+      });
+    }
+    const anthropicBaseUrl = kingsCodeEnvHealth?.anthropicBaseUrl ?? null;
+    if (
+      kingsCodeDaemonActive &&
+      anthropicBaseUrl &&
+      !dismissedAnthropicBaseUrlWarning &&
+      isClaudeActiveInComposer
+    ) {
+      const location = anthropicBaseUrlLocation(anthropicBaseUrl.source, gt);
+      items.push({
+        id: "kingscode-anthropic-base-url-warning",
+        variant: "warning",
+        group: "attention",
+        icon: <AlertTriangleIcon />,
+        title: anthropicBaseUrl.host
+          ? gt("Claude Code is sending requests to {host}", { host: anthropicBaseUrl.host })
+          : gt("ANTHROPIC_BASE_URL is not a valid URL"),
+        description: gt(
+          "ANTHROPIC_BASE_URL is set in {location}, so Claude Code does not talk to Anthropic directly. If you don't use a proxy or gateway, remove it.",
+          { location },
+        ),
+        dismissLabel: gt("Dismiss ANTHROPIC_BASE_URL warning"),
+        onDismiss: () => setDismissedAnthropicBaseUrlWarning(true),
       });
     }
     return items;

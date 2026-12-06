@@ -1562,3 +1562,93 @@ async fn a_native_provider_session_delegates_through_kingscode_tools() {
 
     h.handle.shutdown().await;
 }
+
+/// Reads the bridge's next output line as JSON.
+async fn next_reply<R: tokio::io::AsyncBufRead + Unpin>(lines: &mut tokio::io::Lines<R>) -> Value {
+    let line = match tokio::time::timeout(Duration::from_secs(10), lines.next_line()).await {
+        Ok(Ok(Some(line))) => line,
+        Ok(Ok(None)) => panic!("the bridge closed its output"),
+        Ok(Err(err)) => panic!("read bridge output: {err}"),
+        Err(_) => panic!("timed out waiting for the bridge"),
+    };
+    ok_or_panic(serde_json::from_str(&line), "bridge reply json")
+}
+
+#[tokio::test]
+async fn stdio_bridge_relays_messages_to_the_server_over_loopback() {
+    use kingscode_daemon::mcp_stdio_bridge::{StdioBridgeConfig, serve};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let h = Harness::start().await;
+    let project = h.add_project("p").await;
+    let thread = h.add_thread(&project, None).await;
+    let token = h.token_for(&thread.id).await;
+    let config = StdioBridgeConfig {
+        url: format!("http://{}/mcp", h.state().expected_host),
+        token: token.clone(),
+    };
+
+    let (mut agent_out, bridge_in) = tokio::io::duplex(64 * 1024);
+    let (bridge_out, agent_in) = tokio::io::duplex(64 * 1024);
+    let bridge = tokio::spawn(serve(config, BufReader::new(bridge_in), bridge_out));
+    let mut replies = BufReader::new(agent_in).lines();
+    let mut send = async |message: Value| {
+        let line = format!("{message}\n");
+        ok_or_panic(
+            agent_out.write_all(line.as_bytes()).await,
+            "write to bridge",
+        );
+    };
+
+    send(json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": { "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "t", "version": "1" } },
+    }))
+    .await;
+    let init = next_reply(&mut replies).await;
+    assert_eq!(init.pointer("/id"), Some(&json!(1)));
+    assert_eq!(
+        init.pointer("/result/serverInfo/name")
+            .and_then(Value::as_str),
+        Some("kingscode")
+    );
+
+    // A notification gets no line back, so the next reply is the tool list.
+    send(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })).await;
+    send(json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" })).await;
+    let list = next_reply(&mut replies).await;
+    assert_eq!(list.pointer("/id"), Some(&json!(2)));
+    assert!(
+        tool_names(&list).contains(&"send_to_user".to_string()),
+        "{list}"
+    );
+
+    // The server's own JSON-RPC errors pass through untouched (Antigravity probes with
+    // `server/discover` before `initialize`).
+    send(json!({ "jsonrpc": "2.0", "id": 3, "method": "server/discover" })).await;
+    let unknown = next_reply(&mut replies).await;
+    assert_eq!(unknown.pointer("/id"), Some(&json!(3)));
+    assert_eq!(unknown.pointer("/error/code"), Some(&json!(-32601)));
+
+    // Once the session ends, requests still get an answer rather than hanging.
+    h.state().mcp.provider().revoke(&token);
+    send(json!({ "jsonrpc": "2.0", "id": "p", "method": "ping" })).await;
+    let ended = next_reply(&mut replies).await;
+    assert_eq!(ended.pointer("/id"), Some(&json!("p")));
+    assert_eq!(
+        ended.pointer("/error/message").and_then(Value::as_str),
+        Some("this KingsCode session has ended")
+    );
+
+    // Closing stdin ends the bridge.
+    drop(send);
+    drop(agent_out);
+    let ended = ok_or_panic(
+        ok_or_panic(
+            tokio::time::timeout(Duration::from_secs(5), bridge).await,
+            "bridge exit",
+        ),
+        "bridge task",
+    );
+    assert_eq!(ended, Ok(()));
+}

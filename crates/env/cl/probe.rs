@@ -550,16 +550,16 @@ mod tests {
     #[cfg(unix)]
     use std::time::Duration;
 
+    use kingscode_protocol::ClaudeSettingsSource;
     #[cfg(unix)]
     use kingscode_protocol::{AcpAgentConfig, ProviderKind};
-    use kingscode_protocol::ClaudeSettingsSource;
 
-    #[cfg(unix)]
-    use super::{probe_environment, probe_environment_with_timeout, probe_tool_with_timeout};
     use super::{
         MIN_CLAUDE_VERSION, inspect_claude_settings_sources, meets_claude_minimum,
         meets_git_minimum, parse_git_version,
     };
+    #[cfg(unix)]
+    use super::{probe_environment, probe_environment_with_timeout, probe_tool_with_timeout};
 
     #[test]
     fn parses_and_validates_git_versions() {

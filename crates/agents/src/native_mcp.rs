@@ -430,7 +430,7 @@ fn call_output(result: &Value) -> ToolCallOutput {
 }
 
 /// Whether `url` is plain HTTP to this machine.
-fn is_loopback_http(url: &str) -> bool {
+pub(crate) fn is_loopback_http(url: &str) -> bool {
     let Ok(url) = reqwest::Url::parse(url) else {
         return false;
     };

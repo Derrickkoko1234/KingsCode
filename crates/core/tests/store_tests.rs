@@ -558,6 +558,24 @@ async fn update_thread_model_selection_updates_model_and_clears_session_on_agent
     assert_eq!(switched_agent.model.as_deref(), Some("sonnet"));
     assert_eq!(switched_agent.provider_agent_id, "claude-agent-acp");
     assert_eq!(switched_agent.provider_session_id, None);
+    assert_eq!(switched_agent.provider, ProviderKind::Acp);
+
+    // The provider follows the agent both onto Claude Code and off it.
+    let to_claude = ok_or_panic(
+        store
+            .update_thread_model_selection(&thread.id, Some("opus"), Some("claude-code"))
+            .await,
+        "switch to claude code",
+    );
+    assert_eq!(to_claude.provider, ProviderKind::ClaudeCode);
+    let off_claude = ok_or_panic(
+        store
+            .update_thread_model_selection(&thread.id, None, Some("opencode"))
+            .await,
+        "switch off claude code",
+    );
+    assert_eq!(off_claude.provider, ProviderKind::Acp);
+    assert_eq!(off_claude.provider_agent_id, "opencode");
 
     db.close().await;
 }

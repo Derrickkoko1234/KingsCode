@@ -166,7 +166,12 @@ export function MarkdownCodeBlock({
       ),
   });
   const defaultWrapped = useClientSettings((settings) => settings.wordWrap);
-  const [wrapOverride, setWrapOverride] = useState<boolean | null>(null);
+  // Scope manual wrap overrides by code content so recycled timeline rows don't leak state.
+  const [wrapState, setWrapState] = useState<{
+    readonly scope: string;
+    readonly value: boolean;
+  } | null>(null);
+  const wrapOverride = wrapState?.scope === code ? wrapState.value : null;
   const wrapped = wrapOverride ?? defaultWrapped;
   const wrapLabel = wrapped ? gt("Disable line wrap") : gt("Wrap lines");
   const copyLabel = copied ? gt("Copied") : gt("Copy code");
@@ -235,7 +240,7 @@ export function MarkdownCodeBlock({
                   variant={wrapped ? "secondary" : "ghost-muted"}
                   size="icon-xs"
                   aria-pressed={wrapped}
-                  onClick={() => setWrapOverride(!wrapped)}
+                  onClick={() => setWrapState({ scope: code, value: !wrapped })}
                   aria-label={wrapLabel}
                 />
               }
@@ -282,10 +287,24 @@ export function SuspenseShikiCodeBlock({
   themeName,
   isStreaming,
 }: SuspenseShikiCodeBlockProps) {
-  const [hasStreamed, setHasStreamed] = useState(isStreaming);
-  if (isStreaming && !hasStreamed) setHasStreamed(true);
   const language = extractFenceLanguage(className);
   const cacheKey = createHighlightCacheKey(code, language, themeName);
+  // Scope streaming-line preservation so recycling from a streaming block to a finished
+  // block still hits the HTML cache, while finishing the same streamed block keeps selection.
+  const [streamedState, setStreamedState] = useState(() => ({
+    scopeKey: cacheKey,
+    hasStreamed: isStreaming,
+  }));
+  let hasStreamed = streamedState.hasStreamed;
+  if (isStreaming) {
+    if (streamedState.scopeKey !== cacheKey || !streamedState.hasStreamed) {
+      setStreamedState({ scopeKey: cacheKey, hasStreamed: true });
+    }
+    hasStreamed = true;
+  } else if (streamedState.scopeKey !== cacheKey) {
+    setStreamedState({ scopeKey: cacheKey, hasStreamed: false });
+    hasStreamed = false;
+  }
   // Once lines are mounted individually, keep that renderer when streaming
   // finishes so switching to cached HTML cannot clear an existing selection.
   const cachedHighlightedHtml =

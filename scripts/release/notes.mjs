@@ -87,7 +87,9 @@ function readCommitAuthors() {
       commitAuthors,
     };
   } catch (error) {
-    console.log(`::warning::Could not list contributors: ${error instanceof Error ? error.message : error}`);
+    console.log(
+      `::warning::Could not list contributors: ${error instanceof Error ? error.message : error}`,
+    );
     return { contributors: [], commitAuthors: new Map() };
   }
 }
@@ -98,11 +100,19 @@ function readGeneratedNotes() {
   if (previousTag) fields.push("-f", `previous_tag_name=${previousTag}`);
   try {
     const response = JSON.parse(
-      run("gh", ["api", "--method", "POST", `repos/${args.repo}/releases/generate-notes`, ...fields]),
+      run("gh", [
+        "api",
+        "--method",
+        "POST",
+        `repos/${args.repo}/releases/generate-notes`,
+        ...fields,
+      ]),
     );
     return typeof response.body === "string" ? response.body.trim() : "";
   } catch (error) {
-    console.log(`::warning::Could not generate GitHub notes: ${error instanceof Error ? error.message : error}`);
+    console.log(
+      `::warning::Could not generate GitHub notes: ${error instanceof Error ? error.message : error}`,
+    );
     return "";
   }
 }
@@ -115,7 +125,9 @@ async function writeHighlightsWithDeepSeek(commits) {
   const changes = commits
     .map((commit) => {
       const body = commit.body.length > 600 ? `${commit.body.slice(0, 600)}…` : commit.body;
-      return body ? `- ${commit.subject}\n  ${body.replaceAll("\n", "\n  ")}` : `- ${commit.subject}`;
+      return body
+        ? `- ${commit.subject}\n  ${body.replaceAll("\n", "\n  ")}`
+        : `- ${commit.subject}`;
     })
     .join("\n");
   try {
@@ -155,9 +167,13 @@ async function writeHighlightsWithDeepSeek(commits) {
     });
     if (!response.ok) {
       if (response.status === 401 || response.status === 403) {
-        console.log("::warning::DEEPSEEK_API_KEY was rejected; using commit subjects as highlights.");
+        console.log(
+          "::warning::DEEPSEEK_API_KEY was rejected; using commit subjects as highlights.",
+        );
       } else {
-        console.log(`::warning::DeepSeek API error ${response.status}; using commit subjects as highlights.`);
+        console.log(
+          `::warning::DeepSeek API error ${response.status}; using commit subjects as highlights.`,
+        );
       }
       return null;
     }
@@ -171,12 +187,16 @@ async function writeHighlightsWithDeepSeek(commits) {
     }
     const highlights = parseAiHighlightsResponse(choice?.message?.content, maxForRelease);
     if (highlights === null) {
-      console.log("::warning::DeepSeek returned no valid highlights; using commit subjects as highlights.");
+      console.log(
+        "::warning::DeepSeek returned no valid highlights; using commit subjects as highlights.",
+      );
       return null;
     }
     return highlights;
   } catch (error) {
-    console.log(`::warning::Could not reach DeepSeek (${error instanceof Error ? error.message : error}).`);
+    console.log(
+      `::warning::Could not reach DeepSeek (${error instanceof Error ? error.message : error}).`,
+    );
     return null;
   }
 }
@@ -197,7 +217,9 @@ function readHighlightsFile() {
     .map((line) => {
       const bullet = line.slice(2).trim();
       const titled = /^\*\*(.+?)\.?\*\*\s*(.*)$/.exec(bullet);
-      return titled ? { title: titled[1], description: titled[2] } : { title: "", description: bullet };
+      return titled
+        ? { title: titled[1], description: titled[2] }
+        : { title: "", description: bullet };
     })
     .slice(0, MAX_HIGHLIGHTS);
   if (highlights.length === 0) return null;
@@ -217,7 +239,9 @@ const commits = readCommits();
 const { contributors, commitAuthors } = readCommitAuthors();
 const generatedNotes = readGeneratedNotes();
 const highlights =
-  readHighlightsFile() ?? (await writeHighlightsWithDeepSeek(commits)) ?? highlightsFromCommits(commits);
+  readHighlightsFile() ??
+  (await writeHighlightsWithDeepSeek(commits)) ??
+  highlightsFromCommits(commits);
 const fullChangelog = buildFullChangelog({
   repo: args.repo,
   tag: args.tag,

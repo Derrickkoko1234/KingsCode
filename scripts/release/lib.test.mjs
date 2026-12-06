@@ -136,7 +136,10 @@ describe("buildUpdaterManifest", () => {
           version: "0.2.0",
           notes: "",
           pubDate: "",
-          fragments: [{ platforms: { "darwin-aarch64": entry } }, { platforms: { "darwin-aarch64": entry } }],
+          fragments: [
+            { platforms: { "darwin-aarch64": entry } },
+            { platforms: { "darwin-aarch64": entry } },
+          ],
         }),
       /produced twice/,
     );
@@ -145,7 +148,10 @@ describe("buildUpdaterManifest", () => {
 
 describe("asset names and checksums", () => {
   it("names assets by version and target", () => {
-    assert.equal(assetFileName("0.2.0-beta.1", "macos-arm64", ".dmg"), "KingsCode-0.2.0-beta.1-macos-arm64.dmg");
+    assert.equal(
+      assetFileName("0.2.0-beta.1", "macos-arm64", ".dmg"),
+      "KingsCode-0.2.0-beta.1-macos-arm64.dmg",
+    );
   });
 
   it("formats sorted sha256sum lines", () => {
@@ -181,7 +187,13 @@ describe("parseAiHighlightsResponse", () => {
   });
 
   it("returns null for malformed JSON or missing/non-array highlights", () => {
-    for (const raw of ["{bad json", "[]", "{}", JSON.stringify({ highlights: "nope" }), JSON.stringify({ items: [] })]) {
+    for (const raw of [
+      "{bad json",
+      "[]",
+      "{}",
+      JSON.stringify({ highlights: "nope" }),
+      JSON.stringify({ items: [] }),
+    ]) {
       assert.equal(parseAiHighlightsResponse(raw), null);
     }
   });
@@ -208,7 +220,8 @@ describe("parseAiHighlightsResponse", () => {
 
 describe("buildFullChangelog", () => {
   it("preserves GitHub's generated PR list unchanged when it already has bullets", () => {
-    const generated = "## What's Changed\n* fix: thing by @alice in https://github.com/o/r/pull/1\n";
+    const generated =
+      "## What's Changed\n* fix: thing by @alice in https://github.com/o/r/pull/1\n";
     assert.equal(
       buildFullChangelog({
         repo: "o/r",
@@ -258,7 +271,10 @@ describe("buildFullChangelog", () => {
       generatedNotes: "",
       commits: [{ hash: "1111", subject: "fix: patch" }],
     });
-    assert.match(result, /\*\*Full Changelog\*\*: https:\/\/github\.com\/o\/r\/compare\/v0\.1\.0\.\.\.v0\.2\.0$/);
+    assert.match(
+      result,
+      /\*\*Full Changelog\*\*: https:\/\/github\.com\/o\/r\/compare\/v0\.1\.0\.\.\.v0\.2\.0$/,
+    );
   });
 });
 

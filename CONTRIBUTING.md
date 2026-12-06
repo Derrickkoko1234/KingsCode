@@ -28,11 +28,11 @@ pnpm tauri:dev
 
 Run these before opening a PR; CI runs the same things.
 
-| Command | What it does |
-| --- | --- |
-| `pnpm check` | Protocol drift check, web build, Clippy (`-D warnings`), Rust tests |
-| `pnpm --filter @kingscode/web exec vp test run --project unit` | Web unit tests |
-| `pnpm test:e2e` | Playwright Chromium smoke test against `kingscode-daemon-test` + `fake-acp-agent` (first run: `pnpm --filter @kingscode/web exec playwright install chromium`) |
+| Command                                                        | What it does                                                                                                                                                   |
+| -------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `pnpm check`                                                   | Protocol drift check, web build, Clippy (`-D warnings`), Rust tests                                                                                            |
+| `pnpm --filter @kingscode/web exec vp test run --project unit` | Web unit tests                                                                                                                                                 |
+| `pnpm test:e2e`                                                | Playwright Chromium smoke test against `kingscode-daemon-test` + `fake-acp-agent` (first run: `pnpm --filter @kingscode/web exec playwright install chromium`) |
 
 If you change types in `crates/protocol`, run `pnpm protocol:generate` and commit the regenerated TypeScript.
 

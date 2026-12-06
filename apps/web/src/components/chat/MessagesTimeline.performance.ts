@@ -230,3 +230,56 @@ export function areSelectedTimelineRowIdsEqual(
   const leftSet = new Set(left);
   return right.every((id) => leftSet.has(id)) && new Set(right).size === leftSet.size;
 }
+
+export interface TimelineMinimapIndexRange {
+  readonly start: number;
+  readonly end: number;
+}
+
+/**
+ * Resolves the contiguous `[start, end]` range of minimap items whose turn spans
+ * intersect `[visibleStart, visibleEnd]`, in O(log N) over sorted `rowIndices`.
+ *
+ * Returns `null` when no turn intersects the visible range.
+ */
+export function resolveVisibleMinimapItemRange(
+  rowIndices: ReadonlyArray<number>,
+  visibleStart: number | null | undefined,
+  visibleEnd: number | null | undefined,
+): TimelineMinimapIndexRange | null {
+  const count = rowIndices.length;
+  if (count === 0 || visibleStart == null || visibleEnd == null) {
+    return null;
+  }
+
+  // Last turn starting at or before `visibleEnd` (upper bound - 1).
+  let low = 0;
+  let high = count - 1;
+  let end = -1;
+  while (low <= high) {
+    const mid = (low + high) >>> 1;
+    if (rowIndices[mid]! <= visibleEnd) {
+      end = mid;
+      low = mid + 1;
+    } else {
+      high = mid - 1;
+    }
+  }
+  if (end < 0) return null;
+
+  // First turn whose span reaches past `visibleStart`: the last turn starting at
+  // or before `visibleStart`, or index 0 if the first turn starts after `visibleStart`.
+  low = 0;
+  high = end;
+  let start = 0;
+  while (low <= high) {
+    const mid = (low + high) >>> 1;
+    if (rowIndices[mid]! <= visibleStart) {
+      start = mid;
+      low = mid + 1;
+    } else {
+      high = mid - 1;
+    }
+  }
+  return start <= end ? { start, end } : null;
+}

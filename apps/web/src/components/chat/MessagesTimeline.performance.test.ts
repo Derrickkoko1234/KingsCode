@@ -1,9 +1,14 @@
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import {
+  isTimelineMinimapTurnVisible,
+  resolveTimelineMinimapCurrentIndex,
+} from "./MessagesTimeline.logic";
+import {
   areSelectedTimelineRowIdsEqual,
   computeSelectedTimelineRowIds,
   resolveTimelineItemType,
+  resolveVisibleMinimapItemRange,
   TIMELINE_LONG_MESSAGE_CHAR_THRESHOLD,
   TIMELINE_MEDIUM_MESSAGE_CHAR_THRESHOLD,
   type TimelineSelectionElementLike,
@@ -343,5 +348,75 @@ describe("areSelectedTimelineRowIdsEqual", () => {
     expect(areSelectedTimelineRowIdsEqual(["row-1", "row-2"], ["row-2", "row-1"])).toBe(true);
     expect(areSelectedTimelineRowIdsEqual(["row-1"], ["row-1", "row-2"])).toBe(false);
     expect(areSelectedTimelineRowIdsEqual(["row-1", "row-2"], ["row-1", "row-3"])).toBe(false);
+  });
+});
+
+describe("resolveVisibleMinimapItemRange", () => {
+  it("returns null without turns or a visible range", () => {
+    expect(resolveVisibleMinimapItemRange([], 0, 10)).toBeNull();
+    expect(resolveVisibleMinimapItemRange([0, 5], null, 10)).toBeNull();
+    expect(resolveVisibleMinimapItemRange([0, 5], 0, undefined)).toBeNull();
+  });
+
+  it("returns null when every turn starts after the visible range", () => {
+    expect(resolveVisibleMinimapItemRange([20, 30], 0, 10)).toBeNull();
+  });
+
+  it("includes the turn being read when its user row is above the viewport", () => {
+    expect(resolveVisibleMinimapItemRange([0, 10, 20], 12, 15)).toEqual({ start: 1, end: 1 });
+    expect(resolveVisibleMinimapItemRange([0, 10, 20], 500, 510)).toEqual({ start: 2, end: 2 });
+  });
+
+  it("spans every turn intersecting the visible range", () => {
+    expect(resolveVisibleMinimapItemRange([0, 10, 20, 30], 5, 20)).toEqual({ start: 0, end: 2 });
+    expect(resolveVisibleMinimapItemRange([3, 10], 0, 4)).toEqual({ start: 0, end: 0 });
+  });
+
+  it("matches the per-turn visibility predicate", () => {
+    const rowIndices = [2, 3, 7, 12, 13, 14, 30];
+    for (let visibleStart = 0; visibleStart <= 35; visibleStart += 1) {
+      for (let visibleEnd = visibleStart; visibleEnd <= 35; visibleEnd += 1) {
+        const expected = rowIndices.flatMap((rowIndex, index) =>
+          isTimelineMinimapTurnVisible(rowIndex, rowIndices[index + 1], visibleStart, visibleEnd)
+            ? [index]
+            : [],
+        );
+        const range = resolveVisibleMinimapItemRange(rowIndices, visibleStart, visibleEnd);
+        const actual =
+          range === null
+            ? []
+            : Array.from({ length: range.end - range.start + 1 }, (_, i) => range.start + i);
+        expect(actual).toEqual(expected);
+      }
+    }
+  });
+});
+
+describe("resolveTimelineMinimapCurrentIndex (binary search)", () => {
+  function linearCurrentIndex(
+    rowIndices: ReadonlyArray<number>,
+    visibleStart: number,
+    visibleEnd: number,
+  ): number | null {
+    let precedingIndex: number | null = null;
+    for (const [index, rowIndex] of rowIndices.entries()) {
+      if (rowIndex >= visibleStart) {
+        return rowIndex <= visibleEnd ? index : precedingIndex;
+      }
+      precedingIndex = index;
+    }
+    return precedingIndex;
+  }
+
+  it("matches the linear scan for every visible range", () => {
+    for (const rowIndices of [[], [0], [5], [2, 3, 7, 12, 13, 14, 30]]) {
+      for (let visibleStart = 0; visibleStart <= 35; visibleStart += 1) {
+        for (let visibleEnd = visibleStart; visibleEnd <= 35; visibleEnd += 1) {
+          expect(resolveTimelineMinimapCurrentIndex({ visibleStart, visibleEnd, rowIndices })).toBe(
+            linearCurrentIndex(rowIndices, visibleStart, visibleEnd),
+          );
+        }
+      }
+    }
   });
 });

@@ -25,9 +25,11 @@ export function MarkdownMermaidCodeBlock({
   children: ReactNode;
 }) {
   const gt = useGT();
-  const [showCode, setShowCode] = useState(false);
+  // Scope code-toggle state by diagram source so recycled timeline rows don't leak it.
+  const [showCodeSource, setShowCodeSource] = useState<string | null>(null);
+  const showCode = showCodeSource === code;
   const searching = use(MarkdownFindContext);
-  const revealSource = () => setShowCode(true);
+  const revealSource = () => setShowCodeSource(code);
   const sourceRevealRef = findRevealRef(revealSource);
   const showDiagram = !showCode && !isStreaming && code.trim().length > 0;
   const toggleLabel = showCode ? gt("Show diagram") : gt("Show code");
@@ -48,7 +50,7 @@ export function MarkdownMermaidCodeBlock({
                 type="button"
                 variant="ghost-muted"
                 size="icon-xs"
-                onClick={() => setShowCode((value) => !value)}
+                onClick={() => setShowCodeSource((current) => (current === code ? null : code))}
                 aria-label={toggleLabel}
               />
             }

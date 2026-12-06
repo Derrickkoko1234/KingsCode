@@ -282,7 +282,14 @@ function formatHighlight({ title, description }) {
  *   commitAuthors?: Map<string, string>,
  * }} input
  */
-export function buildFullChangelog({ repo, tag, previousTag, generatedNotes, commits, commitAuthors }) {
+export function buildFullChangelog({
+  repo,
+  tag,
+  previousTag,
+  generatedNotes,
+  commits,
+  commitAuthors,
+}) {
   const trimmed = generatedNotes.trim();
   if (/^[-*]\s+/m.test(trimmed)) return trimmed;
   if (commits.length === 0) return trimmed;
@@ -313,7 +320,13 @@ export function buildFullChangelog({ repo, tag, previousTag, generatedNotes, com
  * }} input
  * @returns {{ body: string, highlightsText: string }}
  */
-export function formatReleaseNotes({ tag, commitsCount, contributorsCount, highlights, fullChangelog }) {
+export function formatReleaseNotes({
+  tag,
+  commitsCount,
+  contributorsCount,
+  highlights,
+  fullChangelog,
+}) {
   const plural = (count, word) => `${count} ${word}${count === 1 ? "" : "s"}`;
   const highlightLines = highlights.map(formatHighlight);
   const remaining = Math.max(0, commitsCount - highlightLines.length);
@@ -329,7 +342,9 @@ export function formatReleaseNotes({ tag, commitsCount, contributorsCount, highl
     sections.push(`### Plus ${plural(remaining, "more change")}.`);
   }
   if (fullChangelog.trim() !== "") {
-    sections.push(`<details>\n<summary>Full changelog</summary>\n\n${fullChangelog.trim()}\n\n</details>`);
+    sections.push(
+      `<details>\n<summary>Full changelog</summary>\n\n${fullChangelog.trim()}\n\n</details>`,
+    );
   }
 
   return {

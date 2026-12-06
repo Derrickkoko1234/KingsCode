@@ -4,6 +4,7 @@ import {
   EditorId,
   EnvironmentId,
   MessageId,
+  NodeId,
   ORCHESTRATION_V2_WS_METHODS,
   OrchestrationV2Checkpoint,
   OrchestrationV2CheckpointScope,
@@ -8141,6 +8142,275 @@ describe("thread history paging", () => {
     const latest = snapshots.at(-1);
     expect(latest ? messageIdsOf(latest) : []).toEqual(["message-1", "message-2"]);
     expect(latest?.kind === "snapshot" && latest.hasMoreHistory).toBe(false);
+  });
+
+  it("defers older-turn subagent cards until their history page loads, then places them in order", async () => {
+    const parentThread: Thread = {
+      id: "thread-paged-subagent",
+      projectId: "proj-1",
+      title: "Paged Thread With Subagent",
+      provider: "acp",
+      providerAgentId: "claude-code-acp",
+      model: "claude-opus-4-6",
+      providerSessionId: "session-paged-subagent",
+      workspaceMode: "local",
+      runtimeMode: "approval-required",
+      interactionMode: "default",
+      branch: "main",
+      baseRef: "main",
+      worktreePath: null,
+      status: "idle",
+      archived: false,
+      lastSeq: 6,
+      createdAtMs: 1_700_000_000_000,
+      updatedAtMs: 1_700_000_020_000,
+      latestTurnId: "turn-2",
+      latestTurnStatus: "completed",
+      latestTurnStartedAtMs: 1_700_000_010_000,
+      latestTurnFinishedAtMs: 1_700_000_015_000,
+    };
+    const subagentThread: Thread = {
+      ...parentThread,
+      id: "thread-child-from-turn-1",
+      title: "Old subagent",
+      createdAtMs: 1_700_000_002_000,
+      updatedAtMs: 1_700_000_004_000,
+      latestTurnId: "child-turn-1",
+      latestTurnStatus: "completed",
+      latestTurnStartedAtMs: 1_700_000_002_000,
+      latestTurnFinishedAtMs: 1_700_000_004_000,
+      subagent: {
+        parentThreadId: parentThread.id,
+        taskId: "task-from-turn-1",
+        parentTurnId: "turn-1",
+        prompt: "Check something in turn 1",
+        role: "research",
+        resultSummary: "Checked",
+      },
+    };
+    const makeTurn = (index: number): Turn => ({
+      id: `turn-${index}`,
+      threadId: parentThread.id,
+      turnIndex: index,
+      status: "completed",
+      headSha: null,
+      preTurnCommitSha: null,
+      preTurnIndexSha: null,
+      preTurnRef: null,
+      postTurnCommitSha: null,
+      postTurnRef: null,
+      inputTokens: null,
+      outputTokens: null,
+      contextUsedTokens: null,
+      contextWindowTokens: null,
+      costUsd: null,
+      startedAtMs: 1_700_000_000_000 + index * 5_000,
+      finishedAtMs: 1_700_000_003_000 + index * 5_000,
+      checkpointStatus: null,
+      checkpointWarning: null,
+      checkpointFiles: [],
+    });
+
+    let capturedCallbacks: ThreadSubscriptionCallbacks | null = null;
+    const mockClient = {
+      ensureConnected: async () => undefined,
+      request: async <T>(method: string): Promise<T> => {
+        if (method === "system.info") return sampleSystemInfo() as T;
+        if (method === "system.env_health") return sampleEnvHealth() as T;
+        if (method === "system.settings_get") {
+          return { settings: sampleAppSettings() } satisfies SystemSettingsGetResult as T;
+        }
+        if (method === "system.ui_settings_get") {
+          return { settings: null } satisfies SystemUiSettingsGetResult as T;
+        }
+        if (method === "system.keybindings_get") return { rules: [] } as T;
+        if (method === "git.project_identities") return { identities: [] } as T;
+        if (method === "thread.history_page") {
+          return {
+            events: [
+              {
+                threadId: parentThread.id,
+                seq: 1,
+                turnId: "turn-1",
+                createdAtMs: 1_700_000_005_000,
+                event: {
+                  kind: "user_message",
+                  thread_id: parentThread.id,
+                  turn_id: "turn-1",
+                  message_id: "msg-user-1",
+                  text: "Run a subagent",
+                  attachments: [],
+                },
+              },
+              {
+                threadId: parentThread.id,
+                seq: 2,
+                turnId: "turn-1",
+                createdAtMs: 1_700_000_006_000,
+                event: {
+                  kind: "tool_call_started",
+                  thread_id: parentThread.id,
+                  turn_id: "turn-1",
+                  call_id: "call-delegate-1",
+                  title: "delegate_task",
+                  tool_kind: "other",
+                  raw_input: { task: "Check something" },
+                },
+              },
+              {
+                threadId: parentThread.id,
+                seq: 3,
+                turnId: "turn-1",
+                createdAtMs: 1_700_000_006_500,
+                event: {
+                  kind: "tool_call_finished",
+                  thread_id: parentThread.id,
+                  turn_id: "turn-1",
+                  call_id: "call-delegate-1",
+                  status: "completed",
+                  output: JSON.stringify({ childNodeId: "task-from-turn-1" }),
+                  raw_output: null,
+                },
+              },
+              {
+                threadId: parentThread.id,
+                seq: 4,
+                turnId: "turn-1",
+                createdAtMs: 1_700_000_008_000,
+                event: {
+                  kind: "message_completed",
+                  thread_id: parentThread.id,
+                  turn_id: "turn-1",
+                  message_id: "msg-assistant-1",
+                  content_index: 0,
+                  text: "Delegated.",
+                },
+              },
+            ],
+            historyStartTurnIndex: null,
+          } as T;
+        }
+        throw new Error(`Unexpected mock RPC: ${method}`);
+      },
+      subscribeGlobalThreads: (callbacks: GlobalThreadsCallbacks) => {
+        callbacks.onInitialSnapshot({
+          projects: [],
+          threads: [parentThread, subagentThread],
+          pendingApprovalsCount: 0,
+        });
+        return () => undefined;
+      },
+      subscribeThread: (_threadId: string, callbacks: ThreadSubscriptionCallbacks) => {
+        capturedCallbacks = callbacks;
+        callbacks.onInitialSnapshot({
+          thread: parentThread,
+          turns: [makeTurn(1), makeTurn(2)],
+          events: [
+            {
+              threadId: parentThread.id,
+              seq: 5,
+              turnId: "turn-2",
+              createdAtMs: 1_700_000_010_000,
+              event: {
+                kind: "user_message",
+                thread_id: parentThread.id,
+                turn_id: "turn-2",
+                message_id: "msg-user-2",
+                text: "Are you done?",
+                attachments: [],
+              },
+            },
+            {
+              threadId: parentThread.id,
+              seq: 6,
+              turnId: "turn-2",
+              createdAtMs: 1_700_000_012_000,
+              event: {
+                kind: "message_completed",
+                thread_id: parentThread.id,
+                turn_id: "turn-2",
+                message_id: "msg-assistant-2",
+                content_index: 0,
+                text: "Yes.",
+              },
+            },
+          ],
+          inFlight: { messages: [], pendingApprovals: [] },
+          lastReplayedSeq: 6,
+          historyStartTurnIndex: 2,
+        });
+        return () => undefined;
+      },
+    } as unknown as KingsCodeDaemonClient;
+
+    const snapshots: Extract<OrchestrationV2ThreadStreamItem, { kind: "snapshot" }>[] = [];
+    let page: Awaited<ReturnType<typeof loadKingsCodeThreadHistoryPage>> = null;
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const factory = yield* RpcSessionFactory;
+          const session = yield* factory.connect(preparedKingsCodeConnection());
+          // Populate the adapter's cached thread list so `subagentChildrenFor` sees the child.
+          yield* session.client[ORCHESTRATION_V2_WS_METHODS.subscribeShell]({}).pipe(
+            Stream.take(1),
+            Stream.runCollect,
+          );
+          const stream = session.client[ORCHESTRATION_V2_WS_METHODS.subscribeThread]({
+            threadId: ThreadId.make(parentThread.id),
+            acceptBoundedSnapshot: true,
+          });
+          const fiber = yield* Stream.runForEach(Stream.take(stream, 3), (item) =>
+            Effect.sync(() => {
+              if (item.kind === "snapshot") snapshots.push(item);
+            }),
+          ).pipe(Effect.forkChild);
+          yield* Effect.sleep("10 millis");
+          const firstCursor = snapshots[0]?.historyCursor ?? "";
+          page = yield* Effect.promise(() =>
+            loadKingsCodeThreadHistoryPage({
+              threadId: parentThread.id,
+              cursor: firstCursor,
+            }),
+          );
+          capturedCallbacks?.onEvent(7, {
+            kind: "mode_changed",
+            thread_id: parentThread.id,
+            mode_id: "default",
+          });
+          yield* Fiber.await(fiber);
+        }),
+      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+    );
+
+    // Before loading earlier history: Lineage still has the subagent, but Turn 2's timeline is clean.
+    expect(snapshots[0]?.projection.subagents.map((s) => s.id)).toEqual([
+      NodeId.make("task-from-turn-1"),
+    ]);
+    expect(
+      snapshots[0]?.projection.visibleTurnItems.map((row) => `${row.item.runId}:${row.item.type}`),
+    ).toEqual(["turn-2:user_message", "turn-2:assistant_message"]);
+
+    // Loading earlier history returns Turn 1 with the subagent card right after `delegate_task`.
+    expect(page?.items.map((row) => `${row.item.runId}:${row.item.type}`)).toEqual([
+      "turn-1:user_message",
+      "turn-1:dynamic_tool",
+      "turn-1:subagent",
+      "turn-1:assistant_message",
+    ]);
+
+    // Subsequent snapshots keep Turn 1's subagent card in Turn 1, never after Turn 2.
+    expect(
+      snapshots
+        .at(-1)
+        ?.projection.visibleTurnItems.map((row) => `${row.item.runId}:${row.item.type}`),
+    ).toEqual([
+      "turn-1:user_message",
+      "turn-1:dynamic_tool",
+      "turn-1:subagent",
+      "turn-1:assistant_message",
+      "turn-2:user_message",
+      "turn-2:assistant_message",
+    ]);
   });
 });
 

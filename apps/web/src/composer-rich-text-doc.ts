@@ -821,7 +821,10 @@ function listNormalizationPlugin(isComposing: () => boolean) {
       pending = new Set([...pending].map((pos) => tr.mapping.map(pos, 1)));
       if (!tr.docChanged) return null;
       if (isTypedCharacter(transactions)) {
-        tr.setMeta(key, { steps: [...tr.steps], docs: [...tr.docs] } satisfies ListNormalizationUndo);
+        tr.setMeta(key, {
+          steps: [...tr.steps],
+          docs: [...tr.docs],
+        } satisfies ListNormalizationUndo);
       }
       return tr;
     },

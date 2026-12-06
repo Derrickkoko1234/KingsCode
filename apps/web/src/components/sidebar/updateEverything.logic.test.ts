@@ -295,10 +295,7 @@ describe("collectChannelSwitchTargets", () => {
       ],
       ["old-desktop", "change the update track on that machine"],
       ["behind-desktop", "update KingsCode on that machine"],
-      [
-        "no-beta",
-        "Example Corp manages KingsCode updates. Only stable releases can be installed.",
-      ],
+      ["no-beta", "Example Corp manages KingsCode updates. Only stable releases can be installed."],
     ]);
   });
 });
@@ -326,13 +323,7 @@ describe("localSwitchBlockReason", () => {
     );
     // A cached head from a disconnected server proves nothing.
     expect(
-      localSwitchBlockReason(
-        beta,
-        stable,
-        [{ connected: false, databaseMigration: 69 }],
-        1,
-        true,
-      ),
+      localSwitchBlockReason(beta, stable, [{ connected: false, databaseMigration: 69 }], 1, true),
     ).toBe(
       "This app cannot switch: its server is not connected, so its database cannot be checked.",
     );

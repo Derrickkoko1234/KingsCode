@@ -2787,10 +2787,17 @@ impl CoreStore {
         let now_ms = now_epoch_ms();
 
         let res = match if clear_session {
+            // The provider follows the agent, so a thread moved off Claude Code no longer
+            // launches the new agent as Claude Code.
+            let next_provider = match self.provider_for_agent(&next_agent_id).await {
+                Ok(provider) => provider,
+                Err(err) => return Err(err),
+            };
             sqlx::query(
-                "UPDATE threads SET model = ?, provider_agent_id = ?, provider_session_id = NULL, updated_at_ms = ? WHERE id = ?",
+                "UPDATE threads SET model = ?, provider = ?, provider_agent_id = ?, provider_session_id = NULL, updated_at_ms = ? WHERE id = ?",
             )
             .bind(&next_model)
+            .bind(provider_str(next_provider))
             .bind(&next_agent_id)
             .bind(now_ms)
             .bind(thread_id)

@@ -1232,8 +1232,9 @@ impl AgentManager {
             Ok(None) => {}
             Err(err) => warn!(error = %err, "failed to take pending preamble"),
         }
-        let is_claude = thread.provider == ProviderKind::ClaudeCode
-            || agent.provider == ProviderKind::ClaudeCode;
+        // The agent decides the driver. The thread's stored provider is where it started, and
+        // after a handoff from Claude Code it would launch another agent with Claude's flags.
+        let is_claude = agent.provider == ProviderKind::ClaudeCode;
         let fork_session = fork_session && is_claude;
         if fork_session {
             // The fork only applies when the CLI is (re)started with `--resume`.

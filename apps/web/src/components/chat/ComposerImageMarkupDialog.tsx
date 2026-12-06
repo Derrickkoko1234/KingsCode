@@ -71,6 +71,38 @@ function annotatedPngName(originalName: string): string {
 }
 
 /** Lightweight pointer-driven markup editor for one composer image attachment. */
+/**
+ * The image with its markup drawn on, as a PNG capped at `MAX_MARKUP_EXPORT_EDGE`, or `null` when
+ * the canvas cannot draw or encode it.
+ */
+async function exportMarkedUpImage(
+  loadedImage: LoadedMarkupImage,
+  shapes: Parameters<typeof renderMarkupShapes>[3],
+  originalName: string,
+): Promise<File | null> {
+  const scale = Math.min(
+    1,
+    MAX_MARKUP_EXPORT_EDGE / Math.max(loadedImage.width, loadedImage.height),
+  );
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.max(1, Math.round(loadedImage.width * scale));
+  canvas.height = Math.max(1, Math.round(loadedImage.height * scale));
+  const context = canvas.getContext("2d");
+  if (!context) return null;
+  context.imageSmoothingEnabled = true;
+  context.imageSmoothingQuality = "high";
+  context.drawImage(loadedImage.element, 0, 0, canvas.width, canvas.height);
+  renderMarkupShapes(context, canvas.width, canvas.height, shapes);
+  const blob = await new Promise<Blob | null>((resolve) => {
+    canvas.toBlob(resolve, "image/png");
+  });
+  if (!blob) return null;
+  return new File([blob], annotatedPngName(originalName), {
+    type: "image/png",
+    lastModified: Date.now(),
+  });
+}
+
 export function ComposerImageMarkupDialog({
   image,
   onSave,
@@ -208,45 +240,23 @@ export function ComposerImageMarkupDialog({
     if (!loadedImage || shapes.length === 0 || draftShape !== null || isSaving) return;
     setIsSaving(true);
     setError(null);
-    let previewUrl: string | null = null;
-    try {
-      const scale = Math.min(
-        1,
-        MAX_MARKUP_EXPORT_EDGE / Math.max(loadedImage.width, loadedImage.height),
-      );
-      const canvas = document.createElement("canvas");
-      canvas.width = Math.max(1, Math.round(loadedImage.width * scale));
-      canvas.height = Math.max(1, Math.round(loadedImage.height * scale));
-      const context = canvas.getContext("2d");
-      if (!context) throw new Error("Canvas is unavailable");
-      context.imageSmoothingEnabled = true;
-      context.imageSmoothingQuality = "high";
-      context.drawImage(loadedImage.element, 0, 0, canvas.width, canvas.height);
-      renderMarkupShapes(context, canvas.width, canvas.height, shapes);
-      const blob = await new Promise<Blob | null>((resolve) => {
-        canvas.toBlob(resolve, "image/png");
-      });
-      if (!blob) throw new Error("PNG encoding failed");
-      const file = new File([blob], annotatedPngName(image.name), {
-        type: "image/png",
-        lastModified: Date.now(),
-      });
-      previewUrl = URL.createObjectURL(file);
-      const accepted = await onSave(file, previewUrl);
-      if (!accepted) {
-        URL.revokeObjectURL(previewUrl);
-        previewUrl = null;
-        setIsSaving(false);
-        setError("apply");
-        return;
-      }
-      previewUrl = null;
-      onClose();
-    } catch {
-      if (previewUrl) URL.revokeObjectURL(previewUrl);
+    const file = await exportMarkedUpImage(loadedImage, shapes, image.name).catch(() => null);
+    if (!file) {
       setIsSaving(false);
       setError("apply");
+      return;
     }
+    const previewUrl = URL.createObjectURL(file);
+    const accepted = await Promise.resolve()
+      .then(() => onSave(file, previewUrl))
+      .catch(() => false);
+    if (!accepted) {
+      URL.revokeObjectURL(previewUrl);
+      setIsSaving(false);
+      setError("apply");
+      return;
+    }
+    onClose();
   };
 
   const tools = [

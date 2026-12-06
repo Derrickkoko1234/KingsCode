@@ -52,6 +52,7 @@ import { GuestMessageName } from "./guestMessageStyle";
 import { TimelineRowTimestamp } from "./TimelineRowParts";
 import { FoldedMessageHeader, useScheduledTaskTitle } from "./TimelineUserMessageRow";
 import { buildExpandedImagePreview, type ExpandedImagePreview } from "./ExpandedImagePreview";
+import { planSendAllQueuedRuns } from "./queuedRunsBatch.logic";
 
 export interface EditQueuedRunRequest {
   readonly runId: RunId;
@@ -110,9 +111,11 @@ export function QueuedRunsControl({
   const promote = useAtomCommand(threadEnvironment.promoteQueuedRun);
   const resume = useAtomCommand(threadEnvironment.resumeThreadQueue);
   const cancel = useAtomCommand(threadEnvironment.cancelQueuedRun);
+  const editQueuedRun = useAtomCommand(threadEnvironment.editQueuedRun, { reportFailure: false });
   const [showAll, setShowAll] = useState(false);
   const queueListId = useId();
   const [busyRunId, setBusyRunId] = useState<RunId | null>(null);
+  const [sendingAll, setSendingAll] = useState(false);
   const steerInFlightRef = useRef(false);
   // Run-only acknowledgements can resurrect pending rows after cancellation or startup.
   const acknowledgedMessageIds = new Set((projection?.messages ?? []).map((message) => message.id));
@@ -249,6 +252,118 @@ export function QueuedRunsControl({
       input: { threadId: props.threadId, runId },
     });
     setBusyRunId(null);
+  };
+
+  const sendAllPlan =
+    optimisticQueued.length === 0
+      ? planSendAllQueuedRuns(
+          queued.map(({ run, text, attachments, context }) => ({
+            runId: run.id,
+            messageId: run.userMessageId,
+            text,
+            freshContext: run.freshContext === true,
+            isGuest: context?.guest !== undefined,
+            attachments,
+            contextRecords: context?.records ?? [],
+          })),
+        )
+      : null;
+
+  const canSendAll =
+    sendAllPlan !== null &&
+    props.editingRunId === null &&
+    props.editBlockedReason === null &&
+    canSendRun(queued[0]?.run.freshContext === true);
+
+  const sendAllQueuedMessages = async () => {
+    if (
+      !sendAllPlan ||
+      !canSendAll ||
+      steerInFlightRef.current ||
+      busyRunId !== null ||
+      sendingAll
+    ) {
+      return;
+    }
+    steerInFlightRef.current = true;
+    setSendingAll(true);
+    setBusyRunId(sendAllPlan.primaryRunId);
+
+    const editResult = await editQueuedRun({
+      environmentId: props.environmentId,
+      input: {
+        threadId: props.threadId,
+        runId: sendAllPlan.primaryRunId,
+        text: sendAllPlan.combinedText,
+        edit: {
+          messageId: sendAllPlan.primaryMessageId,
+          attachments: sendAllPlan.combinedAttachments,
+          ...(sendAllPlan.combinedContextRecords.length > 0
+            ? {
+                context: {
+                  version: 1 as const,
+                  records: sendAllPlan.combinedContextRecords,
+                },
+              }
+            : {}),
+        },
+      },
+    });
+    if (editResult._tag === "Failure") {
+      steerInFlightRef.current = false;
+      setSendingAll(false);
+      setBusyRunId(null);
+      if (!isAtomCommandInterrupted(editResult)) {
+        const error = squashAtomCommandFailure(editResult);
+        toastManager.add({
+          type: "error",
+          title: m(msg("Could not combine queued messages")),
+          description:
+            error instanceof Error
+              ? (thrownErrorMessage(error, m) ?? error.message)
+              : m(msg("An error occurred.")),
+        });
+      }
+      return;
+    }
+
+    for (const runId of sendAllPlan.cancelRunIds) {
+      await cancel({
+        environmentId: props.environmentId,
+        input: { threadId: props.threadId, runId },
+      });
+    }
+
+    const dispatchResult = workflow?.canSendNow
+      ? await resume({
+          environmentId: props.environmentId,
+          input: { threadId: props.threadId, runId: sendAllPlan.primaryRunId },
+        })
+      : activeRun !== null
+        ? await promote({
+            environmentId: props.environmentId,
+            input: {
+              threadId: props.threadId,
+              queuedRunId: sendAllPlan.primaryRunId,
+              targetRunId: activeRun.id,
+            },
+          })
+        : null;
+
+    steerInFlightRef.current = false;
+    setSendingAll(false);
+    setBusyRunId(null);
+    if (dispatchResult?._tag === "Failure" && !isAtomCommandInterrupted(dispatchResult)) {
+      const error = squashAtomCommandFailure(dispatchResult);
+      toastManager.add({
+        type: "error",
+        title: m(msg("Could not send queued messages")),
+        description:
+          error instanceof Error
+            ? (thrownErrorMessage(error, m) ?? error.message)
+            : m(msg("An error occurred.")),
+      });
+    }
   };
 
   const collapsible = items.length > QUEUE_VISIBLE_ROWS;
@@ -435,30 +550,53 @@ export function QueuedRunsControl({
           );
         })}
       </ol>
-      {collapsible ? (
-        <div className="self-end pe-1 text-xs pointer-coarse:[&_[data-slot=inline-button]]:relative pointer-coarse:[&_[data-slot=inline-button]]:after:absolute pointer-coarse:[&_[data-slot=inline-button]]:after:-inset-x-1.5 pointer-coarse:[&_[data-slot=inline-button]]:after:-inset-y-3.5">
-          <InlineButton
-            tone="muted"
-            aria-expanded={showAll}
-            aria-controls={queueListId}
-            // Keep the composer focused; keyboard activation still works.
-            onPointerDown={(event) => event.preventDefault()}
-            onClick={() => setShowAll((value) => !value)}
-          >
-            {showAll
-              ? gt("Show fewer")
-              : gt(
-                  "{count, plural, one {Show all {count} queued} other {Show all {count} queued}}",
-                  { count: items.length },
+      {collapsible || canSendAll ? (
+        <div className="flex items-center justify-end gap-2 self-end pe-1 text-xs pointer-coarse:[&_[data-slot=inline-button]]:relative pointer-coarse:[&_[data-slot=inline-button]]:after:absolute pointer-coarse:[&_[data-slot=inline-button]]:after:-inset-x-1.5 pointer-coarse:[&_[data-slot=inline-button]]:after:-inset-y-3.5">
+          {canSendAll && sendAllPlan ? (
+            <SharedTooltipTrigger
+              render={<span className="flex shrink-0" />}
+              label={gt("Combine all {count} queued messages and send together", {
+                count: sendAllPlan.count,
+              })}
+            >
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                disabled={busyRunId !== null || sendingAll}
+                onClick={() => void sendAllQueuedMessages()}
+              >
+                <ArrowUpIcon />
+                {sendingAll
+                  ? gt("Sending all…")
+                  : gt("Send all ({count})", { count: sendAllPlan.count })}
+              </Button>
+            </SharedTooltipTrigger>
+          ) : null}
+          {collapsible ? (
+            <InlineButton
+              tone="muted"
+              aria-expanded={showAll}
+              aria-controls={queueListId}
+              // Keep the composer focused; keyboard activation still works.
+              onPointerDown={(event) => event.preventDefault()}
+              onClick={() => setShowAll((value) => !value)}
+            >
+              {showAll
+                ? gt("Show fewer")
+                : gt(
+                    "{count, plural, one {Show all {count} queued} other {Show all {count} queued}}",
+                    { count: items.length },
+                  )}
+              <ChevronDownIcon
+                aria-hidden
+                className={cn(
+                  "size-3.5 transition-transform duration-150 motion-reduce:transition-none",
+                  showAll && "rotate-180",
                 )}
-            <ChevronDownIcon
-              aria-hidden
-              className={cn(
-                "size-3.5 transition-transform duration-150 motion-reduce:transition-none",
-                showAll && "rotate-180",
-              )}
-            />
-          </InlineButton>
+              />
+            </InlineButton>
+          ) : null}
         </div>
       ) : null}
     </section>

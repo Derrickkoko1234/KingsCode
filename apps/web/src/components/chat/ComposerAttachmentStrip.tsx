@@ -6,6 +6,7 @@ import type {
   SnapShotSource,
 } from "@t3tools/contracts";
 import { formatAttachmentSize } from "@t3tools/client-runtime/state/attachments";
+import { parseScopedThreadKey } from "@t3tools/client-runtime/environment";
 import { T, useGT, useMessages } from "gt-react";
 import {
   CircleAlertIcon,
@@ -13,23 +14,33 @@ import {
   FolderIcon,
   ImageIcon,
   PaperclipIcon,
+  PencilIcon,
   PlayIcon,
   XIcon,
 } from "lucide-react";
-import { type ComponentProps, type Ref, useLayoutEffect, useRef } from "react";
+import { type ComponentProps, type Ref, useLayoutEffect, useRef, useState } from "react";
 
 import {
   type ComposerFileAttachment,
   type ComposerImageAttachment,
-  type DraftId,
+  type ComposerThreadTarget,
+  DraftId,
   composerFileNeedsReattach,
+  useComposerDraftStore,
 } from "../../composerDraftStore";
-import { retryAttachmentUpload, useAttachmentUploadStore } from "../../lib/attachmentUploadQueue";
+import {
+  releaseAttachmentUpload,
+  retryAttachmentUpload,
+  startAttachmentUpload,
+  useAttachmentUploadStore,
+} from "../../lib/attachmentUploadQueue";
 import {
   attachmentUploadFailureText,
   type AttachmentUploadState,
 } from "../../lib/attachmentUploadState";
 import { useAttachmentUploadProgress } from "../../hooks/useAttachmentUploadProgress";
+import { appAtomRegistry } from "../../rpc/atomRegistry";
+import { environmentServerConfigsAtom } from "../../state/server";
 import { isHeicImageFile } from "../../lib/imageCompression";
 import {
   type PendingSnapShotAnimation,
@@ -46,6 +57,7 @@ import { Button } from "../ui/button";
 import { Dialog, DialogPopup, DialogTitle } from "../ui/dialog";
 import { Menu, MenuItem, MenuPopup, MenuTrigger } from "../ui/menu";
 import { ComposerImageThumbnail } from "./ComposerImageThumbnail";
+import { ComposerImageMarkupDialog } from "./ComposerImageMarkupDialog";
 import { composerFloatingLayerProps } from "./composerEventScope";
 import type { PreparingComposerImage } from "./preparingComposerImages";
 import {
@@ -60,6 +72,7 @@ import {
 } from "./SnapShotAttachmentDetails";
 import { prepareVideoFirstFrame } from "../../lib/videoFirstFrame";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
+import { readComposerImageBytes } from "./composerAttachmentFiles";
 
 function ComposerAttachmentUploadProgress({
   id,
@@ -84,6 +97,73 @@ function ComposerImageFallback() {
       <ImageIcon aria-hidden="true" className="size-4" />
     </span>
   );
+}
+
+function canAnnotateComposerImage(
+  image: ComposerImageAttachment | null,
+): image is ComposerImageAttachment {
+  return (
+    image !== null &&
+    image.file !== null &&
+    !isHeicImageFile({ name: image.name, type: image.mimeType })
+  );
+}
+
+interface ComposerImageMarkupOwner {
+  readonly attachmentDraftTarget: ComposerThreadTarget;
+  readonly environmentId: EnvironmentId | null;
+  readonly supportsAttachmentUploads?: boolean;
+}
+
+function findComposerImageMarkupOwner(imageId: string): ComposerImageMarkupOwner | null {
+  const store = useComposerDraftStore.getState();
+  for (const [key, draft] of Object.entries(store.draftsByThreadKey)) {
+    if (!draft.images.some((image) => image.id === imageId)) continue;
+    const threadRef = parseScopedThreadKey(key);
+    return {
+      attachmentDraftTarget: threadRef ?? DraftId.make(key),
+      environmentId:
+        store.draftThreadsByThreadKey[key]?.environmentId ?? threadRef?.environmentId ?? null,
+    };
+  }
+  return null;
+}
+
+async function saveAnnotatedComposerImage(
+  image: ComposerImageAttachment,
+  file: File,
+  previewUrl: string,
+  explicitOwner?: ComposerImageMarkupOwner,
+): Promise<boolean> {
+  const owner = explicitOwner ?? findComposerImageMarkupOwner(image.id);
+  if (!owner) return false;
+  await readComposerImageBytes(file);
+  const replacement = {
+    file,
+    name: file.name,
+    mimeType: file.type,
+    sizeBytes: file.size,
+    previewUrl,
+  };
+  const replaced = useComposerDraftStore
+    .getState()
+    .replaceImage(owner.attachmentDraftTarget, image.id, replacement);
+  if (!replaced) return false;
+
+  // The queue keys jobs by attachment id, so drop the old bytes before queueing their replacement.
+  releaseAttachmentUpload(image.id);
+  const supportsAttachmentUploads =
+    owner.supportsAttachmentUploads ??
+    (owner.environmentId !== null &&
+      appAtomRegistry.get(environmentServerConfigsAtom).has(owner.environmentId));
+  if (supportsAttachmentUploads && owner.environmentId !== null) {
+    startAttachmentUpload({
+      environmentId: owner.environmentId,
+      image: { ...image, ...replacement },
+      draftTarget: owner.attachmentDraftTarget,
+    });
+  }
+  return true;
 }
 
 function ComposerVideoThumbnail({ file }: { file: File }) {
@@ -191,6 +271,7 @@ export function ComposerAttachmentMediaRow({
   const gt = useGT();
   const messages = useMessages();
   const uploadsByImageId = useAttachmentUploadStore((state) => state.uploadsByImageId);
+  const [markupImage, setMarkupImage] = useState<ComposerImageAttachment | null>(null);
   const pendingSnapShotIdSet = new Set(pendingSnapShotIds);
   const nonPersistedImageIdSet = new Set(nonPersistedImageIds);
   return (
@@ -340,6 +421,17 @@ export function ComposerAttachmentMediaRow({
                     "opacity-0 transition-opacity pointer-coarse:opacity-100 group-hover/attachment:opacity-100 group-focus-within/attachment:opacity-100",
                 )}
               >
+                {canAnnotateComposerImage(ready) ? (
+                  <Button
+                    variant="media-close"
+                    size="icon-xs"
+                    className="opacity-0 transition-opacity group-hover/attachment:opacity-100 group-focus-within/attachment:opacity-100 focus-visible:opacity-100 pointer-coarse:opacity-100"
+                    onClick={() => setMarkupImage(ready)}
+                    aria-label={gt("Annotate {name}", { name: image.name })}
+                  >
+                    <PencilIcon />
+                  </Button>
+                ) : null}
                 <Button
                   variant="media-close"
                   size="icon-xs"
@@ -441,6 +533,19 @@ export function ComposerAttachmentMediaRow({
           </div>
         );
       })}
+      {markupImage ? (
+        <ComposerImageMarkupDialog
+          image={markupImage}
+          onSave={(file, previewUrl) =>
+            saveAnnotatedComposerImage(markupImage, file, previewUrl, {
+              attachmentDraftTarget,
+              environmentId,
+              supportsAttachmentUploads,
+            })
+          }
+          onClose={() => setMarkupImage(null)}
+        />
+      ) : null}
     </div>
   );
 }
@@ -617,55 +722,71 @@ export function ComposerRestingImagePreviews({
   readonly onShowMore: () => void;
 }) {
   const gt = useGT();
+  const [markupImage, setMarkupImage] = useState<ComposerImageAttachment | null>(null);
   const counts = getRestingComposerImagePreviewCounts(images.length);
   const visibleImages = images.slice(0, counts.visibleCount);
   return (
     <div data-chat-composer-resting-images="true" className="flex shrink-0 items-center gap-1 ps-1">
       {visibleImages.map((image) => (
-        <button
+        <div
           key={image.id}
-          type="button"
-          className="relative size-7 shrink-0 cursor-zoom-in overflow-hidden rounded-md border border-border/70 bg-muted/60"
-          aria-label={gt("Preview {name}", { name: image.name })}
-          onPointerDown={(event) => event.preventDefault()}
-          onClick={() => {
-            const preview = buildExpandedImagePreview(allImages, image.id, onCopySnapshot);
-            if (preview) onExpandImage(preview);
-          }}
+          className="group/image relative size-7 shrink-0 overflow-hidden rounded-md border border-border/70 bg-muted/60"
         >
-          {image.previewUrl ? (
-            <ComposerImageThumbnail
-              file={image.file}
-              alt=""
-              className="size-full object-cover"
-              fallback={
-                isHeicImageFile({ name: image.name, type: image.mimeType }) ? (
-                  <AttachmentImage
-                    name={image.name}
-                    mimeType={image.mimeType}
-                    src={image.previewUrl}
-                    alt=""
-                    className="size-full object-cover"
-                  />
-                ) : (
-                  <PierreEntryIcon
-                    pathValue={image.name}
-                    kind="file"
-                    theme={resolvedTheme}
-                    className="m-auto size-3.5"
-                  />
-                )
-              }
-            />
-          ) : (
-            <PierreEntryIcon
-              pathValue={image.name}
-              kind="file"
-              theme={resolvedTheme}
-              className="m-auto size-3.5"
-            />
-          )}
-        </button>
+          <button
+            type="button"
+            className="block size-full cursor-zoom-in"
+            aria-label={gt("Preview {name}", { name: image.name })}
+            onPointerDown={(event) => event.preventDefault()}
+            onClick={() => {
+              const preview = buildExpandedImagePreview(allImages, image.id, onCopySnapshot);
+              if (preview) onExpandImage(preview);
+            }}
+          >
+            {image.previewUrl ? (
+              <ComposerImageThumbnail
+                file={image.file}
+                alt=""
+                className="size-full object-cover"
+                fallback={
+                  isHeicImageFile({ name: image.name, type: image.mimeType }) ? (
+                    <AttachmentImage
+                      name={image.name}
+                      mimeType={image.mimeType}
+                      src={image.previewUrl}
+                      alt=""
+                      className="size-full object-cover"
+                    />
+                  ) : (
+                    <PierreEntryIcon
+                      pathValue={image.name}
+                      kind="file"
+                      theme={resolvedTheme}
+                      className="m-auto size-3.5"
+                    />
+                  )
+                }
+              />
+            ) : (
+              <PierreEntryIcon
+                pathValue={image.name}
+                kind="file"
+                theme={resolvedTheme}
+                className="m-auto size-3.5"
+              />
+            )}
+          </button>
+          {canAnnotateComposerImage(image) ? (
+            <Button
+              variant="media-close"
+              size="icon-micro"
+              className="absolute right-0 bottom-0 rounded-tl-md rounded-br-md opacity-0 transition-opacity group-hover/image:opacity-100 group-focus-within/image:opacity-100 focus-visible:opacity-100 pointer-coarse:opacity-100"
+              onClick={() => setMarkupImage(image)}
+              aria-label={gt("Annotate {name}", { name: image.name })}
+            >
+              <PencilIcon />
+            </Button>
+          ) : null}
+        </div>
       ))}
       {counts.overflowCount > 0 ? (
         <button
@@ -682,6 +803,13 @@ export function ComposerRestingImagePreviews({
         >
           +{counts.overflowCount}
         </button>
+      ) : null}
+      {markupImage ? (
+        <ComposerImageMarkupDialog
+          image={markupImage}
+          onSave={(file, previewUrl) => saveAnnotatedComposerImage(markupImage, file, previewUrl)}
+          onClose={() => setMarkupImage(null)}
+        />
       ) : null}
     </div>
   );

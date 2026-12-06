@@ -2616,6 +2616,32 @@ pub struct SystemBackgroundStatus {
     pub last_git_fetch_at_ms: Option<i64>,
 }
 
+/// `system.host_resources`: how busy the machine running the daemon is.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemHostResourcesResult {
+    #[ts(type = "number")]
+    pub sampled_at_ms: u64,
+    /// Share of all CPU time in use since the previous sample, from 0 to 1.
+    pub cpu_utilization: Option<f64>,
+    pub cpu_count: u32,
+    #[ts(type = "number")]
+    pub available_memory_bytes: u64,
+    #[ts(type = "number")]
+    pub total_memory_bytes: u64,
+    /// The volume holding the daemon's data directory; null when it cannot be read.
+    pub disk: Option<SystemHostDiskUsage>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemHostDiskUsage {
+    #[ts(type = "number")]
+    pub available_bytes: u64,
+    #[ts(type = "number")]
+    pub total_bytes: u64,
+}
+
 /// `workspace.list_folders`: a project's folders as they are on disk.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]

@@ -506,6 +506,28 @@ pub struct ThreadGenerateTitleResult {
     pub thread: Thread,
 }
 
+/// Parameters for `thread.suggest_prompt`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadSuggestPromptParams {
+    pub thread_id: String,
+    pub text_generation_agent_id: String,
+    #[serde(default)]
+    #[ts(optional)]
+    pub text_generation_model: Option<String>,
+    /// Options (effort, other traits) for `text_generation_model`.
+    #[serde(default)]
+    #[ts(optional)]
+    pub text_generation_config_values: Option<Vec<AgentConfigValue>>,
+}
+
+/// Result for `thread.suggest_prompt`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadSuggestPromptResult {
+    pub suggestion: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadUpdateModelParams {

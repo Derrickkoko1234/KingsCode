@@ -11,6 +11,8 @@
 mod background_tasks;
 mod bots;
 mod delegation;
+mod html_render;
+mod html_render_bootstrap;
 mod secrets;
 mod threads;
 mod user;
@@ -63,6 +65,7 @@ pub async fn list(ctx: &ToolContext) -> Vec<Value> {
     let mut specs: Vec<ToolSpec> = [
         secrets::specs(),
         user::specs(),
+        html_render::specs(),
         threads::specs(),
         delegation::specs(),
         background_tasks::specs(),
@@ -87,6 +90,7 @@ pub async fn call(ctx: &ToolContext, name: &str, args: Value) -> Option<ToolResu
     Some(match name {
         "request_secret" => secrets::request_secret(ctx, &args).await,
         "send_to_user" => user::send_to_user(&args),
+        "html_render" => html_render::html_render(ctx, &args).await,
         "thread_list" => threads::thread_list(ctx, &args).await,
         "thread_read" => threads::thread_read(ctx, &args).await,
         "thread_launch" => threads::thread_launch(ctx, &args).await,

@@ -2530,6 +2530,63 @@ impl CoreStore {
         Ok((first_user_message, first_assistant_reply))
     }
 
+    /// Reads the latest non-superseded user message and assistant reply for follow-up prompt
+    /// suggestion generation.
+    pub async fn read_thread_recent_exchange(
+        &self,
+        thread_id: &str,
+    ) -> Result<(Option<String>, Option<String>), CoreError> {
+        if let Err(err) = self.get_thread(thread_id).await {
+            return Err(err);
+        }
+
+        let rows = match sqlx::query(
+            "SELECT te.thread_id, te.seq, te.turn_id, te.payload_json, te.created_at_ms \
+             FROM thread_events te \
+             LEFT JOIN turns t ON te.turn_id = t.id \
+             WHERE te.thread_id = ? \
+               AND te.kind IN ('user_message', 'message_completed') \
+               AND (t.status IS NULL OR t.status != 'superseded') \
+             ORDER BY te.seq DESC \
+             LIMIT 16",
+        )
+        .bind(thread_id)
+        .fetch_all(self.db.reader())
+        .await
+        {
+            Ok(rows) => rows,
+            Err(err) => return Err(db_err("read_thread_recent_exchange", err)),
+        };
+
+        let mut last_user_message: Option<String> = None;
+        let mut last_assistant_reply: Option<String> = None;
+
+        for row in &rows {
+            let record = match row_to_event_record(row) {
+                Ok(record) => record,
+                Err(err) => return Err(err),
+            };
+            match record.event {
+                DurableEvent::UserMessage { text, .. }
+                    if last_user_message.is_none() && !text.trim().is_empty() =>
+                {
+                    last_user_message = Some(text);
+                }
+                DurableEvent::MessageCompleted { text, .. }
+                    if last_assistant_reply.is_none() && !text.trim().is_empty() =>
+                {
+                    last_assistant_reply = Some(text);
+                }
+                _ => {}
+            }
+            if last_user_message.is_some() && last_assistant_reply.is_some() {
+                break;
+            }
+        }
+
+        Ok((last_user_message, last_assistant_reply))
+    }
+
     /// Updates a thread's runtime approval mode and broadcasts `ThreadUpdated`.
     pub async fn set_thread_runtime_mode(
         &self,

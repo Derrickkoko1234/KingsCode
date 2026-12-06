@@ -42,7 +42,8 @@ use crate::subq::{
 };
 use crate::text_generation::{
     CommitMessage, CommitStyle, commit_message_from_json, commit_message_from_text,
-    commit_message_schema, thread_title_from_json, thread_title_from_text, thread_title_schema,
+    commit_message_schema, prompt_suggestion_from_json, prompt_suggestion_from_text,
+    prompt_suggestion_schema, thread_title_from_json, thread_title_from_text, thread_title_schema,
 };
 use crate::workspace_reservation::{ReservationKind, WorkspaceReservation, WorkspaceReservations};
 use crate::{AgentError, TurnCheckpointHook, record_pre_checkpoint};
@@ -636,6 +637,39 @@ impl AgentManager {
             Ok(title) => Ok(title),
             Err(detail) => Err(AgentError::TextGeneration(format!(
                 "{display_name} couldn't generate a thread title: {detail}"
+            ))),
+        }
+    }
+
+    /// Asks `agent_id` for a concise next-prompt suggestion from the thread's latest exchange.
+    ///
+    /// # Errors
+    /// Fails like [`Self::generate_thread_title`].
+    pub async fn generate_prompt_suggestion(
+        &self,
+        agent_id: &str,
+        model: Option<&str>,
+        config_values: &[AgentConfigValue],
+        cwd: &std::path::Path,
+        prompt: &str,
+    ) -> Result<Option<String>, AgentError> {
+        let schema = prompt_suggestion_schema();
+        let (display_name, reply) = match self
+            .run_text_generation(agent_id, model, config_values, cwd, prompt, &schema)
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(err) => return Err(err),
+        };
+        let generated = match reply {
+            Ok(TextGenerationReply::Json(value)) => prompt_suggestion_from_json(&value),
+            Ok(TextGenerationReply::Text(text)) => prompt_suggestion_from_text(&text),
+            Err(detail) => Err(detail),
+        };
+        match generated {
+            Ok(suggestion) => Ok(suggestion),
+            Err(detail) => Err(AgentError::TextGeneration(format!(
+                "{display_name} couldn't suggest a follow-up prompt: {detail}"
             ))),
         }
     }

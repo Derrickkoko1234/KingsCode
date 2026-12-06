@@ -160,11 +160,25 @@ pub(crate) fn is_supported_image_mime(mime: &str) -> bool {
     )
 }
 
-pub(crate) fn is_safe_inline_mime(mime: &str) -> bool {
-    let base = match mime.split(';').next() {
+/// Strict CSP applied when serving `text/html` assets inline for `HtmlRenderFrame`.
+/// Keeps the document in an opaque sandboxed origin (`allow-same-origin` omitted) while allowing
+/// inline styles, inline scripts (`postMessage` height/theme sync and interactive visuals),
+/// interactive form controls, and inline `data:` / `blob:` media.
+const INLINE_HTML_CSP: &str = "sandbox allow-scripts allow-forms; default-src 'none'; base-uri 'none'; form-action 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:";
+
+fn mime_base(mime: &str) -> String {
+    match mime.split(';').next() {
         Some(part) => part.trim().to_ascii_lowercase(),
         None => String::new(),
-    };
+    }
+}
+
+fn is_html_mime(mime: &str) -> bool {
+    mime_base(mime) == "text/html"
+}
+
+pub(crate) fn is_safe_inline_mime(mime: &str) -> bool {
+    let base = mime_base(mime);
     matches!(
         base.as_str(),
         "image/png"
@@ -953,9 +967,15 @@ fn build_asset_response(
     requested_disposition: Option<&str>,
     display_name: &str,
 ) -> Response {
+    let inline_html = requested_disposition == Some("inline") && is_html_mime(mime);
+    let content_type = if inline_html && !mime.contains(';') {
+        "text/html; charset=utf-8"
+    } else {
+        mime
+    };
     let mut resp = (StatusCode::OK, body).into_response();
     let h = resp.headers_mut();
-    if let Ok(ct) = HeaderValue::from_str(mime) {
+    if let Ok(ct) = HeaderValue::from_str(content_type) {
         h.insert(header::CONTENT_TYPE, ct);
     }
     if let Some(len) = content_length
@@ -971,7 +991,16 @@ fn build_asset_response(
         header::CACHE_CONTROL,
         HeaderValue::from_static("private, max-age=300"),
     );
-    if let Some(cd) = content_disposition_header(requested_disposition, mime, display_name) {
+    if inline_html {
+        h.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(INLINE_HTML_CSP),
+        );
+        let safe_name = sanitize_header_filename(display_name);
+        if let Ok(cd) = HeaderValue::from_str(&format!("inline; filename=\"{safe_name}\"")) {
+            h.insert(header::CONTENT_DISPOSITION, cd);
+        }
+    } else if let Some(cd) = content_disposition_header(requested_disposition, mime, display_name) {
         h.insert(header::CONTENT_DISPOSITION, cd);
     }
     resp
@@ -982,13 +1011,14 @@ mod tests {
     use std::collections::HashMap;
 
     use axum::body::{Body, Bytes};
-    use axum::http::StatusCode;
+    use axum::http::{StatusCode, header};
     use futures_util::{StreamExt, stream};
     use tempfile::tempdir;
 
     use super::{
-        MAX_CAPABILITY_TOKENS, PendingUploadToken, file_byte_stream, insert_capability_token,
-        prune_expired_tokens, stream_body_to_temp_file,
+        INLINE_HTML_CSP, MAX_CAPABILITY_TOKENS, PendingUploadToken, build_asset_response,
+        file_byte_stream, insert_capability_token, is_safe_inline_mime, prune_expired_tokens,
+        stream_body_to_temp_file,
     };
 
     fn upload(expires_at_ms: i64) -> PendingUploadToken {
@@ -1161,5 +1191,94 @@ mod tests {
         assert!(chunk_count >= 2, "expected multiple streamed chunks");
         assert_eq!(collected.len(), 100_000);
         assert!(collected.iter().all(|byte| *byte == 42));
+    }
+
+    #[test]
+    fn build_asset_response_serves_inline_html_render_with_sandbox_csp() {
+        assert!(!is_safe_inline_mime("text/html"));
+        assert!(!is_safe_inline_mime("text/html; charset=utf-8"));
+
+        let inline_resp = build_asset_response(
+            Body::from("<h1>Hi</h1>"),
+            Some(11),
+            "text/html",
+            Some("inline"),
+            "Diagram.html",
+        );
+        assert_eq!(inline_resp.status(), StatusCode::OK);
+        assert_eq!(
+            inline_resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("text/html; charset=utf-8")
+        );
+        assert_eq!(
+            inline_resp
+                .headers()
+                .get(header::CONTENT_DISPOSITION)
+                .and_then(|v| v.to_str().ok()),
+            Some("inline; filename=\"Diagram.html\"")
+        );
+        assert_eq!(
+            inline_resp
+                .headers()
+                .get(header::CONTENT_SECURITY_POLICY)
+                .and_then(|v| v.to_str().ok()),
+            Some(INLINE_HTML_CSP)
+        );
+        assert!(INLINE_HTML_CSP.contains("sandbox allow-scripts"));
+        assert!(!INLINE_HTML_CSP.contains("allow-same-origin"));
+        assert_eq!(
+            inline_resp
+                .headers()
+                .get(header::X_CONTENT_TYPE_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+
+        // Attachment or omitted disposition keeps `text/html` as an attachment download.
+        for disposition in [Some("attachment"), None] {
+            let resp = build_asset_response(
+                Body::from("<h1>Hi</h1>"),
+                Some(11),
+                "text/html; charset=utf-8",
+                disposition,
+                "Diagram.html",
+            );
+            assert_eq!(
+                resp.headers()
+                    .get(header::CONTENT_DISPOSITION)
+                    .and_then(|v| v.to_str().ok()),
+                Some("attachment; filename=\"Diagram.html\"")
+            );
+            assert!(
+                resp.headers()
+                    .get(header::CONTENT_SECURITY_POLICY)
+                    .is_none()
+            );
+        }
+
+        // Unsafe non-HTML types (like SVG) remain attachments even when inline is requested.
+        let svg_resp = build_asset_response(
+            Body::from("<svg/>"),
+            Some(6),
+            "image/svg+xml",
+            Some("inline"),
+            "icon.svg",
+        );
+        assert_eq!(
+            svg_resp
+                .headers()
+                .get(header::CONTENT_DISPOSITION)
+                .and_then(|v| v.to_str().ok()),
+            Some("attachment; filename=\"icon.svg\"")
+        );
+        assert!(
+            svg_resp
+                .headers()
+                .get(header::CONTENT_SECURITY_POLICY)
+                .is_none()
+        );
     }
 }

@@ -8023,14 +8023,23 @@ export function createKingsCodeRpcSessionLayer(
           }
         };
 
+        const MAX_PR_STATUS_CACHE = 128;
         const prCacheByCwdBranch = new Map<string, VcsStatusRemoteResult["pr"]>();
+        const setCachedPrStatus = (key: string, value: VcsStatusRemoteResult["pr"]) => {
+          prCacheByCwdBranch.delete(key);
+          if (prCacheByCwdBranch.size >= MAX_PR_STATUS_CACHE) {
+            const oldestKey = prCacheByCwdBranch.keys().next().value;
+            if (oldestKey !== undefined) prCacheByCwdBranch.delete(oldestKey);
+          }
+          prCacheByCwdBranch.set(key, value);
+        };
         const fetchPrStatus = async (
           cwd: string,
           branch: string | null,
           forceRefresh: boolean,
         ): Promise<VcsStatusRemoteResult["pr"]> => {
           if (!branch) {
-            prCacheByCwdBranch.set(`${cwd}\0`, null);
+            setCachedPrStatus(`${cwd}\0`, null);
             return null;
           }
           try {
@@ -8039,7 +8048,7 @@ export function createKingsCodeRpcSessionLayer(
               forceRefresh,
             });
             const mapped = mapDaemonPrStatus(res.pr);
-            prCacheByCwdBranch.set(`${cwd}\0${branch}`, mapped);
+            setCachedPrStatus(`${cwd}\0${branch}`, mapped);
             return mapped;
           } catch {
             return null;

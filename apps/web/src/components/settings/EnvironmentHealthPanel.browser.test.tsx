@@ -69,6 +69,7 @@ it("renders Claude Code settings sources with counts, rules, and hook events", a
     acpAgents: [],
     configuredAgents: [],
     anthropicApiKeySet: false,
+    anthropicBaseUrl: null,
     warnings: [],
     claudeSettingsSources: [
       {
@@ -168,6 +169,7 @@ it("renders Timed out, Error, Outdated, Warning, Not found, Ready badges and dis
     ],
     configuredAgents: [],
     anthropicApiKeySet: false,
+    anthropicBaseUrl: null,
     warnings: [],
     claudeSettingsSources: [],
   };
@@ -205,4 +207,40 @@ it("renders Timed out, Error, Outdated, Warning, Not found, Ready badges and dis
   await expect.element(screen.getByText("Warning")).toBeVisible();
   await expect.element(screen.getByText("C:\\bin\\custom-agent.exe")).toBeVisible();
   await expect.element(screen.getByText("Non-fatal probe warning")).toBeVisible();
+});
+
+it("warns when ANTHROPIC_BASE_URL sends Claude Code to another host", async () => {
+  const tool = (name: string, command: string) => ({
+    name,
+    command,
+    found: true,
+    path: `/usr/bin/${command}`,
+    version: "1.0.0",
+    meetsMinimum: true,
+    error: null,
+  });
+  const health: EnvHealth = {
+    loginShell: "/bin/zsh",
+    fromCache: false,
+    refreshedAtMs: 1_700_000_000_000,
+    git: tool("Git", "git"),
+    claude: tool("Claude Code", "claude"),
+    gh: tool("GitHub CLI", "gh"),
+    node: tool("Node.js", "node"),
+    acpAgents: [],
+    configuredAgents: [],
+    anthropicApiKeySet: false,
+    anthropicBaseUrl: { host: "proxy.example.com", source: "user" },
+    warnings: [],
+    claudeSettingsSources: [],
+  };
+
+  mockState.request.mockResolvedValue(health);
+
+  await using screen = await render(<EnvironmentHealthPanel />);
+
+  await expect
+    .element(screen.getByText("Claude Code is sending requests to proxy.example.com"))
+    .toBeVisible();
+  await expect.element(screen.getByText(/set in ~\/\.claude\/settings\.json/)).toBeVisible();
 });

@@ -640,6 +640,19 @@ pub struct ClaudeSettingsSource {
     pub hook_events: Vec<String>,
 }
 
+/// `ANTHROPIC_BASE_URL` sending Claude Code to a server other than Anthropic's API.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct AnthropicBaseUrlOverride {
+    /// Host of the URL, with its port when one is given; never the path, query or credentials.
+    /// `None` when the value is not a valid http(s) URL.
+    pub host: Option<String>,
+    /// Where the value comes from: `environment` (the login environment), or `user` /
+    /// `user_local` for the `env` block of `~/.claude/settings.json` /
+    /// `~/.claude/settings.local.json`, which Claude Code applies over the environment.
+    pub source: String,
+}
+
 /// Combined login-shell resolution and tool availability snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -655,6 +668,8 @@ pub struct EnvHealth {
     pub acp_agents: Vec<ToolProbeStatus>,
     pub configured_agents: Vec<AcpAgentConfig>,
     pub anthropic_api_key_set: bool,
+    #[serde(default)]
+    pub anthropic_base_url: Option<AnthropicBaseUrlOverride>,
     pub warnings: Vec<String>,
     #[serde(default)]
     pub claude_settings_sources: Vec<ClaudeSettingsSource>,

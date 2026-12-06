@@ -1434,6 +1434,10 @@ pub fn run() {
             daemon_config.active_turns_hook = Some(Arc::new(move |active_turns| {
                 app_nap_hook.set_active_turns(active_turns);
             }));
+            // This binary doubles as the MCP stdio bridge (see `main.rs`) for ACP agents
+            // without HTTP MCP support.
+            daemon_config.mcp_stdio_bridge =
+                kingscode_daemon::mcp_stdio_bridge::StdioBridgeCommand::current_exe();
 
             let setup_started = std::time::Instant::now();
             let daemon = match setup_runtime.block_on(async move {

@@ -2671,17 +2671,19 @@ impl AcpActor {
         }
     }
 
-    /// The `mcpServers` list for `session/new|load|resume`: KingsCode's own server, only when
-    /// the agent advertised HTTP MCP support. The agent's own configured servers are untouched;
-    /// this list only adds ours. The lease goes on the process so the token ends with it.
+    /// The `mcpServers` list for `session/new|load|resume`: KingsCode's own server, over HTTP
+    /// when the agent advertised HTTP MCP support and through the stdio bridge otherwise. The
+    /// agent's own configured servers are untouched; this list only adds ours. The lease goes on
+    /// the process so the token ends with it.
     async fn kingscode_mcp_servers(&mut self) -> Value {
-        let (Some(provider), true) = (self.mcp_provider.as_ref(), self.supports_mcp_http) else {
+        let Some(provider) = self.mcp_provider.as_ref() else {
             return json!([]);
         };
         let Some((lease, server)) = lease_for_acp(
             provider,
             &self.config.thread_id,
             &self.config.provider_agent_id,
+            self.supports_mcp_http,
         )
         .await
         else {

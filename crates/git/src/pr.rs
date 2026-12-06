@@ -124,8 +124,9 @@ impl PrStatusCache {
         }
     }
 
-    /// Records `value` for `(cwd, branch)` as fetched at `fetched_at`, pruning expired entries
-    /// and evicting the oldest entries if the cache exceeds its capacity cap.
+    /// Records `value` for `(cwd, branch)` as fetched at `fetched_at`, evicts entries older
+    /// than `PR_STATUS_TTL` (`lookup_at` never serves them), and evicts the oldest entries
+    /// while the cache exceeds its capacity cap.
     pub fn store_at(
         &self,
         cwd: &Path,
@@ -891,6 +892,23 @@ pub async fn switch_to_clean_branch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pr_cache_store_evicts_entries_past_ttl() {
+        let cache = PrStatusCache::new();
+        let cwd = Path::new("/nonexistent/kingscode-pr-cache");
+        let start = Instant::now();
+        cache.store_at(cwd, "old", None, start);
+        cache.store_at(cwd, "recent", None, start + PR_STATUS_TTL / 2);
+        assert_eq!(cache.len(), 2);
+
+        let later = start + PR_STATUS_TTL + Duration::from_secs(1);
+        cache.store_at(cwd, "new", None, later);
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.lookup_at(cwd, "old", false, later), None);
+        assert_eq!(cache.lookup_at(cwd, "recent", false, later), Some(None));
+        assert_eq!(cache.lookup_at(cwd, "new", false, later), Some(None));
+    }
 
     #[test]
     fn parses_numbers_and_github_urls() {

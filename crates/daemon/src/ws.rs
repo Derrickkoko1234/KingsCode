@@ -2111,20 +2111,18 @@ async fn dispatch_rpc_inner(
             let attachment_id = Uuid::new_v4().to_string();
             let now_ms = crate::http::now_epoch_ms();
             let expires_at_ms = now_ms.saturating_add(crate::http::CAPABILITY_TOKEN_TTL_MS);
-            {
-                let mut guard = state.upload_tokens.lock();
-                guard.retain(|_, item| item.expires_at_ms >= now_ms);
-                guard.insert(
-                    token.clone(),
-                    crate::http::PendingUploadToken {
-                        attachment_id: attachment_id.clone(),
-                        name: trimmed_name.to_string(),
-                        mime_type: trimmed_mime.to_string(),
-                        max_bytes,
-                        expires_at_ms,
-                    },
-                );
-            }
+            crate::http::insert_capability_token(
+                &mut state.upload_tokens.lock(),
+                token.clone(),
+                crate::http::PendingUploadToken {
+                    attachment_id: attachment_id.clone(),
+                    name: trimmed_name.to_string(),
+                    mime_type: trimmed_mime.to_string(),
+                    max_bytes,
+                    expires_at_ms,
+                },
+                now_ms,
+            );
             serialize_result(AttachmentCreateUploadResult {
                 attachment_id,
                 relative_url: format!("/api/attachments/upload/{token}"),
@@ -2313,20 +2311,18 @@ async fn dispatch_rpc_inner(
             };
             let now_ms = crate::http::now_epoch_ms();
             let expires_at_ms = now_ms.saturating_add(crate::http::CAPABILITY_TOKEN_TTL_MS);
-            {
-                let mut guard = state.asset_tokens.lock();
-                guard.retain(|_, item| item.expires_at_ms >= now_ms);
-                guard.insert(
-                    token.clone(),
-                    crate::http::AssetAccessToken {
-                        target,
-                        file_name: raw_name.trim().to_string(),
-                        mime_type: parsed.mime_type,
-                        disposition: parsed.disposition,
-                        expires_at_ms,
-                    },
-                );
-            }
+            crate::http::insert_capability_token(
+                &mut state.asset_tokens.lock(),
+                token.clone(),
+                crate::http::AssetAccessToken {
+                    target,
+                    file_name: raw_name.trim().to_string(),
+                    mime_type: parsed.mime_type,
+                    disposition: parsed.disposition,
+                    expires_at_ms,
+                },
+                now_ms,
+            );
             serialize_result(AttachmentCreateAssetUrlResult {
                 relative_url: format!("/api/assets/{token}/{safe_name}"),
                 expires_at_ms,

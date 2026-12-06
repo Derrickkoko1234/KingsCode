@@ -1,5 +1,6 @@
 //! Async login-shell environment resolver with non-blocking cached startup.
 
+pub mod anthropic_base_url;
 pub mod cache;
 pub mod probe;
 pub mod shell;
@@ -85,6 +86,10 @@ impl EnvResolver {
             let anthropic_api_key_set = env_map
                 .get("ANTHROPIC_API_KEY")
                 .is_some_and(|val| !val.trim().is_empty());
+            let anthropic_base_url = anthropic_base_url::detect_anthropic_base_url(
+                &env_map,
+                default_home_dir().as_deref(),
+            );
             let mut acp_probes = Vec::with_capacity(acp_agents.len());
             for agent in &acp_agents {
                 acp_probes.push(empty_probe(&agent.display_name, &agent.command));
@@ -102,6 +107,7 @@ impl EnvResolver {
                     acp_agents: acp_probes,
                     configured_agents: acp_agents.clone(),
                     anthropic_api_key_set,
+                    anthropic_base_url,
                     warnings: Vec::new(),
                     claude_settings_sources: inspect_claude_settings_sources(
                         default_home_dir().as_deref(),
@@ -218,7 +224,11 @@ fn reconcile_timed_out_health(fresh: &mut EnvHealth, previous: &EnvHealth) {
     }
 
     if git_preserved {
-        fresh.warnings = build_env_warnings(&fresh.git, fresh.anthropic_api_key_set);
+        fresh.warnings = build_env_warnings(
+            &fresh.git,
+            fresh.anthropic_api_key_set,
+            fresh.anthropic_base_url.as_ref(),
+        );
     }
 }
 
@@ -269,6 +279,7 @@ mod tests {
             acp_agents,
             configured_agents: Vec::new(),
             anthropic_api_key_set: false,
+            anthropic_base_url: None,
             warnings,
             claude_settings_sources: Vec::new(),
         }

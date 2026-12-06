@@ -56,7 +56,8 @@ async fn delete_by_id_column_chunked(
         }
         let placeholders = vec!["?"; chunk.len()].join(", ");
         let sql = format!("DELETE FROM {table} WHERE {column} IN ({placeholders})");
-        let mut query = sqlx::query(&sql);
+        // `table` and `column` are compile-time names from callers; ids are bound.
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
         for id in chunk {
             query = query.bind(id);
         }

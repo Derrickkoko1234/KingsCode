@@ -37,6 +37,7 @@ export type { AgentUsageLimits } from "./generated/AgentUsageLimits";
 export type { AgentUsageLimitsUnavailableReason } from "./generated/AgentUsageLimitsUnavailableReason";
 export type { AgentUsageWindow } from "./generated/AgentUsageWindow";
 export type { AgentUsageWindowKind } from "./generated/AgentUsageWindowKind";
+export type { AnthropicBaseUrlOverride } from "./generated/AnthropicBaseUrlOverride";
 export type { AppSettings } from "./generated/AppSettings";
 export type { ApprovalDecision } from "./generated/ApprovalDecision";
 export type { ApprovalRespondParams } from "./generated/ApprovalRespondParams";

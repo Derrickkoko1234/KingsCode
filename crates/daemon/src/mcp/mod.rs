@@ -8,8 +8,8 @@
 //! `Origin` on cross-origin POSTs, so any request with one is refused.
 //!
 //! Auth is a per-agent-session bearer token ([`sessions`]), never the UI's launch token. Agents
-//! get it from a `0600` file (Claude) or the `session/new` body (ACP), and it dies with the
-//! agent process.
+//! get it from a `0600` file (Claude, and ACP agents through the stdio bridge) or the
+//! `session/new` body (ACP agents with HTTP MCP), and it dies with the agent process.
 
 mod protocol;
 pub mod sessions;
@@ -25,6 +25,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{MethodRouter, post};
 use kingscode_agents::acp::SecretReplyError;
+use kingscode_agents::mcp_stdio_bridge::StdioBridgeCommand;
 use kingscode_agents::{McpGrant, McpGrantFuture, McpSessionProvider};
 use kingscode_core::CoreStore;
 use kingscode_protocol::{EphemeralDelta, RpcError, ThreadStatus};
@@ -51,9 +52,15 @@ pub struct McpHub {
 }
 
 impl McpHub {
-    /// Builds the hub for a daemon listening on `port`. Leftover Claude config files and secret
-    /// files from a previous run are deleted: their tokens died with that run anyway.
-    pub fn new(port: u16, data_dir: &std::path::Path, store: CoreStore) -> Self {
+    /// Builds the hub for a daemon listening on `port`. Leftover config files and secret files
+    /// from a previous run are deleted: their tokens died with that run anyway. `stdio_bridge`
+    /// is how ACP agents without HTTP MCP reach the server.
+    pub fn new(
+        port: u16,
+        data_dir: &std::path::Path,
+        store: CoreStore,
+        stdio_bridge: Option<StdioBridgeCommand>,
+    ) -> Self {
         let config_dir = data_dir.join("mcp");
         if let Err(err) = std::fs::remove_dir_all(&config_dir)
             && err.kind() != std::io::ErrorKind::NotFound
@@ -68,6 +75,7 @@ impl McpHub {
             store,
             url: format!("http://127.0.0.1:{port}/mcp"),
             config_dir,
+            stdio_bridge,
         });
         Self {
             sessions,
@@ -90,6 +98,7 @@ struct McpProvider {
     store: CoreStore,
     url: String,
     config_dir: PathBuf,
+    stdio_bridge: Option<StdioBridgeCommand>,
 }
 
 impl McpSessionProvider for McpProvider {
@@ -139,6 +148,10 @@ impl McpSessionProvider for McpProvider {
 
     fn config_dir(&self) -> PathBuf {
         self.config_dir.clone()
+    }
+
+    fn stdio_bridge(&self) -> Option<StdioBridgeCommand> {
+        self.stdio_bridge.clone()
     }
 }
 

@@ -191,6 +191,7 @@ mod tests {
                 agents
             },
             anthropic_api_key_set: true,
+            anthropic_base_url: None,
             warnings: Vec::new(),
             claude_settings_sources: vec![ClaudeSettingsSource {
                 scope: "user".to_string(),

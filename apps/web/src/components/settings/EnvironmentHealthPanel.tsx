@@ -20,6 +20,7 @@ import { cn } from "../../lib/utils";
 import { Button } from "../ui/button";
 import { RefreshIcon } from "../ui/refresh-icon";
 import { SettingsGroup } from "./SettingsGroup";
+import { anthropicBaseUrlLocation } from "./anthropicBaseUrl";
 import { SettingsSection } from "./settingsLayout";
 
 function ToolStatusBadge({ tool }: { readonly tool: ToolProbeStatus }) {
@@ -330,6 +331,30 @@ export function EnvironmentHealthPanel() {
               <p className="text-muted-foreground">
                 {gt(
                   "Claude Code may bill per API token instead of using your subscription while ANTHROPIC_API_KEY is exported.",
+                )}
+              </p>
+            </div>
+          </div>
+        ) : null}
+
+        {health?.anthropicBaseUrl ? (
+          <div
+            role="alert"
+            className="flex items-start gap-2.5 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-xs text-amber-200"
+          >
+            <AlertTriangleIcon className="mt-0.5 size-4 shrink-0 text-amber-400" />
+            <div className="space-y-0.5">
+              <div className="font-medium text-foreground">
+                {health.anthropicBaseUrl.host
+                  ? gt("Claude Code is sending requests to {host}", {
+                      host: health.anthropicBaseUrl.host,
+                    })
+                  : gt("ANTHROPIC_BASE_URL is not a valid URL")}
+              </div>
+              <p className="text-muted-foreground">
+                {gt(
+                  "ANTHROPIC_BASE_URL is set in {location}, so Claude Code does not talk to Anthropic directly. This is expected with Bedrock, Vertex or a company gateway; otherwise remove it, then refresh.",
+                  { location: anthropicBaseUrlLocation(health.anthropicBaseUrl.source, gt) },
                 )}
               </p>
             </div>

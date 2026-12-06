@@ -1159,9 +1159,9 @@ impl CoreStore {
     }
 
     pub async fn list_projects(&self) -> Result<Vec<Project>, CoreError> {
-        let rows = match sqlx::query(&format!(
+        let rows = match sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {PROJECT_COLUMNS} FROM projects ORDER BY updated_at_ms DESC, name ASC"
-        ))
+        )))
         .fetch_all(self.db.reader())
         .await
         {
@@ -1180,9 +1180,9 @@ impl CoreStore {
     }
 
     pub async fn get_project(&self, project_id: &str) -> Result<Project, CoreError> {
-        let row_opt = match sqlx::query(&format!(
+        let row_opt = match sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {PROJECT_COLUMNS} FROM projects WHERE id = ?"
-        ))
+        )))
         .bind(project_id)
         .fetch_optional(self.db.reader())
         .await
@@ -1216,9 +1216,9 @@ impl CoreStore {
         }
 
         let canon_str = canonical.to_string_lossy().into_owned();
-        if let Ok(Some(existing_row)) = sqlx::query(&format!(
+        if let Ok(Some(existing_row)) = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {PROJECT_COLUMNS} FROM projects WHERE root_path = ?"
-        ))
+        )))
         .bind(&canon_str)
         .fetch_optional(self.db.reader())
         .await
@@ -1415,9 +1415,9 @@ impl CoreStore {
             Err(err) => return Err(db_err("begin ensure_scratch_project tx", err)),
         };
 
-        let existing_row = match sqlx::query(&format!(
+        let existing_row = match sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {PROJECT_COLUMNS} FROM projects WHERE root_path = ?"
-        ))
+        )))
         .bind(&canon_str)
         .fetch_optional(&mut *tx)
         .await
@@ -1690,7 +1690,7 @@ impl CoreStore {
             }
             sql.push_str(" ORDER BY te.created_at_ms DESC, te.seq DESC LIMIT ?");
 
-            let mut q = sqlx::query(&sql);
+            let mut q = sqlx::query(sqlx::AssertSqlSafe(sql));
             for pid in project_binds {
                 q = q.bind(pid);
             }
@@ -2826,9 +2826,9 @@ impl CoreStore {
     }
 
     pub async fn list_turns(&self, thread_id: &str) -> Result<Vec<Turn>, CoreError> {
-        let rows = match sqlx::query(&format!(
+        let rows = match sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {TURN_COLUMNS} FROM turns WHERE thread_id = ? ORDER BY turn_index ASC"
-        ))
+        )))
         .bind(thread_id)
         .fetch_all(self.db.reader())
         .await
@@ -2938,10 +2938,12 @@ impl CoreStore {
 
     /// One turn by ID, or `None` if it does not exist.
     pub async fn get_turn(&self, turn_id: &str) -> Result<Option<Turn>, CoreError> {
-        let row = match sqlx::query(&format!("SELECT {TURN_COLUMNS} FROM turns WHERE id = ?"))
-            .bind(turn_id)
-            .fetch_optional(self.db.reader())
-            .await
+        let row = match sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {TURN_COLUMNS} FROM turns WHERE id = ?"
+        )))
+        .bind(turn_id)
+        .fetch_optional(self.db.reader())
+        .await
         {
             Ok(row) => row,
             Err(err) => return Err(db_err("get_turn", err)),
@@ -3562,13 +3564,13 @@ impl CoreStore {
 
         let event_rows = match history_start_turn_index {
             Some(start_turn_index) => {
-                sqlx::query(&format!(
+                sqlx::query(sqlx::AssertSqlSafe(format!(
                     "SELECT thread_id, seq, turn_id, payload_json, created_at_ms \
                      FROM thread_events WHERE thread_id = ?1 AND seq > ?2 \
                      AND (turn_id IS NULL OR kind NOT IN {TURN_CONTENT_EVENT_KINDS_SQL} \
                        OR turn_id IN (SELECT id FROM turns WHERE thread_id = ?1 AND turn_index >= ?3)) \
                      ORDER BY seq ASC"
-                ))
+                )))
                 .bind(thread_id)
                 .bind(after_seq)
                 .bind(start_turn_index)
@@ -3650,13 +3652,13 @@ impl CoreStore {
             }
             _ => None,
         };
-        let rows = match sqlx::query(&format!(
+        let rows = match sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT thread_id, seq, turn_id, payload_json, created_at_ms \
              FROM thread_events WHERE thread_id = ?1 AND kind IN {TURN_CONTENT_EVENT_KINDS_SQL} \
              AND turn_id IN (SELECT id FROM turns WHERE thread_id = ?1 \
                AND turn_index >= ?2 AND turn_index < ?3) \
              ORDER BY seq ASC"
-        ))
+        )))
         .bind(thread_id)
         .bind(match window_start {
             Some(start) => start,
@@ -4104,20 +4106,20 @@ impl CoreStore {
     ) -> Result<Vec<ApprovalRuleRecord>, CoreError> {
         let rows = match project_id {
             Some(pid) => {
-                sqlx::query(&format!(
+                sqlx::query(sqlx::AssertSqlSafe(format!(
                     "SELECT {APPROVAL_RULE_COLUMNS} FROM approval_rules \
                      WHERE project_id = ? OR project_id IS NULL \
                      ORDER BY created_at_ms DESC, id ASC"
-                ))
+                )))
                 .bind(pid)
                 .fetch_all(self.db.reader())
                 .await
             }
             None => {
-                sqlx::query(&format!(
+                sqlx::query(sqlx::AssertSqlSafe(format!(
                     "SELECT {APPROVAL_RULE_COLUMNS} FROM approval_rules \
                      ORDER BY created_at_ms DESC, id ASC"
-                ))
+                )))
                 .fetch_all(self.db.reader())
                 .await
             }
@@ -4237,9 +4239,9 @@ impl CoreStore {
             }
             Err(err) => return Err(db_err("find approval rule", err)),
         };
-        let row = match sqlx::query(&format!(
+        let row = match sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {APPROVAL_RULE_COLUMNS} FROM approval_rules WHERE id = ?"
-        ))
+        )))
         .bind(&rule_id)
         .fetch_one(&mut *tx)
         .await

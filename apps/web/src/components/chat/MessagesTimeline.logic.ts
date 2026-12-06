@@ -454,15 +454,23 @@ export function resolveTimelineMinimapCurrentIndex(input: {
   if (input.visibleStart == null || input.visibleEnd == null) {
     return null;
   }
-  let precedingIndex: number | null = null;
-  for (const [index, rowIndex] of input.rowIndices.entries()) {
-    if (rowIndex >= input.visibleStart) {
-      // Prefer the first visible user message, otherwise the turn being read.
-      return rowIndex <= input.visibleEnd ? index : precedingIndex;
+  // `rowIndices` is ascending: binary-search the first turn starting at or after
+  // `visibleStart` so scroll ticks stay O(log N) on long threads.
+  const { rowIndices, visibleStart, visibleEnd } = input;
+  let low = 0;
+  let high = rowIndices.length;
+  while (low < high) {
+    const mid = (low + high) >>> 1;
+    if (rowIndices[mid]! < visibleStart) {
+      low = mid + 1;
+    } else {
+      high = mid;
     }
-    precedingIndex = index;
   }
-  return precedingIndex;
+  const precedingIndex = low > 0 ? low - 1 : null;
+  if (low === rowIndices.length) return precedingIndex;
+  // Prefer the first visible user message, otherwise the turn being read.
+  return rowIndices[low]! <= visibleEnd ? low : precedingIndex;
 }
 
 export function resolveTimelineMinimapHasPersistentGutter(sideGutter: number): boolean {

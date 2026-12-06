@@ -86,7 +86,6 @@ import {
   resolveTimelineIsAtEnd,
   resolveTimelineMinimapHasPersistentGutter,
   resolveTimelineMinimapCurrentIndex,
-  isTimelineMinimapTurnVisible,
   resolveTimelineMinimapVisibleRange,
   resolveTimelineMinimapHitStrip,
   TIMELINE_MINIMAP_TARGET_OFFSET,
@@ -99,6 +98,7 @@ import {
   areSelectedTimelineRowIdsEqual,
   computeSelectedTimelineRowIds,
   resolveTimelineItemType,
+  resolveVisibleMinimapItemRange,
 } from "./MessagesTimeline.performance";
 import { type ThreadFindMatch } from "./threadFind";
 import { useThreadFindNavigation } from "./useThreadFindNavigation";
@@ -945,6 +945,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
     size: true,
   };
 
+  const inViewMinimapStripsRef = useRef<ReadonlySet<HTMLSpanElement>>(new Set());
   const refreshMinimap = useStableCallback(() => {
     const state = listRef.current?.getState?.();
     if (restoringThreadPosition || state?.data !== rows) return;
@@ -966,20 +967,29 @@ const ConversationTimeline = memo(function ConversationTimeline({
           firstBufferedRow.getBoundingClientRect().top
         : state.scroll;
     const visibleRange = resolveTimelineMinimapVisibleRange({ ...state, scroll });
-    for (const [index, item] of minimapItems.entries()) {
-      const strip = minimapStripMap.get(item.id);
-      const inView = isTimelineMinimapTurnVisible(
-        item.rowIndex,
-        minimapItems[index + 1]?.rowIndex,
-        visibleRange.start,
-        visibleRange.end,
-      );
-      const next = inView ? "true" : "false";
-      // Avoid dirtying style state on every scroll tick for unchanged strips.
-      if (strip && strip.dataset.inView !== next) {
-        strip.dataset.inView = next;
+    // Long threads have thousands of strips: only touch the visible band and the
+    // strips that just left it, instead of walking every turn on each scroll tick.
+    const visibleItems = resolveVisibleMinimapItemRange(
+      minimapRowIndices,
+      visibleRange.start,
+      visibleRange.end,
+    );
+    const nextInViewStrips = new Set<HTMLSpanElement>();
+    if (visibleItems) {
+      for (let index = visibleItems.start; index <= visibleItems.end; index += 1) {
+        const strip = minimapStripMap.get(minimapItems[index]!.id);
+        if (!strip) continue;
+        nextInViewStrips.add(strip);
+        // Avoid dirtying style state on every scroll tick for unchanged strips.
+        if (strip.dataset.inView !== "true") strip.dataset.inView = "true";
       }
     }
+    for (const strip of inViewMinimapStripsRef.current) {
+      if (!nextInViewStrips.has(strip) && strip.dataset.inView !== "false") {
+        strip.dataset.inView = "false";
+      }
+    }
+    inViewMinimapStripsRef.current = nextInViewStrips;
     // Ignore rows ending within the offset minimap navigation leaves above its target, or
     // Next turn keeps retargeting the same row. 1px absorbs device-pixel scroll rounding.
     const currentInset = TIMELINE_MINIMAP_TARGET_OFFSET + 1;

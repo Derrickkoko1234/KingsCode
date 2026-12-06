@@ -1934,6 +1934,8 @@ enum PickSentinelError {
     MalformedAuthorizedPayload(String),
 }
 
+/// Used by the macOS native navigation-state sync, which can observe the denied sentinel URL.
+#[cfg(target_os = "macos")]
 fn is_sentinel_url_str(raw: &str) -> bool {
     match Url::parse(raw) {
         Ok(parsed) => navigation::is_preview_pick_sentinel_url(&parsed),

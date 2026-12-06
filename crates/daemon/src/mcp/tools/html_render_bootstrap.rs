@@ -63,7 +63,10 @@ fn has_meta_with(scan: &str, test: impl Fn(&str) -> bool) -> bool {
             rest = after;
             continue;
         }
-        let end = after.find('>').unwrap_or(after.len());
+        let end = match after.find('>') {
+            Some(end) => end,
+            None => after.len(),
+        };
         if after.get(..end).is_some_and(&test) {
             return true;
         }
@@ -117,11 +120,17 @@ fn blank_non_markup(html: &str) -> String {
         match skipped {
             Some(len) => {
                 out.push_str(&" ".repeat(len));
-                rest = from_tag.get(len..).unwrap_or_default();
+                rest = match from_tag.get(len..) {
+                    Some(remaining) => remaining,
+                    None => "",
+                };
             }
             None => {
                 out.push('<');
-                rest = from_tag.get(1..).unwrap_or_default();
+                rest = match from_tag.get(1..) {
+                    Some(remaining) => remaining,
+                    None => "",
+                };
             }
         }
     }

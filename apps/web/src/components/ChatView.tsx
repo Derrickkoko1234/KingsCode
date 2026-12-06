@@ -1639,7 +1639,7 @@ export default function ChatView(props: ChatViewProps) {
       : providerStartingStartedAtMs + SLOW_PROVIDER_START_MS,
   );
   const activeRunPreparing = activeActivityRun?.status === "preparing";
-  const sendQueuesBehindSetup =
+  const runQueuesBehindSetup =
     isServerThread && (activeRunPreparing || activeActivityRun?.status === "starting");
   const [setupQueueSendThreadKey, setSetupQueueSendThreadKey] = useState<string | null>(null);
   const downloadFileAttachment = async (attachment: ChatFileAttachment) => {
@@ -1733,6 +1733,7 @@ export default function ChatView(props: ChatViewProps) {
   const {
     worktreeSetup,
     isPreparingWorktree,
+    sendQueuesBehindSetup,
     blocksSend: worktreeSetupBlocksSend,
     retryableRunIds: retryableWorkspacePreparationRunIds,
     begin: beginWorktreeSetup,
@@ -1747,7 +1748,8 @@ export default function ChatView(props: ChatViewProps) {
     serverProjection,
     activityRun: activeActivityRun,
     localPreparing: isLocallyPreparingWorktree,
-    sendQueuesBehindSetup,
+    isServerThread,
+    sendQueuesBehindSetup: runQueuesBehindSetup,
     // Include optimistic sends to retire the row before the server echo.
     followUpSent: timelineMessages.filter((message) => message.role === "user").length > 1,
   });

@@ -56,6 +56,7 @@ import {
   ProjectFaviconPickerDialog,
 } from "./ProjectFaviconPickerDialog";
 import { ProjectActionsSettings } from "./ProjectActionsSettings";
+import { ProjectEnvVarsSection } from "./ProjectEnvVarsSection";
 import { ApprovalRulesPanel } from "./ApprovalRulesPanel";
 import { ProjectDefaultsSettings } from "./ProjectDefaultsSettings";
 import { ProjectRepositoriesSettings } from "./ProjectRepositoriesSettings";
@@ -811,6 +812,7 @@ function ProjectDetail({
         </SettingsSection>
         <ProjectDefaultsSettings category="project" />
         <ProjectActionsSettings />
+        <ProjectEnvVarsSection projectId={group.id} members={group.memberProjects} />
         <ProjectClaudeTrustSettings projectId={group.id} members={group.memberProjects} />
         <ApprovalRulesPanel projectId={group.id} projectName={group.displayName} />
         {KINGSCODE_SUPPORTS.projectRepositories ? (

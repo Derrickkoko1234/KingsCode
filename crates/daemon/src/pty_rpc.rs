@@ -305,6 +305,28 @@ fn spawn_attach_forwarders(
     }
 }
 
+/// Resolves the project's configured environment variables for `thread_id` and overlays any
+/// explicit caller-provided variables on top so per-command overrides win.
+async fn merged_pty_env(
+    state: &DaemonState,
+    thread_id: &str,
+    explicit: Option<BTreeMap<String, String>>,
+) -> BTreeMap<String, String> {
+    let mut env_map = match state.store.get_thread(thread_id).await {
+        Ok(thread) => match state.store.get_project(&thread.project_id).await {
+            Ok(project) => project.env_vars,
+            Err(_) => BTreeMap::new(),
+        },
+        Err(_) => BTreeMap::new(),
+    };
+    if let Some(overrides) = explicit {
+        for (key, value) in overrides {
+            env_map.insert(key, value);
+        }
+    }
+    env_map
+}
+
 /// Dispatches `pty.*` WebSocket RPCs.
 pub(crate) async fn dispatch_pty_rpc(
     state: &Arc<DaemonState>,
@@ -320,10 +342,7 @@ pub(crate) async fn dispatch_pty_rpc(
                 Ok(p) => p,
                 Err(e) => return Err(e),
             };
-            let env_map = match parsed.env {
-                Some(m) => m,
-                None => BTreeMap::new(),
-            };
+            let env_map = merged_pty_env(state, &parsed.thread_id, parsed.env).await;
             let snap = match state
                 .pty_manager
                 .open_or_get(PtySessionConfig {
@@ -359,10 +378,7 @@ pub(crate) async fn dispatch_pty_rpc(
                 Ok(p) => p,
                 Err(e) => return Err(e),
             };
-            let env_map = match parsed.env {
-                Some(m) => m,
-                None => BTreeMap::new(),
-            };
+            let env_map = merged_pty_env(state, &parsed.thread_id, parsed.env).await;
             let max_history = parsed
                 .max_history_bytes
                 .and_then(|v| usize::try_from(v).ok());

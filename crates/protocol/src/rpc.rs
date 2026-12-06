@@ -1,5 +1,7 @@
 //! Typed RPC request parameter and response result schemas for Phase 1 methods.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
@@ -137,6 +139,10 @@ pub struct ProjectUpdateParams {
     #[serde(default)]
     #[ts(optional)]
     pub untrack_folders: Option<Vec<String>>,
+    /// Replaces the project's environment variable map when present.
+    #[serde(default)]
+    #[ts(optional)]
+    pub env_vars: Option<BTreeMap<String, String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

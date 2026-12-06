@@ -839,10 +839,16 @@ pub async fn create_worktree(
         return Err(err);
     }
 
-    let canon_dest = match dunce::canonicalize(&dest_path) {
-        Ok(p) => p.to_string_lossy().into_owned(),
-        Err(_) => dest_str,
+    let canon_dest_path = match dunce::canonicalize(&dest_path) {
+        Ok(p) => p,
+        Err(_) => dest_path.clone(),
     };
+
+    // Best-effort post-creation seeding (.worktreeinclude ignored files + CoW node_modules)
+    // before returning so any subsequent setup script sees the seeded files and dependencies.
+    crate::worktree_seed::seed_worktree(runner, &repo_root, &canon_dest_path, base_env).await;
+
+    let canon_dest = canon_dest_path.to_string_lossy().into_owned();
 
     Ok(CreatedWorktree {
         path: canon_dest,

@@ -1083,7 +1083,16 @@ mod tests {
             .run_ok(
                 repo_path,
                 env,
-                &["commit", "-m", message, "--no-gpg-sign"],
+                &[
+                    "-c",
+                    "user.name=KingsCode Test",
+                    "-c",
+                    "user.email=test@kingscode.invalid",
+                    "commit",
+                    "-m",
+                    message,
+                    "--no-gpg-sign",
+                ],
                 false,
                 DEFAULT_GIT_READ_TIMEOUT,
             )

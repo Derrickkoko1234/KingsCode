@@ -1,6 +1,7 @@
 //! Embedded Axum HTTP + WebSocket daemon coordinating `crates/core`,
 //! `crates/env`, and `crates/agents` with strict loopback/token/origin security.
 
+pub mod agent_sessions;
 pub mod app_icon;
 pub mod auth;
 pub mod automation_engine;

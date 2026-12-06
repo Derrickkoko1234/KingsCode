@@ -14,6 +14,7 @@ pub mod native_mcp;
 pub mod network_retry;
 pub mod probe;
 pub mod process;
+pub mod session_import;
 pub mod skills;
 pub mod subq;
 pub mod text_generation;

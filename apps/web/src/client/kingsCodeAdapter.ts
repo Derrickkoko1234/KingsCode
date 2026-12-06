@@ -176,6 +176,7 @@ import {
   ThreadId,
   TurnItemId,
   WS_METHODS,
+  type AgentSessionImportInput,
   type AssetCreateUrlInput,
   type AssetCreateUrlResult,
   type AttachmentCreateUploadUrlInput,
@@ -426,6 +427,14 @@ import {
   stripClaudeAgentReportMarkup,
   webFetchAgentToolCall,
 } from "./kingsCodeToolPresentation";
+import {
+  agentSessionImportParams,
+  type DaemonAgentSessionImportResult,
+  type DaemonAgentSessionScanResult,
+  mapAgentSessionImportError,
+  mapAgentSessionImportResult,
+  mapAgentSessionScanResult,
+} from "./kingsCodeAgentSessions";
 import {
   buildSecretRequestItem,
   presentKingsCodeToolItem,
@@ -12036,6 +12045,21 @@ export function createKingsCodeRpcSessionLayer(
               return runDaemonRpc("attachment.delete", {
                 attachmentId: input.attachmentId,
               }).pipe(Effect.asVoid);
+            }
+            case WS_METHODS.agentSessionsScan: {
+              return runDaemonRpc<DaemonAgentSessionScanResult>("agent_sessions.scan").pipe(
+                Effect.map((res) => mapAgentSessionScanResult(res)),
+              );
+            }
+            case WS_METHODS.agentSessionsImport: {
+              const input = payload as AgentSessionImportInput;
+              return runDaemonRpc<DaemonAgentSessionImportResult>(
+                "agent_sessions.import",
+                agentSessionImportParams(input),
+              ).pipe(
+                Effect.map(mapAgentSessionImportResult),
+                Effect.mapError((error) => mapAgentSessionImportError(error, input)),
+              );
             }
             case WS_METHODS.assetsPersistChatAttachments: {
               const input = payload as PersistChatAttachmentsInput;

@@ -3130,7 +3130,7 @@ async fn user_frame(text: &str, attachments: &[AttachmentRef]) -> Value {
 }
 
 /// ACP-style tool kind for a Claude Code tool name.
-fn claude_tool_kind(name: &str) -> &'static str {
+pub(crate) fn claude_tool_kind(name: &str) -> &'static str {
     match name {
         "Bash" | "BashOutput" | "KillShell" => "execute",
         "Read" => "read",
@@ -3143,7 +3143,7 @@ fn claude_tool_kind(name: &str) -> &'static str {
 }
 
 /// Short label for a tool call: the tool name plus its command, path or pattern.
-fn tool_title(name: &str, input: &Value) -> String {
+pub(crate) fn tool_title(name: &str, input: &Value) -> String {
     let detail = [
         "command",
         "file_path",

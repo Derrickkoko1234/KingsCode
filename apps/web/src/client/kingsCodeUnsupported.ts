@@ -8,7 +8,6 @@ import {
   ORCHESTRATION_V2_WS_METHODS,
   WS_METHODS,
   WsRpcGroup,
-  type AgentSessionScanResult,
   type AuthAccessStreamEvent,
   type DeviceServiceState,
   type IssueTrackerConnectionList,
@@ -25,9 +24,6 @@ import * as Stream from "effect/Stream";
 
 import { KINGSCODE_PULL_REQUEST_METHODS } from "./kingsCodePullRequests";
 import { AUTOMATION_RPC_METHODS } from "./kingsCodeAutomation";
-
-/** A timestamp for "never": nothing was scanned to produce these empty answers. */
-const NEVER_SCANNED_AT = "1970-01-01T00:00:00.000Z";
 
 /**
  * Methods `invokeRpcMethod` in `kingsCodeAdapter.ts` answers itself. The contract test compares
@@ -80,6 +76,8 @@ export const WIRED_RPC_METHODS: ReadonlySet<string> = new Set<string>([
   ORCHESTRATION_V2_WS_METHODS.forceStopThread,
   ORCHESTRATION_V2_WS_METHODS.subscribeCommandOutput,
   ORCHESTRATION_V2_WS_METHODS.launchThread,
+  WS_METHODS.agentSessionsScan,
+  WS_METHODS.agentSessionsImport,
   ORCHESTRATION_V2_WS_METHODS.searchThreads,
   ORCHESTRATION_V2_WS_METHODS.searchThread,
   ORCHESTRATION_V2_WS_METHODS.searchThreadStream,
@@ -154,10 +152,6 @@ export const EMPTY_RPC_VALUES: ReadonlyMap<string, unknown> = new Map<string, un
   // Projects and files
   [WS_METHODS.workspaceTaskFolder, { taskFolder: null } satisfies WorkspaceTaskFolderResult],
   [WS_METHODS.workspaceLayoutCommands, { commands: [] } satisfies WorkspaceLayoutCommandsResult],
-  [
-    WS_METHODS.agentSessionsScan,
-    { candidates: [], scannedAt: NEVER_SCANNED_AT } satisfies AgentSessionScanResult,
-  ],
 
   // Threads
   [
@@ -231,7 +225,6 @@ export const UNAVAILABLE_RPC_FEATURES: ReadonlyMap<string, string> = new Map<str
   [WS_METHODS.projectsCreateFromThread, "Creating a project from a thread"],
   [WS_METHODS.workspaceAddTaskFolderRepository, "Adding a repository to a task folder"],
   [WS_METHODS.workspaceApproveLayoutCommands, "Approving worktree layout commands"],
-  [WS_METHODS.agentSessionsImport, "Importing agent sessions"],
 
   // MCP apps
   [WS_METHODS.mcpAppsCallTool, "Running MCP app tools"],

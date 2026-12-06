@@ -41,6 +41,7 @@ import { projectEnvironment } from "../../state/projects";
 import { ProjectFavicon } from "../ProjectFavicon";
 import { Alert, AlertDescription } from "../ui/alert";
 import { Button } from "../ui/button";
+import { useImportCliSessions } from "../sidebar/useImportCliSessions";
 import { Input } from "../ui/input";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Switch } from "../ui/switch";
@@ -370,6 +371,38 @@ function ProjectClaudeTrustSettings({
             onCheckedChange={(checked) => void handleToggle(Boolean(checked))}
             aria-label={gt("Trust project .claude settings")}
           />
+        }
+      />
+    </SettingsSection>
+  );
+}
+
+/** Imports Claude Code and Codex CLI sessions recorded in the project's folder as threads. */
+function ProjectCliSessionImportSettings({ group }: { readonly group: SidebarProjectSnapshot }) {
+  const gt = useGT();
+  const importCliSessions = useImportCliSessions();
+  const [importing, setImporting] = useState(false);
+  const handleImport = async () => {
+    setImporting(true);
+    await importCliSessions(group).catch(() => undefined);
+    setImporting(false);
+  };
+  return (
+    <SettingsSection id="cli-session-import" title={gt("CLI sessions")}>
+      <SettingsRow
+        title={gt("Import CLI sessions")}
+        description={gt(
+          "Add the Claude Code and Codex sessions you ran in this folder outside KingsCode as threads. Each one continues the same CLI conversation.",
+        )}
+        control={
+          <Button
+            size="xs"
+            variant="outline"
+            disabled={importing}
+            onClick={() => void handleImport()}
+          >
+            {importing ? gt("Importing…") : gt("Import")}
+          </Button>
         }
       />
     </SettingsSection>
@@ -812,6 +845,7 @@ function ProjectDetail({
         <ProjectDefaultsSettings category="project" />
         <ProjectActionsSettings />
         <ProjectClaudeTrustSettings projectId={group.id} members={group.memberProjects} />
+        <ProjectCliSessionImportSettings group={group} />
         <ApprovalRulesPanel projectId={group.id} projectName={group.displayName} />
         {KINGSCODE_SUPPORTS.projectRepositories ? (
           <ProjectRepositoriesSettings members={group.memberProjects} />

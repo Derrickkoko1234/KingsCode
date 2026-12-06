@@ -15,6 +15,7 @@ mod bot_runner;
 mod bot_templates;
 pub mod diagnostics;
 pub mod git_rpc;
+pub mod host_resources;
 pub mod http;
 pub mod keybindings_file;
 pub mod local_servers;

@@ -1024,6 +1024,18 @@ async fn dispatch_rpc_inner(
                 .background_policy();
             serialize_result(state.background.status(&policy, &state.sleep_inhibitor))
         }
+        "system.host_resources" => {
+            let data_dir = state.data_dir.clone();
+            match tokio::task::spawn_blocking(move || crate::host_resources::sample(&data_dir))
+                .await
+            {
+                Ok(result) => serialize_result(result),
+                Err(err) => Err(RpcError {
+                    code: "internal_error".to_string(),
+                    message: format!("Reading host resources failed: {err}"),
+                }),
+            }
+        }
         "telemetry.status" => serialize_result(state.telemetry.status()),
         "telemetry.set_consent" => {
             let parsed: TelemetrySetConsentParams = match parse_params(params) {

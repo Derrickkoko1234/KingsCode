@@ -6,7 +6,8 @@
 //! callers) and may navigate only to `http:`, `https:`, and `about:blank`.
 
 use std::collections::HashMap;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -28,6 +29,12 @@ const MAX_ZOOM_FACTOR: f64 = 5.0;
 const MAX_FAVICON_DATA_URL_BYTES: usize = 8_192;
 const DEFAULT_PROFILE_ID: &str = "default";
 const INCOGNITO_PROFILE_ID: &str = "incognito";
+/// A hidden preview tab's webview is destroyed after it has been hidden this long; the tab
+/// keeps its URL, title and settings and gets a new webview the next time it is shown.
+const PREVIEW_IDLE_TTL: Duration = Duration::from_secs(5 * 60);
+/// Most preview webviews kept alive at once. Beyond it, hidden tabs lose their webviews,
+/// least recently shown first. Visible tabs always keep theirs.
+const MAX_LIVE_PREVIEW_WEBVIEWS: usize = 3;
 
 /// Logical pixel rectangle relative to the main window content area.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -142,6 +149,16 @@ struct PreviewTabRecord {
     bounds: PreviewBounds,
     favicon_data_url: Option<String>,
     favicon_page_url: Option<String>,
+    /// The tab has a child webview. False once an idle hidden tab's webview was destroyed to
+    /// save memory; it is rebuilt from this record when the tab is shown or used again.
+    live: bool,
+    /// When the tab was last visible (or was created hidden); idle eviction counts from here.
+    hidden_since: Instant,
+    /// The inspector was asked for, so rebuilt webviews keep it enabled.
+    devtools: bool,
+    /// How many times the webview was rebuilt; part of its label, so a new webview never
+    /// takes the label of one still closing.
+    generation: u32,
     #[cfg(target_os = "macos")]
     kvo_observer: Option<macos::SendableKvoObserver>,
 }
@@ -180,10 +197,121 @@ impl PreviewTabRecord {
     }
 }
 
+#[derive(Default)]
+struct SweeperWakeState {
+    wake_seq: u64,
+    shutdown: bool,
+}
+
 /// Managed Tauri state tracking all open preview child webviews.
 #[derive(Default)]
 pub struct PreviewManager {
+    /// Strictly outer to `tabs`: serializes webview rebuilds and `app.get_webview` lookups so
+    /// concurrent IPC calls never observe a newly rebuilt label before `spawn_child_webview`
+    /// finishes mounting it. Never acquire while holding `tabs` or inside webview callbacks.
+    rebuild_lock: Mutex<()>,
     tabs: Mutex<HashMap<String, PreviewTabRecord>>,
+    /// The idle sweep thread was started (on the first tab).
+    sweeper_started: AtomicBool,
+    sweeper_wake: std::sync::Arc<(std::sync::Mutex<SweeperWakeState>, std::sync::Condvar)>,
+}
+
+fn notify_sweeper(manager: &PreviewManager) {
+    let (lock, cvar) = &*manager.sweeper_wake;
+    if let Ok(mut state) = lock.lock() {
+        state.wake_seq = state.wake_seq.wrapping_add(1);
+        cvar.notify_all();
+    }
+}
+
+fn shutdown_sweeper(manager: &PreviewManager) {
+    let (lock, cvar) = &*manager.sweeper_wake;
+    if let Ok(mut state) = lock.lock() {
+        state.shutdown = true;
+        state.wake_seq = state.wake_seq.wrapping_add(1);
+        cvar.notify_all();
+    }
+}
+
+/// What a webview is built from: a new tab's settings, or a tab record being rebuilt.
+struct WebviewSpec {
+    label: String,
+    url: Url,
+    profile_id: String,
+    bounds: PreviewBounds,
+    visible: bool,
+    zoom_factor: f64,
+    /// Applied through WebKit's appearance API, which only exists on macOS.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    color_scheme: String,
+    devtools: bool,
+}
+
+/// One tab as seen by idle eviction.
+#[derive(Debug, Clone, Copy)]
+struct PreviewLiveness<'a> {
+    tab_id: &'a str,
+    live: bool,
+    visible: bool,
+    hidden_since: Instant,
+}
+
+/// The hidden tabs whose webviews to destroy at `now`: every live one hidden for `idle_ttl`,
+/// then, while more than `max_live` webviews would stay alive, the least recently shown of the
+/// remaining hidden ones. Visible tabs are never chosen.
+fn select_preview_evictions(
+    tabs: &[PreviewLiveness<'_>],
+    now: Instant,
+    idle_ttl: Duration,
+    max_live: usize,
+) -> Vec<String> {
+    let mut evicted = Vec::new();
+    let mut live_count = 0usize;
+    let mut kept_hidden: Vec<&PreviewLiveness<'_>> = Vec::new();
+    for tab in tabs.iter().filter(|tab| tab.live) {
+        if tab.visible {
+            live_count += 1;
+        } else if now.saturating_duration_since(tab.hidden_since) >= idle_ttl {
+            evicted.push(tab.tab_id.to_string());
+        } else {
+            live_count += 1;
+            kept_hidden.push(tab);
+        }
+    }
+    kept_hidden.sort_by_key(|tab| tab.hidden_since);
+    for tab in kept_hidden {
+        if live_count <= max_live {
+            break;
+        }
+        evicted.push(tab.tab_id.to_string());
+        live_count -= 1;
+    }
+    evicted
+}
+
+/// Shortest remaining time until any live hidden tab reaches `idle_ttl`, or `None` when zero
+/// live hidden tabs exist so the idle sweeper can park with zero wakeups.
+fn next_preview_eviction_delay(
+    tabs: &[PreviewLiveness<'_>],
+    now: Instant,
+    idle_ttl: Duration,
+) -> Option<Duration> {
+    tabs.iter()
+        .filter(|tab| tab.live && !tab.visible)
+        .map(|tab| idle_ttl.saturating_sub(now.saturating_duration_since(tab.hidden_since)))
+        .min()
+}
+
+/// Returns whether an asynchronous webview callback still belongs to the tab's currently
+/// live webview generation.
+fn should_apply_tab_update(record_live: bool, record_label: &str, expected_label: &str) -> bool {
+    record_live && record_label == expected_label
+}
+
+/// Whether preview webviews get the inspector: always in debug builds, otherwise once the
+/// user asks for it with "Open DevTools".
+fn devtools_enabled(requested: bool) -> bool {
+    cfg!(debug_assertions) || requested
 }
 
 fn now_ms() -> i64 {
@@ -312,22 +440,101 @@ fn emit_tab_state(app: &tauri::AppHandle, tab_id: &str, payload: PreviewTabState
     emit_to_main(app, PREVIEW_STATE_EVENT, payload);
 }
 
+/// The tab's webview, rebuilt first if idle eviction destroyed it.
 fn lookup_webview(
     app: &tauri::AppHandle,
     manager: &PreviewManager,
     tab_id: &str,
 ) -> Result<(String, Webview), String> {
-    let label = {
-        let guard = manager.tabs.lock();
-        match guard.get(tab_id) {
-            Some(record) => record.label.clone(),
-            None => return Err(format!("Unknown preview tab: {tab_id}")),
+    let _rebuild_guard = manager.rebuild_lock.lock();
+    let rebuild = {
+        let mut guard = manager.tabs.lock();
+        let Some(record) = guard.get_mut(tab_id) else {
+            return Err(format!("Unknown preview tab: {tab_id}"));
+        };
+        if record.live {
+            None
+        } else {
+            match prepare_rebuild(tab_id, record) {
+                Ok(plan) => Some(plan),
+                Err(err) => return Err(err),
+            }
         }
     };
-    match app.get_webview(&label) {
-        Some(webview) => Ok((label, webview)),
-        None => Err(format!("Preview webview '{label}' is not mounted")),
+    let Some((spec, payload)) = rebuild else {
+        let label = {
+            let guard = manager.tabs.lock();
+            match guard.get(tab_id) {
+                Some(record) => record.label.clone(),
+                None => return Err(format!("Unknown preview tab: {tab_id}")),
+            }
+        };
+        return match app.get_webview(&label) {
+            Some(webview) => Ok((label, webview)),
+            None => Err(format!("Preview webview '{label}' is not mounted")),
+        };
+    };
+    let label = spec.label.clone();
+    match spawn_child_webview(app, tab_id, spec) {
+        Ok(webview) => {
+            debug!(tab_id, label = %label, "rebuilt evicted preview webview");
+            emit_tab_state(app, tab_id, payload);
+            Ok((label, webview))
+        }
+        Err(err) => {
+            if let Some(record) = manager.tabs.lock().get_mut(tab_id)
+                && record.label == label
+            {
+                record.live = false;
+            }
+            Err(err)
+        }
     }
+}
+
+/// Marks an evicted tab live under a new label and returns what to build its webview from,
+/// with the state to report: it reloads the page it was on (its back/forward history is gone).
+fn prepare_rebuild(
+    tab_id: &str,
+    record: &mut PreviewTabRecord,
+) -> Result<(WebviewSpec, PreviewTabStatePayload), String> {
+    let target = match record.pending_url.as_deref().filter(|url| !url.is_empty()) {
+        Some(pending) => Some(pending.to_string()),
+        None if record.url.is_empty() => None,
+        None => Some(record.url.clone()),
+    };
+    let (url, is_loading) = match parse_initial_preview_url(target.as_deref()) {
+        Ok(parsed) => parsed,
+        Err(_) => match parse_initial_preview_url(None) {
+            Ok(blank) => blank,
+            Err(err) => return Err(err),
+        },
+    };
+    record.generation = record.generation.wrapping_add(1);
+    record.label = format!("{}-r{}", webview_label_for_tab(tab_id), record.generation);
+    record.live = true;
+    // Being used again counts as being shown, so the sweep does not evict it right away.
+    record.hidden_since = Instant::now();
+    record.committed_current_load = false;
+    record.load_failed = None;
+    record.can_go_back = false;
+    record.can_go_forward = false;
+    record.loading = is_loading;
+    if is_loading {
+        record.url = url.as_str().to_string();
+        record.pending_url = Some(url.as_str().to_string());
+    }
+    let spec = WebviewSpec {
+        label: record.label.clone(),
+        url,
+        profile_id: record.profile_id.clone(),
+        bounds: record.bounds,
+        visible: record.visible,
+        zoom_factor: record.zoom_factor,
+        color_scheme: record.color_scheme.clone(),
+        devtools: devtools_enabled(record.devtools),
+    };
+    Ok((spec, record.to_payload(tab_id)))
 }
 
 fn parse_initial_preview_url(raw: Option<&str>) -> Result<(Url, bool), String> {
@@ -358,6 +565,7 @@ fn request_favicon_capture(app: &tauri::AppHandle, webview: &Webview, tab_id: St
     })()"#;
 
     let app_handle = app.clone();
+    let expected_label = webview.label().to_string();
     let _ = webview.eval_with_callback(FAVICON_SCRIPT, move |raw_json| {
         let decoded = match serde_json::from_str::<String>(&raw_json) {
             Ok(value) => value,
@@ -373,16 +581,20 @@ fn request_favicon_capture(app: &tauri::AppHandle, webview: &Webview, tab_id: St
             let mut guard = manager.tabs.lock();
             match guard.get_mut(&tab_id) {
                 Some(record) => {
-                    let unchanged = record.url.is_empty()
-                        || record.url == "about:blank"
-                        || (record.favicon_data_url.as_deref() == Some(data_url.as_str())
-                            && record.favicon_page_url.as_deref() == Some(record.url.as_str()));
-                    if unchanged {
+                    if !should_apply_tab_update(record.live, &record.label, &expected_label) {
                         None
                     } else {
-                        record.favicon_data_url = Some(data_url);
-                        record.favicon_page_url = Some(record.url.clone());
-                        Some(record.to_payload(&tab_id))
+                        let unchanged = record.url.is_empty()
+                            || record.url == "about:blank"
+                            || (record.favicon_data_url.as_deref() == Some(data_url.as_str())
+                                && record.favicon_page_url.as_deref() == Some(record.url.as_str()));
+                        if unchanged {
+                            None
+                        } else {
+                            record.favicon_data_url = Some(data_url);
+                            record.favicon_page_url = Some(record.url.clone());
+                            Some(record.to_payload(&tab_id))
+                        }
                     }
                 }
                 None => None,
@@ -398,9 +610,10 @@ fn sync_native_nav_state(app: &tauri::AppHandle, webview: &Webview, tab_id: Stri
     #[cfg(target_os = "macos")]
     {
         let app_handle = app.clone();
+        let expected_label = webview.label().to_string();
         let _ = webview.with_webview(move |platform| {
             let snapshot = macos::read_nav_snapshot(platform.inner());
-            apply_native_nav_snapshot(&app_handle, &tab_id, snapshot);
+            apply_native_nav_snapshot(&app_handle, &tab_id, &expected_label, snapshot);
         });
     }
     #[cfg(not(target_os = "macos"))]
@@ -413,6 +626,7 @@ fn sync_native_nav_state(app: &tauri::AppHandle, webview: &Webview, tab_id: Stri
 fn apply_native_nav_snapshot(
     app: &tauri::AppHandle,
     tab_id: &str,
+    expected_label: &str,
     snapshot: macos::NativeNavSnapshot,
 ) {
     let Some(manager) = app.try_state::<PreviewManager>() else {
@@ -423,6 +637,9 @@ fn apply_native_nav_snapshot(
         let Some(record) = guard.get_mut(tab_id) else {
             return;
         };
+        if !should_apply_tab_update(record.live, &record.label, expected_label) {
+            return;
+        }
         let mut changed = false;
 
         if record.can_go_back != snapshot.can_go_back {
@@ -487,6 +704,173 @@ fn apply_native_nav_snapshot(
     }
 }
 
+/// Builds the tab's child webview inside `"main"` from `spec`.
+fn spawn_child_webview(
+    app: &tauri::AppHandle,
+    tab_id: &str,
+    spec: WebviewSpec,
+) -> Result<Webview, String> {
+    let app_for_new_window = app.clone();
+    let tab_id_for_new_window = tab_id.to_string();
+    let app_for_title = app.clone();
+    let tab_id_for_title = tab_id.to_string();
+    let app_for_page_load = app.clone();
+    let tab_id_for_page_load = tab_id.to_string();
+
+    let mut builder = WebviewBuilder::new(&spec.label, WebviewUrl::External(spec.url))
+        .devtools(spec.devtools)
+        .focused(false)
+        .on_navigation(navigation::is_allowed_preview_navigation_url)
+        .on_new_window(move |url, _features| {
+            if navigation::is_allowed_preview_navigation_url(&url) && url.as_str() != "about:blank"
+            {
+                emit_to_main(
+                    &app_for_new_window,
+                    PREVIEW_NEW_WINDOW_EVENT,
+                    PreviewNewWindowPayload {
+                        tab_id: tab_id_for_new_window.clone(),
+                        url: url.as_str().to_string(),
+                        background: false,
+                    },
+                );
+            }
+            NewWindowResponse::Deny
+        })
+        .on_document_title_changed(move |webview, title| {
+            let Some(state) = app_for_title.try_state::<PreviewManager>() else {
+                return;
+            };
+            let payload_opt = {
+                let mut guard = state.tabs.lock();
+                match guard.get_mut(&tab_id_for_title) {
+                    // Ignores a replaced or evicted webview that is still closing.
+                    Some(record)
+                        if should_apply_tab_update(record.live, &record.label, webview.label()) =>
+                    {
+                        if record.title != title {
+                            record.title = title;
+                            Some(record.to_payload(&tab_id_for_title))
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(payload) = payload_opt {
+                emit_tab_state(&app_for_title, &tab_id_for_title, payload);
+            }
+            sync_native_nav_state(&app_for_title, &webview, tab_id_for_title.clone());
+        })
+        .on_page_load(move |webview, payload| {
+            let Some(state) = app_for_page_load.try_state::<PreviewManager>() else {
+                return;
+            };
+            let loaded_url = payload.url().as_str().to_string();
+            let event_kind = payload.event();
+            let state_payload = {
+                let mut guard = state.tabs.lock();
+                match guard.get_mut(&tab_id_for_page_load) {
+                    Some(record)
+                        if should_apply_tab_update(record.live, &record.label, webview.label()) =>
+                    {
+                        match event_kind {
+                            PageLoadEvent::Started => {
+                                record.committed_current_load = true;
+                                record.load_failed = None;
+                                if loaded_url != "about:blank" {
+                                    record.loading = true;
+                                    record.url = loaded_url.clone();
+                                    record.pending_url = Some(loaded_url);
+                                }
+                            }
+                            PageLoadEvent::Finished => {
+                                record.loading = false;
+                                record.load_failed = None;
+                                if loaded_url == "about:blank" {
+                                    if record.pending_url.is_none() {
+                                        record.url.clear();
+                                    }
+                                } else {
+                                    record.committed_current_load = true;
+                                    record.url = loaded_url;
+                                    record.pending_url = None;
+                                }
+                            }
+                        }
+                        Some(record.to_payload(&tab_id_for_page_load))
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(next_payload) = state_payload {
+                emit_tab_state(&app_for_page_load, &tab_id_for_page_load, next_payload);
+            }
+            sync_native_nav_state(&app_for_page_load, &webview, tab_id_for_page_load.clone());
+            if matches!(event_kind, PageLoadEvent::Finished) {
+                request_favicon_capture(&app_for_page_load, &webview, tab_id_for_page_load.clone());
+            }
+        });
+
+    if let Some(store_id) = data_store_id_for_profile(&spec.profile_id) {
+        builder = builder.data_store_identifier(store_id);
+    } else {
+        builder = builder.incognito(true);
+    }
+
+    let Some(main_window) = app.get_window(MAIN_WEBVIEW_LABEL) else {
+        return Err("Main window is not available".to_string());
+    };
+    let bounds = spec.bounds;
+    let child_webview = match main_window.add_child(
+        builder,
+        LogicalPosition::new(bounds.x, bounds.y),
+        LogicalSize::new(bounds.width, bounds.height),
+    ) {
+        Ok(webview) => webview,
+        Err(err) => return Err(format!("Failed to create preview webview: {err}")),
+    };
+
+    if !spec.visible {
+        let _ = child_webview.hide();
+    }
+    if (spec.zoom_factor - 1.0).abs() > f64::EPSILON {
+        let _ = child_webview.set_zoom(spec.zoom_factor);
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let app_for_kvo = app.clone();
+        let tab_id_for_kvo = tab_id.to_string();
+        let scheme_for_mac = spec.color_scheme.clone();
+        let label_for_kvo = spec.label.clone();
+        let _ = child_webview.with_webview(move |platform| {
+            macos::set_appearance(platform.inner(), &scheme_for_mac);
+            let observer = macos::attach_kvo_observer(
+                platform.inner(),
+                app_for_kvo.clone(),
+                tab_id_for_kvo.clone(),
+                label_for_kvo.clone(),
+            );
+            if let Some(observer) = observer
+                && let Some(state) = app_for_kvo.try_state::<PreviewManager>()
+            {
+                let mut guard = state.tabs.lock();
+                match guard.get_mut(&tab_id_for_kvo) {
+                    Some(record) if record.label == label_for_kvo => {
+                        if let Some(previous) = record.kvo_observer.replace(observer) {
+                            previous.detach_on_main_thread();
+                        }
+                    }
+                    _ => observer.detach_on_main_thread(),
+                }
+            }
+        });
+    }
+
+    Ok(child_webview)
+}
+
 /// Creates (or updates if already present) a native child preview webview inside `"main"`.
 #[tauri::command]
 pub fn preview_create_tab(
@@ -525,6 +909,7 @@ pub fn preview_create_tab(
     let want_visible = input.visible == Some(true) && input.bounds.is_some();
 
     // Idempotent fast-path if the tab already exists.
+    let rebuild_guard = manager.rebuild_lock.lock();
     let existing = {
         let mut guard = manager.tabs.lock();
         if let Some(record) = guard.get_mut(&tab_id) {
@@ -533,13 +918,38 @@ pub fn preview_create_tab(
             if input.bounds.is_some() {
                 record.bounds = bounds;
             }
+            if record.visible && !want_visible {
+                record.hidden_since = Instant::now();
+            }
             record.visible = want_visible;
-            Some((record.label.clone(), record.to_payload(&tab_id)))
+            Some((
+                record.label.clone(),
+                record.live,
+                record.to_payload(&tab_id),
+            ))
         } else {
             None
         }
     };
-    if let Some((label, payload)) = existing {
+    if let Some((label, live, payload)) = existing {
+        if !live && want_visible {
+            drop(rebuild_guard);
+            // Idle eviction destroyed its webview: rebuild it, shown, from the record.
+            if let Err(err) = lookup_webview(&app, &manager, &tab_id) {
+                return Err(err);
+            }
+            let _ = enforce_preview_limits(&app, &manager);
+            notify_sweeper(&manager);
+            let rebuilt = manager
+                .tabs
+                .lock()
+                .get(&tab_id)
+                .map(|record| record.to_payload(&tab_id));
+            return match rebuilt {
+                Some(payload) => Ok(payload),
+                None => Ok(payload),
+            };
+        }
         if let Some(webview) = app.get_webview(&label) {
             let _ = webview.set_zoom(zoom_factor);
             if input.bounds.is_some() {
@@ -558,18 +968,24 @@ pub fn preview_create_tab(
                 });
             }
         }
+        drop(rebuild_guard);
+        if !want_visible {
+            let _ = enforce_preview_limits(&app, &manager);
+            notify_sweeper(&manager);
+        }
         emit_tab_state(&app, &tab_id, payload.clone());
         return Ok(payload);
     }
+    drop(rebuild_guard);
 
     let (initial_url, is_loading_initial) = match parse_initial_preview_url(input.url.as_deref()) {
         Ok(parsed) => parsed,
         Err(err) => return Err(err),
     };
     let label = webview_label_for_tab(&tab_id);
-    let Some(main_window) = app.get_window(MAIN_WEBVIEW_LABEL) else {
+    if app.get_window(MAIN_WEBVIEW_LABEL).is_none() {
         return Err("Main window is not available".to_string());
-    };
+    }
 
     let initial_url_string = initial_url.as_str().to_string();
     let initial_record = PreviewTabRecord {
@@ -597,157 +1013,34 @@ pub fn preview_create_tab(
         bounds,
         favicon_data_url: None,
         favicon_page_url: None,
+        live: true,
+        hidden_since: Instant::now(),
+        devtools: false,
+        generation: 0,
         #[cfg(target_os = "macos")]
         kvo_observer: None,
     };
     let initial_payload = initial_record.to_payload(&tab_id);
     manager.tabs.lock().insert(tab_id.clone(), initial_record);
 
-    let app_for_new_window = app.clone();
-    let tab_id_for_new_window = tab_id.clone();
-    let app_for_title = app.clone();
-    let tab_id_for_title = tab_id.clone();
-    let app_for_page_load = app.clone();
-    let tab_id_for_page_load = tab_id.clone();
-
-    let mut builder = WebviewBuilder::new(&label, WebviewUrl::External(initial_url))
-        .devtools(true)
-        .focused(false)
-        .on_navigation(navigation::is_allowed_preview_navigation_url)
-        .on_new_window(move |url, _features| {
-            if navigation::is_allowed_preview_navigation_url(&url) && url.as_str() != "about:blank"
-            {
-                emit_to_main(
-                    &app_for_new_window,
-                    PREVIEW_NEW_WINDOW_EVENT,
-                    PreviewNewWindowPayload {
-                        tab_id: tab_id_for_new_window.clone(),
-                        url: url.as_str().to_string(),
-                        background: false,
-                    },
-                );
-            }
-            NewWindowResponse::Deny
-        })
-        .on_document_title_changed(move |webview, title| {
-            let Some(state) = app_for_title.try_state::<PreviewManager>() else {
-                return;
-            };
-            let payload_opt = {
-                let mut guard = state.tabs.lock();
-                match guard.get_mut(&tab_id_for_title) {
-                    Some(record) => {
-                        if record.title != title {
-                            record.title = title;
-                            Some(record.to_payload(&tab_id_for_title))
-                        } else {
-                            None
-                        }
-                    }
-                    None => None,
-                }
-            };
-            if let Some(payload) = payload_opt {
-                emit_tab_state(&app_for_title, &tab_id_for_title, payload);
-            }
-            sync_native_nav_state(&app_for_title, &webview, tab_id_for_title.clone());
-        })
-        .on_page_load(move |webview, payload| {
-            let Some(state) = app_for_page_load.try_state::<PreviewManager>() else {
-                return;
-            };
-            let loaded_url = payload.url().as_str().to_string();
-            let event_kind = payload.event();
-            let state_payload = {
-                let mut guard = state.tabs.lock();
-                match guard.get_mut(&tab_id_for_page_load) {
-                    Some(record) => {
-                        match event_kind {
-                            PageLoadEvent::Started => {
-                                record.committed_current_load = true;
-                                record.load_failed = None;
-                                if loaded_url != "about:blank" {
-                                    record.loading = true;
-                                    record.url = loaded_url.clone();
-                                    record.pending_url = Some(loaded_url);
-                                }
-                            }
-                            PageLoadEvent::Finished => {
-                                record.loading = false;
-                                record.load_failed = None;
-                                if loaded_url == "about:blank" {
-                                    if record.pending_url.is_none() {
-                                        record.url.clear();
-                                    }
-                                } else {
-                                    record.committed_current_load = true;
-                                    record.url = loaded_url;
-                                    record.pending_url = None;
-                                }
-                            }
-                        }
-                        Some(record.to_payload(&tab_id_for_page_load))
-                    }
-                    None => None,
-                }
-            };
-            if let Some(next_payload) = state_payload {
-                emit_tab_state(&app_for_page_load, &tab_id_for_page_load, next_payload);
-            }
-            sync_native_nav_state(&app_for_page_load, &webview, tab_id_for_page_load.clone());
-            if matches!(event_kind, PageLoadEvent::Finished) {
-                request_favicon_capture(&app_for_page_load, &webview, tab_id_for_page_load.clone());
-            }
-        });
-
-    if let Some(store_id) = data_store_id_for_profile(&profile_id) {
-        builder = builder.data_store_identifier(store_id);
-    } else {
-        builder = builder.incognito(true);
-    }
-
-    let child_webview = match main_window.add_child(
-        builder,
-        LogicalPosition::new(bounds.x, bounds.y),
-        LogicalSize::new(bounds.width, bounds.height),
-    ) {
-        Ok(webview) => webview,
-        Err(err) => {
-            manager.tabs.lock().remove(&tab_id);
-            return Err(format!("Failed to create preview webview: {err}"));
-        }
+    let spec = WebviewSpec {
+        label,
+        url: initial_url,
+        profile_id,
+        bounds,
+        visible: want_visible,
+        zoom_factor,
+        color_scheme,
+        devtools: devtools_enabled(false),
     };
-
+    if let Err(err) = spawn_child_webview(&app, &tab_id, spec) {
+        manager.tabs.lock().remove(&tab_id);
+        return Err(err);
+    }
+    start_idle_sweeper(&app, &manager);
+    let _ = enforce_preview_limits(&app, &manager);
     if !want_visible {
-        let _ = child_webview.hide();
-    }
-    if (zoom_factor - 1.0).abs() > f64::EPSILON {
-        let _ = child_webview.set_zoom(zoom_factor);
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        let app_for_kvo = app.clone();
-        let tab_id_for_kvo = tab_id.clone();
-        let scheme_for_mac = color_scheme.clone();
-        let _ = child_webview.with_webview(move |platform| {
-            macos::set_appearance(platform.inner(), &scheme_for_mac);
-            let observer = macos::attach_kvo_observer(
-                platform.inner(),
-                app_for_kvo.clone(),
-                tab_id_for_kvo.clone(),
-            );
-            if let Some(observer) = observer
-                && let Some(state) = app_for_kvo.try_state::<PreviewManager>()
-            {
-                let mut guard = state.tabs.lock();
-                if let Some(record) = guard.get_mut(&tab_id_for_kvo) {
-                    record.kvo_observer = Some(observer);
-                } else {
-                    observer.detach_on_main_thread();
-                }
-            }
-        });
+        notify_sweeper(&manager);
     }
 
     emit_tab_state(&app, &tab_id, initial_payload.clone());
@@ -766,22 +1059,160 @@ pub fn preview_close_tab(
         return Ok(());
     };
     close_preview_record(&app, record);
+    notify_sweeper(&manager);
     Ok(())
 }
 
-fn close_preview_record(app: &tauri::AppHandle, record: PreviewTabRecord) {
+fn close_preview_record(app: &tauri::AppHandle, mut record: PreviewTabRecord) {
+    detach_webview(&mut record).close(app);
+}
+
+/// A tab's webview taken off its record, to close once the tabs lock is released (closing
+/// can run webview callbacks that take that lock).
+struct DetachedWebview {
+    label: String,
     #[cfg(target_os = "macos")]
-    {
-        if let Some(observer) = record.kvo_observer {
-            let _ = app.run_on_main_thread(move || {
-                observer.detach_on_main_thread();
-            });
+    observer: Option<macos::SendableKvoObserver>,
+}
+
+impl DetachedWebview {
+    /// Detaches the native observers and closes the webview, if it still exists.
+    fn close(self, app: &tauri::AppHandle) {
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(observer) = self.observer {
+                let _ = app.run_on_main_thread(move || {
+                    observer.detach_on_main_thread();
+                });
+            }
+        }
+        if let Some(webview) = app.get_webview(&self.label)
+            && let Err(err) = webview.close()
+        {
+            warn!(label = %self.label, error = %err, "failed to close preview webview");
         }
     }
-    if let Some(webview) = app.get_webview(&record.label)
-        && let Err(err) = webview.close()
-    {
-        warn!(label = %record.label, error = %err, "failed to close preview webview");
+}
+
+/// Marks the tab as having no webview and returns the one it had, to close.
+fn detach_webview(record: &mut PreviewTabRecord) -> DetachedWebview {
+    record.live = false;
+    DetachedWebview {
+        label: record.label.clone(),
+        #[cfg(target_os = "macos")]
+        observer: record.kvo_observer.take(),
+    }
+}
+
+/// Destroys the webviews of hidden tabs idle past [`PREVIEW_IDLE_TTL`] and of the least
+/// recently shown hidden tabs beyond [`MAX_LIVE_PREVIEW_WEBVIEWS`]. Their records stay, so
+/// the next show (or any command on the tab) rebuilds the webview at the same page.
+///
+/// Returns the shortest remaining TTL across any remaining live hidden tabs, or `None` if
+/// none are hidden and live.
+fn enforce_preview_limits(app: &tauri::AppHandle, manager: &PreviewManager) -> Option<Duration> {
+    let now = Instant::now();
+    let mut released = Vec::new();
+    let next_delay = {
+        let mut guard = manager.tabs.lock();
+        let selected = {
+            let tabs: Vec<PreviewLiveness<'_>> = guard
+                .iter()
+                .map(|(tab_id, record)| PreviewLiveness {
+                    tab_id: tab_id.as_str(),
+                    live: record.live,
+                    visible: record.visible,
+                    hidden_since: record.hidden_since,
+                })
+                .collect();
+            select_preview_evictions(&tabs, now, PREVIEW_IDLE_TTL, MAX_LIVE_PREVIEW_WEBVIEWS)
+        };
+        for tab_id in selected {
+            if let Some(record) = guard.get_mut(&tab_id) {
+                debug!(tab_id = %tab_id, label = %record.label, "evicting idle hidden preview webview");
+                released.push(detach_webview(record));
+            }
+        }
+        let remaining_tabs: Vec<PreviewLiveness<'_>> = guard
+            .iter()
+            .map(|(tab_id, record)| PreviewLiveness {
+                tab_id: tab_id.as_str(),
+                live: record.live,
+                visible: record.visible,
+                hidden_since: record.hidden_since,
+            })
+            .collect();
+        next_preview_eviction_delay(&remaining_tabs, now, PREVIEW_IDLE_TTL)
+    };
+    let evicted_any = !released.is_empty();
+    for webview in released {
+        webview.close(app);
+    }
+    if evicted_any {
+        notify_sweeper(manager);
+    }
+    next_delay
+}
+
+/// Starts the thread that applies [`enforce_preview_limits`] when hidden live tabs approach
+/// [`PREVIEW_IDLE_TTL`], parking on a [`std::sync::Condvar`] with zero wakeups when none exist.
+fn start_idle_sweeper(app: &tauri::AppHandle, manager: &PreviewManager) {
+    if manager.sweeper_started.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let app = app.clone();
+    let wake = std::sync::Arc::clone(&manager.sweeper_wake);
+    let spawned = std::thread::Builder::new()
+        .name("preview-idle-sweep".to_string())
+        .spawn(move || {
+            let (lock, cvar) = &*wake;
+            loop {
+                let seq = {
+                    let guard = match lock.lock() {
+                        Ok(g) => g,
+                        Err(_) => break,
+                    };
+                    if guard.shutdown {
+                        break;
+                    }
+                    guard.wake_seq
+                };
+
+                let delay = match app.try_state::<PreviewManager>() {
+                    Some(manager) => enforce_preview_limits(&app, &manager),
+                    None => break,
+                };
+
+                let mut guard = match lock.lock() {
+                    Ok(g) => g,
+                    Err(_) => break,
+                };
+                while !guard.shutdown && guard.wake_seq == seq {
+                    match delay {
+                        None => {
+                            guard = match cvar.wait(guard) {
+                                Ok(g) => g,
+                                Err(_) => return,
+                            };
+                        }
+                        Some(d) => {
+                            let wait_dur = d.max(Duration::from_millis(50));
+                            let (next_guard, result) = match cvar.wait_timeout(guard, wait_dur) {
+                                Ok(pair) => pair,
+                                Err(_) => return,
+                            };
+                            guard = next_guard;
+                            if result.timed_out() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    if let Err(err) = spawned {
+        warn!(error = %err, "failed to start the preview idle sweep");
+        manager.sweeper_started.store(false, Ordering::SeqCst);
     }
 }
 
@@ -790,6 +1221,7 @@ pub fn close_all_preview_tabs(app: &tauri::AppHandle) {
     let Some(manager) = app.try_state::<PreviewManager>() else {
         return;
     };
+    shutdown_sweeper(&manager);
     let records: Vec<PreviewTabRecord> = {
         let mut guard = manager.tabs.lock();
         guard.drain().map(|(_, record)| record).collect()
@@ -814,6 +1246,7 @@ pub fn preview_set_bounds(
     }
     .sanitized();
 
+    let _rebuild_guard = manager.rebuild_lock.lock();
     let label = {
         let mut guard = manager.tabs.lock();
         let Some(record) = guard.get_mut(&input.tab_id) else {
@@ -842,7 +1275,8 @@ pub fn preview_set_visible(
     tab_id: String,
     visible: bool,
 ) -> Result<(), String> {
-    let (label, bounds) = {
+    let rebuild_guard = manager.rebuild_lock.lock();
+    let (label, bounds, live) = {
         let mut guard = manager.tabs.lock();
         let Some(record) = guard.get_mut(&tab_id) else {
             return Ok(());
@@ -851,8 +1285,36 @@ pub fn preview_set_visible(
             return Ok(());
         }
         record.visible = visible;
-        (record.label.clone(), record.bounds)
+        if !visible {
+            record.hidden_since = Instant::now();
+        }
+        (record.label.clone(), record.bounds, record.live)
     };
+
+    if !visible {
+        let hidden = match app.get_webview(&label) {
+            Some(webview) => webview.hide(),
+            None => Ok(()),
+        };
+        drop(rebuild_guard);
+        let _ = enforce_preview_limits(&app, &manager);
+        notify_sweeper(&manager);
+        return match hidden {
+            Ok(()) => Ok(()),
+            Err(err) => Err(format!("Failed to hide preview webview: {err}")),
+        };
+    }
+    if !live {
+        drop(rebuild_guard);
+        // Idle eviction destroyed its webview: rebuild it (shown, at its bounds).
+        let rebuilt = lookup_webview(&app, &manager, &tab_id);
+        let _ = enforce_preview_limits(&app, &manager);
+        notify_sweeper(&manager);
+        return match rebuilt {
+            Ok(_) => Ok(()),
+            Err(err) => Err(err),
+        };
+    }
 
     if let Some(webview) = app.get_webview(&label) {
         if visible {
@@ -864,6 +1326,8 @@ pub fn preview_set_visible(
             return Err(format!("Failed to hide preview webview: {err}"));
         }
     }
+    drop(rebuild_guard);
+    notify_sweeper(&manager);
     Ok(())
 }
 
@@ -1176,12 +1640,60 @@ pub fn preview_open_devtools(
     manager: tauri::State<'_, PreviewManager>,
     tab_id: String,
 ) -> Result<(), String> {
-    let (_, webview) = match lookup_webview(&app, &manager, &tab_id) {
-        Ok(found) => found,
-        Err(err) => return Err(err),
-    };
-    webview.open_devtools();
-    Ok(())
+    #[cfg(target_os = "macos")]
+    {
+        {
+            let mut guard = manager.tabs.lock();
+            let Some(record) = guard.get_mut(&tab_id) else {
+                return Err(format!("Unknown preview tab: {tab_id}"));
+            };
+            record.devtools = true;
+        }
+        let (_, webview) = match lookup_webview(&app, &manager, &tab_id) {
+            Ok(found) => found,
+            Err(err) => return Err(err),
+        };
+        let _ = webview.with_webview(|platform| {
+            macos::enable_devtools(platform.inner());
+        });
+        let webview_for_open = webview.clone();
+        let _ = app.run_on_main_thread(move || {
+            webview_for_open.open_devtools();
+        });
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        // Release builds create preview webviews without the inspector; the first request
+        // rebuilds the tab's webview with it (reloading its page), and later ones reuse it.
+        let detached = {
+            let mut guard = manager.tabs.lock();
+            let Some(record) = guard.get_mut(&tab_id) else {
+                return Err(format!("Unknown preview tab: {tab_id}"));
+            };
+            let needs_rebuild = record.live && !devtools_enabled(record.devtools);
+            record.devtools = true;
+            if needs_rebuild {
+                Some(detach_webview(record))
+            } else {
+                None
+            }
+        };
+        let needs_rebuild = detached.is_some();
+        if let Some(webview) = detached {
+            webview.close(&app);
+        }
+        let (_, webview) = match lookup_webview(&app, &manager, &tab_id) {
+            Ok(found) => found,
+            Err(err) => return Err(err),
+        };
+        if needs_rebuild {
+            debug!(tab_id = %tab_id, "rebuilt preview webview with the inspector enabled");
+        }
+        webview.open_devtools();
+        Ok(())
+    }
 }
 
 /// Focuses the preview child webview.
@@ -1299,7 +1811,7 @@ mod macos {
     use objc2::runtime::{AnyClass, AnyObject, NSObject};
     use objc2::{AllocAnyThread, DefinedClass, define_class, msg_send, sel};
     use objc2_foundation::{
-        NSDate, NSDictionary, NSKeyValueChangeKey, NSKeyValueObservingOptions,
+        NSDate, NSDictionary, NSKeyValueChangeKey, NSKeyValueObservingOptions, NSNumber,
         NSObjectNSKeyValueObserverRegistration, NSObjectProtocol, NSSet, NSString, NSURL, NSUUID,
         ns_string,
     };
@@ -1376,6 +1888,31 @@ mod macos {
     pub fn reload_from_origin(wk_ptr: *mut c_void) {
         if let Some(wk) = unsafe { (wk_ptr as *const AnyObject).as_ref() } {
             let _: *mut AnyObject = unsafe { msg_send![wk, reloadFromOrigin] };
+        }
+    }
+
+    pub fn enable_devtools(wk_ptr: *mut c_void) {
+        let Some(wk) = (unsafe { (wk_ptr as *const AnyObject).as_ref() }) else {
+            return;
+        };
+        unsafe {
+            let config: Option<Retained<AnyObject>> = msg_send![wk, configuration];
+            if let Some(config) = config {
+                let prefs: Option<Retained<AnyObject>> = msg_send![&*config, preferences];
+                if let Some(prefs) = prefs {
+                    let enabled = NSNumber::new_bool(true);
+                    let (): () = msg_send![
+                        &*prefs,
+                        setValue: &*enabled,
+                        forKey: ns_string!("developerExtrasEnabled")
+                    ];
+                }
+            }
+            let supports_inspectable: bool =
+                msg_send![wk, respondsToSelector: sel!(setInspectable:)];
+            if supports_inspectable {
+                let (): () = msg_send![wk, setInspectable: true];
+            }
         }
     }
 
@@ -1509,6 +2046,7 @@ mod macos {
         webview: Retained<AnyObject>,
         app: tauri::AppHandle,
         tab_id: String,
+        label: String,
         detached: AtomicBool,
     }
 
@@ -1544,7 +2082,12 @@ mod macos {
                 }
                 let ptr = (object as *const AnyObject) as *mut c_void;
                 let snapshot = read_nav_snapshot(ptr);
-                apply_native_nav_snapshot(&self.ivars().app, &self.ivars().tab_id, snapshot);
+                apply_native_nav_snapshot(
+                    &self.ivars().app,
+                    &self.ivars().tab_id,
+                    &self.ivars().label,
+                    snapshot,
+                );
             }
         }
 
@@ -1594,6 +2137,7 @@ mod macos {
         wk_ptr: *mut c_void,
         app: tauri::AppHandle,
         tab_id: String,
+        label: String,
     ) -> Option<SendableKvoObserver> {
         let raw_obj = wk_ptr as *mut AnyObject;
         if raw_obj.is_null() {
@@ -1606,6 +2150,7 @@ mod macos {
             webview: retained_wk,
             app,
             tab_id,
+            label,
             detached: AtomicBool::new(false),
         });
         let observer: Retained<PreviewKvoObserver> = unsafe { msg_send![super(observer), init] };
@@ -1629,10 +2174,84 @@ mod macos {
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use super::{
-        clamp_zoom_factor, data_store_id_for_profile, normalize_color_scheme,
-        sanitize_favicon_data_url, webview_label_for_tab,
+        PreviewLiveness, clamp_zoom_factor, data_store_id_for_profile, next_preview_eviction_delay,
+        normalize_color_scheme, sanitize_favicon_data_url, select_preview_evictions,
+        should_apply_tab_update, webview_label_for_tab,
     };
+
+    const TTL: Duration = Duration::from_secs(5 * 60);
+
+    fn tab(
+        tab_id: &str,
+        live: bool,
+        visible: bool,
+        hidden_for_secs: u64,
+        now: Instant,
+    ) -> PreviewLiveness<'_> {
+        let hidden_since = match now.checked_sub(Duration::from_secs(hidden_for_secs)) {
+            Some(at) => at,
+            None => panic!("clock too early for the test"),
+        };
+        PreviewLiveness {
+            tab_id,
+            live,
+            visible,
+            hidden_since,
+        }
+    }
+
+    #[test]
+    fn hidden_tabs_idle_past_the_ttl_lose_their_webviews() {
+        let now = Instant::now() + Duration::from_secs(3600);
+        let tabs = [
+            tab("old-hidden", true, false, 301, now),
+            tab("recent-hidden", true, false, 10, now),
+            tab("visible-long", true, true, 3000, now),
+            tab("already-evicted", false, false, 3000, now),
+        ];
+        assert_eq!(
+            select_preview_evictions(&tabs, now, TTL, 3),
+            vec!["old-hidden".to_string()]
+        );
+    }
+
+    #[test]
+    fn hidden_tabs_beyond_the_live_cap_go_least_recently_shown_first() {
+        let now = Instant::now() + Duration::from_secs(3600);
+        let tabs = [
+            tab("visible-a", true, true, 0, now),
+            tab("visible-b", true, true, 0, now),
+            tab("hidden-new", true, false, 5, now),
+            tab("hidden-old", true, false, 60, now),
+            tab("hidden-mid", true, false, 30, now),
+        ];
+        // Five live, cap three: the two least recently shown hidden tabs go.
+        assert_eq!(
+            select_preview_evictions(&tabs, now, TTL, 3),
+            vec!["hidden-old".to_string(), "hidden-mid".to_string()]
+        );
+    }
+
+    #[test]
+    fn visible_tabs_are_never_evicted_even_over_the_cap() {
+        let now = Instant::now() + Duration::from_secs(3600);
+        let tabs = [
+            tab("v1", true, true, 0, now),
+            tab("v2", true, true, 0, now),
+            tab("v3", true, true, 0, now),
+            tab("v4", true, true, 0, now),
+            tab("h1", true, false, 1, now),
+        ];
+        assert_eq!(
+            select_preview_evictions(&tabs, now, TTL, 3),
+            vec!["h1".to_string()]
+        );
+        let only_visible = [tab("v1", true, true, 0, now), tab("v2", true, true, 0, now)];
+        assert!(select_preview_evictions(&only_visible, now, TTL, 1).is_empty());
+    }
 
     #[test]
     fn webview_label_sanitizes_and_disambiguates_runtime_tab_ids() {
@@ -1692,5 +2311,61 @@ mod tests {
         assert!(sanitize_favicon_data_url("").is_none());
         let huge = format!("data:image/png;base64,{}", "a".repeat(9_000));
         assert!(sanitize_favicon_data_url(&huge).is_none());
+    }
+
+    #[test]
+    fn next_eviction_delay_returns_none_without_live_hidden_tabs_and_shortest_ttl_otherwise() {
+        let now = Instant::now() + Duration::from_secs(3600);
+        assert_eq!(next_preview_eviction_delay(&[], now, TTL), None);
+
+        let visible_and_evicted = [
+            tab("visible", true, true, 250, now),
+            tab("evicted", false, false, 290, now),
+        ];
+        assert_eq!(
+            next_preview_eviction_delay(&visible_and_evicted, now, TTL),
+            None
+        );
+
+        let mixed = [
+            tab("visible", true, true, 299, now),
+            tab("hidden-newer", true, false, 50, now),
+            tab("hidden-older", true, false, 240, now),
+            tab("evicted", false, false, 299, now),
+        ];
+        assert_eq!(
+            next_preview_eviction_delay(&mixed, now, TTL),
+            Some(Duration::from_secs(60))
+        );
+
+        let overdue = [tab("hidden-overdue", true, false, 400, now)];
+        assert_eq!(
+            next_preview_eviction_delay(&overdue, now, TTL),
+            Some(Duration::ZERO)
+        );
+    }
+
+    #[test]
+    fn should_apply_tab_update_rejects_evicted_and_stale_generation_callbacks() {
+        assert!(should_apply_tab_update(
+            true,
+            "preview-tab-r2",
+            "preview-tab-r2"
+        ));
+        assert!(!should_apply_tab_update(
+            false,
+            "preview-tab-r2",
+            "preview-tab-r2"
+        ));
+        assert!(!should_apply_tab_update(
+            true,
+            "preview-tab-r2",
+            "preview-tab-r1"
+        ));
+        assert!(!should_apply_tab_update(
+            false,
+            "preview-tab-r2",
+            "preview-tab-r1"
+        ));
     }
 }

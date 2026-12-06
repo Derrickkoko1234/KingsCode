@@ -18,6 +18,8 @@ use crate::runner::{DEFAULT_GIT_READ_TIMEOUT, DEFAULT_GIT_WRITE_TIMEOUT, GitRunn
 pub const PR_STATUS_TTL: Duration = Duration::from_secs(60);
 /// Minimum age of a cached entry before a forced refresh actually re-runs `gh`.
 pub const PR_FORCE_REFRESH_COOLDOWN: Duration = Duration::from_secs(5);
+/// Maximum cached `(cwd, branch)` entries retained in [`PrStatusCache`].
+pub const MAX_PR_CACHE_ENTRIES: usize = 256;
 /// `gh pr view` is killed (whole process group) after this long.
 pub const GH_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -50,15 +52,49 @@ fn normalize_cwd(cwd: &Path) -> PathBuf {
     }
 }
 
-/// PR lookups keyed by `(canonical cwd, branch)`.
-#[derive(Debug, Default)]
+/// PR lookups keyed by `(canonical cwd, branch)`, bounded by TTL and entry cap.
+#[derive(Debug)]
 pub struct PrStatusCache {
     entries: Mutex<HashMap<(PathBuf, String), CachedPrEntry>>,
+    max_entries: usize,
+}
+
+impl Default for PrStatusCache {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl PrStatusCache {
     pub fn new() -> Self {
-        Self::default()
+        Self::with_max_entries(MAX_PR_CACHE_ENTRIES)
+    }
+
+    /// Creates a cache capped at `max_entries` (clamped to at least 1).
+    pub fn with_max_entries(max_entries: usize) -> Self {
+        Self {
+            entries: Mutex::new(HashMap::new()),
+            max_entries: max_entries.max(1),
+        }
+    }
+
+    /// Returns the number of currently stored cache entries.
+    pub fn len(&self) -> usize {
+        self.entries.lock().len()
+    }
+
+    /// Returns whether the cache currently holds no entries.
+    pub fn is_empty(&self) -> bool {
+        self.entries.lock().is_empty()
+    }
+
+    /// Removes all entries whose age at `now` is at least `PR_STATUS_TTL`.
+    /// Returns the number of pruned entries.
+    pub fn prune_expired_at(&self, now: Instant) -> usize {
+        let mut guard = self.entries.lock();
+        let before = guard.len();
+        guard.retain(|_, entry| now.saturating_duration_since(entry.fetched_at) < PR_STATUS_TTL);
+        before.saturating_sub(guard.len())
     }
 
     /// Returns the cached value when still fresh at `now`: younger than `PR_STATUS_TTL`, or
@@ -88,9 +124,9 @@ impl PrStatusCache {
         }
     }
 
-    /// Records `value` for `(cwd, branch)` as fetched at `fetched_at`, and evicts entries older
-    /// than `PR_STATUS_TTL`: `lookup_at` never serves them, so keeping them would only grow the
-    /// map with every checkout/branch pair seen over the daemon's lifetime.
+    /// Records `value` for `(cwd, branch)` as fetched at `fetched_at`, evicts entries older
+    /// than `PR_STATUS_TTL` (`lookup_at` never serves them), and evicts the oldest entries
+    /// while the cache exceeds its capacity cap.
     pub fn store_at(
         &self,
         cwd: &Path,
@@ -99,21 +135,23 @@ impl PrStatusCache {
         fetched_at: Instant,
     ) {
         let key = (normalize_cwd(cwd), branch.to_string());
-        let mut entries = self.entries.lock();
-        entries.retain(|_, entry| {
+        let mut guard = self.entries.lock();
+        guard.retain(|_, entry| {
             fetched_at.saturating_duration_since(entry.fetched_at) < PR_STATUS_TTL
         });
-        entries.insert(key, CachedPrEntry { value, fetched_at });
-    }
-
-    /// Number of cached entries, fresh or not.
-    pub fn len(&self) -> usize {
-        self.entries.lock().len()
-    }
-
-    /// Whether the cache holds no entries.
-    pub fn is_empty(&self) -> bool {
-        self.entries.lock().is_empty()
+        guard.insert(key, CachedPrEntry { value, fetched_at });
+        while guard.len() > self.max_entries {
+            let oldest_key = guard
+                .iter()
+                .min_by_key(|(_, entry)| entry.fetched_at)
+                .map(|(k, _)| k.clone());
+            match oldest_key {
+                Some(evict) => {
+                    guard.remove(&evict);
+                }
+                None => break,
+            }
+        }
     }
 
     /// Drops every cached branch for the repository at `cwd` (e.g. after a push).
@@ -907,5 +945,43 @@ mod tests {
         ] {
             assert_eq!(parse_pull_request_reference(raw), None, "{raw:?}");
         }
+    }
+
+    #[test]
+    fn pr_status_cache_prunes_expired_and_enforces_size_cap() {
+        let cache = PrStatusCache::with_max_entries(2);
+        let t0 = Instant::now();
+        let repo = Path::new("/tmp/repo-pr-cache-test");
+
+        cache.store_at(repo, "b1", None, t0);
+        cache.store_at(repo, "b2", None, t0 + Duration::from_secs(5));
+        assert_eq!(cache.len(), 2);
+
+        // Storing a 3rd entry evicts the oldest (`b1`).
+        cache.store_at(repo, "b3", None, t0 + Duration::from_secs(10));
+        assert_eq!(cache.len(), 2);
+        assert_eq!(
+            cache.lookup_at(repo, "b1", false, t0 + Duration::from_secs(10)),
+            None
+        );
+        assert_eq!(
+            cache.lookup_at(repo, "b2", false, t0 + Duration::from_secs(10)),
+            Some(None)
+        );
+        assert_eq!(
+            cache.lookup_at(repo, "b3", false, t0 + Duration::from_secs(10)),
+            Some(None)
+        );
+
+        // After TTL passes, prune_expired_at drops expired entries and store_at sweeps stale ones.
+        let after_b2_ttl = t0 + Duration::from_secs(5) + PR_STATUS_TTL;
+        assert_eq!(cache.lookup_at(repo, "b2", false, after_b2_ttl), None);
+        assert_eq!(cache.prune_expired_at(after_b2_ttl), 1);
+        assert_eq!(cache.len(), 1);
+        let after_all = t0 + Duration::from_secs(10) + PR_STATUS_TTL;
+        cache.store_at(repo, "b4", None, after_all);
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.lookup_at(repo, "b3", false, after_all), None);
+        assert_eq!(cache.lookup_at(repo, "b4", false, after_all), Some(None));
     }
 }

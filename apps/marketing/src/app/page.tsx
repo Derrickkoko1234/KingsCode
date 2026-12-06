@@ -11,10 +11,7 @@ import { ProofStrip } from "@/components/ProofStrip";
 import { ReleaseProvider } from "@/components/ReleaseProvider";
 import { ScrollProgressBar } from "@/components/ScrollProgressBar";
 import { StarsProvider } from "@/components/StarsProvider";
-import {
-  FALLBACK_RELEASE_CATALOG,
-  fetchLiveReleaseCatalogFromGitHub,
-} from "@/lib/releases";
+import { FALLBACK_RELEASE_CATALOG, fetchLiveReleaseCatalogFromGitHub } from "@/lib/releases";
 import { fetchLiveGitHubStars } from "@/lib/stars";
 
 export default async function HomePage() {

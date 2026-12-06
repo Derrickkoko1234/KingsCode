@@ -61,7 +61,9 @@ import { DraftId, hydrateImagesFromPersisted, useComposerDraftStore } from "../c
 import { derivePhase } from "../session-logic";
 import { makeThreadFixture, makeThreadProjectionFixture } from "../test-fixtures";
 import {
+  MAX_HIDDEN_MOUNTED_TERMINAL_THREADS,
   getAntigravitySendBlockReason,
+  reconcileMountedTerminalThreadIds,
   resolveComposerProviderSelection,
   resolveWorktreeSetupProgress,
   peekRememberedThreadTimeline,
@@ -545,6 +547,30 @@ describe("resolveThreadSwitchTimeline", () => {
         nextEntries: [],
       }),
     ).toEqual(["a1", "a2"]);
+  });
+
+  it("evicts the oldest remembered timeline once more than 4 threads are cached", () => {
+    for (let index = 1; index <= 5; index += 1) {
+      rememberReadyThreadTimeline({
+        threadKey: `env-1:thread-${index}`,
+        entries: [`e${index}`],
+      });
+    }
+    expect(peekRememberedThreadTimeline<string[]>("env-1:thread-1")).toBeNull();
+    expect(peekRememberedThreadTimeline<string[]>("env-1:thread-2")).toEqual(["e2"]);
+    expect(peekRememberedThreadTimeline<string[]>("env-1:thread-5")).toEqual(["e5"]);
+  });
+
+  it("caps hidden mounted terminal drawers at MAX_HIDDEN_MOUNTED_TERMINAL_THREADS (2)", () => {
+    expect(MAX_HIDDEN_MOUNTED_TERMINAL_THREADS).toBe(2);
+    expect(
+      reconcileMountedTerminalThreadIds({
+        currentThreadIds: ["t1", "t2", "t3", "t4"],
+        openThreadIds: ["t1", "t2", "t3", "t4", "t5"],
+        activeThreadId: "t5",
+        activeThreadTerminalOpen: true,
+      }),
+    ).toEqual(["t3", "t4", "t5"]);
   });
 
   it("does not paint the last-viewed thread for a destination with nothing remembered", () => {

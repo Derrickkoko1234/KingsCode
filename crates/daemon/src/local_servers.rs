@@ -1,10 +1,10 @@
 //! Local dev-server discovery for the in-app browser preview (`local_servers.subscribe`).
 //!
-//! While at least one WebSocket client is subscribed, polls listening TCP sockets with adaptive
-//! backoff starting at 2 seconds (`lsof -nP -iTCP -sTCP:LISTEN -F pcn` on macOS, with a bounded timeout), attributes
-//! each listener to its originating thread through PTY sessions, agent process groups, and
-//! worktree setup/project action processes (including descendants), and broadcasts updates only
-//! when the discovered set changes.
+//! While at least one WebSocket client is subscribed, discovers listening TCP sockets scoped to
+//! KingsCode's own tracked child process trees (`ps` to locate descendants of PTY sessions, agent
+//! process groups, and setup/action groups, then targeted `lsof -a -nP -p <pids> -iTCP
+//! -sTCP:LISTEN -F pcn` on macOS, with bounded timeouts), backs off adaptively up to 60 seconds
+//! when idle or unchanged, and broadcasts updates only when the discovered set changes.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 #[cfg(target_os = "macos")]
@@ -30,10 +30,14 @@ use crate::{DaemonState, now_ms};
 pub const KINGSCODE_DEV_UI_PORT: u16 = 5733;
 
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
-const MAX_POLL_INTERVAL: Duration = Duration::from_secs(15);
-// Discovery shells out to lsof/ps only on macOS; other platforms report no servers.
+const IDLE_NO_ROOTS_POLL_INTERVAL: Duration = Duration::from_secs(10);
+const MAX_POLL_INTERVAL: Duration = Duration::from_secs(60);
+// Discovery shells out to ps/lsof only on macOS; other platforms report no servers.
 #[cfg(target_os = "macos")]
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
+/// Upper bound on PIDs passed in a single `lsof -p` argument to stay well within argv limits.
+#[cfg(target_os = "macos")]
+const LSOF_PID_BATCH_SIZE: usize = 200;
 const MAX_ANCESTRY_DEPTH: usize = 64;
 
 /// Manages on-demand polling and change broadcasts for discovered local dev servers.
@@ -89,12 +93,15 @@ impl LocalServerMonitor {
 
     /// Runs one immediate scan and publishes the updated snapshot if the server list changed.
     pub async fn poll_once(&self, state: &DaemonState) -> LocalServersListResult {
-        let (snapshot, _) = self.poll_once_with_changed(state).await;
+        let (snapshot, _, _) = self.poll_once_with_status(state).await;
         snapshot
     }
 
-    async fn poll_once_with_changed(&self, state: &DaemonState) -> (LocalServersListResult, bool) {
-        let servers = scan_attributed_local_servers(state).await;
+    async fn poll_once_with_status(
+        &self,
+        state: &DaemonState,
+    ) -> (LocalServersListResult, bool, bool) {
+        let (servers, has_roots) = scan_attributed_local_servers(state).await;
         let snapshot = LocalServersListResult {
             servers,
             scanned_at_ms: now_ms(),
@@ -111,15 +118,20 @@ impl LocalServerMonitor {
         if changed {
             let _ = self.tx.send(snapshot.clone());
         }
-        (snapshot, changed)
+        (snapshot, changed, has_roots)
     }
 }
 
 /// Computes the next local-server poll interval: resets to `POLL_INTERVAL` (2 s) after a
-/// change, otherwise doubles `current` up to `MAX_POLL_INTERVAL` (15 s).
-pub(crate) fn next_poll_interval(current: Duration, changed: bool) -> Duration {
+/// change, backs off aggressively (10 s -> 40 s -> 60 s) when no tracked process roots exist,
+/// and otherwise doubles `current` up to `MAX_POLL_INTERVAL` (60 s).
+pub(crate) fn next_poll_interval(current: Duration, changed: bool, has_roots: bool) -> Duration {
     if changed {
         POLL_INTERVAL
+    } else if !has_roots {
+        current
+            .saturating_mul(4)
+            .clamp(IDLE_NO_ROOTS_POLL_INTERVAL, MAX_POLL_INTERVAL)
     } else {
         current
             .saturating_mul(2)
@@ -157,8 +169,13 @@ pub fn spawn_local_server_poller(state: Arc<DaemonState>) {
                 monitor.wake.notified().await;
                 continue;
             }
-            let (_, changed) = monitor.poll_once_with_changed(&state).await;
-            interval = next_poll_interval(interval, changed);
+            let (_, changed, has_roots) = monitor.poll_once_with_status(&state).await;
+            if monitor.subscribers.load(Ordering::SeqCst) == 0 {
+                // All consumers disconnected while the scan was in flight; skip arming a timer.
+                interval = POLL_INTERVAL;
+                continue;
+            }
+            interval = next_poll_interval(interval, changed, has_roots);
             tokio::select! {
                 _ = tokio::time::sleep(interval) => {}
                 _ = monitor.wake.notified() => {
@@ -431,6 +448,48 @@ fn attribute_pid(
     None
 }
 
+/// Returns sorted, deduplicated PIDs belonging to KingsCode's tracked PTY, agent, or setup
+/// process trees that are eligible to own a discovered local server.
+///
+/// Used to scope `lsof -p <pids>` exclusively to KingsCode's child processes rather than
+/// inspecting every open socket on the host.
+pub fn collect_candidate_pids(
+    ps_table: &HashMap<u32, ProcessLink>,
+    roots: &AttributionRoots,
+    daemon_pid: u32,
+) -> Vec<u32> {
+    if roots.is_empty() {
+        return Vec::new();
+    }
+    let mut candidate_set = HashSet::new();
+    let mut consider = |pid: u32| {
+        if pid == 0 || candidate_set.contains(&pid) {
+            return;
+        }
+        if matches!(
+            attribute_pid(pid, ps_table, roots, daemon_pid),
+            Some(AttributionMatch::Terminal { .. } | AttributionMatch::Agent { .. })
+        ) {
+            candidate_set.insert(pid);
+        }
+    };
+
+    for &pid in ps_table.keys() {
+        consider(pid);
+    }
+    // Include tracked PTY and setup root PIDs even if `ps` was empty or raced a fresh spawn.
+    for &pid in roots.pty_by_pid.keys() {
+        consider(pid);
+    }
+    for &pid in roots.setup_by_pgid.keys() {
+        consider(pid);
+    }
+
+    let mut pids: Vec<u32> = candidate_set.into_iter().collect();
+    pids.sort_unstable();
+    pids
+}
+
 /// Attributes, filters, deduplicates, and sorts listening TCP sockets into the wire contract shape.
 pub fn attribute_listeners(
     listeners: &[RawTcpListener],
@@ -566,42 +625,78 @@ async fn collect_attribution_roots(state: &DaemonState) -> AttributionRoots {
     roots
 }
 
-async fn scan_attributed_local_servers(state: &DaemonState) -> Vec<DiscoveredLocalServerInfo> {
+/// Formats a slice of PIDs as a comma-separated list for `lsof -p`.
+#[cfg(any(target_os = "macos", test))]
+fn format_pid_list(pids: &[u32]) -> String {
+    let mut out = String::new();
+    for (index, pid) in pids.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        out.push_str(&pid.to_string());
+    }
+    out
+}
+
+async fn scan_attributed_local_servers(
+    state: &DaemonState,
+) -> (Vec<DiscoveredLocalServerInfo>, bool) {
     let roots = collect_attribution_roots(state).await;
     if roots.is_empty() {
-        return Vec::new();
+        return (Vec::new(), false);
     }
 
     #[cfg(target_os = "macos")]
     {
-        let (lsof_out, ps_out) = tokio::join!(
-            run_command_with_timeout("lsof", &["-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pcn"]),
-            run_command_with_timeout("ps", &["-ax", "-o", "pid=,ppid=,pgid="]),
-        );
-        let Some(lsof_stdout) = lsof_out else {
-            return Vec::new();
-        };
+        let daemon_pid = std::process::id();
+        // Query the lightweight process table first so `lsof` only inspects KingsCode's own
+        // tracked process trees instead of every process on the host.
+        let ps_out = run_command_with_timeout("ps", &["-ax", "-o", "pid=,ppid=,pgid="]).await;
         let ps_table = match ps_out {
             Some(stdout) => parse_ps_table(&stdout),
             None => HashMap::new(),
         };
-        let listeners = parse_lsof_tcp_listeners(&lsof_stdout);
+        let candidate_pids = collect_candidate_pids(&ps_table, &roots, daemon_pid);
+        if candidate_pids.is_empty() {
+            return (Vec::new(), true);
+        }
+
+        let mut listeners = Vec::new();
+        for batch in candidate_pids.chunks(LSOF_PID_BATCH_SIZE) {
+            let pid_arg = format_pid_list(batch);
+            // `-a` ANDs `-p` with `-iTCP` so `lsof` only lists listening TCP sockets of our PIDs.
+            if let Some(lsof_stdout) = run_command_with_timeout(
+                "lsof",
+                &[
+                    "-a",
+                    "-nP",
+                    "-p",
+                    &pid_arg,
+                    "-iTCP",
+                    "-sTCP:LISTEN",
+                    "-F",
+                    "pcn",
+                ],
+            )
+            .await
+            {
+                listeners.extend(parse_lsof_tcp_listeners(&lsof_stdout));
+            }
+        }
+
         let mut excluded_ports = HashSet::new();
         excluded_ports.insert(KINGSCODE_DEV_UI_PORT);
         excluded_ports.insert(state.port);
-        attribute_listeners(
-            &listeners,
-            &ps_table,
-            &roots,
-            &excluded_ports,
-            std::process::id(),
+        (
+            attribute_listeners(&listeners, &ps_table, &roots, &excluded_ports, daemon_pid),
+            true,
         )
     }
 
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (state, roots);
-        Vec::new()
+        (Vec::new(), true)
     }
 }
 
@@ -844,29 +939,88 @@ nnot-a-port
     }
 
     #[test]
-    fn next_poll_interval_backs_off_to_15s_and_resets_on_change() {
+    fn next_poll_interval_backs_off_to_60s_and_resets_on_change() {
         use std::time::Duration;
 
+        // With active roots: exponential backoff 2 -> 4 -> 8 -> 16 -> 32 -> 60 -> 60.
         let initial = Duration::from_secs(2);
-        let after_one_unchanged = super::next_poll_interval(initial, false);
-        assert_eq!(after_one_unchanged, Duration::from_secs(4));
+        let after_one = super::next_poll_interval(initial, false, true);
+        assert_eq!(after_one, Duration::from_secs(4));
 
-        let after_two_unchanged = super::next_poll_interval(after_one_unchanged, false);
-        assert_eq!(after_two_unchanged, Duration::from_secs(8));
+        let after_two = super::next_poll_interval(after_one, false, true);
+        assert_eq!(after_two, Duration::from_secs(8));
 
-        let after_three_unchanged = super::next_poll_interval(after_two_unchanged, false);
-        assert_eq!(after_three_unchanged, Duration::from_secs(15));
+        let after_three = super::next_poll_interval(after_two, false, true);
+        assert_eq!(after_three, Duration::from_secs(16));
 
-        let after_four_unchanged = super::next_poll_interval(after_three_unchanged, false);
-        assert_eq!(after_four_unchanged, Duration::from_secs(15));
+        let after_four = super::next_poll_interval(after_three, false, true);
+        assert_eq!(after_four, Duration::from_secs(32));
 
+        let after_five = super::next_poll_interval(after_four, false, true);
+        assert_eq!(after_five, Duration::from_secs(60));
+
+        let after_six = super::next_poll_interval(after_five, false, true);
+        assert_eq!(after_six, Duration::from_secs(60));
+
+        // Change immediately resets to 2s even when roots dropped to empty.
         assert_eq!(
-            super::next_poll_interval(after_four_unchanged, true),
+            super::next_poll_interval(after_six, true, false),
             Duration::from_secs(2)
         );
         assert_eq!(
-            super::next_poll_interval(Duration::from_secs(0), false),
+            super::next_poll_interval(Duration::from_secs(0), false, true),
             Duration::from_secs(2)
         );
+
+        // Without any tracked roots and no change: aggressive backoff 10 -> 40 -> 60.
+        let idle_one = super::next_poll_interval(initial, false, false);
+        assert_eq!(idle_one, Duration::from_secs(10));
+        let idle_two = super::next_poll_interval(idle_one, false, false);
+        assert_eq!(idle_two, Duration::from_secs(40));
+        let idle_three = super::next_poll_interval(idle_two, false, false);
+        assert_eq!(idle_three, Duration::from_secs(60));
+    }
+
+    #[test]
+    fn collect_candidate_pids_scopes_to_tracked_descendants_and_excludes_leaders() {
+        let ps_stdout = "\
+  100     1   100
+  200   100   200
+  201   200   201
+  202   201   201
+  300   100   300
+  301   300   300
+  400   100   400
+  401     1   400
+  500   100   500
+  900     1   900
+";
+        let ps_table = parse_ps_table(ps_stdout);
+        let mut roots = AttributionRoots::default();
+        roots
+            .pty_by_pid
+            .insert(200, ("thread-pty".to_string(), "term-1".to_string()));
+        roots
+            .agent_by_leader_pid
+            .insert(300, "thread-agent".to_string());
+        roots
+            .agent_by_pgid
+            .insert(300, (300, "thread-agent".to_string()));
+        roots.setup_by_pgid.insert(400, "thread-setup".to_string());
+
+        let pids = super::collect_candidate_pids(&ps_table, &roots, 100);
+        // Includes PTY leader/descendants (200, 201, 202), agent descendant (301),
+        // and setup leader/reparented child (400, 401); excludes daemon (100),
+        // agent CLI leader itself (300), unrelated daemon child (500), and system process (900).
+        assert_eq!(pids, vec![200, 201, 202, 301, 400, 401]);
+        assert_eq!(super::format_pid_list(&pids), "200,201,202,301,400,401");
+
+        // Agent leader with no children yields zero candidate PIDs so `lsof` is skipped entirely.
+        let mut leader_only_roots = AttributionRoots::default();
+        leader_only_roots
+            .agent_by_leader_pid
+            .insert(900, "thread-only".to_string());
+        let leader_only_pids = super::collect_candidate_pids(&ps_table, &leader_only_roots, 100);
+        assert!(leader_only_pids.is_empty());
     }
 }

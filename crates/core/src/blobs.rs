@@ -142,6 +142,62 @@ fn write_blob_atomically(
     Ok(())
 }
 
+fn commit_blob_from_file(
+    bucket_dir: &Path,
+    source_path: &Path,
+    final_path: &Path,
+) -> Result<(), CoreError> {
+    if let Err(err) = ensure_dir_0700(bucket_dir) {
+        return Err(err);
+    }
+    if let Err(err) = ensure_file_0600(source_path) {
+        return Err(err);
+    }
+    if fs::rename(source_path, final_path).is_ok() {
+        return Ok(());
+    }
+    if let Err(err) = fs::copy(source_path, final_path) {
+        let _ = fs::remove_file(final_path);
+        return Err(CoreError::Io(format!(
+            "copy temp blob {} to {}: {err}",
+            source_path.display(),
+            final_path.display()
+        )));
+    }
+    match OpenOptions::new().write(true).open(final_path) {
+        Ok(file) => {
+            if let Err(err) = file.sync_all() {
+                drop(file);
+                let _ = fs::remove_file(final_path);
+                return Err(CoreError::Io(format!(
+                    "sync copied blob {}: {err}",
+                    final_path.display()
+                )));
+            }
+        }
+        Err(err) => {
+            let _ = fs::remove_file(final_path);
+            return Err(CoreError::Io(format!(
+                "open copied blob {}: {err}",
+                final_path.display()
+            )));
+        }
+    }
+    if let Err(err) = ensure_file_0600(final_path) {
+        let _ = fs::remove_file(final_path);
+        return Err(err);
+    }
+    let _ = fs::remove_file(source_path);
+    Ok(())
+}
+
+struct BlobTarget {
+    relpath: String,
+    bucket_dir: PathBuf,
+    final_path: PathBuf,
+    size_bytes: i64,
+}
+
 fn read_file_slice(path: &Path, offset: u64, limit: usize) -> Result<Vec<u8>, CoreError> {
     let mut file = match OpenOptions::new().read(true).open(path) {
         Ok(f) => f,
@@ -232,16 +288,14 @@ impl CoreStore {
         Ok(self.db().blobs_dir().join(bucket).join(filename))
     }
 
-    /// Writes `bytes` atomically under `blobs/<thread_id | uploads>/<id>.blob` and
-    /// records metadata in SQLite `blobs`.
-    pub async fn store_blob_with_id(
+    async fn prepare_blob_target(
         &self,
         id: &str,
         thread_id: Option<&str>,
         kind: &str,
         mime_type: &str,
-        bytes: &[u8],
-    ) -> Result<BlobRecord, CoreError> {
+        size_bytes_usize: usize,
+    ) -> Result<BlobTarget, CoreError> {
         if let Err(err) = validate_blob_segment(id, "blob id") {
             return Err(err);
         }
@@ -270,15 +324,7 @@ impl CoreStore {
             )));
         }
 
-        let bucket = match thread_id {
-            Some(tid) => tid,
-            None => "uploads",
-        };
-        let relpath = format!("{bucket}/{id}.blob");
-        let bucket_dir = self.db().blobs_dir().join(bucket);
-        let final_path = bucket_dir.join(format!("{id}.blob"));
-        let bytes_owned = bytes.to_vec();
-        let size_bytes = match i64::try_from(bytes_owned.len()) {
+        let size_bytes = match i64::try_from(size_bytes_usize) {
             Ok(n) => n,
             Err(_) => {
                 return Err(CoreError::InvalidInput(
@@ -287,7 +333,83 @@ impl CoreStore {
             }
         };
 
-        let final_path_write = final_path.clone();
+        let bucket = match thread_id {
+            Some(tid) => tid,
+            None => "uploads",
+        };
+        let relpath = format!("{bucket}/{id}.blob");
+        let bucket_dir = self.db().blobs_dir().join(bucket);
+        let final_path = bucket_dir.join(format!("{id}.blob"));
+
+        Ok(BlobTarget {
+            relpath,
+            bucket_dir,
+            final_path,
+            size_bytes,
+        })
+    }
+
+    async fn insert_blob_record(
+        &self,
+        id: &str,
+        thread_id: Option<&str>,
+        kind: &str,
+        mime_type: &str,
+        target: BlobTarget,
+    ) -> Result<BlobRecord, CoreError> {
+        let now_ms = now_epoch_ms();
+        let trimmed_kind = kind.trim();
+        let trimmed_mime = mime_type.trim();
+        if let Err(err) = sqlx::query(
+            "INSERT INTO blobs (id, thread_id, kind, mime_type, size_bytes, storage_relpath, created_at_ms) \
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(id)
+        .bind(thread_id)
+        .bind(trimmed_kind)
+        .bind(trimmed_mime)
+        .bind(target.size_bytes)
+        .bind(&target.relpath)
+        .bind(now_ms)
+        .execute(self.db().writer())
+        .await
+        {
+            let _ = fs::remove_file(&target.final_path);
+            return Err(CoreError::Database(format!("insert blob row: {err}")));
+        }
+
+        Ok(BlobRecord {
+            id: id.to_string(),
+            thread_id: thread_id.map(str::to_string),
+            kind: trimmed_kind.to_string(),
+            mime_type: trimmed_mime.to_string(),
+            size_bytes: target.size_bytes,
+            storage_relpath: target.relpath,
+            created_at_ms: now_ms,
+        })
+    }
+
+    /// Writes `bytes` atomically under `blobs/<thread_id | uploads>/<id>.blob` and
+    /// records metadata in SQLite `blobs`.
+    pub async fn store_blob_with_id(
+        &self,
+        id: &str,
+        thread_id: Option<&str>,
+        kind: &str,
+        mime_type: &str,
+        bytes: &[u8],
+    ) -> Result<BlobRecord, CoreError> {
+        let bytes_owned = bytes.to_vec();
+        let target = match self
+            .prepare_blob_target(id, thread_id, kind, mime_type, bytes_owned.len())
+            .await
+        {
+            Ok(target) => target,
+            Err(err) => return Err(err),
+        };
+
+        let bucket_dir = target.bucket_dir.clone();
+        let final_path_write = target.final_path.clone();
         let write_join = tokio::task::spawn_blocking(move || {
             write_blob_atomically(&bucket_dir, &final_path_write, &bytes_owned)
         })
@@ -298,34 +420,45 @@ impl CoreStore {
             Err(err) => return Err(CoreError::Io(format!("blob write task failed: {err}"))),
         }
 
-        let now_ms = now_epoch_ms();
-        if let Err(err) = sqlx::query(
-            "INSERT INTO blobs (id, thread_id, kind, mime_type, size_bytes, storage_relpath, created_at_ms) \
-             VALUES (?, ?, ?, ?, ?, ?, ?)",
-        )
-        .bind(id)
-        .bind(thread_id)
-        .bind(kind.trim())
-        .bind(mime_type.trim())
-        .bind(size_bytes)
-        .bind(&relpath)
-        .bind(now_ms)
-        .execute(self.db().writer())
-        .await
+        self.insert_blob_record(id, thread_id, kind, mime_type, target)
+            .await
+    }
+
+    /// Commits a pre-written temporary file at `source_path` into
+    /// `blobs/<thread_id | uploads>/<id>.blob` via atomic rename (with copy+fsync fallback)
+    /// and records metadata in SQLite `blobs`.
+    pub async fn store_blob_from_file(
+        &self,
+        id: &str,
+        thread_id: Option<&str>,
+        kind: &str,
+        mime_type: &str,
+        source_path: &Path,
+        size_bytes: usize,
+    ) -> Result<BlobRecord, CoreError> {
+        let target = match self
+            .prepare_blob_target(id, thread_id, kind, mime_type, size_bytes)
+            .await
         {
-            let _ = fs::remove_file(&final_path);
-            return Err(CoreError::Database(format!("insert blob row: {err}")));
+            Ok(target) => target,
+            Err(err) => return Err(err),
+        };
+
+        let bucket_dir = target.bucket_dir.clone();
+        let final_path_commit = target.final_path.clone();
+        let source_owned = source_path.to_path_buf();
+        let commit_join = tokio::task::spawn_blocking(move || {
+            commit_blob_from_file(&bucket_dir, &source_owned, &final_path_commit)
+        })
+        .await;
+        match commit_join {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => return Err(err),
+            Err(err) => return Err(CoreError::Io(format!("blob commit task failed: {err}"))),
         }
 
-        Ok(BlobRecord {
-            id: id.to_string(),
-            thread_id: thread_id.map(str::to_string),
-            kind: kind.trim().to_string(),
-            mime_type: mime_type.trim().to_string(),
-            size_bytes,
-            storage_relpath: relpath,
-            created_at_ms: now_ms,
-        })
+        self.insert_blob_record(id, thread_id, kind, mime_type, target)
+            .await
     }
 
     /// Generates a new UUID v4 blob ID and persists `bytes` atomically.
@@ -633,7 +766,7 @@ impl CoreStore {
                 let bucket_path = bucket_entry.path();
                 if !bucket_path.is_dir() {
                     if let Some(name) = bucket_path.file_name().and_then(|n| n.to_str())
-                        && (remove_all_temps || name.starts_with(".tmp-"))
+                        && (!name.starts_with(".tmp-") || remove_all_temps)
                         && fs::remove_file(&bucket_path).is_ok()
                     {
                         swept += 1;
@@ -682,5 +815,157 @@ impl CoreStore {
             removed_count += swept;
         }
         Ok(removed_count)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fmt::Display;
+    use std::fs;
+
+    use crate::{CoreDb, CoreError, CoreStore};
+
+    use super::{DEFAULT_UNBOUND_BLOB_MAX_AGE_MS, now_epoch_ms};
+
+    fn ok_or_panic<T, E: Display>(result: Result<T, E>, context: &str) -> T {
+        match result {
+            Ok(value) => value,
+            Err(err) => panic!("{context}: {err}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn store_blob_from_file_commits_temp_file_and_reads_bytes() {
+        let data_dir = ok_or_panic(tempfile::tempdir(), "tempdir");
+        let db = ok_or_panic(CoreDb::open(data_dir.path()).await, "CoreDb::open");
+        let store = CoreStore::new(db);
+
+        let payload = b"streamed blob content from temp file";
+        let source_path = store.db().blobs_dir().join(".tmp-upload-test-commit");
+        ok_or_panic(fs::write(&source_path, payload), "write temp upload");
+
+        let record = ok_or_panic(
+            store
+                .store_blob_from_file(
+                    "blob-from-file-1",
+                    None,
+                    "attachment",
+                    "text/plain",
+                    &source_path,
+                    payload.len(),
+                )
+                .await,
+            "store_blob_from_file",
+        );
+
+        assert!(!source_path.exists(), "source temp file must be moved");
+        let expected_size = match i64::try_from(payload.len()) {
+            Ok(n) => n,
+            Err(err) => panic!("payload len conversion failed: {err}"),
+        };
+        assert_eq!(record.size_bytes, expected_size);
+
+        let (read_record, read_bytes) = ok_or_panic(
+            store.read_blob_bytes("blob-from-file-1").await,
+            "read_blob_bytes",
+        );
+        assert_eq!(read_record.id, "blob-from-file-1");
+        assert_eq!(read_record.size_bytes, expected_size);
+        assert_eq!(read_bytes, payload);
+    }
+
+    #[tokio::test]
+    async fn store_blob_from_file_rejects_duplicate_id_without_deleting_existing_blob() {
+        let data_dir = ok_or_panic(tempfile::tempdir(), "tempdir");
+        let db = ok_or_panic(CoreDb::open(data_dir.path()).await, "CoreDb::open");
+        let store = CoreStore::new(db);
+
+        let original_payload = b"original blob payload";
+        let existing = ok_or_panic(
+            store
+                .store_blob_with_id(
+                    "dup-blob-1",
+                    None,
+                    "attachment",
+                    "application/octet-stream",
+                    original_payload,
+                )
+                .await,
+            "store original blob",
+        );
+        let existing_abs = ok_or_panic(store.blob_abs_path(&existing), "existing blob path");
+        assert!(existing_abs.exists(), "existing blob file must exist");
+
+        let new_payload = b"replacement payload";
+        let source_path = store.db().blobs_dir().join(".tmp-upload-dup-test");
+        ok_or_panic(fs::write(&source_path, new_payload), "write temp upload");
+
+        let err = match store
+            .store_blob_from_file(
+                "dup-blob-1",
+                None,
+                "attachment",
+                "application/octet-stream",
+                &source_path,
+                new_payload.len(),
+            )
+            .await
+        {
+            Ok(rec) => panic!("expected duplicate ID error, got {rec:?}"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, CoreError::InvalidState(_)),
+            "expected InvalidState for duplicate ID, got {err:?}"
+        );
+        assert!(
+            existing_abs.exists(),
+            "existing blob file must remain untouched"
+        );
+        let (_, stored_bytes) = ok_or_panic(
+            store.read_blob_bytes("dup-blob-1").await,
+            "read existing blob",
+        );
+        assert_eq!(stored_bytes, original_payload);
+    }
+
+    #[tokio::test]
+    async fn gc_orphaned_blobs_preserves_top_level_temp_upload_unless_remove_all_temps() {
+        let data_dir = ok_or_panic(tempfile::tempdir(), "tempdir");
+        let db = ok_or_panic(CoreDb::open(data_dir.path()).await, "CoreDb::open");
+        let store = CoreStore::new(db);
+
+        let temp_upload = store.db().blobs_dir().join(".tmp-upload-live-123");
+        let stray_file = store.db().blobs_dir().join("stray-top-level.bin");
+        ok_or_panic(fs::write(&temp_upload, b"in-flight"), "write temp upload");
+        ok_or_panic(fs::write(&stray_file, b"stray"), "write stray file");
+
+        let swept_without_temps = ok_or_panic(
+            store
+                .gc_orphaned_blobs(now_epoch_ms(), DEFAULT_UNBOUND_BLOB_MAX_AGE_MS, false)
+                .await,
+            "gc with remove_all_temps=false",
+        );
+        assert_eq!(swept_without_temps, 1);
+        assert!(
+            temp_upload.exists(),
+            "top-level .tmp-upload-* must be preserved when remove_all_temps=false"
+        );
+        assert!(
+            !stray_file.exists(),
+            "non-temp stray top-level file must be swept when remove_all_temps=false"
+        );
+
+        let swept_with_temps = ok_or_panic(
+            store
+                .gc_orphaned_blobs(now_epoch_ms(), DEFAULT_UNBOUND_BLOB_MAX_AGE_MS, true)
+                .await,
+            "gc with remove_all_temps=true",
+        );
+        assert_eq!(swept_with_temps, 1);
+        assert!(
+            !temp_upload.exists(),
+            "top-level .tmp-upload-* must be swept when remove_all_temps=true"
+        );
     }
 }

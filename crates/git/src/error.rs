@@ -3,7 +3,7 @@
 use thiserror::Error;
 
 /// Structured errors returned by `kingscode-git`.
-#[derive(Debug, Error)]
+#[derive(Debug, Clone, Error)]
 pub enum GitError {
     #[error("path is outside workspace root: {0}")]
     OutsideRoot(String),

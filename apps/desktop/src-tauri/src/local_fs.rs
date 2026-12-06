@@ -1,11 +1,18 @@
 //! Read-only local filesystem and Git queries used by the embedded web client.
 
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde_json::{Value, json};
+
+/// Explicit timeout for every Git subprocess invoked by `local_fs`.
+pub const GIT_COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
+/// Maximum bytes buffered from stdout or stderr of a single `local_fs` Git subprocess (16 MiB).
+const MAX_LOCAL_GIT_OUTPUT_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -207,13 +214,126 @@ pub fn list_project_entries(
     Ok(json!({ "entries": entries, "truncated": false }))
 }
 
+fn kill_process_group(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        if let Ok(pgid) = i32::try_from(child.id())
+            && pgid > 0
+        {
+            unsafe extern "C" {
+                fn kill(pid: i32, sig: i32) -> i32;
+            }
+            unsafe {
+                let _ = kill(-pgid, 9);
+            }
+        }
+    }
+    let _ = child.kill();
+}
+
+fn read_pipe_bounded<R: Read>(pipe: Option<R>, max_output_bytes: u64) -> (Vec<u8>, bool) {
+    let mut buf = Vec::new();
+    if let Some(pipe) = pipe {
+        let limit = max_output_bytes.saturating_add(1);
+        let _ = pipe.take(limit).read_to_end(&mut buf);
+    }
+    let exceeded = match u64::try_from(buf.len()) {
+        Ok(len) => len > max_output_bytes,
+        Err(_) => true,
+    };
+    (buf, exceeded)
+}
+
+fn run_command_with_timeout(
+    cmd: Command,
+    timeout: Duration,
+) -> Result<std::process::Output, String> {
+    run_command_with_timeout_and_limit(cmd, timeout, MAX_LOCAL_GIT_OUTPUT_BYTES)
+}
+
+fn run_command_with_timeout_and_limit(
+    mut cmd: Command,
+    timeout: Duration,
+    max_output_bytes: u64,
+) -> Result<std::process::Output, String> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(error) => return Err(format!("Could not run Git: {error}")),
+    };
+
+    // Drain stdout and stderr concurrently with a bounded cap so large outputs cannot fill
+    // the OS pipe buffer or grow memory unboundedly while waiting for process exit.
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_handle =
+        std::thread::spawn(move || read_pipe_bounded(stdout_pipe, max_output_bytes));
+    let stderr_handle =
+        std::thread::spawn(move || read_pipe_bounded(stderr_pipe, max_output_bytes));
+
+    let deadline = Instant::now() + timeout;
+    let mut poll_sleep = Duration::from_millis(2);
+    let max_poll_sleep = Duration::from_millis(25);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    kill_process_group(&mut child);
+                    let _ = child.wait();
+                    let _ = stdout_handle.join();
+                    let _ = stderr_handle.join();
+                    return Err(format!(
+                        "Git command timed out after {}s",
+                        timeout.as_secs()
+                    ));
+                }
+                std::thread::sleep(poll_sleep.min(remaining));
+                poll_sleep = (poll_sleep * 2).min(max_poll_sleep);
+            }
+            Err(error) => {
+                kill_process_group(&mut child);
+                let _ = child.wait();
+                let _ = stdout_handle.join();
+                let _ = stderr_handle.join();
+                return Err(format!("Could not wait for Git: {error}"));
+            }
+        }
+    };
+
+    let (stdout, stdout_exceeded) = match stdout_handle.join() {
+        Ok(res) => res,
+        Err(_) => (Vec::new(), false),
+    };
+    let (stderr, stderr_exceeded) = match stderr_handle.join() {
+        Ok(res) => res,
+        Err(_) => (Vec::new(), false),
+    };
+    if stdout_exceeded || stderr_exceeded {
+        return Err(format!(
+            "Git command output exceeded {max_output_bytes} byte limit"
+        ));
+    }
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
 fn git_output(cwd: &str, args: &[&str]) -> Result<std::process::Output, String> {
     let mut cmd = Command::new("git");
     kingscode_env::shell::hide_std_console_window(&mut cmd);
-    match cmd.arg("-C").arg(cwd).args(args).output() {
-        Ok(output) => Ok(output),
-        Err(error) => Err(format!("Could not run Git: {error}")),
-    }
+    cmd.arg("-C").arg(cwd).args(args);
+    run_command_with_timeout(cmd, GIT_COMMAND_TIMEOUT)
 }
 
 fn trimmed_stdout(output: &std::process::Output) -> String {
@@ -558,5 +678,63 @@ mod tests {
         );
         assert!(result.get("nextCursor").is_some());
         assert!(result.get("totalCount").is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn command_timeout_kills_stalled_child_promptly() {
+        use super::run_command_with_timeout;
+        use std::time::{Duration, Instant};
+
+        let mut cmd = Command::new("sleep");
+        cmd.arg("10");
+        let started = Instant::now();
+        let result = run_command_with_timeout(cmd, Duration::from_millis(50));
+        let elapsed = started.elapsed();
+
+        assert!(result.is_err(), "expected timeout error");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "expected stalled child to be killed promptly, took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn command_output_exceeding_limit_is_rejected() {
+        use super::run_command_with_timeout_and_limit;
+        use std::time::Duration;
+
+        let mut cmd = Command::new("git");
+        cmd.arg("--help");
+        let result = run_command_with_timeout_and_limit(cmd, Duration::from_secs(5), 32);
+        match result {
+            Err(msg) => assert!(
+                msg.contains("exceeded 32 byte limit"),
+                "unexpected error message: {msg}"
+            ),
+            Ok(output) => panic!(
+                "expected byte limit error, got {} stdout bytes",
+                output.stdout.len()
+            ),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn command_timeout_kills_process_group_grandchild_holding_stdout_open() {
+        use super::run_command_with_timeout_and_limit;
+        use std::time::{Duration, Instant};
+
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 10 & wait"]);
+        let started = Instant::now();
+        let result = run_command_with_timeout_and_limit(cmd, Duration::from_millis(50), 1024);
+        let elapsed = started.elapsed();
+
+        assert!(result.is_err(), "expected timeout error");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "expected process group grandchild to be killed promptly without hanging reader join, took {elapsed:?}"
+        );
     }
 }

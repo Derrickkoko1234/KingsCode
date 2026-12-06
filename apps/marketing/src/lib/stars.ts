@@ -33,9 +33,7 @@ export function resolveGitHubStarsFromRepoApi(payload: unknown): GitHubStarsSumm
 export function isValidStarsSummary(value: unknown): value is GitHubStarsSummary {
   if (!value || typeof value !== "object") return false;
   const record = value as Record<string, unknown>;
-  return (
-    typeof record.stars === "number" && Number.isInteger(record.stars) && record.stars >= 0
-  );
+  return typeof record.stars === "number" && Number.isInteger(record.stars) && record.stars >= 0;
 }
 
 async function fetchJsonWithTimeout(
@@ -96,8 +94,7 @@ export function formatStarCount(stars: number): string {
   for (const [index, [divisor, suffix]] of units.entries()) {
     const value = stars / divisor;
     // One decimal below 100 (1.2k, 12.3k), none at or above (123k, 1.2M).
-    const text =
-      value >= 100 ? Math.round(value).toString() : value.toFixed(1).replace(/\.0$/, "");
+    const text = value >= 100 ? Math.round(value).toString() : value.toFixed(1).replace(/\.0$/, "");
     // Rounding can reach the next unit (999_999 → "1000k"); move up to it instead.
     if (Number(text) < 1000 || index === units.length - 1) {
       return `${text}${suffix}`;

@@ -2,7 +2,7 @@
 //! driving live VCS status updates over WebSocket subscriptions.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,13 +12,49 @@ use parking_lot::{Mutex, RwLock};
 use tokio::sync::{broadcast, mpsc};
 use tracing::debug;
 
-use crate::runner::{DEFAULT_GIT_READ_TIMEOUT, GitRunner};
+use crate::runner::GitRunner;
 
 const DEBOUNCE_WINDOW: Duration = Duration::from_millis(200);
-/// Least time between two notifications for one worktree. Each notification makes every
-/// subscriber run a full status refresh (about ten `git` processes), so steady churn such as a
-/// build writing files must not trigger one per debounce window.
+/// Least time between two notifications for one worktree. Each notification triggers a
+/// status refresh, so steady churn such as a build writing files must not trigger one per
+/// debounce window.
 const MIN_NOTIFY_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Bounded, lock-free coalescing signal (capacity 1) from the synchronous `notify` thread to
+/// the async debounce task so event bursts never accumulate in an unbounded queue.
+#[derive(Clone)]
+struct CoalescingSignalSender {
+    tx: mpsc::Sender<()>,
+}
+
+impl CoalescingSignalSender {
+    fn notify(&self) {
+        // Capacity is 1: `Full` means a wakeup is already pending, so dropping is exact coalescing.
+        let _ = self.tx.try_send(());
+    }
+}
+
+struct CoalescingSignalReceiver {
+    rx: mpsc::Receiver<()>,
+}
+
+impl CoalescingSignalReceiver {
+    async fn recv(&mut self) -> Option<()> {
+        self.rx.recv().await
+    }
+
+    fn drain(&mut self) {
+        while self.rx.try_recv().is_ok() {}
+    }
+}
+
+fn coalescing_signal() -> (CoalescingSignalSender, CoalescingSignalReceiver) {
+    let (tx, rx) = mpsc::channel(1);
+    (
+        CoalescingSignalSender { tx },
+        CoalescingSignalReceiver { rx },
+    )
+}
 
 /// Ignore rules from the repository's root `.gitignore` and `info/exclude`, used to drop
 /// filesystem events for ignored paths (`node_modules`, `target`, build output) that cannot
@@ -51,10 +87,25 @@ impl IgnoreRules {
         if relative.as_os_str().is_empty() {
             return false;
         }
-        // A deleted path reads as a file; its ignored parent directories still match.
+        // Check parent directories as dirs and the leaf as a file purely in memory first so paths
+        // inside ignored directories (including non-existent/deleted files) avoid `stat()` calls.
+        let (is_ignore, is_whitelist) = {
+            let matcher = self.matcher.read();
+            let leaf_as_file = matcher.matched_path_or_any_parents(relative, false);
+            (leaf_as_file.is_ignore(), leaf_as_file.is_whitelist())
+        };
+        if is_ignore {
+            return true;
+        }
+        if is_whitelist {
+            return false;
+        }
+        if !path.is_dir() {
+            return false;
+        }
         self.matcher
             .read()
-            .matched_path_or_any_parents(relative, path.is_dir())
+            .matched_path_or_any_parents(relative, true)
             .is_ignore()
     }
 }
@@ -72,26 +123,76 @@ fn build_ignore_matcher(repo_root: &Path, exclude_file: Option<&Path>) -> Gitign
     }
 }
 
+/// Fast-path check rejecting paths inside `.git/objects` using only path components — no `stat`
+/// syscalls.
+pub(crate) fn has_fast_path_ignored_component(path: &Path) -> bool {
+    path.components()
+        .zip(path.components().skip(1))
+        .any(|(parent, child)| parent.as_os_str() == ".git" && child.as_os_str() == "objects")
+}
+
+/// Whether `path` is a transient or no-op Git internal file (`FETCH_HEAD`, `*.lock`) that does
+/// not alter what `git status` reports.
+fn is_transient_git_file(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    name == "FETCH_HEAD" || name.ends_with(".lock")
+}
+
+/// Whether a filesystem event at `path` may change cached repository metadata (`.git/HEAD`,
+/// `.git/config`, `.git/packed-refs`, or anything under `.git/refs`).
+pub(crate) fn is_metadata_invalidation_path(
+    path: &Path,
+    git_dir: Option<&Path>,
+    common_dir: Option<&Path>,
+) -> bool {
+    if is_transient_git_file(path) {
+        return false;
+    }
+    let matches_git_root = |dir: &Path| -> bool {
+        let Ok(rel) = path.strip_prefix(dir) else {
+            return false;
+        };
+        let mut components = rel.components();
+        match components.next() {
+            Some(Component::Normal(first)) => matches!(
+                first.to_str(),
+                Some("HEAD" | "config" | "packed-refs" | "refs")
+            ),
+            _ => false,
+        }
+    };
+    if git_dir.is_some_and(matches_git_root) || common_dir.is_some_and(matches_git_root) {
+        return true;
+    }
+    path.components()
+        .zip(path.components().skip(1))
+        .any(|(parent, child)| {
+            parent.as_os_str() == ".git"
+                && child
+                    .as_os_str()
+                    .to_str()
+                    .is_some_and(|name| matches!(name, "HEAD" | "config" | "packed-refs" | "refs"))
+        })
+}
+
 /// Whether a filesystem event for `path` can change what `git status` reports.
 fn is_relevant_event_path(
     path: &Path,
     git_dirs: &[PathBuf],
+    git_object_dirs: &[PathBuf],
     ignore_rules: Option<&IgnoreRules>,
 ) -> bool {
     // Object and pack writes churn during fetches and commits; HEAD, index and refs carry the change.
-    // Compare components, not text, so Windows `\` separators match too.
-    let in_objects_dir = path
-        .components()
-        .zip(path.components().skip(1))
-        .any(|(parent, child)| parent.as_os_str() == ".git" && child.as_os_str() == "objects")
-        || git_dirs
-            .iter()
-            .any(|dir| path.starts_with(dir.join("objects")));
-    if in_objects_dir {
+    if git_object_dirs.iter().any(|dir| path.starts_with(dir)) {
+        return false;
+    }
+    if has_fast_path_ignored_component(path) {
         return false;
     }
     if git_dirs.iter().any(|dir| path.starts_with(dir)) {
-        return true;
+        return !is_transient_git_file(path);
     }
     match ignore_rules {
         Some(rules) => !rules.is_ignored(path),
@@ -108,7 +209,7 @@ struct WatchedEntry {
 /// Ref-counted pause registry keyed by canonical worktree path.
 type PauseMap = Arc<Mutex<HashMap<PathBuf, usize>>>;
 
-fn normalize_watch_path(path: &Path) -> PathBuf {
+pub fn normalize_watch_path(path: &Path) -> PathBuf {
     match dunce::canonicalize(path) {
         Ok(p) => p,
         Err(_) => path.to_path_buf(),
@@ -218,75 +319,40 @@ impl WorkspaceWatcher {
         };
         let key = canon.to_string_lossy().into_owned();
 
-        // Discover linked gitdir / common git dir before acquiring the mutex across await.
+        // Discover linked gitdir / common git dir / repo root via the cached metadata lookup
+        // before acquiring the watcher mutex across an await.
         let mut extra_dirs: Vec<(PathBuf, RecursiveMode)> = Vec::new();
-        if let Ok(gd_out) = runner
-            .run(
-                &canon,
-                base_env,
-                &["rev-parse", "--git-dir"],
-                true,
-                DEFAULT_GIT_READ_TIMEOUT,
-                None,
-            )
-            .await
-            && gd_out.success
-        {
-            let raw_gd = gd_out.stdout_lossy().trim().to_string();
-            if !raw_gd.is_empty() {
-                let gd_path = if Path::new(&raw_gd).is_absolute() {
-                    PathBuf::from(&raw_gd)
-                } else {
-                    canon.join(&raw_gd)
-                };
-                if gd_path.exists() {
-                    extra_dirs.push((gd_path.clone(), RecursiveMode::NonRecursive));
-                    let refs_dir = gd_path.join("refs");
-                    if refs_dir.exists() {
-                        extra_dirs.push((refs_dir, RecursiveMode::Recursive));
-                    }
+        let mut git_dir_for_cache: Option<PathBuf> = None;
+        let mut common_dir_for_cache: Option<PathBuf> = None;
+        let mut ignore_rules: Option<Arc<IgnoreRules>> = None;
+
+        if let Ok(meta) = runner.repo_metadata(&canon, base_env).await {
+            if meta.git_dir.exists() {
+                extra_dirs.push((meta.git_dir.clone(), RecursiveMode::NonRecursive));
+                let refs_dir = meta.git_dir.join("refs");
+                if refs_dir.exists() {
+                    extra_dirs.push((refs_dir, RecursiveMode::Recursive));
                 }
             }
-        }
-        // `info/exclude` lives in the common git dir, shared by linked worktrees.
-        let mut common_dir: Option<PathBuf> = None;
-        if let Ok(common_out) = runner
-            .run(
-                &canon,
-                base_env,
-                &["rev-parse", "--git-common-dir"],
-                true,
-                DEFAULT_GIT_READ_TIMEOUT,
-                None,
-            )
-            .await
-            && common_out.success
-        {
-            let raw_common = common_out.stdout_lossy().trim().to_string();
-            if !raw_common.is_empty() {
-                let common_path = if Path::new(&raw_common).is_absolute() {
-                    PathBuf::from(&raw_common)
-                } else {
-                    canon.join(&raw_common)
-                };
-                let common_refs = common_path.join("refs");
-                if common_refs.exists() {
-                    extra_dirs.push((common_refs, RecursiveMode::Recursive));
-                }
-                common_dir = Some(common_path);
+            let common_refs = meta.common_dir.join("refs");
+            if common_refs.exists() && meta.common_dir != meta.git_dir {
+                extra_dirs.push((common_refs, RecursiveMode::Recursive));
             }
+            if meta.common_dir != meta.git_dir && meta.common_dir.exists() {
+                // Watch common_dir non-recursively so changes to shared `config` or `packed-refs`
+                // invalidate cached metadata and refresh worktree status.
+                extra_dirs.push((meta.common_dir.clone(), RecursiveMode::NonRecursive));
+            }
+            let exclude_file = Some(meta.common_dir.join("info").join("exclude"));
+            ignore_rules = Some(Arc::new(IgnoreRules::new(meta.toplevel, exclude_file)));
+            git_dir_for_cache = Some(meta.git_dir);
+            common_dir_for_cache = Some(meta.common_dir);
         }
 
-        let ignore_rules = match runner.repo_root(&canon, base_env).await {
-            Ok(repo_root) => {
-                let exclude_file = common_dir
-                    .as_ref()
-                    .map(|dir| dir.join("info").join("exclude"));
-                Some(Arc::new(IgnoreRules::new(repo_root, exclude_file)))
-            }
-            Err(_) => None,
-        };
         let git_dirs: Vec<PathBuf> = extra_dirs.iter().map(|(dir, _)| dir.clone()).collect();
+        let git_object_dirs: Vec<PathBuf> =
+            git_dirs.iter().map(|dir| dir.join("objects")).collect();
+        let metadata_cache = runner.metadata_cache_handle();
 
         let mut guard = self.watched.lock();
         if let Some(existing) = guard.get_mut(&key) {
@@ -294,7 +360,8 @@ impl WorkspaceWatcher {
             return Ok(key);
         }
 
-        let (raw_tx, mut raw_rx) = mpsc::unbounded_channel::<()>();
+        let (signal_tx, mut signal_rx) = coalescing_signal();
+        let watch_root_for_cb = canon.clone();
         let mut watcher =
             match notify::recommended_watcher(move |res: Result<Event, notify::Error>| {
                 if let Ok(event) = res {
@@ -306,12 +373,31 @@ impl WorkspaceWatcher {
                     {
                         rules.reload();
                     }
-                    let relevant = event
-                        .paths
-                        .iter()
-                        .any(|p| is_relevant_event_path(p, &git_dirs, ignore_rules.as_deref()));
+                    if event.paths.iter().any(|p| {
+                        is_metadata_invalidation_path(
+                            p,
+                            git_dir_for_cache.as_deref(),
+                            common_dir_for_cache.as_deref(),
+                        )
+                    }) {
+                        match (
+                            git_dir_for_cache.as_deref(),
+                            common_dir_for_cache.as_deref(),
+                        ) {
+                            (Some(gd), Some(cd)) => metadata_cache.invalidate_for_git_dirs(gd, cd),
+                            _ => metadata_cache.invalidate_for_path(&watch_root_for_cb),
+                        }
+                    }
+                    let relevant = event.paths.iter().any(|p| {
+                        is_relevant_event_path(
+                            p,
+                            &git_dirs,
+                            &git_object_dirs,
+                            ignore_rules.as_deref(),
+                        )
+                    });
                     if relevant {
-                        let _ = raw_tx.send(());
+                        signal_tx.notify();
                     }
                 }
             }) {
@@ -337,17 +423,17 @@ impl WorkspaceWatcher {
         let watch_path = canon.clone();
         let debounce_task = tokio::spawn(async move {
             let mut last_notified_at: Option<tokio::time::Instant> = None;
-            while raw_rx.recv().await.is_some() {
+            while signal_rx.recv().await.is_some() {
                 tokio::time::sleep(DEBOUNCE_WINDOW).await;
                 if let Some(last) = last_notified_at {
                     tokio::time::sleep_until(last + MIN_NOTIFY_INTERVAL).await;
                 }
-                while raw_rx.try_recv().is_ok() {}
-                // Hold notifications while a checkpoint/rollback pauses this worktree so clients
-                // never refresh mid-transaction; emit one coalesced refresh once it resumes.
+                signal_rx.drain();
+                // Hold notifications while a checkpoint/rollback/fetch pauses this worktree so
+                // clients never refresh mid-transaction; emit one coalesced refresh once resumed.
                 while is_path_paused(&paused, &watch_path) {
                     tokio::time::sleep(DEBOUNCE_WINDOW).await;
-                    while raw_rx.try_recv().is_ok() {}
+                    signal_rx.drain();
                 }
                 last_notified_at = Some(tokio::time::Instant::now());
                 let _ = tx_out.send(notify_key.clone());
@@ -416,13 +502,18 @@ mod tests {
         }
         let rules = IgnoreRules::new(root.clone(), Some(git_dir.join("info/exclude")));
         let git_dirs = vec![git_dir.clone()];
-        let relevant = |path: PathBuf| is_relevant_event_path(&path, &git_dirs, Some(&rules));
+        let git_object_dirs = vec![git_dir.join("objects")];
+        let relevant = |path: PathBuf| {
+            is_relevant_event_path(&path, &git_dirs, &git_object_dirs, Some(&rules))
+        };
 
         assert!(!relevant(root.join("node_modules")));
         assert!(!relevant(root.join("node_modules/pkg/index.js")));
         assert!(!relevant(root.join("build.log")));
         assert!(!relevant(root.join("scratch/notes.txt")));
         assert!(!relevant(git_dir.join("objects/ab/cdef")));
+        assert!(!relevant(git_dir.join("FETCH_HEAD")));
+        assert!(!relevant(git_dir.join("index.lock")));
         assert!(relevant(root.join("src/main.rs")));
         assert!(relevant(root.join(".gitignore")));
         assert!(relevant(git_dir.join("index")));
@@ -434,5 +525,169 @@ mod tests {
         }
         rules.reload();
         assert!(!relevant(root.join("src/main.rs")));
+    }
+
+    #[test]
+    fn tracked_build_target_dist_paths_are_relevant_when_not_gitignored() {
+        let repo = match tempfile::tempdir() {
+            Ok(dir) => dir,
+            Err(err) => panic!("tempdir: {err}"),
+        };
+        let root = repo.path().to_path_buf();
+        let git_dir = root.join(".git");
+        if let Err(err) = std::fs::create_dir_all(&git_dir) {
+            panic!("create .git: {err}");
+        }
+        if let Err(err) = std::fs::write(root.join(".gitignore"), "*.log\n") {
+            panic!("write .gitignore: {err}");
+        }
+        let rules = IgnoreRules::new(root.clone(), None);
+        let git_dirs = vec![git_dir.clone()];
+        let git_object_dirs = vec![git_dir.join("objects")];
+        let relevant = |rel: &str| {
+            is_relevant_event_path(&root.join(rel), &git_dirs, &git_object_dirs, Some(&rules))
+        };
+
+        for tracked in [
+            "scripts/build/ci.sh",
+            "src/target/mod.rs",
+            "scripts/build",
+            "dist/bundle.js",
+        ] {
+            assert!(relevant(tracked), "expected {tracked} to be relevant");
+        }
+    }
+
+    #[test]
+    fn gitignore_rejects_heavy_paths_without_existing_on_disk() {
+        let repo = match tempfile::tempdir() {
+            Ok(dir) => dir,
+            Err(err) => panic!("tempdir: {err}"),
+        };
+        let root = repo.path().to_path_buf();
+        let git_dir = root.join(".git");
+        if let Err(err) = std::fs::create_dir_all(&git_dir) {
+            panic!("create .git: {err}");
+        }
+        if let Err(err) = std::fs::write(
+            root.join(".gitignore"),
+            "node_modules/\ntarget/\ndist/\n.next/\nbuild/\n",
+        ) {
+            panic!("write .gitignore: {err}");
+        }
+        let rules = IgnoreRules::new(root.clone(), None);
+        let git_dirs = vec![git_dir.clone()];
+        let git_object_dirs = vec![git_dir.join("objects")];
+        let relevant = |rel: &str| {
+            is_relevant_event_path(&root.join(rel), &git_dirs, &git_object_dirs, Some(&rules))
+        };
+
+        for ignored in [
+            "node_modules/pkg/index.js",
+            "target/debug/deps/libfoo.rlib",
+            "dist/bundle.js",
+            ".next/cache/chunk.js",
+            "build/output.o",
+            "packages/web/node_modules/react/index.js",
+        ] {
+            assert!(
+                !relevant(ignored),
+                "expected {ignored} to be rejected from .gitignore without disk stat"
+            );
+        }
+    }
+
+    #[test]
+    fn fast_path_filter_rejects_git_objects_only() {
+        let root = Path::new("/tmp/build/my-repo");
+        assert!(has_fast_path_ignored_component(
+            &root.join(".git/objects/pack/pack-123.idx"),
+        ));
+        for allowed in [
+            "src/main.rs",
+            "build.rs",
+            "scripts/build/ci.sh",
+            "src/target/mod.rs",
+            "dist/bundle.js",
+            ".git/HEAD",
+        ] {
+            assert!(
+                !has_fast_path_ignored_component(&root.join(allowed)),
+                "did not expect fast-path ignore for {allowed}"
+            );
+        }
+    }
+
+    #[test]
+    fn metadata_invalidation_path_matches_head_config_and_refs_only() {
+        let git_dir = Path::new("/repo/.git/worktrees/wt1");
+        let common_dir = Path::new("/repo/.git");
+        assert!(is_metadata_invalidation_path(
+            &git_dir.join("HEAD"),
+            Some(git_dir),
+            Some(common_dir)
+        ));
+        assert!(is_metadata_invalidation_path(
+            &common_dir.join("config"),
+            Some(git_dir),
+            Some(common_dir)
+        ));
+        assert!(is_metadata_invalidation_path(
+            &common_dir.join("refs/heads/main"),
+            Some(git_dir),
+            Some(common_dir)
+        ));
+        assert!(is_metadata_invalidation_path(
+            &common_dir.join("packed-refs"),
+            Some(git_dir),
+            Some(common_dir)
+        ));
+        assert!(!is_metadata_invalidation_path(
+            &git_dir.join("index"),
+            Some(git_dir),
+            Some(common_dir)
+        ));
+        assert!(!is_metadata_invalidation_path(
+            &common_dir.join("objects/ab/cdef"),
+            Some(git_dir),
+            Some(common_dir)
+        ));
+        assert!(!is_metadata_invalidation_path(
+            &common_dir.join("FETCH_HEAD"),
+            Some(git_dir),
+            Some(common_dir)
+        ));
+        assert!(!is_metadata_invalidation_path(
+            &common_dir.join("config.lock"),
+            Some(git_dir),
+            Some(common_dir)
+        ));
+        assert!(!is_metadata_invalidation_path(
+            Path::new("/repo/src/lib.rs"),
+            Some(git_dir),
+            Some(common_dir)
+        ));
+    }
+
+    #[tokio::test]
+    async fn coalescing_signal_collapses_bursts_to_single_wakeup() {
+        let (tx, mut rx) = coalescing_signal();
+        for _ in 0..10_000 {
+            tx.notify();
+        }
+        assert_eq!(rx.recv().await, Some(()));
+        // Channel must now be empty because all 10,000 bursts collapsed into slot 1.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), rx.recv())
+                .await
+                .is_err()
+        );
+        // Subsequent notify after drain wakes cleanly, and dropping sender closes receiver.
+        tx.notify();
+        rx.drain();
+        tx.notify();
+        assert_eq!(rx.recv().await, Some(()));
+        drop(tx);
+        assert_eq!(rx.recv().await, None);
     }
 }

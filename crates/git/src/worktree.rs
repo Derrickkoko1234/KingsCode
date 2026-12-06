@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
@@ -25,6 +25,10 @@ use crate::workspace_fs::expand_tilde;
 const MAX_TAIL_LINES: usize = 20;
 const MAX_TAIL_LINE_CHARS: usize = 400;
 const MAX_ERROR_CHARS: usize = 1000;
+/// Grace period finished setup snapshots remain readable for late-subscribing clients before removal.
+pub const FINISHED_SNAPSHOT_RETENTION: Duration = Duration::from_secs(10 * 60);
+/// Upper bound on stored setup snapshots; oldest finished entries are evicted past this cap.
+const MAX_STORED_SETUP_SNAPSHOTS: usize = 128;
 
 /// Shell that runs a worktree setup script on macOS and Linux: `zsh` on macOS, otherwise the
 /// user's `$SHELL` when it is POSIX-compatible, else `bash`, else `sh`.
@@ -113,11 +117,18 @@ struct ActiveSetupHandle {
     cancelled: Arc<AtomicBool>,
 }
 
+struct StoredSetupSnapshot {
+    snapshot: SetupSnapshotUpdate,
+    finished_at: Option<Instant>,
+}
+
 /// Manages per-thread worktree setup script execution and live stage broadcasts.
 pub struct SetupScriptRunner {
     active: Mutex<HashMap<String, ActiveSetupHandle>>,
-    snapshots: Mutex<HashMap<String, SetupSnapshotUpdate>>,
+    snapshots: Mutex<HashMap<String, StoredSetupSnapshot>>,
     tx: broadcast::Sender<SetupSnapshotUpdate>,
+    finished_retention: Duration,
+    max_snapshots: usize,
 }
 
 impl Default for SetupScriptRunner {
@@ -128,11 +139,18 @@ impl Default for SetupScriptRunner {
 
 impl SetupScriptRunner {
     pub fn new() -> Self {
+        Self::with_limits(FINISHED_SNAPSHOT_RETENTION, MAX_STORED_SETUP_SNAPSHOTS)
+    }
+
+    /// Creates a runner with custom finished-snapshot retention and capacity cap.
+    pub fn with_limits(finished_retention: Duration, max_snapshots: usize) -> Self {
         let (tx, _) = broadcast::channel(128);
         Self {
             active: Mutex::new(HashMap::new()),
             snapshots: Mutex::new(HashMap::new()),
             tx,
+            finished_retention,
+            max_snapshots: max_snapshots.max(1),
         }
     }
 
@@ -140,8 +158,51 @@ impl SetupScriptRunner {
         self.tx.subscribe()
     }
 
+    /// Returns the number of snapshots currently retained in memory.
+    pub fn snapshot_count(&self) -> usize {
+        self.snapshots.lock().len()
+    }
+
+    /// Removes finished snapshots older than the configured retention grace period at `now`.
+    /// Returns the number of pruned snapshots.
+    pub fn prune_finished_at(&self, now: Instant) -> usize {
+        let mut guard = self.snapshots.lock();
+        let before = guard.len();
+        guard.retain(|_, stored| match stored.finished_at {
+            Some(done_at) => now.saturating_duration_since(done_at) < self.finished_retention,
+            None => true,
+        });
+        before.saturating_sub(guard.len())
+    }
+
+    fn prune_finished_entry_if_sequence(&self, thread_id: &str, expected_sequence: u64) {
+        let mut guard = self.snapshots.lock();
+        let should_remove = match guard.get(thread_id) {
+            Some(stored) => {
+                stored.finished_at.is_some() && stored.snapshot.sequence == expected_sequence
+            }
+            None => false,
+        };
+        if should_remove {
+            guard.remove(thread_id);
+        }
+    }
+
     pub fn latest_snapshot(&self, thread_id: &str) -> Option<SetupSnapshotUpdate> {
-        self.snapshots.lock().get(thread_id).cloned()
+        let now = Instant::now();
+        let mut guard = self.snapshots.lock();
+        let expired = match guard.get(thread_id) {
+            Some(stored) => match stored.finished_at {
+                Some(done_at) => now.saturating_duration_since(done_at) >= self.finished_retention,
+                None => false,
+            },
+            None => return None,
+        };
+        if expired {
+            guard.remove(thread_id);
+            return None;
+        }
+        guard.get(thread_id).map(|stored| stored.snapshot.clone())
     }
 
     /// Returns `(thread_id, pgid)` for every currently running setup script process group.
@@ -160,9 +221,43 @@ impl SetupScriptRunner {
     }
 
     fn publish(&self, snap: SetupSnapshotUpdate) {
-        self.snapshots
-            .lock()
-            .insert(snap.thread_id.clone(), snap.clone());
+        self.publish_at(snap, Instant::now());
+    }
+
+    fn publish_at(&self, snap: SetupSnapshotUpdate, now: Instant) {
+        let finished_at = if snap.ended_at_ms.is_some() {
+            Some(now)
+        } else {
+            None
+        };
+        {
+            let mut guard = self.snapshots.lock();
+            guard.retain(|_, stored| match stored.finished_at {
+                Some(done_at) => now.saturating_duration_since(done_at) < self.finished_retention,
+                None => true,
+            });
+            guard.insert(
+                snap.thread_id.clone(),
+                StoredSetupSnapshot {
+                    snapshot: snap.clone(),
+                    finished_at,
+                },
+            );
+            // Evict oldest finished snapshots if over capacity; never evict active runs.
+            while guard.len() > self.max_snapshots {
+                let oldest_finished = guard
+                    .iter()
+                    .filter_map(|(id, stored)| stored.finished_at.map(|done| (id.clone(), done)))
+                    .min_by_key(|(_, done)| *done)
+                    .map(|(id, _)| id);
+                match oldest_finished {
+                    Some(evict_id) => {
+                        guard.remove(&evict_id);
+                    }
+                    None => break,
+                }
+            }
+        }
         let _ = self.tx.send(snap);
     }
 
@@ -436,6 +531,17 @@ impl SetupScriptRunner {
                 stages,
                 error: error_msg.clone(),
                 sequence: seq,
+            });
+
+            // Drop the finished snapshot after the grace period even if no new setup runs occur.
+            let weak_runner = Arc::downgrade(&runner);
+            let cleanup_tid = thread_id.clone();
+            let retention = runner.finished_retention;
+            tokio::spawn(async move {
+                tokio::time::sleep(retention).await;
+                if let Some(strong) = weak_runner.upgrade() {
+                    strong.prune_finished_entry_if_sequence(&cleanup_tid, seq);
+                }
             });
 
             if was_cancelled {
@@ -880,5 +986,57 @@ pub async fn remove_worktree(
         }
     }
 
+    runner.invalidate_metadata_for_path(&wt_canon);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_snapshot(thread_id: &str, ended_at_ms: Option<i64>, seq: u64) -> SetupSnapshotUpdate {
+        SetupSnapshotUpdate {
+            thread_id: thread_id.to_string(),
+            phase: if ended_at_ms.is_some() {
+                "done".to_string()
+            } else {
+                "running".to_string()
+            },
+            started_at_ms: 1000,
+            ended_at_ms,
+            branch: None,
+            base_ref: None,
+            worktree_path: None,
+            setup_script_command: None,
+            stages: Vec::new(),
+            error: None,
+            sequence: seq,
+        }
+    }
+
+    #[test]
+    fn setup_snapshots_prune_finished_after_grace_period_and_keep_running() {
+        let runner = SetupScriptRunner::with_limits(Duration::from_secs(60), 2);
+        let t0 = Instant::now();
+
+        runner.publish_at(make_snapshot("running-1", None, 1), t0);
+        runner.publish_at(make_snapshot("done-1", Some(2000), 2), t0);
+        assert_eq!(runner.snapshot_count(), 2);
+
+        // A 3rd snapshot evicts the oldest finished entry (`done-1`), keeping `running-1`.
+        runner.publish_at(
+            make_snapshot("done-2", Some(3000), 3),
+            t0 + Duration::from_secs(10),
+        );
+        assert_eq!(runner.snapshot_count(), 2);
+        assert!(runner.latest_snapshot("running-1").is_some());
+        assert!(runner.latest_snapshot("done-1").is_none());
+        assert!(runner.latest_snapshot("done-2").is_some());
+
+        // After the grace period, `done-2` is pruned while `running-1` stays intact.
+        let pruned = runner.prune_finished_at(t0 + Duration::from_secs(75));
+        assert_eq!(pruned, 1);
+        assert_eq!(runner.snapshot_count(), 1);
+        assert!(runner.latest_snapshot("running-1").is_some());
+    }
 }

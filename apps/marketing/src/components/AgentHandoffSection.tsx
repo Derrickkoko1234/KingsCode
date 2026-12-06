@@ -146,9 +146,7 @@ export function AgentHandoffSection() {
                       </span>
                       <button
                         type="button"
-                        onClick={() =>
-                          handleCopy(selectedAgent.id, selectedAgent.installSnippet)
-                        }
+                        onClick={() => handleCopy(selectedAgent.id, selectedAgent.installSnippet)}
                         className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-neutral-300 transition-colors hover:bg-white/10 hover:text-white"
                       >
                         {copiedId === selectedAgent.id ? (

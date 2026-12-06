@@ -264,8 +264,7 @@ export function HeroWorkspaceDemo() {
   const [activeHotspot, setActiveHotspot] = useState<string | null>(null);
   const [showPins, setShowPins] = useState(true);
 
-  const activeView =
-    SHOWCASE_VIEWS.find((view) => view.id === activeId) ?? SHOWCASE_VIEWS[0];
+  const activeView = SHOWCASE_VIEWS.find((view) => view.id === activeId) ?? SHOWCASE_VIEWS[0];
 
   function handleViewChange(id: ShowcaseViewId) {
     setActiveId(id);
@@ -334,107 +333,107 @@ export function HeroWorkspaceDemo() {
       <div className="relative">
         <LiveActivityToast />
         <ParallelAgentsToast />
-      <div
-        className={`relative overflow-hidden rounded-[14px] transition-colors duration-300 sm:rounded-[16px] ${
-          activeView.isLight
-            ? "macos-window-elevation-light bg-[#FAFAFA]"
-            : "macos-window-elevation bg-black"
-        }`}
-      >
-        {/* Top specular glass glint across the macOS titlebar */}
         <div
-          aria-hidden="true"
-          className="pointer-events-none absolute inset-x-0 top-0 z-20 h-px bg-gradient-to-r from-transparent via-white/40 to-transparent"
-        />
-
-        <div
-          className={`flex h-9 items-center justify-between border-b px-4 transition-colors duration-300 ${
+          className={`relative overflow-hidden rounded-[14px] transition-colors duration-300 sm:rounded-[16px] ${
             activeView.isLight
-              ? "border-black/[0.08] bg-[#F4F4F5] text-neutral-500"
-              : "border-white/[0.08] bg-[#0B0B0D] text-neutral-400"
+              ? "macos-window-elevation-light bg-[#FAFAFA]"
+              : "macos-window-elevation bg-black"
           }`}
         >
-          <div className="flex items-center gap-2" aria-hidden="true">
-            <span className="h-2.5 w-2.5 rounded-full bg-[#FF5F57]" />
-            <span className="h-2.5 w-2.5 rounded-full bg-[#FEBC2E]" />
-            <span className="h-2.5 w-2.5 rounded-full bg-[#28C840]" />
-          </div>
-          <span className="font-mono text-[11px] tracking-tight">
-            KingsCode — kingscode / fix/worktree-lock
-          </span>
-          <div className="w-12" aria-hidden="true" />
-        </div>
+          {/* Top specular glass glint across the macOS titlebar */}
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-x-0 top-0 z-20 h-px bg-gradient-to-r from-transparent via-white/40 to-transparent"
+          />
 
-        <div className="relative aspect-[1440/900] w-full overflow-hidden bg-black">
-          <AnimatePresence mode="wait">
-            <motion.img
-              key={activeView.id}
-              src={activeView.src}
-              alt={activeView.alt}
-              initial={{ opacity: 0.35, scale: 1.008 }}
-              animate={{ opacity: 1, scale: 1 }}
-              exit={{ opacity: 0.35, scale: 0.996 }}
-              transition={{ duration: 0.26, ease: EASE_SHARP }}
-              className="h-full w-full object-cover object-top"
-              draggable={false}
-            />
-          </AnimatePresence>
-
-          {activeId === "workspace-dark" && showPins && (
-            <div className="pointer-events-none absolute inset-0 hidden md:block">
-              {WORKSPACE_HOTSPOTS.map((pin) => {
-                const isOpen = activeHotspot === pin.id;
-                const alignClass =
-                  pin.cardAlign === "left"
-                    ? "left-0"
-                    : pin.cardAlign === "right"
-                      ? "right-0"
-                      : "left-1/2 -translate-x-1/2";
-                const verticalClass = pin.id === "composer" ? "bottom-9" : "top-9";
-
-                return (
-                  <div
-                    key={pin.id}
-                    style={{ left: pin.left, top: pin.top }}
-                    className="pointer-events-auto absolute -translate-x-1/2 -translate-y-1/2"
-                  >
-                    <motion.button
-                      whileHover={{ scale: 1.18 }}
-                      whileTap={{ scale: 0.92 }}
-                      type="button"
-                      onClick={() => setActiveHotspot(isOpen ? null : pin.id)}
-                      onMouseEnter={() => setActiveHotspot(pin.id)}
-                      onMouseLeave={() => setActiveHotspot(null)}
-                      aria-label={pin.title}
-                      className="group relative flex h-7 w-7 items-center justify-center rounded-full border border-white/50 bg-black/78 text-white shadow-lg"
-                    >
-                      <span className="absolute inset-0 animate-ping rounded-full bg-white/35 [animation-duration:2.4s]" />
-                      <span className="relative h-2 w-2 rounded-full bg-white" />
-                    </motion.button>
-
-                    <AnimatePresence>
-                      {isOpen && (
-                        <motion.div
-                          initial={{ opacity: 0, y: 8, scale: 0.94 }}
-                          animate={{ opacity: 1, y: 0, scale: 1 }}
-                          exit={{ opacity: 0, y: 4, scale: 0.95 }}
-                          transition={{ type: "spring", stiffness: 420, damping: 28 }}
-                          className={`absolute z-30 w-64 rounded-2xl border border-white/18 bg-[#111318]/94 p-3.5 text-left shadow-2xl ${alignClass} ${verticalClass}`}
-                        >
-                          <div className="text-xs font-semibold text-white">{pin.title}</div>
-                          <p className="mt-1 text-[11px] leading-relaxed text-neutral-300">
-                            {pin.detail}
-                          </p>
-                        </motion.div>
-                      )}
-                    </AnimatePresence>
-                  </div>
-                );
-              })}
+          <div
+            className={`flex h-9 items-center justify-between border-b px-4 transition-colors duration-300 ${
+              activeView.isLight
+                ? "border-black/[0.08] bg-[#F4F4F5] text-neutral-500"
+                : "border-white/[0.08] bg-[#0B0B0D] text-neutral-400"
+            }`}
+          >
+            <div className="flex items-center gap-2" aria-hidden="true">
+              <span className="h-2.5 w-2.5 rounded-full bg-[#FF5F57]" />
+              <span className="h-2.5 w-2.5 rounded-full bg-[#FEBC2E]" />
+              <span className="h-2.5 w-2.5 rounded-full bg-[#28C840]" />
             </div>
-          )}
+            <span className="font-mono text-[11px] tracking-tight">
+              KingsCode — kingscode / fix/worktree-lock
+            </span>
+            <div className="w-12" aria-hidden="true" />
+          </div>
+
+          <div className="relative aspect-[1440/900] w-full overflow-hidden bg-black">
+            <AnimatePresence mode="wait">
+              <motion.img
+                key={activeView.id}
+                src={activeView.src}
+                alt={activeView.alt}
+                initial={{ opacity: 0.35, scale: 1.008 }}
+                animate={{ opacity: 1, scale: 1 }}
+                exit={{ opacity: 0.35, scale: 0.996 }}
+                transition={{ duration: 0.26, ease: EASE_SHARP }}
+                className="h-full w-full object-cover object-top"
+                draggable={false}
+              />
+            </AnimatePresence>
+
+            {activeId === "workspace-dark" && showPins && (
+              <div className="pointer-events-none absolute inset-0 hidden md:block">
+                {WORKSPACE_HOTSPOTS.map((pin) => {
+                  const isOpen = activeHotspot === pin.id;
+                  const alignClass =
+                    pin.cardAlign === "left"
+                      ? "left-0"
+                      : pin.cardAlign === "right"
+                        ? "right-0"
+                        : "left-1/2 -translate-x-1/2";
+                  const verticalClass = pin.id === "composer" ? "bottom-9" : "top-9";
+
+                  return (
+                    <div
+                      key={pin.id}
+                      style={{ left: pin.left, top: pin.top }}
+                      className="pointer-events-auto absolute -translate-x-1/2 -translate-y-1/2"
+                    >
+                      <motion.button
+                        whileHover={{ scale: 1.18 }}
+                        whileTap={{ scale: 0.92 }}
+                        type="button"
+                        onClick={() => setActiveHotspot(isOpen ? null : pin.id)}
+                        onMouseEnter={() => setActiveHotspot(pin.id)}
+                        onMouseLeave={() => setActiveHotspot(null)}
+                        aria-label={pin.title}
+                        className="group relative flex h-7 w-7 items-center justify-center rounded-full border border-white/50 bg-black/78 text-white shadow-lg"
+                      >
+                        <span className="absolute inset-0 animate-ping rounded-full bg-white/35 [animation-duration:2.4s]" />
+                        <span className="relative h-2 w-2 rounded-full bg-white" />
+                      </motion.button>
+
+                      <AnimatePresence>
+                        {isOpen && (
+                          <motion.div
+                            initial={{ opacity: 0, y: 8, scale: 0.94 }}
+                            animate={{ opacity: 1, y: 0, scale: 1 }}
+                            exit={{ opacity: 0, y: 4, scale: 0.95 }}
+                            transition={{ type: "spring", stiffness: 420, damping: 28 }}
+                            className={`absolute z-30 w-64 rounded-2xl border border-white/18 bg-[#111318]/94 p-3.5 text-left shadow-2xl ${alignClass} ${verticalClass}`}
+                          >
+                            <div className="text-xs font-semibold text-white">{pin.title}</div>
+                            <p className="mt-1 text-[11px] leading-relaxed text-neutral-300">
+                              {pin.detail}
+                            </p>
+                          </motion.div>
+                        )}
+                      </AnimatePresence>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
         </div>
-      </div>
       </div>
 
       <div className="mt-4 flex flex-wrap items-center justify-between gap-2 px-1 text-xs text-white/75">

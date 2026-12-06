@@ -69,21 +69,39 @@ interface PendingRpc {
   readonly reject: (error: Error) => void;
 }
 
+interface JoiningThreadListener {
+  readonly callbacks: ThreadSubscriptionCallbacks;
+  readonly tailTurns: number | undefined;
+  readonly bufferedEvents: Array<{ readonly seq: number; readonly event: DurableEvent }>;
+  baseSeq: number;
+  inFlight: boolean;
+  active: boolean;
+}
+
 interface ActiveThreadSubscription {
   readonly threadId: string;
   readonly batcher: DeltaBatcher;
   readonly listeners: Set<ThreadSubscriptionCallbacks>;
+  /**
+   * Late-joining listeners awaiting a fresh replay while the subscription is already live.
+   * Held only for the single replay RPC so the client never retains or copies a growing event
+   * log across the subscription's lifetime.
+   */
+  readonly joiningListeners: Set<JoiningThreadListener>;
   /** Turns of content the first subscribe replays; undefined replays the whole thread. */
   readonly tailTurns: number | undefined;
   lastSeq: number;
   initialized: boolean;
-  /** What a listener joining later starts from: the first replay plus every event since. */
-  latestSnapshot: ThreadSubscribeResult | null;
 }
 
 export interface ThreadSubscriptionOptions {
   /** Replay only the newest this many turns' content; older turns come from `thread.history_page`. */
   readonly tailTurns?: number;
+  /**
+   * When joining an already-initialized subscription, skip a fresh initial replay and only
+   * receive subsequent live events and deltas.
+   */
+  readonly liveOnlyIfInitialized?: boolean;
 }
 
 interface GlobalSubscriptionEntry {
@@ -240,20 +258,35 @@ export class KingsCodeDaemonClient {
         threadId,
         batcher,
         listeners,
+        joiningListeners: new Set(),
         tailTurns: options.tailTurns,
         lastSeq: 0,
         initialized: false,
-        latestSnapshot: null,
       };
       this.threadSubs.set(threadId, sub);
     }
 
-    sub.listeners.add(callbacks);
-
-    if (sub.initialized && sub.latestSnapshot) {
-      callbacks.onInitialSnapshot(sub.latestSnapshot);
-    } else if (isNew) {
-      void this.resyncThread(threadId);
+    let joining: JoiningThreadListener | null = null;
+    if (sub.initialized) {
+      if (options.liveOnlyIfInitialized) {
+        sub.listeners.add(callbacks);
+      } else {
+        joining = {
+          callbacks,
+          tailTurns: options.tailTurns,
+          bufferedEvents: [],
+          baseSeq: sub.lastSeq,
+          inFlight: false,
+          active: true,
+        };
+        sub.joiningListeners.add(joining);
+        void this.hydrateLateJoiner(sub, joining);
+      }
+    } else {
+      sub.listeners.add(callbacks);
+      if (isNew) {
+        void this.resyncThread(threadId);
+      }
     }
 
     return () => {
@@ -261,17 +294,27 @@ export class KingsCodeDaemonClient {
       if (!current) {
         return;
       }
-      current.listeners.delete(callbacks);
-      if (current.listeners.size === 0) {
-        current.batcher.dispose();
-        this.threadSubs.delete(threadId);
-        if (this.connectionState === "connected" && this.socket?.readyState === WebSocket.OPEN) {
-          void this.sendRpcOverOpenSocket("thread.unsubscribe", { threadId }).catch(
-            () => undefined,
-          );
-        }
+      if (joining) {
+        joining.active = false;
+        joining.bufferedEvents.length = 0;
+        current.joiningListeners.delete(joining);
       }
+      current.listeners.delete(callbacks);
+      this.cleanupThreadSubIfEmpty(threadId, current);
     };
+  }
+
+  private cleanupThreadSubIfEmpty(threadId: string, sub: ActiveThreadSubscription): void {
+    if (this.threadSubs.get(threadId) !== sub) {
+      return;
+    }
+    if (sub.listeners.size === 0 && sub.joiningListeners.size === 0) {
+      sub.batcher.dispose();
+      this.threadSubs.delete(threadId);
+      if (this.connectionState === "connected" && this.socket?.readyState === WebSocket.OPEN) {
+        void this.sendRpcOverOpenSocket("thread.unsubscribe", { threadId }).catch(() => undefined);
+      }
+    }
   }
 
   subscribeTopic(topic: string, listener: (payload: unknown) => void): () => void {
@@ -348,6 +391,11 @@ export class KingsCodeDaemonClient {
     }
     for (const sub of this.threadSubs.values()) {
       sub.batcher.dispose();
+      for (const joining of sub.joiningListeners) {
+        joining.active = false;
+        joining.bufferedEvents.length = 0;
+      }
+      sub.joiningListeners.clear();
     }
     this.threadSubs.clear();
     this.globalSubs.clear();
@@ -588,24 +636,11 @@ export class KingsCodeDaemonClient {
             return;
           }
           sub.lastSeq = frame.seq;
-          if (sub.latestSnapshot) {
-            sub.latestSnapshot = {
-              ...sub.latestSnapshot,
-              events: [
-                ...sub.latestSnapshot.events,
-                {
-                  threadId,
-                  seq: frame.seq,
-                  turnId: "turn_id" in frame.event ? frame.event.turn_id : null,
-                  event: frame.event,
-                  createdAtMs: Date.now(),
-                },
-              ],
-              lastReplayedSeq: frame.seq,
-            };
-          }
           for (const listener of sub.listeners) {
             listener.onEvent(frame.seq, frame.event);
+          }
+          for (const joining of sub.joiningListeners) {
+            joining.bufferedEvents.push({ seq: frame.seq, event: frame.event });
           }
         }
         return;
@@ -650,6 +685,103 @@ export class KingsCodeDaemonClient {
     }
   }
 
+  private async hydrateLateJoiner(
+    sub: ActiveThreadSubscription,
+    joining: JoiningThreadListener,
+  ): Promise<void> {
+    if (!joining.active || this.threadSubs.get(sub.threadId) !== sub) {
+      sub.joiningListeners.delete(joining);
+      this.cleanupThreadSubIfEmpty(sub.threadId, sub);
+      return;
+    }
+    const attemptEpoch = this.connectionEpoch;
+    let attemptSocket: WebSocket | null = null;
+    joining.inFlight = true;
+    try {
+      await this.ensureConnected();
+      if (!joining.active || this.threadSubs.get(sub.threadId) !== sub) {
+        sub.joiningListeners.delete(joining);
+        this.cleanupThreadSubIfEmpty(sub.threadId, sub);
+        return;
+      }
+      attemptSocket = this.socket;
+      const gapBaseSeq = joining.baseSeq;
+      const result = await this.sendRpcOverOpenSocket<ThreadSubscribeResult>("thread.subscribe", {
+        threadId: sub.threadId,
+        afterSeq: 0,
+        ...(joining.tailTurns !== undefined ? { tailTurns: joining.tailTurns } : {}),
+      });
+      joining.inFlight = false;
+      sub.joiningListeners.delete(joining);
+      if (!joining.active || this.threadSubs.get(sub.threadId) !== sub) {
+        joining.bufferedEvents.length = 0;
+        this.cleanupThreadSubIfEmpty(sub.threadId, sub);
+        return;
+      }
+      // `thread.subscribe` replaces the daemon's live forwarder at `result.lastReplayedSeq`;
+      // forward any gap events to existing listeners that have not already received them live.
+      const alreadyDeliveredToExisting = new Set(
+        joining.bufferedEvents.map((buffered) => buffered.seq),
+      );
+      if (result.lastReplayedSeq > gapBaseSeq) {
+        for (const record of result.events) {
+          if (record.seq > gapBaseSeq && !alreadyDeliveredToExisting.has(record.seq)) {
+            if (record.seq > sub.lastSeq) {
+              sub.lastSeq = record.seq;
+            }
+            for (const existingListener of sub.listeners) {
+              existingListener.onEvent(record.seq, record.event);
+            }
+            for (const otherJoining of sub.joiningListeners) {
+              if (!otherJoining.bufferedEvents.some((buffered) => buffered.seq === record.seq)) {
+                otherJoining.bufferedEvents.push({ seq: record.seq, event: record.event });
+              }
+            }
+          }
+        }
+        sub.lastSeq = Math.max(sub.lastSeq, result.lastReplayedSeq);
+      }
+      joining.callbacks.onInitialSnapshot(result);
+      const deliveredBufferedSeqs = new Set<number>();
+      for (const buffered of joining.bufferedEvents) {
+        if (buffered.seq > result.lastReplayedSeq && !deliveredBufferedSeqs.has(buffered.seq)) {
+          deliveredBufferedSeqs.add(buffered.seq);
+          joining.callbacks.onEvent(buffered.seq, buffered.event);
+        }
+      }
+      joining.bufferedEvents.length = 0;
+      if (joining.active && this.threadSubs.get(sub.threadId) === sub) {
+        sub.listeners.add(joining.callbacks);
+      } else {
+        this.cleanupThreadSubIfEmpty(sub.threadId, sub);
+      }
+    } catch (error) {
+      joining.inFlight = false;
+      joining.bufferedEvents.length = 0;
+      if (!joining.active || this.threadSubs.get(sub.threadId) !== sub) {
+        sub.joiningListeners.delete(joining);
+        this.cleanupThreadSubIfEmpty(sub.threadId, sub);
+        return;
+      }
+      if (!(error instanceof DaemonRpcError) && !this.disposed) {
+        // Keep the late joiner registered across transport drops so reconnect retries hydration.
+        if (
+          this.connectionState === "connected" &&
+          this.socket?.readyState === WebSocket.OPEN &&
+          (this.connectionEpoch !== attemptEpoch || this.socket !== attemptSocket)
+        ) {
+          joining.baseSeq = sub.lastSeq;
+          void this.hydrateLateJoiner(sub, joining);
+        }
+        return;
+      }
+      sub.joiningListeners.delete(joining);
+      this.cleanupThreadSubIfEmpty(sub.threadId, sub);
+      const err = error instanceof Error ? error : new Error(String(error));
+      joining.callbacks.onError?.(err);
+    }
+  }
+
   private async resyncThread(threadId: string): Promise<void> {
     const sub = this.threadSubs.get(threadId);
     if (!sub) {
@@ -658,32 +790,27 @@ export class KingsCodeDaemonClient {
 
     try {
       await this.ensureConnected();
+      if (this.threadSubs.get(threadId) !== sub) {
+        return;
+      }
       const resuming = sub.initialized;
       const result = await this.sendRpcOverOpenSocket<ThreadSubscribeResult>("thread.subscribe", {
         threadId,
         afterSeq: resuming ? sub.lastSeq : 0,
         ...(!resuming && sub.tailTurns !== undefined ? { tailTurns: sub.tailTurns } : {}),
       });
-      if (!this.threadSubs.has(threadId)) {
+      if (this.threadSubs.get(threadId) !== sub) {
         return;
       }
       sub.lastSeq = Math.max(sub.lastSeq, result.lastReplayedSeq);
       sub.initialized = true;
-      // A resumed replay holds only newer events; keep the earlier ones and the history window
-      // for listeners that join later.
-      const previous = sub.latestSnapshot;
-      sub.latestSnapshot =
-        resuming && previous
-          ? {
-              ...result,
-              events: [...previous.events, ...result.events],
-              historyStartTurnIndex: previous.historyStartTurnIndex ?? null,
-            }
-          : result;
       for (const listener of sub.listeners) {
         listener.onInitialSnapshot(result);
       }
     } catch (error) {
+      if (this.threadSubs.get(threadId) !== sub) {
+        return;
+      }
       const err = error instanceof Error ? error : new Error(String(error));
       for (const listener of sub.listeners) {
         listener.onError?.(err);
@@ -708,8 +835,16 @@ export class KingsCodeDaemonClient {
   private resubscribeAllAfterReconnect(): void {
     this.resyncGlobalThreads();
 
-    for (const threadId of this.threadSubs.keys()) {
-      void this.resyncThread(threadId);
+    for (const [threadId, sub] of this.threadSubs) {
+      if (sub.listeners.size > 0) {
+        void this.resyncThread(threadId);
+      }
+      for (const joining of sub.joiningListeners) {
+        if (!joining.inFlight) {
+          joining.baseSeq = sub.lastSeq;
+          void this.hydrateLateJoiner(sub, joining);
+        }
+      }
     }
   }
 

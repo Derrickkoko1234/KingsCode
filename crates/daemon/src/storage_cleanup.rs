@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use kingscode_core::DEFAULT_HISTORY_RETENTION_MS;
 use kingscode_git::runner::DEFAULT_GIT_READ_TIMEOUT;
 use kingscode_git::worktree;
 use kingscode_protocol::{Thread, ThreadStatus, WorkspaceMode};
@@ -275,18 +276,94 @@ fn dir_size(path: &Path) -> (u64, u64) {
             continue;
         };
         for entry in entries.flatten() {
-            let Ok(meta) = entry.metadata() else {
+            let Ok(file_type) = entry.file_type() else {
                 continue;
             };
-            if meta.is_dir() {
+            // Do not follow symlinks so link cycles cannot stall or inflate size estimates.
+            if file_type.is_symlink() {
+                continue;
+            }
+            if file_type.is_dir() {
                 stack.push(entry.path());
-            } else {
+            } else if let Ok(meta) = entry.metadata() {
                 bytes += meta.len();
                 files += 1;
             }
         }
     }
     (bytes, files)
+}
+
+/// Computes recursive directory size on Tokio's blocking thread pool so worker threads stay free.
+async fn dir_size_async(path: PathBuf) -> (u64, u64) {
+    match tokio::task::spawn_blocking(move || dir_size(&path)).await {
+        Ok(result) => result,
+        Err(_) => (0, 0),
+    }
+}
+
+/// Aggregated counters and report entries produced by a single cleanup stage.
+#[derive(Default)]
+struct CleanupStageResult {
+    removed: u64,
+    failed: u64,
+    bytes_freed: u64,
+    entries: Vec<Value>,
+}
+
+/// Removes log files older than `days` inside `logs_dir`; intended to run on a blocking thread.
+fn cleanup_old_logs_blocking(logs_dir: PathBuf, started_ms: i64, days: i64) -> CleanupStageResult {
+    let mut result = CleanupStageResult::default();
+    let Ok(read) = std::fs::read_dir(&logs_dir) else {
+        return result;
+    };
+    for item in read.flatten() {
+        let path = item.path();
+        let Ok(meta) = item.metadata() else {
+            continue;
+        };
+        let modified_ms = meta
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .and_then(|dur| i64::try_from(dur.as_millis()).ok());
+        let Some(modified_ms) = modified_ms else {
+            continue;
+        };
+        if !meta.is_file() || !is_older_than(started_ms, modified_ms, days) {
+            continue;
+        }
+        match std::fs::remove_file(&path) {
+            Ok(()) => {
+                result.removed += 1;
+                result.bytes_freed += meta.len();
+                result.entries.push(entry(
+                    "logs",
+                    "removed",
+                    "Older than the retention period",
+                    Some(path.display().to_string()),
+                    None,
+                    None,
+                    Some(meta.len()),
+                    Some(1),
+                ));
+            }
+            Err(err) => {
+                result.failed += 1;
+                result.entries.push(entry(
+                    "logs",
+                    "failed",
+                    &err.to_string(),
+                    Some(path.display().to_string()),
+                    None,
+                    None,
+                    None,
+                    None,
+                ));
+            }
+        }
+    }
+    result
 }
 
 fn iso(ms: i64) -> String {
@@ -323,7 +400,10 @@ pub async fn run_cleanup(state: &Arc<DaemonState>, trigger: &str) -> Value {
             continue;
         }
         let root = PathBuf::from(&project.root_path);
-        if !root.is_dir() {
+        let is_dir = tokio::fs::metadata(&root)
+            .await
+            .is_ok_and(|meta| meta.is_dir());
+        if !is_dir {
             continue;
         }
         for managed in list_managed_worktrees(state, &env, &root).await {
@@ -401,7 +481,7 @@ pub async fn run_cleanup(state: &Arc<DaemonState>, trigger: &str) -> Value {
                 ));
                 continue;
             }
-            let (bytes, files) = dir_size(&managed.path);
+            let (bytes, files) = dir_size_async(managed.path.clone()).await;
             match worktree::remove_worktree(
                 &state.git_runner,
                 &managed.repo_root,
@@ -453,53 +533,14 @@ pub async fn run_cleanup(state: &Arc<DaemonState>, trigger: &str) -> Value {
 
     if let Some(days) = policy.logs_after_days {
         let logs_dir = state.data_dir.join("logs");
-        if let Ok(read) = std::fs::read_dir(&logs_dir) {
-            for item in read.flatten() {
-                let path = item.path();
-                let Ok(meta) = item.metadata() else {
-                    continue;
-                };
-                let modified_ms = meta
-                    .modified()
-                    .ok()
-                    .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-                    .and_then(|dur| i64::try_from(dur.as_millis()).ok());
-                let Some(modified_ms) = modified_ms else {
-                    continue;
-                };
-                if !meta.is_file() || !is_older_than(started, modified_ms, days) {
-                    continue;
-                }
-                match std::fs::remove_file(&path) {
-                    Ok(()) => {
-                        removed += 1;
-                        bytes_freed += meta.len();
-                        entries.push(entry(
-                            "logs",
-                            "removed",
-                            "Older than the retention period",
-                            Some(path.display().to_string()),
-                            None,
-                            None,
-                            Some(meta.len()),
-                            Some(1),
-                        ));
-                    }
-                    Err(err) => {
-                        failed += 1;
-                        entries.push(entry(
-                            "logs",
-                            "failed",
-                            &err.to_string(),
-                            Some(path.display().to_string()),
-                            None,
-                            None,
-                            None,
-                            None,
-                        ));
-                    }
-                }
-            }
+        if let Ok(log_stage) =
+            tokio::task::spawn_blocking(move || cleanup_old_logs_blocking(logs_dir, started, days))
+                .await
+        {
+            removed += log_stage.removed;
+            failed += log_stage.failed;
+            bytes_freed += log_stage.bytes_freed;
+            entries.extend(log_stage.entries);
         }
     }
 
@@ -542,6 +583,19 @@ pub fn spawn_daily_cleanup(state: Arc<DaemonState>) {
             let policy = CleanupPolicy::from_settings(&UiSettingsView::load(&state.store).await);
             if policy.any_enabled() {
                 let _ = run_cleanup(&state, "automatic").await;
+            }
+            // Run history retention and SQLite maintenance every day, whatever the
+            // cleanup policy says: these append-only tables otherwise grow without limit.
+            let history_cutoff_ms = crate::now_ms().saturating_sub(DEFAULT_HISTORY_RETENTION_MS);
+            if let Err(err) = state
+                .store
+                .prune_history_older_than(history_cutoff_ms, None)
+                .await
+            {
+                warn!(error = %err, "could not prune old run history");
+            }
+            if let Err(err) = state.store.db().passive_checkpoint_and_optimize().await {
+                warn!(error = %err, "could not checkpoint and optimize the database");
             }
             tokio::time::sleep(Duration::from_secs(24 * 60 * 60)).await;
         }
@@ -610,5 +664,42 @@ mod tests {
             removal_reason(&policy.global, None, false, false, 0),
             Some("Its thread was deleted")
         );
+    }
+
+    #[tokio::test]
+    async fn dir_size_async_and_log_cleanup_run_off_worker_thread() {
+        let dir = match tempfile::tempdir() {
+            Ok(dir) => dir,
+            Err(err) => panic!("tempdir failed: {err}"),
+        };
+        let nested = dir.path().join("sub");
+        if let Err(err) = std::fs::create_dir_all(&nested) {
+            panic!("create_dir_all failed: {err}");
+        }
+        if let Err(err) = std::fs::write(dir.path().join("a.txt"), vec![b'x'; 100]) {
+            panic!("write a failed: {err}");
+        }
+        if let Err(err) = std::fs::write(nested.join("b.txt"), vec![b'y'; 250]) {
+            panic!("write b failed: {err}");
+        }
+        let (bytes, files) = dir_size_async(dir.path().to_path_buf()).await;
+        assert_eq!(bytes, 350);
+        assert_eq!(files, 2);
+
+        let logs_dir = dir.path().join("logs");
+        if let Err(err) = std::fs::create_dir_all(&logs_dir) {
+            panic!("create logs dir failed: {err}");
+        }
+        let log_file = logs_dir.join("old.log");
+        if let Err(err) = std::fs::write(&log_file, b"hello") {
+            panic!("write log failed: {err}");
+        }
+        // Using a future timestamp makes the file appear older than 1 day.
+        let future_ms = crate::now_ms().saturating_add(5 * DAY_MS);
+        let stage = cleanup_old_logs_blocking(logs_dir, future_ms, 1);
+        assert_eq!(stage.removed, 1);
+        assert_eq!(stage.failed, 0);
+        assert_eq!(stage.bytes_freed, 5);
+        assert!(!log_file.exists());
     }
 }

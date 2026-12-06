@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use kingscode_core::queue::NewQueuedMessage;
 use kingscode_core::{ApprovalResolution, CoreError, CoreStore, UserInputResolution};
@@ -22,7 +22,8 @@ use tracing::warn;
 use uuid::Uuid;
 
 use crate::acp::{
-    AcpLaunchConfig, SessionCommand, TurnEndedHook, TurnOutcome, spawn_acp_session_actor,
+    AcpLaunchConfig, SessionCommand, SessionIdleState, TurnEndedHook, TurnOutcome,
+    spawn_acp_session_actor,
 };
 use crate::claude::{
     ClaudeLaunchConfig, logout_claude_until_cancelled, probe_claude_until_cancelled,
@@ -55,6 +56,22 @@ const FORCE_STOP_GRACE: Duration = Duration::from_secs(3);
 const MID_TURN_INPUT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Maximum wait to enqueue an interrupt command onto a session actor's channel.
 const INTERRUPT_SEND_TIMEOUT: Duration = Duration::from_secs(2);
+/// An idle session (no turn, approval, question or background task in flight) is stopped this
+/// long after its last turn, freeing its agent process, MCP servers and memory. The next turn
+/// starts a new process that resumes the provider session, as after a restart.
+const IDLE_SESSION_TTL: Duration = Duration::from_secs(15 * 60);
+/// Most idle sessions kept alive at once; beyond it the least recently used are stopped first,
+/// even before `IDLE_SESSION_TTL`.
+const MAX_IDLE_SESSIONS: usize = 4;
+/// No session is stopped as idle within this long of its last activity, so one that is just
+/// being started or has just finished a turn is left alone. A session whose agent process has
+/// exited is stopped once this has passed.
+const IDLE_EVICTION_MIN_QUIET: Duration = Duration::from_secs(30);
+/// How often sessions are checked for idleness.
+const IDLE_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
+/// How long a session actor gets to report whether it is idle; one that does not answer in
+/// time is busy and kept.
+const IDLE_STATE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Whether what follows a leading `~` makes it the home folder: nothing, or a separator.
 /// Windows also takes `\`, which is an ordinary file-name character on Unix.
@@ -94,6 +111,60 @@ struct SessionHandle {
     tx: mpsc::Sender<SessionCommand>,
     /// True for native Claude Code, which accepts user input while a turn runs.
     supports_mid_turn_input: bool,
+    /// When a turn last started or ended on the session; idle eviction counts from here.
+    last_activity: Instant,
+}
+
+/// One session as seen by an idle sweep: when it was last active, and what its actor reported
+/// (`None` when it did not answer, which counts as busy).
+#[derive(Debug, Clone)]
+struct SessionActivity {
+    thread_id: String,
+    last_activity: Instant,
+    state: Option<SessionIdleState>,
+}
+
+/// The sessions an idle sweep at `now` stops: busy ones and live non-resumable ones never,
+/// nor any active within `min_quiet`; past that, every one whose agent process has exited
+/// and every one idle for `ttl`; then, while more than `max_idle` idle sessions would remain,
+/// the least recently active of the rest.
+fn select_idle_evictions(
+    sessions: &[SessionActivity],
+    now: Instant,
+    ttl: Duration,
+    max_idle: usize,
+    min_quiet: Duration,
+) -> Vec<String> {
+    let mut evicted = Vec::new();
+    let mut kept_idle: Vec<&SessionActivity> = Vec::new();
+    for session in sessions {
+        let Some(state) = session.state else {
+            continue;
+        };
+        if state.busy || (state.has_process && !state.can_resume) {
+            continue;
+        }
+        let idle_for = now.saturating_duration_since(session.last_activity);
+        if idle_for >= min_quiet && (!state.has_process || idle_for >= ttl) {
+            evicted.push(session.thread_id.clone());
+        } else {
+            kept_idle.push(session);
+        }
+    }
+    if kept_idle.len() > max_idle {
+        kept_idle.sort_by_key(|session| session.last_activity);
+        let mut excess = kept_idle.len() - max_idle;
+        for session in kept_idle {
+            if excess == 0 {
+                break;
+            }
+            if now.saturating_duration_since(session.last_activity) >= min_quiet {
+                evicted.push(session.thread_id.clone());
+                excess -= 1;
+            }
+        }
+    }
+    evicted
 }
 
 /// Coordinates per-thread agent Session Actors, approvals, and bounded shutdown.
@@ -166,9 +237,9 @@ pub enum TurnStartSignal {
 struct ScratchDir(PathBuf);
 
 impl ScratchDir {
-    fn create() -> Result<Self, AgentError> {
+    async fn create() -> Result<Self, AgentError> {
         let path = std::env::temp_dir().join(format!("kingscode-probe-{}", Uuid::new_v4()));
-        match std::fs::create_dir(&path) {
+        match tokio::fs::create_dir(&path).await {
             Ok(()) => Ok(Self(path)),
             Err(err) => Err(AgentError::InvalidState(format!(
                 "failed to create a temporary directory: {err}"
@@ -179,8 +250,18 @@ impl ScratchDir {
 
 impl Drop for ScratchDir {
     fn drop(&mut self) {
-        if let Err(err) = std::fs::remove_dir_all(&self.0) {
-            warn!(error = %err, "failed to remove probe directory");
+        let path = std::mem::take(&mut self.0);
+        let remove = move || {
+            if let Err(err) = std::fs::remove_dir_all(&path) {
+                warn!(error = %err, "failed to remove probe directory");
+            }
+        };
+        // Dropped on async paths: remove it on the blocking pool instead of the runtime.
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                runtime.spawn_blocking(remove);
+            }
+            Err(_) => remove(),
         }
     }
 }
@@ -223,6 +304,24 @@ impl AgentManager {
                     break;
                 };
                 manager.on_turn_ended(thread_id, outcome).await;
+            }
+        });
+        // Stops idle sessions; also weak, so it ends once the manager is dropped.
+        let weak_manager = Arc::downgrade(&manager);
+        tokio::spawn(async move {
+            let mut ticks = tokio::time::interval(IDLE_SWEEP_INTERVAL);
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            // The first tick completes immediately.
+            ticks.tick().await;
+            loop {
+                ticks.tick().await;
+                let Some(manager) = weak_manager.upgrade() else {
+                    break;
+                };
+                if manager.shutting_down.load(Ordering::SeqCst) {
+                    break;
+                }
+                manager.evict_idle_sessions().await;
             }
         });
         manager
@@ -435,7 +534,7 @@ impl AgentManager {
         if self.shutting_down.load(Ordering::SeqCst) {
             return Err(AgentError::ShuttingDown);
         }
-        let scratch = match ScratchDir::create() {
+        let scratch = match ScratchDir::create().await {
             Ok(dir) => dir,
             Err(err) => return Err(err),
         };
@@ -793,7 +892,7 @@ impl AgentManager {
             if self.shutting_down.load(Ordering::SeqCst) {
                 return Err(AgentError::ShuttingDown);
             }
-            let scratch = match ScratchDir::create() {
+            let scratch = match ScratchDir::create().await {
                 Ok(dir) => dir,
                 Err(err) => return Err(err),
             };
@@ -1250,7 +1349,15 @@ impl AgentManager {
         )
         .await;
 
-        let existing = self.sessions.lock().get(thread_id).cloned();
+        // Marked active in the same lock an idle sweep removes it under, so a sweep that already
+        // looked at the session leaves it running (see `evict_idle_session`).
+        let existing = match self.sessions.lock().get_mut(thread_id) {
+            Some(handle) => {
+                handle.last_activity = Instant::now();
+                Some(handle.clone())
+            }
+            None => None,
+        };
         let mut cmd_opt = Some(SessionCommand::SendPrompt {
             turn_id: turn.id.clone(),
             text: prompt_text,
@@ -1309,6 +1416,7 @@ impl AgentManager {
                 SessionHandle {
                     tx,
                     supports_mid_turn_input: false,
+                    last_activity: Instant::now(),
                 }
             } else if is_claude {
                 let tx =
@@ -1346,6 +1454,7 @@ impl AgentManager {
                 SessionHandle {
                     tx,
                     supports_mid_turn_input: true,
+                    last_activity: Instant::now(),
                 }
             } else if crate::codex::is_codex_cli_command(&agent.command) {
                 let tx = crate::codex::spawn_codex_session_actor(
@@ -1374,6 +1483,7 @@ impl AgentManager {
                 SessionHandle {
                     tx,
                     supports_mid_turn_input: true,
+                    last_activity: Instant::now(),
                 }
             } else {
                 let tx = spawn_acp_session_actor(
@@ -1397,6 +1507,7 @@ impl AgentManager {
                 SessionHandle {
                     tx,
                     supports_mid_turn_input: false,
+                    last_activity: Instant::now(),
                 }
             };
         let tx = handle.tx.clone();
@@ -1781,6 +1892,10 @@ impl AgentManager {
     /// interrupted one starts only the message a steer interrupted it for; a failed turn pauses
     /// the queue so stale follow-ups don't pile onto a broken session.
     async fn on_turn_ended(&self, thread_id: String, outcome: TurnOutcome) {
+        // Idle eviction counts from the end of the last turn.
+        if let Some(handle) = self.sessions.lock().get_mut(&thread_id) {
+            handle.last_activity = Instant::now();
+        }
         let steered_id = self.pending_steers.lock().remove(&thread_id);
         if self.shutting_down.load(Ordering::SeqCst) {
             return;
@@ -2081,6 +2196,12 @@ impl AgentManager {
         let Some(handle) = handle_opt else {
             return;
         };
+        Self::stop_session(thread_id, handle).await;
+    }
+
+    /// Asks a removed session's actor to shut down (its agent process, process-group watchdog,
+    /// MCP lease and the MCP servers it started) and waits, bounded, for it to finish.
+    async fn stop_session(thread_id: &str, handle: SessionHandle) {
         let (reply_tx, reply_rx) = oneshot::channel();
         if handle
             .tx
@@ -2096,6 +2217,80 @@ impl AgentManager {
         {
             warn!(thread_id = %thread_id, "timed out waiting for an evicted session to stop");
         }
+    }
+
+    /// Stops sessions that are idle: those whose agent process exited, those idle for
+    /// [`IDLE_SESSION_TTL`], and the least recently used beyond [`MAX_IDLE_SESSIONS`]. Busy
+    /// sessions (a turn, approval, question or background task in flight) and live sessions
+    /// that cannot resume are kept. A stopped session resumes on its next turn through the
+    /// provider session id the thread stores.
+    async fn evict_idle_sessions(&self) {
+        let snapshot: Vec<(String, SessionHandle)> = {
+            let mut guard = self.sessions.lock();
+            // An actor that ended on its own can never take another command.
+            guard.retain(|_, handle| !handle.tx.is_closed());
+            guard
+                .iter()
+                .map(|(thread_id, handle)| (thread_id.clone(), handle.clone()))
+                .collect()
+        };
+        if snapshot.is_empty() {
+            return;
+        }
+        let mut activity = Vec::with_capacity(snapshot.len());
+        for (thread_id, handle) in snapshot {
+            let state = query_idle_state(&handle.tx).await;
+            activity.push(SessionActivity {
+                thread_id,
+                last_activity: handle.last_activity,
+                state,
+            });
+        }
+        let selected = select_idle_evictions(
+            &activity,
+            Instant::now(),
+            IDLE_SESSION_TTL,
+            MAX_IDLE_SESSIONS,
+            IDLE_EVICTION_MIN_QUIET,
+        );
+        for thread_id in selected {
+            let Some(seen) = activity
+                .iter()
+                .find(|session| session.thread_id == thread_id)
+                .map(|session| session.last_activity)
+            else {
+                continue;
+            };
+            if self.shutting_down.load(Ordering::SeqCst) || self.is_rolling_back(&thread_id) {
+                continue;
+            }
+            match self.store.get_thread(&thread_id).await {
+                Ok(thread) if is_thread_busy(&thread) => continue,
+                Ok(_) | Err(CoreError::NotFound(_)) => {}
+                Err(err) => {
+                    warn!(thread_id = %thread_id, error = %err, "idle sweep: cannot read thread");
+                    continue;
+                }
+            }
+            self.evict_idle_session(&thread_id, seen).await;
+        }
+    }
+
+    /// Stops `thread_id`'s session unless a turn started on it since the sweep saw it last
+    /// active at `seen` (removal and that check share the lock `send_turn` marks it under).
+    async fn evict_idle_session(&self, thread_id: &str, seen: Instant) {
+        let handle_opt = {
+            let mut guard = self.sessions.lock();
+            match guard.get(thread_id) {
+                Some(handle) if handle.last_activity == seen => guard.remove(thread_id),
+                _ => None,
+            }
+        };
+        let Some(handle) = handle_opt else {
+            return;
+        };
+        tracing::debug!(thread_id = %thread_id, "stopping idle agent session");
+        Self::stop_session(thread_id, handle).await;
     }
 
     /// Stops all live agent sessions belonging to `project_id` so subsequent turns
@@ -2314,6 +2509,52 @@ fn user_message_id(client_message_id: Option<String>) -> String {
     }
 }
 
+/// Asks a session actor whether it is idle; `None` when it does not answer in time.
+async fn query_idle_state(tx: &mpsc::Sender<SessionCommand>) -> Option<SessionIdleState> {
+    let (reply_tx, reply_rx) = oneshot::channel();
+    // Never waits on a full queue: an actor with commands piling up is not idle.
+    if tx
+        .try_send(SessionCommand::ReportIdleState { reply: reply_tx })
+        .is_err()
+    {
+        return None;
+    }
+    match tokio::time::timeout(IDLE_STATE_TIMEOUT, reply_rx).await {
+        Ok(Ok(state)) => Some(state),
+        Ok(Err(_)) | Err(_) => None,
+    }
+}
+
+/// For each `(pid, start time)`, whether that process is still running (same start time, so a
+/// reused PID does not count). Reads the process table on the blocking pool, and only for
+/// these PIDs.
+async fn leaders_still_running(leaders: Vec<Option<(u32, u64)>>) -> Vec<bool> {
+    let count = leaders.len();
+    let checked = tokio::task::spawn_blocking(move || {
+        let pids: Vec<sysinfo::Pid> = leaders
+            .iter()
+            .flatten()
+            .map(|(pid, _)| sysinfo::Pid::from_u32(*pid))
+            .collect();
+        let mut system = sysinfo::System::new();
+        system.refresh_processes(sysinfo::ProcessesToUpdate::Some(&pids), true);
+        leaders
+            .iter()
+            .map(|leader| match leader {
+                Some((pid, start_time)) => system
+                    .process(sysinfo::Pid::from_u32(*pid))
+                    .is_some_and(|process| process.start_time() == *start_time),
+                None => false,
+            })
+            .collect::<Vec<bool>>()
+    })
+    .await;
+    match checked {
+        Ok(alive) => alive,
+        Err(_) => vec![false; count],
+    }
+}
+
 /// Sends `SIGKILL` to every tracked agent process group of `thread_id` whose leader is still the
 /// recorded process (same start time), so a reused PID is never signalled, and forgets the
 /// rows. Returns how many groups were signalled.
@@ -2332,19 +2573,26 @@ async fn kill_thread_agent_processes(store: &CoreStore, thread_id: &str) -> usiz
     if rows.is_empty() {
         return 0;
     }
-    let mut system = sysinfo::System::new();
-    system.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+    let leaders: Vec<Option<(u32, u64)>> = rows
+        .iter()
+        .map(|row| {
+            match (
+                u32::try_from(row.leader_pid),
+                u64::try_from(row.leader_start_time),
+            ) {
+                (Ok(pid), Ok(start_time)) => Some((pid, start_time)),
+                _ => None,
+            }
+        })
+        .collect();
+    let alive = leaders_still_running(leaders.clone()).await;
     let mut killed = 0;
-    for row in rows {
-        let (Ok(pid), Ok(start_time)) = (
-            u32::try_from(row.leader_pid),
-            u64::try_from(row.leader_start_time),
-        ) else {
+    for ((row, leader), is_same_process) in rows.into_iter().zip(leaders).zip(alive) {
+        let Some((pid, _)) = leader else {
             continue;
         };
-        let is_same_process = system
-            .process(sysinfo::Pid::from_u32(pid))
-            .is_some_and(|process| process.start_time() == start_time);
+        #[cfg(not(windows))]
+        let _ = pid;
         #[cfg(unix)]
         if is_same_process && let Ok(pgid) = i32::try_from(row.pgid) {
             let _ = nix::sys::signal::killpg(
@@ -2376,7 +2624,159 @@ mod tests {
     use kingscode_protocol::AcpAgentEnvVar;
     use tokio::sync::mpsc;
 
-    use super::{AgentManager, SessionCommand, SteerAttempt, merge_agent_env};
+    use std::time::Instant;
+
+    use super::{
+        AgentManager, SessionActivity, SessionCommand, SessionIdleState, SteerAttempt,
+        merge_agent_env, select_idle_evictions,
+    };
+
+    const TTL: Duration = Duration::from_secs(15 * 60);
+    const MIN_QUIET: Duration = Duration::from_secs(30);
+
+    fn session_with_state(
+        thread_id: &str,
+        idle_for: Duration,
+        now: Instant,
+        state: Option<SessionIdleState>,
+    ) -> SessionActivity {
+        let last_activity = match now.checked_sub(idle_for) {
+            Some(at) => at,
+            None => panic!("clock too early for the test"),
+        };
+        SessionActivity {
+            thread_id: thread_id.to_string(),
+            last_activity,
+            state,
+        }
+    }
+
+    fn session(
+        thread_id: &str,
+        idle_for: Duration,
+        now: Instant,
+        state: Option<(bool, bool)>,
+    ) -> SessionActivity {
+        session_with_state(
+            thread_id,
+            idle_for,
+            now,
+            state.map(|(busy, has_process)| SessionIdleState {
+                busy,
+                has_process,
+                can_resume: true,
+            }),
+        )
+    }
+
+    fn mins(n: u64) -> Duration {
+        Duration::from_secs(n * 60)
+    }
+
+    #[test]
+    fn idle_sessions_past_the_ttl_are_evicted_but_busy_ones_never() {
+        // An injected clock: everything is relative to `now`.
+        let now = Instant::now() + mins(60);
+        let sessions = vec![
+            session("idle-old", mins(16), now, Some((false, true))),
+            session("idle-recent", mins(5), now, Some((false, true))),
+            session("busy-old", mins(45), now, Some((true, true))),
+            session("silent-old", mins(45), now, None),
+        ];
+        assert_eq!(
+            select_idle_evictions(&sessions, now, TTL, 4, MIN_QUIET),
+            vec!["idle-old".to_string()]
+        );
+    }
+
+    #[test]
+    fn sessions_whose_process_exited_are_evicted_after_the_quiet_period() {
+        let now = Instant::now() + mins(60);
+        let sessions = vec![
+            session("exited", Duration::from_secs(31), now, Some((false, false))),
+            session(
+                "just-started",
+                Duration::from_secs(5),
+                now,
+                Some((false, false)),
+            ),
+            session("exited-busy", mins(10), now, Some((true, false))),
+        ];
+        assert_eq!(
+            select_idle_evictions(&sessions, now, TTL, 4, MIN_QUIET),
+            vec!["exited".to_string()]
+        );
+    }
+
+    #[test]
+    fn idle_sessions_beyond_the_cap_go_least_recently_used_first() {
+        let now = Instant::now() + mins(60);
+        let sessions = vec![
+            session("a", mins(3), now, Some((false, true))),
+            session("b", mins(9), now, Some((false, true))),
+            session("busy", mins(14), now, Some((true, true))),
+            session("c", mins(1), now, Some((false, true))),
+            session("d", mins(7), now, Some((false, true))),
+            session("fresh", Duration::from_secs(1), now, Some((false, true))),
+        ];
+        // Five idle sessions, cap two: the three least recently used go, oldest first; the
+        // fresh one stays even though it counts toward the cap.
+        assert_eq!(
+            select_idle_evictions(&sessions, now, TTL, 2, MIN_QUIET),
+            vec!["b".to_string(), "d".to_string(), "a".to_string()]
+        );
+        assert!(select_idle_evictions(&sessions, now, TTL, 5, MIN_QUIET).is_empty());
+    }
+
+    #[test]
+    fn non_resumable_live_sessions_are_not_idle_evicted_unless_exited() {
+        let now = Instant::now() + mins(60);
+        let sessions = vec![
+            session_with_state(
+                "live-non-resumable-old",
+                mins(30),
+                now,
+                Some(SessionIdleState {
+                    busy: false,
+                    has_process: true,
+                    can_resume: false,
+                }),
+            ),
+            session_with_state(
+                "exited-non-resumable",
+                Duration::from_secs(31),
+                now,
+                Some(SessionIdleState {
+                    busy: false,
+                    has_process: false,
+                    can_resume: false,
+                }),
+            ),
+            session("resumable-a", mins(5), now, Some((false, true))),
+            session("resumable-b", mins(3), now, Some((false, true))),
+        ];
+        // The live non-resumable session stays past TTL and cap, while the exited one and the
+        // oldest resumable session beyond cap=1 are evicted.
+        assert_eq!(
+            select_idle_evictions(&sessions, now, TTL, 1, MIN_QUIET),
+            vec![
+                "exited-non-resumable".to_string(),
+                "resumable-a".to_string(),
+            ]
+        );
+
+        let only_non_resumable = vec![session_with_state(
+            "live-non-resumable",
+            mins(30),
+            now,
+            Some(SessionIdleState {
+                busy: false,
+                has_process: true,
+                can_resume: false,
+            }),
+        )];
+        assert!(select_idle_evictions(&only_non_resumable, now, TTL, 0, MIN_QUIET).is_empty());
+    }
 
     fn env_map(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
         pairs

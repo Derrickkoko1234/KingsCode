@@ -23,7 +23,7 @@ use uuid::Uuid;
 
 use crate::AgentError;
 use crate::probe::ProbeCache;
-use crate::process::{capture_leader_start_time, truncate_to_tail};
+use crate::process::{capture_leader_start_time_async, truncate_to_tail};
 
 const OUTPUT_TAIL_MAX_BYTES: usize = 16 * 1024;
 const READ_CHUNK_BYTES: usize = 4 * 1024;
@@ -49,6 +49,10 @@ impl LoginHandle {
 
     fn is_running(&self) -> bool {
         self.state.lock().phase == AgentLoginPhase::Running
+    }
+
+    fn is_for_agent(&self, agent_id: &str) -> bool {
+        self.state.lock().agent_id == agent_id
     }
 
     /// Marks a running sign-in cancelled and waits for its process group to die.
@@ -455,13 +459,12 @@ impl LoginManager {
 
         let previous: Vec<LoginHandle> = {
             let mut logins = self.logins.lock();
-            // Forget older finished sign-ins so the map stays small.
-            logins.retain(|_, handle| {
-                handle.is_running() || handle.snapshot().agent_id != launch.agent_id
-            });
+            // Forget finished sign-ins of every agent so the map (and each one's captured
+            // output) does not grow with every sign-in ever started.
+            logins.retain(|_, handle| handle.is_running());
             logins
                 .values()
-                .filter(|handle| handle.snapshot().agent_id == launch.agent_id)
+                .filter(|handle| handle.is_for_agent(&launch.agent_id))
                 .cloned()
                 .collect()
         };
@@ -480,7 +483,7 @@ impl LoginManager {
                 None => std::env::temp_dir(),
             },
         };
-        crate::acp::ensure_codex_home(&launch.env);
+        crate::acp::ensure_codex_home(&launch.env).await;
         let mut command = resolved_tokio_command(&launch.method.command, &launch.env);
         command
             .args(&launch.method.args)
@@ -512,7 +515,7 @@ impl LoginManager {
                     "login",
                     i64::from(pid),
                     i64::from(pid),
-                    capture_leader_start_time(pid),
+                    capture_leader_start_time_async(pid).await,
                 )
                 .await
             {

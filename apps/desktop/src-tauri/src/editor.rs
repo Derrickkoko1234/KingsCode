@@ -5,8 +5,13 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use kingscode_env::shell::resolve_command_in_env;
+
+/// How long cached editor detection results are reused before re-probing the host.
+pub const EDITOR_DETECTION_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 
 /// Supported desktop editors and file managers that KingsCode can detect and launch.
 /// Serde names match `EditorId` in `packages/contracts/src/editor.ts`.
@@ -534,6 +539,106 @@ pub fn detect_installed_editors(env: &BTreeMap<String, String>) -> Vec<ExternalE
         .collect()
 }
 
+#[derive(Debug, Clone)]
+struct CachedEditors {
+    editors: Vec<ExternalEditor>,
+    cached_at: Instant,
+}
+
+/// Thread-safe TTL cache for detected external editors.
+///
+/// Recovers from a poisoned mutex by discarding the stale entry so callers still receive
+/// a fresh scan without panicking.
+#[derive(Debug, Default)]
+pub struct EditorDetectionCache {
+    entry: Mutex<Option<CachedEditors>>,
+}
+
+impl EditorDetectionCache {
+    /// Creates an empty editor detection cache.
+    pub const fn new() -> Self {
+        Self {
+            entry: Mutex::new(None),
+        }
+    }
+
+    /// Returns cached editors if fresh within `ttl` and `!force_refresh`, otherwise runs
+    /// `probe` outside the mutex lock and updates the cache.
+    pub fn get_or_detect_with<F>(
+        &self,
+        now: Instant,
+        ttl: Duration,
+        force_refresh: bool,
+        probe: F,
+    ) -> Vec<ExternalEditor>
+    where
+        F: FnOnce() -> Vec<ExternalEditor>,
+    {
+        if !force_refresh {
+            let cached = match self.entry.lock() {
+                Ok(guard) => guard.as_ref().and_then(|entry| {
+                    if now.saturating_duration_since(entry.cached_at) < ttl {
+                        Some(entry.editors.clone())
+                    } else {
+                        None
+                    }
+                }),
+                Err(poisoned) => {
+                    let mut guard = poisoned.into_inner();
+                    *guard = None;
+                    None
+                }
+            };
+            if let Some(editors) = cached {
+                return editors;
+            }
+        }
+
+        let detected = probe();
+        let updated = CachedEditors {
+            editors: detected.clone(),
+            cached_at: now,
+        };
+        match self.entry.lock() {
+            Ok(mut guard) => *guard = Some(updated),
+            Err(poisoned) => *poisoned.into_inner() = Some(updated),
+        }
+        detected
+    }
+
+    /// Clears any cached detection result so the next lookup re-probes.
+    pub fn invalidate(&self) {
+        match self.entry.lock() {
+            Ok(mut guard) => *guard = None,
+            Err(poisoned) => *poisoned.into_inner() = None,
+        }
+    }
+}
+
+fn global_editor_cache() -> &'static EditorDetectionCache {
+    static CACHE: OnceLock<EditorDetectionCache> = OnceLock::new();
+    CACHE.get_or_init(EditorDetectionCache::new)
+}
+
+/// Detects installed editors, reusing a cached result for `EDITOR_DETECTION_CACHE_TTL`
+/// unless `force_refresh` is true.
+pub fn detect_installed_editors_cached(
+    env: &BTreeMap<String, String>,
+    force_refresh: bool,
+) -> Vec<ExternalEditor> {
+    global_editor_cache().get_or_detect_with(
+        Instant::now(),
+        EDITOR_DETECTION_CACHE_TTL,
+        force_refresh,
+        || detect_installed_editors(env),
+    )
+}
+
+/// Clears the global installed-editors cache so the next query re-probes the host.
+pub fn invalidate_detected_editors_cache() {
+    global_editor_cache().invalidate();
+}
+
 /// Validates that `target` resolves inside one of `registered_roots`, rejecting
 /// `..` traversal, symlink escapes, and paths outside registered workspaces.
 pub fn validate_workspace_path(
@@ -582,6 +687,7 @@ pub fn open_in_editor(
         Err(err) => return Err(err),
     };
     let Some(launch_target) = resolve_launch_target(editor, env) else {
+        invalidate_detected_editors_cache();
         return Err(format!("External editor '{editor:?}' is not installed"));
     };
 
@@ -594,7 +700,12 @@ pub fn open_in_editor(
 
     match command.spawn() {
         Ok(_child) => Ok(()),
-        Err(err) => Err(format!("Failed to launch external editor: {err}")),
+        Err(err) => {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                invalidate_detected_editors_cache();
+            }
+            Err(format!("Failed to launch external editor: {err}"))
+        }
     }
 }
 
@@ -912,5 +1023,80 @@ mod tests {
 
         let registered = ok_or_panic(tempfile::tempdir(), "registered tempdir");
         assert!(validate_workspace_path(&file, &[registered.path().to_path_buf()]).is_err());
+    }
+
+    #[test]
+    fn editor_detection_cache_respects_ttl_refresh_invalidation_and_poisoning() {
+        use super::EditorDetectionCache;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+
+        let cache = Arc::new(EditorDetectionCache::new());
+        let probes = AtomicUsize::new(0);
+        let ttl = Duration::from_secs(300);
+        let t0 = Instant::now();
+
+        let first = cache.get_or_detect_with(t0, ttl, false, || {
+            probes.fetch_add(1, Ordering::SeqCst);
+            vec![ExternalEditor::Cursor, ExternalEditor::FileManager]
+        });
+        assert_eq!(
+            first,
+            vec![ExternalEditor::Cursor, ExternalEditor::FileManager]
+        );
+        assert_eq!(probes.load(Ordering::SeqCst), 1);
+
+        // Within TTL: returns cached result without calling probe.
+        let cached = cache.get_or_detect_with(t0 + Duration::from_secs(299), ttl, false, || {
+            probes.fetch_add(1, Ordering::SeqCst);
+            vec![ExternalEditor::Zed]
+        });
+        assert_eq!(
+            cached,
+            vec![ExternalEditor::Cursor, ExternalEditor::FileManager]
+        );
+        assert_eq!(probes.load(Ordering::SeqCst), 1);
+
+        // Force refresh bypasses a fresh cache entry and replaces it.
+        let refreshed = cache.get_or_detect_with(t0 + Duration::from_secs(10), ttl, true, || {
+            probes.fetch_add(1, Ordering::SeqCst);
+            vec![ExternalEditor::Zed]
+        });
+        assert_eq!(refreshed, vec![ExternalEditor::Zed]);
+        assert_eq!(probes.load(Ordering::SeqCst), 2);
+
+        // At TTL boundary from the refresh time (t0 + 10s + 300s): expires and re-probes.
+        let expired = cache.get_or_detect_with(t0 + Duration::from_secs(310), ttl, false, || {
+            probes.fetch_add(1, Ordering::SeqCst);
+            vec![ExternalEditor::VsCode]
+        });
+        assert_eq!(expired, vec![ExternalEditor::VsCode]);
+        assert_eq!(probes.load(Ordering::SeqCst), 3);
+
+        // Explicit invalidation forces next call to re-probe even within TTL.
+        cache.invalidate();
+        let after_invalidation =
+            cache.get_or_detect_with(t0 + Duration::from_secs(311), ttl, false, || {
+                probes.fetch_add(1, Ordering::SeqCst);
+                vec![ExternalEditor::Antigravity]
+            });
+        assert_eq!(after_invalidation, vec![ExternalEditor::Antigravity]);
+        assert_eq!(probes.load(Ordering::SeqCst), 4);
+
+        // Poison the inner mutex on another thread and verify recovery succeeds without panicking.
+        let cache_for_panic = Arc::clone(&cache);
+        let _ = std::thread::spawn(move || {
+            let _guard = cache_for_panic.entry.lock();
+            panic!("intentional poison for test");
+        })
+        .join();
+        let after_poison =
+            cache.get_or_detect_with(t0 + Duration::from_secs(312), ttl, false, || {
+                probes.fetch_add(1, Ordering::SeqCst);
+                vec![ExternalEditor::FileManager]
+            });
+        assert_eq!(after_poison, vec![ExternalEditor::FileManager]);
+        assert_eq!(probes.load(Ordering::SeqCst), 5);
     }
 }

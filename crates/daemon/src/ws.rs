@@ -212,9 +212,13 @@ fn spawn_thread_forwarder(
     mut live_rx: broadcast::Receiver<ThreadBroadcastItem>,
     mut last_replayed_seq: i64,
     out_tx: mpsc::Sender<WsOutbound>,
+    start_after: Option<tokio::sync::oneshot::Receiver<()>>,
 ) -> JoinHandle<()> {
     let topic = format!("thread:{thread_id}");
     tokio::spawn(async move {
+        if let Some(rx) = start_after {
+            let _ = rx.await;
+        }
         loop {
             match live_rx.recv().await {
                 Ok(ThreadBroadcastItem::Durable(record)) => {
@@ -813,15 +817,26 @@ async fn handle_ws_connection(socket: WebSocket, state: Arc<DaemonState>) {
                         let reply_tx = out_tx.downgrade();
                         tokio::spawn(async move {
                             let diagnostics_dir = state.store.data_dir().join("diagnostics");
+                            let (post_response_tx, post_response_rx) =
+                                tokio::sync::oneshot::channel::<()>();
                             let response = crate::diagnostics::watch_rpc(
                                 &method,
                                 &diagnostics_dir,
-                                dispatch_rpc(&state, &method, params, &reply_tx, &subs, req_seq),
+                                dispatch_rpc_inner(
+                                    &state,
+                                    &method,
+                                    params,
+                                    &reply_tx,
+                                    &subs,
+                                    req_seq,
+                                    Some(post_response_rx),
+                                ),
                             )
                             .await;
                             if let Some(tx) = reply_tx.upgrade() {
                                 send_frame(&tx, response_frame(id, response)).await;
                             }
+                            let _ = post_response_tx.send(());
                         });
                     }
                 }
@@ -850,6 +865,18 @@ pub(crate) async fn dispatch_rpc(
     reply_tx: &mpsc::WeakSender<WsOutbound>,
     subs: &ConnectionSubscriptions,
     req_seq: u64,
+) -> Result<Value, RpcError> {
+    dispatch_rpc_inner(state, method, params, reply_tx, subs, req_seq, None).await
+}
+
+async fn dispatch_rpc_inner(
+    state: &Arc<DaemonState>,
+    method: &str,
+    params: Value,
+    reply_tx: &mpsc::WeakSender<WsOutbound>,
+    subs: &ConnectionSubscriptions,
+    req_seq: u64,
+    start_after: Option<tokio::sync::oneshot::Receiver<()>>,
 ) -> Result<Value, RpcError> {
     if state.shutting_down.load(Ordering::SeqCst) {
         return Err(RpcError {
@@ -1641,6 +1668,7 @@ pub(crate) async fn dispatch_rpc(
                     sub.live_rx,
                     sub.initial.last_replayed_seq,
                     tx,
+                    start_after,
                 );
                 subs.set_thread_task(parsed.thread_id, handle, req_seq);
             }

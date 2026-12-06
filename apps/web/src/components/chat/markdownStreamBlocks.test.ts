@@ -50,6 +50,12 @@ describe("splitMarkdownBlocks", () => {
     "- a\n\n  ```\n  x\n\ny\n\n  ```\n\nb",
     "```a``` is inline.\n\nprose\n\n```\none\n\ntwo\n```\n\nafter",
     "intro\n\n★ Insight ─────\nfirst\n\n```\n─────\n```\n\n- point\n─────\n\nafter\n\n`★ Insight ─────`\nsecond\n`─────`\n\nend",
+    "intro\n\n$$\na\n\nb\n$$\n\nafter math\n\n$$ x $$\n\nend",
+    "a `<div>` in code\n\nnext\n\n<br>\n\nlast",
+    "intro\n\n~~~md\n$$\n\n<div>\n~~~\n\nafter fence",
+    "$$\na\\\\$$\n\nafter",
+    '<svg>\n<path\n  d="M0 0"\n/>\n</svg>\n\nafter',
+    "<https://example.com>\n\nafter",
   ])("renders each block as the whole text renders it, at every streamed prefix: %j", (text) => {
     for (let end = 0; end <= text.length; end++) {
       const source = text.slice(0, end);
@@ -81,11 +87,37 @@ describe("splitMarkdownBlocks", () => {
   it.each([
     "[ref]\n\n[ref]: /later",
     "a[^x]\n\n[^x]: note",
-    "<details>\n\nbody\n\n</details>",
     ":::note\n\ncontent\n\n:::",
-    "$$\na\n\nb\n$$",
     "a\r\n\r\nb",
   ])("keeps text with document-wide syntax whole: %j", (text) => {
     expect(splitMarkdownBlocks(text)).toBeNull();
+  });
+
+  it("keeps a closed math or HTML block from disabling later splits", () => {
+    expect(splitMarkdownBlocks("$$\na\n\nb\n$$\n\nafter")).toEqual(["$$\na\n\nb\n$$\n\n", "after"]);
+    expect(splitMarkdownBlocks("<details>\n\nbody\n\n</details>\n\nafter")).toEqual([
+      "<details>\n\nbody\n\n</details>\n\n",
+      "after",
+    ]);
+    expect(splitMarkdownBlocks("$$\na\\\\$$\n\nafter")).toEqual(["$$\na\\\\$$\n\n", "after"]);
+    expect(splitMarkdownBlocks("$$\na\\$$\n\nafter")).toEqual(["$$\na\\$$\n\nafter"]);
+    expect(splitMarkdownBlocks('<svg>\n<path\n  d="M0 0"\n/>\n</svg>\n\nafter')).toEqual([
+      '<svg>\n<path\n  d="M0 0"\n/>\n</svg>\n\n',
+      "after",
+    ]);
+    expect(splitMarkdownBlocks("<https://example.com>\n\nafter")).toEqual([
+      "<https://example.com>\n\n",
+      "after",
+    ]);
+    expect(splitMarkdownBlocks("<urn:foo:bar>\n\nafter")).toEqual(["<urn:foo:bar>\n\n", "after"]);
+  });
+
+  it.each([
+    ["math", "intro\n\n$$\na\n\nb", ["intro\n\n", "$$\na\n\nb"]],
+    ["HTML", "intro\n\n<details>\n\nbody", ["intro\n\n", "<details>\n\nbody"]],
+    ["backtick fence", "intro\n\n```\na\n\nb", ["intro\n\n", "```\na\n\nb"]],
+    ["tilde fence", "intro\n\n~~~\na\n\nb", ["intro\n\n", "~~~\na\n\nb"]],
+  ])("merges an unclosed %s block into the trailing block", (_label, text, expected) => {
+    expect(splitMarkdownBlocks(text)).toEqual(expected);
   });
 });

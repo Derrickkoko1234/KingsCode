@@ -156,11 +156,15 @@ pub(crate) fn reasoning_effort(config_values: &[AgentConfigValue]) -> &'static s
 ///
 /// # Errors
 /// Returns an [`ApiError`] for a transport failure or a non-success status.
-pub(crate) async fn post_chat(
+pub(crate) async fn post_chat<B>(
     client: &reqwest::Client,
     endpoint: &Endpoint,
-    body: &Value,
-) -> Result<reqwest::Response, ApiError> {
+    body: &B,
+    streaming: bool,
+) -> Result<reqwest::Response, ApiError>
+where
+    B: serde::Serialize + ?Sized,
+{
     let payload = match serde_json::to_vec(body) {
         Ok(bytes) => bytes,
         Err(err) => {
@@ -172,7 +176,6 @@ pub(crate) async fn post_chat(
             });
         }
     };
-    let streaming = body.get("stream").and_then(Value::as_bool) == Some(true);
     let request = client
         .post(endpoint.url("chat/completions"))
         .bearer_auth(&endpoint.api_key)
@@ -250,7 +253,7 @@ pub(crate) async fn complete_once(
         "max_tokens": 16_384,
         "reasoning_effort": effort,
     });
-    let response = match post_chat(client, endpoint, &body).await {
+    let response = match post_chat(client, endpoint, &body, false).await {
         Ok(response) => response,
         Err(err) => return Err(err),
     };
@@ -349,30 +352,75 @@ pub(crate) enum SseItem {
     Done,
 }
 
+/// A parser buffer that grew past this (for one huge event) is freed once it is drained.
+const SSE_BUFFER_RETAIN_BYTES: usize = 1024 * 1024;
+
 /// Splits a byte stream into SSE `data:` lines, holding a partial line until it completes.
+/// Lines are read in place: consumed bytes are dropped once per `push`, not once per line.
 #[derive(Debug, Default)]
 pub(crate) struct SseParser {
     pending: Vec<u8>,
+    /// Bytes of `pending` before this were consumed.
+    start: usize,
+    /// Bytes of `pending` before this hold no newline (so a long line is scanned once).
+    scanned: usize,
 }
 
 impl SseParser {
     pub(crate) fn push(&mut self, bytes: &[u8]) -> Vec<SseItem> {
         self.pending.extend_from_slice(bytes);
         let mut items = Vec::new();
-        while let Some(newline) = self.pending.iter().position(|byte| *byte == b'\n') {
-            let line: Vec<u8> = self.pending.drain(..=newline).collect();
-            let text = String::from_utf8_lossy(&line);
-            let text = text.trim_end_matches(['\n', '\r']);
-            if let Some(data) = text.strip_prefix("data:") {
-                let data = data.trim_start();
-                if data == "[DONE]" {
-                    items.push(SseItem::Done);
-                } else if !data.is_empty() {
-                    items.push(SseItem::Data(data.to_string()));
-                }
+        loop {
+            let from = self.scanned.max(self.start);
+            let newline = match self.pending.get(from..) {
+                Some(rest) => rest.iter().position(|byte| *byte == b'\n'),
+                None => None,
+            };
+            let Some(offset) = newline else {
+                self.scanned = self.pending.len();
+                break;
+            };
+            let end = from + offset;
+            if let Some(line) = self.pending.get(self.start..end) {
+                parse_sse_line(line, &mut items);
             }
+            self.start = end + 1;
+            self.scanned = self.start;
         }
+        self.compact();
         items
+    }
+
+    /// Drops the consumed bytes, keeping only a partial line.
+    fn compact(&mut self) {
+        if self.start == 0 {
+            return;
+        }
+        if self.start >= self.pending.len() {
+            if self.pending.capacity() > SSE_BUFFER_RETAIN_BYTES {
+                self.pending = Vec::new();
+            } else {
+                self.pending.clear();
+            }
+        } else {
+            self.pending.drain(..self.start);
+        }
+        self.scanned = self.scanned.saturating_sub(self.start);
+        self.start = 0;
+    }
+}
+
+/// Adds the item of one SSE line (without its `\n`) to `items`, if it is a `data:` line.
+fn parse_sse_line(line: &[u8], items: &mut Vec<SseItem>) {
+    let text = String::from_utf8_lossy(line);
+    let text = text.trim_end_matches(['\n', '\r']);
+    if let Some(data) = text.strip_prefix("data:") {
+        let data = data.trim_start();
+        if data == "[DONE]" {
+            items.push(SseItem::Done);
+        } else if !data.is_empty() {
+            items.push(SseItem::Data(data.to_string()));
+        }
     }
 }
 
@@ -600,6 +648,61 @@ mod tests {
             parser.push(b"event: x\ndata: [DONE]\n"),
             vec![SseItem::Done]
         );
+    }
+
+    #[test]
+    fn sse_parser_handles_lines_split_across_chunks() {
+        let mut parser = SseParser::default();
+        let mut items = Vec::new();
+        for piece in [
+            &b"da"[..],
+            b"ta: {\"x\"",
+            b":\"h\xc3",
+            b"\xa9\"}",
+            b"\r",
+            b"\n",
+        ] {
+            items.extend(parser.push(piece));
+        }
+        assert_eq!(
+            items,
+            vec![SseItem::Data("{\"x\":\"h\u{e9}\"}".to_string())]
+        );
+        // Nothing is left over once the line completed.
+        assert!(parser.pending.is_empty());
+        assert_eq!((parser.start, parser.scanned), (0, 0));
+    }
+
+    #[test]
+    fn sse_parser_handles_crlf_and_several_events_in_one_chunk() {
+        let mut parser = SseParser::default();
+        assert_eq!(
+            parser.push(b"data: 1\r\n\r\ndata:2\n\n: comment\r\nevent: e\r\ndata: 3\r\n\r\ndata: [DONE]\r\ndata: par"),
+            vec![
+                SseItem::Data("1".to_string()),
+                SseItem::Data("2".to_string()),
+                SseItem::Data("3".to_string()),
+                SseItem::Done,
+            ]
+        );
+        // The partial line is kept, moved to the front, and completed by the next chunk.
+        assert_eq!(parser.pending, b"data: par".to_vec());
+        assert_eq!(
+            parser.push(b"tial\n"),
+            vec![SseItem::Data("partial".to_string())]
+        );
+        assert!(parser.push(b"").is_empty());
+    }
+
+    #[test]
+    fn sse_parser_frees_a_buffer_grown_by_one_huge_event() {
+        let mut parser = SseParser::default();
+        let huge = vec![b'a'; super::SSE_BUFFER_RETAIN_BYTES + 10];
+        assert!(parser.push(b"data: ").is_empty());
+        assert!(parser.push(&huge).is_empty());
+        let items = parser.push(b"\n");
+        assert_eq!(items.len(), 1);
+        assert_eq!(parser.pending.capacity(), 0);
     }
 
     #[test]

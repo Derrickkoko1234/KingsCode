@@ -23,6 +23,15 @@ pub fn capture_leader_start_time(leader_pid: u32) -> i64 {
     }
 }
 
+/// [`capture_leader_start_time`] on the blocking pool, for async callers: reading the process
+/// table is a blocking system call.
+pub async fn capture_leader_start_time_async(leader_pid: u32) -> i64 {
+    match tokio::task::spawn_blocking(move || capture_leader_start_time(leader_pid)).await {
+        Ok(start_time) => start_time,
+        Err(_) => 0,
+    }
+}
+
 /// Blocks until its stdin closes, then stops every process in its own process group. It ignores
 /// the group signals the normal teardown sends, so only `SIGKILL` (or its own ladder) ends it.
 #[cfg(unix)]

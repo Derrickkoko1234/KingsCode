@@ -885,7 +885,9 @@ it("moves a <picture>'s color-scheme sources onto its <img>, which the renderer 
   ];
   const images = (node: Node): Node[] =>
     node.tagName === "img" ? [node] : (node.children ?? []).flatMap(images);
-  const tree = unified().use(CHAT_MARKDOWN_REHYPE_PLUGINS).runSync(root as never) as Node;
+  const tree = unified()
+    .use(CHAT_MARKDOWN_REHYPE_PLUGINS)
+    .runSync(root as never) as Node;
 
   // Sanitizing drops <source>; each <img> keeps the theme sources it was given.
   expect(tags(tree)).toEqual(["picture", "img", "picture", "img", "picture", "img"]);

@@ -3,18 +3,22 @@
 
 use std::collections::HashMap;
 use std::fmt::Write;
+use std::io::SeekFrom;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::Json;
-use axum::body::Bytes;
-use axum::extract::{Path, State};
+use axum::body::{Body, Bytes};
+use axum::extract::{Path as AxumPath, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use kingscode_core::CoreError;
+use futures_util::{StreamExt, stream};
+use kingscode_core::{BlobRecord, CoreError};
 use kingscode_protocol::{AttachmentRef, EnvHealth, SystemInfo};
 use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use uuid::Uuid;
 
 use crate::DaemonState;
@@ -22,6 +26,10 @@ use crate::DaemonState;
 pub const MAX_IMAGE_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
 pub const MAX_FILE_ATTACHMENT_BYTES: usize = 50 * 1024 * 1024;
 pub const CAPABILITY_TOKEN_TTL_MS: i64 = 10 * 60 * 1000;
+/// Chunk size for streamed blob/asset downloads so responses keep bounded RAM usage.
+const BLOB_STREAM_CHUNK_BYTES: usize = 64 * 1024;
+/// Minimum capacity before an over-allocated token map is shrunk after pruning.
+const TOKEN_MAP_SHRINK_THRESHOLD: usize = 64;
 /// Most outstanding tokens kept per map (upload, asset). Reaching it evicts the token closest to
 /// expiry, so a client that mints URLs in a loop cannot grow the daemon's memory without bound.
 pub const MAX_CAPABILITY_TOKENS: usize = 16_384;
@@ -45,9 +53,13 @@ impl CapabilityToken for AssetAccessToken {
     }
 }
 
-/// Drops every token that expired before `now_ms`.
+/// Drops every token that expired before `now_ms`, and reclaims excess map capacity once the
+/// map is mostly empty.
 pub fn prune_expired_tokens<T: CapabilityToken>(map: &mut HashMap<String, T>, now_ms: i64) {
     map.retain(|_, item| item.expires_at_ms() >= now_ms);
+    if map.capacity() > TOKEN_MAP_SHRINK_THRESHOLD && map.len() * 4 < map.capacity() {
+        map.shrink_to_fit();
+    }
 }
 
 /// Inserts `value` under `token` after pruning expired entries, evicting the tokens closest to
@@ -352,18 +364,282 @@ pub async fn test_bootstrap_handler(
     Json(state.bootstrap())
 }
 
+/// Streams up to `remaining` bytes from an open file in fixed-size chunks.
+fn file_byte_stream(
+    file: tokio::fs::File,
+    remaining: u64,
+) -> impl futures_util::Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static {
+    let chunk_cap_u64 = match u64::try_from(BLOB_STREAM_CHUNK_BYTES) {
+        Ok(n) => n,
+        Err(_) => 64 * 1024,
+    };
+    stream::try_unfold((file, remaining), move |(mut file, remaining)| async move {
+        if remaining == 0 {
+            return Ok(None);
+        }
+        let to_read = match usize::try_from(remaining.min(chunk_cap_u64)) {
+            Ok(n) => n,
+            Err(_) => BLOB_STREAM_CHUNK_BYTES,
+        };
+        let mut buf = vec![0u8; to_read];
+        let read_bytes = match file.read(&mut buf).await {
+            Ok(n) => n,
+            Err(err) => return Err(err),
+        };
+        if read_bytes == 0 {
+            return Ok(None);
+        }
+        buf.truncate(read_bytes);
+        let read_u64 = match u64::try_from(read_bytes) {
+            Ok(n) => n,
+            Err(_) => remaining,
+        };
+        Ok(Some((
+            Bytes::from(buf),
+            (file, remaining.saturating_sub(read_u64)),
+        )))
+    })
+}
+
+async fn open_blob_file_for_stream(
+    state: &DaemonState,
+    blob_id: &str,
+) -> Result<(BlobRecord, tokio::fs::File, u64), Box<Response>> {
+    let record = match state.store.get_blob(blob_id).await {
+        Ok(rec) => rec,
+        Err(err) => return Err(Box::new(map_core_http_error(err))),
+    };
+    let abs_path = match state.store.blob_abs_path(&record) {
+        Ok(path) => path,
+        Err(err) => return Err(Box::new(map_core_http_error(err))),
+    };
+    let file = match tokio::fs::File::open(&abs_path).await {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(Box::new(
+                (
+                    StatusCode::NOT_FOUND,
+                    format!("blob file {}", abs_path.display()),
+                )
+                    .into_response(),
+            ));
+        }
+        Err(err) => {
+            return Err(Box::new(
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("open blob {}: {err}", abs_path.display()),
+                )
+                    .into_response(),
+            ));
+        }
+    };
+    let file_len = match file.metadata().await {
+        Ok(meta) => meta.len(),
+        Err(_) => match u64::try_from(record.size_bytes.max(0)) {
+            Ok(n) => n,
+            Err(_) => 0,
+        },
+    };
+    Ok((record, file, file_len))
+}
+
+/// RAII temporary file written during a streamed upload; automatically unlinked on drop
+/// unless marked committed after moving into blob storage.
+struct TempUploadFile {
+    path: PathBuf,
+    size_bytes: usize,
+    committed: bool,
+}
+
+impl TempUploadFile {
+    fn mark_committed(&mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for TempUploadFile {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn parse_content_length_header(headers: &HeaderMap) -> Option<u64> {
+    headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+}
+
+fn is_body_limit_error(err: &axum::Error) -> bool {
+    if err
+        .to_string()
+        .to_ascii_lowercase()
+        .contains("length limit")
+    {
+        return true;
+    }
+    let mut current = std::error::Error::source(err);
+    while let Some(source) = current {
+        if source
+            .to_string()
+            .to_ascii_lowercase()
+            .contains("length limit")
+        {
+            return true;
+        }
+        current = source.source();
+    }
+    false
+}
+
+/// Streams an HTTP request body to a 0600 temporary file under `temp_dir` chunk-by-chunk while
+/// strictly enforcing `max_bytes`, rejecting empty or oversized uploads without buffering the
+/// body into RAM.
+async fn stream_body_to_temp_file(
+    temp_dir: &Path,
+    body: Body,
+    declared_content_length: Option<u64>,
+    max_bytes: usize,
+    limit_error_message: &'static str,
+) -> Result<TempUploadFile, Box<Response>> {
+    let max_bytes_u64 = match u64::try_from(max_bytes) {
+        Ok(n) => n,
+        Err(_) => u64::MAX,
+    };
+    if let Some(declared) = declared_content_length
+        && declared > max_bytes_u64
+    {
+        return Err(Box::new(
+            (StatusCode::PAYLOAD_TOO_LARGE, limit_error_message).into_response(),
+        ));
+    }
+
+    if let Err(err) = tokio::fs::create_dir_all(temp_dir).await {
+        return Err(Box::new(
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("prepare upload dir: {err}"),
+            )
+                .into_response(),
+        ));
+    }
+
+    // Use the `.tmp-*` prefix so startup orphan GC sweeps any file left behind by a hard crash.
+    let temp_path = temp_dir.join(format!(".tmp-upload-{}", Uuid::new_v4()));
+    let mut open_opts = tokio::fs::OpenOptions::new();
+    open_opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        open_opts.mode(0o600);
+    }
+    let mut file = match open_opts.open(&temp_path).await {
+        Ok(file) => file,
+        Err(err) => {
+            return Err(Box::new(
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("create upload temp file: {err}"),
+                )
+                    .into_response(),
+            ));
+        }
+    };
+    let mut temp_guard = TempUploadFile {
+        path: temp_path,
+        size_bytes: 0,
+        committed: false,
+    };
+
+    let mut data_stream = body.into_data_stream();
+    let mut written: usize = 0;
+    while let Some(chunk_res) = data_stream.next().await {
+        let chunk = match chunk_res {
+            Ok(chunk) => chunk,
+            Err(err) => {
+                drop(file);
+                if is_body_limit_error(&err) {
+                    return Err(Box::new(
+                        (StatusCode::PAYLOAD_TOO_LARGE, limit_error_message).into_response(),
+                    ));
+                }
+                return Err(Box::new(
+                    (
+                        StatusCode::BAD_REQUEST,
+                        format!("Failed to read attachment body: {err}"),
+                    )
+                        .into_response(),
+                ));
+            }
+        };
+        if chunk.is_empty() {
+            continue;
+        }
+        let next_written = match written.checked_add(chunk.len()) {
+            Some(total) if total <= max_bytes => total,
+            _ => {
+                drop(file);
+                return Err(Box::new(
+                    (StatusCode::PAYLOAD_TOO_LARGE, limit_error_message).into_response(),
+                ));
+            }
+        };
+        if let Err(err) = file.write_all(&chunk).await {
+            drop(file);
+            return Err(Box::new(
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("write upload temp file: {err}"),
+                )
+                    .into_response(),
+            ));
+        }
+        written = next_written;
+    }
+
+    if written == 0 {
+        drop(file);
+        return Err(Box::new(
+            (StatusCode::BAD_REQUEST, "Attachment body must not be empty").into_response(),
+        ));
+    }
+
+    if let Err(err) = file.flush().await {
+        drop(file);
+        return Err(Box::new(
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("flush upload temp file: {err}"),
+            )
+                .into_response(),
+        ));
+    }
+    if let Err(err) = file.sync_all().await {
+        drop(file);
+        return Err(Box::new(
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("sync upload temp file: {err}"),
+            )
+                .into_response(),
+        ));
+    }
+    drop(file);
+
+    temp_guard.size_bytes = written;
+    Ok(temp_guard)
+}
+
 pub async fn blob_get_handler(
     State(state): State<Arc<DaemonState>>,
-    Path(blob_id): Path<String>,
+    AxumPath(blob_id): AxumPath<String>,
     headers: HeaderMap,
 ) -> Response {
-    let record = match state.store.get_blob(&blob_id).await {
-        Ok(rec) => rec,
-        Err(err) => return map_core_http_error(err),
-    };
-    let total = match u64::try_from(record.size_bytes.max(0)) {
-        Ok(n) => n,
-        Err(_) => 0,
+    let (record, mut file, total) = match open_blob_file_for_stream(&state, &blob_id).await {
+        Ok(opened) => opened,
+        Err(resp) => return *resp,
     };
 
     if let Some(range_header) = headers.get(header::RANGE) {
@@ -377,24 +653,28 @@ pub async fn blob_get_handler(
             }
             return resp;
         };
-        let len_u64 = end.saturating_sub(start).saturating_add(1);
-        let limit = match usize::try_from(len_u64) {
-            Ok(n) => n,
-            Err(_) => MAX_FILE_ATTACHMENT_BYTES,
-        };
-        let (_, bytes) = match state.store.read_blob_range(&blob_id, start, limit).await {
-            Ok(res) => res,
-            Err(err) => return map_core_http_error(err),
-        };
-        let bytes_len_u64 = match u64::try_from(bytes.len()) {
-            Ok(n) => n,
-            Err(_) => 0,
-        };
-        let actual_end = start.saturating_add(bytes_len_u64.saturating_sub(1));
-        let mut resp = (StatusCode::PARTIAL_CONTENT, bytes).into_response();
+        if start > 0
+            && let Err(err) = file.seek(SeekFrom::Start(start)).await
+        {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("seek blob {blob_id}: {err}"),
+            )
+                .into_response();
+        }
+        let len_u64 = end
+            .saturating_sub(start)
+            .saturating_add(1)
+            .min(total.saturating_sub(start));
+        let actual_end = start.saturating_add(len_u64.saturating_sub(1));
+        let body = Body::from_stream(file_byte_stream(file, len_u64));
+        let mut resp = (StatusCode::PARTIAL_CONTENT, body).into_response();
         let h = resp.headers_mut();
         if let Ok(ct) = HeaderValue::from_str(&record.mime_type) {
             h.insert(header::CONTENT_TYPE, ct);
+        }
+        if let Ok(cl) = HeaderValue::from_str(&len_u64.to_string()) {
+            h.insert(header::CONTENT_LENGTH, cl);
         }
         h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
         h.insert(
@@ -412,14 +692,14 @@ pub async fn blob_get_handler(
         return resp;
     }
 
-    let (_, bytes) = match state.store.read_blob_bytes(&blob_id).await {
-        Ok(res) => res,
-        Err(err) => return map_core_http_error(err),
-    };
-    let mut resp = (StatusCode::OK, bytes).into_response();
+    let body = Body::from_stream(file_byte_stream(file, total));
+    let mut resp = (StatusCode::OK, body).into_response();
     let h = resp.headers_mut();
     if let Ok(ct) = HeaderValue::from_str(&record.mime_type) {
         h.insert(header::CONTENT_TYPE, ct);
+    }
+    if let Ok(cl) = HeaderValue::from_str(&total.to_string()) {
+        h.insert(header::CONTENT_LENGTH, cl);
     }
     h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
     h.insert(
@@ -437,11 +717,8 @@ pub async fn blob_get_handler(
 pub async fn attachments_upload_bearer_handler(
     State(state): State<Arc<DaemonState>>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> Response {
-    if body.is_empty() {
-        return (StatusCode::BAD_REQUEST, "Attachment body must not be empty").into_response();
-    }
     let mime_type = match headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
@@ -454,13 +731,19 @@ pub async fn attachments_upload_bearer_handler(
     } else {
         MAX_FILE_ATTACHMENT_BYTES
     };
-    if body.len() > max_bytes {
-        return (
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "Attachment exceeds size limit",
-        )
-            .into_response();
-    }
+    let declared_length = parse_content_length_header(&headers);
+    let mut temp_upload = match stream_body_to_temp_file(
+        state.store.db().blobs_dir(),
+        body,
+        declared_length,
+        max_bytes,
+        "Attachment exceeds size limit",
+    )
+    .await
+    {
+        Ok(file) => file,
+        Err(resp) => return *resp,
+    };
 
     let name = match headers
         .get("x-filename")
@@ -480,10 +763,20 @@ pub async fn attachments_upload_bearer_handler(
     let id = Uuid::new_v4().to_string();
     let record = match state
         .store
-        .store_blob_with_id(&id, thread_id.as_deref(), "attachment", &mime_type, &body)
+        .store_blob_from_file(
+            &id,
+            thread_id.as_deref(),
+            "attachment",
+            &mime_type,
+            &temp_upload.path,
+            temp_upload.size_bytes,
+        )
         .await
     {
-        Ok(rec) => rec,
+        Ok(rec) => {
+            temp_upload.mark_committed();
+            rec
+        }
         Err(err) => return map_core_http_error(err),
     };
     let path = state
@@ -511,10 +804,12 @@ pub async fn attachments_upload_bearer_handler(
 
 pub async fn attachment_upload_with_token_handler(
     State(state): State<Arc<DaemonState>>,
-    Path(token): Path<String>,
-    body: Bytes,
+    AxumPath(token): AxumPath<String>,
+    headers: HeaderMap,
+    body: Body,
 ) -> Response {
     let now_ms = now_epoch_ms();
+    // Validate and consume the token before reading any bytes from the request body.
     let entry_opt = {
         let mut guard = state.upload_tokens.lock();
         prune_expired_tokens(&mut guard, now_ms);
@@ -523,29 +818,37 @@ pub async fn attachment_upload_with_token_handler(
     let Some(entry) = entry_opt else {
         return (StatusCode::NOT_FOUND, "Upload token missing or expired").into_response();
     };
-    if body.is_empty() {
-        return (StatusCode::BAD_REQUEST, "Attachment body must not be empty").into_response();
-    }
-    if body.len() > entry.max_bytes {
-        return (
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "Attachment exceeds declared upload limit",
-        )
-            .into_response();
-    }
+
+    let declared_length = parse_content_length_header(&headers);
+    let mut temp_upload = match stream_body_to_temp_file(
+        state.store.db().blobs_dir(),
+        body,
+        declared_length,
+        entry.max_bytes,
+        "Attachment exceeds declared upload limit",
+    )
+    .await
+    {
+        Ok(file) => file,
+        Err(resp) => return *resp,
+    };
 
     let record = match state
         .store
-        .store_blob_with_id(
+        .store_blob_from_file(
             &entry.attachment_id,
             None,
             "attachment",
             &entry.mime_type,
-            &body,
+            &temp_upload.path,
+            temp_upload.size_bytes,
         )
         .await
     {
-        Ok(rec) => rec,
+        Ok(rec) => {
+            temp_upload.mark_committed();
+            rec
+        }
         Err(err) => return map_core_http_error(err),
     };
 
@@ -562,7 +865,7 @@ pub async fn attachment_upload_with_token_handler(
 
 pub async fn asset_get_handler(
     State(state): State<Arc<DaemonState>>,
-    Path((token, filename)): Path<(String, String)>,
+    AxumPath((token, filename)): AxumPath<(String, String)>,
 ) -> Response {
     let now_ms = now_epoch_ms();
     let entry_opt = {
@@ -576,9 +879,9 @@ pub async fn asset_get_handler(
 
     match entry.target {
         AssetTarget::Blob { blob_id } => {
-            let (record, bytes) = match state.store.read_blob_bytes(&blob_id).await {
-                Ok(res) => res,
-                Err(err) => return map_core_http_error(err),
+            let (record, file, file_len) = match open_blob_file_for_stream(&state, &blob_id).await {
+                Ok(opened) => opened,
+                Err(resp) => return *resp,
             };
             let mime = match entry.mime_type {
                 Some(ref m) if !m.trim().is_empty() => m.as_str(),
@@ -589,7 +892,14 @@ pub async fn asset_get_handler(
             } else {
                 entry.file_name.as_str()
             };
-            build_asset_response(bytes, mime, entry.disposition.as_deref(), display_name)
+            let body = Body::from_stream(file_byte_stream(file, file_len));
+            build_asset_response(
+                body,
+                Some(file_len),
+                mime,
+                entry.disposition.as_deref(),
+                display_name,
+            )
         }
         AssetTarget::WorkspaceFile { cwd, path } => {
             let read_res = tokio::task::spawn_blocking(move || {
@@ -624,21 +934,34 @@ pub async fn asset_get_handler(
             } else {
                 entry.file_name.as_str()
             };
-            build_asset_response(bytes, mime, entry.disposition.as_deref(), display_name)
+            let bytes_len = u64::try_from(bytes.len()).ok();
+            build_asset_response(
+                Body::from(bytes),
+                bytes_len,
+                mime,
+                entry.disposition.as_deref(),
+                display_name,
+            )
         }
     }
 }
 
 fn build_asset_response(
-    bytes: Vec<u8>,
+    body: Body,
+    content_length: Option<u64>,
     mime: &str,
     requested_disposition: Option<&str>,
     display_name: &str,
 ) -> Response {
-    let mut resp = (StatusCode::OK, bytes).into_response();
+    let mut resp = (StatusCode::OK, body).into_response();
     let h = resp.headers_mut();
     if let Ok(ct) = HeaderValue::from_str(mime) {
         h.insert(header::CONTENT_TYPE, ct);
+    }
+    if let Some(len) = content_length
+        && let Ok(cl) = HeaderValue::from_str(&len.to_string())
+    {
+        h.insert(header::CONTENT_LENGTH, cl);
     }
     h.insert(
         header::X_CONTENT_TYPE_OPTIONS,
@@ -656,7 +979,17 @@ fn build_asset_response(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::collections::HashMap;
+
+    use axum::body::{Body, Bytes};
+    use axum::http::StatusCode;
+    use futures_util::{StreamExt, stream};
+    use tempfile::tempdir;
+
+    use super::{
+        MAX_CAPABILITY_TOKENS, PendingUploadToken, file_byte_stream, insert_capability_token,
+        prune_expired_tokens, stream_body_to_temp_file,
+    };
 
     fn upload(expires_at_ms: i64) -> PendingUploadToken {
         PendingUploadToken {
@@ -700,5 +1033,133 @@ mod tests {
         assert!(!map.contains_key("t0"));
         assert!(map.contains_key("t1"));
         assert!(map.contains_key("new"));
+    }
+
+    #[tokio::test]
+    async fn streamed_upload_writes_chunks_enforces_limit_and_cleans_temp_files() {
+        let dir = match tempdir() {
+            Ok(dir) => dir,
+            Err(err) => panic!("tempdir failed: {err}"),
+        };
+
+        // 1. Multi-chunk upload within limit succeeds and cleans up temp file on drop.
+        let chunks: Vec<Result<Bytes, std::io::Error>> = vec![
+            Ok(Bytes::from_static(b"hello ")),
+            Ok(Bytes::from_static(b"streamed ")),
+            Ok(Bytes::from_static(b"world")),
+        ];
+        let body = Body::from_stream(stream::iter(chunks));
+        let uploaded = match stream_body_to_temp_file(
+            dir.path(),
+            body,
+            Some(20),
+            32,
+            "Attachment exceeds size limit",
+        )
+        .await
+        {
+            Ok(file) => file,
+            Err(resp) => panic!("expected upload to succeed, got {}", resp.status()),
+        };
+        assert_eq!(uploaded.size_bytes, 20);
+        let temp_path = uploaded.path.clone();
+        let disk_bytes = match std::fs::read(&temp_path) {
+            Ok(bytes) => bytes,
+            Err(err) => panic!("read temp file failed: {err}"),
+        };
+        assert_eq!(disk_bytes, b"hello streamed world");
+        drop(uploaded);
+        assert!(
+            !temp_path.exists(),
+            "temp upload file must be deleted on drop"
+        );
+
+        // 2. Oversized multi-chunk stream is rejected with 413 and leaves no temp file.
+        let over_chunks: Vec<Result<Bytes, std::io::Error>> = vec![
+            Ok(Bytes::from(vec![b'a'; 6])),
+            Ok(Bytes::from(vec![b'b'; 6])),
+        ];
+        let over_body = Body::from_stream(stream::iter(over_chunks));
+        let err_resp = match stream_body_to_temp_file(
+            dir.path(),
+            over_body,
+            None,
+            10,
+            "Attachment exceeds size limit",
+        )
+        .await
+        {
+            Ok(_) => panic!("expected 413 for oversized stream"),
+            Err(resp) => resp,
+        };
+        assert_eq!(err_resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        // 3. Declared Content-Length over limit fast-rejects with 413.
+        let fast_reject = match stream_body_to_temp_file(
+            dir.path(),
+            Body::from("small"),
+            Some(999),
+            10,
+            "Attachment exceeds size limit",
+        )
+        .await
+        {
+            Ok(_) => panic!("expected 413 for oversized content-length"),
+            Err(resp) => resp,
+        };
+        assert_eq!(fast_reject.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        // 4. Empty body rejects with 400.
+        let empty_reject = match stream_body_to_temp_file(
+            dir.path(),
+            Body::empty(),
+            Some(0),
+            10,
+            "Attachment exceeds size limit",
+        )
+        .await
+        {
+            Ok(_) => panic!("expected 400 for empty body"),
+            Err(resp) => resp,
+        };
+        assert_eq!(empty_reject.status(), StatusCode::BAD_REQUEST);
+
+        // Verify no lingering `.tmp-upload-*` files remain.
+        let remaining = match std::fs::read_dir(dir.path()) {
+            Ok(entries) => entries.count(),
+            Err(err) => panic!("read_dir failed: {err}"),
+        };
+        assert_eq!(remaining, 0);
+    }
+
+    #[tokio::test]
+    async fn file_byte_stream_respects_remaining_byte_limit() {
+        let dir = match tempdir() {
+            Ok(dir) => dir,
+            Err(err) => panic!("tempdir failed: {err}"),
+        };
+        let path = dir.path().join("blob.bin");
+        let payload = vec![42u8; 150_000];
+        if let Err(err) = std::fs::write(&path, &payload) {
+            panic!("write failed: {err}");
+        }
+        let file = match tokio::fs::File::open(&path).await {
+            Ok(file) => file,
+            Err(err) => panic!("open failed: {err}"),
+        };
+        let mut byte_stream = Box::pin(file_byte_stream(file, 100_000));
+        let mut collected = Vec::new();
+        let mut chunk_count = 0usize;
+        while let Some(item) = byte_stream.next().await {
+            let chunk = match item {
+                Ok(chunk) => chunk,
+                Err(err) => panic!("stream error: {err}"),
+            };
+            chunk_count += 1;
+            collected.extend_from_slice(&chunk);
+        }
+        assert!(chunk_count >= 2, "expected multiple streamed chunks");
+        assert_eq!(collected.len(), 100_000);
+        assert!(collected.iter().all(|byte| *byte == 42));
     }
 }

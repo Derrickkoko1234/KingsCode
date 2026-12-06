@@ -127,6 +127,8 @@ pub struct DaemonState {
     pub setup_runner: Arc<SetupScriptRunner>,
     pub clone_manager: Arc<CloneJobManager>,
     pub workspace_watcher: Arc<WorkspaceWatcher>,
+    /// Deduplicates `diff::status` computations across subscribers watching the same worktree.
+    pub git_status_hub: Arc<git_rpc::GitStatusHub>,
     pub pr_status_cache: Arc<PrStatusCache>,
     pub pty_manager: Arc<PtyManager>,
     /// Usage page totals scanned from local agent transcripts.
@@ -414,6 +416,7 @@ impl DaemonHandle {
             setup_runner: Arc::new(SetupScriptRunner::new()),
             clone_manager: Arc::new(CloneJobManager::new()),
             workspace_watcher,
+            git_status_hub: Arc::new(git_rpc::GitStatusHub::new()),
             pr_status_cache: Arc::new(PrStatusCache::new()),
             pty_manager,
             usage,
@@ -508,6 +511,7 @@ impl DaemonHandle {
         self.state.sleep_inhibitor.set_active_turns(0);
         self.state.setup_runner.shutdown_all().await;
         self.state.clone_manager.shutdown_all().await;
+        self.state.git_status_hub.shutdown_all();
         self.state.workspace_watcher.shutdown_all();
         self.state.telemetry.flush_and_shutdown().await;
 

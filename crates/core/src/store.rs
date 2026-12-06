@@ -466,8 +466,9 @@ fn row_to_project(row: &SqliteRow) -> Result<Project, CoreError> {
     })
 }
 
-/// A `SELECT` of every column `row_to_thread` reads, joined to each thread's newest turn.
-/// `tail` continues the statement and refers to the thread as `t`.
+/// A `SELECT` of every column `row_to_thread` reads, joined to each thread's newest turn
+/// via its maintained `latest_turn_id` summary column. `tail` continues the statement and
+/// refers to the thread as `t`.
 macro_rules! select_threads {
     ($tail:literal) => {
         concat!(
@@ -486,15 +487,11 @@ macro_rules! select_threads {
              turn.started_at_ms AS latest_turn_started_at_ms, \
              turn.finished_at_ms AS latest_turn_finished_at_ms, \
              CASE \
-               WHEN EXISTS (SELECT 1 FROM pending_user_inputs ui WHERE ui.thread_id = t.id AND ui.status = 'pending') \
-                AND NOT EXISTS (SELECT 1 FROM pending_approvals pa WHERE pa.thread_id = t.id AND pa.status = 'pending') \
-               THEN 'user_input' \
-               WHEN EXISTS (SELECT 1 FROM pending_approvals pa WHERE pa.thread_id = t.id AND pa.status = 'pending') \
-               THEN 'permission' \
+               WHEN t.pending_approval_count > 0 THEN 'permission' \
+               WHEN t.pending_user_input_count > 0 THEN 'user_input' \
                ELSE NULL \
              END AS pending_request_kind \
-             FROM threads AS t LEFT JOIN turns AS turn ON turn.thread_id = t.id \
-             AND turn.turn_index = (SELECT MAX(turn_index) FROM turns WHERE thread_id = t.id) ",
+             FROM threads AS t LEFT JOIN turns AS turn ON turn.id = t.latest_turn_id ",
             $tail
         )
     };
@@ -1620,11 +1617,26 @@ impl CoreStore {
         };
 
         let mut tokens: Vec<String> = Vec::new();
+        let mut fts_tokens: Vec<String> = Vec::new();
+        let mut residual_ascii_tokens: Vec<String> = Vec::new();
         for raw in trimmed.split_whitespace() {
             let lower = raw.to_lowercase();
-            if !lower.is_empty() && !tokens.contains(&lower) {
-                tokens.push(lower);
+            if lower.is_empty() || tokens.contains(&lower) {
+                continue;
             }
+            // SQLite's FTS5 trigram tokenizer indexes 3-codepoint sequences using 1-to-1 Unicode
+            // case folding, so tokens with >= 3 chars and 1-to-1 lowercase mapping can be
+            // prefiltered by the FTS5 index. Shorter tokens (e.g. 2-char queries) or
+            // multi-codepoint case expansions fall back to `instr` (ASCII) + `score_search_text`.
+            let can_use_fts = raw.chars().count() >= 3
+                && !lower.contains('\0')
+                && raw.chars().all(|ch| ch.to_lowercase().count() == 1);
+            if can_use_fts {
+                fts_tokens.push(lower.clone());
+            } else if lower.is_ascii() {
+                residual_ascii_tokens.push(lower.clone());
+            }
+            tokens.push(lower);
         }
         if tokens.is_empty() {
             return Ok(ThreadSearchMessagesResult {
@@ -1661,16 +1673,37 @@ impl CoreStore {
         const SEARCH_CANDIDATE_LIMIT: i64 = 2000;
 
         if !titles_only {
-            let mut sql = String::from(
-                "SELECT te.thread_id, te.kind, \
-                        json_extract(te.payload_json, '$.text') AS text, \
-                        json_extract(te.payload_json, '$.message_id') AS message_id, \
-                        te.created_at_ms \
-                 FROM thread_events te \
-                 JOIN threads t ON t.id = te.thread_id \
-                 WHERE te.kind IN ('user_message', 'message_completed') \
-                   AND t.archived = 0",
-            );
+            let fts_match_query = if fts_tokens.is_empty() {
+                None
+            } else {
+                Some(format_fts5_phrase_query(&fts_tokens))
+            };
+            let mut sql = if fts_match_query.is_some() {
+                String::from(
+                    "SELECT te.thread_id, te.kind, \
+                            json_extract(te.payload_json, '$.text') AS text, \
+                            json_extract(te.payload_json, '$.message_id') AS message_id, \
+                            te.created_at_ms \
+                     FROM thread_events_fts \
+                     JOIN thread_message_fts_map AS m ON m.id = thread_events_fts.rowid \
+                     JOIN thread_events AS te ON te.thread_id = m.thread_id AND te.seq = m.seq \
+                     JOIN threads AS t ON t.id = te.thread_id \
+                     WHERE thread_events_fts MATCH ? \
+                       AND te.kind IN ('user_message', 'message_completed') \
+                       AND t.archived = 0",
+                )
+            } else {
+                String::from(
+                    "SELECT te.thread_id, te.kind, \
+                            json_extract(te.payload_json, '$.text') AS text, \
+                            json_extract(te.payload_json, '$.message_id') AS message_id, \
+                            te.created_at_ms \
+                     FROM thread_events AS te \
+                     JOIN threads AS t ON t.id = te.thread_id \
+                     WHERE te.kind IN ('user_message', 'message_completed') \
+                       AND t.archived = 0",
+                )
+            };
             let mut project_binds: Vec<&str> = Vec::new();
             if let Some(filter) = &project_filter
                 && filter.len() <= 500
@@ -1681,20 +1714,19 @@ impl CoreStore {
                     project_binds.push(pid.as_str());
                 }
             }
-            // Prefilter in SQL so only candidate messages are loaded and parsed. SQLite's lower()
-            // folds only ASCII, so a token with other characters (which could be upper case in
-            // the text) is left to `score_search_text`, the final Unicode-aware check.
-            let sql_tokens: Vec<&String> = tokens.iter().filter(|token| token.is_ascii()).collect();
-            for _ in &sql_tokens {
+            for _ in &residual_ascii_tokens {
                 sql.push_str(" AND instr(lower(json_extract(te.payload_json, '$.text')), ?) > 0");
             }
             sql.push_str(" ORDER BY te.created_at_ms DESC, te.seq DESC LIMIT ?");
 
             let mut q = sqlx::query(sqlx::AssertSqlSafe(sql));
+            if let Some(match_query) = &fts_match_query {
+                q = q.bind(match_query);
+            }
             for pid in project_binds {
                 q = q.bind(pid);
             }
-            for token in sql_tokens {
+            for token in &residual_ascii_tokens {
                 q = q.bind(token);
             }
             q = q.bind(SEARCH_CANDIDATE_LIMIT);
@@ -3408,29 +3440,70 @@ impl CoreStore {
         turn_id: Option<&str>,
         event: DurableEvent,
     ) -> Result<ThreadEventRecord, CoreError> {
-        let event = match self.spill_large_event_fields(thread_id, event).await {
-            Ok(ev) => ev,
+        let records = match self
+            .append_durable_events(thread_id, vec![(turn_id.map(str::to_string), event)])
+            .await
+        {
+            Ok(records) => records,
             Err(err) => return Err(err),
         };
-        let now_ms = now_epoch_ms();
-        let kind = durable_event_kind(&event);
-        let payload_json = match serde_json::to_string(&event) {
-            Ok(json) => json,
-            Err(err) => {
-                return Err(CoreError::Serialization(format!(
-                    "serialize durable event: {err}"
-                )));
+        match records.into_iter().next() {
+            Some(record) => Ok(record),
+            None => Err(CoreError::Database(
+                "append_durable_events returned empty batch for single event".to_string(),
+            )),
+        }
+    }
+
+    /// Transactionally appends a batch of durable events for `thread_id` in order within a single
+    /// SQLite transaction, advancing `threads.last_seq` once and broadcasting committed records
+    /// ONLY AFTER the transaction commits.
+    pub async fn append_durable_events(
+        &self,
+        thread_id: &str,
+        events: Vec<(Option<String>, DurableEvent)>,
+    ) -> Result<Vec<ThreadEventRecord>, CoreError> {
+        if events.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut prepared = Vec::with_capacity(events.len());
+        for (turn_id, event) in events {
+            let event = match self.spill_large_event_fields(thread_id, event).await {
+                Ok(ev) => ev,
+                Err(err) => return Err(err),
+            };
+            let kind = durable_event_kind(&event);
+            let payload_json = match serde_json::to_string(&event) {
+                Ok(json) => json,
+                Err(err) => {
+                    return Err(CoreError::Serialization(format!(
+                        "serialize durable event: {err}"
+                    )));
+                }
+            };
+            prepared.push((turn_id, event, kind, payload_json));
+        }
+
+        let batch_len = match i64::try_from(prepared.len()) {
+            Ok(len) => len,
+            Err(_) => {
+                return Err(CoreError::InvalidInput(
+                    "durable event batch exceeds i64::MAX".to_string(),
+                ));
             }
         };
+        let now_ms = now_epoch_ms();
 
         let mut tx = match self.db.writer().begin().await {
             Ok(tx) => tx,
-            Err(err) => return Err(db_err("begin append_durable_event tx", err)),
+            Err(err) => return Err(db_err("begin append_durable_events tx", err)),
         };
 
         let seq_row = match sqlx::query(
-            "UPDATE threads SET last_seq = last_seq + 1, updated_at_ms = ? WHERE id = ? RETURNING last_seq",
+            "UPDATE threads SET last_seq = last_seq + ?, updated_at_ms = ? WHERE id = ? RETURNING last_seq",
         )
+        .bind(batch_len)
         .bind(now_ms)
         .bind(thread_id)
         .fetch_optional(&mut *tx)
@@ -3441,86 +3514,107 @@ impl CoreStore {
             Err(err) => return Err(db_err("increment thread last_seq", err)),
         };
 
-        let seq = match row_i64(&seq_row, "last_seq") {
+        let end_seq = match row_i64(&seq_row, "last_seq") {
             Ok(seq) => seq,
             Err(err) => return Err(err),
         };
+        let first_seq = end_seq - batch_len + 1;
 
-        if let Err(err) = sqlx::query(
-            "INSERT INTO thread_events (thread_id, seq, turn_id, kind, payload_json, created_at_ms) \
-             VALUES (?, ?, ?, ?, ?, ?)",
-        )
-        .bind(thread_id)
-        .bind(seq)
-        .bind(turn_id)
-        .bind(kind)
-        .bind(&payload_json)
-        .bind(now_ms)
-        .execute(&mut *tx)
-        .await
-        {
-            return Err(db_err("insert thread_event", err));
-        }
+        let mut records = Vec::with_capacity(prepared.len());
+        let mut became_limited = false;
 
-        if let DurableEvent::ContextUsage {
-            turn_id: ref usage_turn_id,
-            used,
-            size,
-            cost_usd,
-            ..
-        } = event
-        {
-            let used_i64 = i64::try_from(used).ok();
-            let window_i64 = if size > 0 {
-                i64::try_from(size).ok()
-            } else {
-                None
+        for (index, (turn_id, event, kind, payload_json)) in prepared.into_iter().enumerate() {
+            let offset = match i64::try_from(index) {
+                Ok(offset) => offset,
+                Err(_) => {
+                    return Err(CoreError::InvalidInput(
+                        "durable event index exceeds i64::MAX".to_string(),
+                    ));
+                }
             };
+            let seq = first_seq + offset;
+
             if let Err(err) = sqlx::query(
-                "UPDATE turns SET \
-                 context_used_tokens = COALESCE(?, context_used_tokens), \
-                 context_window_tokens = COALESCE(?, context_window_tokens), \
-                 cost_usd = COALESCE(?, cost_usd) \
-                 WHERE id = ?",
+                "INSERT INTO thread_events (thread_id, seq, turn_id, kind, payload_json, created_at_ms) \
+                 VALUES (?, ?, ?, ?, ?, ?)",
             )
-            .bind(used_i64)
-            .bind(window_i64)
-            .bind(cost_usd)
-            .bind(usage_turn_id)
+            .bind(thread_id)
+            .bind(seq)
+            .bind(turn_id.as_deref())
+            .bind(kind)
+            .bind(&payload_json)
+            .bind(now_ms)
             .execute(&mut *tx)
             .await
             {
-                return Err(db_err("update turn context usage", err));
+                return Err(db_err("insert thread_event", err));
             }
-        }
 
-        let became_limited =
+            if let DurableEvent::ContextUsage {
+                turn_id: ref usage_turn_id,
+                used,
+                size,
+                cost_usd,
+                ..
+            } = event
+            {
+                let used_i64 = i64::try_from(used).ok();
+                let window_i64 = if size > 0 {
+                    i64::try_from(size).ok()
+                } else {
+                    None
+                };
+                if let Err(err) = sqlx::query(
+                    "UPDATE turns SET \
+                     context_used_tokens = COALESCE(?, context_used_tokens), \
+                     context_window_tokens = COALESCE(?, context_window_tokens), \
+                     cost_usd = COALESCE(?, cost_usd) \
+                     WHERE id = ?",
+                )
+                .bind(used_i64)
+                .bind(window_i64)
+                .bind(cost_usd)
+                .bind(usage_turn_id)
+                .execute(&mut *tx)
+                .await
+                {
+                    return Err(db_err("update turn context usage", err));
+                }
+            }
+
             match crate::usage_limit::project_turn_end(&mut tx, thread_id, &event).await {
-                Ok(limited) => limited,
+                Ok(limited) => {
+                    if limited {
+                        became_limited = true;
+                    }
+                }
                 Err(err) => return Err(err),
-            };
+            }
+
+            records.push(ThreadEventRecord {
+                thread_id: thread_id.to_string(),
+                seq,
+                turn_id,
+                event,
+                created_at_ms: now_ms,
+            });
+        }
 
         if let Err(err) = tx.commit().await {
-            return Err(db_err("commit append_durable_event tx", err));
+            return Err(db_err("commit append_durable_events tx", err));
         }
 
-        let record = ThreadEventRecord {
-            thread_id: thread_id.to_string(),
-            seq,
-            turn_id: turn_id.map(str::to_string),
-            event: event.clone(),
-            created_at_ms: now_ms,
-        };
-
-        self.bus.publish_committed_thread_event(record.clone());
-        if let DurableEvent::ThreadStatusChanged { .. } = event {
-            self.bus.publish_global(event);
+        for record in &records {
+            self.bus.publish_committed_thread_event(record.clone());
+            if let DurableEvent::ThreadStatusChanged { .. } = record.event {
+                self.bus.publish_global(record.event.clone());
+            }
         }
         if became_limited {
             self.after_usage_limit_recorded(thread_id).await;
         }
 
-        Ok(record)
+        Ok(records)
     }
 
     /// Publishes an unsequenced ephemeral streaming delta to live subscribers.
@@ -3748,10 +3842,13 @@ impl CoreStore {
             "SELECT thread_id, seq, turn_id, payload_json, created_at_ms \
              FROM thread_events \
              WHERE thread_id = ? \
+               AND call_id = ? \
+               AND call_id IS NOT NULL \
                AND kind IN ('tool_call_started', 'tool_call_updated', 'tool_call_finished') \
              ORDER BY seq ASC",
         )
         .bind(thread_id)
+        .bind(call_id)
         .fetch_all(self.db.reader())
         .await
         {
@@ -4973,6 +5070,9 @@ impl CoreStore {
             Err(err) => return Err(db_err("expire_pending_user_inputs", err)),
         };
 
+        type PendingDurableEventBatch = Vec<(Option<String>, DurableEvent)>;
+        let mut events_by_thread: Vec<(String, PendingDurableEventBatch)> = Vec::new();
+        let mut thread_index_by_id: HashMap<String, usize> = HashMap::new();
         for row in &pending_rows {
             let request_id = match row_str(row, "id") {
                 Ok(v) => v,
@@ -4986,20 +5086,26 @@ impl CoreStore {
                 Ok(v) => v,
                 Err(err) => return Err(err),
             };
-            if let Err(err) = self
-                .append_durable_event(
-                    &thread_id,
-                    turn_id.as_deref(),
-                    DurableEvent::UserInputResolved {
-                        thread_id: thread_id.clone(),
-                        turn_id: turn_id.clone(),
-                        request_id,
-                        status: UserInputStatus::Expired,
-                        content: None,
-                    },
-                )
-                .await
-            {
+            let event = DurableEvent::UserInputResolved {
+                thread_id: thread_id.clone(),
+                turn_id: turn_id.clone(),
+                request_id,
+                status: UserInputStatus::Expired,
+                content: None,
+            };
+            if let Some(&idx) = thread_index_by_id.get(&thread_id) {
+                if let Some((_, list)) = events_by_thread.get_mut(idx) {
+                    list.push((turn_id, event));
+                }
+            } else {
+                let idx = events_by_thread.len();
+                thread_index_by_id.insert(thread_id.clone(), idx);
+                events_by_thread.push((thread_id, vec![(turn_id, event)]));
+            }
+        }
+
+        for (thread_id, batch) in events_by_thread {
+            if let Err(err) = self.append_durable_events(&thread_id, batch).await {
                 return Err(err);
             }
         }
@@ -5101,6 +5207,27 @@ fn is_auto_accept_edits_allowed(subject: &PermissionSubject) -> bool {
     }
 }
 
+/// Formats search tokens as an FTS5 `MATCH` expression where each token is safely
+/// double-quoted as a literal phrase (doubling any embedded `"`) and combined with `AND`.
+fn format_fts5_phrase_query(tokens: &[String]) -> String {
+    let mut query = String::new();
+    for (idx, token) in tokens.iter().enumerate() {
+        if idx > 0 {
+            query.push_str(" AND ");
+        }
+        query.push('"');
+        for ch in token.chars() {
+            if ch == '"' {
+                query.push_str("\"\"");
+            } else {
+                query.push(ch);
+            }
+        }
+        query.push('"');
+    }
+    query
+}
+
 #[cfg(test)]
 mod timeout_tests {
     use super::*;
@@ -5119,5 +5246,19 @@ mod timeout_tests {
             panic!("tempdir");
         };
         assert_eq!(detect_default_branch(dir.path()).await, "main");
+    }
+
+    #[test]
+    fn format_fts5_phrase_query_escapes_quotes_and_operators() {
+        let tokens = vec![
+            "needle".to_string(),
+            "a\"b".to_string(),
+            "NOT".to_string(),
+            "foo*bar".to_string(),
+        ];
+        assert_eq!(
+            format_fts5_phrase_query(&tokens),
+            "\"needle\" AND \"a\"\"b\" AND \"NOT\" AND \"foo*bar\""
+        );
     }
 }

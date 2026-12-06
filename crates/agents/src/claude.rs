@@ -1911,6 +1911,21 @@ impl ClaudeActor {
                 None
             }
             SessionCommand::Shutdown { reply } => Some(reply),
+            SessionCommand::ReportIdleState { reply } => {
+                let _ = reply.send(crate::acp::SessionIdleState {
+                    busy: self.active_turn.is_some()
+                        || self.pending_retry.is_some()
+                        || self.interrupt_stage.is_some()
+                        || self.wake_pending
+                        || !self.pending_approvals.is_empty()
+                        || !self.pending_user_inputs.is_empty()
+                        || !self.background_tasks.is_empty()
+                        || !self.background_task_calls.is_empty(),
+                    has_process: self.process.is_some(),
+                    can_resume: true,
+                });
+                None
+            }
         }
     }
 

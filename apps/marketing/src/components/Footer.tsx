@@ -8,11 +8,7 @@
 import { motion, useScroll, useTransform } from "framer-motion";
 import { useRef } from "react";
 import { ArrowDownToLine, ArrowUpRight } from "lucide-react";
-import {
-  ACP_SPEC_URL,
-  GITHUB_REPO_URL,
-  RELEASES_ALL_URL,
-} from "@/lib/kingscode-data";
+import { ACP_SPEC_URL, GITHUB_REPO_URL, RELEASES_ALL_URL } from "@/lib/kingscode-data";
 import { GitHubMark, MaskedWords, Reveal } from "./MotionPrimitives";
 import { KingsCodeCrown } from "./KingsCodeMark";
 import { useReleases } from "./ReleaseProvider";

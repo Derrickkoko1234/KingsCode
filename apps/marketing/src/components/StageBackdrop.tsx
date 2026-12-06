@@ -5,7 +5,6 @@
  * (no animated SVG feGaussianBlur filters or mix-blend repaint traps).
  */
 
-
 interface BackdropProps {
   readonly variant: "alpine-dusk" | "mineral-warm" | "slate-mist";
   /** Adds a subtle upper atmospheric veil for crisp white hero text contrast. */
@@ -89,11 +88,7 @@ function AlpineStaticRidges() {
   );
 }
 
-export function StageBackdrop({
-  variant,
-  heroScrim = false,
-  stars = false,
-}: BackdropProps) {
+export function StageBackdrop({ variant, heroScrim = false, stars = false }: BackdropProps) {
   if (variant === "alpine-dusk") {
     return (
       <div

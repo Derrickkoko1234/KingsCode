@@ -9,6 +9,7 @@ pub mod fork;
 pub mod organize;
 pub mod queue;
 pub mod reconcile;
+pub mod retention;
 pub mod rules;
 pub mod store;
 pub mod thread_links;
@@ -24,6 +25,9 @@ pub use bus::{EventBus, GlobalBroadcastItem, ThreadBroadcastItem};
 pub use db::CoreDb;
 pub use fork::{ForkThreadRequest, ForkedThread};
 pub use reconcile::{ReconcileReport, reconcile_on_startup};
+pub use retention::{
+    DEFAULT_HISTORY_KEEP_LATEST_PER_PARENT, DEFAULT_HISTORY_RETENTION_MS, HistoryPruneReport,
+};
 pub use store::{
     ApprovalResolution, CoreStore, ThreadSubscription, TrackedProcess, UserInputResolution,
 };

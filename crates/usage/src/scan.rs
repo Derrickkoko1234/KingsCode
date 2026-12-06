@@ -14,12 +14,13 @@ use tracing::warn;
 use crate::antigravity;
 use crate::claude;
 use crate::codex::{self, CodexScanState, contains};
-use crate::opencode;
-use crate::records::UsageRecord;
+use crate::opencode::{self, OpenCodeDbCursor};
+use crate::records::{RollupBuilder, UsageRecord, UsageRollup, rollup_malformed_timestamps};
 use crate::subq;
 
-/// Bump when parsing changes, so cached records from older parsers are read again.
-const SCAN_CACHE_VERSION: u32 = 1;
+/// Bump when parsing or cache representation changes, so older caches are migrated or rebuilt.
+const SCAN_CACHE_VERSION: u32 = 2;
+const LEGACY_SCAN_CACHE_VERSION: u32 = 1;
 pub(crate) const SCAN_CACHE_FILE_NAME: &str = "usage-scan-cache.json";
 
 pub(crate) struct TranscriptFile {
@@ -152,17 +153,68 @@ pub(crate) fn directory_volume_id(path: &Path) -> String {
     }
 }
 
-/// Parsed usage of one transcript, as of the size and modification time it was read at.
+/// Pre-aggregated usage rollups of one transcript (or `opencode.db`), as of the size and
+/// modification time it was read at.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct CachedFile {
     pub(crate) provider: UsageProviderKind,
     pub(crate) size: u64,
     #[serde(rename = "mtimeMs")]
     pub(crate) mtime_ms: f64,
-    pub(crate) records: Vec<UsageRecord>,
-    /// Timestamps of records that could not be read.
     #[serde(default)]
-    pub(crate) malformed: Vec<i64>,
+    pub(crate) rollups: Vec<UsageRollup>,
+    /// Counts of malformed records grouped by 15-minute UTC slot `(quarter_hour_slot, count)`.
+    #[serde(
+        default,
+        rename = "malformedSlots",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub(crate) malformed_slots: Vec<(i64, u64)>,
+    /// Incremental SQLite keyset cursor when this entry represents `opencode.db`.
+    #[serde(
+        default,
+        rename = "opencodeCursor",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(crate) opencode_cursor: Option<OpenCodeDbCursor>,
+    /// True when the previous incremental scan observed unfinalized (`pending`) rows in
+    /// `opencode.db`, so unchanged `(size, mtime_ms)` must re-query SQLite instead of hitting cache.
+    #[serde(
+        default,
+        rename = "opencodeHasPending",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub(crate) opencode_has_pending: bool,
+}
+
+impl CachedFile {
+    /// Builds a compact rollup cache entry from raw parsed records and malformed timestamps.
+    pub(crate) fn from_raw_records(
+        provider: UsageProviderKind,
+        size: u64,
+        mtime_ms: f64,
+        records: Vec<UsageRecord>,
+        malformed: Vec<i64>,
+    ) -> Self {
+        let mut builder = RollupBuilder::default();
+        for record in records {
+            builder.add_record(record);
+        }
+        Self {
+            provider,
+            size,
+            mtime_ms,
+            rollups: builder.finish(),
+            malformed_slots: rollup_malformed_timestamps(&malformed),
+            opencode_cursor: None,
+            opencode_has_pending: false,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct ScanCacheHeader {
+    version: u32,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -171,20 +223,79 @@ struct ScanCacheDocument {
     files: HashMap<PathBuf, CachedFile>,
 }
 
-/// Reads the saved cache; a missing, unreadable, or older-version file starts empty.
-pub(crate) fn load_scan_cache(data_dir: &Path) -> HashMap<PathBuf, CachedFile> {
+/// Legacy v1 cache entry kept for seamless in-place migration to v2 rollups on load.
+#[derive(Deserialize)]
+struct CachedFileV1 {
+    provider: UsageProviderKind,
+    size: u64,
+    #[serde(rename = "mtimeMs")]
+    mtime_ms: f64,
+    records: Vec<UsageRecord>,
+    #[serde(default)]
+    malformed: Vec<i64>,
+}
+
+#[derive(Deserialize)]
+struct ScanCacheDocumentV1 {
+    files: HashMap<PathBuf, CachedFileV1>,
+}
+
+/// Reads the saved cache, migrating v1 raw-record caches into compact v2 rollups on load.
+/// Returns `(files, migrated)`. Missing, unreadable, or unknown-version files safely start empty.
+pub(crate) fn load_scan_cache(data_dir: &Path) -> (HashMap<PathBuf, CachedFile>, bool) {
     let path = data_dir.join(SCAN_CACHE_FILE_NAME);
     let bytes = match fs::read(&path) {
         Ok(bytes) => bytes,
-        Err(_) => return HashMap::new(),
+        Err(_) => return (HashMap::new(), false),
     };
-    match serde_json::from_slice::<ScanCacheDocument>(&bytes) {
-        Ok(document) if document.version == SCAN_CACHE_VERSION => document.files,
-        Ok(_) => HashMap::new(),
+    let version = match serde_json::from_slice::<ScanCacheHeader>(&bytes) {
+        Ok(header) => header.version,
         Err(error) => {
             warn!(%error, "ignoring unreadable usage scan cache");
-            HashMap::new()
+            return (HashMap::new(), false);
         }
+    };
+    if version == SCAN_CACHE_VERSION {
+        match serde_json::from_slice::<ScanCacheDocument>(&bytes) {
+            Ok(document) => (document.files, false),
+            Err(error) => {
+                warn!(%error, "ignoring unreadable v2 usage scan cache");
+                (HashMap::new(), false)
+            }
+        }
+    } else if version == LEGACY_SCAN_CACHE_VERSION {
+        match serde_json::from_slice::<ScanCacheDocumentV1>(&bytes) {
+            Ok(document) => {
+                let mut migrated = HashMap::with_capacity(document.files.len());
+                for (file_path, entry) in document.files {
+                    // Skip legacy v1 opencode.db entry so the first v2 scan seeds the SQLite
+                    // incremental cursor cleanly from the database.
+                    let is_opencode_db = entry.provider == UsageProviderKind::OpenCode
+                        && file_path.file_name().and_then(|name| name.to_str())
+                            == Some("opencode.db");
+                    if is_opencode_db {
+                        continue;
+                    }
+                    migrated.insert(
+                        file_path,
+                        CachedFile::from_raw_records(
+                            entry.provider,
+                            entry.size,
+                            entry.mtime_ms,
+                            entry.records,
+                            entry.malformed,
+                        ),
+                    );
+                }
+                (migrated, true)
+            }
+            Err(error) => {
+                warn!(%error, "ignoring unreadable legacy v1 usage scan cache");
+                (HashMap::new(), false)
+            }
+        }
+    } else {
+        (HashMap::new(), false)
     }
 }
 

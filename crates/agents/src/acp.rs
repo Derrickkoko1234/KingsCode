@@ -40,7 +40,7 @@ use crate::probe::{
 use crate::process::assign_kill_on_close_job;
 #[cfg(unix)]
 use crate::process::spawn_group_watchdog;
-use crate::process::{capture_leader_start_time, escalate_and_reap, truncate_to_tail};
+use crate::process::{capture_leader_start_time_async, escalate_and_reap, truncate_to_tail};
 use crate::tool_images::{
     collect_acp_update_images, output_with_notes, store_tool_images, strip_image_data,
 };
@@ -48,6 +48,10 @@ use crate::usage_limit::{acp_error_usage_limit, codex_reset_fallback_ms};
 use crate::{TurnCheckpointHook, record_post_checkpoint};
 
 const MAX_NDJSON_LINE_BYTES: usize = 16 * 1024 * 1024;
+/// A stdout read buffer that grew past this (for a rare multi-MB NDJSON line) is given back
+/// to the allocator once that line has been framed, instead of staying that large for the
+/// rest of the session.
+const NDJSON_READ_BUFFER_RETAIN_BYTES: usize = 1024 * 1024;
 const STDERR_TAIL_MAX_BYTES: usize = 8 * 1024;
 const MAX_INLINE_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 const MAX_INLINE_IMAGE_BYTES_U64: u64 = 10 * 1024 * 1024;
@@ -99,6 +103,26 @@ pub enum SessionCommand {
     Shutdown {
         reply: oneshot::Sender<()>,
     },
+    /// Asks the actor whether it could be stopped now without losing anything (see
+    /// [`SessionIdleState`]); the manager stops idle sessions to free their memory.
+    ReportIdleState {
+        reply: oneshot::Sender<SessionIdleState>,
+    },
+}
+
+/// What a Session Actor reports for idle eviction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionIdleState {
+    /// A turn, prompt, retry, approval, question or background task is in flight, so the
+    /// session must not be stopped.
+    pub busy: bool,
+    /// The agent process is running. False once it exited (or before the first prompt);
+    /// providers that run in-process always report true.
+    pub has_process: bool,
+    /// Whether the session can be resumed if its actor is stopped. Live sessions that cannot
+    /// resume (`false` while `has_process == true`) must not be idle-evicted or their
+    /// in-memory conversation state would be lost.
+    pub can_resume: bool,
 }
 
 /// Why an agent refused a secret card's answer.
@@ -290,23 +314,56 @@ struct PendingUserInputEntry {
 /// latest is persisted: when the interval passes, the call finishes, or the turn moves on.
 const TOOL_UPDATE_PERSIST_INTERVAL: Duration = Duration::from_millis(750);
 
-/// In-progress tool updates of a turn held back by `TOOL_UPDATE_PERSIST_INTERVAL`.
-#[derive(Default)]
-struct HeldToolUpdates {
-    last_persisted_at: HashMap<String, Instant>,
-    /// Latest held `ToolCallUpdated` per call id, with when it becomes due.
-    held: HashMap<String, (DurableEvent, Instant)>,
+/// An update that can be held by [`HeldToolUpdates`]: a newer one replaces the held one, keeping
+/// what of the held one must survive (see [`keep_held_title`]).
+trait HeldToolUpdate {
+    fn replace_held(held: Self, next: Self) -> Self;
 }
 
-impl HeldToolUpdates {
+impl HeldToolUpdate for DurableEvent {
+    fn replace_held(held: Self, next: Self) -> Self {
+        keep_held_title(held, next)
+    }
+}
+
+/// An in-progress ACP `tool_call_update`, kept as the agent sent it. Images, the raw output
+/// and the output text are only extracted (and the output pretty-printed) when it is
+/// persisted, so updates replaced while held cost no serialization or copying.
+struct PendingToolUpdate {
+    call_id: String,
+    status: String,
+    title: Option<String>,
+    update: Value,
+}
+
+impl HeldToolUpdate for PendingToolUpdate {
+    fn replace_held(held: Self, mut next: Self) -> Self {
+        if next.title.is_none() {
+            next.title = held.title;
+        }
+        next
+    }
+}
+
+/// In-progress tool updates of a turn held back by `TOOL_UPDATE_PERSIST_INTERVAL`.
+struct HeldToolUpdates<T = DurableEvent> {
+    last_persisted_at: HashMap<String, Instant>,
+    /// Latest held update per call id, with when it becomes due.
+    held: HashMap<String, (T, Instant)>,
+}
+
+impl<T> Default for HeldToolUpdates<T> {
+    fn default() -> Self {
+        Self {
+            last_persisted_at: HashMap::new(),
+            held: HashMap::new(),
+        }
+    }
+}
+
+impl<T: HeldToolUpdate> HeldToolUpdates<T> {
     /// Returns the update to persist now, or `None` when it was held.
-    fn offer(
-        &mut self,
-        call_id: &str,
-        event: DurableEvent,
-        now: Instant,
-        persist_now: bool,
-    ) -> Option<DurableEvent> {
+    fn offer(&mut self, call_id: &str, event: T, now: Instant, persist_now: bool) -> Option<T> {
         let due_at = self
             .last_persisted_at
             .get(call_id)
@@ -314,7 +371,7 @@ impl HeldToolUpdates {
         match due_at {
             Some(due_at) if now < due_at && !persist_now => {
                 let event = match self.held.remove(call_id) {
-                    Some((held, _)) => keep_held_title(held, event),
+                    Some((held, _)) => T::replace_held(held, event),
                     None => event,
                 };
                 self.held.insert(call_id.to_string(), (event, due_at));
@@ -322,7 +379,7 @@ impl HeldToolUpdates {
             }
             _ => {
                 let event = match self.held.remove(call_id) {
-                    Some((held, _)) => keep_held_title(held, event),
+                    Some((held, _)) => T::replace_held(held, event),
                     None => event,
                 };
                 self.last_persisted_at.insert(call_id.to_string(), now);
@@ -332,7 +389,7 @@ impl HeldToolUpdates {
     }
 
     /// Ends throttling for a finished call, returning its held update to persist first.
-    fn take_for_finish(&mut self, call_id: &str) -> Option<DurableEvent> {
+    fn take_for_finish(&mut self, call_id: &str) -> Option<T> {
         self.last_persisted_at.remove(call_id);
         self.held.remove(call_id).map(|(event, _)| event)
     }
@@ -342,7 +399,7 @@ impl HeldToolUpdates {
     }
 
     /// Removes the held updates due by `now` (all of them when `now` is `None`).
-    fn take_due(&mut self, now: Option<Instant>) -> Vec<DurableEvent> {
+    fn take_due(&mut self, now: Option<Instant>) -> Vec<T> {
         let due_ids: Vec<String> = self
             .held
             .iter()
@@ -429,7 +486,7 @@ struct ActiveTurnState {
     thinking_offset: u64,
     content_index: u32,
     tool_calls: HashMap<String, String>,
-    held_tool_updates: HeldToolUpdates,
+    held_tool_updates: HeldToolUpdates<PendingToolUpdate>,
     last_context_used: Option<i64>,
     last_context_size: Option<i64>,
     last_cost_usd: Option<f64>,
@@ -558,14 +615,14 @@ pub(crate) fn eager_auth_method(env: &BTreeMap<String, String>) -> Option<String
 
 /// Creates the folder `CODEX_HOME` names when it is missing. Codex refuses to start with a
 /// missing `CODEX_HOME`, and each ChatGPT account added in KingsCode starts with an empty one.
-pub(crate) fn ensure_codex_home(env: &BTreeMap<String, String>) {
+pub(crate) async fn ensure_codex_home(env: &BTreeMap<String, String>) {
     let Some(home) = env.get("CODEX_HOME").map(|home| home.trim()) else {
         return;
     };
     if home.is_empty() || !Path::new(home).is_absolute() {
         return;
     }
-    if let Err(err) = std::fs::create_dir_all(home) {
+    if let Err(err) = tokio::fs::create_dir_all(home).await {
         warn!(error = %err, "failed to create CODEX_HOME");
     }
 }
@@ -623,6 +680,11 @@ pub(crate) fn extract_chunk_text(update: &Value) -> Option<String> {
     None
 }
 
+/// Whether an ACP tool call status ends the call.
+fn is_finished_tool_status(status: &str) -> bool {
+    status == "completed" || status == "failed" || status == "cancelled"
+}
+
 /// Text of a tool call update: its text content, else `raw_output` pretty-printed.
 fn extract_tool_output_text(update: &Value, raw_output: Option<&Value>) -> Option<String> {
     let mut collected = String::new();
@@ -678,7 +740,7 @@ pub(crate) async fn spawn_acp_process(
     thread_id: Option<&str>,
     store: &CoreStore,
 ) -> Result<RunningProcess, String> {
-    ensure_codex_home(env);
+    ensure_codex_home(env).await;
     let mut cmd = resolved_tokio_command(command, env);
     cmd.args(args)
         .current_dir(cwd)
@@ -707,7 +769,7 @@ pub(crate) async fn spawn_acp_process(
         None => 0,
     };
     let pgid = i64::from(leader_pid);
-    let leader_start_time = capture_leader_start_time(leader_pid);
+    let leader_start_time = capture_leader_start_time_async(leader_pid).await;
     let process_row_id = match store
         .register_process(
             thread_id,
@@ -753,6 +815,7 @@ pub(crate) async fn spawn_acp_process(
             while let Some(item) = reader.next().await {
                 match item {
                     Ok(line) => {
+                        release_oversized_read_buffer(reader.read_buffer_mut(), line.len());
                         if stdout_tx.send(Ok(line)).await.is_err() {
                             break;
                         }
@@ -802,6 +865,23 @@ pub(crate) async fn spawn_acp_process(
         #[cfg(windows)]
         _job: job,
     })
+}
+
+/// Gives a read buffer's memory back after a line of `line_len` bytes was framed from it, when
+/// that line or the buffer is past [`NDJSON_READ_BUFFER_RETAIN_BYTES`]. Any bytes of the next
+/// line already read are kept. (After a big line the buffer's own `capacity()` may look small
+/// while it still shares the big allocation, hence the line length check.)
+pub(crate) fn release_oversized_read_buffer(
+    buffer: &mut tokio_util::bytes::BytesMut,
+    line_len: usize,
+) {
+    if line_len < NDJSON_READ_BUFFER_RETAIN_BYTES
+        && buffer.capacity() <= NDJSON_READ_BUFFER_RETAIN_BYTES
+    {
+        return;
+    }
+    let pending = std::mem::take(buffer);
+    buffer.extend_from_slice(&pending);
 }
 
 /// How a turn ended, reported so the thread's message queue can drain or pause.
@@ -938,7 +1018,8 @@ impl AcpActor {
 
     /// Persists held in-progress tool updates that are due by `now`, or all when `now` is `None`.
     async fn persist_held_tool_updates(&self, turn: &mut ActiveTurnState, now: Option<Instant>) {
-        for event in turn.held_tool_updates.take_due(now) {
+        for pending in turn.held_tool_updates.take_due(now) {
+            let event = self.tool_update_event(&turn.turn_id, pending).await;
             self.append_event(Some(&turn.turn_id), event).await;
         }
     }
@@ -1856,7 +1937,7 @@ impl AcpActor {
         }
 
         if has_method {
-            self.handle_agent_notification(&value).await;
+            self.handle_agent_notification(value).await;
             return;
         }
 
@@ -2125,7 +2206,7 @@ impl AcpActor {
             .await;
     }
 
-    async fn handle_agent_notification(&mut self, msg: &Value) {
+    async fn handle_agent_notification(&mut self, mut msg: Value) {
         if msg.get("method").and_then(Value::as_str) == Some("_session/retrying") {
             if let Some(params) = msg.get("params") {
                 let matches_session = match (
@@ -2243,6 +2324,17 @@ impl AcpActor {
             debug!(kind = %kind, "ignoring session/update outside active turn");
             return;
         };
+
+        if kind == "tool_call_update" {
+            // Owned, so a held update is kept without copying it.
+            let update = match msg.pointer_mut("/params/update") {
+                Some(update) => update.take(),
+                None => Value::Null,
+            };
+            self.handle_tool_call_update(&mut turn, update).await;
+            self.active_turn = Some(turn);
+            return;
+        }
 
         match kind {
             "agent_message_chunk" => {
@@ -2394,95 +2486,6 @@ impl AcpActor {
                     .await;
                 }
             }
-            "tool_call_update" => {
-                self.flush_pending_inline_warning_as_text(&mut turn).await;
-                self.resolve_active_retry(&mut turn, ProviderRetryStatus::Completed)
-                    .await;
-                turn.has_progress = true;
-                let call_id = match update.get("toolCallId").and_then(Value::as_str) {
-                    Some(id) => id.to_string(),
-                    None => Uuid::new_v4().to_string(),
-                };
-                let status = match update.get("status").and_then(Value::as_str) {
-                    Some(s) => s.to_string(),
-                    None => "in_progress".to_string(),
-                };
-                let title = update
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
-                // Images go to blobs and out of the raw output; a result that is only an image
-                // has no text worth pretty-printing from its raw output.
-                let found = collect_acp_update_images(update);
-                let has_images = !found.is_empty();
-                let stored = store_tool_images(&self.store, &self.config.thread_id, found).await;
-                let mut raw_output = update.get("rawOutput").cloned();
-                if let Some(raw_output) = raw_output.as_mut() {
-                    strip_image_data(raw_output);
-                }
-                let output = output_with_notes(
-                    extract_tool_output_text(
-                        update,
-                        if has_images {
-                            None
-                        } else {
-                            raw_output.as_ref()
-                        },
-                    ),
-                    &stored.notes,
-                );
-                let images = stored.refs;
-
-                let durable =
-                    if status == "completed" || status == "failed" || status == "cancelled" {
-                        DurableEvent::ToolCallFinished {
-                            thread_id: self.config.thread_id.clone(),
-                            turn_id: turn.turn_id.clone(),
-                            call_id,
-                            status,
-                            output,
-                            raw_output,
-                            images,
-                        }
-                    } else {
-                        DurableEvent::ToolCallUpdated {
-                            thread_id: self.config.thread_id.clone(),
-                            turn_id: turn.turn_id.clone(),
-                            call_id,
-                            status,
-                            title,
-                            output,
-                            raw_output,
-                            images,
-                        }
-                    };
-                let now = Instant::now();
-                match &durable {
-                    DurableEvent::ToolCallFinished { call_id, .. } => {
-                        // The held update goes first: a final event without output keeps the
-                        // output the client last saw.
-                        if let Some(held) = turn.held_tool_updates.take_for_finish(call_id) {
-                            self.append_event(Some(&turn.turn_id), held).await;
-                        }
-                        self.append_event(Some(&turn.turn_id), durable).await;
-                    }
-                    DurableEvent::ToolCallUpdated {
-                        call_id, images, ..
-                    } => {
-                        // Image refs are only in the update that carried them, so it is never
-                        // replaced by a later held one.
-                        let persist_now = !images.is_empty();
-                        let call_id = call_id.clone();
-                        if let Some(event) =
-                            turn.held_tool_updates
-                                .offer(&call_id, durable, now, persist_now)
-                        {
-                            self.append_event(Some(&turn.turn_id), event).await;
-                        }
-                    }
-                    _ => self.append_event(Some(&turn.turn_id), durable).await,
-                }
-            }
             "plan" => {
                 self.flush_pending_inline_warning_as_text(&mut turn).await;
                 self.resolve_active_retry(&mut turn, ProviderRetryStatus::Completed)
@@ -2562,6 +2565,110 @@ impl AcpActor {
         }
 
         self.active_turn = Some(turn);
+    }
+
+    /// Records an ACP `tool_call_update`. In-progress updates are throttled by
+    /// [`HeldToolUpdates`] before anything is extracted from them, so an update replaced while
+    /// held is never serialized or copied; persisted ones carry the same content as before.
+    async fn handle_tool_call_update(&mut self, turn: &mut ActiveTurnState, update: Value) {
+        self.flush_pending_inline_warning_as_text(turn).await;
+        self.resolve_active_retry(turn, ProviderRetryStatus::Completed)
+            .await;
+        turn.has_progress = true;
+        let call_id = match update.get("toolCallId").and_then(Value::as_str) {
+            Some(id) => id.to_string(),
+            None => Uuid::new_v4().to_string(),
+        };
+        let status = match update.get("status").and_then(Value::as_str) {
+            Some(s) => s.to_string(),
+            None => "in_progress".to_string(),
+        };
+        let title = update
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let finished = is_finished_tool_status(&status);
+        // Image refs are only in the update that carried them, so it is never held (and
+        // replaced by a later one).
+        let persist_now = !finished && !collect_acp_update_images(&update).is_empty();
+        let pending = PendingToolUpdate {
+            call_id: call_id.clone(),
+            status,
+            title,
+            update,
+        };
+        if finished {
+            // The held update goes first: a final event without output keeps the output the
+            // client last saw.
+            if let Some(held) = turn.held_tool_updates.take_for_finish(&call_id) {
+                let event = self.tool_update_event(&turn.turn_id, held).await;
+                self.append_event(Some(&turn.turn_id), event).await;
+            }
+            let event = self.tool_update_event(&turn.turn_id, pending).await;
+            self.append_event(Some(&turn.turn_id), event).await;
+            return;
+        }
+        if let Some(pending) =
+            turn.held_tool_updates
+                .offer(&call_id, pending, Instant::now(), persist_now)
+        {
+            let event = self.tool_update_event(&turn.turn_id, pending).await;
+            self.append_event(Some(&turn.turn_id), event).await;
+        }
+    }
+
+    /// The durable event for a tool update about to be persisted: its images go to blobs and
+    /// out of the raw output; a result that is only an image has no text worth pretty-printing
+    /// from its raw output.
+    async fn tool_update_event(&self, turn_id: &str, pending: PendingToolUpdate) -> DurableEvent {
+        let PendingToolUpdate {
+            call_id,
+            status,
+            title,
+            mut update,
+        } = pending;
+        let found = collect_acp_update_images(&update);
+        let has_images = !found.is_empty();
+        let stored = store_tool_images(&self.store, &self.config.thread_id, found).await;
+        // Taken rather than cloned: `update` is owned and only its `content` is read below.
+        let mut raw_output = update.get_mut("rawOutput").map(Value::take);
+        if let Some(raw_output) = raw_output.as_mut() {
+            strip_image_data(raw_output);
+        }
+        let output = output_with_notes(
+            extract_tool_output_text(
+                &update,
+                if has_images {
+                    None
+                } else {
+                    raw_output.as_ref()
+                },
+            ),
+            &stored.notes,
+        );
+        let images = stored.refs;
+        if is_finished_tool_status(&status) {
+            DurableEvent::ToolCallFinished {
+                thread_id: self.config.thread_id.clone(),
+                turn_id: turn_id.to_string(),
+                call_id,
+                status,
+                output,
+                raw_output,
+                images,
+            }
+        } else {
+            DurableEvent::ToolCallUpdated {
+                thread_id: self.config.thread_id.clone(),
+                turn_id: turn_id.to_string(),
+                call_id,
+                status,
+                title,
+                output,
+                raw_output,
+                images,
+            }
+        }
     }
 
     /// The `mcpServers` list for `session/new|load|resume`: KingsCode's own server, over HTTP
@@ -3235,6 +3342,20 @@ impl AcpActor {
                 None
             }
             SessionCommand::Shutdown { reply } => Some(reply),
+            SessionCommand::ReportIdleState { reply } => {
+                let _ = reply.send(SessionIdleState {
+                    busy: self.active_turn.is_some()
+                        || self.queued_prompt.is_some()
+                        || self.pending_retry.is_some()
+                        || self.interrupt_deadline.is_some()
+                        || !self.pending_permissions.is_empty()
+                        || !self.pending_user_inputs.is_empty(),
+                    has_process: self.process.is_some(),
+                    can_resume: self.acp_session_id.is_some()
+                        && (self.supports_resume || self.supports_load),
+                });
+                None
+            }
         }
     }
 
@@ -3403,6 +3524,63 @@ impl AcpActor {
 #[cfg(test)]
 mod held_tool_update_tests {
     use super::*;
+
+    fn pending(call_id: &str, title: Option<&str>, output: &str) -> PendingToolUpdate {
+        PendingToolUpdate {
+            call_id: call_id.to_string(),
+            status: "in_progress".to_string(),
+            title: title.map(str::to_string),
+            update: json!({ "toolCallId": call_id, "rawOutput": { "output": output } }),
+        }
+    }
+
+    #[test]
+    fn held_raw_updates_keep_only_the_latest_and_the_held_title() {
+        let mut held: HeldToolUpdates<PendingToolUpdate> = HeldToolUpdates::default();
+        let start = Instant::now();
+        let first = held.offer("call", pending("call", None, "a"), start, false);
+        assert!(first.is_some(), "the first update persists right away");
+        let within = start + Duration::from_millis(100);
+        assert!(
+            held.offer("call", pending("call", Some("ls"), "ab"), within, false)
+                .is_none()
+        );
+        assert!(
+            held.offer("call", pending("call", None, "abc"), within, false)
+                .is_none()
+        );
+        let due = held.take_due(Some(start + TOOL_UPDATE_PERSIST_INTERVAL));
+        assert_eq!(due.len(), 1);
+        let Some(latest) = due.first() else {
+            panic!("expected a due update");
+        };
+        // The replaced updates were dropped untouched; the latest carries the earlier title.
+        assert_eq!(latest.title.as_deref(), Some("ls"));
+        assert_eq!(
+            latest.update.pointer("/rawOutput/output"),
+            Some(&json!("abc"))
+        );
+    }
+
+    #[test]
+    fn oversized_read_buffers_are_released_but_keep_pending_bytes() {
+        let mut small = tokio_util::bytes::BytesMut::with_capacity(8 * 1024);
+        small.extend_from_slice(b"partial");
+        release_oversized_read_buffer(&mut small, 100);
+        assert_eq!(small.capacity(), 8 * 1024, "small buffers are left alone");
+
+        let mut big = tokio_util::bytes::BytesMut::with_capacity(4 * 1024 * 1024);
+        big.extend_from_slice(b"{\"next\":");
+        release_oversized_read_buffer(&mut big, 10);
+        assert_eq!(big.as_ref(), b"{\"next\":");
+        assert!(big.capacity() < NDJSON_READ_BUFFER_RETAIN_BYTES);
+
+        // A big line was framed even though the remaining handle looks small.
+        let mut after_big_line = tokio_util::bytes::BytesMut::with_capacity(64);
+        after_big_line.extend_from_slice(b"x");
+        release_oversized_read_buffer(&mut after_big_line, 3 * 1024 * 1024);
+        assert_eq!(after_big_line.as_ref(), b"x");
+    }
 
     fn update(call_id: &str, title: Option<&str>, output: &str) -> DurableEvent {
         DurableEvent::ToolCallUpdated {

@@ -16,13 +16,7 @@ export const FALLBACK_VERSION = "0.1.0-beta.4";
 
 const VERSION_PATTERN = /^(\d+)\.(\d+)\.(\d+)(?:-beta\.(\d+))?$/;
 
-const INSTALLER_ASSET_SUFFIXES = [
-  ".dmg",
-  "-setup.exe",
-  ".AppImage",
-  ".deb",
-  ".rpm",
-] as const;
+const INSTALLER_ASSET_SUFFIXES = [".dmg", "-setup.exe", ".AppImage", ".deb", ".rpm"] as const;
 
 const STANDARD_DOWNLOAD_FILENAMES = [
   "KingsCode-{version}-macos-arm64.dmg",
@@ -202,7 +196,8 @@ export function resolveReleaseCatalogFromGitHubApi(payload: unknown): ReleaseCat
       tag: record.tag_name,
       htmlUrl: isSafeHttpsUrl(record.html_url) ? record.html_url : undefined,
       publishedAt: typeof record.published_at === "string" ? record.published_at : null,
-      assets: Object.keys(assets).length > 0 ? assets : buildStandardAssetMap(record.tag_name, version),
+      assets:
+        Object.keys(assets).length > 0 ? assets : buildStandardAssetMap(record.tag_name, version),
     });
 
     if (parsed.beta !== null) {
@@ -219,9 +214,7 @@ export function resolveReleaseCatalogFromGitHubApi(payload: unknown): ReleaseCat
  * Resolves a release catalog from Tauri updater feed manifests (`latest.json`).
  * Used as a rate-limit-free fallback when GitHub's REST API is unavailable.
  */
-export function resolveReleaseCatalogFromFeeds(
-  feeds: readonly unknown[],
-): ReleaseCatalog | null {
+export function resolveReleaseCatalogFromFeeds(feeds: readonly unknown[]): ReleaseCatalog | null {
   const betas: CandidateRelease[] = [];
   const stables: CandidateRelease[] = [];
 

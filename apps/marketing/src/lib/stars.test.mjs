@@ -1,10 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import {
-  formatStarCount,
-  isValidStarsSummary,
-  resolveGitHubStarsFromRepoApi,
-} from "./stars.ts";
+import { formatStarCount, isValidStarsSummary, resolveGitHubStarsFromRepoApi } from "./stars.ts";
 
 test("resolveGitHubStarsFromRepoApi reads stargazers_count defensively", () => {
   assert.deepEqual(resolveGitHubStarsFromRepoApi({ stargazers_count: 42 }), { stars: 42 });

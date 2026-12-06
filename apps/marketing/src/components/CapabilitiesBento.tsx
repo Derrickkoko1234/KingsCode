@@ -56,7 +56,10 @@ const WORKTREE_SCENES: readonly WorktreeScene[] = [
     file: "crates/git/src/worktree.rs",
     diffLines: [
       { kind: "ctx", text: "pub fn release_worktree_lock(root: &Path) -> Result<(), GitError> {" },
-      { kind: "del", text: "  if fs::metadata(&lock_path).is_ok() { fs::remove_file(&lock_path)?; }" },
+      {
+        kind: "del",
+        text: "  if fs::metadata(&lock_path).is_ok() { fs::remove_file(&lock_path)?; }",
+      },
       { kind: "add", text: "  match fs::remove_file(&lock_path) {" },
       { kind: "add", text: "    Ok(()) => Ok(())," },
       { kind: "add", text: "    Err(e) if e.kind() == ErrorKind::NotFound => Ok(())," },
@@ -96,7 +99,10 @@ const WORKTREE_SCENES: readonly WorktreeScene[] = [
     diffLines: [
       { kind: "ctx", text: "export function verifyStripePayload(raw: Buffer, sig: string) {" },
       { kind: "del", text: "  return JSON.parse(raw.toString('utf8'));" },
-      { kind: "add", text: "  const secret = readOwnerSecretFile(process.env.STRIPE_SECRET_FILE);" },
+      {
+        kind: "add",
+        text: "  const secret = readOwnerSecretFile(process.env.STRIPE_SECRET_FILE);",
+      },
       { kind: "add", text: "  return stripe.webhooks.constructEvent(raw, sig, secret);" },
       { kind: "ctx", text: "}" },
     ],
@@ -126,8 +132,7 @@ export function CapabilitiesBento() {
 
   const activeWorktree =
     WORKTREE_SCENES.find((item) => item.id === worktreeId) ?? WORKTREE_SCENES[0];
-  const activePort =
-    PREVIEW_PORTS.find((port) => port.id === activePortId) ?? PREVIEW_PORTS[0];
+  const activePort = PREVIEW_PORTS.find((port) => port.id === activePortId) ?? PREVIEW_PORTS[0];
 
   return (
     <section id="workflows" className="scroll-mt-20 py-20 sm:py-28">
@@ -370,7 +375,9 @@ export function CapabilitiesBento() {
                                 delay: i * 0.08,
                                 ease: EASE_SHARP,
                               }}
-                              className={i === TEST_STREAM_LINES.length - 1 ? "mt-1 text-white" : ""}
+                              className={
+                                i === TEST_STREAM_LINES.length - 1 ? "mt-1 text-white" : ""
+                              }
                             >
                               {line}
                             </motion.div>

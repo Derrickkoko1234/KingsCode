@@ -305,7 +305,7 @@ export function EnvironmentHealthPanel() {
             onClick={() => void fetchHealth(true)}
             aria-label={gt("Refresh environment health")}
           >
-            <RefreshIcon className={cn("size-3.5", loading && "animate-spin")} />
+            <RefreshIcon className="size-3.5" refreshing={loading} />
             <span>{gt("Refresh")}</span>
           </Button>
         </div>

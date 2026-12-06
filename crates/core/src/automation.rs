@@ -719,9 +719,9 @@ impl CoreStore {
 
     /// Every scheduled task, oldest first.
     pub async fn list_scheduled_tasks(&self) -> Result<Vec<ScheduledTaskRecord>, CoreError> {
-        let rows = match sqlx::query(&format!(
+        let rows = match sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {TASK_COLUMNS} FROM scheduled_tasks ORDER BY created_at_ms"
-        ))
+        )))
         .fetch_all(self.db().reader())
         .await
         {
@@ -736,10 +736,10 @@ impl CoreStore {
         &self,
         bot_id: &str,
     ) -> Result<Vec<ScheduledTaskRecord>, CoreError> {
-        let rows = match sqlx::query(&format!(
+        let rows = match sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {TASK_COLUMNS} FROM scheduled_tasks WHERE bot_id = ? \
              ORDER BY created_at_ms DESC"
-        ))
+        )))
         .bind(bot_id)
         .fetch_all(self.db().reader())
         .await
@@ -751,9 +751,9 @@ impl CoreStore {
     }
 
     pub async fn get_scheduled_task(&self, id: &str) -> Result<ScheduledTaskRecord, CoreError> {
-        let row = match sqlx::query(&format!(
+        let row = match sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {TASK_COLUMNS} FROM scheduled_tasks WHERE id = ?"
-        ))
+        )))
         .bind(id)
         .fetch_optional(self.db().reader())
         .await
@@ -772,9 +772,9 @@ impl CoreStore {
         &self,
         token_hash: &str,
     ) -> Result<Option<ScheduledTaskRecord>, CoreError> {
-        let row = match sqlx::query(&format!(
+        let row = match sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {TASK_COLUMNS} FROM scheduled_tasks WHERE webhook_token_hash = ?"
-        ))
+        )))
         .bind(token_hash)
         .fetch_optional(self.db().reader())
         .await

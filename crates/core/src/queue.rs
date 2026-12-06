@@ -132,10 +132,10 @@ impl CoreStore {
         &self,
         thread_id: &str,
     ) -> Result<Vec<QueuedMessage>, CoreError> {
-        let rows = match sqlx::query(&format!(
+        let rows = match sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {QUEUE_COLUMNS} FROM queued_messages WHERE thread_id = ? \
              ORDER BY position ASC, created_at_ms ASC"
-        ))
+        )))
         .bind(thread_id)
         .fetch_all(self.db().reader())
         .await
@@ -194,9 +194,9 @@ impl CoreStore {
         } else {
             "(SELECT COALESCE(MAX(position), 0) + 1 FROM queued_messages WHERE thread_id = ?)"
         };
-        if let Err(err) = sqlx::query(&format!(
+        if let Err(err) = sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO queued_messages ({QUEUE_COLUMNS}) VALUES (?, ?, {position_sql}, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-        ))
+        )))
         .bind(&id)
         .bind(thread_id)
         .bind(thread_id)

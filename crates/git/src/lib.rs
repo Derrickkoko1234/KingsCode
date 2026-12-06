@@ -13,6 +13,7 @@ pub mod source_control;
 pub mod watcher;
 pub mod workspace_fs;
 pub mod worktree;
+pub mod worktree_seed;
 
 pub use checkpoint::{
     CheckpointCaptureResult, CheckpointFileSummary, RollbackConfirmationReason, RollbackOutcome,

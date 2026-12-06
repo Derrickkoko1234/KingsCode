@@ -18,6 +18,7 @@ export const KINGSCODE_SUPPORTS: Readonly<
     | "usageLimitExtras"
     | "usageLimitRecovery"
     | "preview"
+    | "previewElementPicker"
     | "devices"
     | "welcomeSetup"
     | "githubStarPrompt"
@@ -86,6 +87,8 @@ export const KINGSCODE_SUPPORTS: Readonly<
   usageLimitRecovery: true,
   /** The in-app browser preview and local dev-server discovery. */
   preview: true,
+  /** In-app preview element picker ("Annotate preview") backed by Tauri child webviews. */
+  previewElementPicker: true,
   /** Simulator and emulator devices, `/settings/devices`, and Simlock hosts. */
   devices: false,
   /** KingsCode first-run onboarding (welcome, agent install/sign-in, open project folder). */
@@ -96,8 +99,8 @@ export const KINGSCODE_SUPPORTS: Readonly<
   voice: false,
   /** Electron-only SnapShots capture settings. */
   snapShots: false,
-  /** Labs "Suggest next prompt". */
-  promptSuggestions: false,
+  /** Labs "Suggest next prompt", backed by `thread.suggest_prompt`. */
+  promptSuggestions: true,
   /** Text generation model picker, automatic thread titles, and thread title instructions. */
   textGeneration: true,
   /** Effort/traits for the text generation model; the daemon's one-shot generation takes only agent + model. */
@@ -142,8 +145,8 @@ export const KINGSCODE_SUPPORTS: Readonly<
   sideChats: true,
   /** Bots: named helpers with their own chats, memory and notifications, plus the notifications inbox. */
   bots: true,
-  /** HTML preview width in Settings → Appearance (nothing produces HTML previews). */
-  htmlPreviewWidth: false,
+  /** HTML preview width in Settings → Appearance, backed by the `html_render` MCP tool. */
+  htmlPreviewWidth: true,
 };
 
 /**

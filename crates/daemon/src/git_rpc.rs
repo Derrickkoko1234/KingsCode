@@ -850,9 +850,13 @@ pub(crate) fn maybe_start_worktree_setup(
     }
     let store = state.store.clone();
     let tid = thread_id.clone();
-    let env_map = state.env_resolver.current_env();
+    let mut env_map = state.env_resolver.current_env();
+    for (key, value) in &project.env_vars {
+        env_map.insert(key.clone(), value.clone());
+    }
     let runner = Arc::clone(&state.setup_runner);
     let git_runner = Arc::clone(&state.git_runner);
+    let agent_manager = Arc::clone(&state.agent_manager);
     tokio::spawn(async move {
         let _ = store
             .update_thread_status(&tid, ThreadStatus::SetupRunning, None)
@@ -888,17 +892,21 @@ pub(crate) fn maybe_start_worktree_setup(
             let _ = store
                 .update_thread_status(&tid, ThreadStatus::Idle, None)
                 .await;
+            drain_queued_after_setup(&store, &agent_manager, &tid).await;
             return;
         };
         let finish_store = store.clone();
         let finish_tid = tid.clone();
+        let finish_agents = Arc::clone(&agent_manager);
         let on_finish: Arc<dyn Fn(Result<(), String>) + Send + Sync> = Arc::new(move |res| {
             let st = finish_store.clone();
             let id = finish_tid.clone();
+            let agents = Arc::clone(&finish_agents);
             tokio::spawn(async move {
                 match res {
                     Ok(()) => {
                         let _ = st.update_thread_status(&id, ThreadStatus::Idle, None).await;
+                        drain_queued_after_setup(&st, &agents, &id).await;
                     }
                     Err(err_msg) => {
                         let _ = st
@@ -911,6 +919,30 @@ pub(crate) fn maybe_start_worktree_setup(
         runner.spawn_setup_script(tid, wt_path, branch, base_ref, script, env_map, on_finish);
     });
     true
+}
+
+/// Starts the first queued message on `thread_id` if the user submitted one while worktree setup
+/// was still running.
+async fn drain_queued_after_setup(
+    store: &kingscode_core::CoreStore,
+    agent_manager: &kingscode_agents::AgentManager,
+    thread_id: &str,
+) {
+    let has_queued = match store.list_queued_messages(thread_id).await {
+        Ok(list) => !list.is_empty(),
+        Err(_) => false,
+    };
+    if has_queued
+        && let Err(err) = agent_manager
+            .start_queued_signaled(thread_id, None, None)
+            .await
+    {
+        warn!(
+            thread_id = %thread_id,
+            error = %err,
+            "failed to start message queued during worktree setup"
+        );
+    }
 }
 
 const RECURSIVE_SUBMODULE_ARGS: &[&str] = &["submodule", "update", "--init", "--recursive"];

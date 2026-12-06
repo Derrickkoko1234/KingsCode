@@ -9,6 +9,7 @@ import { AsyncResult } from "effect/reactivity";
 import {
   ADD_PROJECT_SCOPE_ITEM_VALUE,
   filterSidebarProjectScopeItems,
+  filterThreadsNeedingAttention,
   shouldCreateNewThreadInCurrentProject,
   resolveScopedNewThreadProjectRef,
   deleteSelectedThreadEntries,
@@ -39,6 +40,7 @@ import {
   groupSidebarThreadsByProject,
   resolveSidebarFolderDot,
   sidebarFolderExpansionKeys,
+  threadNeedsUserAttention,
   withoutRemovedCheckout,
 } from "./Sidebar.logic";
 import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
@@ -1872,5 +1874,222 @@ describe("filterSidebarProjectScopeItems", () => {
 
     expect(filter("")).toEqual([ADD_PROJECT_SCOPE_ITEM_VALUE, "all", "p1"]);
     expect(filter("project")).toEqual(["p1"]);
+  });
+});
+
+describe("threadNeedsUserAttention", () => {
+  const baseRuntime = {
+    status: "running" as const,
+    activeRunId: null,
+    providerInstanceId: ProviderInstanceId.make("codex"),
+    providerName: "Codex",
+    lastError: null,
+    updatedAt: "2026-03-09T10:00:00.000Z",
+  };
+  const idleRead = {
+    hasActionableProposedPlan: false,
+    hasPendingApprovals: false,
+    hasPendingUserInput: false,
+    interactionMode: "default" as const,
+    latestRun: makeLatestRun(),
+    lastVisitedAt: "2026-03-09T10:06:00.000Z",
+    runtime: null,
+  };
+
+  it("returns true for pending approvals and pending user input, even while running", () => {
+    expect(
+      threadNeedsUserAttention({ ...idleRead, hasPendingApprovals: true, runtime: baseRuntime }),
+    ).toBe(true);
+    expect(
+      threadNeedsUserAttention({
+        ...idleRead,
+        pendingSubagentRequest: "approval",
+        runtime: baseRuntime,
+      }),
+    ).toBe(true);
+    expect(
+      threadNeedsUserAttention({ ...idleRead, hasPendingUserInput: true, runtime: baseRuntime }),
+    ).toBe(true);
+    expect(
+      threadNeedsUserAttention({
+        ...idleRead,
+        pendingSubagentRequest: "user_input",
+        runtime: baseRuntime,
+      }),
+    ).toBe(true);
+    expect(
+      threadNeedsUserAttention({ ...idleRead, pendingGuestMessageCount: 1, runtime: baseRuntime }),
+    ).toBe(true);
+  });
+
+  it("returns true for unseen run failures, setup failures without a run, and usage limits", () => {
+    const failedRun = { ...makeLatestRun(), status: "failed" as const };
+    const failedRuntime = {
+      ...baseRuntime,
+      status: "failed" as const,
+      lastError: "Provider turn failed.",
+    };
+
+    expect(
+      threadNeedsUserAttention({
+        ...idleRead,
+        latestRun: failedRun,
+        runtime: failedRuntime,
+        lastVisitedAt: "2026-03-09T10:04:00.000Z",
+      }),
+    ).toBe(true);
+    expect(
+      threadNeedsUserAttention({
+        ...idleRead,
+        latestRun: failedRun,
+        runtime: null,
+        lastVisitedAt: undefined,
+      }),
+    ).toBe(true);
+    // Setup failure before any run has no completion date to settle on visit.
+    expect(
+      threadNeedsUserAttention({
+        ...idleRead,
+        latestRun: null,
+        runtime: failedRuntime,
+      }),
+    ).toBe(true);
+    expect(
+      threadNeedsUserAttention({
+        ...idleRead,
+        runtime: { ...failedRuntime, lastErrorClass: "usage_limit" as const },
+      }),
+    ).toBe(true);
+    // A dated run failure settles once the user opens the thread.
+    expect(
+      threadNeedsUserAttention({
+        ...idleRead,
+        latestRun: failedRun,
+        runtime: failedRuntime,
+        lastVisitedAt: "2026-03-09T10:06:00.000Z",
+      }),
+    ).toBe(false);
+  });
+
+  it("returns true for unread completed replies and honors local visited fallback", () => {
+    expect(
+      threadNeedsUserAttention({
+        ...idleRead,
+        lastVisitedAt: "2026-03-09T10:04:00.000Z",
+      }),
+    ).toBe(true);
+    // Older servers omit lastVisitedAt (undefined); local watermark resolves unread state.
+    expect(
+      threadNeedsUserAttention(
+        { ...idleRead, lastVisitedAt: undefined },
+        "2026-03-09T10:04:00.000Z",
+      ),
+    ).toBe(true);
+    expect(
+      threadNeedsUserAttention(
+        { ...idleRead, lastVisitedAt: undefined },
+        "2026-03-09T10:06:00.000Z",
+      ),
+    ).toBe(false);
+    // Interrupted and cancelled runs are not unread completions.
+    for (const status of ["interrupted", "cancelled"] as const) {
+      expect(
+        threadNeedsUserAttention({
+          ...idleRead,
+          latestRun: { ...makeLatestRun(), status },
+          lastVisitedAt: "2026-03-09T10:04:00.000Z",
+        }),
+      ).toBe(false);
+    }
+  });
+
+  it("returns false for idle/read, running, preparing, and waiting threads", () => {
+    expect(threadNeedsUserAttention(idleRead)).toBe(false);
+    expect(threadNeedsUserAttention({ ...idleRead, latestRun: null, lastVisitedAt: null })).toBe(
+      false,
+    );
+    expect(
+      threadNeedsUserAttention({
+        ...idleRead,
+        lastVisitedAt: "2026-03-09T10:04:00.000Z",
+        runtime: baseRuntime,
+      }),
+    ).toBe(false);
+    expect(
+      threadNeedsUserAttention({
+        ...idleRead,
+        lastVisitedAt: "2026-03-09T10:04:00.000Z",
+        runtime: { ...baseRuntime, status: "preparing" as const },
+      }),
+    ).toBe(false);
+    expect(
+      threadNeedsUserAttention({
+        ...idleRead,
+        lastVisitedAt: "2026-03-09T10:04:00.000Z",
+        runtime: { ...baseRuntime, status: "idle" as const },
+      }),
+    ).toBe(false);
+  });
+});
+
+describe("filterThreadsNeedingAttention", () => {
+  it("keeps only threads needing attention and hides projects with zero matches", () => {
+    const projectA = ProjectId.make("project-a");
+    const projectB = ProjectId.make("project-b");
+    const projectC = ProjectId.make("project-c");
+    const approvalThread = makeThread({
+      id: ThreadId.make("t-approval"),
+      projectId: projectA,
+      hasPendingApprovals: true,
+    });
+    const idleThread = makeThread({
+      id: ThreadId.make("t-idle"),
+      projectId: projectB,
+      latestRun: makeLatestRun(),
+      lastVisitedAt: "2026-03-09T10:06:00.000Z",
+    });
+    const localUnreadThread = makeThread({
+      id: ThreadId.make("t-unread"),
+      projectId: projectC,
+      latestRun: makeLatestRun(),
+      lastVisitedAt: undefined,
+    });
+    const runningThread = makeThread({
+      id: ThreadId.make("t-running"),
+      projectId: projectB,
+      runtime: {
+        status: "running",
+        activeRunId: null,
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        providerName: "Codex",
+        lastError: null,
+        updatedAt: "2026-03-09T10:00:00.000Z",
+      },
+    });
+
+    const unreadKey = scopedThreadKey(scopeThreadRef(localEnvironmentId, localUnreadThread.id));
+    const filtered = filterThreadsNeedingAttention(
+      [approvalThread, idleThread, localUnreadThread, runningThread],
+      { [unreadKey]: "2026-03-09T10:04:00.000Z" },
+    );
+
+    expect(filtered.map((thread) => thread.id)).toEqual([approvalThread.id, localUnreadThread.id]);
+
+    const groups = [
+      {
+        projectKey: "a",
+        memberProjectRefs: [{ environmentId: localEnvironmentId, projectId: projectA }],
+      },
+      {
+        projectKey: "b",
+        memberProjectRefs: [{ environmentId: localEnvironmentId, projectId: projectB }],
+      },
+      {
+        projectKey: "c",
+        memberProjectRefs: [{ environmentId: localEnvironmentId, projectId: projectC }],
+      },
+    ];
+    const folders = groupSidebarThreadsByProject(groups, filtered, () => false);
+    expect(folders.map((folder) => folder.group.projectKey)).toEqual(["a", "c"]);
   });
 });

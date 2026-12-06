@@ -1,7 +1,7 @@
 //! Core persistence operations, transactional durable event logging,
 //! race-free `thread.subscribe`, and idempotent approval resolution.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::process::Stdio;
@@ -34,7 +34,8 @@ use crate::rules::{
 /// Columns `row_to_project` reads, in `SELECT` order.
 const PROJECT_COLUMNS: &str = "id, name, root_path, default_branch, setup_script, \
                                trust_claude_settings, created_at_ms, updated_at_ms, \
-                               favicon_path, project_icon_json, tracked_folders_json";
+                               favicon_path, project_icon_json, tracked_folders_json, \
+                               env_vars_json";
 
 /// Columns `row_to_turn` reads, in `SELECT` order.
 const TURN_COLUMNS: &str = "id, thread_id, turn_index, status, head_sha, pre_turn_commit_sha, \
@@ -463,7 +464,33 @@ fn row_to_project(row: &SqliteRow) -> Result<Project, CoreError> {
             Ok(None) => Vec::new(),
             Err(e) => return Err(e),
         },
+        env_vars: match row_opt_str(row, "env_vars_json") {
+            Ok(Some(raw)) => match serde_json::from_str::<BTreeMap<String, String>>(&raw) {
+                Ok(vars) => sanitize_project_env_vars(vars),
+                Err(_) => BTreeMap::new(),
+            },
+            Ok(None) => BTreeMap::new(),
+            Err(e) => return Err(e),
+        },
     })
+}
+
+/// Drops invalid environment variable names (empty or containing `=` or NUL) while preserving
+/// values intact.
+fn sanitize_project_env_vars(raw: BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let mut cleaned = BTreeMap::new();
+    for (key, value) in raw {
+        let trimmed = key.trim();
+        if trimmed.is_empty()
+            || trimmed.contains('=')
+            || trimmed.contains('\0')
+            || value.contains('\0')
+        {
+            continue;
+        }
+        cleaned.insert(trimmed.to_string(), value);
+    }
+    cleaned
 }
 
 /// A `SELECT` of every column `row_to_thread` reads, joined to each thread's newest turn
@@ -1267,6 +1294,7 @@ impl CoreStore {
             favicon_path: None,
             project_icon: None,
             tracked_folders: Vec::new(),
+            env_vars: BTreeMap::new(),
         };
         self.bus.publish_global(DurableEvent::ProjectUpdated {
             project: project.clone(),
@@ -1321,6 +1349,10 @@ impl CoreStore {
             params.track_folders,
             params.untrack_folders,
         );
+        let next_env_vars = match params.env_vars {
+            Some(vars) => sanitize_project_env_vars(vars),
+            None => existing.env_vars,
+        };
         let project_icon_json = next_project_icon.as_ref().map(|icon| icon.to_string());
         let tracked_folders_json = if next_tracked_folders.is_empty() {
             None
@@ -1330,11 +1362,19 @@ impl CoreStore {
                 Err(err) => return Err(CoreError::Serialization(err.to_string())),
             }
         };
+        let env_vars_json = if next_env_vars.is_empty() {
+            None
+        } else {
+            match serde_json::to_string(&next_env_vars) {
+                Ok(json) => Some(json),
+                Err(err) => return Err(CoreError::Serialization(err.to_string())),
+            }
+        };
         let now_ms = now_epoch_ms();
 
         if let Err(err) = sqlx::query(
             "UPDATE projects SET name = ?, setup_script = ?, trust_claude_settings = ?, favicon_path = ?, \
-             project_icon_json = ?, tracked_folders_json = ?, updated_at_ms = ? WHERE id = ?",
+             project_icon_json = ?, tracked_folders_json = ?, env_vars_json = ?, updated_at_ms = ? WHERE id = ?",
         )
         .bind(&next_name)
         .bind(&next_setup_script)
@@ -1342,6 +1382,7 @@ impl CoreStore {
         .bind(&next_favicon_path)
         .bind(&project_icon_json)
         .bind(&tracked_folders_json)
+        .bind(&env_vars_json)
         .bind(now_ms)
         .bind(&existing.id)
         .execute(self.db.writer())
@@ -1362,6 +1403,7 @@ impl CoreStore {
             favicon_path: next_favicon_path,
             project_icon: next_project_icon,
             tracked_folders: next_tracked_folders,
+            env_vars: next_env_vars,
         };
         self.bus.publish_global(DurableEvent::ProjectUpdated {
             project: updated.clone(),
@@ -1470,6 +1512,7 @@ impl CoreStore {
             favicon_path: None,
             project_icon: None,
             tracked_folders: Vec::new(),
+            env_vars: BTreeMap::new(),
         };
         self.bus.publish_global(DurableEvent::ProjectUpdated {
             project: project.clone(),
@@ -2528,6 +2571,63 @@ impl CoreStore {
         }
 
         Ok((first_user_message, first_assistant_reply))
+    }
+
+    /// Reads the latest non-superseded user message and assistant reply for follow-up prompt
+    /// suggestion generation.
+    pub async fn read_thread_recent_exchange(
+        &self,
+        thread_id: &str,
+    ) -> Result<(Option<String>, Option<String>), CoreError> {
+        if let Err(err) = self.get_thread(thread_id).await {
+            return Err(err);
+        }
+
+        let rows = match sqlx::query(
+            "SELECT te.thread_id, te.seq, te.turn_id, te.payload_json, te.created_at_ms \
+             FROM thread_events te \
+             LEFT JOIN turns t ON te.turn_id = t.id \
+             WHERE te.thread_id = ? \
+               AND te.kind IN ('user_message', 'message_completed') \
+               AND (t.status IS NULL OR t.status != 'superseded') \
+             ORDER BY te.seq DESC \
+             LIMIT 16",
+        )
+        .bind(thread_id)
+        .fetch_all(self.db.reader())
+        .await
+        {
+            Ok(rows) => rows,
+            Err(err) => return Err(db_err("read_thread_recent_exchange", err)),
+        };
+
+        let mut last_user_message: Option<String> = None;
+        let mut last_assistant_reply: Option<String> = None;
+
+        for row in &rows {
+            let record = match row_to_event_record(row) {
+                Ok(record) => record,
+                Err(err) => return Err(err),
+            };
+            match record.event {
+                DurableEvent::UserMessage { text, .. }
+                    if last_user_message.is_none() && !text.trim().is_empty() =>
+                {
+                    last_user_message = Some(text);
+                }
+                DurableEvent::MessageCompleted { text, .. }
+                    if last_assistant_reply.is_none() && !text.trim().is_empty() =>
+                {
+                    last_assistant_reply = Some(text);
+                }
+                _ => {}
+            }
+            if last_user_message.is_some() && last_assistant_reply.is_some() {
+                break;
+            }
+        }
+
+        Ok((last_user_message, last_assistant_reply))
     }
 
     /// Updates a thread's runtime approval mode and broadcasts `ThreadUpdated`.

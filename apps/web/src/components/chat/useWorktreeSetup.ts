@@ -16,8 +16,11 @@ import { vcsEnvironment } from "../../state/vcs";
 import { useTerminalUiStateStore } from "../../terminalUiStateStore";
 import type { Thread } from "../../types";
 import { focusTerminal } from "../../lib/terminalFocus";
-import { resolveVisibleWorktreeSetup, resolveWorktreeSetupProgress } from "../ChatView.logic";
-import { worktreeSetupAgentStarted } from "@t3tools/client-runtime/worktree-setup";
+import {
+  resolveVisibleWorktreeSetup,
+  resolveWorktreeSetupProgress,
+  resolveWorktreeSetupSendState,
+} from "../ChatView.logic";
 
 // Share in-flight preparation retries across ChatView instances.
 const retryingWorkspacePreparationRunIds = new Set<RunId>();
@@ -33,6 +36,7 @@ export function useWorktreeSetup(input: {
   readonly serverProjection: ThreadStructure | null;
   readonly activityRun: Thread["latestRun"] | null;
   readonly localPreparing: boolean;
+  readonly isServerThread: boolean;
   readonly sendQueuesBehindSetup: boolean;
   readonly followUpSent: boolean;
 }) {
@@ -44,6 +48,7 @@ export function useWorktreeSetup(input: {
     serverProjection,
     activityRun,
     localPreparing,
+    isServerThread,
     sendQueuesBehindSetup,
     followUpSent,
   } = input;
@@ -104,11 +109,12 @@ export function useWorktreeSetup(input: {
     followUpSent,
   });
   // After agent handoff, sends queue behind setup without awaiting its scripts.
-  const blocksSend =
-    !sendQueuesBehindSetup &&
-    (worktreeSetup !== null
-      ? worktreeSetup.phase === "running" && !worktreeSetupAgentStarted(worktreeSetup)
-      : isPreparingWorktree);
+  const sendState = resolveWorktreeSetupSendState({
+    sendQueuesBehindSetup,
+    isServerThread,
+    worktreeSetup,
+    isPreparingWorktree,
+  });
 
   // The adapter shows a failed daemon worktree setup as a failed run; `prepared-run.retry` maps to
   // `thread.retry_setup`.
@@ -162,7 +168,8 @@ export function useWorktreeSetup(input: {
   return {
     worktreeSetup,
     isPreparingWorktree,
-    blocksSend,
+    sendQueuesBehindSetup: sendState.sendQueuesBehindSetup,
+    blocksSend: sendState.blocksSend,
     retryableRunIds: retryableRunIds.ids,
     begin,
     cancel,

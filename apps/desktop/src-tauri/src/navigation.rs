@@ -1,5 +1,15 @@
 use url::Url;
 
+/// Reserved RFC 2606 `.invalid` host used by the injected element picker script to deliver
+/// pick/cancel payloads back to the host via `on_navigation` without opening Tauri IPC to
+/// untrusted preview pages. Navigation to this host is always denied.
+pub const PREVIEW_PICK_SENTINEL_HOST: &str = "kingscode-pick.invalid";
+
+/// Returns whether `url` is the reserved element-picker sentinel callback URL.
+pub fn is_preview_pick_sentinel_url(url: &Url) -> bool {
+    url.scheme() == "https" && url.host_str() == Some(PREVIEW_PICK_SENTINEL_HOST)
+}
+
 /// Checks whether top-level WebView navigation to `url` is allowed.
 ///
 /// Only KingsCode's bundled Tauri app origins are permitted in release builds.
@@ -59,11 +69,12 @@ pub fn validate_external_http_url(raw: &str) -> Result<Url, String> {
 
 /// Checks whether a preview child webview may navigate to `url`.
 ///
-/// Permits only `http:` and `https:` URLs with a host, plus exact `about:blank`.
+/// Permits only `http:` and `https:` URLs with a host (excluding the reserved element-picker
+/// sentinel host), plus exact `about:blank`.
 /// Blocks `file:`, `javascript:`, `data:`, `tauri:`, `kingscode:`, and every other scheme.
 pub fn is_allowed_preview_navigation_url(url: &Url) -> bool {
     match url.scheme() {
-        "http" | "https" => url.has_host(),
+        "http" | "https" => url.has_host() && url.host_str() != Some(PREVIEW_PICK_SENTINEL_HOST),
         "about" => url.path() == "blank" && url.query().is_none() && url.fragment().is_none(),
         _ => false,
     }
@@ -213,6 +224,21 @@ mod tests {
         )));
         assert!(!is_allowed_preview_navigation_url(&parse_test_url(
             "mailto:user@example.com"
+        )));
+        assert!(!is_allowed_preview_navigation_url(&parse_test_url(
+            "https://kingscode-pick.invalid/#%7B%7D"
+        )));
+        assert!(!is_allowed_preview_navigation_url(&parse_test_url(
+            "http://kingscode-pick.invalid/"
+        )));
+        assert!(super::is_preview_pick_sentinel_url(&parse_test_url(
+            "https://kingscode-pick.invalid/#%7B%7D"
+        )));
+        assert!(!super::is_preview_pick_sentinel_url(&parse_test_url(
+            "http://kingscode-pick.invalid/#%7B%7D"
+        )));
+        assert!(!super::is_preview_pick_sentinel_url(&parse_test_url(
+            "https://example.com/#%7B%7D"
         )));
     }
 

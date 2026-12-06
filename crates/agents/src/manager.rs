@@ -42,7 +42,8 @@ use crate::subq::{
 };
 use crate::text_generation::{
     CommitMessage, CommitStyle, commit_message_from_json, commit_message_from_text,
-    commit_message_schema, thread_title_from_json, thread_title_from_text, thread_title_schema,
+    commit_message_schema, prompt_suggestion_from_json, prompt_suggestion_from_text,
+    prompt_suggestion_schema, thread_title_from_json, thread_title_from_text, thread_title_schema,
 };
 use crate::workspace_reservation::{ReservationKind, WorkspaceReservation, WorkspaceReservations};
 use crate::{AgentError, TurnCheckpointHook, record_pre_checkpoint};
@@ -500,6 +501,20 @@ impl AgentManager {
         merge_agent_env(self.env_resolver.current_env(), &agent.env)
     }
 
+    /// The environment for `agent`'s processes inside a project: login-shell environment,
+    /// overlaid with project environment variables, overlaid with the agent's own variables.
+    fn agent_env_with_project(
+        &self,
+        agent: &AcpAgentConfig,
+        project_env: &BTreeMap<String, String>,
+    ) -> BTreeMap<String, String> {
+        let mut base = self.env_resolver.current_env();
+        for (key, value) in project_env {
+            base.insert(key.clone(), value.clone());
+        }
+        merge_agent_env(base, &agent.env)
+    }
+
     fn probe_lock_for(&self, agent_id: &str) -> Arc<tokio::sync::Mutex<()>> {
         let mut locks = self.probe_locks.lock();
         Arc::clone(
@@ -636,6 +651,39 @@ impl AgentManager {
             Ok(title) => Ok(title),
             Err(detail) => Err(AgentError::TextGeneration(format!(
                 "{display_name} couldn't generate a thread title: {detail}"
+            ))),
+        }
+    }
+
+    /// Asks `agent_id` for a concise next-prompt suggestion from the thread's latest exchange.
+    ///
+    /// # Errors
+    /// Fails like [`Self::generate_thread_title`].
+    pub async fn generate_prompt_suggestion(
+        &self,
+        agent_id: &str,
+        model: Option<&str>,
+        config_values: &[AgentConfigValue],
+        cwd: &std::path::Path,
+        prompt: &str,
+    ) -> Result<Option<String>, AgentError> {
+        let schema = prompt_suggestion_schema();
+        let (display_name, reply) = match self
+            .run_text_generation(agent_id, model, config_values, cwd, prompt, &schema)
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(err) => return Err(err),
+        };
+        let generated = match reply {
+            Ok(TextGenerationReply::Json(value)) => prompt_suggestion_from_json(&value),
+            Ok(TextGenerationReply::Text(text)) => prompt_suggestion_from_text(&text),
+            Err(detail) => Err(detail),
+        };
+        match generated {
+            Ok(suggestion) => Ok(suggestion),
+            Err(detail) => Err(AgentError::TextGeneration(format!(
+                "{display_name} couldn't suggest a follow-up prompt: {detail}"
             ))),
         }
     }
@@ -1385,7 +1433,7 @@ impl AgentManager {
             let _ = turn_ended_tx.send((ended_thread_id, outcome));
         });
         let checkpoint_hook = self.checkpoint_hook.get().cloned();
-        let env = self.agent_env(&agent);
+        let env = self.agent_env_with_project(&agent, &project.env_vars);
         let retry_policy = *self.network_retry_policy.lock();
         let is_subq = agent.provider == ProviderKind::Subq;
         let handle =
@@ -1611,7 +1659,9 @@ impl AgentManager {
             Ok(t) => t,
             Err(err) => return Err(AgentError::Core(err)),
         };
-        if !is_thread_busy(&thread) {
+        // While a worktree setup script or submodule init is still running, keep the message
+        // queued so it starts cleanly as soon as setup finishes rather than racing with it.
+        if !is_thread_busy(&thread) && thread.status != ThreadStatus::SetupRunning {
             let queue_is_empty = match self.store.list_queued_messages(thread_id).await {
                 Ok(list) => list.is_empty(),
                 Err(err) => return Err(AgentError::Core(err)),

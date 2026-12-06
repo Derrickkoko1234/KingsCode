@@ -66,6 +66,7 @@ import {
   reconcileMountedTerminalThreadIds,
   resolveComposerProviderSelection,
   resolveWorktreeSetupProgress,
+  resolveWorktreeSetupSendState,
   peekRememberedThreadTimeline,
   rememberReadyThreadTimeline,
   resetHeldThreadTimeline,
@@ -877,6 +878,94 @@ describe("worktree setup visibility", () => {
   });
 });
 
+describe("worktree setup send state", () => {
+  const stage = (
+    id: "fetch" | "checkout" | "submodules" | "setup-script" | "agent",
+    status: "done" | "running" | "failed" | "pending",
+  ) => ({
+    id,
+    status,
+    startedAt: now,
+    endedAt: status === "running" || status === "pending" ? null : now,
+    percent: null,
+    detail: null,
+    tail: [],
+  });
+  const runningSetup: WorktreeSetupSnapshot = {
+    threadId,
+    phase: "running",
+    startedAt: now,
+    endedAt: null,
+    branch: "feature",
+    baseRef: "main",
+    worktreePath: "/tmp/worktree",
+    setupScript: null,
+    stages: [stage("setup-script", "running"), stage("agent", "pending")],
+    error: null,
+    sequence: 1,
+  };
+  const agentStartedSetup: WorktreeSetupSnapshot = {
+    ...runningSetup,
+    stages: [stage("setup-script", "done"), stage("agent", "done")],
+    sequence: 2,
+  };
+
+  it("queues a server thread's send behind a running setup instead of blocking it", () => {
+    expect(
+      resolveWorktreeSetupSendState({
+        sendQueuesBehindSetup: false,
+        isServerThread: true,
+        worktreeSetup: runningSetup,
+        isPreparingWorktree: true,
+      }),
+    ).toEqual({ sendQueuesBehindSetup: true, blocksSend: false });
+  });
+
+  it("blocks a draft's send while its worktree is being prepared", () => {
+    expect(
+      resolveWorktreeSetupSendState({
+        sendQueuesBehindSetup: false,
+        isServerThread: false,
+        worktreeSetup: runningSetup,
+        isPreparingWorktree: true,
+      }),
+    ).toEqual({ sendQueuesBehindSetup: false, blocksSend: true });
+  });
+
+  it("stops queueing once the setup agent has started", () => {
+    expect(
+      resolveWorktreeSetupSendState({
+        sendQueuesBehindSetup: false,
+        isServerThread: true,
+        worktreeSetup: agentStartedSetup,
+        isPreparingWorktree: false,
+      }),
+    ).toEqual({ sendQueuesBehindSetup: false, blocksSend: false });
+  });
+
+  it("keeps queueing while a server run prepares or starts", () => {
+    expect(
+      resolveWorktreeSetupSendState({
+        sendQueuesBehindSetup: true,
+        isServerThread: true,
+        worktreeSetup: null,
+        isPreparingWorktree: false,
+      }),
+    ).toEqual({ sendQueuesBehindSetup: true, blocksSend: false });
+  });
+
+  it("queues a server send when only local preparation flags the worktree", () => {
+    expect(
+      resolveWorktreeSetupSendState({
+        sendQueuesBehindSetup: false,
+        isServerThread: true,
+        worktreeSetup: null,
+        isPreparingWorktree: true,
+      }),
+    ).toEqual({ sendQueuesBehindSetup: true, blocksSend: false });
+  });
+});
+
 describe("waitForRevertedMessage", () => {
   const threadRef = { environmentId: EnvironmentId.make("env-1"), threadId: ThreadId.make("t") };
   const messageId = MessageId.make("message-2");
@@ -1364,6 +1453,22 @@ describe("planComposerTurn", () => {
       missingWorktreeBaseBranch: false,
       baseBranchForWorktree: "main",
       shouldQueueBehindActiveRun: false,
+    });
+  });
+
+  it("queues behind worktree setup without preparing another worktree", () => {
+    expect(
+      planComposerTurn({
+        ...base,
+        isServerThread: true,
+        activeMessageCount: 0,
+        sendQueuesBehindSetup: true,
+      }),
+    ).toMatchObject({
+      missingWorktreeBaseBranch: false,
+      baseBranchForWorktree: null,
+      turnDispatchMode: "queue",
+      shouldQueueBehindActiveRun: true,
     });
   });
 

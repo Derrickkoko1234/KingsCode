@@ -690,6 +690,15 @@ interface ComposerDraftStoreState {
     },
   ) => string[];
   removeImage: (threadRef: ComposerThreadTarget, imageId: string) => void;
+  /** Replaces an image's local bytes and preview, invalidating its persisted copy. */
+  replaceImage: (
+    threadRef: ComposerThreadTarget,
+    imageId: string,
+    replacement: Pick<
+      ComposerImageAttachment,
+      "file" | "name" | "mimeType" | "sizeBytes" | "previewUrl"
+    >,
+  ) => boolean;
   /** Returns the ids of files appended; a re-pick that replaces a marker is not listed. */
   addFiles: (
     threadRef: ComposerThreadTarget,
@@ -3748,6 +3757,56 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
             }
             return { draftsByThreadKey: nextDraftsByThreadKey };
           });
+        },
+        replaceImage: (threadRef, imageId, replacement) => {
+          const threadKey = resolveComposerDraftKey(get(), threadRef);
+          if (!threadKey || replacement.previewUrl.length === 0) {
+            return false;
+          }
+          let replaced = false;
+          let previousPreviewUrl: string | undefined;
+          set((state) => {
+            const current = state.draftsByThreadKey[threadKey];
+            const previous = current?.images.find((image) => image.id === imageId);
+            if (!current || !previous) {
+              return state;
+            }
+            const previewIsOwnedElsewhere = Object.values(state.draftsByThreadKey).some((draft) =>
+              draft.images.some(
+                (image) => image.id !== imageId && image.previewUrl === replacement.previewUrl,
+              ),
+            );
+            if (previewIsOwnedElsewhere) {
+              return state;
+            }
+            replaced = true;
+            previousPreviewUrl = previous.previewUrl;
+            const nextDraft: ComposerThreadDraftState = {
+              ...current,
+              images: current.images.map((image) =>
+                image.id === imageId ? { ...image, ...replacement } : image,
+              ),
+              // A stash restore must re-read the annotated bytes instead of reviving the old image.
+              persistedAttachments: current.persistedAttachments.filter(
+                (attachment) => attachment.id !== imageId,
+              ),
+            };
+            return {
+              draftsByThreadKey: {
+                ...state.draftsByThreadKey,
+                [threadKey]: nextDraft,
+              },
+            };
+          });
+          if (replaced && previousPreviewUrl) {
+            const previewIsStillUsed = Object.values(get().draftsByThreadKey).some((draft) =>
+              draft.images.some((image) => image.previewUrl === previousPreviewUrl),
+            );
+            if (!previewIsStillUsed) {
+              revokeObjectPreviewUrl(previousPreviewUrl);
+            }
+          }
+          return replaced;
         },
         addFiles: (threadRef, files, options) => {
           const threadKey = resolveComposerDraftKey(get(), threadRef) ?? "";

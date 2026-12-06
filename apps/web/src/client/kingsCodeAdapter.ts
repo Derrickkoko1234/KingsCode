@@ -102,6 +102,7 @@ import type {
   ThreadForkResult,
   ThreadGenerateBranchNameParams,
   ThreadGenerateTitleResult,
+  ThreadSuggestPromptResult,
   ThreadLimitRecoveryParams,
   ThreadLimitRecoveryResult,
   ThreadOrganizeAction,
@@ -177,6 +178,7 @@ import {
   ThreadId,
   TurnItemId,
   WS_METHODS,
+  type AgentSessionImportInput,
   type AssetCreateUrlInput,
   type AssetCreateUrlResult,
   type AttachmentCreateUploadUrlInput,
@@ -428,6 +430,14 @@ import {
   stripClaudeAgentReportMarkup,
   webFetchAgentToolCall,
 } from "./kingsCodeToolPresentation";
+import {
+  agentSessionImportParams,
+  type DaemonAgentSessionImportResult,
+  type DaemonAgentSessionScanResult,
+  mapAgentSessionImportError,
+  mapAgentSessionImportResult,
+  mapAgentSessionScanResult,
+} from "./kingsCodeAgentSessions";
 import {
   buildSecretRequestItem,
   presentKingsCodeToolItem,
@@ -3031,6 +3041,51 @@ export interface BuildThreadProjectionInput {
   readonly liveDeltas?: ReadonlyArray<EphemeralDelta>;
   readonly projectRootPath?: string | null;
   readonly subagentChildren?: ReadonlyArray<DaemonThread>;
+  /** First `turnIndex` whose content events are loaded; turns before it are outside the window. */
+  readonly historyStartTurnIndex?: number | null;
+}
+
+/**
+ * Finds where an `app_owned` subagent card belongs in `workingRawItems`: right after its
+ * matching `delegate_task` tool item when present, otherwise at the end of its owning turn (or
+ * before the first later turn) so it never jumps to the tail of the timeline.
+ */
+function findSubagentTimelineInsertIndex(
+  items: ReadonlyArray<OrchestrationV2TurnItem>,
+  taskId: string,
+  runId: RunId | null,
+  turnById: ReadonlyMap<string, DaemonTurn>,
+): number {
+  for (let i = items.length - 1; i >= 0; i -= 1) {
+    const candidate = items[i];
+    if (
+      candidate?.type === "dynamic_tool" &&
+      typeof candidate.output === "string" &&
+      candidate.output.includes(taskId)
+    ) {
+      return i + 1;
+    }
+  }
+  if (runId === null) {
+    return -1;
+  }
+  for (let i = items.length - 1; i >= 0; i -= 1) {
+    if (items[i]?.runId === runId) {
+      return i + 1;
+    }
+  }
+  const targetTurn = turnById.get(runId);
+  if (targetTurn !== undefined) {
+    for (let i = 0; i < items.length; i += 1) {
+      const candidateRunId = items[i]?.runId;
+      if (candidateRunId === null || candidateRunId === undefined) continue;
+      const candidateTurn = turnById.get(candidateRunId);
+      if (candidateTurn !== undefined && candidateTurn.turnIndex > targetTurn.turnIndex) {
+        return i;
+      }
+    }
+  }
+  return -1;
 }
 
 const decodeMessageContextOption = Schema.decodeUnknownOption(OrchestrationMessageContext);
@@ -4752,6 +4807,7 @@ export class IncrementalThreadProjection {
       liveDeltas = [],
       projectRootPath,
       subagentChildren = [],
+      historyStartTurnIndex = null,
     } = input;
 
     const nextContext = buildThreadProjectionFoldContext(thread, turns, projectRootPath);
@@ -4937,6 +4993,16 @@ export class IncrementalThreadProjection {
     // `delegate_task` tool row in the same run).
     if (subagentChildren.length > 0) {
       const fallbackRunId = runs.at(-1)?.id ?? null;
+      const earliestLoadedTurnStartedAtMs =
+        historyStartTurnIndex !== null
+          ? turns.reduce<number | null>(
+              (min, turn) =>
+                turn.turnIndex >= historyStartTurnIndex && (min === null || turn.startedAtMs < min)
+                  ? turn.startedAtMs
+                  : min,
+              null,
+            )
+          : null;
       for (const child of subagentChildren) {
         if (child.subagent?.parentThreadId !== thread.id) continue;
         const built = buildAppOwnedSubagentProjection({
@@ -4950,20 +5016,27 @@ export class IncrementalThreadProjection {
         });
         if (built === null) continue;
         projectedSubagents.push(built.subagent);
-        // Place the card right after its `delegate_task` tool call in the timeline when present.
-        const taskIdStr = child.subagent.taskId;
-        let insertAt = -1;
-        for (let i = workingRawItems.length - 1; i >= 0; i -= 1) {
-          const candidate = workingRawItems[i];
-          if (
-            candidate?.type === "dynamic_tool" &&
-            typeof candidate.output === "string" &&
-            candidate.output.includes(taskIdStr)
-          ) {
-            insertAt = i + 1;
-            break;
+        // Keep unloaded-turn subagents in `projection.subagents` for lineage, but defer their
+        // timeline cards until earlier history pages bring their owning turn into the window.
+        if (historyStartTurnIndex !== null) {
+          const parentTurn = child.subagent.parentTurnId
+            ? turnById.get(child.subagent.parentTurnId)
+            : undefined;
+          const isBeforeLoadedHistory =
+            parentTurn !== undefined
+              ? parentTurn.turnIndex < historyStartTurnIndex
+              : earliestLoadedTurnStartedAtMs !== null &&
+                child.createdAtMs < earliestLoadedTurnStartedAtMs;
+          if (isBeforeLoadedHistory) {
+            continue;
           }
         }
+        const insertAt = findSubagentTimelineInsertIndex(
+          workingRawItems,
+          child.subagent.taskId,
+          built.item.runId,
+          turnById,
+        );
         if (insertAt !== -1) {
           workingRawItems.splice(insertAt, 0, built.item);
         } else {
@@ -6753,10 +6826,161 @@ export function createKingsCodeRpcSessionLayer(
             userRenamed: options?.userRenamed ?? existing?.userRenamed ?? false,
           });
           if ("createdAtMs" in thread && typeof thread.createdAtMs === "number") {
-            cachedDaemonThreadsById.set(thread.id, thread as DaemonThread);
+            const fullThread = thread as DaemonThread;
+            cachedDaemonThreadsById.set(thread.id, fullThread);
             notifyParentOfChildSubagent(thread.subagent?.parentThreadId);
+            notifyPromptSuggestionListeners(fullThread);
           }
         };
+
+        const MAX_PROMPT_SUGGESTION_CACHE = 64;
+        const promptSuggestionCache = new Map<
+          string,
+          { readonly runId: RunId; readonly text: string } | null
+        >();
+        const promptSuggestionInFlight = new Set<string>();
+        const promptSuggestionListeners = new Map<
+          string,
+          Set<(suggestion: { readonly runId: RunId; readonly text: string } | null) => void>
+        >();
+
+        const emitPromptSuggestion = (
+          threadId: string,
+          suggestion: { readonly runId: RunId; readonly text: string } | null,
+        ) => {
+          const listeners = promptSuggestionListeners.get(threadId);
+          if (!listeners) return;
+          for (const listener of listeners) {
+            listener(suggestion);
+          }
+        };
+
+        const evaluatePromptSuggestionForThread = (thread: DaemonThread) => {
+          const listeners = promptSuggestionListeners.get(thread.id);
+          if (!listeners || listeners.size === 0) return;
+
+          if (
+            cachedServerSettings.promptSuggestionsEnabled !== true ||
+            thread.latestTurnId === null ||
+            thread.latestTurnStatus !== "completed" ||
+            thread.status === "running" ||
+            thread.status === "waiting_approval" ||
+            thread.sideChat ||
+            thread.botId !== null
+          ) {
+            emitPromptSuggestion(thread.id, null);
+            return;
+          }
+
+          const turnId = thread.latestTurnId;
+          const runId = RunId.make(turnId);
+          const cacheKey = `${thread.id}:${turnId}`;
+          if (promptSuggestionCache.has(cacheKey)) {
+            emitPromptSuggestion(thread.id, promptSuggestionCache.get(cacheKey) ?? null);
+            return;
+          }
+          if (promptSuggestionInFlight.has(cacheKey)) {
+            return;
+          }
+
+          const generator =
+            resolveThreadTitleGenerator(thread.projectId) ??
+            (thread.providerAgentId.trim().length > 0
+              ? {
+                  agentId: thread.providerAgentId,
+                  model: thread.model ?? null,
+                  configValues: [] as ReadonlyArray<AgentConfigValue>,
+                }
+              : null);
+          if (!generator) {
+            emitPromptSuggestion(thread.id, null);
+            return;
+          }
+
+          promptSuggestionInFlight.add(cacheKey);
+          void daemonClient
+            .request<ThreadSuggestPromptResult>("thread.suggest_prompt", {
+              threadId: thread.id,
+              textGenerationAgentId: generator.agentId,
+              ...(generator.model !== null ? { textGenerationModel: generator.model } : {}),
+              ...(generator.configValues.length > 0
+                ? { textGenerationConfigValues: [...generator.configValues] }
+                : {}),
+            })
+            .then((result) => {
+              const text = result.suggestion?.trim() ?? "";
+              const value = text.length > 0 ? { runId, text } : null;
+              if (promptSuggestionCache.size >= MAX_PROMPT_SUGGESTION_CACHE) {
+                const oldestKey = promptSuggestionCache.keys().next().value;
+                if (oldestKey !== undefined) promptSuggestionCache.delete(oldestKey);
+              }
+              promptSuggestionCache.set(cacheKey, value);
+              const latest = cachedDaemonThreadsById.get(thread.id);
+              if (!latest || latest.latestTurnId === turnId) {
+                emitPromptSuggestion(thread.id, value);
+              }
+            })
+            .catch(() => {
+              // Best-effort: omit suggestion silently on provider/timeout errors.
+            })
+            .finally(() => {
+              promptSuggestionInFlight.delete(cacheKey);
+            });
+        };
+
+        const notifyPromptSuggestionListeners = (thread: DaemonThread) => {
+          evaluatePromptSuggestionForThread(thread);
+        };
+
+        const createPromptSuggestionStream = (
+          threadId: string,
+        ): Stream.Stream<{ readonly runId: RunId; readonly text: string } | null, Error> =>
+          Stream.callback<{ readonly runId: RunId; readonly text: string } | null, Error>((queue) =>
+            Effect.acquireRelease(
+              Effect.sync(() => {
+                let closed = false;
+                const listener = (
+                  suggestion: { readonly runId: RunId; readonly text: string } | null,
+                ) => {
+                  if (!closed) {
+                    Queue.offerUnsafe(queue, suggestion);
+                  }
+                };
+                let set = promptSuggestionListeners.get(threadId);
+                if (!set) {
+                  set = new Set();
+                  promptSuggestionListeners.set(threadId, set);
+                }
+                set.add(listener);
+                Queue.offerUnsafe(queue, null);
+
+                const cached = cachedDaemonThreadsById.get(threadId);
+                if (cached) {
+                  evaluatePromptSuggestionForThread(cached);
+                } else {
+                  void daemonClient
+                    .request<ThreadGetResult>("thread.get", { threadId })
+                    .then((res) => {
+                      if (closed) return;
+                      recordCachedThread(res.thread);
+                    })
+                    .catch(() => {
+                      // Thread may be a local draft not yet persisted on the daemon.
+                    });
+                }
+
+                return () => {
+                  closed = true;
+                  const current = promptSuggestionListeners.get(threadId);
+                  if (current) {
+                    current.delete(listener);
+                    if (current.size === 0) promptSuggestionListeners.delete(threadId);
+                  }
+                };
+              }),
+              (cleanup) => Effect.sync(cleanup),
+            ),
+          );
 
         const shellThreadListeners = new Set<(thread: DaemonThread) => void>();
         /**
@@ -9266,6 +9490,7 @@ export function createKingsCodeRpcSessionLayer(
                     projectRootPath: cachedProjectsById.get(liveMeta.currentThread.projectId)
                       ?.rootPath,
                     subagentChildren: subagentChildrenFor(liveMeta.currentThread.id),
+                    historyStartTurnIndex,
                   });
                   const snapshotSequence = ++streamSeq;
                   liveThreadProjections.set(threadId, {
@@ -9344,6 +9569,7 @@ export function createKingsCodeRpcSessionLayer(
                     projectRootPath:
                       cachedProjectsById.get(liveMeta.currentThread.projectId)?.rootPath ?? null,
                     subagentChildren: subagentChildrenFor(liveMeta.currentThread.id),
+                    historyStartTurnIndex,
                   });
                   lastProjection = projection;
                   return {
@@ -10262,6 +10488,10 @@ export function createKingsCodeRpcSessionLayer(
           }
           if (method === ORCHESTRATION_V2_WS_METHODS.subscribeCommandOutput) {
             return createCommandOutputStream(payload as OrchestrationV2SubscribeCommandOutputInput);
+          }
+          if (method === ORCHESTRATION_V2_WS_METHODS.subscribePromptSuggestion) {
+            const { threadId } = payload as { readonly threadId: string };
+            return createPromptSuggestionStream(threadId);
           }
           if (method === WS_METHODS.providerAuthSubscribe) {
             return signIn.subscribe(payload as ProviderSetupInput);
@@ -12049,6 +12279,21 @@ export function createKingsCodeRpcSessionLayer(
               return runDaemonRpc("attachment.delete", {
                 attachmentId: input.attachmentId,
               }).pipe(Effect.asVoid);
+            }
+            case WS_METHODS.agentSessionsScan: {
+              return runDaemonRpc<DaemonAgentSessionScanResult>("agent_sessions.scan").pipe(
+                Effect.map((res) => mapAgentSessionScanResult(res)),
+              );
+            }
+            case WS_METHODS.agentSessionsImport: {
+              const input = payload as AgentSessionImportInput;
+              return runDaemonRpc<DaemonAgentSessionImportResult>(
+                "agent_sessions.import",
+                agentSessionImportParams(input),
+              ).pipe(
+                Effect.map(mapAgentSessionImportResult),
+                Effect.mapError((error) => mapAgentSessionImportError(error, input)),
+              );
             }
             case WS_METHODS.assetsPersistChatAttachments: {
               const input = payload as PersistChatAttachmentsInput;

@@ -419,17 +419,25 @@ const BOOTSTRAP_SCRIPT = `(function(){var s=document.getElementById("t3-theme"),
 
 // The tag patterns below stop at the next `<` outside a quoted value, so matching stays linear in
 // the length of the document.
-function bootstrapMarkup(markup: string): string {
+/**
+ * The theme style and bootstrap script every published page gets, independent of the page. The
+ * KingsCode daemon embeds a copy (`crates/daemon/src/mcp/tools/html_render_bootstrap.html`), which
+ * `htmlRenderBootstrapAsset.test.ts` keeps in sync.
+ */
+export function htmlRenderBootstrapHead(): string {
   const dark = htmlRenderTheme(T3_CODE_DARK_THEME_COLORS, "dark");
   const light = htmlRenderTheme(T3_CODE_LIGHT_THEME_COLORS, "light");
   const defaultCss = `${rootRule(dark)}@media (prefers-color-scheme: light){${rootRule(light)}}${BASE_CSS}`;
+  return `<style id="t3-theme">${defaultCss}</style><script>${BOOTSTRAP_SCRIPT}</script>`;
+}
+
+function bootstrapMarkup(markup: string): string {
   return [
     /<meta\s[^<>]*charset/i.test(markup.slice(0, 4096)) ? "" : '<meta charset="utf-8">',
     /<meta\s(?:[^"'<>]|"[^"]*"|'[^']*')*name\s*=\s*["']?viewport/i.test(markup)
       ? ""
       : '<meta name="viewport" content="width=device-width, initial-scale=1">',
-    `<style id="t3-theme">${defaultCss}</style>`,
-    `<script>${BOOTSTRAP_SCRIPT}</script>`,
+    htmlRenderBootstrapHead(),
   ].join("");
 }
 

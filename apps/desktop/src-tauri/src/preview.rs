@@ -6,6 +6,7 @@
 //! callers) and may navigate only to `http:`, `https:`, and `about:blank`.
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -15,6 +16,7 @@ use tauri::webview::{NewWindowResponse, PageLoadEvent, WebviewBuilder};
 use tauri::{
     Emitter, EventTarget, LogicalPosition, LogicalSize, Manager, Rect, Webview, WebviewUrl,
 };
+use tokio::sync::oneshot;
 use tracing::{debug, warn};
 use url::Url;
 
@@ -29,6 +31,30 @@ const MAX_ZOOM_FACTOR: f64 = 5.0;
 const MAX_FAVICON_DATA_URL_BYTES: usize = 8_192;
 const DEFAULT_PROFILE_ID: &str = "default";
 const INCOGNITO_PROFILE_ID: &str = "incognito";
+const MAX_PICK_SENTINEL_FRAGMENT_BYTES: usize = 32_768;
+const MAX_PICK_JSON_BYTES: usize = 24_576;
+const MAX_PICK_HTML_BYTES: usize = 4_000;
+const MAX_PICK_STYLES_BYTES: usize = 2_048;
+const MAX_PICK_SELECTOR_BYTES: usize = 1_024;
+const MAX_PICK_URL_BYTES: usize = 4_096;
+const MAX_PICK_TITLE_BYTES: usize = 512;
+const MAX_PICK_TAG_BYTES: usize = 64;
+const MAX_PICK_STYLE_VALUE_BYTES: usize = 256;
+const ALLOWED_PICK_STYLE_PROPERTIES: [&str; 13] = [
+    "display",
+    "position",
+    "color",
+    "background-color",
+    "font-size",
+    "font-family",
+    "font-weight",
+    "line-height",
+    "padding",
+    "margin",
+    "width",
+    "height",
+    "border-radius",
+];
 /// A hidden preview tab's webview is destroyed after it has been hidden this long; the tab
 /// keeps its URL, title and settings and gets a new webview the next time it is shown.
 const PREVIEW_IDLE_TTL: Duration = Duration::from_secs(5 * 60);
@@ -132,6 +158,36 @@ struct PreviewNewWindowPayload {
     background: bool,
 }
 
+/// Bounding box of a picked element in viewport CSS pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewPickedElementRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// Sanitized element metadata returned by `preview_pick_element`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewPickedElementPayload {
+    pub page_url: String,
+    pub page_title: Option<String>,
+    pub tag_name: String,
+    pub selector: Option<String>,
+    pub html_preview: String,
+    pub styles: String,
+    pub rect: PreviewPickedElementRect,
+    pub picked_at_ms: i64,
+}
+
+struct PendingElementPick {
+    nonce: String,
+    expected_label: String,
+    sender: oneshot::Sender<Option<PreviewPickedElementPayload>>,
+}
+
 struct PreviewTabRecord {
     label: String,
     profile_id: String,
@@ -159,6 +215,10 @@ struct PreviewTabRecord {
     /// How many times the webview was rebuilt; part of its label, so a new webview never
     /// takes the label of one still closing.
     generation: u32,
+    /// Whether the active environment allows direct annotation submission.
+    annotation_send_enabled: bool,
+    /// At most one in-flight element picker session per tab.
+    pending_pick: Option<PendingElementPick>,
     #[cfg(target_os = "macos")]
     kvo_observer: Option<macos::SendableKvoObserver>,
 }
@@ -653,6 +713,7 @@ fn apply_native_nav_snapshot(
         if let Some(ref url) = snapshot.url
             && !url.is_empty()
             && url != "about:blank"
+            && !is_sentinel_url_str(url)
             && record.url != *url
         {
             record.url = url.clone();
@@ -710,6 +771,9 @@ fn spawn_child_webview(
     tab_id: &str,
     spec: WebviewSpec,
 ) -> Result<Webview, String> {
+    let app_for_nav = app.clone();
+    let tab_id_for_nav = tab_id.to_string();
+    let label_for_nav = spec.label.clone();
     let app_for_new_window = app.clone();
     let tab_id_for_new_window = tab_id.to_string();
     let app_for_title = app.clone();
@@ -720,7 +784,13 @@ fn spawn_child_webview(
     let mut builder = WebviewBuilder::new(&spec.label, WebviewUrl::External(spec.url))
         .devtools(spec.devtools)
         .focused(false)
-        .on_navigation(navigation::is_allowed_preview_navigation_url)
+        .on_navigation(move |url| {
+            if navigation::is_preview_pick_sentinel_url(url) {
+                handle_pick_sentinel_navigation(&app_for_nav, &tab_id_for_nav, &label_for_nav, url);
+                return false;
+            }
+            navigation::is_allowed_preview_navigation_url(url)
+        })
         .on_new_window(move |url, _features| {
             if navigation::is_allowed_preview_navigation_url(&url) && url.as_str() != "about:blank"
             {
@@ -776,6 +846,7 @@ fn spawn_child_webview(
                     {
                         match event_kind {
                             PageLoadEvent::Started => {
+                                cancel_pending_pick(record);
                                 record.committed_current_load = true;
                                 record.load_failed = None;
                                 if loaded_url != "about:blank" {
@@ -1017,6 +1088,8 @@ pub fn preview_create_tab(
         hidden_since: Instant::now(),
         devtools: false,
         generation: 0,
+        annotation_send_enabled: false,
+        pending_pick: None,
         #[cfg(target_os = "macos")]
         kvo_observer: None,
     };
@@ -1096,6 +1169,7 @@ impl DetachedWebview {
 
 /// Marks the tab as having no webview and returns the one it had, to close.
 fn detach_webview(record: &mut PreviewTabRecord) -> DetachedWebview {
+    cancel_pending_pick(record);
     record.live = false;
     DetachedWebview {
         label: record.label.clone(),
@@ -1352,6 +1426,7 @@ pub fn preview_navigate(
     let payload_opt = {
         let mut guard = manager.tabs.lock();
         guard.get_mut(&tab_id).map(|record| {
+            cancel_pending_pick(record);
             record.committed_current_load = false;
             record.load_failed = None;
             if url_str == "about:blank" {
@@ -1387,6 +1462,9 @@ pub fn preview_go_back(
         Ok(found) => found,
         Err(err) => return Err(err),
     };
+    if let Some(record) = manager.tabs.lock().get_mut(&tab_id) {
+        cancel_pending_pick(record);
+    }
     #[cfg(target_os = "macos")]
     {
         if let Err(err) = webview.with_webview(|platform| {
@@ -1417,6 +1495,9 @@ pub fn preview_go_forward(
         Ok(found) => found,
         Err(err) => return Err(err),
     };
+    if let Some(record) = manager.tabs.lock().get_mut(&tab_id) {
+        cancel_pending_pick(record);
+    }
     #[cfg(target_os = "macos")]
     {
         if let Err(err) = webview.with_webview(|platform| {
@@ -1470,6 +1551,7 @@ fn reload_impl(
         let mut guard = manager.tabs.lock();
         match guard.get_mut(tab_id) {
             Some(record) => {
+                cancel_pending_pick(record);
                 let retry = if record.load_failed.is_some() {
                     record
                         .pending_url
@@ -1799,6 +1881,862 @@ pub fn preview_clear_browsing_data(
         }
         Ok(())
     }
+}
+
+const PICKER_CLEANUP_SCRIPT: &str = r#"(() => {
+  if (typeof window.__kingscodeElementPickerCleanup === "function") {
+    try {
+      window.__kingscodeElementPickerCleanup();
+    } catch (_) {}
+  }
+})();"#;
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawPickedRect {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawPickedElement {
+    page_url: Option<String>,
+    page_title: Option<String>,
+    tag_name: String,
+    selector: Option<String>,
+    #[serde(default)]
+    html_preview: String,
+    #[serde(default)]
+    styles: HashMap<String, String>,
+    rect: Option<RawPickedRect>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawPickSentinelMessage {
+    nonce: String,
+    action: String,
+    element: Option<RawPickedElement>,
+}
+
+#[derive(Debug, PartialEq)]
+enum PickSentinelOutcome {
+    Picked(PreviewPickedElementPayload),
+    Cancelled,
+}
+
+#[derive(Debug, PartialEq)]
+enum PickSentinelError {
+    Ignored(String),
+    MalformedAuthorizedPayload(String),
+}
+
+/// Used by the macOS native navigation-state sync, which can observe the denied sentinel URL.
+#[cfg(target_os = "macos")]
+fn is_sentinel_url_str(raw: &str) -> bool {
+    match Url::parse(raw) {
+        Ok(parsed) => navigation::is_preview_pick_sentinel_url(&parsed),
+        Err(_) => false,
+    }
+}
+
+fn cancel_pending_pick(record: &mut PreviewTabRecord) {
+    if let Some(pending) = record.pending_pick.take() {
+        let _ = pending.sender.send(None);
+    }
+}
+
+fn generate_pick_nonce() -> Result<String, String> {
+    let mut bytes = [0u8; 16];
+    if let Err(err) = getrandom::fill(&mut bytes) {
+        return Err(format!("Failed to generate element picker nonce: {err}"));
+    }
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    Ok(hex)
+}
+
+fn constant_time_eq(lhs: &str, rhs: &str) -> bool {
+    let lhs_bytes = lhs.as_bytes();
+    let rhs_bytes = rhs.as_bytes();
+    if lhs_bytes.len() != rhs_bytes.len() {
+        return false;
+    }
+    let mut diff: u8 = 0;
+    for (left, right) in lhs_bytes.iter().zip(rhs_bytes.iter()) {
+        diff |= left ^ right;
+    }
+    diff == 0
+}
+
+fn decode_hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_percent_encoded_utf8(input: &str, max_decoded_bytes: usize) -> Result<String, String> {
+    let mut decoded = Vec::with_capacity(input.len().min(max_decoded_bytes));
+    let mut iter = input.as_bytes().iter().copied();
+    while let Some(byte) = iter.next() {
+        let next_byte = if byte == b'%' {
+            let Some(high_raw) = iter.next() else {
+                return Err("Truncated percent-encoding in picker payload".to_string());
+            };
+            let Some(low_raw) = iter.next() else {
+                return Err("Truncated percent-encoding in picker payload".to_string());
+            };
+            let (Some(high), Some(low)) = (decode_hex_nibble(high_raw), decode_hex_nibble(low_raw))
+            else {
+                return Err("Invalid hex escape in picker payload".to_string());
+            };
+            (high << 4) | low
+        } else {
+            byte
+        };
+        if decoded.len() >= max_decoded_bytes {
+            return Err("Picker payload exceeds decoded size limit".to_string());
+        }
+        decoded.push(next_byte);
+    }
+    match String::from_utf8(decoded) {
+        Ok(text) => Ok(text),
+        Err(_) => Err("Picker payload is not valid UTF-8".to_string()),
+    }
+}
+
+fn truncate_utf8_bytes(input: &str, max_bytes: usize, append_ellipsis: bool) -> String {
+    if input.len() <= max_bytes {
+        return input.to_string();
+    }
+    const ELLIPSIS: &str = "…";
+    let budget = if append_ellipsis {
+        max_bytes.saturating_sub(ELLIPSIS.len())
+    } else {
+        max_bytes
+    };
+    let mut end = 0usize;
+    for (idx, ch) in input.char_indices() {
+        let next_end = idx.saturating_add(ch.len_utf8());
+        if next_end > budget {
+            break;
+        }
+        end = next_end;
+    }
+    let prefix = match input.get(..end) {
+        Some(slice) => slice,
+        None => "",
+    };
+    if append_ellipsis && max_bytes >= ELLIPSIS.len() {
+        let mut out = String::with_capacity(prefix.len() + ELLIPSIS.len());
+        out.push_str(prefix);
+        out.push_str(ELLIPSIS);
+        out
+    } else {
+        prefix.to_string()
+    }
+}
+
+fn sanitize_single_line_text(input: &str, max_bytes: usize) -> String {
+    let cleaned: String = input.chars().filter(|ch| !ch.is_control()).collect();
+    let trimmed = cleaned.trim();
+    truncate_utf8_bytes(trimmed, max_bytes, false)
+}
+
+fn sanitize_tag_name(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() || trimmed.len() > MAX_PICK_TAG_BYTES {
+        return None;
+    }
+    let mut chars = trimmed.chars();
+    let Some(first) = chars.next() else {
+        return None;
+    };
+    if !first.is_ascii_alphabetic() {
+        return None;
+    }
+    if !chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == ':') {
+        return None;
+    }
+    Some(trimmed)
+}
+
+fn format_allowlisted_styles(raw: &HashMap<String, String>) -> String {
+    let mut out = String::new();
+    for prop in ALLOWED_PICK_STYLE_PROPERTIES {
+        let Some(value) = raw.get(prop) else {
+            continue;
+        };
+        let clean = sanitize_single_line_text(value, MAX_PICK_STYLE_VALUE_BYTES);
+        if clean.is_empty() {
+            continue;
+        }
+        let line_len = prop.len() + 2 + clean.len() + 1;
+        let sep_len = usize::from(!out.is_empty());
+        if out.len() + sep_len + line_len > MAX_PICK_STYLES_BYTES {
+            break;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(prop);
+        out.push_str(": ");
+        out.push_str(&clean);
+        out.push(';');
+    }
+    out
+}
+
+fn sanitize_picked_rect(raw: Option<RawPickedRect>) -> PreviewPickedElementRect {
+    let Some(rect) = raw else {
+        return PreviewPickedElementRect {
+            x: 0.0,
+            y: 0.0,
+            width: 0.0,
+            height: 0.0,
+        };
+    };
+    PreviewPickedElementRect {
+        x: if rect.x.is_finite() { rect.x } else { 0.0 },
+        y: if rect.y.is_finite() { rect.y } else { 0.0 },
+        width: if rect.width.is_finite() {
+            rect.width.max(0.0)
+        } else {
+            0.0
+        },
+        height: if rect.height.is_finite() {
+            rect.height.max(0.0)
+        } else {
+            0.0
+        },
+    }
+}
+
+fn resolve_picked_page_url(raw: Option<&str>, fallback_page_url: &str) -> Option<String> {
+    if let Some(candidate) = raw
+        && candidate.len() <= MAX_PICK_URL_BYTES
+        && let Ok(parsed) = navigation::validate_preview_url(candidate)
+        && parsed.as_str() != "about:blank"
+    {
+        return Some(parsed.as_str().to_string());
+    }
+    if fallback_page_url.len() <= MAX_PICK_URL_BYTES
+        && let Ok(parsed) = navigation::validate_preview_url(fallback_page_url)
+        && parsed.as_str() != "about:blank"
+    {
+        return Some(parsed.as_str().to_string());
+    }
+    None
+}
+
+fn parse_pick_sentinel_url(
+    url: &Url,
+    expected_nonce: &str,
+    fallback_page_url: &str,
+    picked_at_ms: i64,
+) -> Result<PickSentinelOutcome, PickSentinelError> {
+    if !navigation::is_preview_pick_sentinel_url(url) {
+        return Err(PickSentinelError::Ignored(
+            "URL is not the element picker sentinel".to_string(),
+        ));
+    }
+    if expected_nonce.is_empty() {
+        return Err(PickSentinelError::Ignored(
+            "No active nonce for element picker".to_string(),
+        ));
+    }
+    let Some(fragment) = url.fragment() else {
+        return Err(PickSentinelError::Ignored(
+            "Missing fragment on element picker sentinel URL".to_string(),
+        ));
+    };
+    if fragment.is_empty() || fragment.len() > MAX_PICK_SENTINEL_FRAGMENT_BYTES {
+        return Err(PickSentinelError::Ignored(
+            "Element picker sentinel fragment is empty or exceeds size cap".to_string(),
+        ));
+    }
+    let json_text = match decode_percent_encoded_utf8(fragment, MAX_PICK_JSON_BYTES) {
+        Ok(decoded) => decoded,
+        Err(err) => return Err(PickSentinelError::Ignored(err)),
+    };
+    let parsed: RawPickSentinelMessage = match serde_json::from_str(&json_text) {
+        Ok(value) => value,
+        Err(err) => {
+            return Err(PickSentinelError::Ignored(format!(
+                "Invalid JSON in element picker sentinel: {err}"
+            )));
+        }
+    };
+    if !constant_time_eq(&parsed.nonce, expected_nonce) {
+        return Err(PickSentinelError::Ignored(
+            "Element picker nonce mismatch".to_string(),
+        ));
+    }
+
+    match parsed.action.as_str() {
+        "cancel" => Ok(PickSentinelOutcome::Cancelled),
+        "pick" => {
+            let Some(raw_el) = parsed.element else {
+                return Err(PickSentinelError::MalformedAuthorizedPayload(
+                    "Missing element payload for pick action".to_string(),
+                ));
+            };
+            let Some(tag_name) = sanitize_tag_name(&raw_el.tag_name) else {
+                return Err(PickSentinelError::MalformedAuthorizedPayload(
+                    "Invalid tagName in picked element".to_string(),
+                ));
+            };
+            let Some(page_url) =
+                resolve_picked_page_url(raw_el.page_url.as_deref(), fallback_page_url)
+            else {
+                return Err(PickSentinelError::MalformedAuthorizedPayload(
+                    "Picked element has no valid http/https page URL".to_string(),
+                ));
+            };
+            let page_title = raw_el
+                .page_title
+                .as_deref()
+                .map(|title| sanitize_single_line_text(title, MAX_PICK_TITLE_BYTES))
+                .filter(|title| !title.is_empty());
+            let selector = raw_el
+                .selector
+                .as_deref()
+                .map(|sel| sanitize_single_line_text(sel, MAX_PICK_SELECTOR_BYTES))
+                .filter(|sel| !sel.is_empty());
+            let normalized_html = raw_el
+                .html_preview
+                .replace("\r\n", "\n")
+                .trim_matches('\n')
+                .to_string();
+            let html_preview = truncate_utf8_bytes(&normalized_html, MAX_PICK_HTML_BYTES, true);
+            let styles = format_allowlisted_styles(&raw_el.styles);
+            let rect = sanitize_picked_rect(raw_el.rect);
+            Ok(PickSentinelOutcome::Picked(PreviewPickedElementPayload {
+                page_url,
+                page_title,
+                tag_name,
+                selector,
+                html_preview,
+                styles,
+                rect,
+                picked_at_ms,
+            }))
+        }
+        other => Err(PickSentinelError::MalformedAuthorizedPayload(format!(
+            "Unsupported element picker action: {other}"
+        ))),
+    }
+}
+
+fn handle_pick_sentinel_navigation(
+    app: &tauri::AppHandle,
+    tab_id: &str,
+    expected_label: &str,
+    url: &Url,
+) {
+    let Some(manager) = app.try_state::<PreviewManager>() else {
+        return;
+    };
+    let resolution = {
+        let mut guard = manager.tabs.lock();
+        let Some(record) = guard.get_mut(tab_id) else {
+            return;
+        };
+        if !should_apply_tab_update(record.live, &record.label, expected_label) {
+            return;
+        }
+        let outcome = {
+            let Some(pending) = record.pending_pick.as_ref() else {
+                return;
+            };
+            if pending.expected_label != expected_label {
+                return;
+            }
+            parse_pick_sentinel_url(url, &pending.nonce, &record.url, now_ms())
+        };
+        match outcome {
+            Ok(PickSentinelOutcome::Picked(payload)) => record
+                .pending_pick
+                .take()
+                .map(|pending| (pending.sender, Some(payload))),
+            Ok(PickSentinelOutcome::Cancelled) => record
+                .pending_pick
+                .take()
+                .map(|pending| (pending.sender, None)),
+            Err(PickSentinelError::MalformedAuthorizedPayload(reason)) => {
+                warn!(tab_id, reason = %reason, "malformed authorized element picker payload; cancelling pick");
+                record
+                    .pending_pick
+                    .take()
+                    .map(|pending| (pending.sender, None))
+            }
+            Err(PickSentinelError::Ignored(reason)) => {
+                debug!(tab_id, reason = %reason, "ignored invalid element picker sentinel navigation");
+                None
+            }
+        }
+    };
+    if let Some((sender, result)) = resolution {
+        let _ = sender.send(result);
+    }
+}
+
+fn build_element_picker_script(nonce: &str) -> Result<String, String> {
+    let nonce_json = match serde_json::to_string(nonce) {
+        Ok(encoded) => encoded,
+        Err(err) => return Err(format!("Failed to encode picker nonce: {err}")),
+    };
+    let sentinel_prefix = format!("https://{}/#", navigation::PREVIEW_PICK_SENTINEL_HOST);
+    let sentinel_prefix_json = match serde_json::to_string(&sentinel_prefix) {
+        Ok(encoded) => encoded,
+        Err(err) => return Err(format!("Failed to encode picker sentinel URL: {err}")),
+    };
+    Ok(format!(
+        r##"(() => {{
+  const NONCE = {nonce_json};
+  const SENTINEL_PREFIX = {sentinel_prefix_json};
+  const STYLE_PROPS = [
+    "display",
+    "position",
+    "color",
+    "background-color",
+    "font-size",
+    "font-family",
+    "font-weight",
+    "line-height",
+    "padding",
+    "margin",
+    "width",
+    "height",
+    "border-radius"
+  ];
+  const MAX_HTML_CHARS = 4000;
+  const MAX_ENCODED_FRAGMENT_BYTES = 28000;
+
+  if (typeof window.__kingscodeElementPickerCleanup === "function") {{
+    try {{
+      window.__kingscodeElementPickerCleanup();
+    }} catch (_) {{}}
+  }}
+
+  const rootDocEl = document.documentElement;
+  if (!rootDocEl) {{
+    return;
+  }}
+
+  const host = document.createElement("div");
+  host.setAttribute("data-kingscode-picker-host", "1");
+  host.style.cssText =
+    "all:initial!important;position:fixed!important;inset:0!important;width:100vw!important;height:100vh!important;z-index:2147483647!important;pointer-events:none!important;";
+
+  const shadow = host.attachShadow({{ mode: "closed" }});
+  const box = document.createElement("div");
+  box.style.cssText =
+    "position:fixed;box-sizing:border-box;display:none;pointer-events:none;border:2px solid #2563eb;background:rgba(37,99,235,0.14);border-radius:3px;box-shadow:0 0 0 1px rgba(255,255,255,0.75);";
+
+  const label = document.createElement("div");
+  label.style.cssText =
+    "position:fixed;display:none;pointer-events:none;max-width:360px;padding:3px 7px;border-radius:4px;background:rgba(15,23,42,0.94);color:#f8fafc;font:500 11px/1.35 ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;box-shadow:0 2px 8px rgba(0,0,0,0.28);";
+
+  shadow.appendChild(box);
+  shadow.appendChild(label);
+  rootDocEl.appendChild(host);
+
+  const cursorStyle = document.createElement("style");
+  cursorStyle.setAttribute("data-kingscode-picker-cursor", "1");
+  cursorStyle.textContent = "* {{ cursor: crosshair !important; }}";
+  (document.head || rootDocEl).appendChild(cursorStyle);
+
+  let currentTarget = null;
+  let rafId = null;
+  let cleanedUp = false;
+  let sent = false;
+
+  const cssEscape = (value) => {{
+    if (typeof CSS !== "undefined" && typeof CSS.escape === "function") {{
+      return CSS.escape(value);
+    }}
+    return String(value).replace(/([^\w-])/g, "\\$1");
+  }};
+
+  const isUnique = (selector) => {{
+    try {{
+      return document.querySelectorAll(selector).length === 1;
+    }} catch (_) {{
+      return false;
+    }}
+  }};
+
+  const testIdSelector = (el) => {{
+    const raw = el.getAttribute ? el.getAttribute("data-testid") : null;
+    if (!raw) return null;
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    const attrVal = trimmed.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+    const candidate = '[data-testid="' + attrVal + '"]';
+    return isUnique(candidate) ? candidate : null;
+  }};
+
+  const idSelector = (el) => {{
+    if (!el.id) return null;
+    const trimmed = el.id.trim();
+    if (!trimmed) return null;
+    const candidate = "#" + cssEscape(trimmed);
+    return isUnique(candidate) ? candidate : null;
+  }};
+
+  const buildSelector = (el) => {{
+    if (!el || el.nodeType !== 1) return "";
+    const directTestId = testIdSelector(el);
+    if (directTestId) return directTestId;
+    const directId = idSelector(el);
+    if (directId) return directId;
+
+    const parts = [];
+    let node = el;
+    while (node && node.nodeType === 1) {{
+      if (node !== el) {{
+        const ancTestId = testIdSelector(node);
+        if (ancTestId) {{
+          parts.unshift(ancTestId);
+          break;
+        }}
+        const ancId = idSelector(node);
+        if (ancId) {{
+          parts.unshift(ancId);
+          break;
+        }}
+      }}
+      const tag = node.tagName.toLowerCase();
+      const parent = node.parentElement;
+      if (!parent || tag === "html" || tag === "body") {{
+        parts.unshift(tag);
+        if (isUnique(parts.join(" > "))) break;
+        node = parent;
+        continue;
+      }}
+      let sameTagCount = 0;
+      let index = 0;
+      const children = parent.children;
+      for (let i = 0; i < children.length; i += 1) {{
+        const sibling = children[i];
+        if (sibling && sibling.tagName === node.tagName) {{
+          sameTagCount += 1;
+          if (sibling === node) index = sameTagCount;
+        }}
+      }}
+      const segment = sameTagCount > 1 ? tag + ":nth-of-type(" + index + ")" : tag;
+      parts.unshift(segment);
+      if (isUnique(parts.join(" > "))) break;
+      node = parent;
+    }}
+    return parts.join(" > ").slice(0, 1024);
+  }};
+
+  const shortBadgeLabel = (el) => {{
+    const tag = el.tagName ? el.tagName.toLowerCase() : "element";
+    const testId = el.getAttribute ? el.getAttribute("data-testid") : null;
+    if (testId && testId.trim()) {{
+      return tag + '[data-testid="' + testId.trim() + '"]';
+    }}
+    if (el.id && el.id.trim()) {{
+      return tag + "#" + el.id.trim();
+    }}
+    if (typeof el.className === "string" && el.className.trim()) {{
+      const classes = el.className
+        .trim()
+        .split(/\s+/)
+        .slice(0, 2)
+        .map((c) => "." + c)
+        .join("");
+      if (classes) return tag + classes;
+    }}
+    return tag;
+  }};
+
+  const elementAt = (x, y) => {{
+    const hit = document.elementFromPoint(x, y);
+    if (!hit || hit === host || host.contains(hit)) return null;
+    return hit;
+  }};
+
+  const paintHighlight = () => {{
+    rafId = null;
+    if (cleanedUp) return;
+    if (!currentTarget || !currentTarget.isConnected) {{
+      box.style.display = "none";
+      label.style.display = "none";
+      return;
+    }}
+    const rect = currentTarget.getBoundingClientRect();
+    if (rect.width <= 0 && rect.height <= 0) {{
+      box.style.display = "none";
+      label.style.display = "none";
+      return;
+    }}
+    box.style.display = "block";
+    box.style.left = rect.left + "px";
+    box.style.top = rect.top + "px";
+    box.style.width = rect.width + "px";
+    box.style.height = rect.height + "px";
+
+    label.textContent =
+      shortBadgeLabel(currentTarget) +
+      " \u00b7 " +
+      Math.round(rect.width) +
+      "\u00d7" +
+      Math.round(rect.height);
+    label.style.display = "block";
+    const badgeHeight = 24;
+    const preferTop = rect.top >= badgeHeight + 8;
+    const top = preferTop
+      ? Math.max(4, rect.top - badgeHeight - 4)
+      : Math.min(window.innerHeight - badgeHeight - 4, rect.bottom + 6);
+    const maxLeft = Math.max(4, window.innerWidth - Math.min(360, label.offsetWidth || 160) - 8);
+    const left = Math.min(Math.max(4, rect.left), maxLeft);
+    label.style.top = top + "px";
+    label.style.left = left + "px";
+  }};
+
+  const schedulePaint = () => {{
+    if (cleanedUp || rafId !== null) return;
+    rafId = window.requestAnimationFrame(paintHighlight);
+  }};
+
+  const sendSentinel = (payload) => {{
+    if (sent) return;
+    sent = true;
+    let encoded = encodeURIComponent(JSON.stringify(payload));
+    while (
+      encoded.length > MAX_ENCODED_FRAGMENT_BYTES &&
+      payload.element &&
+      typeof payload.element.htmlPreview === "string" &&
+      payload.element.htmlPreview.length > 0
+    ) {{
+      const nextLen = Math.floor(payload.element.htmlPreview.length / 2);
+      payload.element.htmlPreview = payload.element.htmlPreview.slice(0, nextLen);
+      encoded = encodeURIComponent(JSON.stringify(payload));
+    }}
+    window.location.assign(SENTINEL_PREFIX + encoded);
+  }};
+
+  const extractElement = (el) => {{
+    const rect = el.getBoundingClientRect();
+    const styles = {{}};
+    try {{
+      const computed = window.getComputedStyle(el);
+      if (computed) {{
+        for (const prop of STYLE_PROPS) {{
+          const val = computed.getPropertyValue(prop);
+          if (val && val.trim()) {{
+            styles[prop] = val.trim().slice(0, 256);
+          }}
+        }}
+      }}
+    }} catch (_) {{}}
+    let htmlPreview = "";
+    try {{
+      htmlPreview = String(el.outerHTML || "").slice(0, MAX_HTML_CHARS);
+    }} catch (_) {{}}
+    return {{
+      pageUrl: String(window.location.href || ""),
+      pageTitle: document.title ? String(document.title) : null,
+      tagName: el.tagName ? el.tagName.toLowerCase() : "div",
+      selector: buildSelector(el) || null,
+      htmlPreview,
+      styles,
+      rect: {{
+        x: Math.round(rect.left * 100) / 100,
+        y: Math.round(rect.top * 100) / 100,
+        width: Math.round(rect.width * 100) / 100,
+        height: Math.round(rect.height * 100) / 100
+      }}
+    }};
+  }};
+
+  const onMove = (event) => {{
+    currentTarget = elementAt(event.clientX, event.clientY);
+    schedulePaint();
+  }};
+
+  const onSuppress = (event) => {{
+    event.preventDefault();
+    event.stopImmediatePropagation();
+  }};
+
+  const onClick = (event) => {{
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    if (event.button !== 0) return;
+    const picked = elementAt(event.clientX, event.clientY) || currentTarget;
+    if (!picked || picked === host) return;
+    const payload = {{
+      nonce: NONCE,
+      action: "pick",
+      element: extractElement(picked)
+    }};
+    cleanup();
+    sendSentinel(payload);
+  }};
+
+  const onKeyDown = (event) => {{
+    if (event.key !== "Escape") return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    cleanup();
+    sendSentinel({{ nonce: NONCE, action: "cancel" }});
+  }};
+
+  const onViewportChange = () => {{
+    schedulePaint();
+  }};
+
+  const cleanup = () => {{
+    if (cleanedUp) return;
+    cleanedUp = true;
+    if (rafId !== null) {{
+      window.cancelAnimationFrame(rafId);
+      rafId = null;
+    }}
+    window.removeEventListener("pointermove", onMove, true);
+    window.removeEventListener("mousemove", onMove, true);
+    window.removeEventListener("pointerdown", onSuppress, true);
+    window.removeEventListener("mousedown", onSuppress, true);
+    window.removeEventListener("pointerup", onSuppress, true);
+    window.removeEventListener("mouseup", onSuppress, true);
+    window.removeEventListener("contextmenu", onSuppress, true);
+    window.removeEventListener("click", onClick, true);
+    window.removeEventListener("keydown", onKeyDown, true);
+    window.removeEventListener("scroll", onViewportChange, true);
+    window.removeEventListener("resize", onViewportChange, true);
+    if (host.parentNode) host.parentNode.removeChild(host);
+    if (cursorStyle.parentNode) cursorStyle.parentNode.removeChild(cursorStyle);
+    if (window.__kingscodeElementPickerCleanup === cleanup) {{
+      delete window.__kingscodeElementPickerCleanup;
+    }}
+  }};
+
+  window.__kingscodeElementPickerCleanup = cleanup;
+  window.addEventListener("pointermove", onMove, true);
+  window.addEventListener("mousemove", onMove, true);
+  window.addEventListener("pointerdown", onSuppress, true);
+  window.addEventListener("mousedown", onSuppress, true);
+  window.addEventListener("pointerup", onSuppress, true);
+  window.addEventListener("mouseup", onSuppress, true);
+  window.addEventListener("contextmenu", onSuppress, true);
+  window.addEventListener("click", onClick, true);
+  window.addEventListener("keydown", onKeyDown, true);
+  window.addEventListener("scroll", onViewportChange, true);
+  window.addEventListener("resize", onViewportChange, true);
+}})();"##
+    ))
+}
+
+/// Starts interactive element picking in the preview child webview and awaits either a picked
+/// element or cancellation (`Ok(None)`). Only one pending pick per tab is active at a time.
+#[tauri::command]
+pub async fn preview_pick_element(
+    app: tauri::AppHandle,
+    manager: tauri::State<'_, PreviewManager>,
+    tab_id: String,
+) -> Result<Option<PreviewPickedElementPayload>, String> {
+    let (label, webview) = match lookup_webview(&app, &manager, &tab_id) {
+        Ok(found) => found,
+        Err(err) => return Err(err),
+    };
+
+    let nonce = match generate_pick_nonce() {
+        Ok(value) => value,
+        Err(err) => return Err(err),
+    };
+    let script = match build_element_picker_script(&nonce) {
+        Ok(value) => value,
+        Err(err) => return Err(err),
+    };
+
+    let (sender, receiver) = oneshot::channel();
+    {
+        let mut guard = manager.tabs.lock();
+        let Some(record) = guard.get_mut(&tab_id) else {
+            return Err(format!("Unknown preview tab: {tab_id}"));
+        };
+        if record.load_failed.is_some() || record.url.is_empty() || record.url == "about:blank" {
+            cancel_pending_pick(record);
+            return Ok(None);
+        }
+        cancel_pending_pick(record);
+        record.pending_pick = Some(PendingElementPick {
+            nonce: nonce.clone(),
+            expected_label: label.clone(),
+            sender,
+        });
+    }
+
+    if let Err(err) = webview.eval(&script) {
+        let mut guard = manager.tabs.lock();
+        if let Some(record) = guard.get_mut(&tab_id)
+            && let Some(ref pending) = record.pending_pick
+            && constant_time_eq(&pending.nonce, &nonce)
+        {
+            record.pending_pick = None;
+        }
+        return Err(format!("Failed to inject element picker script: {err}"));
+    }
+
+    match receiver.await {
+        Ok(picked) => Ok(picked),
+        Err(_) => Ok(None),
+    }
+}
+
+/// Cancels any active element picker session on a preview tab and removes its in-page overlay.
+#[tauri::command]
+pub fn preview_cancel_pick_element(
+    app: tauri::AppHandle,
+    manager: tauri::State<'_, PreviewManager>,
+    tab_id: String,
+) -> Result<(), String> {
+    let label_opt = {
+        let mut guard = manager.tabs.lock();
+        match guard.get_mut(&tab_id) {
+            Some(record) => {
+                cancel_pending_pick(record);
+                if record.live {
+                    Some(record.label.clone())
+                } else {
+                    None
+                }
+            }
+            None => None,
+        }
+    };
+    if let Some(label) = label_opt
+        && let Some(webview) = app.get_webview(&label)
+    {
+        let _ = webview.eval(PICKER_CLEANUP_SCRIPT);
+    }
+    Ok(())
+}
+
+/// Records whether the current environment scope allows direct annotation send for a preview tab.
+#[tauri::command]
+pub fn preview_set_annotation_send_enabled(
+    manager: tauri::State<'_, PreviewManager>,
+    tab_id: String,
+    enabled: bool,
+) -> Result<(), String> {
+    if let Some(record) = manager.tabs.lock().get_mut(&tab_id) {
+        record.annotation_send_enabled = enabled;
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -2174,12 +3112,19 @@ mod macos {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::time::{Duration, Instant};
 
+    use url::Url;
+
     use super::{
-        PreviewLiveness, clamp_zoom_factor, data_store_id_for_profile, next_preview_eviction_delay,
-        normalize_color_scheme, sanitize_favicon_data_url, select_preview_evictions,
-        should_apply_tab_update, webview_label_for_tab,
+        MAX_PICK_HTML_BYTES, MAX_PICK_SENTINEL_FRAGMENT_BYTES, PickSentinelError,
+        PickSentinelOutcome, PreviewLiveness, PreviewPickedElementRect,
+        build_element_picker_script, clamp_zoom_factor, data_store_id_for_profile,
+        decode_percent_encoded_utf8, format_allowlisted_styles, generate_pick_nonce,
+        next_preview_eviction_delay, normalize_color_scheme, parse_pick_sentinel_url,
+        sanitize_favicon_data_url, select_preview_evictions, should_apply_tab_update,
+        truncate_utf8_bytes, webview_label_for_tab,
     };
 
     const TTL: Duration = Duration::from_secs(5 * 60);
@@ -2367,5 +3312,258 @@ mod tests {
             "preview-tab-r2",
             "preview-tab-r1"
         ));
+    }
+
+    fn percent_encode_for_test(input: &str) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::with_capacity(input.len() * 3);
+        for byte in input.as_bytes() {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+                out.push(char::from(*byte));
+            } else {
+                let _ = write!(out, "%{byte:02X}");
+            }
+        }
+        out
+    }
+
+    fn sentinel_url_with_json(json: &str) -> Url {
+        let encoded = percent_encode_for_test(json);
+        let raw = format!("https://kingscode-pick.invalid/#{encoded}");
+        match Url::parse(&raw) {
+            Ok(url) => url,
+            Err(err) => panic!("failed to parse sentinel test url: {err}"),
+        }
+    }
+
+    #[test]
+    fn pick_sentinel_parses_valid_element_and_filters_styles_to_allowlist() {
+        let nonce = "0123456789abcdef0123456789abcdef";
+        let payload = serde_json::json!({
+            "nonce": nonce,
+            "action": "pick",
+            "element": {
+                "pageUrl": "http://localhost:5173/dashboard",
+                "pageTitle": "Dashboard\nTitle",
+                "tagName": "BUTTON",
+                "selector": "[data-testid=\"save-btn\"]",
+                "htmlPreview": "<button data-testid=\"save-btn\">Save</button>",
+                "styles": {
+                    "color": "rgb(255, 255, 255)",
+                    "background-color": "rgb(37, 99, 235)",
+                    "font-size": "14px",
+                    "display": "inline-flex",
+                    "evil-custom-prop": "url(javascript:alert(1))",
+                    "content": "\"injected\""
+                },
+                "rect": {
+                    "x": 12.5,
+                    "y": 40.0,
+                    "width": 96.0,
+                    "height": -4.0
+                }
+            }
+        });
+        let url = sentinel_url_with_json(&payload.to_string());
+        let outcome =
+            parse_pick_sentinel_url(&url, nonce, "http://localhost:5173/", 1_700_000_000_000);
+        match outcome {
+            Ok(PickSentinelOutcome::Picked(picked)) => {
+                assert_eq!(picked.page_url, "http://localhost:5173/dashboard");
+                assert_eq!(picked.page_title.as_deref(), Some("DashboardTitle"));
+                assert_eq!(picked.tag_name, "button");
+                assert_eq!(
+                    picked.selector.as_deref(),
+                    Some("[data-testid=\"save-btn\"]")
+                );
+                assert_eq!(
+                    picked.html_preview,
+                    "<button data-testid=\"save-btn\">Save</button>"
+                );
+                assert_eq!(
+                    picked.styles,
+                    "display: inline-flex;\ncolor: rgb(255, 255, 255);\nbackground-color: rgb(37, 99, 235);\nfont-size: 14px;"
+                );
+                assert_eq!(
+                    picked.rect,
+                    PreviewPickedElementRect {
+                        x: 12.5,
+                        y: 40.0,
+                        width: 96.0,
+                        height: 0.0,
+                    }
+                );
+                assert_eq!(picked.picked_at_ms, 1_700_000_000_000);
+            }
+            other => panic!("expected Picked outcome, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pick_sentinel_parses_cancel_with_matching_nonce() {
+        let nonce = "abcdef0123456789abcdef0123456789";
+        let payload = serde_json::json!({
+            "nonce": nonce,
+            "action": "cancel"
+        });
+        let url = sentinel_url_with_json(&payload.to_string());
+        assert_eq!(
+            parse_pick_sentinel_url(&url, nonce, "http://localhost:5173/", 123),
+            Ok(PickSentinelOutcome::Cancelled)
+        );
+    }
+
+    #[test]
+    fn pick_sentinel_ignores_mismatched_nonce_and_forged_urls() {
+        let expected = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let wrong_pick = serde_json::json!({
+            "nonce": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "action": "pick",
+            "element": {
+                "pageUrl": "http://localhost:5173/",
+                "tagName": "div"
+            }
+        });
+        let url = sentinel_url_with_json(&wrong_pick.to_string());
+        assert!(matches!(
+            parse_pick_sentinel_url(&url, expected, "http://localhost:5173/", 1),
+            Err(PickSentinelError::Ignored(_))
+        ));
+
+        let wrong_cancel = serde_json::json!({
+            "nonce": "wrong",
+            "action": "cancel"
+        });
+        let cancel_url = sentinel_url_with_json(&wrong_cancel.to_string());
+        assert!(matches!(
+            parse_pick_sentinel_url(&cancel_url, expected, "http://localhost:5173/", 1),
+            Err(PickSentinelError::Ignored(_))
+        ));
+
+        let non_sentinel = match Url::parse("https://example.com/#%7B%7D") {
+            Ok(parsed) => parsed,
+            Err(err) => panic!("failed to parse test URL: {err}"),
+        };
+        assert!(matches!(
+            parse_pick_sentinel_url(&non_sentinel, expected, "http://localhost:5173/", 1),
+            Err(PickSentinelError::Ignored(_))
+        ));
+    }
+
+    #[test]
+    fn pick_sentinel_enforces_size_caps_and_utf8_safe_html_truncation() {
+        let nonce = "11111111111111111111111111111111";
+        let huge_fragment = "a".repeat(MAX_PICK_SENTINEL_FRAGMENT_BYTES + 1);
+        let huge_url = match Url::parse(&format!("https://kingscode-pick.invalid/#{huge_fragment}"))
+        {
+            Ok(parsed) => parsed,
+            Err(err) => panic!("failed to parse oversized URL: {err}"),
+        };
+        assert!(matches!(
+            parse_pick_sentinel_url(&huge_url, nonce, "http://localhost:5173/", 1),
+            Err(PickSentinelError::Ignored(_))
+        ));
+
+        // Multi-byte UTF-8 HTML snippet gets truncated safely within MAX_PICK_HTML_BYTES.
+        let emoji_html = "🎉".repeat(1_200);
+        let truncated = truncate_utf8_bytes(&emoji_html, MAX_PICK_HTML_BYTES, true);
+        assert!(truncated.len() <= MAX_PICK_HTML_BYTES);
+        assert!(truncated.ends_with('…'));
+
+        let payload = serde_json::json!({
+            "nonce": nonce,
+            "action": "pick",
+            "element": {
+                "pageUrl": "javascript:alert(1)",
+                "tagName": "section",
+                "htmlPreview": "x".repeat(5_000),
+                "styles": {}
+            }
+        });
+        let url = sentinel_url_with_json(&payload.to_string());
+        match parse_pick_sentinel_url(&url, nonce, "http://localhost:3000/app", 42) {
+            Ok(PickSentinelOutcome::Picked(picked)) => {
+                // Disallowed pageUrl falls back to the trusted tab URL.
+                assert_eq!(picked.page_url, "http://localhost:3000/app");
+                assert!(picked.html_preview.len() <= MAX_PICK_HTML_BYTES);
+                assert!(picked.html_preview.ends_with('…'));
+            }
+            other => panic!("expected Picked outcome with fallback URL, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pick_sentinel_rejects_malformed_authorized_element_payloads() {
+        let nonce = "22222222222222222222222222222222";
+        let bad_tag = serde_json::json!({
+            "nonce": nonce,
+            "action": "pick",
+            "element": {
+                "pageUrl": "http://localhost:5173/",
+                "tagName": "<script>"
+            }
+        });
+        assert!(matches!(
+            parse_pick_sentinel_url(
+                &sentinel_url_with_json(&bad_tag.to_string()),
+                nonce,
+                "http://localhost:5173/",
+                1
+            ),
+            Err(PickSentinelError::MalformedAuthorizedPayload(_))
+        ));
+
+        let no_valid_url = serde_json::json!({
+            "nonce": nonce,
+            "action": "pick",
+            "element": {
+                "pageUrl": "file:///etc/passwd",
+                "tagName": "div"
+            }
+        });
+        assert!(matches!(
+            parse_pick_sentinel_url(
+                &sentinel_url_with_json(&no_valid_url.to_string()),
+                nonce,
+                "about:blank",
+                1
+            ),
+            Err(PickSentinelError::MalformedAuthorizedPayload(_))
+        ));
+    }
+
+    #[test]
+    fn percent_decoder_and_nonce_helpers_validate_inputs() {
+        assert_eq!(
+            decode_percent_encoded_utf8("%7B%22a%22%3A%22%E2%9C%93%22%7D", 1024),
+            Ok(r#"{"a":"✓"}"#.to_string())
+        );
+        assert!(decode_percent_encoded_utf8("%ZZ", 64).is_err());
+        assert!(decode_percent_encoded_utf8("%2", 64).is_err());
+        assert!(decode_percent_encoded_utf8("abcdef", 4).is_err());
+
+        let mut styles = HashMap::new();
+        styles.insert("padding".to_string(), "8px\r\n12px".to_string());
+        styles.insert("unknown".to_string(), "nope".to_string());
+        assert_eq!(format_allowlisted_styles(&styles), "padding: 8px12px;");
+
+        let nonce_a = match generate_pick_nonce() {
+            Ok(val) => val,
+            Err(err) => panic!("failed to generate nonce_a: {err}"),
+        };
+        let nonce_b = match generate_pick_nonce() {
+            Ok(val) => val,
+            Err(err) => panic!("failed to generate nonce_b: {err}"),
+        };
+        assert_eq!(nonce_a.len(), 32);
+        assert!(nonce_a.chars().all(|ch| ch.is_ascii_hexdigit()));
+        assert_ne!(nonce_a, nonce_b);
+
+        let script = match build_element_picker_script(&nonce_a) {
+            Ok(js) => js,
+            Err(err) => panic!("failed to build picker script: {err}"),
+        };
+        assert!(script.contains(&nonce_a));
+        assert!(script.contains("https://kingscode-pick.invalid/#"));
     }
 }

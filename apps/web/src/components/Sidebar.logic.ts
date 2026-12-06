@@ -1009,6 +1009,55 @@ export function resolveSidebarRowStatus(
   return hasUnseenRunFailure(thread) ? status : "ready";
 }
 
+export type ThreadNeedsAttentionInput = ThreadStatusInput & SidebarThreadStatusInput;
+
+/**
+ * Whether a thread currently needs the user's attention: pending approval or input,
+ * a guest request, an unseen or unresolved failure (including setup and usage-limit
+ * failures), or an unread completed reply.
+ */
+export function threadNeedsUserAttention(
+  thread: ThreadNeedsAttentionInput,
+  localLastVisitedAt?: string,
+): boolean {
+  const resolved =
+    localLastVisitedAt === undefined
+      ? thread
+      : {
+          ...thread,
+          lastVisitedAt: resolveThreadLastVisitedAt(thread.lastVisitedAt, localLastVisitedAt),
+        };
+  const status = resolveSidebarRowStatus(resolved);
+  if (
+    status === "approval" ||
+    status === "input" ||
+    status === "request" ||
+    status === "failed" ||
+    status === "limited"
+  ) {
+    return true;
+  }
+  return status === "ready" && (hasUnseenRunFailure(resolved) || hasUnseenCompletion(resolved));
+}
+
+/**
+ * Filters threads down to those currently needing user attention, falling back to
+ * local visited timestamps when the server shell omits `lastVisitedAt`.
+ */
+export function filterThreadsNeedingAttention<
+  T extends ThreadNeedsAttentionInput & Pick<SidebarThreadSummary, "environmentId" | "id">,
+>(
+  threads: readonly T[],
+  localLastVisitedAtById?: Readonly<Record<string, string | undefined>>,
+): T[] {
+  return threads.filter((thread) =>
+    threadNeedsUserAttention(
+      thread,
+      localLastVisitedAtById?.[scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id))],
+    ),
+  );
+}
+
 /** What the window title says the open thread is doing, in the words its announcer uses. */
 export function resolveWindowTitleThreadStatus(
   thread: SidebarThreadStatusInput,

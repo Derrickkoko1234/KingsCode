@@ -16,4 +16,8 @@ projectIcon?: unknown,
 /**
  * Folders the project works in besides `root_path`.
  */
-trackedFolders: Array<ProjectTrackedFolder>, };
+trackedFolders: Array<ProjectTrackedFolder>, 
+/**
+ * Project-scoped environment variables injected into terminals, setup scripts, and agents.
+ */
+envVars: { [key in string]?: string }, };

@@ -125,7 +125,7 @@ pub fn discover_sessions(roots: &SessionRoots) -> Vec<DiscoveredSession> {
             }
         }
     }
-    sessions.sort_by(|left, right| right.modified_ms.cmp(&left.modified_ms));
+    sessions.sort_by_key(|session| std::cmp::Reverse(session.modified_ms));
     sessions
 }
 
@@ -190,7 +190,7 @@ fn newest(files: Vec<PathBuf>) -> Vec<(PathBuf, Option<i64>)> {
             (path, modified)
         })
         .collect();
-    dated.sort_by(|left, right| right.1.cmp(&left.1));
+    dated.sort_by_key(|(_, modified)| std::cmp::Reverse(*modified));
     dated.truncate(MAX_FILES_PER_SOURCE);
     dated
 }
@@ -309,7 +309,7 @@ fn read_codex_head(path: &Path) -> Option<(String, String)> {
     let Some(payload) = record.get("payload") else {
         return None;
     };
-    let originator = str_field(payload, "originator").unwrap_or_default();
+    let originator = or(str_field(payload, "originator"), "");
     if originator.to_ascii_lowercase().contains("kingscode") {
         return None;
     }
@@ -330,6 +330,21 @@ fn read_codex_head(path: &Path) -> Option<(String, String)> {
     }
 }
 
+/// `value`, or `fallback` when it is missing.
+fn or<'a>(value: Option<&'a str>, fallback: &'a str) -> &'a str {
+    match value {
+        Some(value) => value,
+        None => fallback,
+    }
+}
+
+fn value_or_null(value: Option<&Value>) -> Value {
+    match value {
+        Some(value) => value.clone(),
+        None => Value::Null,
+    }
+}
+
 fn str_field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
     value.get(key).and_then(Value::as_str)
 }
@@ -346,11 +361,10 @@ fn timestamp_ms(record: &Value) -> Option<i64> {
 
 /// First line of `text`, cut to `MAX_TITLE_CHARS`.
 fn title_from(text: &str) -> String {
-    let line = text
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .unwrap_or_default();
+    let line = or(
+        text.lines().map(str::trim).find(|line| !line.is_empty()),
+        "",
+    );
     let mut title: String = line.chars().take(MAX_TITLE_CHARS).collect();
     if line.chars().count() > MAX_TITLE_CHARS {
         title.push('…');
@@ -411,7 +425,10 @@ impl TurnBuilder {
 
     fn start(&mut self, text: String, at_ms: Option<i64>) {
         self.finish();
-        let started = at_ms.unwrap_or(self.last_ms);
+        let started = match at_ms {
+            Some(at_ms) => at_ms,
+            None => self.last_ms,
+        };
         self.current = Some(ImportedTurn {
             started_at_ms: started,
             finished_at_ms: started,
@@ -499,7 +516,7 @@ fn claude_prompt_text(record: &Value) -> Option<String> {
         return None;
     }
     if let Some(name) = between(trimmed, "<command-name>", "</command-name>") {
-        let args = between(trimmed, "<command-args>", "</command-args>").unwrap_or_default();
+        let args = or(between(trimmed, "<command-args>", "</command-args>"), "");
         let command = format!("{} {}", name.trim(), args.trim());
         return Some(command.trim().to_string());
     }
@@ -583,8 +600,11 @@ fn parse_claude_records(
                             let Some(call_id) = str_field(block, "id") else {
                                 continue;
                             };
-                            let name = str_field(block, "name").unwrap_or("tool");
-                            let input = block.get("input").cloned().unwrap_or_else(|| json!({}));
+                            let name = or(str_field(block, "name"), "tool");
+                            let input = match block.get("input") {
+                                Some(input) => input.clone(),
+                                None => json!({}),
+                            };
                             builder.push(ImportedItem::Tool(ImportedToolCall {
                                 call_id: call_id.to_string(),
                                 title: tool_title(name, &input),
@@ -638,7 +658,7 @@ fn codex_function_call(payload: &Value) -> Option<ImportedToolCall> {
     let Some(call_id) = str_field(payload, "call_id").map(str::to_string) else {
         return None;
     };
-    let name = str_field(payload, "name").unwrap_or("tool");
+    let name = or(str_field(payload, "name"), "tool");
     let input = match (payload.get("arguments"), payload.get("input")) {
         (Some(Value::String(arguments)), _) => match serde_json::from_str::<Value>(arguments) {
             Ok(parsed) => parsed,
@@ -674,7 +694,7 @@ fn codex_completed_item(item: &Value) -> Option<ImportedToolCall> {
     let Some(call_id) = str_field(item, "id").map(str::to_string) else {
         return None;
     };
-    let status = str_field(item, "status").unwrap_or("completed");
+    let status = or(str_field(item, "status"), "completed");
     let mut failed = matches!(status, "failed" | "declined");
     let Some(item_type) = str_field(item, "type") else {
         return None;
@@ -693,7 +713,7 @@ fn codex_completed_item(item: &Value) -> Option<ImportedToolCall> {
             )
         }
         "FileChange" => {
-            let changes = item.get("changes").cloned().unwrap_or(Value::Null);
+            let changes = value_or_null(item.get("changes"));
             let paths: Vec<String> = match &changes {
                 Value::Object(map) => map.keys().cloned().collect(),
                 Value::Array(entries) => entries
@@ -710,20 +730,20 @@ fn codex_completed_item(item: &Value) -> Option<ImportedToolCall> {
             (title, "edit", json!({ "changes": changes }), None)
         }
         "McpToolCall" => {
-            let server = str_field(item, "server").unwrap_or("mcp");
-            let tool = str_field(item, "tool").unwrap_or("tool");
+            let server = or(str_field(item, "server"), "mcp");
+            let tool = or(str_field(item, "tool"), "tool");
             let output = item
                 .pointer("/result/content")
                 .and_then(|content| content_text(Some(content)));
             (
                 format!("mcp__{server}__{tool}"),
                 "other",
-                item.get("arguments").cloned().unwrap_or(Value::Null),
+                value_or_null(item.get("arguments")),
                 output,
             )
         }
         "WebSearch" => {
-            let query = str_field(item, "query").unwrap_or_default();
+            let query = or(str_field(item, "query"), "");
             (
                 format!("Search the web: {query}"),
                 "fetch",

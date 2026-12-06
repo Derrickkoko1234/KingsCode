@@ -167,12 +167,14 @@ fn group_candidates(
                 .filter(|session| !imported.contains(&session.session_id))
                 .count();
             let project_id = project_ids.get(path).cloned();
-            let title = Path::new(path)
+            let title = match Path::new(path)
                 .file_name()
                 .and_then(|name| name.to_str())
                 .filter(|name| !name.is_empty())
-                .unwrap_or(path)
-                .to_string();
+            {
+                Some(name) => name.to_string(),
+                None => path.to_string(),
+            };
             Candidate {
                 path: path.to_string(),
                 title,
@@ -184,7 +186,7 @@ fn group_candidates(
             }
         })
         .collect();
-    candidates.sort_by(|left, right| right.last_active_at_ms.cmp(&left.last_active_at_ms));
+    candidates.sort_by_key(|candidate| std::cmp::Reverse(candidate.last_active_at_ms));
     candidates
 }
 
@@ -198,8 +200,7 @@ fn agent_for(settings: &AppSettings, source: SessionSource) -> Option<String> {
                 SessionSource::Codex => is_codex_cli_command(&agent.command),
             }
     };
-    let mut fitting = settings.acp_agents.iter().filter(fits);
-    let first = fitting.next().map(|agent| agent.id.clone());
+    let first = settings.acp_agents.iter().find(fits).map(|agent| agent.id.clone());
     match settings
         .acp_agents
         .iter()
@@ -368,12 +369,14 @@ mod tests {
             agent_for(&settings, SessionSource::Codex).as_deref(),
             Some("codex-acp")
         );
-        let mut native = settings
+        let Some(mut native) = settings
             .acp_agents
             .iter()
             .find(|agent| agent.id == "claude-code")
             .cloned()
-            .unwrap_or_else(|| panic!("claude-code agent missing"));
+        else {
+            panic!("claude-code agent missing");
+        };
         native.id = "codex".to_string();
         native.command = "/opt/homebrew/bin/codex".to_string();
         native.provider = ProviderKind::Acp;

@@ -354,6 +354,218 @@ The subagent will send you a message when it has completed its task.`;
     expect(card.runId).toBe(RunId.make("turn-1"));
   });
 
+  it("defers app_owned subagent cards from turns before historyStartTurnIndex", () => {
+    const parent = sampleThread({ latestTurnId: "turn-2" });
+    const turn1 = sampleTurn({
+      id: "turn-1",
+      turnIndex: 1,
+      startedAtMs: 1_700_000_001_000,
+      finishedAtMs: 1_700_000_005_000,
+    });
+    const turn2 = sampleTurn({
+      id: "turn-2",
+      turnIndex: 2,
+      startedAtMs: 1_700_000_010_000,
+      finishedAtMs: 1_700_000_015_000,
+    });
+    const olderChild = sampleThread({
+      id: "thread-child-old",
+      title: "Older subagent",
+      createdAtMs: 1_700_000_002_000,
+      updatedAtMs: 1_700_000_004_000,
+      subagent: {
+        parentThreadId: parent.id,
+        taskId: "task-old",
+        parentTurnId: "turn-1",
+        prompt: "Work from turn 1",
+        role: "research",
+        resultSummary: "Done",
+      },
+    });
+    const turnlessOlderChild = sampleThread({
+      id: "thread-child-turnless-old",
+      title: "Legacy older subagent",
+      createdAtMs: 1_700_000_003_000,
+      updatedAtMs: 1_700_000_004_500,
+      subagent: {
+        parentThreadId: parent.id,
+        taskId: "task-turnless-old",
+        parentTurnId: null,
+        prompt: "Legacy work before turn 2",
+        role: "research",
+        resultSummary: "Done",
+      },
+    });
+    const loadedChild = sampleThread({
+      id: "thread-child-new",
+      title: "Loaded subagent",
+      createdAtMs: 1_700_000_011_000,
+      updatedAtMs: 1_700_000_014_000,
+      subagent: {
+        parentThreadId: parent.id,
+        taskId: "task-new",
+        parentTurnId: "turn-2",
+        prompt: "Work from turn 2",
+        role: "implementation",
+        resultSummary: "Done",
+      },
+    });
+    const turn2Events: ThreadEventRecord[] = [
+      {
+        threadId: parent.id,
+        seq: 10,
+        turnId: "turn-2",
+        createdAtMs: 1_700_000_010_000,
+        event: {
+          kind: "user_message",
+          thread_id: parent.id,
+          turn_id: "turn-2",
+          message_id: "msg-user-2",
+          text: "Are you done?",
+          attachments: [],
+        },
+      },
+      {
+        threadId: parent.id,
+        seq: 11,
+        turnId: "turn-2",
+        createdAtMs: 1_700_000_012_000,
+        event: {
+          kind: "message_completed",
+          thread_id: parent.id,
+          turn_id: "turn-2",
+          message_id: "msg-assistant-2",
+          content_index: 0,
+          text: "Yes.",
+        },
+      },
+    ];
+
+    const projection = buildThreadProjection({
+      thread: parent,
+      turns: [turn1, turn2],
+      events: turn2Events,
+      subagentChildren: [olderChild, turnlessOlderChild, loadedChild],
+      historyStartTurnIndex: 2,
+    });
+
+    // Lineage still knows about all persisted subagents across the thread.
+    expect(projection.subagents.map((s) => s.id)).toEqual([
+      NodeId.make("task-old"),
+      NodeId.make("task-turnless-old"),
+      NodeId.make("task-new"),
+    ]);
+    // Only the subagent belonging to the loaded turn window appears in the timeline.
+    expect(
+      projection.turnItems
+        .filter((item) => item.type === "subagent")
+        .map((item) => item.subagentId),
+    ).toEqual([NodeId.make("task-new")]);
+  });
+
+  it("keeps app_owned subagent cards with their owning turn when delegate_task output is missing", () => {
+    const parent = sampleThread({ latestTurnId: "turn-2" });
+    const turn1 = sampleTurn({
+      id: "turn-1",
+      turnIndex: 1,
+      startedAtMs: 1_700_000_001_000,
+      finishedAtMs: 1_700_000_005_000,
+    });
+    const turn2 = sampleTurn({
+      id: "turn-2",
+      turnIndex: 2,
+      startedAtMs: 1_700_000_010_000,
+      finishedAtMs: 1_700_000_015_000,
+    });
+    const turn1Child = sampleThread({
+      id: "thread-child-turn-1",
+      title: "Turn 1 subagent",
+      createdAtMs: 1_700_000_002_000,
+      updatedAtMs: 1_700_000_004_000,
+      subagent: {
+        parentThreadId: parent.id,
+        taskId: "task-unmatched-1",
+        parentTurnId: "turn-1",
+        prompt: "Work from turn 1",
+        role: "research",
+        resultSummary: "Done",
+      },
+    });
+    const events: ThreadEventRecord[] = [
+      {
+        threadId: parent.id,
+        seq: 1,
+        turnId: "turn-1",
+        createdAtMs: 1_700_000_001_000,
+        event: {
+          kind: "user_message",
+          thread_id: parent.id,
+          turn_id: "turn-1",
+          message_id: "msg-user-1",
+          text: "Start",
+          attachments: [],
+        },
+      },
+      {
+        threadId: parent.id,
+        seq: 2,
+        turnId: "turn-1",
+        createdAtMs: 1_700_000_004_000,
+        event: {
+          kind: "message_completed",
+          thread_id: parent.id,
+          turn_id: "turn-1",
+          message_id: "msg-assistant-1",
+          content_index: 0,
+          text: "Started.",
+        },
+      },
+      {
+        threadId: parent.id,
+        seq: 3,
+        turnId: "turn-2",
+        createdAtMs: 1_700_000_010_000,
+        event: {
+          kind: "user_message",
+          thread_id: parent.id,
+          turn_id: "turn-2",
+          message_id: "msg-user-2",
+          text: "Are you done?",
+          attachments: [],
+        },
+      },
+      {
+        threadId: parent.id,
+        seq: 4,
+        turnId: "turn-2",
+        createdAtMs: 1_700_000_012_000,
+        event: {
+          kind: "message_completed",
+          thread_id: parent.id,
+          turn_id: "turn-2",
+          message_id: "msg-assistant-2",
+          content_index: 0,
+          text: "Yes.",
+        },
+      },
+    ];
+
+    const projection = buildThreadProjection({
+      thread: parent,
+      turns: [turn1, turn2],
+      events,
+      subagentChildren: [turn1Child],
+    });
+
+    expect(projection.turnItems.map((item) => `${item.runId}:${item.type}`)).toEqual([
+      "turn-1:user_message",
+      "turn-1:assistant_message",
+      "turn-1:subagent",
+      "turn-2:user_message",
+      "turn-2:assistant_message",
+    ]);
+  });
+
   it("advertises subagent capabilities on KingsCode sessions", () => {
     expect(KINGSCODE_SESSION_CAPABILITIES.subagents.supportsSubagents).toBe(true);
     expect(KINGSCODE_SESSION_CAPABILITIES.subagents.exposesSubagentThreadIds).toBe(true);

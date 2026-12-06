@@ -3029,6 +3029,51 @@ export interface BuildThreadProjectionInput {
   readonly liveDeltas?: ReadonlyArray<EphemeralDelta>;
   readonly projectRootPath?: string | null;
   readonly subagentChildren?: ReadonlyArray<DaemonThread>;
+  /** First `turnIndex` whose content events are loaded; turns before it are outside the window. */
+  readonly historyStartTurnIndex?: number | null;
+}
+
+/**
+ * Finds where an `app_owned` subagent card belongs in `workingRawItems`: right after its
+ * matching `delegate_task` tool item when present, otherwise at the end of its owning turn (or
+ * before the first later turn) so it never jumps to the tail of the timeline.
+ */
+function findSubagentTimelineInsertIndex(
+  items: ReadonlyArray<OrchestrationV2TurnItem>,
+  taskId: string,
+  runId: RunId | null,
+  turnById: ReadonlyMap<string, DaemonTurn>,
+): number {
+  for (let i = items.length - 1; i >= 0; i -= 1) {
+    const candidate = items[i];
+    if (
+      candidate?.type === "dynamic_tool" &&
+      typeof candidate.output === "string" &&
+      candidate.output.includes(taskId)
+    ) {
+      return i + 1;
+    }
+  }
+  if (runId === null) {
+    return -1;
+  }
+  for (let i = items.length - 1; i >= 0; i -= 1) {
+    if (items[i]?.runId === runId) {
+      return i + 1;
+    }
+  }
+  const targetTurn = turnById.get(runId);
+  if (targetTurn !== undefined) {
+    for (let i = 0; i < items.length; i += 1) {
+      const candidateRunId = items[i]?.runId;
+      if (candidateRunId === null || candidateRunId === undefined) continue;
+      const candidateTurn = turnById.get(candidateRunId);
+      if (candidateTurn !== undefined && candidateTurn.turnIndex > targetTurn.turnIndex) {
+        return i;
+      }
+    }
+  }
+  return -1;
 }
 
 const decodeMessageContextOption = Schema.decodeUnknownOption(OrchestrationMessageContext);
@@ -4750,6 +4795,7 @@ export class IncrementalThreadProjection {
       liveDeltas = [],
       projectRootPath,
       subagentChildren = [],
+      historyStartTurnIndex = null,
     } = input;
 
     const nextContext = buildThreadProjectionFoldContext(thread, turns, projectRootPath);
@@ -4935,6 +4981,16 @@ export class IncrementalThreadProjection {
     // `delegate_task` tool row in the same run).
     if (subagentChildren.length > 0) {
       const fallbackRunId = runs.at(-1)?.id ?? null;
+      const earliestLoadedTurnStartedAtMs =
+        historyStartTurnIndex !== null
+          ? turns.reduce<number | null>(
+              (min, turn) =>
+                turn.turnIndex >= historyStartTurnIndex && (min === null || turn.startedAtMs < min)
+                  ? turn.startedAtMs
+                  : min,
+              null,
+            )
+          : null;
       for (const child of subagentChildren) {
         if (child.subagent?.parentThreadId !== thread.id) continue;
         const built = buildAppOwnedSubagentProjection({
@@ -4948,20 +5004,27 @@ export class IncrementalThreadProjection {
         });
         if (built === null) continue;
         projectedSubagents.push(built.subagent);
-        // Place the card right after its `delegate_task` tool call in the timeline when present.
-        const taskIdStr = child.subagent.taskId;
-        let insertAt = -1;
-        for (let i = workingRawItems.length - 1; i >= 0; i -= 1) {
-          const candidate = workingRawItems[i];
-          if (
-            candidate?.type === "dynamic_tool" &&
-            typeof candidate.output === "string" &&
-            candidate.output.includes(taskIdStr)
-          ) {
-            insertAt = i + 1;
-            break;
+        // Keep unloaded-turn subagents in `projection.subagents` for lineage, but defer their
+        // timeline cards until earlier history pages bring their owning turn into the window.
+        if (historyStartTurnIndex !== null) {
+          const parentTurn = child.subagent.parentTurnId
+            ? turnById.get(child.subagent.parentTurnId)
+            : undefined;
+          const isBeforeLoadedHistory =
+            parentTurn !== undefined
+              ? parentTurn.turnIndex < historyStartTurnIndex
+              : earliestLoadedTurnStartedAtMs !== null &&
+                child.createdAtMs < earliestLoadedTurnStartedAtMs;
+          if (isBeforeLoadedHistory) {
+            continue;
           }
         }
+        const insertAt = findSubagentTimelineInsertIndex(
+          workingRawItems,
+          child.subagent.taskId,
+          built.item.runId,
+          turnById,
+        );
         if (insertAt !== -1) {
           workingRawItems.splice(insertAt, 0, built.item);
         } else {
@@ -9264,6 +9327,7 @@ export function createKingsCodeRpcSessionLayer(
                     projectRootPath: cachedProjectsById.get(liveMeta.currentThread.projectId)
                       ?.rootPath,
                     subagentChildren: subagentChildrenFor(liveMeta.currentThread.id),
+                    historyStartTurnIndex,
                   });
                   const snapshotSequence = ++streamSeq;
                   liveThreadProjections.set(threadId, {
@@ -9342,6 +9406,7 @@ export function createKingsCodeRpcSessionLayer(
                     projectRootPath:
                       cachedProjectsById.get(liveMeta.currentThread.projectId)?.rootPath ?? null,
                     subagentChildren: subagentChildrenFor(liveMeta.currentThread.id),
+                    historyStartTurnIndex,
                   });
                   lastProjection = projection;
                   return {

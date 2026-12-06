@@ -1,9 +1,11 @@
 //! HTTP endpoints for environment discovery, daemon health, system metadata,
 //! environment probes, byte-range blob reads, and attachment upload/asset serving.
 
+use std::collections::HashMap;
 use std::fmt::Write;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::Ordering;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::Json;
 use axum::body::Bytes;
@@ -20,6 +22,75 @@ use crate::DaemonState;
 pub const MAX_IMAGE_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
 pub const MAX_FILE_ATTACHMENT_BYTES: usize = 50 * 1024 * 1024;
 pub const CAPABILITY_TOKEN_TTL_MS: i64 = 10 * 60 * 1000;
+/// Most outstanding tokens kept per map (upload, asset). Reaching it evicts the token closest to
+/// expiry, so a client that mints URLs in a loop cannot grow the daemon's memory without bound.
+pub const MAX_CAPABILITY_TOKENS: usize = 16_384;
+/// How often expired capability tokens are swept when nothing touches the maps.
+pub const CAPABILITY_TOKEN_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
+
+/// A short-lived capability token entry.
+pub trait CapabilityToken {
+    fn expires_at_ms(&self) -> i64;
+}
+
+impl CapabilityToken for PendingUploadToken {
+    fn expires_at_ms(&self) -> i64 {
+        self.expires_at_ms
+    }
+}
+
+impl CapabilityToken for AssetAccessToken {
+    fn expires_at_ms(&self) -> i64 {
+        self.expires_at_ms
+    }
+}
+
+/// Drops every token that expired before `now_ms`.
+pub fn prune_expired_tokens<T: CapabilityToken>(map: &mut HashMap<String, T>, now_ms: i64) {
+    map.retain(|_, item| item.expires_at_ms() >= now_ms);
+}
+
+/// Inserts `value` under `token` after pruning expired entries, evicting the tokens closest to
+/// expiry while the map is at `MAX_CAPABILITY_TOKENS`.
+pub fn insert_capability_token<T: CapabilityToken>(
+    map: &mut HashMap<String, T>,
+    token: String,
+    value: T,
+    now_ms: i64,
+) {
+    prune_expired_tokens(map, now_ms);
+    while map.len() >= MAX_CAPABILITY_TOKENS {
+        let Some(oldest) = map
+            .iter()
+            .min_by_key(|(_, item)| item.expires_at_ms())
+            .map(|(key, _)| key.clone())
+        else {
+            break;
+        };
+        map.remove(&oldest);
+    }
+    map.insert(token, value);
+}
+
+/// Prunes expired tokens from both capability maps.
+pub fn sweep_capability_tokens(state: &DaemonState, now_ms: i64) {
+    prune_expired_tokens(&mut state.upload_tokens.lock(), now_ms);
+    prune_expired_tokens(&mut state.asset_tokens.lock(), now_ms);
+}
+
+/// Sweeps expired capability tokens every `CAPABILITY_TOKEN_SWEEP_INTERVAL` until shutdown, so
+/// they do not linger while no upload or asset request touches the maps.
+pub fn spawn_capability_token_sweeper(state: Arc<DaemonState>) {
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(CAPABILITY_TOKEN_SWEEP_INTERVAL).await;
+            if state.shutting_down.load(Ordering::SeqCst) {
+                return;
+            }
+            sweep_capability_tokens(&state, now_epoch_ms());
+        }
+    });
+}
 
 #[derive(Debug, Clone)]
 pub struct PendingUploadToken {
@@ -446,7 +517,7 @@ pub async fn attachment_upload_with_token_handler(
     let now_ms = now_epoch_ms();
     let entry_opt = {
         let mut guard = state.upload_tokens.lock();
-        guard.retain(|_, item| item.expires_at_ms >= now_ms);
+        prune_expired_tokens(&mut guard, now_ms);
         guard.remove(&token)
     };
     let Some(entry) = entry_opt else {
@@ -496,7 +567,7 @@ pub async fn asset_get_handler(
     let now_ms = now_epoch_ms();
     let entry_opt = {
         let mut guard = state.asset_tokens.lock();
-        guard.retain(|_, item| item.expires_at_ms >= now_ms);
+        prune_expired_tokens(&mut guard, now_ms);
         guard.get(&token).cloned()
     };
     let Some(entry) = entry_opt else {
@@ -581,4 +652,53 @@ fn build_asset_response(
         h.insert(header::CONTENT_DISPOSITION, cd);
     }
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn upload(expires_at_ms: i64) -> PendingUploadToken {
+        PendingUploadToken {
+            attachment_id: "a".to_string(),
+            name: "n".to_string(),
+            mime_type: "text/plain".to_string(),
+            max_bytes: 1,
+            expires_at_ms,
+        }
+    }
+
+    #[test]
+    fn prune_drops_only_expired_tokens() {
+        let mut map = HashMap::new();
+        map.insert("expired".to_string(), upload(99));
+        map.insert("boundary".to_string(), upload(100));
+        map.insert("live".to_string(), upload(200));
+        prune_expired_tokens(&mut map, 100);
+        let mut keys: Vec<_> = map.keys().cloned().collect();
+        keys.sort();
+        assert_eq!(keys, ["boundary", "live"]);
+    }
+
+    #[test]
+    fn insert_prunes_expired_tokens() {
+        let mut map = HashMap::new();
+        map.insert("expired".to_string(), upload(10));
+        insert_capability_token(&mut map, "new".to_string(), upload(500), 100);
+        assert!(!map.contains_key("expired"));
+        assert!(map.contains_key("new"));
+    }
+
+    #[test]
+    fn insert_evicts_token_closest_to_expiry_at_capacity() {
+        let mut map = HashMap::new();
+        for (i, expires_at_ms) in (1_000_i64..).take(MAX_CAPABILITY_TOKENS).enumerate() {
+            map.insert(format!("t{i}"), upload(expires_at_ms));
+        }
+        insert_capability_token(&mut map, "new".to_string(), upload(1_000_000), 0);
+        assert_eq!(map.len(), MAX_CAPABILITY_TOKENS);
+        assert!(!map.contains_key("t0"));
+        assert!(map.contains_key("t1"));
+        assert!(map.contains_key("new"));
+    }
 }

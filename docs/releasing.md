@@ -2,10 +2,10 @@
 
 KingsCode ships two tracks from the single `main` branch:
 
-| Track  | Version          | GitHub release            | Who gets it                                    |
-| ------ | ---------------- | ------------------------- | ---------------------------------------------- |
-| Stable | `X.Y.Z`          | marked **Latest**         | everyone on the Stable update track (default)  |
-| Beta   | `X.Y.Z-beta.N`   | marked **Pre-release**    | people who chose Beta in Settings → Update track |
+| Track  | Version        | GitHub release         | Who gets it                                      |
+| ------ | -------------- | ---------------------- | ------------------------------------------------ |
+| Stable | `X.Y.Z`        | marked **Latest**      | everyone on the Stable update track (default)    |
+| Beta   | `X.Y.Z-beta.N` | marked **Pre-release** | people who chose Beta in Settings → Update track |
 
 Every build is made by GitHub Actions (`.github/workflows/release.yml`) for macOS Apple Silicon,
 macOS Intel, Windows x64 and Linux x64. Nothing is built on a developer machine.
@@ -37,15 +37,15 @@ minor).
 
 ## Release assets
 
-| File                                         | Platform                        |
-| -------------------------------------------- | ------------------------------- |
-| `KingsCode-<version>-macos-arm64.dmg`        | macOS, Apple Silicon            |
-| `KingsCode-<version>-macos-x64.dmg`          | macOS, Intel                    |
-| `KingsCode-<version>-windows-x64-setup.exe`  | Windows x64 (NSIS installer)    |
-| `KingsCode-<version>-linux-x64.AppImage`     | Linux x64 (portable)            |
-| `KingsCode-<version>-linux-x64.deb`          | Debian / Ubuntu                 |
-| `KingsCode-<version>-linux-x64.rpm`          | Fedora / RHEL / openSUSE        |
-| `SHA256SUMS.txt`                             | checksums of all of the above   |
+| File                                        | Platform                      |
+| ------------------------------------------- | ----------------------------- |
+| `KingsCode-<version>-macos-arm64.dmg`       | macOS, Apple Silicon          |
+| `KingsCode-<version>-macos-x64.dmg`         | macOS, Intel                  |
+| `KingsCode-<version>-windows-x64-setup.exe` | Windows x64 (NSIS installer)  |
+| `KingsCode-<version>-linux-x64.AppImage`    | Linux x64 (portable)          |
+| `KingsCode-<version>-linux-x64.deb`         | Debian / Ubuntu               |
+| `KingsCode-<version>-linux-x64.rpm`         | Fedora / RHEL / openSUSE      |
+| `SHA256SUMS.txt`                            | checksums of all of the above |
 
 The `*.app.tar.gz`, `*.sig` and `latest.json` files are for the in-app updater.
 
@@ -77,11 +77,11 @@ See [`desktop-updates.md`](desktop-updates.md#feeds). In short: Stable reads
 Set these under GitHub → Settings → Secrets and variables → Actions. All are optional: without
 them releases still build, with the gaps noted.
 
-| Secret                                                     | Without it                                                    |
-| ---------------------------------------------------------- | ------------------------------------------------------------- |
-| `TAURI_UPDATER_PUBKEY`, `TAURI_SIGNING_PRIVATE_KEY`, `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | no in-app updates: Check for Updates and Update track are hidden |
+| Secret                                                                                                                     | Without it                                                                                                                    |
+| -------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| `TAURI_UPDATER_PUBKEY`, `TAURI_SIGNING_PRIVATE_KEY`, `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`                                  | no in-app updates: Check for Updates and Update track are hidden                                                              |
 | `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY`, `APPLE_ID`, `APPLE_PASSWORD`, `APPLE_TEAM_ID` | macOS builds are ad-hoc signed and not notarized: users must right-click → Open (or clear the quarantine flag) the first time |
-| `DEEPSEEK_API_KEY`                                         | highlights are the newest commit subjects                     |
+| `DEEPSEEK_API_KEY`                                                                                                         | highlights are the newest commit subjects                                                                                     |
 
 Generate the updater key pair once with
 `pnpm --dir apps/desktop exec tauri signer generate -w ~/.tauri/kingscode.key` and keep the private

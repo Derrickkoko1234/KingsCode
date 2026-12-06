@@ -231,7 +231,8 @@ function finalize(args) {
     formatChecksums(parsed.flatMap((fragment) => fragment.checksums)),
   );
   const notesFile = values["notes-file"];
-  const notes = notesFile && fs.existsSync(notesFile) ? fs.readFileSync(notesFile, "utf8").trim() : "";
+  const notes =
+    notesFile && fs.existsSync(notesFile) ? fs.readFileSync(notesFile, "utf8").trim() : "";
   const manifest = buildUpdaterManifest({
     version,
     notes,

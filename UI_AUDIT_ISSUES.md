@@ -133,7 +133,7 @@
 
 - [ ] **22. About → `Update track` (desktop) (`STUB`)**
   - **Locations:** `apps/web/src/components/settings/SettingsPanels.tsx:370`, `apps/web/src/bridge/installTauriDesktopBridge.ts:538`
-  - **What happens:** `serverGetNpmRelease` returns `null` and `setUpdateChannel` is a no-op (`installTauriDesktopBridge.ts:538`). *(Note: `Check for Updates` is intentionally disabled until the updater is configured.)*
+  - **What happens:** `serverGetNpmRelease` returns `null` and `setUpdateChannel` is a no-op (`installTauriDesktopBridge.ts:538`). _(Note: `Check for Updates` is intentionally disabled until the updater is configured.)_
   - **Recommended action:** Hide Update track.
 
 - [ ] **23. Threads → `Text generation` effort/traits picker (`SILENT`)**
@@ -212,7 +212,7 @@
 
 ## Unverified Desktop Behaviors to Click-Test
 
-*(This audit was a static source audit—nothing was clicked or run in a packaged Tauri build.)*
+_(This audit was a static source audit—nothing was clicked or run in a packaged Tauri build.)_
 
 - [ ] **Download theme** (`apps/web/src/components/settings/ThemeSettings.tsx:81`) — uses blob `<a download>` with no explicit Tauri download handler; likely needs a save dialog.
 - [ ] **Theme drag-and-drop** (`apps/web/src/components/settings/ThemeImportDialog.tsx:349`) — uses HTML drop while Tauri's native drag handler is not disabled.

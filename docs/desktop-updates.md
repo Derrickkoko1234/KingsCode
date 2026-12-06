@@ -37,10 +37,10 @@ The desktop app has two tracks, **Stable** (`stable`) and **Beta** (`beta`).
 Both feeds are published automatically by `.github/workflows/release.yml` (see
 [`docs/releasing.md`](releasing.md)):
 
-| Track  | Feed URL                                                                                   | Baked in via                       |
-| ------ | ------------------------------------------------------------------------------------------ | ---------------------------------- |
-| Stable | `https://github.com/Derrickkoko1234/KingsCode/releases/latest/download/latest.json`        | `KINGSCODE_UPDATE_ENDPOINT_STABLE` |
-| Beta   | `https://github.com/Derrickkoko1234/KingsCode/releases/download/beta/latest.json`          | `KINGSCODE_UPDATE_ENDPOINT_BETA`   |
+| Track  | Feed URL                                                                            | Baked in via                       |
+| ------ | ----------------------------------------------------------------------------------- | ---------------------------------- |
+| Stable | `https://github.com/Derrickkoko1234/KingsCode/releases/latest/download/latest.json` | `KINGSCODE_UPDATE_ENDPOINT_STABLE` |
+| Beta   | `https://github.com/Derrickkoko1234/KingsCode/releases/download/beta/latest.json`   | `KINGSCODE_UPDATE_ENDPOINT_BETA`   |
 
 GitHub's `/releases/latest` skips prereleases, so the Stable URL always serves the newest stable
 release. The Beta feed is a rolling `beta` release whose only asset is `latest.json`; every beta
@@ -89,7 +89,7 @@ go through `UNUserNotificationCenter` (`objc2-user-notifications`):
   nothing there. It also answers `false` if the user denied notification permission.
 - **Windows / Linux:** the plugin is used and clicks are **not reported** (platform limitation of
   the plugin); clicking a banner only activates the app.
-- Not handled: a click on a notification delivered while the app was *not running* (cold launch):
+- Not handled: a click on a notification delivered while the app was _not running_ (cold launch):
   there is no live stand-in and the coordinator does not pass thread data (see above).
 
 ## Native file drag-out (`startFileDrag`)

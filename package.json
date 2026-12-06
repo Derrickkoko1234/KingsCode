@@ -3,7 +3,6 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "packageManager": "pnpm@12.21.0",
   "scripts": {
     "dev:web": "pnpm --filter @kingscode/web dev",
     "build:web": "pnpm --filter @kingscode/web build",
@@ -23,5 +22,6 @@
     "@tauri-apps/cli": "^2.12.6",
     "@types/node": "catalog:",
     "vite-plus": "catalog:"
-  }
+  },
+  "packageManager": "pnpm@12.21.0"
 }

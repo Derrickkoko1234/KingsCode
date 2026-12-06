@@ -13,12 +13,12 @@ Get the latest build from GitHub Releases:
 - **Stable:** [latest release](https://github.com/Derrickkoko1234/KingsCode/releases/latest)
 - **Beta:** [all releases](https://github.com/Derrickkoko1234/KingsCode/releases) (pick the newest `v…-beta.N` release, marked "Pre-release")
 
-| Platform | File |
-| --- | --- |
-| macOS, Apple Silicon | `KingsCode-<version>-macos-arm64.dmg` |
-| macOS, Intel | `KingsCode-<version>-macos-x64.dmg` |
-| Windows (x64) | `KingsCode-<version>-windows-x64-setup.exe` |
-| Linux (x64) | `KingsCode-<version>-linux-x64.AppImage`, `.deb` or `.rpm` |
+| Platform             | File                                                       |
+| -------------------- | ---------------------------------------------------------- |
+| macOS, Apple Silicon | `KingsCode-<version>-macos-arm64.dmg`                      |
+| macOS, Intel         | `KingsCode-<version>-macos-x64.dmg`                        |
+| Windows (x64)        | `KingsCode-<version>-windows-x64-setup.exe`                |
+| Linux (x64)          | `KingsCode-<version>-linux-x64.AppImage`, `.deb` or `.rpm` |
 
 Checksums for every file are in `SHA256SUMS.txt` on each release.
 
@@ -95,15 +95,15 @@ pnpm tauri:build
 
 ## Development
 
-| Command | What it does |
-| --- | --- |
-| `pnpm tauri:dev` | Run the desktop app with hot reload |
-| `pnpm dev:web` | Run only the web UI dev server |
-| `pnpm check` | Protocol drift check, web build, Clippy, and Rust tests |
-| `pnpm test:rust` | Rust tests |
-| `pnpm --filter @kingscode/web test` | Web unit and browser tests |
-| `pnpm test:e2e` | Playwright Chromium E2E smoke test against `kingscode-daemon-test` + `fake-acp-agent` |
-| `pnpm protocol:generate` | Regenerate the TypeScript protocol types from `crates/protocol` |
+| Command                             | What it does                                                                          |
+| ----------------------------------- | ------------------------------------------------------------------------------------- |
+| `pnpm tauri:dev`                    | Run the desktop app with hot reload                                                   |
+| `pnpm dev:web`                      | Run only the web UI dev server                                                        |
+| `pnpm check`                        | Protocol drift check, web build, Clippy, and Rust tests                               |
+| `pnpm test:rust`                    | Rust tests                                                                            |
+| `pnpm --filter @kingscode/web test` | Web unit and browser tests                                                            |
+| `pnpm test:e2e`                     | Playwright Chromium E2E smoke test against `kingscode-daemon-test` + `fake-acp-agent` |
+| `pnpm protocol:generate`            | Regenerate the TypeScript protocol types from `crates/protocol`                       |
 
 Rust code avoids `unwrap`, `expect`, and `?`; Clippy enforces this (see `Cargo.toml` and `clippy.toml`).
 

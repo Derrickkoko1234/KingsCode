@@ -443,6 +443,7 @@ impl DaemonHandle {
         background::apply_ui_settings(&state).await;
         background::spawn_background_loops(Arc::clone(&state));
         background::spawn_idle_compaction_loop(Arc::clone(&state));
+        http::spawn_capability_token_sweeper(Arc::clone(&state));
         storage_cleanup::spawn_daily_cleanup(Arc::clone(&state));
         background::spawn_restart_continuation(Arc::clone(&state), threads_to_continue);
         usage_limit_resume::spawn_usage_limit_resume_loop(Arc::clone(&state));

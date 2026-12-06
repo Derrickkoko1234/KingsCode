@@ -241,6 +241,8 @@ struct WebviewSpec {
     bounds: PreviewBounds,
     visible: bool,
     zoom_factor: f64,
+    /// Applied through WebKit's appearance API, which only exists on macOS.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     color_scheme: String,
     devtools: bool,
 }
@@ -743,11 +745,7 @@ fn spawn_child_webview(
                 match guard.get_mut(&tab_id_for_title) {
                     // Ignores a replaced or evicted webview that is still closing.
                     Some(record)
-                        if should_apply_tab_update(
-                            record.live,
-                            &record.label,
-                            webview.label(),
-                        ) =>
+                        if should_apply_tab_update(record.live, &record.label, webview.label()) =>
                     {
                         if record.title != title {
                             record.title = title;
@@ -774,11 +772,7 @@ fn spawn_child_webview(
                 let mut guard = state.tabs.lock();
                 match guard.get_mut(&tab_id_for_page_load) {
                     Some(record)
-                        if should_apply_tab_update(
-                            record.live,
-                            &record.label,
-                            webview.label(),
-                        ) =>
+                        if should_apply_tab_update(record.live, &record.label, webview.label()) =>
                     {
                         match event_kind {
                             PageLoadEvent::Started => {

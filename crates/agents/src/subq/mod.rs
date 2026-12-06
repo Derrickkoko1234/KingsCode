@@ -1950,7 +1950,9 @@ mod tests {
         strip_older_inline_images(&mut history, 1, MAX_RETAINED_INLINE_IMAGE_BYTES);
         assert!(has_inline_images(&history));
         assert_eq!(
-            history.first().and_then(|m| m.pointer("/content/1/image_url/url")),
+            history
+                .first()
+                .and_then(|m| m.pointer("/content/1/image_url/url")),
             Some(&json!(url_one))
         );
 
@@ -1959,7 +1961,9 @@ mod tests {
         strip_older_inline_images(&mut over_budget, 1, url_one.len().saturating_sub(1));
         assert!(!has_inline_images(&over_budget));
         assert_eq!(
-            over_budget.first().and_then(|m| m.pointer("/content/1/text")),
+            over_budget
+                .first()
+                .and_then(|m| m.pointer("/content/1/text")),
             Some(&json!("[An image was attached here.]"))
         );
     }
@@ -1987,7 +1991,9 @@ mod tests {
             Some(&json!("[An image was attached here.]"))
         );
         assert_eq!(
-            history.get(2).and_then(|m| m.pointer("/content/1/image_url/url")),
+            history
+                .get(2)
+                .and_then(|m| m.pointer("/content/1/image_url/url")),
             Some(&json!(url_two))
         );
     }
@@ -2019,7 +2025,9 @@ mod tests {
         // Live history still keeps the image for follow-up Turn 2.
         assert!(has_inline_images(&history));
         assert_eq!(
-            history.first().and_then(|m| m.pointer("/content/1/image_url/url")),
+            history
+                .first()
+                .and_then(|m| m.pointer("/content/1/image_url/url")),
             Some(&json!(url))
         );
     }

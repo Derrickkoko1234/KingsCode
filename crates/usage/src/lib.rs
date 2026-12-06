@@ -523,8 +523,10 @@ fn scan_directories(
             provider,
             UsageProviderKind::Claude | UsageProviderKind::Codex
         ) {
-            let mut all_dir_paths: Vec<PathBuf> =
-                live_entries.iter().map(|(path, _, _)| path.clone()).collect();
+            let mut all_dir_paths: Vec<PathBuf> = live_entries
+                .iter()
+                .map(|(path, _, _)| path.clone())
+                .collect();
             all_dir_paths.extend(retained_paths.iter().cloned());
             scan.shared_sessions = shared_sessions_for_directory(provider, cache, &all_dir_paths);
         }
@@ -1128,15 +1130,13 @@ impl UsageService {
                 let mut skipped_files = 0u64;
                 let mut malformed_records = 0u64;
                 let mut sessions: HashSet<String> = HashSet::new();
-                let ordered_files = scan
-                    .files
-                    .iter()
-                    .filter(|file| file.live_path.is_some() || file.exact_records.is_some())
-                    .chain(
-                        scan.files
-                            .iter()
-                            .filter(|file| file.live_path.is_none() && file.exact_records.is_none()),
-                    );
+                let ordered_files =
+                    scan.files
+                        .iter()
+                        .filter(|file| file.live_path.is_some() || file.exact_records.is_some())
+                        .chain(scan.files.iter().filter(|file| {
+                            file.live_path.is_none() && file.exact_records.is_none()
+                        }));
                 for file in ordered_files {
                     if let Some(exact_records) = file.exact_records.as_ref() {
                         malformed_records += file.malformed;
@@ -2145,10 +2145,11 @@ mod tests {
         let done_data = format!(
             r#"{{"model":{{"id":"gemini-2.5-pro"}},"cost":0,"tokens":{{"input":500,"output":60,"reasoning":0,"cache":{{"read":0,"write":0}}}},"time":{{"created":{recent_ms},"completed":{completed_ms}}}}}"#
         );
-        if let Err(error) = sqlx::query("UPDATE session_message SET data = ? WHERE id = 'm_pending'")
-            .bind(&done_data)
-            .execute(&mut conn)
-            .await
+        if let Err(error) =
+            sqlx::query("UPDATE session_message SET data = ? WHERE id = 'm_pending'")
+                .bind(&done_data)
+                .execute(&mut conn)
+                .await
         {
             panic!("update finalized failed: {error}");
         }

@@ -497,11 +497,9 @@ mod tests {
         assert_eq!(report.bot_items, 1, "only item #6 should be pruned");
 
         let retained_60: Option<String> = ok_or_panic(
-            sqlx::query_scalar(
-                "SELECT id FROM bot_items WHERE bot_id = 'bot-1' AND number = 60",
-            )
-            .fetch_optional(store.db().reader())
-            .await,
+            sqlx::query_scalar("SELECT id FROM bot_items WHERE bot_id = 'bot-1' AND number = 60")
+                .fetch_optional(store.db().reader())
+                .await,
             "query item #60",
         );
         assert_eq!(retained_60.as_deref(), Some("item-60"));

@@ -89,6 +89,7 @@ import type {
   AgentSkill,
   AgentListSkillsResult,
   SystemInfo,
+  SystemHostResourcesResult as DaemonSystemHostResourcesResult,
   SystemKeybindingsGetResult,
   SystemKeybindingsSetParams,
   SystemKeybindingsSetResult,
@@ -219,6 +220,7 @@ import {
   type GitResolvePullRequestResult,
   type GitRunStackedActionInput,
   type GitRunStackedActionResult,
+  type HostResourcesSnapshot,
   type IsoDateTime,
   type ModelSelection,
   type OrchestrationGetFullThreadDiffInput,
@@ -10554,6 +10556,17 @@ export function createKingsCodeRpcSessionLayer(
                   }),
                   (listener) => Effect.sync(() => storageReportListeners.delete(listener)),
                 ),
+              );
+            case WS_METHODS.serverGetHostResources:
+              return runDaemonRpc<DaemonSystemHostResourcesResult>("system.host_resources").pipe(
+                Effect.map((res): HostResourcesSnapshot => ({
+                  sampledAt: res.sampledAtMs,
+                  cpuUtilization: res.cpuUtilization,
+                  cpuCount: res.cpuCount,
+                  availableMemoryBytes: res.availableMemoryBytes,
+                  totalMemoryBytes: res.totalMemoryBytes,
+                  disk: res.disk,
+                })),
               );
             case WS_METHODS.serverGetSettings:
               return Effect.succeed(latestServerConfig.settings);

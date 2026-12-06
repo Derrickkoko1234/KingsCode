@@ -12,6 +12,15 @@ export const HostResourcesSnapshot = Schema.Struct({
   cpuCount: NonNegativeInt,
   availableMemoryBytes: NonNegativeInt,
   totalMemoryBytes: NonNegativeInt,
+  // The volume holding the daemon's data; null when it cannot be read, absent from older servers.
+  disk: Schema.optionalKey(
+    Schema.NullOr(
+      Schema.Struct({
+        availableBytes: NonNegativeInt,
+        totalBytes: NonNegativeInt,
+      }),
+    ),
+  ),
 });
 export type HostResourcesSnapshot = typeof HostResourcesSnapshot.Type;
 

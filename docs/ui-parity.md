@@ -6,9 +6,9 @@ KingsCode runs the T3 Code web UI against its own Rust daemon. `apps/web/src/cli
 
 | Status          | Meaning                                                                                                                                                                                                                                                                          | Count |
 | --------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----- |
-| **wired**       | The adapter does the work, through the daemon or Tauri. It may cover only part of what T3's server does.                                                                                                                                                                         | 89    |
+| **wired**       | The adapter does the work, through the daemon or Tauri. It may cover only part of what T3's server does.                                                                                                                                                                         | 90    |
 | **empty**       | Returns a schema-correct empty value because "there is nothing" is true. A subscription sends it once and stays open. Two background reports with no result (`server.reportClientActivity`, `pullRequests.invalidate`) are accepted, since KingsCode has nothing to do for them. | 32    |
-| **unavailable** | Fails with "&lt;Feature&gt; isn't available in KingsCode yet." Used for actions, and for reads where an empty answer would be false (a diff, a search, a usage total).                                                                                                           | 136   |
+| **unavailable** | Fails with "&lt;Feature&gt; isn't available in KingsCode yet." Used for actions, and for reads where an empty answer would be false (a diff, a search, a usage total).                                                                                                           | 135   |
 | **stream-idle** | An event feed with nothing to report: it stays open and never emits.                                                                                                                                                                                                             | 4     |
 
 Total: 261 methods (`WS_METHODS` and `ORCHESTRATION_V2_WS_METHODS`).
@@ -124,7 +124,7 @@ This table is per method, so it doesn't show these:
 | `server.getResourceTelemetryHistory` | query    | **unavailable** | Diagnostics settings: resource history. Fails as "Resource usage history"  |
 | `server.retryResourceTelemetry`      | mutation | **unavailable** | Restarting resource monitoring. Fails as "Resource monitoring"             |
 | `subscribeResourceTelemetry`         | stream   | **unavailable** | Live resource usage. Fails as "Resource monitoring"                        |
-| `server.getHostResources`            | query    | **unavailable** | Picking the least busy machine. Fails as "Host resource monitoring"        |
+| `server.getHostResources`            | query    | **wired**       | Sidebar resource meters and picking the least busy machine                 |
 | `server.signalProcess`               | mutation | **unavailable** | Stopping a process from diagnostics. Fails as "Stopping processes"         |
 | `server.reportClientActivity`        | mutation | **empty**       | Background report of window activity                                       |
 

@@ -294,6 +294,8 @@ export type { ScheduledTaskWebhookSignature } from "./generated/ScheduledTaskWeb
 export type { ServerFrame } from "./generated/ServerFrame";
 export type { SystemBackgroundStatus } from "./generated/SystemBackgroundStatus";
 export type { SystemEnvHealthParams } from "./generated/SystemEnvHealthParams";
+export type { SystemHostDiskUsage } from "./generated/SystemHostDiskUsage";
+export type { SystemHostResourcesResult } from "./generated/SystemHostResourcesResult";
 export type { SystemInfo } from "./generated/SystemInfo";
 export type { SystemKeybindingsGetResult } from "./generated/SystemKeybindingsGetResult";
 export type { SystemKeybindingsSetParams } from "./generated/SystemKeybindingsSetParams";

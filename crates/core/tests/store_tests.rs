@@ -3371,3 +3371,80 @@ async fn windowed_subscribe_replays_newest_turns_and_pages_older_ones() {
         Some(turn_index(1))
     );
 }
+
+#[tokio::test]
+async fn project_env_vars_persist_sanitize_and_clear() {
+    let data_dir = ok_or_panic(tempfile::tempdir(), "data_dir");
+    let proj_dir = ok_or_panic(tempfile::tempdir(), "proj_dir");
+    let db = ok_or_panic(CoreDb::open(data_dir.path()).await, "CoreDb::open");
+    let store = CoreStore::new(db);
+
+    let project = ok_or_panic(
+        store
+            .add_project(ProjectAddParams {
+                id: None,
+                root_path: proj_dir.path().to_string_lossy().into_owned(),
+                name: Some("EnvRepo".to_string()),
+                setup_script: None,
+            })
+            .await,
+        "add_project",
+    );
+    assert!(project.env_vars.is_empty());
+
+    let mut vars = std::collections::BTreeMap::new();
+    vars.insert("APP_ENV".to_string(), "staging".to_string());
+    vars.insert("  LOG_LEVEL  ".to_string(), "debug".to_string());
+    vars.insert("".to_string(), "dropped".to_string());
+    vars.insert("BAD=KEY".to_string(), "dropped".to_string());
+
+    let updated = ok_or_panic(
+        store
+            .update_project(kingscode_protocol::ProjectUpdateParams {
+                project_id: project.id.clone(),
+                env_vars: Some(vars),
+                ..kingscode_protocol::ProjectUpdateParams::default()
+            })
+            .await,
+        "update_project env_vars",
+    );
+    assert_eq!(updated.env_vars.len(), 2);
+    assert_eq!(
+        updated.env_vars.get("APP_ENV").map(String::as_str),
+        Some("staging")
+    );
+    assert_eq!(
+        updated.env_vars.get("LOG_LEVEL").map(String::as_str),
+        Some("debug")
+    );
+
+    // Reload from SQLite to confirm persistence.
+    let reloaded = ok_or_panic(store.get_project(&project.id).await, "get_project");
+    assert_eq!(reloaded.env_vars, updated.env_vars);
+
+    // Updating another field preserves env_vars.
+    let renamed = ok_or_panic(
+        store
+            .update_project(kingscode_protocol::ProjectUpdateParams {
+                project_id: project.id.clone(),
+                name: Some("EnvRepoRenamed".to_string()),
+                ..kingscode_protocol::ProjectUpdateParams::default()
+            })
+            .await,
+        "rename project",
+    );
+    assert_eq!(renamed.env_vars, updated.env_vars);
+
+    // Clearing via empty map removes stored vars.
+    let cleared = ok_or_panic(
+        store
+            .update_project(kingscode_protocol::ProjectUpdateParams {
+                project_id: project.id.clone(),
+                env_vars: Some(std::collections::BTreeMap::new()),
+                ..kingscode_protocol::ProjectUpdateParams::default()
+            })
+            .await,
+        "clear env_vars",
+    );
+    assert!(cleared.env_vars.is_empty());
+}

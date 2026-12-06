@@ -500,6 +500,20 @@ impl AgentManager {
         merge_agent_env(self.env_resolver.current_env(), &agent.env)
     }
 
+    /// The environment for `agent`'s processes inside a project: login-shell environment,
+    /// overlaid with project environment variables, overlaid with the agent's own variables.
+    fn agent_env_with_project(
+        &self,
+        agent: &AcpAgentConfig,
+        project_env: &BTreeMap<String, String>,
+    ) -> BTreeMap<String, String> {
+        let mut base = self.env_resolver.current_env();
+        for (key, value) in project_env {
+            base.insert(key.clone(), value.clone());
+        }
+        merge_agent_env(base, &agent.env)
+    }
+
     fn probe_lock_for(&self, agent_id: &str) -> Arc<tokio::sync::Mutex<()>> {
         let mut locks = self.probe_locks.lock();
         Arc::clone(
@@ -1385,7 +1399,7 @@ impl AgentManager {
             let _ = turn_ended_tx.send((ended_thread_id, outcome));
         });
         let checkpoint_hook = self.checkpoint_hook.get().cloned();
-        let env = self.agent_env(&agent);
+        let env = self.agent_env_with_project(&agent, &project.env_vars);
         let retry_policy = *self.network_retry_policy.lock();
         let is_subq = agent.provider == ProviderKind::Subq;
         let handle =
@@ -1611,7 +1625,9 @@ impl AgentManager {
             Ok(t) => t,
             Err(err) => return Err(AgentError::Core(err)),
         };
-        if !is_thread_busy(&thread) {
+        // While a worktree setup script or submodule init is still running, keep the message
+        // queued so it starts cleanly as soon as setup finishes rather than racing with it.
+        if !is_thread_busy(&thread) && thread.status != ThreadStatus::SetupRunning {
             let queue_is_empty = match self.store.list_queued_messages(thread_id).await {
                 Ok(list) => list.is_empty(),
                 Err(err) => return Err(AgentError::Core(err)),

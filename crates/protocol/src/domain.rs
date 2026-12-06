@@ -1,6 +1,8 @@
 //! Core domain structs and enums matching the SQLite persistence schema
 //! and environment-health models.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
@@ -143,6 +145,9 @@ pub struct Project {
     /// Folders the project works in besides `root_path`.
     #[serde(default)]
     pub tracked_folders: Vec<ProjectTrackedFolder>,
+    /// Project-scoped environment variables injected into terminals, setup scripts, and agents.
+    #[serde(default)]
+    pub env_vars: BTreeMap<String, String>,
 }
 
 /// A folder a project works in besides its home folder.

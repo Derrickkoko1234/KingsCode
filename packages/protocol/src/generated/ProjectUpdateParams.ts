@@ -25,4 +25,8 @@ trackFolders?: Array<ProjectTrackedFolder>,
 /**
  * Removes folders (by path) from the stored list.
  */
-untrackFolders?: Array<string>, };
+untrackFolders?: Array<string>, 
+/**
+ * Replaces the project's environment variable map when present.
+ */
+envVars?: { [key in string]?: string }, };

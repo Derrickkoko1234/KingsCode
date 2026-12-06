@@ -307,6 +307,29 @@ export function shouldReleaseTimelineAnchorForToolActivity(input: {
 
 export { resolveVisibleWorktreeSetup } from "@t3tools/client-runtime/worktree-setup";
 
+/**
+ * How a send behaves while worktree setup runs. A server thread already exists, so its turn can
+ * be queued behind setup; a draft has no thread to queue on yet and must wait for the send that
+ * creates it.
+ */
+export function resolveWorktreeSetupSendState(input: {
+  readonly sendQueuesBehindSetup: boolean;
+  readonly isServerThread: boolean;
+  readonly worktreeSetup: WorktreeSetupSnapshot | null;
+  readonly isPreparingWorktree: boolean;
+}): { readonly sendQueuesBehindSetup: boolean; readonly blocksSend: boolean } {
+  const setupHoldsSend =
+    input.worktreeSetup !== null
+      ? input.worktreeSetup.phase === "running" && !worktreeSetupAgentStarted(input.worktreeSetup)
+      : input.isPreparingWorktree;
+  const sendQueuesBehindSetup =
+    input.sendQueuesBehindSetup || (input.isServerThread && setupHoldsSend);
+  return {
+    sendQueuesBehindSetup,
+    blocksSend: setupHoldsSend && !sendQueuesBehindSetup,
+  };
+}
+
 export function resolveWorktreeSetupProgress(input: {
   threadId: ThreadId;
   localPreparing: boolean;

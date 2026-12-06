@@ -83,6 +83,10 @@ fn cpu_count() -> u32 {
 }
 
 fn disk_usage(path: &Path) -> Option<SystemHostDiskUsage> {
+    // Windows reports the volume of a path that does not exist, so check it first.
+    if !path.exists() {
+        return None;
+    }
     let stats = match fs4::statvfs(path) {
         Ok(stats) => stats,
         Err(_) => return None,

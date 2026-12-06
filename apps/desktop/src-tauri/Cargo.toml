@@ -20,6 +20,7 @@ kingscode-protocol = { path = "../../../crates/protocol" }
 kingscode-daemon = { path = "../../../crates/daemon" }
 kingscode-env = { path = "../../../crates/env" }
 kingscode-core = { path = "../../../crates/core" }
+getrandom.workspace = true
 tokio.workspace = true
 parking_lot.workspace = true
 tracing.workspace = true

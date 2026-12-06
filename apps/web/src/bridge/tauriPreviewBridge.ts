@@ -13,7 +13,11 @@ import {
   type DesktopPreviewOpenLinkEvent,
   type DesktopPreviewTabState,
   type EnvironmentId,
+  type PreviewAnnotationElementTarget,
+  type PreviewAnnotationSubmissionResult,
 } from "@t3tools/contracts";
+
+import { randomUUID } from "~/lib/utils";
 
 import { isTauriRuntime } from "./tauriNative";
 
@@ -54,6 +58,24 @@ export interface TauriPreviewNewWindowPayload {
   readonly tabId: string;
   readonly url: string;
   readonly background: boolean;
+}
+
+export interface TauriPreviewPickedElementRect {
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+}
+
+export interface TauriPreviewPickedElementPayload {
+  readonly pageUrl: string;
+  readonly pageTitle: string | null;
+  readonly tagName: string;
+  readonly selector: string | null;
+  readonly htmlPreview: string;
+  readonly styles: string;
+  readonly rect: TauriPreviewPickedElementRect;
+  readonly pickedAtMs: number;
 }
 
 interface TauriPreviewBridgeDeps {
@@ -204,6 +226,68 @@ export function mapTauriPreviewStateToDesktopTabState(
     capturing: false,
     ...(favicon ? { favicon } : {}),
     updatedAt: new Date(updatedAtMs).toISOString(),
+  };
+}
+
+function finiteOrZero(value: number): number {
+  return Number.isFinite(value) ? value : 0;
+}
+
+/**
+ * Converts a Rust `PreviewPickedElementPayload` from `preview_pick_element` into the
+ * `PreviewAnnotationSubmissionResult` shape expected by `PreviewView`.
+ */
+export function mapTauriPickedElementToSubmissionResult(
+  payload: TauriPreviewPickedElementPayload,
+  id: string = randomUUID(),
+): PreviewAnnotationSubmissionResult | null {
+  const pageUrl = payload.pageUrl.trim();
+  const tagName = payload.tagName.trim().toLowerCase();
+  if (pageUrl.length === 0 || tagName.length === 0) {
+    return null;
+  }
+
+  const pageTitle = payload.pageTitle?.trim() || null;
+  const selector = payload.selector?.trim() || null;
+  const pickedAtMs = Number.isFinite(payload.pickedAtMs) ? payload.pickedAtMs : Date.now();
+  const pickedAt = new Date(pickedAtMs).toISOString();
+
+  const target: PreviewAnnotationElementTarget = {
+    id: `${id}:el:0`,
+    element: {
+      pageUrl,
+      pageTitle,
+      tagName,
+      selector,
+      htmlPreview: payload.htmlPreview,
+      componentName: null,
+      source: null,
+      stack: [],
+      styles: payload.styles,
+      pickedAt,
+    },
+    rect: {
+      x: finiteOrZero(payload.rect.x),
+      y: finiteOrZero(payload.rect.y),
+      width: Math.max(0, finiteOrZero(payload.rect.width)),
+      height: Math.max(0, finiteOrZero(payload.rect.height)),
+    },
+  };
+
+  return {
+    annotation: {
+      id,
+      pageUrl,
+      pageTitle,
+      comment: "",
+      elements: [target],
+      regions: [],
+      strokes: [],
+      styleChanges: [],
+      screenshot: null,
+      createdAt: pickedAt,
+    },
+    submission: "attach",
   };
 }
 
@@ -416,13 +500,27 @@ export function createTauriPreviewBridge(deps: TauriPreviewBridgeDeps = {}): Des
       failures: [],
     }),
     setAnnotationTheme: noopAsync,
-    setAnnotationSendEnabled: noopAsync,
+    setAnnotationSendEnabled: async (tabId, enabled) => {
+      if (!checkTauri()) return;
+      await invokeFn<void>("preview_set_annotation_send_enabled", { tabId, enabled });
+    },
     annotationVoice: {
       onEvent: noopUnsubscribe,
       update: noopAsync,
     },
-    pickElement: async () => null,
-    cancelPickElement: noopAsync,
+    pickElement: async (tabId) => {
+      if (!checkTauri()) return null;
+      const picked = await invokeFn<TauriPreviewPickedElementPayload | null>(
+        "preview_pick_element",
+        { tabId },
+      );
+      if (!picked) return null;
+      return mapTauriPickedElementToSubmissionResult(picked);
+    },
+    cancelPickElement: async (tabId) => {
+      if (!checkTauri()) return;
+      await invokeFn<void>("preview_cancel_pick_element", { tabId });
+    },
     captureScreenshot: async () => ({
       ok: false,
       code: "capture-unavailable",

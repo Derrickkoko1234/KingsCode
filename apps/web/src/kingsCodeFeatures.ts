@@ -18,6 +18,7 @@ export const KINGSCODE_SUPPORTS: Readonly<
     | "usageLimitExtras"
     | "usageLimitRecovery"
     | "preview"
+    | "previewElementPicker"
     | "devices"
     | "welcomeSetup"
     | "githubStarPrompt"
@@ -86,6 +87,8 @@ export const KINGSCODE_SUPPORTS: Readonly<
   usageLimitRecovery: true,
   /** The in-app browser preview and local dev-server discovery. */
   preview: true,
+  /** In-app preview element picker ("Annotate preview") backed by Tauri child webviews. */
+  previewElementPicker: true,
   /** Simulator and emulator devices, `/settings/devices`, and Simlock hosts. */
   devices: false,
   /** KingsCode first-run onboarding (welcome, agent install/sign-in, open project folder). */

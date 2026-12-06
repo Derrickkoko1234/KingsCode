@@ -4811,9 +4811,7 @@ export function useComposerDraftModelState(
 }
 
 /** The options the composer remembers for each model, keyed by provider instance. */
-export function useComposerStickyOptionsByModel(): ComposerDraftStoreState[
-  "stickyOptionsByModelByProvider"
-] {
+export function useComposerStickyOptionsByModel(): ComposerDraftStoreState["stickyOptionsByModelByProvider"] {
   return useComposerDraftStore(useShallow((state) => state.stickyOptionsByModelByProvider));
 }
 

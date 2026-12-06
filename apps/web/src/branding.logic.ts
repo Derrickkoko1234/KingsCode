@@ -30,7 +30,7 @@ export function resolveWebAppStageLabel(input: {
     (input.development
       ? // oxlint-disable-next-line t3code/no-untranslated-copy -- release channel name, part of the product name
         "Dev"
-      : resolveHostedAppChannelLabel(desktopUpdateChannelOf(input.appVersion)) ?? "Latest")
+      : (resolveHostedAppChannelLabel(desktopUpdateChannelOf(input.appVersion)) ?? "Latest"))
   );
 }
 
@@ -38,8 +38,7 @@ export function resolveServerBackedAppStageLabel(input: {
   readonly primaryServerVersion: string | null | undefined;
   readonly fallbackStageLabel: string;
 }): string {
-  return input.primaryServerVersion &&
-    desktopUpdateChannelOf(input.primaryServerVersion) === "beta"
+  return input.primaryServerVersion && desktopUpdateChannelOf(input.primaryServerVersion) === "beta"
     ? // oxlint-disable-next-line t3code/no-untranslated-copy -- release channel name, part of the product name
       "Beta"
     : input.fallbackStageLabel;

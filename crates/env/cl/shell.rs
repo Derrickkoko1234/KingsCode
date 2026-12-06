@@ -140,9 +140,7 @@ pub fn hide_console_window(command: &mut Command) -> &mut Command {
 }
 
 /// Same as [`hide_console_window`] for [`std::process::Command`].
-pub fn hide_std_console_window(
-    command: &mut std::process::Command,
-) -> &mut std::process::Command {
+pub fn hide_std_console_window(command: &mut std::process::Command) -> &mut std::process::Command {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -683,7 +681,10 @@ mod tests {
             .keys()
             .filter(|key| key.starts_with("CLAUDE"))
             .collect();
-        assert_eq!(leaked, ["CLAUDE_CODE_GIT_BASH_PATH", "CLAUDE_CODE_USE_BEDROCK"]);
+        assert_eq!(
+            leaked,
+            ["CLAUDE_CODE_GIT_BASH_PATH", "CLAUDE_CODE_USE_BEDROCK"]
+        );
     }
 
     #[test]

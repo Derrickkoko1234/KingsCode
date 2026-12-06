@@ -1,5 +1,6 @@
 //! Async login-shell environment resolver with non-blocking cached startup.
 
+pub mod anthropic_base_url;
 pub mod cache;
 pub mod probe;
 pub mod shell;
@@ -16,10 +17,10 @@ use parking_lot::RwLock;
 use tracing::warn;
 
 use crate::cache::{ensure_secure_dir, load_cached_env, save_cached_env};
-use crate::probe::{build_env_warnings, probe_environment};
 pub use crate::probe::{
     MIN_CLAUDE_VERSION, default_home_dir, inspect_claude_settings_sources, meets_claude_minimum,
 };
+use crate::probe::{build_env_warnings, probe_environment};
 use crate::shell::{capture_login_env, resolve_login_shell, sanitize_env};
 
 #[derive(Debug, Clone)]
@@ -85,6 +86,10 @@ impl EnvResolver {
             let anthropic_api_key_set = env_map
                 .get("ANTHROPIC_API_KEY")
                 .is_some_and(|val| !val.trim().is_empty());
+            let anthropic_base_url = anthropic_base_url::detect_anthropic_base_url(
+                &env_map,
+                default_home_dir().as_deref(),
+            );
             let mut acp_probes = Vec::with_capacity(acp_agents.len());
             for agent in &acp_agents {
                 acp_probes.push(empty_probe(&agent.display_name, &agent.command));
@@ -102,6 +107,7 @@ impl EnvResolver {
                     acp_agents: acp_probes,
                     configured_agents: acp_agents.clone(),
                     anthropic_api_key_set,
+                    anthropic_base_url,
                     warnings: Vec::new(),
                     claude_settings_sources: inspect_claude_settings_sources(
                         default_home_dir().as_deref(),
@@ -131,7 +137,8 @@ impl EnvResolver {
         let agents = self.acp_agents.read().clone();
         let (login_shell, env_map) = capture_login_env(&agents, &self.managed_bin_dir()).await;
         let now_ms = now_epoch_ms();
-        let mut health = probe_environment(&login_shell, &env_map, &agents, false, Some(now_ms)).await;
+        let mut health =
+            probe_environment(&login_shell, &env_map, &agents, false, Some(now_ms)).await;
 
         {
             let mut guard = self.state.write();
@@ -217,7 +224,11 @@ fn reconcile_timed_out_health(fresh: &mut EnvHealth, previous: &EnvHealth) {
     }
 
     if git_preserved {
-        fresh.warnings = build_env_warnings(&fresh.git, fresh.anthropic_api_key_set);
+        fresh.warnings = build_env_warnings(
+            &fresh.git,
+            fresh.anthropic_api_key_set,
+            fresh.anthropic_base_url.as_ref(),
+        );
     }
 }
 
@@ -268,6 +279,7 @@ mod tests {
             acp_agents,
             configured_agents: Vec::new(),
             anthropic_api_key_set: false,
+            anthropic_base_url: None,
             warnings,
             claude_settings_sources: Vec::new(),
         }

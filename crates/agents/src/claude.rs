@@ -16,6 +16,8 @@ use std::time::Duration;
 use base64::Engine;
 use kingscode_core::CoreStore;
 use kingscode_core::rules::{RuleVerdict, permission_subject_from_claude_tool, rule_candidate};
+use kingscode_env::anthropic_base_url::{describe as describe_base_url, detect_anthropic_base_url};
+use kingscode_env::default_home_dir;
 use kingscode_env::shell::resolved_tokio_command;
 use kingscode_protocol::{
     AcpAgentConfig, AgentAccount, AgentAuthMethod, AgentAuthMethodKind, AgentAuthState,
@@ -1366,6 +1368,8 @@ impl ClaudeActor {
     /// stores the final status and event, then reports the outcome (in that order, so the next
     /// queued turn starts only after the checkpoint is stored).
     async fn end_turn(&mut self, end: TurnEnd) {
+        let end =
+            with_anthropic_base_url_hint(end, &self.config.env, default_home_dir().as_deref());
         self.pending_retry = None;
         self.interrupt_stage = None;
         self.cancel_all_pending_approvals(false).await;
@@ -3255,6 +3259,32 @@ fn result_error_message(frame: &Value, subtype: &str) -> String {
     format!("Claude Code turn failed ({subtype})")
 }
 
+/// Adds one line naming the host to an auth failure while `ANTHROPIC_BASE_URL` sends Claude Code
+/// somewhere other than Anthropic: the failed turn is where users notice it, and a leftover proxy
+/// variable otherwise looks exactly like a broken sign-in.
+fn with_anthropic_base_url_hint(
+    end: TurnEnd,
+    env: &BTreeMap<String, String>,
+    home_dir: Option<&Path>,
+) -> TurnEnd {
+    match end {
+        TurnEnd::Failed {
+            message,
+            auth_required: true,
+        } => {
+            let message = match detect_anthropic_base_url(env, home_dir) {
+                Some(base_url) => format!("{message}\n\n{}", describe_base_url(&base_url)),
+                None => message,
+            };
+            TurnEnd::Failed {
+                message,
+                auth_required: true,
+            }
+        }
+        other => other,
+    }
+}
+
 fn is_auth_error(message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
     [
@@ -4068,12 +4098,12 @@ fn parse_claude_background_tasks(
 #[cfg(test)]
 mod tests {
     use super::{
-        AgentAuthState, AgentProbe, BTreeMap, CLAUDE_AUTO_COMPACT_WINDOW_ENV, HashMap,
+        AgentAuthState, AgentProbe, BTreeMap, CLAUDE_AUTO_COMPACT_WINDOW_ENV, HashMap, TurnEnd,
         apply_ask_elicitation_response, ask_user_questions_to_schema,
         claude_auto_compact_threshold, claude_default_efforts, claude_model_effort_options,
         claude_session_args, default_claude_effort, extract_ask_user_questions, is_auth_error,
         launch_effort, parse_claude_background_tasks, parse_claude_models, parse_result_usage,
-        thinking_configured_outside, usage_limits_from_response,
+        thinking_configured_outside, usage_limits_from_response, with_anthropic_base_url_hint,
     };
     use kingscode_protocol::AgentBackgroundTask;
     use kingscode_protocol::AgentUsageLimitsUnavailableReason;
@@ -4257,6 +4287,38 @@ mod tests {
 
         write(&user, r#"{ "env": { "MAX_THINKING_TOKENS": "4000" } }"#);
         assert!(thinking_configured_outside(&env, repo.path(), false).await);
+    }
+
+    #[test]
+    fn auth_failures_name_a_custom_anthropic_base_url_host() {
+        let env: BTreeMap<String, String> = [(
+            "ANTHROPIC_BASE_URL".to_string(),
+            "https://proxy.example.com/v1?token=secret".to_string(),
+        )]
+        .into_iter()
+        .collect();
+        let failed = |auth_required| TurnEnd::Failed {
+            message: "authentication_failed (HTTP 401)".to_string(),
+            auth_required,
+        };
+        let message_of = |end: TurnEnd| match end {
+            TurnEnd::Failed { message, .. } => message,
+            _ => panic!("expected a failed turn"),
+        };
+
+        let hinted = message_of(with_anthropic_base_url_hint(failed(true), &env, None));
+        assert!(hinted.starts_with("authentication_failed (HTTP 401)\n\n"));
+        assert!(hinted.contains("proxy.example.com"));
+        assert!(!hinted.contains("secret"));
+
+        let unrelated = message_of(with_anthropic_base_url_hint(failed(false), &env, None));
+        assert_eq!(unrelated, "authentication_failed (HTTP 401)");
+        let no_override = message_of(with_anthropic_base_url_hint(
+            failed(true),
+            &BTreeMap::new(),
+            None,
+        ));
+        assert_eq!(no_override, "authentication_failed (HTTP 401)");
     }
 
     #[test]

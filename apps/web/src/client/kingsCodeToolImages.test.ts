@@ -450,6 +450,7 @@ function mockDaemon(rpcCalls: Array<{ method: string; params: unknown }>) {
     acpAgents: [],
     configuredAgents: [],
     anthropicApiKeySet: false,
+    anthropicBaseUrl: null,
     warnings: [],
     claudeSettingsSources: [],
   };

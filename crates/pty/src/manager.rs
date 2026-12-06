@@ -2243,7 +2243,14 @@ mod lifecycle_tests {
         manager.detach(&session.id, 1, true);
 
         assert!(manager.get_session(&session.id).is_err());
-        assert!(session.mutable.lock().scrollback.snapshot_bytes().is_empty());
+        assert!(
+            session
+                .mutable
+                .lock()
+                .scrollback
+                .snapshot_bytes()
+                .is_empty()
+        );
     }
 }
 

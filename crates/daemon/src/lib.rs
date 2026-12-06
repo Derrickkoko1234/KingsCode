@@ -37,6 +37,9 @@ pub mod webhooks;
 pub mod workflows;
 pub mod ws;
 
+/// The stdio front for the MCP server, run by the app binary for ACP agents without HTTP MCP.
+pub use kingscode_agents::mcp_stdio_bridge;
+
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -90,6 +93,9 @@ pub struct DaemonConfig {
     pub extra_allowed_origins: Vec<String>,
     pub ws_auth_timeout_ms: u64,
     pub active_turns_hook: Option<Arc<dyn Fn(usize) + Send + Sync>>,
+    /// How ACP agents without HTTP MCP start the MCP stdio bridge. `None` leaves those agents
+    /// without KingsCode's tools.
+    pub mcp_stdio_bridge: Option<mcp_stdio_bridge::StdioBridgeCommand>,
 }
 
 impl DaemonConfig {
@@ -100,6 +106,7 @@ impl DaemonConfig {
             extra_allowed_origins: Vec::new(),
             ws_auth_timeout_ms: 5_000,
             active_turns_hook: None,
+            mcp_stdio_bridge: None,
         }
     }
 }
@@ -377,7 +384,12 @@ impl DaemonHandle {
 
         let usage = UsageService::new(config.data_dir.clone());
 
-        let mcp = mcp::McpHub::new(port, &config.data_dir, store.clone());
+        let mcp = mcp::McpHub::new(
+            port,
+            &config.data_dir,
+            store.clone(),
+            config.mcp_stdio_bridge.clone(),
+        );
         agent_manager.set_mcp_provider(mcp.provider());
 
         let telemetry =
@@ -446,8 +458,8 @@ impl DaemonHandle {
         background::apply_ui_settings(&state).await;
         background::spawn_background_loops(Arc::clone(&state));
         background::spawn_idle_compaction_loop(Arc::clone(&state));
+        http::spawn_capability_token_sweeper(Arc::clone(&state));
         storage_cleanup::spawn_daily_cleanup(Arc::clone(&state));
-        http::spawn_token_pruner(Arc::clone(&state));
         background::spawn_restart_continuation(Arc::clone(&state), threads_to_continue);
         usage_limit_resume::spawn_usage_limit_resume_loop(Arc::clone(&state));
 

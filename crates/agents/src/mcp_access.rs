@@ -5,8 +5,9 @@
 //! [`McpLease`] stored on the running process, so the token is revoked (and Claude's config file
 //! deleted) when the process ends, however it ends.
 //!
-//! The token never goes on a command line: Claude Code reads it from a `0600` `--mcp-config` file
-//! and ACP agents get it in the `session/new` request body.
+//! The token never goes on a command line: Claude Code reads it from a `0600` `--mcp-config` file,
+//! ACP agents with HTTP MCP get it in the `session/new` request body, and other ACP agents run
+//! the [stdio bridge](crate::mcp_stdio_bridge), which reads it from a `0600` file.
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -15,6 +16,8 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use tracing::warn;
+
+use crate::mcp_stdio_bridge::{StdioBridgeCommand, StdioBridgeConfig};
 
 /// The MCP server name agents see; tool names reach the UI as `mcp__kingscode__<tool>`.
 pub const MCP_SERVER_NAME: &str = "kingscode";
@@ -38,8 +41,15 @@ pub trait McpSessionProvider: Send + Sync {
     /// Ends the session: its token stops working immediately.
     fn revoke(&self, token: &str);
 
-    /// Private folder (owner-only) where Claude's `--mcp-config` files are written.
+    /// Private folder (owner-only) where Claude's `--mcp-config` files and the stdio bridge's
+    /// config files are written.
     fn config_dir(&self) -> PathBuf;
+
+    /// How an ACP agent without HTTP MCP starts the stdio bridge; `None` when this app can't
+    /// run one, and those agents then go without the server.
+    fn stdio_bridge(&self) -> Option<StdioBridgeCommand> {
+        None
+    }
 }
 
 /// A live grant. Dropping it revokes the token and removes the config file, if any.
@@ -50,7 +60,8 @@ pub struct McpLease {
 }
 
 impl McpLease {
-    /// The `--mcp-config` file written for a Claude Code process.
+    /// The private file written for this grant: Claude Code's `--mcp-config`, or the stdio
+    /// bridge's config.
     pub fn config_path(&self) -> Option<&Path> {
         self.config_path.as_deref()
     }
@@ -109,6 +120,19 @@ pub fn acp_mcp_server(grant: &McpGrant) -> Value {
     })
 }
 
+/// The `session/new|load|resume` `mcpServers` entry that runs the stdio bridge, which reads its
+/// URL and token from `config_path`.
+pub fn acp_stdio_mcp_server(bridge: &StdioBridgeCommand, config_path: &Path) -> Value {
+    let mut args = bridge.args.clone();
+    args.push(config_path.to_string_lossy().into_owned());
+    json!({
+        "name": MCP_SERVER_NAME,
+        "command": bridge.program.to_string_lossy(),
+        "args": args,
+        "env": [],
+    })
+}
+
 /// Appends `--mcp-config <path>` (the path, never the config itself).
 pub fn push_claude_mcp_args(args: &mut Vec<String>, config_path: &Path) {
     args.push("--mcp-config".to_string());
@@ -127,9 +151,21 @@ pub async fn lease_for_claude(
     else {
         return None;
     };
+    let document = claude_mcp_config(&grant);
+    lease_with_private_file(provider, grant, "claude", &document)
+}
+
+/// Writes `document` to a new private file in the provider's config folder and returns the lease
+/// that deletes it. On any failure the grant is revoked and no file is left behind.
+fn lease_with_private_file(
+    provider: &Arc<dyn McpSessionProvider>,
+    grant: McpGrant,
+    prefix: &str,
+    document: &Value,
+) -> Option<McpLease> {
     let dir = provider.config_dir();
-    let path = dir.join(format!("claude-{}.json", uuid::Uuid::new_v4()));
-    let document = match serde_json::to_string(&claude_mcp_config(&grant)) {
+    let path = dir.join(format!("{prefix}-{}.json", uuid::Uuid::new_v4()));
+    let document = match serde_json::to_string(document) {
         Ok(text) => text,
         Err(err) => {
             warn!(error = %err, "failed to encode MCP config");
@@ -157,26 +193,59 @@ pub async fn lease_for_claude(
 }
 
 /// Grants access for an ACP agent: the lease to keep on the process and the `mcpServers` entry.
+/// An agent with HTTP MCP (`supports_http`) connects to the server directly; any other agent gets
+/// the stdio bridge, when the provider has one. `None`, with no token issued, when neither works.
 pub async fn lease_for_acp(
     provider: &Arc<dyn McpSessionProvider>,
     thread_id: &str,
     provider_agent_id: &str,
+    supports_http: bool,
 ) -> Option<(McpLease, Value)> {
+    let bridge = if supports_http {
+        None
+    } else {
+        match provider.stdio_bridge() {
+            Some(bridge) => Some(bridge),
+            None => return None,
+        }
+    };
     let Some(grant) = provider
         .grant(thread_id.to_string(), provider_agent_id.to_string())
         .await
     else {
         return None;
     };
-    let server = acp_mcp_server(&grant);
-    Some((
-        McpLease {
+    let Some(bridge) = bridge else {
+        let server = acp_mcp_server(&grant);
+        let lease = McpLease {
             provider: Arc::clone(provider),
             token: grant.token,
             config_path: None,
-        },
-        server,
-    ))
+        };
+        return Some((lease, server));
+    };
+    let config = StdioBridgeConfig {
+        url: grant.url.clone(),
+        token: grant.token.clone(),
+    };
+    let document = match serde_json::to_value(&config) {
+        Ok(document) => document,
+        Err(err) => {
+            warn!(error = %err, "failed to encode the MCP bridge config");
+            provider.revoke(&grant.token);
+            return None;
+        }
+    };
+    let lease = match lease_with_private_file(provider, grant, "acp-stdio", &document) {
+        Some(lease) => lease,
+        None => return None,
+    };
+    let server = match lease.config_path() {
+        Some(path) => acp_stdio_mcp_server(&bridge, path),
+        // `lease_with_private_file` always records its file.
+        None => return None,
+    };
+    Some((lease, server))
 }
 
 /// Grants access for a native provider, whose agent loop the daemon runs and which calls the
@@ -208,6 +277,7 @@ mod tests {
     struct FakeProvider {
         dir: PathBuf,
         revoked: Mutex<Vec<String>>,
+        bridge: Option<StdioBridgeCommand>,
     }
 
     impl McpSessionProvider for FakeProvider {
@@ -225,12 +295,16 @@ mod tests {
         fn config_dir(&self) -> PathBuf {
             self.dir.clone()
         }
+        fn stdio_bridge(&self) -> Option<StdioBridgeCommand> {
+            self.bridge.clone()
+        }
     }
 
     fn provider(dir: &Path) -> Arc<FakeProvider> {
         Arc::new(FakeProvider {
             dir: dir.to_path_buf(),
             revoked: Mutex::new(Vec::new()),
+            bridge: None,
         })
     }
 
@@ -283,7 +357,7 @@ mod tests {
         };
         let fake = provider(temp.path());
         let as_dyn: Arc<dyn McpSessionProvider> = fake.clone();
-        let Some((lease, server)) = lease_for_acp(&as_dyn, "thread-1", "codex").await else {
+        let Some((lease, server)) = lease_for_acp(&as_dyn, "thread-1", "codex", true).await else {
             panic!("expected a lease");
         };
         assert_eq!(server.get("type").and_then(Value::as_str), Some("http"));
@@ -298,5 +372,80 @@ mod tests {
         assert!(lease.config_path().is_none());
         drop(lease);
         assert_eq!(fake.revoked.lock().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn acp_lease_without_http_runs_the_stdio_bridge() {
+        let temp = match tempfile::tempdir() {
+            Ok(dir) => dir,
+            Err(err) => panic!("tempdir: {err}"),
+        };
+        let fake = Arc::new(FakeProvider {
+            dir: temp.path().to_path_buf(),
+            revoked: Mutex::new(Vec::new()),
+            bridge: Some(StdioBridgeCommand {
+                program: PathBuf::from("/Applications/KingsCode.app/Contents/MacOS/KingsCode"),
+                args: vec!["--kingscode-mcp-stdio".to_string()],
+            }),
+        });
+        let as_dyn: Arc<dyn McpSessionProvider> = fake.clone();
+        let Some((lease, server)) = lease_for_acp(&as_dyn, "thread-1", "agy", false).await else {
+            panic!("expected a lease");
+        };
+        assert_eq!(
+            server.get("name").and_then(Value::as_str),
+            Some(MCP_SERVER_NAME)
+        );
+        assert_eq!(
+            server.get("command").and_then(Value::as_str),
+            Some("/Applications/KingsCode.app/Contents/MacOS/KingsCode")
+        );
+        assert!(server.get("type").is_none(), "stdio entries carry no type");
+        // The args name the private file; the token is only inside it.
+        assert!(!server.to_string().contains("tok-secret"));
+        let Some(path) = lease.config_path().map(Path::to_path_buf) else {
+            panic!("expected a config path");
+        };
+        assert_eq!(
+            server.pointer("/args/1").and_then(Value::as_str),
+            Some(path.to_string_lossy().as_ref())
+        );
+        let config: StdioBridgeConfig = match std::fs::read_to_string(&path)
+            .map_err(|err| err.to_string())
+            .and_then(|text| serde_json::from_str(&text).map_err(|err| err.to_string()))
+        {
+            Ok(config) => config,
+            Err(err) => panic!("read bridge config: {err}"),
+        };
+        assert_eq!(config.token, "tok-secret");
+        assert_eq!(config.url, "http://127.0.0.1:1/mcp");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = match std::fs::metadata(&path) {
+                Ok(meta) => meta.permissions().mode() & 0o777,
+                Err(err) => panic!("metadata: {err}"),
+            };
+            assert_eq!(mode, 0o600);
+        }
+        drop(lease);
+        assert!(!path.exists(), "config file must be deleted with the lease");
+        assert_eq!(fake.revoked.lock().as_slice(), ["tok-secret".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn acp_lease_without_http_or_bridge_issues_no_token() {
+        let temp = match tempfile::tempdir() {
+            Ok(dir) => dir,
+            Err(err) => panic!("tempdir: {err}"),
+        };
+        let fake = provider(temp.path());
+        let as_dyn: Arc<dyn McpSessionProvider> = fake.clone();
+        assert!(
+            lease_for_acp(&as_dyn, "thread-1", "agy", false)
+                .await
+                .is_none()
+        );
+        assert!(fake.revoked.lock().is_empty());
     }
 }

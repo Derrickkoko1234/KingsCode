@@ -12,8 +12,8 @@ use kingscode_env::EnvResolver;
 use kingscode_protocol::{
     AgentAuthMethodKind, AgentAuthState, AgentConfigValue, AgentLogin, AgentLoginPhase,
     AppSettings, ApprovalDecision, ApprovalStatus, DurableEvent, InteractionMode,
-    PendingRequestKind, ProjectAddParams, ProviderRetryStatus, RuntimeMode, ThreadCreateParams,
-    ThreadStatus, TurnStatus, UserInputAction, UserInputStatus,
+    PendingRequestKind, ProjectAddParams, ProviderKind, ProviderRetryStatus, RuntimeMode,
+    ThreadCreateParams, ThreadStatus, TurnStatus, UserInputAction, UserInputStatus,
 };
 use kingscode_test_fixtures::fake_acp_agent_bin_path;
 
@@ -2717,6 +2717,82 @@ async fn a_message_for_another_agent_hands_the_thread_over() {
     .await;
     let back = ok_or_panic(store.get_thread(&thread.id).await, "get thread");
     assert_eq!(back.provider_agent_id, "opencode");
+
+    manager.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn a_thread_handed_from_claude_code_launches_the_new_agent_over_acp() {
+    let (_data_dir, proj_dir, store, manager) = setup_manager().await;
+    let fake_bin = ok_or_panic(fake_acp_agent_bin_path(), "build fake-acp-agent");
+    manager.set_agent_override("codex", fake_bin.to_string_lossy().into_owned(), Vec::new());
+    let project = ok_or_panic(
+        store
+            .add_project(ProjectAddParams {
+                id: None,
+                root_path: proj_dir.path().to_string_lossy().into_owned(),
+                name: Some("ClaudeHandoffRepo".to_string()),
+                setup_script: None,
+            })
+            .await,
+        "add_project",
+    );
+    let thread = ok_or_panic(
+        store
+            .create_thread(
+                ThreadCreateParams {
+                    id: None,
+                    project_id: project.id.clone(),
+                    title: Some("Claude handoff".to_string()),
+                    provider: None,
+                    provider_agent_id: None,
+                    model: None,
+                    workspace_mode: None,
+                    runtime_mode: None,
+                    interaction_mode: None,
+                    branch: None,
+                    base_ref: None,
+                    worktree_path: None,
+                    start_from_origin: None,
+                    initial_message: None,
+                    worktree_submodules: None,
+                },
+                "claude-code",
+            )
+            .await,
+        "create_thread",
+    );
+    assert_eq!(thread.provider, ProviderKind::ClaudeCode);
+    let mut sub = ok_or_panic(store.subscribe_thread(&thread.id, 0).await, "subscribe");
+
+    // The thread started on Claude Code; the ACP agent it moves to must not get Claude's flags.
+    ok_or_panic(
+        manager
+            .send_turn_on_agent(
+                &thread.id,
+                "report_prompt_text".to_string(),
+                Vec::new(),
+                None,
+                Vec::new(),
+                None,
+                None,
+                None,
+                Some("codex".to_string()),
+            )
+            .await,
+        "handoff turn",
+    );
+    wait_for_event(&mut sub.live_rx, |ev| {
+        matches!(ev, DurableEvent::MessageCompleted { text, .. } if text.contains("report_prompt_text"))
+    })
+    .await;
+    wait_for_event(&mut sub.live_rx, |ev| {
+        matches!(ev, DurableEvent::TurnCompleted { .. })
+    })
+    .await;
+    let moved = ok_or_panic(store.get_thread(&thread.id).await, "get thread");
+    assert_eq!(moved.provider_agent_id, "codex");
+    assert_eq!(moved.provider, ProviderKind::Acp);
 
     manager.shutdown_all().await;
 }

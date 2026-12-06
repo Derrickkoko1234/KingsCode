@@ -273,8 +273,10 @@ fn run_command_with_timeout_and_limit(
     // the OS pipe buffer or grow memory unboundedly while waiting for process exit.
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
-    let stdout_handle = std::thread::spawn(move || read_pipe_bounded(stdout_pipe, max_output_bytes));
-    let stderr_handle = std::thread::spawn(move || read_pipe_bounded(stderr_pipe, max_output_bytes));
+    let stdout_handle =
+        std::thread::spawn(move || read_pipe_bounded(stdout_pipe, max_output_bytes));
+    let stderr_handle =
+        std::thread::spawn(move || read_pipe_bounded(stderr_pipe, max_output_bytes));
 
     let deadline = Instant::now() + timeout;
     let mut poll_sleep = Duration::from_millis(2);

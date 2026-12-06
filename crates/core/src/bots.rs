@@ -960,10 +960,12 @@ impl CoreStore {
     /// # Errors
     /// `NotFound` when no bot has `id`.
     pub async fn get_bot(&self, id: &str, home_root: &Path) -> Result<Bot, CoreError> {
-        let row_opt = match sqlx::query(&format!("SELECT {BOT_COLUMNS} FROM bots WHERE id = ?"))
-            .bind(id)
-            .fetch_optional(self.db().reader())
-            .await
+        let row_opt = match sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {BOT_COLUMNS} FROM bots WHERE id = ?"
+        )))
+        .bind(id)
+        .fetch_optional(self.db().reader())
+        .await
         {
             Ok(row_opt) => row_opt,
             Err(err) => return Err(db_err("get_bot", err)),
@@ -979,10 +981,10 @@ impl CoreStore {
     /// # Errors
     /// `Database` when the rows cannot be read.
     pub async fn list_bots(&self, home_root: &Path) -> Result<Vec<Bot>, CoreError> {
-        let rows = match sqlx::query(&format!(
+        let rows = match sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {BOT_COLUMNS} FROM bots \
              ORDER BY sidebar_order IS NULL, sidebar_order, created_at_ms"
-        ))
+        )))
         .fetch_all(self.db().reader())
         .await
         {
@@ -1430,9 +1432,9 @@ impl CoreStore {
     /// # Errors
     /// `NotFound` when no run has `run_id`.
     pub async fn get_bot_run(&self, run_id: &str) -> Result<BotRun, CoreError> {
-        let row_opt = match sqlx::query(&format!(
+        let row_opt = match sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {BOT_RUN_COLUMNS} FROM bot_runs WHERE id = ?"
-        ))
+        )))
         .bind(run_id)
         .fetch_optional(self.db().reader())
         .await
@@ -1452,10 +1454,10 @@ impl CoreStore {
     /// `Database` when the rows cannot be read.
     pub async fn list_bot_runs(&self, bot_id: &str, limit: i64) -> Result<Vec<BotRun>, CoreError> {
         let limit = limit.clamp(1, 200);
-        let rows = match sqlx::query(&format!(
+        let rows = match sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {BOT_RUN_COLUMNS} FROM bot_runs WHERE bot_id = ? \
              ORDER BY started_at_ms DESC, rowid DESC LIMIT ?"
-        ))
+        )))
         .bind(bot_id)
         .bind(limit)
         .fetch_all(self.db().reader())
@@ -1752,9 +1754,9 @@ impl CoreStore {
             Ok(tx) => tx,
             Err(err) => return Err(db_err("update_bot_item begin", err)),
         };
-        let row_opt = match sqlx::query(&format!(
+        let row_opt = match sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {BOT_ITEM_COLUMNS} FROM bot_items WHERE id = ?"
-        ))
+        )))
         .bind(item_id)
         .fetch_optional(&mut *tx)
         .await
@@ -1931,9 +1933,9 @@ impl CoreStore {
     /// # Errors
     /// `NotFound` when no item has `item_id`.
     pub async fn get_bot_item(&self, item_id: &str) -> Result<BotItem, CoreError> {
-        let row_opt = match sqlx::query(&format!(
+        let row_opt = match sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {BOT_ITEM_COLUMNS} FROM bot_items WHERE id = ?"
-        ))
+        )))
         .bind(item_id)
         .fetch_optional(self.db().reader())
         .await
@@ -1956,9 +1958,9 @@ impl CoreStore {
         bot_id: &str,
         number: i64,
     ) -> Result<BotItem, CoreError> {
-        let row_opt = match sqlx::query(&format!(
+        let row_opt = match sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {BOT_ITEM_COLUMNS} FROM bot_items WHERE bot_id = ? AND number = ?"
-        ))
+        )))
         .bind(bot_id)
         .bind(number)
         .fetch_optional(self.db().reader())
@@ -1985,7 +1987,7 @@ impl CoreStore {
         bot_id: &str,
         include_closed: bool,
     ) -> Result<Vec<BotItem>, CoreError> {
-        let rows = match sqlx::query(&format!(
+        let rows = match sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {BOT_ITEM_COLUMNS} FROM bot_items WHERE bot_id = ? \
              AND (? = 1 OR status NOT IN ('done', 'canceled')) \
              ORDER BY CASE status \
@@ -1995,7 +1997,7 @@ impl CoreStore {
                  WHEN 'planned' THEN 3 \
                  ELSE 4 END, \
              updated_at_ms DESC, rowid DESC"
-        ))
+        )))
         .bind(bot_id)
         .bind(i64::from(include_closed))
         .fetch_all(self.db().reader())
@@ -2015,10 +2017,10 @@ impl CoreStore {
         &self,
         item_id: &str,
     ) -> Result<Vec<BotItemEvent>, CoreError> {
-        let rows = match sqlx::query(&format!(
+        let rows = match sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {BOT_ITEM_EVENT_COLUMNS} FROM bot_item_events WHERE item_id = ? \
              ORDER BY created_at_ms, rowid"
-        ))
+        )))
         .bind(item_id)
         .fetch_all(self.db().reader())
         .await
@@ -2052,9 +2054,9 @@ impl CoreStore {
     /// # Errors
     /// `NotFound` when no event has `event_id`.
     async fn get_bot_item_event(&self, event_id: &str) -> Result<BotItemEvent, CoreError> {
-        let row_opt = match sqlx::query(&format!(
+        let row_opt = match sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {BOT_ITEM_EVENT_COLUMNS} FROM bot_item_events WHERE id = ?"
-        ))
+        )))
         .bind(event_id)
         .fetch_optional(self.db().reader())
         .await
@@ -2130,10 +2132,10 @@ impl CoreStore {
     /// # Errors
     /// `Database` when the rows cannot be read.
     pub async fn list_notifications(&self, limit: i64) -> Result<Vec<Notification>, CoreError> {
-        let rows = match sqlx::query(&format!(
+        let rows = match sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {NOTIFICATION_COLUMNS} FROM notifications \
              ORDER BY created_at_ms DESC, rowid DESC LIMIT ?"
-        ))
+        )))
         .bind(limit)
         .fetch_all(self.db().reader())
         .await
@@ -2178,7 +2180,7 @@ impl CoreStore {
                 "UPDATE notifications SET read_at_ms = ? \
                  WHERE read_at_ms IS NULL AND id IN ({placeholders})"
             );
-            let mut query = sqlx::query(&sql).bind(now_ms);
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(now_ms);
             for id in ids {
                 query = query.bind(id);
             }
@@ -2195,9 +2197,9 @@ impl CoreStore {
     /// # Errors
     /// `NotFound` when no notification has `id`.
     pub async fn get_notification(&self, id: &str) -> Result<Notification, CoreError> {
-        let row_opt = match sqlx::query(&format!(
+        let row_opt = match sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {NOTIFICATION_COLUMNS} FROM notifications WHERE id = ?"
-        ))
+        )))
         .bind(id)
         .fetch_optional(self.db().reader())
         .await

@@ -9,6 +9,7 @@ mod install;
 mod login;
 pub mod manager;
 pub mod mcp_access;
+pub mod mcp_stdio_bridge;
 pub mod native_mcp;
 pub mod network_retry;
 pub mod probe;

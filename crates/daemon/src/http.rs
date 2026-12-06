@@ -30,8 +30,79 @@ pub const CAPABILITY_TOKEN_TTL_MS: i64 = 10 * 60 * 1000;
 const BLOB_STREAM_CHUNK_BYTES: usize = 64 * 1024;
 /// Minimum capacity before an over-allocated token map is shrunk after pruning.
 const TOKEN_MAP_SHRINK_THRESHOLD: usize = 64;
-/// Interval for the optional background expired-token pruner.
-const TOKEN_PRUNE_INTERVAL: Duration = Duration::from_secs(5 * 60);
+/// Most outstanding tokens kept per map (upload, asset). Reaching it evicts the token closest to
+/// expiry, so a client that mints URLs in a loop cannot grow the daemon's memory without bound.
+pub const MAX_CAPABILITY_TOKENS: usize = 16_384;
+/// How often expired capability tokens are swept when nothing touches the maps.
+pub const CAPABILITY_TOKEN_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
+
+/// A short-lived capability token entry.
+pub trait CapabilityToken {
+    fn expires_at_ms(&self) -> i64;
+}
+
+impl CapabilityToken for PendingUploadToken {
+    fn expires_at_ms(&self) -> i64 {
+        self.expires_at_ms
+    }
+}
+
+impl CapabilityToken for AssetAccessToken {
+    fn expires_at_ms(&self) -> i64 {
+        self.expires_at_ms
+    }
+}
+
+/// Drops every token that expired before `now_ms`, and reclaims excess map capacity once the
+/// map is mostly empty.
+pub fn prune_expired_tokens<T: CapabilityToken>(map: &mut HashMap<String, T>, now_ms: i64) {
+    map.retain(|_, item| item.expires_at_ms() >= now_ms);
+    if map.capacity() > TOKEN_MAP_SHRINK_THRESHOLD && map.len() * 4 < map.capacity() {
+        map.shrink_to_fit();
+    }
+}
+
+/// Inserts `value` under `token` after pruning expired entries, evicting the tokens closest to
+/// expiry while the map is at `MAX_CAPABILITY_TOKENS`.
+pub fn insert_capability_token<T: CapabilityToken>(
+    map: &mut HashMap<String, T>,
+    token: String,
+    value: T,
+    now_ms: i64,
+) {
+    prune_expired_tokens(map, now_ms);
+    while map.len() >= MAX_CAPABILITY_TOKENS {
+        let Some(oldest) = map
+            .iter()
+            .min_by_key(|(_, item)| item.expires_at_ms())
+            .map(|(key, _)| key.clone())
+        else {
+            break;
+        };
+        map.remove(&oldest);
+    }
+    map.insert(token, value);
+}
+
+/// Prunes expired tokens from both capability maps.
+pub fn sweep_capability_tokens(state: &DaemonState, now_ms: i64) {
+    prune_expired_tokens(&mut state.upload_tokens.lock(), now_ms);
+    prune_expired_tokens(&mut state.asset_tokens.lock(), now_ms);
+}
+
+/// Sweeps expired capability tokens every `CAPABILITY_TOKEN_SWEEP_INTERVAL` until shutdown, so
+/// they do not linger while no upload or asset request touches the maps.
+pub fn spawn_capability_token_sweeper(state: Arc<DaemonState>) {
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(CAPABILITY_TOKEN_SWEEP_INTERVAL).await;
+            if state.shutting_down.load(Ordering::SeqCst) {
+                return;
+            }
+            sweep_capability_tokens(&state, now_epoch_ms());
+        }
+    });
+}
 
 #[derive(Debug, Clone)]
 pub struct PendingUploadToken {
@@ -65,60 +136,6 @@ pub(crate) fn now_epoch_ms() -> i64 {
         },
         Err(_) => 0,
     }
-}
-
-/// Removes expired pending upload tokens and reclaims excess map capacity when mostly empty.
-pub(crate) fn prune_expired_upload_tokens(
-    tokens: &mut HashMap<String, PendingUploadToken>,
-    now_ms: i64,
-) -> usize {
-    let before = tokens.len();
-    tokens.retain(|_, item| item.expires_at_ms >= now_ms);
-    if tokens.capacity() > TOKEN_MAP_SHRINK_THRESHOLD && tokens.len() * 4 < tokens.capacity() {
-        tokens.shrink_to_fit();
-    }
-    before.saturating_sub(tokens.len())
-}
-
-/// Removes expired asset access tokens and reclaims excess map capacity when mostly empty.
-pub(crate) fn prune_expired_asset_tokens(
-    tokens: &mut HashMap<String, AssetAccessToken>,
-    now_ms: i64,
-) -> usize {
-    let before = tokens.len();
-    tokens.retain(|_, item| item.expires_at_ms >= now_ms);
-    if tokens.capacity() > TOKEN_MAP_SHRINK_THRESHOLD && tokens.len() * 4 < tokens.capacity() {
-        tokens.shrink_to_fit();
-    }
-    before.saturating_sub(tokens.len())
-}
-
-/// Prunes expired entries from both daemon capability token maps and returns `(upload, asset)`
-/// removed counts.
-pub fn prune_expired_tokens(state: &DaemonState, now_ms: i64) -> (usize, usize) {
-    let upload_removed = {
-        let mut guard = state.upload_tokens.lock();
-        prune_expired_upload_tokens(&mut guard, now_ms)
-    };
-    let asset_removed = {
-        let mut guard = state.asset_tokens.lock();
-        prune_expired_asset_tokens(&mut guard, now_ms)
-    };
-    (upload_removed, asset_removed)
-}
-
-/// Spawns a lightweight periodic pruner so unredeemed capability tokens do not linger in RAM
-/// during idle periods with no HTTP lookups.
-pub fn spawn_token_pruner(state: Arc<DaemonState>) {
-    tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(TOKEN_PRUNE_INTERVAL).await;
-            if state.shutting_down.load(Ordering::SeqCst) {
-                return;
-            }
-            let _ = prune_expired_tokens(&state, now_epoch_ms());
-        }
-    });
 }
 
 pub(crate) fn mint_random_token() -> Result<String, String> {
@@ -795,14 +812,9 @@ pub async fn attachment_upload_with_token_handler(
     // Validate and consume the token before reading any bytes from the request body.
     let entry_opt = {
         let mut guard = state.upload_tokens.lock();
-        let _ = prune_expired_upload_tokens(&mut guard, now_ms);
+        prune_expired_tokens(&mut guard, now_ms);
         guard.remove(&token)
     };
-    // Opportunistically sweep expired asset tokens too while handling token traffic.
-    {
-        let mut guard = state.asset_tokens.lock();
-        let _ = prune_expired_asset_tokens(&mut guard, now_ms);
-    }
     let Some(entry) = entry_opt else {
         return (StatusCode::NOT_FOUND, "Upload token missing or expired").into_response();
     };
@@ -858,14 +870,9 @@ pub async fn asset_get_handler(
     let now_ms = now_epoch_ms();
     let entry_opt = {
         let mut guard = state.asset_tokens.lock();
-        let _ = prune_expired_asset_tokens(&mut guard, now_ms);
+        prune_expired_tokens(&mut guard, now_ms);
         guard.get(&token).cloned()
     };
-    // Opportunistically sweep expired upload tokens too while handling token traffic.
-    {
-        let mut guard = state.upload_tokens.lock();
-        let _ = prune_expired_upload_tokens(&mut guard, now_ms);
-    }
     let Some(entry) = entry_opt else {
         return (StatusCode::NOT_FOUND, "Asset token missing or expired").into_response();
     };
@@ -980,80 +987,52 @@ mod tests {
     use tempfile::tempdir;
 
     use super::{
-        AssetAccessToken, AssetTarget, PendingUploadToken, file_byte_stream,
-        prune_expired_asset_tokens, prune_expired_upload_tokens, stream_body_to_temp_file,
+        MAX_CAPABILITY_TOKENS, PendingUploadToken, file_byte_stream, insert_capability_token,
+        prune_expired_tokens, stream_body_to_temp_file,
     };
 
-    #[test]
-    fn prunes_expired_upload_and_asset_tokens_and_keeps_live_ones() {
-        let mut uploads = HashMap::new();
-        for idx in 0..100 {
-            uploads.insert(
-                format!("expired-{idx}"),
-                PendingUploadToken {
-                    attachment_id: format!("att-{idx}"),
-                    name: "a.bin".to_string(),
-                    mime_type: "application/octet-stream".to_string(),
-                    max_bytes: 1024,
-                    expires_at_ms: 999,
-                },
-            );
+    fn upload(expires_at_ms: i64) -> PendingUploadToken {
+        PendingUploadToken {
+            attachment_id: "a".to_string(),
+            name: "n".to_string(),
+            mime_type: "text/plain".to_string(),
+            max_bytes: 1,
+            expires_at_ms,
         }
-        uploads.insert(
-            "boundary".to_string(),
-            PendingUploadToken {
-                attachment_id: "att-b".to_string(),
-                name: "b.bin".to_string(),
-                mime_type: "application/octet-stream".to_string(),
-                max_bytes: 1024,
-                expires_at_ms: 1000,
-            },
-        );
-        uploads.insert(
-            "live".to_string(),
-            PendingUploadToken {
-                attachment_id: "att-live".to_string(),
-                name: "c.bin".to_string(),
-                mime_type: "application/octet-stream".to_string(),
-                max_bytes: 1024,
-                expires_at_ms: 2000,
-            },
-        );
-        let removed_uploads = prune_expired_upload_tokens(&mut uploads, 1000);
-        assert_eq!(removed_uploads, 100);
-        assert_eq!(uploads.len(), 2);
-        assert!(uploads.contains_key("boundary"));
-        assert!(uploads.contains_key("live"));
+    }
 
-        let mut assets = HashMap::new();
-        assets.insert(
-            "old".to_string(),
-            AssetAccessToken {
-                target: AssetTarget::Blob {
-                    blob_id: "b1".to_string(),
-                },
-                file_name: "old.png".to_string(),
-                mime_type: None,
-                disposition: None,
-                expires_at_ms: 500,
-            },
-        );
-        assets.insert(
-            "fresh".to_string(),
-            AssetAccessToken {
-                target: AssetTarget::Blob {
-                    blob_id: "b2".to_string(),
-                },
-                file_name: "fresh.png".to_string(),
-                mime_type: None,
-                disposition: None,
-                expires_at_ms: 1500,
-            },
-        );
-        let removed_assets = prune_expired_asset_tokens(&mut assets, 1000);
-        assert_eq!(removed_assets, 1);
-        assert_eq!(assets.len(), 1);
-        assert!(assets.contains_key("fresh"));
+    #[test]
+    fn prune_drops_only_expired_tokens() {
+        let mut map = HashMap::new();
+        map.insert("expired".to_string(), upload(99));
+        map.insert("boundary".to_string(), upload(100));
+        map.insert("live".to_string(), upload(200));
+        prune_expired_tokens(&mut map, 100);
+        let mut keys: Vec<_> = map.keys().cloned().collect();
+        keys.sort();
+        assert_eq!(keys, ["boundary", "live"]);
+    }
+
+    #[test]
+    fn insert_prunes_expired_tokens() {
+        let mut map = HashMap::new();
+        map.insert("expired".to_string(), upload(10));
+        insert_capability_token(&mut map, "new".to_string(), upload(500), 100);
+        assert!(!map.contains_key("expired"));
+        assert!(map.contains_key("new"));
+    }
+
+    #[test]
+    fn insert_evicts_token_closest_to_expiry_at_capacity() {
+        let mut map = HashMap::new();
+        for (i, expires_at_ms) in (1_000_i64..).take(MAX_CAPABILITY_TOKENS).enumerate() {
+            map.insert(format!("t{i}"), upload(expires_at_ms));
+        }
+        insert_capability_token(&mut map, "new".to_string(), upload(1_000_000), 0);
+        assert_eq!(map.len(), MAX_CAPABILITY_TOKENS);
+        assert!(!map.contains_key("t0"));
+        assert!(map.contains_key("t1"));
+        assert!(map.contains_key("new"));
     }
 
     #[tokio::test]

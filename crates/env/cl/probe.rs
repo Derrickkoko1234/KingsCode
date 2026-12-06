@@ -7,7 +7,8 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use kingscode_protocol::{
-    AcpAgentConfig, ClaudeSettingsSource, EnvHealth, ProviderKind, ToolProbeStatus,
+    AcpAgentConfig, AnthropicBaseUrlOverride, ClaudeSettingsSource, EnvHealth, ProviderKind,
+    ToolProbeStatus,
 };
 use serde_json::Value;
 
@@ -351,10 +352,12 @@ async fn probe_tool_with_timeout(
     }
 }
 
-/// Builds user-facing environment warnings from the Git probe and API key status.
+/// Builds user-facing environment warnings from the Git probe, API key status and any
+/// `ANTHROPIC_BASE_URL` override.
 pub(crate) fn build_env_warnings(
     git: &ToolProbeStatus,
     anthropic_api_key_set: bool,
+    anthropic_base_url: Option<&AnthropicBaseUrlOverride>,
 ) -> Vec<String> {
     let mut warnings = Vec::new();
     if !git.found || (!git.meets_minimum && git.version.is_some()) {
@@ -374,6 +377,9 @@ pub(crate) fn build_env_warnings(
             "ANTHROPIC_API_KEY is set in your login environment. Claude Code and ACP agents may use API billing instead of subscription billing."
                 .to_string(),
         );
+    }
+    if let Some(base_url) = anthropic_base_url {
+        warnings.push(crate::anthropic_base_url::describe(base_url));
     }
     warnings
 }
@@ -521,7 +527,10 @@ async fn probe_environment_with_timeout(
         .get("ANTHROPIC_API_KEY")
         .is_some_and(|val| !val.trim().is_empty());
 
-    let warnings = build_env_warnings(&git, anthropic_api_key_set);
+    let home_dir = default_home_dir();
+    let anthropic_base_url =
+        crate::anthropic_base_url::detect_anthropic_base_url(env_map, home_dir.as_deref());
+    let warnings = build_env_warnings(&git, anthropic_api_key_set, anthropic_base_url.as_ref());
 
     EnvHealth {
         login_shell: login_shell.to_string(),
@@ -534,11 +543,9 @@ async fn probe_environment_with_timeout(
         acp_agents: probed_acp,
         configured_agents: acp_agents.to_vec(),
         anthropic_api_key_set,
+        anthropic_base_url,
         warnings,
-        claude_settings_sources: inspect_claude_settings_sources(
-            default_home_dir().as_deref(),
-            None,
-        ),
+        claude_settings_sources: inspect_claude_settings_sources(home_dir.as_deref(), None),
     }
 }
 

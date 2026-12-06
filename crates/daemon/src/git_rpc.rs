@@ -2633,15 +2633,19 @@ mod tests {
             let started = Arc::clone(&old_started);
             let gate = Arc::clone(&old_gate);
             tokio::spawn(async move {
-                h.compute_status_with("/repo/mutated".to_string(), StatusOptions::FULL, move || {
-                    let c = Arc::clone(&calls);
-                    async move {
-                        c.fetch_add(1, Ordering::SeqCst);
-                        started.notify_one();
-                        gate.notified().await;
-                        Ok(sample_status("before-mutation"))
-                    }
-                })
+                h.compute_status_with(
+                    "/repo/mutated".to_string(),
+                    StatusOptions::FULL,
+                    move || {
+                        let c = Arc::clone(&calls);
+                        async move {
+                            c.fetch_add(1, Ordering::SeqCst);
+                            started.notify_one();
+                            gate.notified().await;
+                            Ok(sample_status("before-mutation"))
+                        }
+                    },
+                )
                 .await
             })
         };
@@ -2658,15 +2662,19 @@ mod tests {
             let started = Arc::clone(&new_started);
             let gate = Arc::clone(&new_gate);
             tokio::spawn(async move {
-                h.compute_status_with("/repo/mutated".to_string(), StatusOptions::FULL, move || {
-                    let c = Arc::clone(&calls);
-                    async move {
-                        c.fetch_add(1, Ordering::SeqCst);
-                        started.notify_one();
-                        gate.notified().await;
-                        Ok(sample_status("after-mutation"))
-                    }
-                })
+                h.compute_status_with(
+                    "/repo/mutated".to_string(),
+                    StatusOptions::FULL,
+                    move || {
+                        let c = Arc::clone(&calls);
+                        async move {
+                            c.fetch_add(1, Ordering::SeqCst);
+                            started.notify_one();
+                            gate.notified().await;
+                            Ok(sample_status("after-mutation"))
+                        }
+                    },
+                )
                 .await
             })
         };
@@ -2691,13 +2699,17 @@ mod tests {
             let h = Arc::clone(&hub);
             let calls = Arc::clone(&compute_calls);
             tokio::spawn(async move {
-                h.compute_status_with("/repo/mutated".to_string(), StatusOptions::FULL, move || {
-                    let c = Arc::clone(&calls);
-                    async move {
-                        c.fetch_add(1, Ordering::SeqCst);
-                        Ok(sample_status("unexpected-third"))
-                    }
-                })
+                h.compute_status_with(
+                    "/repo/mutated".to_string(),
+                    StatusOptions::FULL,
+                    move || {
+                        let c = Arc::clone(&calls);
+                        async move {
+                            c.fetch_add(1, Ordering::SeqCst);
+                            Ok(sample_status("unexpected-third"))
+                        }
+                    },
+                )
                 .await
             })
         };

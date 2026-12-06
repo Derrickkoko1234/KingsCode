@@ -1,6 +1,7 @@
 //! Session-launch tests for the KingsCode MCP server grant: Claude Code gets a private
-//! `--mcp-config` file path (never the token on its command line), ACP agents get `mcpServers`
-//! only when they advertise HTTP MCP support, and every grant ends with the agent process.
+//! `--mcp-config` file path (never the token on its command line), ACP agents get the HTTP
+//! server when they advertise HTTP MCP support and the stdio bridge otherwise, and every grant
+//! ends with the agent process.
 
 use std::fmt::Debug;
 #[cfg(unix)]
@@ -9,6 +10,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use kingscode_agents::mcp_stdio_bridge::StdioBridgeCommand;
 use kingscode_agents::{AgentManager, McpGrant, McpGrantFuture, McpSessionProvider};
 use kingscode_core::{CoreDb, CoreStore, ThreadBroadcastItem};
 use kingscode_env::EnvResolver;
@@ -33,6 +35,7 @@ struct StubProvider {
     config_dir: PathBuf,
     granted: Mutex<Vec<(String, String)>>,
     revoked: Mutex<Vec<String>>,
+    bridge: Mutex<Option<StdioBridgeCommand>>,
 }
 
 impl McpSessionProvider for StubProvider {
@@ -51,6 +54,9 @@ impl McpSessionProvider for StubProvider {
     }
     fn config_dir(&self) -> PathBuf {
         self.config_dir.clone()
+    }
+    fn stdio_bridge(&self) -> Option<StdioBridgeCommand> {
+        self.bridge.lock().clone()
     }
 }
 
@@ -76,6 +82,7 @@ async fn setup(agent_id: &str) -> Fixture {
         config_dir: data_dir.path().join("mcp"),
         granted: Mutex::new(Vec::new()),
         revoked: Mutex::new(Vec::new()),
+        bridge: Mutex::new(None),
     });
     manager.set_mcp_provider(provider.clone());
     let project = ok_or_panic(
@@ -269,7 +276,7 @@ async fn claude_gets_a_private_mcp_config_file_never_the_token_in_argv() {
 }
 
 #[tokio::test]
-async fn acp_agents_get_mcp_servers_only_when_they_support_http() {
+async fn acp_agents_get_http_mcp_or_the_stdio_bridge() {
     let fake_bin = ok_or_panic(fake_acp_agent_bin_path(), "build fake-acp-agent");
 
     // An agent that advertises `mcpCapabilities.http` is offered the server with a bearer header.
@@ -312,7 +319,52 @@ async fn acp_agents_get_mcp_servers_only_when_they_support_http() {
         [format!("{TOKEN_PREFIX}0")]
     );
 
-    // An agent without HTTP MCP support gets an empty list, and no token is issued at all.
+    // An agent without HTTP MCP support runs the stdio bridge, which reads the token from a
+    // private file named on its command line.
+    let fx = setup("opencode").await;
+    *fx.provider.bridge.lock() = Some(StdioBridgeCommand {
+        program: PathBuf::from("/opt/KingsCode/kingscode"),
+        args: vec!["--kingscode-mcp-stdio".to_string()],
+    });
+    fx.manager.set_agent_override(
+        "opencode",
+        fake_bin.to_string_lossy().into_owned(),
+        Vec::new(),
+    );
+    let servers: Value = ok_or_panic(
+        serde_json::from_str(&fx.ask("report_mcp_servers").await),
+        "servers",
+    );
+    assert_eq!(
+        servers.pointer("/0/name").and_then(Value::as_str),
+        Some("kingscode"),
+        "{servers}"
+    );
+    assert_eq!(
+        servers.pointer("/0/command").and_then(Value::as_str),
+        Some("/opt/KingsCode/kingscode")
+    );
+    assert_eq!(
+        servers.pointer("/0/args/0").and_then(Value::as_str),
+        Some("--kingscode-mcp-stdio")
+    );
+    let config_path = PathBuf::from(
+        servers
+            .pointer("/0/args/1")
+            .and_then(Value::as_str)
+            .map_or("", |path| path),
+    );
+    let config = ok_or_panic(std::fs::read_to_string(&config_path), "read bridge config");
+    assert!(config.contains("test-token-0"));
+    assert!(!servers.to_string().contains("test-token-0"));
+    fx.manager.shutdown_all().await;
+    assert!(!config_path.exists(), "the config file must be deleted");
+    assert_eq!(
+        fx.provider.revoked.lock().as_slice(),
+        [format!("{TOKEN_PREFIX}0")]
+    );
+
+    // Without HTTP MCP or a bridge the list is empty, and no token is issued at all.
     let fx = setup("opencode").await;
     fx.manager.set_agent_override(
         "opencode",

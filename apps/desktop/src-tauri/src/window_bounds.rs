@@ -191,13 +191,8 @@ mod tests {
             width: 1280,
             height: 672,
         };
-        let clamped = clamp_window_to_work_area(
-            (1920, 1050),
-            (120, 60),
-            (900, 600),
-            (16, 39),
-            work_area,
-        );
+        let clamped =
+            clamp_window_to_work_area((1920, 1050), (120, 60), (900, 600), (16, 39), work_area);
 
         assert_eq!(
             clamped,
@@ -222,13 +217,8 @@ mod tests {
             width: 1280,
             height: 672,
         };
-        let clamped = clamp_window_to_work_area(
-            (1280, 820),
-            (0, 0),
-            (900, 600),
-            (16, 39),
-            work_area,
-        );
+        let clamped =
+            clamp_window_to_work_area((1280, 820), (0, 0), (900, 600), (16, 39), work_area);
 
         assert_eq!(
             clamped,
@@ -252,23 +242,13 @@ mod tests {
             height: 1040,
         };
 
-        let too_far_right = clamp_window_to_work_area(
-            (1280, 820),
-            (2500, 100),
-            (900, 600),
-            (16, 39),
-            work_area,
-        );
+        let too_far_right =
+            clamp_window_to_work_area((1280, 820), (2500, 100), (900, 600), (16, 39), work_area);
         assert_eq!(too_far_right.outer_x, 1920 - (1280 + 16));
         assert_eq!(too_far_right.outer_y, 100);
 
-        let too_far_left_and_top = clamp_window_to_work_area(
-            (1280, 820),
-            (-500, -500),
-            (900, 600),
-            (16, 39),
-            work_area,
-        );
+        let too_far_left_and_top =
+            clamp_window_to_work_area((1280, 820), (-500, -500), (900, 600), (16, 39), work_area);
         assert_eq!(too_far_left_and_top.outer_x, 0);
         assert_eq!(too_far_left_and_top.outer_y, 0);
     }
@@ -281,13 +261,8 @@ mod tests {
             width: 640,
             height: 480,
         };
-        let clamped = clamp_window_to_work_area(
-            (1280, 820),
-            (200, 200),
-            (900, 600),
-            (16, 39),
-            work_area,
-        );
+        let clamped =
+            clamp_window_to_work_area((1280, 820), (200, 200), (900, 600), (16, 39), work_area);
 
         assert_eq!(
             clamped,
@@ -334,13 +309,8 @@ mod tests {
             width: 1920,
             height: 1040,
         };
-        let clamped = clamp_window_to_work_area(
-            (1280, 820),
-            (312, 90),
-            (900, 600),
-            (16, 39),
-            work_area,
-        );
+        let clamped =
+            clamp_window_to_work_area((1280, 820), (312, 90), (900, 600), (16, 39), work_area);
 
         assert_eq!(
             clamped,

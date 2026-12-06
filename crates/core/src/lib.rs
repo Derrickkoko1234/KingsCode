@@ -11,6 +11,7 @@ pub mod queue;
 pub mod reconcile;
 pub mod retention;
 pub mod rules;
+pub mod session_import;
 pub mod store;
 pub mod thread_links;
 pub mod thread_messages;

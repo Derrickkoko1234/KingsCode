@@ -2365,6 +2365,9 @@ async fn dispatch_rpc_inner(
         "gh.run" | "thread.set_links" => {
             crate::pr_rpc::dispatch_pr_rpc(state, method, params).await
         }
+        other if crate::agent_sessions::handles(other) => {
+            crate::agent_sessions::dispatch(state, other, params).await
+        }
         other if other.starts_with("pty.") => {
             crate::pty_rpc::dispatch_pty_rpc(state, other, params, reply_tx, subs, req_seq).await
         }

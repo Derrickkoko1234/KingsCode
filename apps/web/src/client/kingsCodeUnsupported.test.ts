@@ -60,9 +60,9 @@ describe("KingsCode RPC classification", () => {
     // Pull request and issue methods share one dispatch table instead of a `case` each.
     expect(body).toContain("KINGSCODE_PULL_REQUEST_METHODS.has(method)");
     // Scheduling and workflows dispatch by the method strings in kingsCodeAutomation.ts.
-    expect([...handled, ...KINGSCODE_PULL_REQUEST_METHODS, ...AUTOMATION_RPC_METHODS].toSorted()).toEqual(
-      [...WIRED_RPC_METHODS].toSorted(),
-    );
+    expect(
+      [...handled, ...KINGSCODE_PULL_REQUEST_METHODS, ...AUTOMATION_RPC_METHODS].toSorted(),
+    ).toEqual([...WIRED_RPC_METHODS].toSorted());
   });
 
   it("only leaves streaming methods idle", () => {

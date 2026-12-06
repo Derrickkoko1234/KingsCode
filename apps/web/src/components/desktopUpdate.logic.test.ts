@@ -124,9 +124,9 @@ describe("desktop update button state", () => {
       checkedAt: "2026-11-18T00:00:00.000Z",
     };
     expect(getDesktopUpdateButtonTooltip(state)).not.toBe("Up to date");
-    expect(
-      getDesktopUpdateButtonTooltip({ ...state, currentVersion: "0.1.6-beta.1" }),
-    ).toBe("Up to date");
+    expect(getDesktopUpdateButtonTooltip({ ...state, currentVersion: "0.1.6-beta.1" })).toBe(
+      "Up to date",
+    );
   });
 
   it("prefers a newly available release over a stale downloaded version", () => {

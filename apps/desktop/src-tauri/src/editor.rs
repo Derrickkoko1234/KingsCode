@@ -657,7 +657,10 @@ mod tests {
 
     fn create_fake_macos_app(root: &Path, name: &str) -> PathBuf {
         let bundle = root.join(format!("{name}.app"));
-        ok_or_panic(fs::create_dir_all(bundle.join("Contents")), "create app bundle");
+        ok_or_panic(
+            fs::create_dir_all(bundle.join("Contents")),
+            "create app bundle",
+        );
         bundle
     }
 

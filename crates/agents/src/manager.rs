@@ -1562,6 +1562,7 @@ impl AgentManager {
                         thread_id: thread_id.to_string(),
                         provider_agent_id: thread.provider_agent_id,
                         existing_session_id: thread.provider_session_id,
+                        model: thread.model,
                         cwd,
                         command: agent.command,
                         args: agent.args,

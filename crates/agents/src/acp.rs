@@ -142,6 +142,9 @@ pub struct AcpLaunchConfig {
     pub thread_id: String,
     pub provider_agent_id: String,
     pub existing_session_id: Option<String>,
+    /// The thread's stored model. A new ACP session starts on the agent's own default, so this is
+    /// applied on the session's first prompt when that turn does not name a model itself.
+    pub model: Option<String>,
     pub cwd: PathBuf,
     pub command: String,
     pub args: Vec<String>,
@@ -3177,6 +3180,14 @@ impl AcpActor {
                 interaction_mode,
                 pre_commit_sha,
             } => {
+                // Turns only name a model when it changes, so the first prompt of a fresh
+                // session carries the thread's model; otherwise the agent stays on its default.
+                // Taken once, so a later explicit switch is never undone.
+                let launch_model = self.config.model.take();
+                let model = match model {
+                    Some(requested) => Some(requested),
+                    None => launch_model,
+                };
                 let pending_settings = model
                     .iter()
                     .cloned()

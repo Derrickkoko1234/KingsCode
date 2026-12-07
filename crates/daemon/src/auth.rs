@@ -425,7 +425,7 @@ pub struct AuthRuntime {
     live_connections: Mutex<LiveConnections>,
     browser_session_ids: Mutex<HashSet<String>>,
     last_seen_cache: Mutex<HashMap<String, i64>>,
-    access_revision: AtomicU64,
+    access_revision: Mutex<u64>,
     access_tx: broadcast::Sender<AuthAccessChange>,
 }
 
@@ -447,7 +447,7 @@ impl AuthRuntime {
             live_connections: Mutex::new(HashMap::new()),
             browser_session_ids: Mutex::new(HashSet::new()),
             last_seen_cache: Mutex::new(HashMap::new()),
-            access_revision: AtomicU64::new(0),
+            access_revision: Mutex::new(0),
             access_tx,
         }
     }
@@ -668,7 +668,7 @@ impl AuthRuntime {
 
     /// Returns the latest monotonic access-stream revision number.
     pub fn current_access_revision(&self) -> u64 {
-        self.access_revision.load(Ordering::SeqCst)
+        *self.access_revision.lock()
     }
 
     /// Subscribes to live access-change notifications for the `auth.access` WS stream.
@@ -679,12 +679,14 @@ impl AuthRuntime {
     /// Advances the monotonic revision counter and broadcasts `kind` to all `auth.access`
     /// subscribers, returning the new revision.
     pub fn publish_access_change(&self, kind: AuthAccessChangeKind) -> u64 {
-        let revision = self
-            .access_revision
-            .fetch_add(1, Ordering::SeqCst)
-            .saturating_add(1);
-        let _ = self.access_tx.send(AuthAccessChange { revision, kind });
-        revision
+        // Subscribers discard older revisions, so allocation and broadcast must share the lock.
+        let mut revision = self.access_revision.lock();
+        *revision = revision.saturating_add(1);
+        let _ = self.access_tx.send(AuthAccessChange {
+            revision: *revision,
+            kind,
+        });
+        *revision
     }
 
     /// Drops expired WebSocket tickets, preview capabilities, and idle rate-limiter buckets.
@@ -1183,6 +1185,31 @@ mod tests {
         AuthContext, AuthRuntime, PAIRING_CODE_ALPHABET, PAIRING_CODE_LENGTH, WsTicketUse,
         generate_pairing_code, normalize_pairing_code,
     };
+
+    #[test]
+    fn concurrent_access_changes_arrive_in_revision_order() {
+        let runtime = AuthRuntime::new();
+        let mut receiver = runtime.subscribe_access_changes();
+        let barrier = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    barrier.wait();
+                    for _ in 0..8 {
+                        runtime.publish_access_change(super::AuthAccessChangeKind::ClientRemoved {
+                            session_id: String::from("client"),
+                        });
+                    }
+                });
+            }
+        });
+        for expected in 1..=32 {
+            assert_eq!(
+                receiver.try_recv().ok().map(|event| event.revision),
+                Some(expected)
+            );
+        }
+    }
 
     #[test]
     fn pairing_code_uses_expected_length_alphabet_and_normalizes_input() {

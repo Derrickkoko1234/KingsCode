@@ -1,0 +1,689 @@
+//! Per-target OpenSSH control masters and validated loopback forwards.
+
+use std::collections::HashMap;
+use std::net::TcpListener;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, FileExt, FileTypeExt, MetadataExt};
+use std::path::{Path, PathBuf};
+use std::process::{Output, Stdio};
+use std::sync::Arc;
+use std::time::Duration;
+
+use sha2::{Digest, Sha256};
+use tokio::net::UnixStream;
+use tokio::process::Command;
+use tokio::sync::{Mutex, OnceCell, RwLock};
+use tokio::time::{sleep, timeout};
+
+use crate::askpass::Askpass;
+use crate::bootstrap;
+use crate::discovery::{resolve_with_config, validate_alias};
+use crate::process::{COMMAND_TIMEOUT, checked, io_error, run};
+use crate::{
+    EnsureOptions, EnsureOutcome, PasswordPrompter, RemoteServerKind, SshBootstrap, SshError,
+    SshManagerConfig, SshTarget, target_key,
+};
+
+#[derive(Clone, Copy)]
+struct Forward {
+    local_port: u16,
+    remote_port: u16,
+    kind: RemoteServerKind,
+}
+
+impl Forward {
+    fn specification(self) -> String {
+        format!(
+            "127.0.0.1:{}:127.0.0.1:{}",
+            self.local_port, self.remote_port
+        )
+    }
+}
+
+struct Connection {
+    target: SshTarget,
+    socket: PathBuf,
+    forward: Option<Forward>,
+}
+
+type Connections = HashMap<String, Arc<Mutex<Connection>>>;
+
+/// Manages independent SSH control masters and loopback tunnels.
+pub struct SshManager {
+    pub(crate) config: SshManagerConfig,
+    prompter: Arc<dyn PasswordPrompter>,
+    askpass: OnceCell<Askpass>,
+    connections: Mutex<Connections>,
+    lifecycle: RwLock<()>,
+    health_client: OnceCell<reqwest::Client>,
+}
+
+impl SshManager {
+    /// Creates a manager. The control directory and prompt broker are opened on demand.
+    pub fn new(config: SshManagerConfig, prompter: Arc<dyn PasswordPrompter>) -> Self {
+        Self {
+            config,
+            prompter,
+            askpass: OnceCell::new(),
+            connections: Mutex::new(HashMap::new()),
+            lifecycle: RwLock::new(()),
+            health_client: OnceCell::new(),
+        }
+    }
+
+    /// Establishes or repairs a tunnel, leaving a running remote daemon in place.
+    pub async fn ensure(
+        &self,
+        target: &SshTarget,
+        options: EnsureOptions,
+    ) -> Result<EnsureOutcome, SshError> {
+        if let Err(error) = validate_alias(&target.alias) {
+            return Err(error);
+        }
+        if let Some(username) = &target.username
+            && (username.is_empty()
+                || !username.chars().all(|character| {
+                    character.is_alphanumeric() || matches!(character, '.' | '_' | '-' | '@' | '+')
+                }))
+        {
+            return Err(SshError::InvalidAlias);
+        }
+        let key = target_key(target);
+        let socket = match control_socket(&self.config.control_dir, &key) {
+            Ok(socket) => socket,
+            Err(error) => return Err(error),
+        };
+        let _lifecycle = self.lifecycle.read().await;
+        let connection = self
+            .connections
+            .lock()
+            .await
+            .entry(key)
+            .or_insert_with(|| {
+                Arc::new(Mutex::new(Connection {
+                    target: target.clone(),
+                    socket,
+                    forward: None,
+                }))
+            })
+            .clone();
+        let mut connection = connection.lock().await;
+        if let Err(error) = prepare_directory(&self.config.control_dir) {
+            return Err(error);
+        }
+
+        let mut master_alive = self.control(&connection, "check", None).await.is_ok();
+        if master_alive && let Some(forward) = connection.forward {
+            if self.forward_healthy(forward).await {
+                return self.ready(&connection, forward, options).await;
+            }
+            // An idle master can answer -O check before TCP notices a lost connection.
+            // Replace it once a previously established forward stops answering.
+            if let Err(error) = self.close(&mut connection).await {
+                return Err(error);
+            }
+            master_alive = false;
+        }
+        if !master_alive {
+            connection.forward = None;
+            if let Err(error) = prune_stale_socket(&connection.socket).await {
+                return Err(error);
+            }
+            match self.start_master(&connection).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Ok(EnsureOutcome::PromptCancelled {
+                        message:
+                            "SSH authentication was cancelled or the password prompt timed out."
+                                .into(),
+                    });
+                }
+                Err(error) => return Err(error),
+            }
+        }
+
+        let (remote_port, kind) =
+            match bootstrap::ensure_daemon(self, target, &connection.socket).await {
+                Ok(server) => server,
+                Err(error) => return Err(error),
+            };
+        let forward = match self.open_forward(&mut connection, remote_port, kind).await {
+            Ok(forward) => forward,
+            Err(error) => return Err(error),
+        };
+        if !self.forward_healthy(forward).await {
+            return Err(SshError::Bootstrap(
+                "The SSH tunnel could not reach the KingsCode environment endpoint.".into(),
+            ));
+        }
+        self.ready(&connection, forward, options).await
+    }
+
+    /// Cancels the forward and closes the control master for this target.
+    pub async fn disconnect(&self, target: &SshTarget) -> Result<(), SshError> {
+        let _lifecycle = self.lifecycle.read().await;
+        let key = target_key(target);
+        let connection = self.connections.lock().await.get(&key).cloned();
+        if let Some(connection) = connection {
+            return self.close(&mut *connection.lock().await).await;
+        }
+        Ok(())
+    }
+
+    /// Closes all tracked SSH connections. Remote daemons continue running.
+    pub async fn shutdown(&self) {
+        let _lifecycle = self.lifecycle.write().await;
+        for connection in self.connections.lock().await.values() {
+            let _ = self.close(&mut *connection.lock().await).await;
+        }
+    }
+
+    fn ssh(&self, target: &SshTarget, socket: &Path) -> Command {
+        let mut command = Command::new(&self.config.ssh_program);
+        if let Some(config_file) = &self.config.ssh_config_file {
+            command.arg("-F").arg(config_file);
+        }
+        // OpenSSH expands percent tokens in ControlPath.
+        let socket = socket.as_os_str().as_encoded_bytes();
+        let escaped = socket
+            .iter()
+            .copied()
+            .flat_map(|byte| std::iter::once(byte).chain((byte == b'%').then_some(byte)))
+            .collect::<Vec<_>>();
+        command
+            .arg("-S")
+            .arg(std::ffi::OsStr::from_bytes(&escaped))
+            .args(["-T", "-o", "RemoteCommand=none"]);
+        if let Some(port) = target.port {
+            command.arg("-p").arg(port.to_string());
+        }
+        if let Some(username) = &target.username {
+            command.arg("-l").arg(username);
+        }
+        command
+    }
+
+    fn attach_command(&self, target: &SshTarget, socket: &Path) -> Command {
+        let mut command = self.ssh(target, socket);
+        // A lost master must not silently fall back to a separate interactive connection.
+        command.args([
+            "-o",
+            "ControlMaster=no",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ProxyCommand=false",
+        ]);
+        command
+    }
+
+    pub(crate) async fn remote(
+        &self,
+        target: &SshTarget,
+        socket: &Path,
+        action: &'static str,
+        remote_command: &str,
+        input: Option<&[u8]>,
+        duration: Duration,
+    ) -> Result<Output, SshError> {
+        let mut command = self.attach_command(target, socket);
+        command.args([
+            "-o",
+            "SessionType=default",
+            "--",
+            &target.alias,
+            remote_command,
+        ]);
+        match run(command, action, duration, input).await {
+            Ok(output) => checked(output, action),
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn control(
+        &self,
+        connection: &Connection,
+        operation: &str,
+        forward: Option<Forward>,
+    ) -> Result<(), SshError> {
+        const ACTION: &str = "control the SSH tunnel";
+        let mut command = self.attach_command(&connection.target, &connection.socket);
+        command.arg("-O").arg(operation);
+        if let Some(forward) = forward {
+            command.arg("-L").arg(forward.specification());
+        }
+        command.args(["--", &connection.target.alias]);
+        match run(command, ACTION, COMMAND_TIMEOUT, None).await {
+            Ok(output) => checked(output, ACTION).map(|_| ()),
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn start_master(&self, connection: &Connection) -> Result<bool, SshError> {
+        const ACTION: &str = "open the SSH connection";
+        let askpass = match self
+            .askpass
+            .get_or_try_init(|| async {
+                Askpass::start(&self.config.control_dir, Arc::clone(&self.prompter))
+            })
+            .await
+        {
+            Ok(askpass) => askpass,
+            Err(error) => return Err(error),
+        };
+        let mut command = self.ssh(&connection.target, &connection.socket);
+        let mut prompt_target = connection.target.clone();
+        if prompt_target.username.is_none()
+            && let Ok(resolved) = resolve_with_config(
+                &self.config.ssh_program,
+                self.config.ssh_config_file.as_deref(),
+                &prompt_target.alias,
+            )
+            .await
+        {
+            prompt_target.username = resolved.username;
+            prompt_target.hostname = resolved.hostname;
+        }
+        let registration = askpass.configure(&mut command, prompt_target);
+        // The post-authentication background process inherits stderr. A pipe would stay
+        // open for the lifetime of the master, so capture startup diagnostics in a file.
+        let diagnostics = match tempfile::tempfile_in(&self.config.control_dir) {
+            Ok(file) => file,
+            Err(error) => return Err(io_error(ACTION, error)),
+        };
+        let child_stderr = match diagnostics.try_clone() {
+            Ok(file) => file,
+            Err(error) => return Err(io_error(ACTION, error)),
+        };
+        command
+            .args([
+                "-M",
+                "-o",
+                "ControlMaster=yes",
+                "-o",
+                "ControlPersist=yes",
+                "-o",
+                "ServerAliveInterval=15",
+                "-o",
+                "ServerAliveCountMax=3",
+                "-o",
+                "ConnectTimeout=15",
+                "-o",
+                "BatchMode=no",
+                "-o",
+                "StrictHostKeyChecking=accept-new",
+                "-o",
+                "ClearAllForwardings=yes",
+                "-N",
+                "-f",
+                "--",
+                &connection.target.alias,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(child_stderr))
+            .kill_on_drop(true);
+
+        let status = timeout(Duration::from_secs(390), command.status()).await;
+        if registration.was_cancelled() {
+            if matches!(status, Ok(Ok(status)) if status.success()) {
+                let _ = self.control(connection, "exit", None).await;
+            }
+            return Ok(false);
+        }
+        let status = match status {
+            Ok(Ok(status)) => status,
+            Ok(Err(error)) => return Err(io_error(ACTION, error)),
+            Err(_) => return Err(SshError::Timeout(ACTION)),
+        };
+        let mut stderr = vec![0; 8192];
+        match diagnostics.read_at(&mut stderr, 0) {
+            Ok(read) => stderr.truncate(read),
+            Err(_) => stderr.clear(),
+        }
+        match checked(
+            Output {
+                status,
+                stdout: Vec::new(),
+                stderr,
+            },
+            ACTION,
+        ) {
+            Ok(_) => self.control(connection, "check", None).await.map(|()| true),
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn open_forward(
+        &self,
+        connection: &mut Connection,
+        remote_port: u16,
+        kind: RemoteServerKind,
+    ) -> Result<Forward, SshError> {
+        const ACTION: &str = "select a local loopback port";
+        // The bind and OpenSSH forward cannot reserve the same descriptor. Retry if
+        // another process claims the port between closing the listener and forwarding.
+        let mut last_error = SshError::Timeout("open an SSH port forward");
+        for _ in 0..3 {
+            let listener = match TcpListener::bind(("127.0.0.1", 0)) {
+                Ok(listener) => listener,
+                Err(error) => return Err(io_error(ACTION, error)),
+            };
+            let local_port = match listener.local_addr() {
+                Ok(address) => address.port(),
+                Err(error) => return Err(io_error(ACTION, error)),
+            };
+            let forward = Forward {
+                local_port,
+                remote_port,
+                kind,
+            };
+            drop(listener);
+            connection.forward = Some(forward);
+            match self.control(connection, "forward", Some(forward)).await {
+                Ok(()) => return Ok(forward),
+                Err(error) => {
+                    last_error = error;
+                    let _ = self.control(connection, "cancel", Some(forward)).await;
+                    connection.forward = None;
+                }
+            }
+        }
+        Err(last_error)
+    }
+
+    async fn forward_healthy(&self, forward: Forward) -> bool {
+        let Ok(client) = self
+            .health_client
+            .get_or_try_init(|| async {
+                let _ = rustls::crypto::ring::default_provider().install_default();
+                reqwest::Client::builder()
+                    .no_proxy()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .timeout(Duration::from_secs(3))
+                    .build()
+            })
+            .await
+        else {
+            return false;
+        };
+        let url = format!(
+            "http://127.0.0.1:{}/.well-known/t3/environment",
+            forward.local_port
+        );
+        let Ok(response) = client.get(url).send().await else {
+            return false;
+        };
+        if !response.status().is_success() {
+            return false;
+        }
+        let Ok(body) = response.bytes().await else {
+            return false;
+        };
+        serde_json::from_slice::<serde_json::Value>(&body).is_ok_and(|json| {
+            json.get("environmentId")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|id| !id.is_empty())
+        })
+    }
+
+    async fn ready(
+        &self,
+        connection: &Connection,
+        forward: Forward,
+        options: EnsureOptions,
+    ) -> Result<EnsureOutcome, SshError> {
+        let pairing_token = if options.issue_pairing_token {
+            match bootstrap::pair(
+                self,
+                &connection.target,
+                &connection.socket,
+                forward.remote_port,
+            )
+            .await
+            {
+                Ok(code) => Some(code),
+                Err(error) => return Err(error),
+            }
+        } else {
+            None
+        };
+        Ok(EnsureOutcome::Ready(SshBootstrap {
+            target: connection.target.clone(),
+            http_base_url: format!("http://127.0.0.1:{}", forward.local_port),
+            ws_base_url: format!("ws://127.0.0.1:{}/ws", forward.local_port),
+            pairing_token,
+            remote_port: forward.remote_port,
+            remote_server_kind: forward.kind,
+        }))
+    }
+
+    async fn close(&self, connection: &mut Connection) -> Result<(), SshError> {
+        if let Some(forward) = connection.forward {
+            let _ = self.control(connection, "cancel", Some(forward)).await;
+        }
+        let result = self.control(connection, "exit", None).await;
+        // The master acknowledges exit before dropping its listener. Wait for the
+        // listener to close before a queued ensure tries to create another one.
+        let closed = timeout(Duration::from_secs(2), async {
+            loop {
+                match UnixStream::connect(&connection.socket).await {
+                    Err(error) if missing_socket(&error) => return true,
+                    Err(_) => return false,
+                    Ok(_) if result.is_err() => return false,
+                    Ok(_) => sleep(Duration::from_millis(25)).await,
+                }
+            }
+        })
+        .await;
+        if matches!(closed, Ok(true)) {
+            connection.forward = None;
+            return Ok(());
+        }
+        match result {
+            Ok(()) => Err(SshError::Timeout("close the SSH control master")),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+fn control_socket(directory: &Path, key: &str) -> Result<PathBuf, SshError> {
+    use std::fmt::Write as _;
+
+    let digest = Sha256::digest(key.as_bytes());
+    let mut filename = String::with_capacity(21);
+    for byte in digest.iter().take(8) {
+        let _ = write!(filename, "{byte:02x}");
+    }
+    let socket = directory.join(format!("{filename}.sock"));
+    // OpenSSH appends a dot and 16 temporary characters before binding ControlPath.
+    if !directory.is_absolute()
+        || socket.as_os_str().as_bytes().len() + 17 >= 104
+        || directory
+            .as_os_str()
+            .as_bytes()
+            .windows(2)
+            .any(|bytes| bytes == b"${")
+    {
+        return Err(SshError::ControlDirectory(directory.to_path_buf()));
+    }
+    Ok(socket)
+}
+
+fn prepare_directory(directory: &Path) -> Result<(), SshError> {
+    const ACTION: &str = "create the SSH control directory";
+    if let Err(error) = std::fs::DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(directory)
+    {
+        return Err(io_error(ACTION, error));
+    }
+    let metadata = match std::fs::symlink_metadata(directory) {
+        Ok(metadata) => metadata,
+        Err(error) => return Err(io_error(ACTION, error)),
+    };
+    if !metadata.is_dir()
+        || metadata.uid() != nix::unistd::Uid::current().as_raw()
+        || metadata.mode() & 0o777 != 0o700
+    {
+        return Err(SshError::ControlDirectory(directory.to_path_buf()));
+    }
+    Ok(())
+}
+
+fn missing_socket(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+    )
+}
+
+async fn prune_stale_socket(socket: &Path) -> Result<(), SshError> {
+    const ACTION: &str = "check the existing SSH control socket";
+    match timeout(COMMAND_TIMEOUT, UnixStream::connect(socket)).await {
+        Ok(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Ok(Err(error)) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
+            match std::fs::symlink_metadata(socket) {
+                Ok(metadata) if metadata.file_type().is_socket() => {}
+                Ok(_) => {
+                    return Err(SshError::Bootstrap(
+                        "The SSH control socket path is occupied by another file.".into(),
+                    ));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(error) => return Err(io_error(ACTION, error)),
+            }
+            match tokio::fs::remove_file(socket).await {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(io_error(ACTION, error)),
+            }
+        }
+        Ok(Err(error)) => Err(io_error(ACTION, error)),
+        Ok(Ok(_)) => Err(SshError::Bootstrap(
+            "The existing SSH control master is unresponsive.".into(),
+        )),
+        Err(_) => Err(SshError::Timeout(ACTION)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::PasswordPromptRequest;
+    use parking_lot::Mutex as SyncMutex;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn keeps_socket_names_short_and_stable() {
+        let directory = Path::new("/tmp/kingscode-ssh");
+        let Ok(socket) = control_socket(directory, "example-key") else {
+            panic!("expected a short socket path");
+        };
+        assert_eq!(socket.file_name().map(|name| name.len()), Some(21));
+        assert!(socket.ends_with("c018c41c1afaf2c0.sock"));
+        assert!(matches!(control_socket(directory, "example-key"), Ok(path) if path == socket));
+        assert!(matches!(control_socket(directory, "other-key"), Ok(path) if path != socket));
+        let long_directory = Path::new("/tmp").join("x".repeat(100));
+        assert!(matches!(
+            control_socket(&long_directory, "example-key"),
+            Err(SshError::ControlDirectory(_))
+        ));
+    }
+
+    #[derive(Default)]
+    struct CancelPrompt {
+        prompts: SyncMutex<Vec<PasswordPromptRequest>>,
+        settled: SyncMutex<Vec<String>>,
+    }
+
+    impl PasswordPrompter for CancelPrompt {
+        fn prompt(
+            &self,
+            request: PasswordPromptRequest,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send>> {
+            self.prompts.lock().push(request);
+            Box::pin(std::future::ready(None))
+        }
+
+        fn settled(&self, request_id: &str) {
+            self.settled.lock().push(request_id.to_string());
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_askpass_settles_and_returns_prompt_cancelled() {
+        let mut curl = Command::new("curl");
+        curl.arg("--version");
+        if !run(curl, "locate curl", COMMAND_TIMEOUT, None)
+            .await
+            .is_ok_and(|output| output.status.success())
+        {
+            eprintln!("skipping SSH prompt test: curl not found");
+            return;
+        }
+        let Ok(test_dir) = tempfile::Builder::new()
+            .prefix("kc-ask-")
+            .tempdir_in("/tmp")
+        else {
+            panic!("could not create the SSH prompt test directory");
+        };
+        let ssh_program = test_dir.path().join("ssh");
+        assert!(
+            std::fs::write(
+                &ssh_program,
+                concat!(
+                    "#!/bin/sh\n",
+                    "case \" $* \" in *' -O '*) exit 255 ;; esac\n",
+                    "exec \"$SSH_ASKPASS\" '@fake prompt'\n",
+                )
+            )
+            .is_ok()
+        );
+        assert!(
+            std::fs::set_permissions(&ssh_program, std::fs::Permissions::from_mode(0o700)).is_ok()
+        );
+
+        let prompter = Arc::new(CancelPrompt::default());
+        let manager = SshManager::new(
+            SshManagerConfig {
+                ssh_program,
+                control_dir: test_dir.path().join("control"),
+                app_version: "1.0.0".to_string(),
+                asset_base_url: None,
+                local_hostname: "desktop".to_string(),
+                ssh_config_file: None,
+                remote_env: Vec::new(),
+            },
+            prompter.clone(),
+        );
+        let target = SshTarget {
+            alias: "test-server".to_string(),
+            hostname: "server.example".to_string(),
+            username: Some("alice".to_string()),
+            port: Some(22),
+        };
+        let outcome = timeout(
+            Duration::from_secs(10),
+            manager.ensure(&target, EnsureOptions::default()),
+        )
+        .await;
+        assert!(
+            matches!(outcome, Ok(Ok(EnsureOutcome::PromptCancelled { .. }))),
+            "{outcome:?}"
+        );
+        let prompts = prompter.prompts.lock();
+        assert_eq!(prompts.len(), 1);
+        let Some(request) = prompts.first() else {
+            panic!("expected one prompt");
+        };
+        assert_eq!(request.destination, "alice@server.example");
+        assert_eq!(request.prompt, "@fake prompt");
+        assert!(request.expires_at.parse::<jiff::Timestamp>().is_ok());
+        assert_eq!(
+            prompter.settled.lock().as_slice(),
+            [request.request_id.as_str()]
+        );
+    }
+}

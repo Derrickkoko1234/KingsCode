@@ -208,7 +208,7 @@ describe("desktop SSH pairing", () => {
       const setup = pendingSetup();
       const ensure = vi.spyOn(bridge, "ensureSshEnvironment").mockReturnValueOnce(setup.promise);
       const exchange = vi.spyOn(bridge, "bootstrapSshBearerSession");
-      vi.stubGlobal("window", { desktopBridge: bridge });
+      vi.stubGlobal("window", { __TAURI_INTERNALS__: {}, desktopBridge: bridge });
       const ssh = yield* ClientCapabilities.SshEnvironmentGateway.pipe(Effect.provide(layer));
       const interrupted = yield* Effect.forkChild(ssh.provision(TARGET), {
         startImmediately: true,

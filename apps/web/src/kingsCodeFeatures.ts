@@ -1,3 +1,5 @@
+import { isTauriRuntime } from "./bridge/tauriNative";
+
 /**
  * What KingsCode can back today. The UI's screens also cover features and hosted services the
  * KingsCode daemon lacks. Each `false` hides that feature's entry points
@@ -85,7 +87,11 @@ export const KINGSCODE_SUPPORTS: Readonly<
   /** Peer-to-peer linked environments (`LinkedEnvironmentsSettings`, linked-thread routes; Phase 6). */
   peerLinks: false,
   /** SSH-tunneled environments in Add Environment and SSH password prompts (Phase 4). */
-  sshEnvironments: false,
+  get sshEnvironments() {
+    if (!isTauriRuntime()) return false;
+    const platform = window.desktopBridge?.getClientPlatform();
+    return platform === "darwin" || platform === "linux";
+  },
   /** Mobile app / App Store / Google Play promos. */
   mobileApp: false,
   workflows: true,

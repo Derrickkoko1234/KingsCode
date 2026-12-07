@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { describe, expect, it } from "vite-plus/test";
+import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
 import { isKeybindingCommandOffered } from "./components/settings/KeybindingsSettings.logic";
 import {
@@ -9,6 +9,26 @@ import {
   settingsNavGroups,
 } from "./components/settings/settingsSearch";
 import { KINGSCODE_SUPPORTS } from "./kingsCodeFeatures";
+
+describe("SSH feature gating", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it.each([
+    ["macOS Tauri", true, "darwin", true],
+    ["Linux Tauri", true, "linux", true],
+    ["Windows Tauri", true, "win32", false],
+    ["Unknown Tauri platform", true, "unknown", false],
+    ["Tauri before bridge installation", true, undefined, false],
+    ["Browser", false, undefined, false],
+    ["Browser with a desktop shim", false, "darwin", false],
+  ])("gates SSH in %s", (_name, isTauri, platform, enabled) => {
+    vi.stubGlobal("window", {
+      ...(isTauri ? { __TAURI_INTERNALS__: {} } : {}),
+      ...(platform ? { desktopBridge: { getClientPlatform: () => platform } } : {}),
+    });
+    expect(KINGSCODE_SUPPORTS.sshEnvironments).toBe(enabled);
+  });
+});
 
 describe("KingsCode feature gating", () => {
   it("leaves unsupported settings pages out of the sidebar, with no empty groups", () => {
@@ -182,12 +202,11 @@ describe("KingsCode feature gating", () => {
     expect(searchSettings("welcome page").some((item) => item.id === "welcome-page")).toBe(true);
   });
 
-  it("enables serverless remote access while hiding cloud relay, guest links, peer links, SSH, and mobile app promos", () => {
+  it("enables serverless remote access while hiding cloud relay, guest links, peer links, and mobile app promos", () => {
     expect(KINGSCODE_SUPPORTS.remoteAccess).toBe(true);
     expect(KINGSCODE_SUPPORTS.cloudRelay).toBe(false);
     expect(KINGSCODE_SUPPORTS.guestLinks).toBe(false);
     expect(KINGSCODE_SUPPORTS.peerLinks).toBe(false);
-    expect(KINGSCODE_SUPPORTS.sshEnvironments).toBe(false);
     expect(KINGSCODE_SUPPORTS.mobileApp).toBe(false);
 
     // Even if cloud config and peer-link hosts were reported available, disabled flags keep them

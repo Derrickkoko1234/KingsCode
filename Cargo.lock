@@ -2621,10 +2621,13 @@ version = "0.1.0"
 dependencies = [
  "block2",
  "getrandom 0.3.4",
+ "jiff 0.2.46",
  "kingscode-core",
  "kingscode-daemon",
  "kingscode-env",
  "kingscode-protocol",
+ "kingscode-ssh",
+ "nix 0.29.0",
  "objc2",
  "objc2-app-kit",
  "objc2-foundation",
@@ -2633,6 +2636,7 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
+ "sysinfo",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",
@@ -2711,6 +2715,28 @@ dependencies = [
  "tracing",
  "uuid",
  "win32job",
+]
+
+[[package]]
+name = "kingscode-ssh"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "glob",
+ "jiff 0.2.46",
+ "nix 0.29.0",
+ "parking_lot",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "shlex",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "url",
+ "uuid",
 ]
 
 [[package]]

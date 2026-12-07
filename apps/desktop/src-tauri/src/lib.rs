@@ -8,6 +8,7 @@ mod navigation;
 mod notifications;
 mod preview;
 mod runtime_watchdog;
+mod ssh;
 mod update_channel;
 mod window_bounds;
 
@@ -1352,6 +1353,11 @@ fn base_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Se
         quit_app,
         open_external_url,
         set_web_links_ready,
+        ssh::discover_ssh_hosts,
+        ssh::resolve_ssh_host,
+        ssh::ensure_ssh_environment,
+        ssh::disconnect_ssh_environment,
+        ssh::resolve_ssh_password_prompt,
         pick_theme_files,
         save_text_file,
         get_drag_pasteboard_paths,
@@ -1604,6 +1610,7 @@ pub fn run() {
             }
 
             app.manage(preview::PreviewManager::default());
+            app.manage(ssh::SshState::new(app.handle()));
             app.manage(WebLinkQueue::default());
             for arg in std::env::args().skip(1) {
                 deliver_web_link(app.handle(), &arg);
@@ -1732,8 +1739,10 @@ pub fn run() {
                     let app_nap = Arc::clone(&state.app_nap);
                     let handle_clone = app_handle.clone();
                     state.runtime_handle.spawn(async move {
-                        let _ =
-                            tokio::time::timeout(Duration::from_secs(5), daemon.shutdown()).await;
+                        let _ = tokio::join!(
+                            tokio::time::timeout(Duration::from_secs(5), daemon.shutdown()),
+                            ssh::shutdown(&handle_clone),
+                        );
                         app_nap.set_active_turns(0);
                         if let Some(desktop_state) = handle_clone.try_state::<DesktopDaemonState>()
                         {

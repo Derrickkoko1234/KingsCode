@@ -37,6 +37,7 @@ import {
   onBrowserSessionInvalidated,
 } from "./environments/primary";
 import { isElectron } from "./env";
+import { KINGSCODE_SUPPORTS } from "./kingsCodeFeatures";
 import {
   subscribeComposerDraftModelReconciliation,
   subscribeDraftThreadPromotion,
@@ -287,6 +288,7 @@ export function startAppServices(): AppRouter {
   // Ahead of the history: auth/pairing tokens must leave the address before anything reads them.
   startProviderAuthDelivery();
   capturePendingPairingTokenFromUrl();
+  if (KINGSCODE_SUPPORTS.sshEnvironments) startSshPasswordPromptQueue();
 
   // Electron loads the app from a file-backed shell, so hash history avoids path resolution issues.
   const router = getRouter(isElectron ? createHashHistory() : createBrowserHistory());
@@ -338,8 +340,6 @@ export function startAppServices(): AppRouter {
   startWorkspaceFocus(router);
   startBackgroundThreadAnnouncements(appAtomRegistry, router);
   startThreadVisitedMigration(appAtomRegistry);
-  startSshPasswordPromptQueue();
-
   startKeybindingsUpdateToasts();
   startSlowRpcRequestToasts();
   startHostFreezeToasts();

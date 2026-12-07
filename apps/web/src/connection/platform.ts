@@ -59,6 +59,7 @@ import {
 } from "../environments/primary/target";
 import { clearComposerDraftsEnvironment } from "../composerDraftStore";
 import { isHostedStaticApp } from "../hostedPairing";
+import { KINGSCODE_SUPPORTS } from "../kingsCodeFeatures";
 import { isLocalEnvironmentDisabled } from "../localEnvironment";
 import { randomUUID } from "../lib/utils";
 import { appAtomRegistry } from "../rpc/atomRegistry";
@@ -442,10 +443,12 @@ const layerCapabilities = Layer.effectContext(
       provision: Effect.fn("web.connectionPlatform.ssh.provision")(
         function* (target, expectedEnvironmentId) {
           const bridge = window.desktopBridge;
-          if (bridge === undefined) {
+          if (bridge === undefined || !KINGSCODE_SUPPORTS.sshEnvironments) {
             return yield* new ConnectionBlockedError({
               reason: "unsupported",
-              detail: m(msg("SSH environments are only available in the desktop app.")),
+              detail: m(
+                msg("SSH environments are only available in the macOS and Linux desktop app."),
+              ),
             });
           }
           return yield* provisionDesktopSshEnvironment(bridge, target, expectedEnvironmentId);
@@ -453,17 +456,19 @@ const layerCapabilities = Layer.effectContext(
       ),
       prepare: Effect.fn("web.connectionPlatform.ssh.prepare")(function* (input) {
         const bridge = window.desktopBridge;
-        if (bridge === undefined) {
+        if (bridge === undefined || !KINGSCODE_SUPPORTS.sshEnvironments) {
           return yield* new ConnectionBlockedError({
             reason: "unsupported",
-            detail: m(msg("SSH environments are only available in the desktop app.")),
+            detail: m(
+              msg("SSH environments are only available in the macOS and Linux desktop app."),
+            ),
           });
         }
         return yield* prepareDesktopSshEnvironment(bridge, input);
       }),
       disconnect: Effect.fn("web.connectionPlatform.ssh.disconnect")(function* (target) {
         const bridge = window.desktopBridge;
-        if (bridge === undefined) {
+        if (bridge === undefined || !KINGSCODE_SUPPORTS.sshEnvironments) {
           return;
         }
         pendingSshSetups.delete(sshTargetKey(target));

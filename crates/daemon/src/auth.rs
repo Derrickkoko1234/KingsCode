@@ -357,6 +357,9 @@ impl PairingRateLimiter {
     }
 }
 
+/// Open sockets per paired client: `(connection_id, kill signal)` pairs keyed by client id.
+type LiveConnections = HashMap<String, Vec<(u64, oneshot::Sender<()>)>>;
+
 /// In-memory runtime state for remote authentication: single-use WS tickets,
 /// brute-force pairing rate limiting, live client socket registry, and access
 /// change broadcast stream.
@@ -364,7 +367,7 @@ pub struct AuthRuntime {
     ws_tickets: Mutex<HashMap<String, WsTicket>>,
     pairing_rate_limiter: Mutex<PairingRateLimiter>,
     next_connection_id: AtomicU64,
-    live_connections: Mutex<HashMap<String, Vec<(u64, oneshot::Sender<()>)>>>,
+    live_connections: Mutex<LiveConnections>,
     browser_session_ids: Mutex<HashSet<String>>,
     last_seen_cache: Mutex<HashMap<String, i64>>,
     access_revision: AtomicU64,

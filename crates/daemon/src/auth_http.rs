@@ -164,11 +164,11 @@ fn map_client_surface(client_kind: &str, client_device_type: Option<&str>) -> &'
 
 async fn read_body_bytes(
     request: Request,
-) -> Result<(HeaderMap, Uri, Extensions, Vec<u8>), Response> {
+) -> Result<(HeaderMap, Uri, Extensions, Vec<u8>), Box<Response>> {
     let (parts, body) = request.into_parts();
     let bytes = match to_bytes(body, MAX_AUTH_BODY_BYTES).await {
         Ok(bytes) => bytes.to_vec(),
-        Err(_) => return Err(request_invalid_response("invalid_command")),
+        Err(_) => return Err(Box::new(request_invalid_response("invalid_command"))),
     };
     Ok((parts.headers, parts.uri, parts.extensions, bytes))
 }
@@ -218,10 +218,11 @@ fn parse_token_exchange_body(headers: &HeaderMap, bytes: &[u8]) -> Result<TokenE
         .iter()
         .copied()
         .find(|byte| !byte.is_ascii_whitespace());
-    if (!saw_any || body.grant_type.is_none()) && trimmed == Some(b'{') {
-        if let Ok(parsed) = serde_json::from_slice::<TokenExchangeBody>(bytes) {
-            return Ok(parsed);
-        }
+    if (!saw_any || body.grant_type.is_none())
+        && trimmed == Some(b'{')
+        && let Ok(parsed) = serde_json::from_slice::<TokenExchangeBody>(bytes)
+    {
+        return Ok(parsed);
     }
 
     Ok(body)
@@ -297,7 +298,7 @@ pub async fn oauth_token_handler(
 ) -> Response {
     let (headers, _uri, extensions, bytes) = match read_body_bytes(request).await {
         Ok(parts) => parts,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
 
     if headers.contains_key("dpop") {
@@ -490,7 +491,7 @@ pub async fn browser_session_handler(
 ) -> Response {
     let (headers, uri, extensions, bytes) = match read_body_bytes(request).await {
         Ok(parts) => parts,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
 
     let body: BrowserSessionBody = match serde_json::from_slice(&bytes) {
@@ -696,7 +697,7 @@ pub async fn create_pairing_token_handler(
 ) -> Response {
     let (_headers, _uri, extensions, bytes) = match read_body_bytes(request).await {
         Ok(parts) => parts,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     let Some(ctx) = extensions.get::<AuthContext>().cloned() else {
         return auth_invalid_response("missing_credential");
@@ -851,7 +852,7 @@ pub async fn revoke_pairing_link_handler(
 ) -> Response {
     let (_headers, _uri, _extensions, bytes) = match read_body_bytes(request).await {
         Ok(parts) => parts,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     let input: RevokePairingLinkBody = match serde_json::from_slice(&bytes) {
         Ok(parsed) => parsed,
@@ -883,7 +884,7 @@ pub async fn revoke_client_handler(
 ) -> Response {
     let (_headers, _uri, extensions, bytes) = match read_body_bytes(request).await {
         Ok(parts) => parts,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     let Some(ctx) = extensions.get::<AuthContext>().cloned() else {
         return auth_invalid_response("missing_credential");

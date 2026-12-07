@@ -36,24 +36,19 @@ export async function fetchKingsCodeEnvironmentDescriptor(
       controller !== null
         ? globalThis.setTimeout(() => controller.abort(), LOCAL_DESCRIPTOR_FETCH_TIMEOUT_MS)
         : null;
-    let response: Response;
+    let raw: { readonly environmentId?: unknown; readonly label?: unknown };
     try {
-      response = await fetch(url, {
+      const response = await fetch(url, {
         credentials: "omit",
         ...(controller !== null ? { signal: controller.signal } : {}),
       });
+      if (!response.ok) return null;
+      raw = await response.json();
     } finally {
       if (timeoutId !== null) {
         globalThis.clearTimeout(timeoutId);
       }
     }
-    if (!response.ok) {
-      return null;
-    }
-    const raw = (await response.json()) as {
-      readonly environmentId?: unknown;
-      readonly label?: unknown;
-    };
     if (typeof raw.environmentId !== "string" || raw.environmentId.trim().length === 0) {
       return null;
     }

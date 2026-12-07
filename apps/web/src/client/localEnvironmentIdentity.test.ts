@@ -20,6 +20,7 @@ function mockDescriptorFetch(body: unknown, ok = true) {
 }
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.unstubAllGlobals();
   setKingsCodeDaemonBootstrap(null);
 });
@@ -36,6 +37,20 @@ describe("discoverKingsCodeLocalEnvironment", () => {
       "http://127.0.0.1:4100/.well-known/t3/environment",
       expect.objectContaining({ credentials: "omit" }),
     );
+  });
+
+  it("times out while reading a stalled descriptor body", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("fetch", async (_url: string, init: RequestInit) => ({
+      ok: true,
+      json: () =>
+        new Promise((_resolve, reject) => {
+          init.signal?.addEventListener("abort", () => reject(new Error("aborted")));
+        }),
+    }));
+    const discovery = discoverKingsCodeLocalEnvironment(BOOTSTRAP);
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(await discovery).toBeNull();
   });
 
   it("returns null for a failed or malformed descriptor", async () => {

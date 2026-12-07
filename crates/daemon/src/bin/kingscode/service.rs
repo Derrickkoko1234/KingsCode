@@ -699,10 +699,7 @@ mod tests {
 
     use crate::args::{ExposureArg, ServiceInstallArgs};
 
-    use super::{
-        build_serve_args, escape_systemd_arg, escape_xml, render_launchd_plist,
-        render_systemd_unit, validate_install_args,
-    };
+    use super::{build_serve_args, escape_systemd_arg, render_systemd_unit, validate_install_args};
 
     #[test]
     fn systemd_unit_escapes_args_and_sets_restart_path_and_wanted_by() {
@@ -732,7 +729,11 @@ mod tests {
     }
 
     #[test]
+    // LaunchAgents only exist on macOS; on Windows `Path::join` would insert `\` separators.
+    #[cfg(unix)]
     fn launchd_plist_xml_escapes_values_and_sets_logs_subdir_path() {
+        use super::{escape_xml, render_launchd_plist};
+
         let exe = PathBuf::from("/Applications/Kings&Code/kingscode");
         let data_dir = PathBuf::from("/Users/alice/Kings<Code>");
         let args = ServiceInstallArgs {

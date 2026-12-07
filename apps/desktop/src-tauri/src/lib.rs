@@ -1625,8 +1625,10 @@ pub fn run() {
             app.manage(preview_tunnel::PreviewTunnelProxies::default());
             app.manage(ssh::SshState::new(app.handle()));
             app.manage(WebLinkQueue::default());
-            for arg in std::env::args().skip(1) {
-                deliver_web_link(app.handle(), &arg);
+            for arg in std::env::args_os().skip(1) {
+                if let Some(url) = arg.to_str() {
+                    deliver_web_link(app.handle(), url);
+                }
             }
             notifications::install(app.handle());
 

@@ -32,7 +32,7 @@ import * as Stream from "effect/Stream";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
 import { setKingsCodeDaemonBootstrap } from "./daemonBootstrap";
-import { getKingsCodeDaemonClient } from "./daemonClient";
+import { getKingsCodeDaemonClient, requestKingsCodeEnvironment } from "./daemonClient";
 import { createKingsCodeRpcSessionLayer, getCachedKingsCodeEnvHealth } from "./kingsCodeAdapter";
 
 type WsListener = (event: unknown) => void;
@@ -364,11 +364,21 @@ describe("multi-environment KingsCode sessions", () => {
           >
         ).pipe(Stream.take(1), Stream.runCollect);
 
+        const remoteInfo = yield* Effect.promise(() =>
+          requestKingsCodeEnvironment<{ environmentId: string }>(ENV_B, "system.info", {}),
+        );
+        expect(remoteInfo.environmentId).toBe(ENV_B);
+
         const envHealthADuring = getCachedKingsCodeEnvHealth(ENV_A);
         const envHealthBDuring = getCachedKingsCodeEnvHealth(ENV_B);
 
         // Close remote session B and confirm its socket closes while local session A remains alive.
         yield* Scope.close(scopeB, Exit.void);
+        yield* Effect.promise(() =>
+          expect(requestKingsCodeEnvironment(ENV_B, "system.info", {})).rejects.toThrow(
+            "disconnected",
+          ),
+        );
         yield* sessionA.probe;
 
         yield* Scope.close(scopeA, Exit.void);

@@ -20,6 +20,8 @@ import type {
   Turn,
 } from "@kingscode/protocol";
 
+import type { EnvironmentId } from "@t3tools/contracts";
+
 import { acknowledgeRpcRequest, trackRpcRequestSent } from "../rpc/requestLatencyState";
 import { getKingsCodeBrowserDaemonMode, getKingsCodeDaemonBootstrap } from "./daemonBootstrap";
 import { DeltaBatcher } from "./deltaBatcher";
@@ -1116,6 +1118,30 @@ export class KingsCodeDaemonClient {
       }
     }, delayMs);
   }
+}
+
+const environmentClients = new Map<EnvironmentId, KingsCodeDaemonClient>();
+
+/** Registers an authenticated session and returns its scoped cleanup. */
+export function registerKingsCodeDaemonClient(
+  environmentId: EnvironmentId,
+  client: KingsCodeDaemonClient,
+): () => void {
+  environmentClients.set(environmentId, client);
+  return () => {
+    if (environmentClients.get(environmentId) === client) environmentClients.delete(environmentId);
+  };
+}
+
+/** Dispatches a daemon-only RPC through the selected environment's authenticated session. */
+export async function requestKingsCodeEnvironment<TResult>(
+  environmentId: EnvironmentId,
+  method: string,
+  params: unknown,
+): Promise<TResult> {
+  const client = environmentClients.get(environmentId);
+  if (!client) throw new Error("The selected KingsCode environment is disconnected.");
+  return client.request<TResult>(method, params);
 }
 
 let singletonClient: KingsCodeDaemonClient | null = null;

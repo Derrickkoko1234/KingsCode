@@ -66,7 +66,7 @@ import { threadTriagePermitted, useOrchestrationCommand } from "../state/use-orc
 import { useAtomQueryRunner } from "../state/use-atom-query-runner";
 import { requestConfirmDialogWithCheckbox } from "../confirmDialog";
 import { isKingsCodeDaemonActive } from "../client/daemonBootstrap";
-import { getKingsCodeDaemonClient } from "../client/daemonClient";
+import { requestKingsCodeEnvironment } from "../client/daemonClient";
 
 export class ThreadArchiveBlockedError extends Schema.TaggedError<ThreadArchiveBlockedError>()(
   "ThreadArchiveBlockedError",
@@ -601,12 +601,14 @@ export function useThreadActions() {
     if (canDeleteWorktree && localApi && !automaticWorktreeCleanup) {
       const branchName = thread.branch?.trim() ? thread.branch.trim() : null;
       if (branchName && threadProject && isKingsCodeDaemonActive()) {
-        const mergedRes = await getKingsCodeDaemonClient()
-          .request<{ merged: boolean }>("git.branch_merged", {
+        const mergedRes = await requestKingsCodeEnvironment<{ merged: boolean }>(
+          threadRef.environmentId,
+          "git.branch_merged",
+          {
             cwd: threadProject.workspaceRoot,
             branch: branchName,
-          })
-          .catch(() => ({ merged: false }));
+          },
+        ).catch(() => ({ merged: false }));
         branchIsMerged = mergedRes.merged;
       }
 
@@ -725,7 +727,7 @@ export function useThreadActions() {
     const removeResult = readEnvironmentScope(threadRef.environmentId, AuthSourceControlWriteScope)
       ? shouldDeleteBranch && thread.branch?.trim() && isKingsCodeDaemonActive()
         ? await settlePromise(() =>
-            getKingsCodeDaemonClient().request("git.worktree_remove", {
+            requestKingsCodeEnvironment(threadRef.environmentId, "git.worktree_remove", {
               cwd: threadProject.workspaceRoot,
               path: orphanedWorktreePath,
               threadId: threadRef.threadId,

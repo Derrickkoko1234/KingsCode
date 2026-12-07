@@ -539,6 +539,7 @@ import {
   DaemonRpcError,
   KingsCodeDaemonClient,
   getKingsCodeDaemonClient,
+  registerKingsCodeDaemonClient,
 } from "./daemonClient";
 import {
   answersFromElicitationContent,
@@ -7127,6 +7128,12 @@ export function createKingsCodeRpcSessionLayer(
           },
         });
 
+        const unregisterDaemonClient = registerKingsCodeDaemonClient(
+          connection.environmentId,
+          daemonClient,
+        );
+        yield* Effect.addFinalizer(() => Effect.sync(unregisterDaemonClient));
+
         // Listen for mid-session revocation (`auth_err`) before socket disconnect so the
         // supervisor enters the blocked auth-error state instead of retrying forever.
         unlistenAuthError =
@@ -7989,7 +7996,10 @@ export function createKingsCodeRpcSessionLayer(
             );
           }
 
-          const request: PreviewOpenTunnelParams = { port, ...(host === undefined ? {} : { host }) };
+          const request: PreviewOpenTunnelParams = {
+            port,
+            ...(host === undefined ? {} : { host }),
+          };
           const { token, proxyPath, tunnelPath } = yield* runDaemonRpc<PreviewOpenTunnelResult>(
             "preview.open_tunnel",
             request,

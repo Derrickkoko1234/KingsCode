@@ -21,7 +21,7 @@ import { T, useGT, useMessages } from "gt-react";
 import type { ProjectListResult, ProjectUpdateResult } from "@kingscode/protocol";
 
 import { isKingsCodeDaemonActive } from "../../client/daemonBootstrap";
-import { getKingsCodeDaemonClient } from "../../client/daemonClient";
+import { requestKingsCodeEnvironment } from "../../client/daemonClient";
 
 import { useComposerDraftStore } from "../../composerDraftStore";
 import { releaseProjectDraftUploads } from "../../lib/composerDraftUploads";
@@ -270,9 +270,11 @@ export function ProjectSettingsPanel({
 
 function ProjectClaudeTrustSettings({
   projectId,
+  environmentId,
   members,
 }: {
   readonly projectId: string;
+  readonly environmentId: EnvironmentId;
   readonly members: ReadonlyArray<SidebarProjectGroupMember>;
 }) {
   const gt = useGT();
@@ -282,8 +284,6 @@ function ProjectClaudeTrustSettings({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const memberIdsKey = members.map((member) => member.id).join("\0");
-
   useEffect(() => {
     if (!daemonActive) {
       return;
@@ -291,14 +291,10 @@ function ProjectClaudeTrustSettings({
     let cancelled = false;
     setLoading(true);
     setError(null);
-    const memberIds = new Set(memberIdsKey ? memberIdsKey.split("\0") : [projectId]);
-    void getKingsCodeDaemonClient()
-      .request<ProjectListResult>("project.list", {})
+    void requestKingsCodeEnvironment<ProjectListResult>(environmentId, "project.list", {})
       .then((result) => {
         if (cancelled) return;
-        const matched =
-          result.projects.find((project) => project.id === projectId) ??
-          result.projects.find((project) => memberIds.has(project.id));
+        const matched = result.projects.find((project) => project.id === projectId);
         setTrusted(matched?.trustClaudeSettings ?? false);
       })
       .catch((err) => {
@@ -311,7 +307,7 @@ function ProjectClaudeTrustSettings({
     return () => {
       cancelled = true;
     };
-  }, [daemonActive, memberIdsKey, projectId]);
+  }, [daemonActive, environmentId, projectId]);
 
   if (!daemonActive) {
     return null;
@@ -321,14 +317,11 @@ function ProjectClaudeTrustSettings({
     if (saving) return;
     setSaving(true);
     setError(null);
-    const targetIds =
-      members.length > 0 ? Array.from(new Set(members.map((m) => m.id))) : [projectId];
     try {
-      const client = getKingsCodeDaemonClient();
       await Promise.all(
-        targetIds.map((id) =>
-          client.request<ProjectUpdateResult>("project.update", {
-            projectId: id,
+        members.map((member) =>
+          requestKingsCodeEnvironment<ProjectUpdateResult>(member.environmentId, "project.update", {
+            projectId: member.id,
             trustClaudeSettings: next,
           }),
         ),
@@ -845,10 +838,32 @@ function ProjectDetail({
         </SettingsSection>
         <ProjectDefaultsSettings category="project" />
         <ProjectActionsSettings />
-        <ProjectEnvVarsSection projectId={group.id} members={group.memberProjects} />
-        <ProjectClaudeTrustSettings projectId={group.id} members={group.memberProjects} />
+        {checkoutsByEnvironment.size === 1 ? (
+          <>
+            <ProjectEnvVarsSection
+              projectId={group.id}
+              environmentId={group.environmentId}
+              members={group.memberProjects}
+            />
+            <ProjectClaudeTrustSettings
+              projectId={group.id}
+              environmentId={group.environmentId}
+              members={group.memberProjects}
+            />
+          </>
+        ) : (
+          <p className="px-3 text-sm text-muted-foreground">
+            <T>
+              Select a machine to manage its project environment variables and Claude Code trust.
+            </T>
+          </p>
+        )}
         <ProjectCliSessionImportSettings group={group} />
-        <ApprovalRulesPanel projectId={group.id} projectName={group.displayName} />
+        <ApprovalRulesPanel
+          environmentId={group.environmentId}
+          projectId={group.id}
+          projectName={group.displayName}
+        />
         {KINGSCODE_SUPPORTS.projectRepositories ? (
           <ProjectRepositoriesSettings members={group.memberProjects} />
         ) : null}

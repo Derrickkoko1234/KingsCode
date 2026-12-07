@@ -45,10 +45,17 @@ const SANDBOX: &str = "sandbox allow-scripts allow-forms allow-popups allow-moda
 #[derive(Default)]
 pub(crate) struct PreviewRegistry {
     tokens: Mutex<HashMap<String, PreviewToken>>,
-    discovered_servers_for_tests: Mutex<Vec<DiscoveredLocalServerInfo>>,
+    discovered_servers_for_tests: Mutex<Option<Vec<DiscoveredLocalServerInfo>>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PreviewTransport {
+    Tunnel,
+    Proxy,
 }
 
 struct PreviewToken {
+    transport: PreviewTransport,
     target: Arc<PreviewTarget>,
     cancel: watch::Sender<()>,
 }
@@ -56,13 +63,14 @@ struct PreviewToken {
 struct PreviewTarget {
     client_id: Option<String>,
     addr: SocketAddr,
-    created_at: Instant,
+    absolute_deadline: Instant,
     last_used_at: Mutex<Instant>,
 }
 
 impl PreviewTarget {
     fn deadline(&self) -> Instant {
-        (self.created_at + ABSOLUTE_TTL).min(*self.last_used_at.lock() + IDLE_TTL)
+        self.absolute_deadline
+            .min(*self.last_used_at.lock() + IDLE_TTL)
     }
 
     fn touch(&self) {
@@ -75,6 +83,7 @@ impl PreviewTarget {
     }
 }
 
+#[derive(Clone)]
 struct PreviewLease {
     target: Arc<PreviewTarget>,
     canceled: watch::Receiver<()>,
@@ -117,15 +126,16 @@ impl PreviewRegistry {
             .retain(|_, token| token.target.deadline() > now);
     }
 
-    /// Removes a capability only when the caller is its minting principal.
+    /// Removes both grants for a preview only when the caller is its minting principal.
     pub(crate) fn close(&self, auth: &AuthContext, raw_token: &str) {
         let hash = sha256_hex(raw_token);
         let mut tokens = self.tokens.lock();
-        if tokens
+        if let Some(target) = tokens
             .get(&hash)
-            .is_some_and(|token| token.target.client_id.as_deref() == auth.client_id())
+            .filter(|token| token.target.client_id.as_deref() == auth.client_id())
+            .map(|token| Arc::clone(&token.target))
         {
-            tokens.remove(&hash);
+            tokens.retain(|_, token| !Arc::ptr_eq(&token.target, &target));
         }
     }
 
@@ -133,6 +143,7 @@ impl PreviewRegistry {
         &self,
         state: &DaemonState,
         raw_token: &str,
+        transport: PreviewTransport,
         auth: Option<&AuthContext>,
     ) -> Option<PreviewLease> {
         let mut tokens = self.tokens.lock();
@@ -143,10 +154,13 @@ impl PreviewRegistry {
         if token.target.deadline() <= Instant::now()
             || is_reserved_port(state, token.target.addr.port())
         {
-            tokens.remove(&hash);
+            let target = Arc::clone(&token.target);
+            tokens.retain(|_, token| !Arc::ptr_eq(&token.target, &target));
             return None;
         }
-        if auth.is_some_and(|auth| auth.client_id() != token.target.client_id.as_deref()) {
+        if token.transport != transport
+            || auth.is_some_and(|auth| auth.client_id() != token.target.client_id.as_deref())
+        {
             return None;
         }
         token.target.touch();
@@ -158,7 +172,7 @@ impl PreviewRegistry {
 
     /// Supplies test discovery data without introducing an RPC or HTTP entry point.
     pub(crate) fn set_discovered_for_tests(&self, servers: Vec<DiscoveredLocalServerInfo>) {
-        *self.discovered_servers_for_tests.lock() = servers;
+        *self.discovered_servers_for_tests.lock() = Some(servers);
     }
 }
 
@@ -174,12 +188,14 @@ async fn discover_target(
     port: u16,
     host: Option<IpAddr>,
 ) -> Option<SocketAddr> {
-    if let Some(addr) = select_target(
-        &state.auth.previews.discovered_servers_for_tests.lock(),
-        port,
-        host,
-    ) {
-        return Some(addr);
+    if let Some(servers) = state
+        .auth
+        .previews
+        .discovered_servers_for_tests
+        .lock()
+        .as_deref()
+    {
+        return select_target(servers, port, host);
     }
     // Discovery sleeps when no one is subscribed, so a previous snapshot can be arbitrarily old.
     let snapshot = state.local_servers.poll_once(state).await;
@@ -214,7 +230,7 @@ fn target_not_allowed() -> RpcError {
     }
 }
 
-/// Mints a preview capability for a current discovered target and the authenticated principal.
+/// Mints separate transport grants for a discovered target and the authenticated principal.
 pub(crate) async fn open(
     state: &DaemonState,
     auth: &AuthContext,
@@ -237,25 +253,32 @@ pub(crate) async fn open(
         return Err(target_not_allowed());
     }
 
-    let mut random = [0_u8; 32];
+    let mut random = [0_u8; 64];
     if getrandom::fill(&mut random).is_err() {
         return Err(RpcError {
             code: "internal_error".to_string(),
             message: "Failed to generate a preview token".to_string(),
         });
     }
-    let token = URL_SAFE_NO_PAD.encode(random);
+    let (tunnel_bytes, proxy_bytes) = random.split_at(32);
+    let token = URL_SAFE_NO_PAD.encode(tunnel_bytes);
+    let proxy_token = URL_SAFE_NO_PAD.encode(proxy_bytes);
     let now = Instant::now();
-    let (cancel, _) = watch::channel(());
-    let preview = PreviewToken {
-        target: Arc::new(PreviewTarget {
-            client_id: auth.client_id().map(str::to_owned),
-            addr,
-            created_at: now,
-            last_used_at: Mutex::new(now),
-        }),
-        cancel,
-    };
+    let remaining = auth.expires_at_ms.map_or(ABSOLUTE_TTL, |expires_at_ms| {
+        Duration::from_millis(
+            expires_at_ms
+                .saturating_sub(crate::now_ms())
+                .max(0)
+                .unsigned_abs(),
+        )
+        .min(ABSOLUTE_TTL)
+    });
+    let target = Arc::new(PreviewTarget {
+        client_id: auth.client_id().map(str::to_owned),
+        addr,
+        absolute_deadline: now + remaining,
+        last_used_at: Mutex::new(now),
+    });
     {
         let mut tokens = state.auth.previews.tokens.lock();
         if state
@@ -267,7 +290,20 @@ pub(crate) async fn open(
                 message: "Daemon is shutting down".to_string(),
             });
         }
-        tokens.insert(sha256_hex(&token), preview);
+        for (raw, transport) in [
+            (&token, PreviewTransport::Tunnel),
+            (&proxy_token, PreviewTransport::Proxy),
+        ] {
+            let (cancel, _) = watch::channel(());
+            tokens.insert(
+                sha256_hex(raw),
+                PreviewToken {
+                    transport,
+                    target: Arc::clone(&target),
+                    cancel,
+                },
+            );
+        }
     }
 
     // Register before checking SQLite, as the RPC socket does. A revoke during discovery
@@ -290,7 +326,7 @@ pub(crate) async fn open(
 
     Ok(PreviewOpenTunnelResult {
         tunnel_path: format!("{TUNNEL_PREFIX}{token}"),
-        proxy_path: format!("{PROXY_PREFIX}{token}/"),
+        proxy_path: format!("{PROXY_PREFIX}{proxy_token}/"),
         token,
         port,
     })
@@ -306,7 +342,12 @@ pub(crate) async fn tunnel_handler(
     if auth.session_method() != SessionMethod::Bearer {
         return auth_invalid_response("invalid_credential");
     }
-    let Some(lease) = state.auth.previews.acquire(&state, &token, Some(&auth)) else {
+    let Some(lease) =
+        state
+            .auth
+            .previews
+            .acquire(&state, &token, PreviewTransport::Tunnel, Some(&auth))
+    else {
         return auth_invalid_response("invalid_credential");
     };
 
@@ -316,12 +357,23 @@ pub(crate) async fn tunnel_handler(
 }
 
 async fn connect_target(state: &DaemonState, addr: SocketAddr) -> std::io::Result<TcpStream> {
+    let test_discovery = state
+        .auth
+        .previews
+        .discovered_servers_for_tests
+        .lock()
+        .as_deref()
+        .map(|servers| select_target(servers, addr.port(), Some(addr.ip())).is_some());
+    let discovered = match test_discovery {
+        Some(discovered) => discovered,
+        None => state.local_servers.confirm_listener(addr).await,
+    };
     // The port can become the LAN listener after minting, also when binding an ephemeral port.
     let _transition = state.exposure.transition_lock.lock().await;
-    if is_reserved_port(state, addr.port()) {
+    if !discovered || is_reserved_port(state, addr.port()) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
-            "reserved preview port",
+            "ineligible preview target",
         ));
     }
     TcpStream::connect(addr).await
@@ -451,27 +503,20 @@ fn sanitize_response(response: &mut Response) {
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
 }
 
-fn rewrite_location(headers: &mut HeaderMap, token: &str, port: u16) {
-    let Some(value) = headers
-        .get(header::LOCATION)
-        .and_then(|value| value.to_str().ok())
-    else {
+fn rewrite_location(headers: &mut HeaderMap, token: &str, upstream_url: &url::Url) {
+    let Some(value) = headers.remove(header::LOCATION) else {
         return;
     };
-    let Ok(url) = url::Url::parse(value).or_else(|error| {
-        if value.starts_with("//") {
-            url::Url::parse(&format!("http:{value}"))
-        } else {
-            Err(error)
-        }
-    }) else {
+    let Ok(value) = value.to_str() else {
         return;
     };
-    if url.scheme() != "http"
+    let Ok(url) = upstream_url.join(value) else {
+        return;
+    };
+    if url.scheme() != upstream_url.scheme()
         || !url.username().is_empty()
         || url.password().is_some()
-        || !matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
-        || url.port_or_known_default() != Some(port)
+        || url.origin() != upstream_url.origin()
     {
         return;
     }
@@ -508,7 +553,11 @@ async fn handle_proxy(state: &DaemonState, mut request: Request) -> Response {
     else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let Some(lease) = state.auth.previews.acquire(state, token, None) else {
+    let Some(lease) = state
+        .auth
+        .previews
+        .acquire(state, token, PreviewTransport::Proxy, None)
+    else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
     // Keep the raw encoded path and query in origin form. Absolute paths inside the dev app
@@ -558,9 +607,12 @@ async fn send_proxy(
         Ok(bytes) => bytes,
         Err(_) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
     };
-    let port = lease.target.addr.port();
-    let Ok(host) = HeaderValue::from_str(&format!("127.0.0.1:{port}")) else {
+    let addr = lease.target.addr;
+    let Ok(host) = HeaderValue::from_str(&addr.to_string()) else {
         return StatusCode::BAD_GATEWAY.into_response();
+    };
+    let Ok(upstream_url) = url::Url::parse(&format!("http://{addr}{uri}")) else {
+        return StatusCode::BAD_REQUEST.into_response();
     };
     strip_hop_headers(&mut parts.headers);
     parts.headers.remove(header::COOKIE);
@@ -575,14 +627,19 @@ async fn send_proxy(
     parts.uri = uri;
 
     // A direct HTTP/1 connection pins the destination and avoids redirects, DNS, and system proxies.
-    let Ok(stream) = connect_target(state, lease.target.addr).await else {
+    let Ok(stream) = connect_target(state, addr).await else {
         return StatusCode::BAD_GATEWAY.into_response();
     };
     let Ok((mut sender, connection)) = http1::handshake(TokioIo::new(stream)).await else {
         return StatusCode::BAD_GATEWAY.into_response();
     };
+    let connection_lease = lease.clone();
     tokio::spawn(async move {
-        let _ = timeout_at(deadline, connection.with_upgrades()).await;
+        tokio::select! {
+            biased;
+            () = connection_lease.ended() => {}
+            _ = timeout_at(deadline, connection.with_upgrades()) => {}
+        }
     });
     let Ok(mut upstream) = sender
         .send_request(Request::from_parts(parts, Body::from(body)))
@@ -608,17 +665,18 @@ async fn send_proxy(
     };
     let (mut parts, body) = upstream.into_parts();
     strip_hop_headers(&mut parts.headers);
-    rewrite_location(&mut parts.headers, token, port);
+    rewrite_location(&mut parts.headers, token, &upstream_url);
     if let Some((browser, upstream)) = upgrade {
         set_upgrade_headers(&mut parts.headers);
-        let lease = PreviewLease {
-            target: Arc::clone(&lease.target),
-            canceled: lease.canceled.clone(),
-        };
-        tokio::spawn(run_proxy_socket(browser, upstream, lease));
+        tokio::spawn(run_proxy_socket(browser, upstream, lease.clone()));
+        return Response::from_parts(parts, Body::empty());
     }
     // Forward data frames only. Upstream trailers must not bypass header sanitization.
-    Response::from_parts(parts, Body::from_stream(Body::new(body).into_data_stream()))
+    let lease = lease.clone();
+    let stream = Body::new(body).into_data_stream().take_until(async move {
+        lease.ended().await;
+    });
+    Response::from_parts(parts, Body::from_stream(stream))
 }
 
 fn set_upgrade_headers(headers: &mut HeaderMap) {
@@ -674,7 +732,7 @@ mod tests {
         let target = PreviewTarget {
             client_id: None,
             addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 1)),
-            created_at,
+            absolute_deadline: created_at + ABSOLUTE_TTL,
             last_used_at: Mutex::new(created_at),
         };
         assert_eq!(target.deadline(), created_at + IDLE_TTL);

@@ -73,6 +73,16 @@ fn attach_cors_headers(headers: &mut HeaderMap, allowed_origin: HeaderValue) {
     append_vary_origin(headers);
 }
 
+fn path_for_log(path: &str) -> &str {
+    if path.starts_with("/api/preview-tunnel/") {
+        "/api/preview-tunnel/[redacted]"
+    } else if path.starts_with("/api/preview-proxy/") {
+        "/api/preview-proxy/[redacted]"
+    } else {
+        path
+    }
+}
+
 fn build_preflight_response(request_headers: &HeaderMap, allowed_origin: HeaderValue) -> Response {
     let mut response = StatusCode::NO_CONTENT.into_response();
     let res_headers = response.headers_mut();
@@ -188,11 +198,7 @@ pub async fn host_and_origin_guard(
 
     // Webhooks come from scripts and services, which send no `Origin`; the URL token is their
     // credential. A browser `Origin` is refused, so a web page cannot fire a local task.
-    if request
-        .uri()
-        .path()
-        .starts_with(crate::webhooks::WEBHOOK_PATH_PREFIX)
-    {
+    if request.uri().path().starts_with("/hooks/") {
         if headers.contains_key(header::ORIGIN) {
             warn!(origin = ?headers.get(header::ORIGIN), "rejected browser request to a webhook");
             return (
@@ -214,7 +220,7 @@ pub async fn host_and_origin_guard(
     let Some(allowed_origin) = validated_origin_header(headers, &state.exposure) else {
         warn!(
             origin = ?headers.get(header::ORIGIN),
-            path = %request.uri().path(),
+            path = %path_for_log(request.uri().path()),
             "rejected request with disallowed Origin header"
         );
         return (StatusCode::FORBIDDEN, "Disallowed Origin header").into_response();
@@ -229,4 +235,22 @@ pub async fn host_and_origin_guard(
         attach_cors_headers(response.headers_mut(), allowed_origin);
     }
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::path_for_log;
+
+    #[test]
+    fn origin_rejection_log_path_redacts_preview_credentials() {
+        assert_eq!(
+            path_for_log("/api/preview-tunnel/example-token"),
+            "/api/preview-tunnel/[redacted]",
+        );
+        assert_eq!(
+            path_for_log("/api/preview-proxy/example-token/assets/script.js"),
+            "/api/preview-proxy/[redacted]",
+        );
+        assert_eq!(path_for_log("/api/auth/clients"), "/api/auth/clients");
+    }
 }

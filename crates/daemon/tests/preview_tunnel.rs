@@ -98,6 +98,15 @@ async fn start_test_daemon() -> (tempfile::TempDir, Arc<DaemonHandle>) {
 }
 
 async fn insert_paired_client(handle: &DaemonHandle, id: &str, scope: &str) -> String {
+    insert_paired_client_with_expiry(handle, id, scope, None).await
+}
+
+async fn insert_paired_client_with_expiry(
+    handle: &DaemonHandle,
+    id: &str,
+    scope: &str,
+    expires_at_ms: Option<i64>,
+) -> String {
     let token = ok_or_panic(generate_random_hex_256(), "generate client token");
     ok_or_panic(
         handle
@@ -112,7 +121,7 @@ async fn insert_paired_client(handle: &DaemonHandle, id: &str, scope: &str) -> S
                 peer_environment_id: None,
                 mcp_access_json: None,
                 created_at_ms: 0,
-                expires_at_ms: None,
+                expires_at_ms,
             })
             .await,
         "insert paired client",
@@ -265,11 +274,23 @@ async fn open_preview_at(
         opened.tunnel_path,
         format!("/api/preview-tunnel/{}", opened.token)
     );
-    assert_eq!(
-        opened.proxy_path,
-        format!("/api/preview-proxy/{}/", opened.token)
+    assert!(
+        proxy_token(&opened) != opened.token,
+        "preview grants share a token"
     );
     opened
+}
+
+fn proxy_token(preview: &PreviewOpenTunnelResult) -> &str {
+    let token = some_or_panic(
+        preview
+            .proxy_path
+            .strip_prefix("/api/preview-proxy/")
+            .and_then(|path| path.strip_suffix('/')),
+        "extract proxy token",
+    );
+    assert!(!token.is_empty() && !token.contains('/'));
+    token
 }
 
 async fn close_preview(socket: &mut ClientSocket, token: &str) {
@@ -383,6 +404,7 @@ async fn inspect_proxy_request(
         "body": String::from_utf8_lossy(&body),
         "sawCookie": headers.contains_key(header::COOKIE),
         "sawAuthorization": headers.contains_key(header::AUTHORIZATION),
+        "host": headers.get(header::HOST).and_then(|value| value.to_str().ok()),
     });
     (
         [
@@ -406,18 +428,36 @@ async fn start_proxy_upstream() -> (u16, tokio::task::JoinHandle<()>) {
             get(|upgrade: WebSocketUpgrade| async move { upgrade.on_upgrade(echo_websocket) }),
         )
         .route(
-            "/redirect",
-            get(move || async move {
-                (
-                    StatusCode::FOUND,
-                    [(
-                        header::LOCATION,
-                        format!("http://127.0.0.1:{port}/landing?via=preview#target"),
-                    )],
-                )
+            "/stream",
+            get(|| async {
+                let first = futures_util::stream::iter([Ok::<_, std::io::Error>(
+                    Bytes::from_static(b"preview body"),
+                )]);
+                Body::from_stream(first.chain(futures_util::stream::pending()))
             }),
         )
         .fallback(inspect_proxy_request);
+    let app = [
+        (
+            "/redirect",
+            format!("http://127.0.0.1:{port}/landing?via=preview#target"),
+        ),
+        ("/nested/relative", "landing?via=preview#target".to_string()),
+        (
+            "/nested/root-relative",
+            "/landing?via=preview#target".to_string(),
+        ),
+        ("/external", "//example.test/landing".to_string()),
+        ("/other-port", "http://127.0.0.1:0/landing".to_string()),
+        ("/other-family", format!("http://[::1]:{port}/landing")),
+    ]
+    .into_iter()
+    .fold(app, |app, (path, location)| {
+        app.route(
+            path,
+            get(move || async move { (StatusCode::FOUND, [(header::LOCATION, location)]) }),
+        )
+    });
     let task = tokio::spawn(async move {
         ok_or_panic(axum::serve(listener, app).await, "serve preview upstream");
     });
@@ -529,6 +569,7 @@ async fn preview_rpcs_require_scope_and_a_discovered_port() {
 #[tokio::test]
 async fn tcp_tunnel_requires_matching_auth_and_close_rpc_invalidates_token() {
     let (_data_dir, handle) = start_test_daemon().await;
+    let app = build_router(Arc::clone(handle.state()));
     let (listener, port) = bind_loopback().await;
     discover_ipv4_ports(&handle, &[port]);
     let client_token = insert_paired_client(&handle, "tunnel-client", "preview:operate").await;
@@ -536,6 +577,18 @@ async fn tcp_tunnel_requires_matching_auth_and_close_rpc_invalidates_token() {
         insert_paired_client(&handle, "other-preview-client", "preview:operate").await;
     let mut rpc = connect_rpc(&handle, &client_token).await;
     let preview = open_preview(&mut rpc, port).await;
+    let proxy_with_tunnel_token = format!("/api/preview-proxy/{}/", preview.token);
+    let crossed = send_http_request(
+        &app,
+        &handle,
+        Method::GET,
+        &proxy_with_tunnel_token,
+        &[],
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(crossed.status(), StatusCode::UNAUTHORIZED);
+    let tunnel_with_proxy_token = format!("/api/preview-tunnel/{}", proxy_token(&preview));
 
     for (path, origin, credential, expected_status) in [
         (
@@ -558,6 +611,12 @@ async fn tcp_tunnel_requires_matching_auth_and_close_rpc_invalidates_token() {
         ),
         (
             "/api/preview-tunnel/invalid-token",
+            TEST_ORIGIN,
+            Some(client_token.as_str()),
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            &tunnel_with_proxy_token,
             TEST_ORIGIN,
             Some(client_token.as_str()),
             StatusCode::UNAUTHORIZED,
@@ -672,6 +731,87 @@ async fn tcp_tunnel_uses_the_discovered_address_family() {
 }
 
 #[tokio::test]
+async fn listening_port_removed_from_discovery_is_rejected_by_both_transports() {
+    let (_data_dir, handle) = start_test_daemon().await;
+    let app = build_router(Arc::clone(handle.state()));
+    let (listener, port) = bind_loopback().await;
+    discover_ipv4_ports(&handle, &[port]);
+    let owner = handle.state().token.as_str();
+    let mut rpc = connect_rpc(&handle, owner).await;
+    let preview = open_preview(&mut rpc, port).await;
+
+    // Leave the socket bound to model an undiscovered service occupying the port.
+    // Discovery can still contain that port on the other address family.
+    handle
+        .state()
+        .set_preview_servers_for_tests(attribute_test_listeners([SocketAddr::from((
+            Ipv6Addr::LOCALHOST,
+            port,
+        ))]));
+    let response = send_http_request(
+        &app,
+        &handle,
+        Method::GET,
+        &preview.proxy_path,
+        &[],
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    let mut tunnel = ok_or_panic(
+        connect_websocket(&handle, &preview.tunnel_path, None, Some(owner)).await,
+        "upgrade tunnel before attempting the upstream connection",
+    );
+    assert_socket_closed(&mut tunnel).await;
+    assert!(
+        timeout(Duration::from_millis(50), listener.accept())
+            .await
+            .is_err()
+    );
+
+    drop(rpc);
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn proxy_sends_the_pinned_ipv6_authority_as_host() {
+    let (_data_dir, handle) = start_test_daemon().await;
+    let app = build_router(Arc::clone(handle.state()));
+    let listener = ok_or_panic(
+        TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).await,
+        "bind IPv6 loopback",
+    );
+    let addr = ok_or_panic(listener.local_addr(), "read IPv6 address");
+    handle
+        .state()
+        .set_preview_servers_for_tests(attribute_test_listeners([addr]));
+    let upstream = tokio::spawn(async move {
+        let router = Router::new().fallback(inspect_proxy_request);
+        ok_or_panic(axum::serve(listener, router).await, "serve IPv6 upstream");
+    });
+    let mut rpc = connect_rpc(&handle, handle.state().token.as_str()).await;
+    let preview = open_preview_at(&mut rpc, addr.port(), Some("[::1]")).await;
+    let response = send_http_request(
+        &app,
+        &handle,
+        Method::GET,
+        &preview.proxy_path,
+        &[],
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        read_json_response(response).await.get("host"),
+        Some(&json!(addr.to_string()))
+    );
+
+    drop(rpc);
+    upstream.abort();
+    handle.shutdown().await;
+}
+
+#[tokio::test]
 async fn proxy_sandboxes_http_strips_credentials_and_rewrites_redirects() {
     let (_data_dir, handle) = start_test_daemon().await;
     let app = build_router(Arc::clone(handle.state()));
@@ -738,6 +878,7 @@ async fn proxy_sandboxes_http_strips_credentials_and_rewrites_redirects() {
             "body": "preview request body",
             "sawCookie": false,
             "sawAuthorization": false,
+            "host": format!("127.0.0.1:{port}"),
         }),
     );
 
@@ -799,24 +940,35 @@ async fn proxy_sandboxes_http_strips_credentials_and_rewrites_redirects() {
     .await;
     assert_eq!(invalid.status(), StatusCode::UNAUTHORIZED);
 
-    let redirect = send_http_request(
-        &app,
-        &handle,
-        Method::GET,
-        &format!("{}redirect", preview.proxy_path),
-        &[(header::ORIGIN, "null")],
-        Body::empty(),
-    )
-    .await;
-    assert_eq!(redirect.status(), StatusCode::FOUND);
-    let expected_location = format!("{}landing?via=preview#target", preview.proxy_path);
-    assert_eq!(
-        redirect
-            .headers()
-            .get(header::LOCATION)
-            .and_then(|value| value.to_str().ok()),
-        Some(expected_location.as_str()),
-    );
+    for (path, destination) in [
+        ("redirect", Some("landing?via=preview#target")),
+        ("nested/relative", Some("nested/landing?via=preview#target")),
+        ("nested/root-relative", Some("landing?via=preview#target")),
+        ("external", None),
+        ("other-port", None),
+        ("other-family", None),
+    ] {
+        let redirect = send_http_request(
+            &app,
+            &handle,
+            Method::GET,
+            &format!("{}{path}", preview.proxy_path),
+            &[(header::ORIGIN, "null")],
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(redirect.status(), StatusCode::FOUND);
+        let expected_location =
+            destination.map(|destination| format!("{}{destination}", preview.proxy_path));
+        assert_eq!(
+            redirect
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|value| value.to_str().ok()),
+            expected_location.as_deref(),
+            "{path}"
+        );
+    }
 
     close_preview(&mut rpc, &preview.token).await;
     let closed = send_http_request(
@@ -836,7 +988,54 @@ async fn proxy_sandboxes_http_strips_credentials_and_rewrites_redirects() {
 }
 
 #[tokio::test]
-async fn revoking_client_closes_active_tunnel_and_proxy_sockets_and_invalidates_token() {
+async fn proxy_grant_stops_working_when_the_minting_session_expires() {
+    let (_data_dir, handle) = start_test_daemon().await;
+    let app = build_router(Arc::clone(handle.state()));
+    let (port, upstream) = start_proxy_upstream().await;
+    discover_ipv4_ports(&handle, &[port]);
+    let expires_at_ms = jiff::Timestamp::now().as_millisecond() + 2_000;
+    let client = insert_paired_client_with_expiry(
+        &handle,
+        "expiring-preview-client",
+        "preview:operate",
+        Some(expires_at_ms),
+    )
+    .await;
+    let mut rpc = connect_rpc(&handle, &client).await;
+    let preview = open_preview(&mut rpc, port).await;
+    let response = send_http_request(
+        &app,
+        &handle,
+        Method::GET,
+        &preview.proxy_path,
+        &[],
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let remaining_ms = expires_at_ms.saturating_sub(jiff::Timestamp::now().as_millisecond());
+    tokio::time::sleep(Duration::from_millis(
+        remaining_ms.max(0).unsigned_abs() + 20,
+    ))
+    .await;
+    let response = send_http_request(
+        &app,
+        &handle,
+        Method::GET,
+        &preview.proxy_path,
+        &[],
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+    drop(rpc);
+    upstream.abort();
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn revoking_client_closes_active_tunnel_and_proxy_streams_and_invalidates_tokens() {
     let (_data_dir, handle) = start_test_daemon().await;
     let app = build_router(Arc::clone(handle.state()));
     let (listener, tunnel_port) = bind_loopback().await;
@@ -866,6 +1065,25 @@ async fn revoking_client_closes_active_tunnel_and_proxy_sockets_and_invalidates_
     );
     assert_tunnel_echo(&mut tunnel).await;
     assert_proxy_echo(&mut proxy).await;
+    let response = send_http_request(
+        &app,
+        &handle,
+        Method::GET,
+        &format!("{}stream", proxy_preview.proxy_path),
+        &[],
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body().into_data_stream();
+    let first = ok_or_panic(
+        timeout(SOCKET_TIMEOUT, body.next()).await,
+        "wait for first body chunk",
+    );
+    assert_eq!(
+        ok_or_panic(some_or_panic(first, "first body chunk"), "read body chunk"),
+        b"preview body"[..]
+    );
 
     let bearer = format!("Bearer {}", handle.state().token.as_str());
     let response = send_http_request(
@@ -891,6 +1109,13 @@ async fn revoking_client_closes_active_tunnel_and_proxy_sockets_and_invalidates_
         assert_socket_closed(&mut tunnel),
         assert_socket_closed(&mut proxy)
     );
+    assert!(
+        ok_or_panic(
+            timeout(REVOCATION_TIMEOUT, body.next()).await,
+            "stop revoked response body"
+        )
+        .is_none()
+    );
     assert_upgrade_rejected(
         connect_websocket(
             &handle,
@@ -905,7 +1130,6 @@ async fn revoking_client_closes_active_tunnel_and_proxy_sockets_and_invalidates_
         connect_websocket(&handle, &proxy_ws_path, Some("null"), None).await,
         StatusCode::UNAUTHORIZED,
     );
-    // The credential-free proxy also makes token invalidation observable for the raw tunnel grant.
     let response = send_http_request(
         &app,
         &handle,

@@ -246,12 +246,14 @@ struct PairingRateEntry {
     window_failures: VecDeque<i64>,
     lockout_count: u32,
     locked_until_ms: Option<i64>,
+    pending: usize,
 }
 
 #[derive(Debug, Default)]
 struct PairingRateLimiter {
     per_key: HashMap<String, PairingRateEntry>,
     global_failures: VecDeque<i64>,
+    global_pending: usize,
 }
 
 impl PairingRateLimiter {
@@ -286,6 +288,9 @@ impl PairingRateLimiter {
             };
             return Err(Self::ceil_seconds(retry_ms));
         }
+        if self.global_failures.len() + self.global_pending >= PAIRING_MAX_GLOBAL_FAILURES {
+            return Err(1);
+        }
 
         if let Some(entry) = self.per_key.get_mut(key) {
             if let Some(locked_until) = entry.locked_until_ms {
@@ -303,6 +308,9 @@ impl PairingRateLimiter {
                     None => PAIRING_BASE_LOCKOUT_MS,
                 };
                 return Err(Self::ceil_seconds(retry_ms));
+            }
+            if entry.window_failures.len() + entry.pending >= PAIRING_MAX_FAILURES_PER_KEY {
+                return Err(1);
             }
         }
 
@@ -341,7 +349,13 @@ impl PairingRateLimiter {
     }
 
     fn record_success(&mut self, key: &str) {
-        self.per_key.remove(key);
+        if let Some(entry) = self.per_key.get_mut(key) {
+            // A success forgives completed failures. Other requests still own their slots.
+            *entry = PairingRateEntry {
+                pending: entry.pending,
+                ..PairingRateEntry::default()
+            };
+        }
     }
 
     fn sweep(&mut self, now_ms: i64) {
@@ -352,8 +366,48 @@ impl PairingRateLimiter {
             let still_locked = entry
                 .locked_until_ms
                 .is_some_and(|locked_until| locked_until > now_ms);
-            still_locked || !entry.window_failures.is_empty()
+            still_locked || !entry.window_failures.is_empty() || entry.pending > 0
         });
+    }
+}
+
+enum PairingAttemptOutcome {
+    Uncounted,
+    Failed(i64),
+    Succeeded,
+}
+
+/// Holds both rate-limit slots across the database lookup and releases them on every exit.
+pub(crate) struct PairingAttempt<'a> {
+    limiter: &'a Mutex<PairingRateLimiter>,
+    key: String,
+    outcome: PairingAttemptOutcome,
+}
+
+impl PairingAttempt<'_> {
+    /// Converts this reservation to a failure in both windows when it is released.
+    pub(crate) fn fail(&mut self, now_ms: i64) {
+        self.outcome = PairingAttemptOutcome::Failed(now_ms);
+    }
+
+    /// Forgives past failures for this IP when the reservation is released.
+    pub(crate) fn succeed(mut self) {
+        self.outcome = PairingAttemptOutcome::Succeeded;
+    }
+}
+
+impl Drop for PairingAttempt<'_> {
+    fn drop(&mut self) {
+        let mut limiter = self.limiter.lock();
+        limiter.global_pending = limiter.global_pending.saturating_sub(1);
+        if let Some(entry) = limiter.per_key.get_mut(&self.key) {
+            entry.pending = entry.pending.saturating_sub(1);
+        }
+        match self.outcome {
+            PairingAttemptOutcome::Uncounted => {}
+            PairingAttemptOutcome::Failed(now_ms) => limiter.record_failure(&self.key, now_ms),
+            PairingAttemptOutcome::Succeeded => limiter.record_success(&self.key),
+        }
     }
 }
 
@@ -482,20 +536,23 @@ impl AuthRuntime {
         })
     }
 
-    /// Checks whether `key` (peer IP or `"unknown"`) is allowed to attempt pairing.
-    /// Returns `Err(retry_after_seconds)` when locked out or over the global cap.
-    pub fn check_pairing_rate_limit(&self, key: &str, now_ms: i64) -> Result<(), u64> {
-        self.pairing_rate_limiter.lock().check(key, now_ms)
-    }
-
-    /// Records a failed pairing attempt for `key` (updating both per-IP and global counters).
-    pub fn record_pairing_failure(&self, key: &str, now_ms: i64) {
-        self.pairing_rate_limiter.lock().record_failure(key, now_ms);
-    }
-
-    /// Clears per-IP failure backoff after a successful pairing exchange.
-    pub fn record_pairing_success(&self, key: &str) {
-        self.pairing_rate_limiter.lock().record_success(key);
+    /// Reserves per-IP and global capacity, or returns how many seconds to wait before retrying.
+    pub(crate) fn reserve_pairing_attempt(
+        &self,
+        key: String,
+        now_ms: i64,
+    ) -> Result<PairingAttempt<'_>, u64> {
+        let mut limiter = self.pairing_rate_limiter.lock();
+        if let Err(retry_after) = limiter.check(&key, now_ms) {
+            return Err(retry_after);
+        }
+        limiter.global_pending += 1;
+        limiter.per_key.entry(key.clone()).or_default().pending += 1;
+        Ok(PairingAttempt {
+            limiter: &self.pairing_rate_limiter,
+            key,
+            outcome: PairingAttemptOutcome::Uncounted,
+        })
     }
 
     /// Registers a live WebSocket connection for `client_id`.
@@ -1148,35 +1205,45 @@ mod tests {
     fn pairing_rate_limiter_locks_out_after_ten_failures_and_caps_globally() {
         let runtime = AuthRuntime::new();
         let now_ms = 1_700_000_000_000i64;
-        for attempt in 0..10 {
-            assert!(
-                runtime
-                    .check_pairing_rate_limit("10.0.0.1", now_ms + attempt)
-                    .is_ok()
-            );
-            runtime.record_pairing_failure("10.0.0.1", now_ms + attempt);
+        for offset in 0..10 {
+            match runtime.reserve_pairing_attempt("10.0.0.1".to_string(), now_ms + offset) {
+                Ok(mut attempt) => attempt.fail(now_ms + offset),
+                Err(_) => panic!("pairing slot should be available"),
+            }
         }
         // 11th attempt from same IP is locked out for 60s.
-        assert_eq!(
-            runtime.check_pairing_rate_limit("10.0.0.1", now_ms + 10),
+        assert!(matches!(
+            runtime.reserve_pairing_attempt("10.0.0.1".to_string(), now_ms + 10),
             Err(60)
-        );
+        ));
         // Another IP is still allowed until global cap (30/min) is reached.
         assert!(
             runtime
-                .check_pairing_rate_limit("10.0.0.2", now_ms + 10)
+                .reserve_pairing_attempt("10.0.0.2".to_string(), now_ms + 10)
                 .is_ok()
         );
 
+        let mut reservations = Vec::new();
         for offset in 0..20 {
             let ip = format!("10.0.1.{offset}");
-            runtime.record_pairing_failure(&ip, now_ms + 20 + offset);
+            match runtime.reserve_pairing_attempt(ip, now_ms + 20 + offset) {
+                Ok(attempt) => reservations.push(attempt),
+                Err(_) => panic!("global pairing slot should be available"),
+            }
         }
-        // Global cap of 30 failures/min now blocks even a fresh IP.
+        // Pending attempts count toward the global cap too. Success frees its slot.
+        assert!(matches!(
+            runtime.reserve_pairing_attempt("10.0.2.1".to_string(), now_ms + 50),
+            Err(1)
+        ));
+        let Some(successful) = reservations.pop() else {
+            panic!("expected a pending reservation");
+        };
+        successful.succeed();
         assert!(
             runtime
-                .check_pairing_rate_limit("10.0.2.1", now_ms + 50)
-                .is_err()
+                .reserve_pairing_attempt("10.0.2.1".to_string(), now_ms + 51)
+                .is_ok()
         );
     }
 

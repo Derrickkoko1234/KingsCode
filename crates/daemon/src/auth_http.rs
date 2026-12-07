@@ -17,7 +17,7 @@ use uuid::Uuid;
 use crate::DaemonState;
 use crate::auth::{
     ACCESS_TOKEN_TTL_MS, ACCESS_TOKEN_TTL_SECS, AuthAccessChangeKind, AuthContext, AuthResolution,
-    PAIRING_TOKEN_TTL_MS, SESSION_COOKIE_NAME, WsTicketUse, auth_invalid_response,
+    PAIRING_TOKEN_TTL_MS, PairingAttempt, SESSION_COOKIE_NAME, WsTicketUse, auth_invalid_response,
     constant_time_eq, format_client_sessions_json, generate_pairing_code, generate_random_hex_256,
     iso_utc_from_ms, legacy_scopes_for, normalize_pairing_code, parse_stored_scopes,
     resolve_request_auth, serialize_stored_scopes, sha256_hex,
@@ -429,9 +429,10 @@ pub async fn oauth_token_handler(
 
     let peer_key = peer_ip_key(&extensions);
     let now_ms = crate::now_ms();
-    if let Err(retry_after_secs) = state.auth.check_pairing_rate_limit(&peer_key, now_ms) {
-        return rate_limited_response(retry_after_secs);
-    }
+    let mut attempt = match state.auth.reserve_pairing_attempt(peer_key, now_ms) {
+        Ok(attempt) => attempt,
+        Err(retry_after_secs) => return rate_limited_response(retry_after_secs),
+    };
 
     let normalized_code = normalize_pairing_code(raw_subject_token);
     let code_hash = sha256_hex(&normalized_code);
@@ -445,7 +446,7 @@ pub async fn oauth_token_handler(
     {
         Ok(Some(record)) if constant_time_eq(&record.token_hash, &code_hash) => record,
         Ok(_) => {
-            state.auth.record_pairing_failure(&peer_key, now_ms);
+            attempt.fail(crate::now_ms());
             return auth_invalid_response("invalid_credential");
         }
         Err(_) => return internal_error_response("bootstrap_validation_failed", None),
@@ -455,13 +456,13 @@ pub async fn oauth_token_handler(
         if headers.contains_key(header::ORIGIN) {
             return operation_forbidden_response("invalid_origin");
         }
-        return redeem_peer_token(&state, &body, candidate, &code_hash, &peer_key, now_ms).await;
+        return redeem_peer_token(&state, &body, candidate, &code_hash, attempt).await;
     }
     if body.peer_environment_id.is_some()
         || body.expected_environment_id.is_some()
         || body.peer_access.is_some()
     {
-        state.auth.record_pairing_failure(&peer_key, now_ms);
+        attempt.fail(crate::now_ms());
         return auth_invalid_response("invalid_credential");
     }
 
@@ -491,7 +492,7 @@ pub async fn oauth_token_handler(
     {
         Ok(Some(record)) => record,
         Ok(None) => {
-            state.auth.record_pairing_failure(&peer_key, now_ms);
+            attempt.fail(crate::now_ms());
             return auth_invalid_response("invalid_credential");
         }
         Err(_) => return internal_error_response("bootstrap_validation_failed", None),
@@ -545,7 +546,7 @@ pub async fn oauth_token_handler(
         Err(_) => return internal_error_response("access_token_issuance_failed", None),
     };
 
-    state.auth.record_pairing_success(&peer_key);
+    attempt.succeed();
     if consumed.use_count >= consumed.max_uses {
         state
             .auth
@@ -576,11 +577,10 @@ async fn redeem_peer_token(
     body: &TokenExchangeBody,
     candidate: AuthPairingTokenRecord,
     code_hash: &str,
-    peer_key: &str,
-    now_ms: i64,
+    mut attempt: PairingAttempt<'_>,
 ) -> Response {
-    let reject = || {
-        state.auth.record_pairing_failure(peer_key, now_ms);
+    let mut reject = || {
+        attempt.fail(crate::now_ms());
         auth_invalid_response("invalid_credential")
     };
     if matches!(body.scope, ExchangeScope::Present(_)) {
@@ -649,7 +649,7 @@ async fn redeem_peer_token(
         Ok(None) => return reject(),
         Err(_) => return internal_error_response("access_token_issuance_failed", None),
     };
-    state.auth.record_pairing_success(peer_key);
+    attempt.succeed();
     if consumed.use_count >= consumed.max_uses {
         state
             .auth
@@ -701,9 +701,10 @@ pub async fn browser_session_handler(
 
     let peer_key = peer_ip_key(&extensions);
     let now_ms = crate::now_ms();
-    if let Err(retry_after_secs) = state.auth.check_pairing_rate_limit(&peer_key, now_ms) {
-        return rate_limited_response(retry_after_secs);
-    }
+    let mut attempt = match state.auth.reserve_pairing_attempt(peer_key, now_ms) {
+        Ok(attempt) => attempt,
+        Err(retry_after_secs) => return rate_limited_response(retry_after_secs),
+    };
 
     let normalized_code = normalize_pairing_code(trimmed_credential);
     let code_hash = sha256_hex(&normalized_code);
@@ -714,7 +715,7 @@ pub async fn browser_session_handler(
     {
         Ok(Some(record)) => record,
         Ok(None) => {
-            state.auth.record_pairing_failure(&peer_key, now_ms);
+            attempt.fail(crate::now_ms());
             return auth_invalid_response("invalid_credential");
         }
         Err(_) => return internal_error_response("bootstrap_validation_failed", None),
@@ -761,7 +762,7 @@ pub async fn browser_session_handler(
         Err(_) => return internal_error_response("browser_session_issuance_failed", None),
     };
 
-    state.auth.record_pairing_success(&peer_key);
+    attempt.succeed();
     state.auth.mark_browser_session(&client_id);
     if consumed.use_count >= consumed.max_uses {
         state

@@ -459,6 +459,65 @@ async fn pairing_exchange_session_inspection_and_replay_or_expired_rejection() {
 }
 
 #[tokio::test]
+async fn concurrent_pairing_exchanges_share_the_tcp_peer_budget() {
+    let (_data_dir, handle) = start_test_daemon().await;
+    let state = handle.state();
+    let app = build_router(Arc::clone(state));
+    let host = state.expected_host.as_str();
+    let app = &app;
+    let attempts = (0..30).map(|index| async move {
+        // Distinct source ports still belong to the same TCP peer IP budget.
+        let mut peer = peer_addr(52);
+        peer.set_port(peer.port() + index);
+        if index % 2 == 0 {
+            send_oauth_form_exchange(
+                app,
+                host,
+                peer,
+                &[
+                    ("grant_type", GRANT_TYPE_EXCHANGE),
+                    ("subject_token", "ZZZZZZZZZZZZ"),
+                    ("subject_token_type", TOKEN_TYPE_BOOTSTRAP),
+                    ("requested_token_type", TOKEN_TYPE_ACCESS),
+                ],
+                &[],
+            )
+            .await
+            .0
+        } else {
+            send_json_request(
+                app,
+                host,
+                Method::POST,
+                "/api/auth/browser-session",
+                None,
+                None,
+                Some(peer),
+                Some(json!({"credential": "ZZZZZZZZZZZZ"})),
+            )
+            .await
+            .0
+        }
+    });
+    let statuses = futures_util::future::join_all(attempts).await;
+    assert_eq!(
+        statuses
+            .iter()
+            .filter(|&&status| status == StatusCode::UNAUTHORIZED)
+            .count(),
+        10
+    );
+    assert_eq!(
+        statuses
+            .iter()
+            .filter(|&&status| status == StatusCode::TOO_MANY_REQUESTS)
+            .count(),
+        20
+    );
+    handle.shutdown().await;
+}
+
+#[tokio::test]
 async fn pairing_brute_force_returns_429_on_eleventh_attempt_per_ip() {
     let (_data_dir, handle) = start_test_daemon().await;
     let state = handle.state().clone();

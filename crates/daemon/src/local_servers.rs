@@ -10,6 +10,7 @@
 //! discovered set changes.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::net::SocketAddr;
 #[cfg(any(target_os = "linux", test))]
 use std::net::{Ipv4Addr, Ipv6Addr};
 #[cfg(target_os = "macos")]
@@ -52,7 +53,12 @@ pub struct LocalServerMonitor {
     wake: Arc<Notify>,
     tx: broadcast::Sender<LocalServersListResult>,
     latest: Arc<Mutex<LocalServersListResult>>,
+    /// Recent listener confirmations, so a page load's many proxied requests share one check.
+    confirmed: Mutex<HashMap<SocketAddr, (u32, std::time::Instant)>>,
 }
+
+/// How long a listener confirmation is reused before the owning process is checked again.
+const LISTENER_CONFIRMATION_TTL: Duration = Duration::from_secs(2);
 
 impl Default for LocalServerMonitor {
     fn default() -> Self {
@@ -72,6 +78,7 @@ impl LocalServerMonitor {
             wake: Arc::new(Notify::new()),
             tx,
             latest: Arc::new(Mutex::new(initial)),
+            confirmed: Mutex::new(HashMap::new()),
         }
     }
 
@@ -101,6 +108,67 @@ impl LocalServerMonitor {
     pub async fn poll_once(&self, state: &DaemonState) -> LocalServersListResult {
         let (snapshot, _, _) = self.poll_once_with_status(state).await;
         snapshot
+    }
+
+    /// Confirms the discovered process still owns the pinned listener before a preview connects.
+    pub(crate) async fn confirm_listener(&self, addr: SocketAddr) -> bool {
+        let host = match addr.ip() {
+            std::net::IpAddr::V4(ip) if ip == std::net::Ipv4Addr::LOCALHOST => "127.0.0.1",
+            std::net::IpAddr::V6(ip) if ip == std::net::Ipv6Addr::LOCALHOST => "[::1]",
+            _ => return false,
+        };
+        let pid = self
+            .latest
+            .lock()
+            .servers
+            .iter()
+            .find(|server| server.port == addr.port() && server.host == host)
+            .and_then(|server| server.pid);
+        let Some(pid) = pid else {
+            return false;
+        };
+        let now = std::time::Instant::now();
+        if self
+            .confirmed
+            .lock()
+            .get(&addr)
+            .is_some_and(|&(confirmed_pid, at)| {
+                confirmed_pid == pid && now.duration_since(at) < LISTENER_CONFIRMATION_TTL
+            })
+        {
+            return true;
+        }
+        let owned = Self::listener_owned_by(addr, host, pid).await;
+        let mut confirmed = self.confirmed.lock();
+        confirmed.retain(|_, (_, at)| now.duration_since(*at) < LISTENER_CONFIRMATION_TTL);
+        if owned {
+            confirmed.insert(addr, (pid, now));
+        } else {
+            confirmed.remove(&addr);
+        }
+        owned
+    }
+
+    async fn listener_owned_by(addr: SocketAddr, host: &str, pid: u32) -> bool {
+        // Use the cached attribution to inspect only this PID. The cache alone can outlive
+        // the listener, especially when the discovery poller has no subscribers.
+        #[cfg(target_os = "macos")]
+        let listeners = read_lsof_tcp_listeners(&[pid]).await;
+        #[cfg(target_os = "linux")]
+        let listeners =
+            match tokio::task::spawn_blocking(move || read_proc_tcp_listeners_for_pids(&[pid]))
+                .await
+            {
+                Ok(listeners) => listeners,
+                Err(_) => return false,
+            };
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let listeners: Vec<RawTcpListener> = Vec::new();
+        listeners.iter().any(|listener| {
+            listener.pid == pid
+                && listener.port == addr.port()
+                && normalize_local_host(&listener.address) == Some(host)
+        })
     }
 
     async fn poll_once_with_status(
@@ -847,6 +915,30 @@ fn format_pid_list(pids: &[u32]) -> String {
     out
 }
 
+#[cfg(target_os = "macos")]
+async fn read_lsof_tcp_listeners(pids: &[u32]) -> Vec<RawTcpListener> {
+    let pid_arg = format_pid_list(pids);
+    // `-a` ANDs `-p` with `-iTCP` to list just the selected processes' TCP listeners.
+    match run_command_with_timeout(
+        "lsof",
+        &[
+            "-a",
+            "-nP",
+            "-p",
+            &pid_arg,
+            "-iTCP",
+            "-sTCP:LISTEN",
+            "-F",
+            "pcftn",
+        ],
+    )
+    .await
+    {
+        Some(stdout) => parse_lsof_tcp_listeners(&stdout),
+        None => Vec::new(),
+    }
+}
+
 /// Builds a PID -> `(ppid, pgid)` lookup table by reading `/proc/<pid>/stat` for every
 /// numeric `/proc` entry, silently skipping vanished or unreadable processes.
 #[cfg(target_os = "linux")]
@@ -999,25 +1091,7 @@ async fn scan_attributed_local_servers(
 
         let mut listeners = Vec::new();
         for batch in candidate_pids.chunks(LSOF_PID_BATCH_SIZE) {
-            let pid_arg = format_pid_list(batch);
-            // `-a` ANDs `-p` with `-iTCP` so `lsof` only lists listening TCP sockets of our PIDs.
-            if let Some(lsof_stdout) = run_command_with_timeout(
-                "lsof",
-                &[
-                    "-a",
-                    "-nP",
-                    "-p",
-                    &pid_arg,
-                    "-iTCP",
-                    "-sTCP:LISTEN",
-                    "-F",
-                    "pcftn",
-                ],
-            )
-            .await
-            {
-                listeners.extend(parse_lsof_tcp_listeners(&lsof_stdout));
-            }
+            listeners.extend(read_lsof_tcp_listeners(batch).await);
         }
 
         let mut excluded_ports = HashSet::new();
@@ -1320,6 +1394,40 @@ nnot-a-port
         assert_eq!(monitor.subscriber_count(), 1);
         drop(sub_two);
         assert_eq!(monitor.subscriber_count(), 0);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn preview_listener_confirmation_rejects_stale_discovery() {
+        let listener = match std::net::TcpListener::bind("127.0.0.1:0") {
+            Ok(listener) => listener,
+            Err(error) => panic!("bind preview listener: {error}"),
+        };
+        let addr = match listener.local_addr() {
+            Ok(addr) => addr,
+            Err(error) => panic!("read preview listener address: {error}"),
+        };
+        let monitor = super::LocalServerMonitor::new();
+        monitor
+            .latest
+            .lock()
+            .servers
+            .push(kingscode_protocol::DiscoveredLocalServerInfo {
+                host: addr.ip().to_string(),
+                port: addr.port(),
+                url: format!("http://{addr}"),
+                process_name: None,
+                pid: Some(std::process::id()),
+                terminal: None,
+                agent: None,
+            });
+        assert!(monitor.confirm_listener(addr).await);
+        drop(listener);
+        // A fresh confirmation is reused, so one page load doesn't rescan per request.
+        assert!(monitor.confirm_listener(addr).await);
+        // Once the confirmation ages out, the closed listener is rejected.
+        monitor.confirmed.lock().clear();
+        assert!(!monitor.confirm_listener(addr).await);
     }
 
     #[test]

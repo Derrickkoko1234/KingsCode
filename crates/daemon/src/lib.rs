@@ -30,6 +30,7 @@ pub mod middleware;
 pub mod native_child_work;
 pub mod notifications;
 pub mod pr_rpc;
+mod preview;
 pub mod project_folders;
 pub mod pty_rpc;
 pub mod scheduler;
@@ -56,7 +57,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
 use axum::middleware as axum_middleware;
-use axum::routing::{get, post};
+use axum::routing::{any, get, post};
 use kingscode_agents::{
     AgentManager, CheckpointFuture, PostCheckpointOutcome, PreCheckpointOutcome, TurnCheckpointHook,
 };
@@ -215,6 +216,15 @@ impl DaemonState {
 }
 
 impl DaemonState {
+    /// Supplies a discovery snapshot for integration tests. No daemon route exposes this.
+    #[doc(hidden)]
+    pub fn set_preview_servers_for_tests(
+        &self,
+        servers: Vec<kingscode_protocol::DiscoveredLocalServerInfo>,
+    ) {
+        self.auth.previews.set_discovered_for_tests(servers);
+    }
+
     pub fn bootstrap(&self) -> DaemonBootstrap {
         DaemonBootstrap {
             ws_url: format!("ws://127.0.0.1:{}/ws", self.port),
@@ -352,6 +362,15 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
     #[allow(unused_mut)]
     let mut app = Router::new()
         .route("/ws", get(ws::ws_upgrade_handler))
+        .route(
+            "/api/preview-tunnel/{token}",
+            get(preview::tunnel_handler).layer(axum_middleware::from_fn_with_state(
+                Arc::clone(&state),
+                auth::require_auth,
+            )),
+        )
+        .route(preview::PROXY_ROOT_PATTERN, any(preview::proxy_handler))
+        .route(preview::PROXY_PATH_PATTERN, any(preview::proxy_handler))
         .route("/oauth/token", post(auth_http::oauth_token_handler))
         .route(
             "/.well-known/t3/environment",
@@ -676,6 +695,7 @@ impl DaemonHandle {
         if self.state.shutting_down.swap(true, Ordering::SeqCst) {
             return;
         }
+        self.state.auth.previews.clear();
 
         background::record_threads_to_continue(&self.state.store).await;
         self.state.pty_manager.shutdown_all().await;

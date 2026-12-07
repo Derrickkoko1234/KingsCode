@@ -364,6 +364,7 @@ type LiveConnections = HashMap<String, Vec<(u64, oneshot::Sender<()>)>>;
 /// brute-force pairing rate limiting, live client socket registry, and access
 /// change broadcast stream.
 pub struct AuthRuntime {
+    pub(crate) previews: crate::preview::PreviewRegistry,
     ws_tickets: Mutex<HashMap<String, WsTicket>>,
     pairing_rate_limiter: Mutex<PairingRateLimiter>,
     next_connection_id: AtomicU64,
@@ -385,6 +386,7 @@ impl AuthRuntime {
     pub fn new() -> Self {
         let (access_tx, _) = broadcast::channel(ACCESS_BROADCAST_CAPACITY);
         Self {
+            previews: crate::preview::PreviewRegistry::default(),
             ws_tickets: Mutex::new(HashMap::new()),
             pairing_rate_limiter: Mutex::new(PairingRateLimiter::default()),
             next_connection_id: AtomicU64::new(0),
@@ -540,9 +542,10 @@ impl AuthRuntime {
             .is_some_and(|list| !list.is_empty())
     }
 
-    /// Immediately signals every live WebSocket for `client_id` to terminate, returning the
-    /// number of connections signaled.
+    /// Revokes all preview capabilities and signals every registered WebSocket for `client_id`.
+    /// Returns the number of registered connections signaled.
     pub fn kick_client(&self, client_id: &str) -> usize {
+        self.previews.revoke_client(client_id);
         let removed = self.live_connections.lock().remove(client_id);
         match removed {
             Some(list) => {
@@ -627,8 +630,9 @@ impl AuthRuntime {
         revision
     }
 
-    /// Drops expired WebSocket tickets and idle rate-limiter buckets.
+    /// Drops expired WebSocket tickets, preview capabilities, and idle rate-limiter buckets.
     pub fn sweep(&self, now_ms: i64) {
+        self.previews.sweep();
         {
             let mut tickets = self.ws_tickets.lock();
             tickets.retain(|_, ticket| ticket.expires_at_ms > now_ms);

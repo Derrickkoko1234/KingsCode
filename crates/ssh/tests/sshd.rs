@@ -22,7 +22,7 @@ mod openssh {
 
     use kingscode_ssh::{
         EnsureOptions, EnsureOutcome, PasswordPromptRequest, PasswordPrompter, RemoteServerKind,
-        SshBootstrap, SshManager, SshManagerConfig, SshTarget, target_key,
+        SshBootstrap, SshError, SshManager, SshManagerConfig, SshTarget, target_key,
     };
     use nix::sys::signal::kill;
     use nix::unistd::{Pid, geteuid};
@@ -434,6 +434,24 @@ mod openssh {
         );
     }
 
+    async fn assert_preview_echo(port: u16) {
+        require_ok(
+            timeout(Duration::from_secs(5), async {
+                let mut stream = require_ok(
+                    TcpStream::connect((HOST, port)).await,
+                    "connect through the SSH preview forward",
+                );
+                let payload = b"\0\xffpreview";
+                require_ok(stream.write_all(payload).await, "send preview bytes");
+                let mut echoed = [0; 9];
+                require_ok(stream.read_exact(&mut echoed).await, "read preview echo");
+                assert_eq!(&echoed, payload);
+            })
+            .await,
+            "round-trip bytes through the SSH preview forward",
+        );
+    }
+
     fn assert_daemon_running(starts: &Path) -> Pid {
         let launches = require_ok(fs::read_to_string(starts), "read daemon start markers");
         assert_eq!(
@@ -505,6 +523,17 @@ mod openssh {
         );
         let remote_port = require_ok(listener.local_addr(), "read stub daemon address").port();
         let daemon_http = tokio::spawn(serve_descriptor(listener, starts.clone()));
+        let echo = require_ok(
+            TcpListener::bind((HOST, 0)).await,
+            "bind preview echo listener",
+        );
+        let preview_port = require_ok(echo.local_addr(), "read preview echo address").port();
+        let preview_echo = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = echo.accept().await {
+                let (mut reader, mut writer) = socket.split();
+                let _ = tokio::io::copy(&mut reader, &mut writer).await;
+            }
+        });
         let manager = SshManager::new(
             SshManagerConfig {
                 ssh_program: fixture.ssh_program.clone(),
@@ -539,6 +568,12 @@ mod openssh {
 
         assert!(!cli.exists());
         assert!(!starts.exists());
+        assert!(matches!(
+            manager
+                .open_preview_forward(&fixture.target, preview_port)
+                .await,
+            Err(SshError::PreviewMasterUnavailable)
+        ));
         let first = ensure_ready(&manager, &fixture.target, true).await;
         assert_eq!(first.target, fixture.target);
         assert_eq!(first.remote_port, remote_port);
@@ -572,6 +607,42 @@ mod openssh {
             before_reuse
         );
 
+        assert!(matches!(
+            manager.open_preview_forward(&fixture.target, 0).await,
+            Err(SshError::InvalidPreviewPort)
+        ));
+        let local_preview = require_ok(
+            manager
+                .open_preview_forward(&fixture.target, preview_port)
+                .await,
+            "open SSH preview forward",
+        );
+        assert_preview_echo(local_preview).await;
+        assert_eq!(
+            require_ok(
+                manager
+                    .open_preview_forward(&fixture.target, preview_port)
+                    .await,
+                "reuse SSH preview forward",
+            ),
+            local_preview
+        );
+        for _ in 0..2 {
+            require_ok(
+                manager
+                    .close_preview_forward(&fixture.target, local_preview)
+                    .await,
+                "close SSH preview forward",
+            );
+        }
+        wait_for_forward_to_close(SocketAddr::from(([127, 0, 0, 1], local_preview))).await;
+        let old_preview = require_ok(
+            manager
+                .open_preview_forward(&fixture.target, preview_port)
+                .await,
+            "reopen SSH preview forward",
+        );
+
         let socket = match fixture.control_socket() {
             Some(socket) => socket,
             None => panic!(
@@ -584,6 +655,7 @@ mod openssh {
             "force OpenSSH control master to exit",
         );
         wait_for_forward_to_close(first_address).await;
+        wait_for_forward_to_close(SocketAddr::from(([127, 0, 0, 1], old_preview))).await;
         let reconnected = ensure_ready(&manager, &fixture.target, true).await;
         assert_eq!(reconnected.remote_port, remote_port);
         assert_eq!(reconnected.remote_server_kind, RemoteServerKind::External);
@@ -591,14 +663,23 @@ mod openssh {
         assert_eq!(reconnected.pairing_token.as_deref(), Some(PAIR_CODE));
         let new_address = assert_descriptor_through_forward(&reconnected).await;
         assert_eq!(assert_daemon_running(&starts), original_pid);
+        let new_preview = require_ok(
+            manager
+                .open_preview_forward(&fixture.target, preview_port)
+                .await,
+            "open SSH preview forward after reconnecting",
+        );
+        assert_preview_echo(new_preview).await;
 
         require_ok(
             manager.disconnect(&fixture.target).await,
             "disconnect SSH environment",
         );
         wait_for_forward_to_close(new_address).await;
+        wait_for_forward_to_close(SocketAddr::from(([127, 0, 0, 1], new_preview))).await;
         assert_eq!(assert_daemon_running(&starts), original_pid);
         manager.shutdown().await;
         daemon_http.abort();
+        preview_echo.abort();
     }
 }

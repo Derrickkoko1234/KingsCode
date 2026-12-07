@@ -28,7 +28,6 @@ use crate::{
 struct Forward {
     local_port: u16,
     remote_port: u16,
-    kind: RemoteServerKind,
 }
 
 impl Forward {
@@ -40,10 +39,17 @@ impl Forward {
     }
 }
 
+#[derive(Clone, Copy)]
+struct PreviewForward {
+    forward: Forward,
+    confirmed: bool,
+}
+
 struct Connection {
     target: SshTarget,
     socket: PathBuf,
-    forward: Option<Forward>,
+    daemon_forward: Option<(Forward, RemoteServerKind)>,
+    preview_forwards: HashMap<u16, PreviewForward>,
 }
 
 type Connections = HashMap<String, Arc<Mutex<Connection>>>;
@@ -103,7 +109,8 @@ impl SshManager {
                 Arc::new(Mutex::new(Connection {
                     target: target.clone(),
                     socket,
-                    forward: None,
+                    daemon_forward: None,
+                    preview_forwards: HashMap::new(),
                 }))
             })
             .clone();
@@ -113,9 +120,9 @@ impl SshManager {
         }
 
         let mut master_alive = self.control(&connection, "check", None).await.is_ok();
-        if master_alive && let Some(forward) = connection.forward {
+        if master_alive && let Some((forward, kind)) = connection.daemon_forward {
             if self.forward_healthy(forward).await {
-                return self.ready(&connection, forward, options).await;
+                return self.ready(&connection, forward, kind, options).await;
             }
             // An idle master can answer -O check before TCP notices a lost connection.
             // Replace it once a previously established forward stops answering.
@@ -125,10 +132,13 @@ impl SshManager {
             master_alive = false;
         }
         if !master_alive {
-            connection.forward = None;
             if let Err(error) = prune_stale_socket(&connection.socket).await {
                 return Err(error);
             }
+            // Preview listeners belong to the old master. Callers can open new
+            // forwards after reconnecting and receive their new local ports.
+            connection.daemon_forward = None;
+            connection.preview_forwards.clear();
             match self.start_master(&connection).await {
                 Ok(true) => {}
                 Ok(false) => {
@@ -147,7 +157,10 @@ impl SshManager {
                 Ok(server) => server,
                 Err(error) => return Err(error),
             };
-        let forward = match self.open_forward(&mut connection, remote_port, kind).await {
+        let forward = match self
+            .open_forward(&mut connection, remote_port, Some(kind))
+            .await
+        {
             Ok(forward) => forward,
             Err(error) => return Err(error),
         };
@@ -156,10 +169,87 @@ impl SshManager {
                 "The SSH tunnel could not reach the KingsCode environment endpoint.".into(),
             ));
         }
-        self.ready(&connection, forward, options).await
+        self.ready(&connection, forward, kind, options).await
     }
 
-    /// Cancels the forward and closes the control master for this target.
+    /// Opens or reuses a preview forward on the target's existing control master.
+    /// Preview forwards disappear when the master is replaced.
+    pub async fn open_preview_forward(
+        &self,
+        target: &SshTarget,
+        remote_port: u16,
+    ) -> Result<u16, SshError> {
+        if remote_port == 0 {
+            return Err(SshError::InvalidPreviewPort);
+        }
+        let _lifecycle = self.lifecycle.read().await;
+        let connection = self
+            .connections
+            .lock()
+            .await
+            .get(&target_key(target))
+            .cloned();
+        let Some(connection) = connection else {
+            return Err(SshError::PreviewMasterUnavailable);
+        };
+        let mut connection = connection.lock().await;
+        if self.control(&connection, "check", None).await.is_err() {
+            return Err(SshError::PreviewMasterUnavailable);
+        }
+        if let Some(preview) = connection.preview_forwards.get(&remote_port).copied() {
+            if preview.confirmed {
+                return Ok(preview.forward.local_port);
+            }
+            // A dropped request may have reached the master without receiving a reply.
+            let _ = self
+                .control(&connection, "cancel", Some(preview.forward))
+                .await;
+            connection.preview_forwards.remove(&remote_port);
+        }
+        self.open_forward(&mut connection, remote_port, None)
+            .await
+            .map(|forward| forward.local_port)
+    }
+
+    /// Cancels the target's preview forward at this local port, if present.
+    pub async fn close_preview_forward(
+        &self,
+        target: &SshTarget,
+        local_port: u16,
+    ) -> Result<(), SshError> {
+        let _lifecycle = self.lifecycle.read().await;
+        let connection = self
+            .connections
+            .lock()
+            .await
+            .get(&target_key(target))
+            .cloned();
+        let Some(connection) = connection else {
+            return Ok(());
+        };
+        let mut connection = connection.lock().await;
+        let Some(preview) = connection
+            .preview_forwards
+            .values_mut()
+            .find(|preview| preview.forward.local_port == local_port)
+        else {
+            return Ok(());
+        };
+        preview.confirmed = false;
+        let forward = preview.forward;
+        if let Err(error) = self.control(&connection, "cancel", Some(forward)).await
+            && !matches!(
+                timeout(COMMAND_TIMEOUT, UnixStream::connect(&connection.socket)).await,
+                Ok(Err(socket_error)) if missing_socket(&socket_error)
+            )
+        {
+            return Err(error);
+        }
+        connection.preview_forwards.remove(&forward.remote_port);
+        Ok(())
+    }
+
+    /// Cancels all forwards and closes the control master for this target.
     pub async fn disconnect(&self, target: &SshTarget) -> Result<(), SshError> {
         let _lifecycle = self.lifecycle.read().await;
         let key = target_key(target);
@@ -358,7 +448,7 @@ impl SshManager {
         &self,
         connection: &mut Connection,
         remote_port: u16,
-        kind: RemoteServerKind,
+        daemon_kind: Option<RemoteServerKind>,
     ) -> Result<Forward, SshError> {
         const ACTION: &str = "select a local loopback port";
         // The bind and OpenSSH forward cannot reserve the same descriptor. Retry if
@@ -376,16 +466,38 @@ impl SshManager {
             let forward = Forward {
                 local_port,
                 remote_port,
-                kind,
             };
             drop(listener);
-            connection.forward = Some(forward);
+            // Track the attempt before sending it so teardown can cancel it even
+            // if the caller drops the future while the master processes it.
+            if let Some(kind) = daemon_kind {
+                connection.daemon_forward = Some((forward, kind));
+            } else {
+                connection.preview_forwards.insert(
+                    remote_port,
+                    PreviewForward {
+                        forward,
+                        confirmed: false,
+                    },
+                );
+            }
             match self.control(connection, "forward", Some(forward)).await {
-                Ok(()) => return Ok(forward),
+                Ok(()) => {
+                    if let Some(preview) = connection.preview_forwards.get_mut(&remote_port)
+                        && daemon_kind.is_none()
+                    {
+                        preview.confirmed = true;
+                    }
+                    return Ok(forward);
+                }
                 Err(error) => {
                     last_error = error;
                     let _ = self.control(connection, "cancel", Some(forward)).await;
-                    connection.forward = None;
+                    if daemon_kind.is_some() {
+                        connection.daemon_forward = None;
+                    } else {
+                        connection.preview_forwards.remove(&remote_port);
+                    }
                 }
             }
         }
@@ -431,6 +543,7 @@ impl SshManager {
         &self,
         connection: &Connection,
         forward: Forward,
+        kind: RemoteServerKind,
         options: EnsureOptions,
     ) -> Result<EnsureOutcome, SshError> {
         let pairing_token = if options.issue_pairing_token {
@@ -454,12 +567,29 @@ impl SshManager {
             ws_base_url: format!("ws://127.0.0.1:{}/ws", forward.local_port),
             pairing_token,
             remote_port: forward.remote_port,
-            remote_server_kind: forward.kind,
+            remote_server_kind: kind,
         }))
     }
 
     async fn close(&self, connection: &mut Connection) -> Result<(), SshError> {
-        if let Some(forward) = connection.forward {
+        let previews: Vec<_> = connection
+            .preview_forwards
+            .values_mut()
+            .map(|preview| {
+                preview.confirmed = false;
+                preview.forward
+            })
+            .collect();
+        for forward in previews {
+            if self
+                .control(connection, "cancel", Some(forward))
+                .await
+                .is_ok()
+            {
+                connection.preview_forwards.remove(&forward.remote_port);
+            }
+        }
+        if let Some((forward, _)) = connection.daemon_forward {
             let _ = self.control(connection, "cancel", Some(forward)).await;
         }
         let result = self.control(connection, "exit", None).await;
@@ -477,7 +607,8 @@ impl SshManager {
         })
         .await;
         if matches!(closed, Ok(true)) {
-            connection.forward = None;
+            connection.daemon_forward = None;
+            connection.preview_forwards.clear();
             return Ok(());
         }
         match result {

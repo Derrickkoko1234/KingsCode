@@ -346,7 +346,8 @@ pub struct ExposureState {
     policy: RwLock<ExposurePolicy>,
     base_allowed_origins: HashSet<String>,
     lan_listener: Mutex<Option<LanListenerHandle>>,
-    transition_lock: tokio::sync::Mutex<()>,
+    /// Serializes LAN reconfiguration with preview connections.
+    pub(crate) transition_lock: tokio::sync::Mutex<()>,
 }
 
 impl ExposureState {
@@ -421,6 +422,17 @@ impl ExposureState {
         self.policy
             .read()
             .is_allowed_origin(origin, &self.base_allowed_origins)
+    }
+
+    /// Checks both the advertised port and the bound listener during exposure changes.
+    pub(crate) fn uses_lan_port(&self, port: u16) -> bool {
+        let policy = self.policy.read();
+        (policy.mode == ExposureMode::Lan && policy.lan_port == port)
+            || self
+                .lan_listener
+                .lock()
+                .as_ref()
+                .is_some_and(|listener| listener.bound_port == port)
     }
 
     /// Replaces the in-memory exposure policy directly for integration tests without spawning

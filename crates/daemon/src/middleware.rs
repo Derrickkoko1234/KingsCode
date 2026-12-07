@@ -1,11 +1,11 @@
 //! Tower/Axum security middleware enforcing exact loopback `Host`, strict
-//! `Origin` allowlists (never allowing `null`), allowlisted-origin CORS
+//! `Origin` allowlists, allowlisted-origin CORS
 //! headers/preflights, and Bearer token authentication.
 
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use axum::extract::{Request, State};
+use axum::extract::{MatchedPath, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -116,6 +116,45 @@ pub async fn host_and_origin_guard(
             "rejected request with invalid Host header"
         );
         return (StatusCode::FORBIDDEN, "Invalid Host header").into_response();
+    }
+
+    // Axum has already selected the handler. A raw path prefix could also match a fallback or
+    // a path whose interpretation changes after normalization.
+    if request
+        .extensions()
+        .get::<MatchedPath>()
+        .is_some_and(|path| {
+            matches!(
+                path.as_str(),
+                crate::preview::PROXY_ROOT_PATTERN | crate::preview::PROXY_PATH_PATTERN
+            )
+        })
+    {
+        let mut origins = headers.get_all(header::ORIGIN).iter();
+        let Some(origin) = origins.next() else {
+            return next.run(request).await;
+        };
+        let host = headers
+            .get(header::HOST)
+            .and_then(|value| value.to_str().ok());
+        let allowed = origins.next().is_none()
+            && origin.to_str().is_ok_and(|value| {
+                value == "null"
+                    || state.exposure.is_allowed_origin(value)
+                    || value.split_once("://").is_some_and(|(scheme, authority)| {
+                        matches!(scheme, "http" | "https")
+                            && host.is_some_and(|host| authority.eq_ignore_ascii_case(host))
+                    })
+            });
+        if !allowed {
+            return (StatusCode::FORBIDDEN, "Disallowed Origin header").into_response();
+        }
+        let origin = origin.clone();
+        let mut response = next.run(request).await;
+        if response.status() != StatusCode::SWITCHING_PROTOCOLS {
+            attach_cors_headers(response.headers_mut(), origin);
+        }
+        return response;
     }
 
     #[cfg(feature = "test-bootstrap")]

@@ -21,9 +21,11 @@ kingscode-daemon = { path = "../../../crates/daemon" }
 kingscode-env = { path = "../../../crates/env" }
 kingscode-core = { path = "../../../crates/core" }
 kingscode-ssh = { path = "../../../crates/ssh" }
+futures-util.workspace = true
 getrandom.workspace = true
 jiff.workspace = true
 tokio.workspace = true
+tokio-tungstenite = { version = "0.29.0", features = ["rustls-tls-native-roots"] }
 parking_lot.workspace = true
 sysinfo.workspace = true
 tracing.workspace = true

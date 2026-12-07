@@ -2529,6 +2529,24 @@ async fn dispatch_rpc_inner(
             }
             serialize_result(snapshot)
         }
+        "preview.open_tunnel" => {
+            let parsed: kingscode_protocol::PreviewOpenTunnelParams = match parse_params(params) {
+                Ok(parsed) => parsed,
+                Err(error) => return Err(error),
+            };
+            match crate::preview::open(state, auth, parsed.port).await {
+                Ok(result) => serialize_result(result),
+                Err(error) => Err(error),
+            }
+        }
+        "preview.close_tunnel" => {
+            let parsed: kingscode_protocol::PreviewCloseTunnelParams = match parse_params(params) {
+                Ok(parsed) => parsed,
+                Err(error) => return Err(error),
+            };
+            state.auth.previews.close(auth, &parsed.token);
+            serialize_result(kingscode_protocol::PreviewCloseTunnelResult {})
+        }
         "local_servers.unsubscribe" => {
             subs.remove_local_servers_task(req_seq);
             Ok(serde_json::json!({ "unsubscribed": true }))

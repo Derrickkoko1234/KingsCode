@@ -16,6 +16,7 @@ use tauri::{Emitter, EventTarget, Manager};
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 
+use crate::LocalPreviewPort;
 use crate::preview::MAIN_WEBVIEW_LABEL;
 
 const SSH_PROGRAM: &str = "ssh";
@@ -260,6 +261,35 @@ pub async fn disconnect_ssh_environment(
     state
         .manager
         .disconnect(&target)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// Opens or reuses a loopback forward to a preview on an already connected SSH target.
+#[tauri::command]
+pub(crate) async fn open_ssh_preview_forward(
+    state: tauri::State<'_, SshState>,
+    target: SshTarget,
+    remote_port: u16,
+) -> Result<LocalPreviewPort, String> {
+    state
+        .manager
+        .open_preview_forward(&target, remote_port)
+        .await
+        .map(|local_port| LocalPreviewPort { local_port })
+        .map_err(|error| error.to_string())
+}
+
+/// Closes a loopback preview forward for the SSH target, if present.
+#[tauri::command]
+pub(crate) async fn close_ssh_preview_forward(
+    state: tauri::State<'_, SshState>,
+    target: SshTarget,
+    local_port: u16,
+) -> Result<(), String> {
+    state
+        .manager
+        .close_preview_forward(&target, local_port)
         .await
         .map_err(|error| error.to_string())
 }

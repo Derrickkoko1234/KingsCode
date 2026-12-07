@@ -2944,6 +2944,40 @@ pub struct LocalServersListResult {
     pub scanned_at_ms: i64,
 }
 
+/// Parameters for opening a preview tunnel to a local server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewOpenTunnelParams {
+    /// Local TCP port to forward through the tunnel.
+    pub port: u16,
+}
+
+/// Connection details returned when a preview tunnel is opened.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewOpenTunnelResult {
+    /// Token identifying the newly opened tunnel.
+    pub token: String,
+    /// Local TCP port forwarded by the tunnel.
+    pub port: u16,
+    /// Path used to connect to the tunnel.
+    pub tunnel_path: String,
+    /// Path used to access the preview through the proxy.
+    pub proxy_path: String,
+}
+
+/// Parameters for closing an existing preview tunnel.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewCloseTunnelParams {
+    /// Token returned when the tunnel was opened.
+    pub token: String,
+}
+
+/// Empty response returned when a preview tunnel is closed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct PreviewCloseTunnelResult {}
+
 /// User consent preference for anonymous product telemetry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]

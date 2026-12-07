@@ -2585,6 +2585,8 @@ dependencies = [
  "fs4",
  "futures-util",
  "getrandom 0.3.4",
+ "hyper",
+ "hyper-util",
  "jiff 0.2.46",
  "kingscode-agents",
  "kingscode-core",
@@ -2620,6 +2622,7 @@ name = "kingscode-desktop"
 version = "0.1.0"
 dependencies = [
  "block2",
+ "futures-util",
  "getrandom 0.3.4",
  "jiff 0.2.46",
  "kingscode-core",
@@ -2647,6 +2650,7 @@ dependencies = [
  "tauri-plugin-window-state",
  "tempfile",
  "tokio",
+ "tokio-tungstenite 0.29.0",
  "tracing",
  "tracing-subscriber",
  "url",
@@ -5786,7 +5790,11 @@ checksum = "8f72a05e828585856dacd553fba484c242c46e391fb0e58917c942ee9202915c"
 dependencies = [
  "futures-util",
  "log",
+ "rustls",
+ "rustls-native-certs",
+ "rustls-pki-types",
  "tokio",
+ "tokio-rustls",
  "tungstenite 0.29.0",
 ]
 
@@ -6089,6 +6097,8 @@ dependencies = [
  "httparse",
  "log",
  "rand 0.9.5",
+ "rustls",
+ "rustls-pki-types",
  "sha1 0.10.7",
  "thiserror 2.0.21",
 ]

@@ -158,6 +158,7 @@ pub fn required_scope_for_method(method: &str) -> AuthScope {
         "approval_rules.list" => AuthScope::OrchestrationRead,
         "blob.read" => AuthScope::OrchestrationRead,
         "local_servers.subscribe" => AuthScope::OrchestrationRead,
+        "preview.open_tunnel" | "preview.close_tunnel" => AuthScope::PreviewOperate,
         "local_servers.unsubscribe" => AuthScope::OrchestrationRead,
         "agent.list_skills" => AuthScope::OrchestrationRead,
         "agent.probe" => AuthScope::OrchestrationRead,

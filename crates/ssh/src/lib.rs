@@ -146,6 +146,12 @@ pub enum SshError {
     Unsupported(&'static str),
     #[error("Invalid SSH destination. Use a bare host alias and a valid SSH username.")]
     InvalidAlias,
+    /// The requested preview port is zero.
+    #[error("The SSH preview port must be between 1 and 65535.")]
+    InvalidPreviewPort,
+    /// The target has no live control master.
+    #[error("Connect to the SSH environment before opening a preview forward.")]
+    PreviewMasterUnavailable,
     #[error("Cannot {action}: {source}")]
     Io {
         action: &'static str,
@@ -201,6 +207,24 @@ impl SshManager {
 
     /// Reports that SSH tunnels are unsupported on this platform.
     pub async fn disconnect(&self, _target: &SshTarget) -> Result<(), SshError> {
+        Err(SshError::Unsupported(UNSUPPORTED))
+    }
+
+    /// Reports that SSH preview forwards are unsupported on this platform.
+    pub async fn open_preview_forward(
+        &self,
+        _target: &SshTarget,
+        _remote_port: u16,
+    ) -> Result<u16, SshError> {
+        Err(SshError::Unsupported(UNSUPPORTED))
+    }
+
+    /// Reports that SSH preview forwards are unsupported on this platform.
+    pub async fn close_preview_forward(
+        &self,
+        _target: &SshTarget,
+        _local_port: u16,
+    ) -> Result<(), SshError> {
         Err(SshError::Unsupported(UNSUPPORTED))
     }
 

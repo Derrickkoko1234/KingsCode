@@ -7,6 +7,7 @@ mod native_io;
 mod navigation;
 mod notifications;
 mod preview;
+mod preview_tunnel;
 mod runtime_watchdog;
 mod ssh;
 mod update_channel;
@@ -26,6 +27,13 @@ use tauri::webview::NewWindowResponse;
 use tauri::{Emitter, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_opener::OpenerExt;
 use tauri_plugin_updater::UpdaterExt;
+
+/// Loopback port returned when opening a desktop preview connection.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LocalPreviewPort {
+    local_port: u16,
+}
 
 #[cfg(target_os = "macos")]
 use tauri::{
@@ -1357,6 +1365,8 @@ fn base_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Se
         ssh::resolve_ssh_host,
         ssh::ensure_ssh_environment,
         ssh::disconnect_ssh_environment,
+        ssh::open_ssh_preview_forward,
+        ssh::close_ssh_preview_forward,
         ssh::resolve_ssh_password_prompt,
         pick_theme_files,
         save_text_file,
@@ -1390,6 +1400,8 @@ fn base_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Se
         preview::preview_pick_element,
         preview::preview_cancel_pick_element,
         preview::preview_set_annotation_send_enabled,
+        preview_tunnel::open_preview_tunnel_proxy,
+        preview_tunnel::close_preview_tunnel_proxy,
     ]
 }
 
@@ -1610,6 +1622,7 @@ pub fn run() {
             }
 
             app.manage(preview::PreviewManager::default());
+            app.manage(preview_tunnel::PreviewTunnelProxies::default());
             app.manage(ssh::SshState::new(app.handle()));
             app.manage(WebLinkQueue::default());
             for arg in std::env::args().skip(1) {
@@ -1742,6 +1755,7 @@ pub fn run() {
                         let _ = tokio::join!(
                             tokio::time::timeout(Duration::from_secs(5), daemon.shutdown()),
                             ssh::shutdown(&handle_clone),
+                            preview_tunnel::shutdown(&handle_clone),
                         );
                         app_nap.set_active_turns(0);
                         if let Some(desktop_state) = handle_clone.try_state::<DesktopDaemonState>()

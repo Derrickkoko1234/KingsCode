@@ -381,10 +381,17 @@ async fn run_linux(command: ServiceCommand) -> i32 {
                 eprintln!("Error: {msg}");
                 return 1;
             }
-            if let Err(msg) = run_command_checked(
-                "systemctl",
-                &["--user", "enable", "--now", SYSTEMD_UNIT_NAME],
-            ) {
+            if let Err(msg) =
+                run_command_checked("systemctl", &["--user", "enable", SYSTEMD_UNIT_NAME])
+            {
+                eprintln!("Error: {msg}");
+                return 1;
+            }
+
+            // Reinstalling can change exposure or the executable while the old unit is active.
+            if let Err(msg) =
+                run_command_checked("systemctl", &["--user", "restart", SYSTEMD_UNIT_NAME])
+            {
                 eprintln!("Error: {msg}");
                 return 1;
             }

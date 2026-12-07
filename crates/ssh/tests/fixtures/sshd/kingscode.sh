@@ -28,7 +28,8 @@ case "$1" in
         ;;
     serve)
         case " $* " in *' --no-web '*) ;; *) exit 2 ;; esac
-        printf '%s\n' "$$" >> "$starts"
+        # The test runner reads this marker even when sshd runs the stub as another user.
+        (umask 022; printf '%s\n' "$$" >> "$starts")
         printf '{"ready":true,"port":%s,"httpUrl":"http://127.0.0.1:%s","version":"%s","environmentId":"%s","pairingCode":"fixture-bootstrap-code","pairingExpiresAt":"2099-01-01T00:00:00Z"}\n' \
             "$port" "$port" "$version" "$environment_id"
         # Stay alive across SSH control connections and exit when the test removes its tempdir.

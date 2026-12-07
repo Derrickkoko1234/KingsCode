@@ -8,6 +8,7 @@ fn provisions_and_recovers_a_tunnel() {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod openssh {
+    use std::collections::VecDeque;
     use std::ffi::OsStr;
     use std::fmt::Debug;
     use std::fs::{self, File};
@@ -24,8 +25,10 @@ mod openssh {
         EnsureOptions, EnsureOutcome, PasswordPromptRequest, PasswordPrompter, RemoteServerKind,
         SshBootstrap, SshError, SshManager, SshManagerConfig, SshTarget, target_key,
     };
+    use nix::errno::Errno;
     use nix::sys::signal::kill;
     use nix::unistd::{Pid, geteuid};
+    use parking_lot::Mutex;
     use serde_json::{Value, json};
     use sha2::{Digest, Sha256};
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -47,6 +50,23 @@ mod openssh {
             _request: PasswordPromptRequest,
         ) -> Pin<Box<dyn Future<Output = Option<String>> + Send>> {
             Box::pin(ready(None))
+        }
+
+        fn settled(&self, _request_id: &str) {}
+    }
+
+    struct ScriptedPasswords {
+        requests: Mutex<Vec<PasswordPromptRequest>>,
+        answers: Mutex<VecDeque<Option<String>>>,
+    }
+
+    impl PasswordPrompter for ScriptedPasswords {
+        fn prompt(
+            &self,
+            request: PasswordPromptRequest,
+        ) -> Pin<Box<dyn Future<Output = Option<String>> + Send>> {
+            self.requests.lock().push(request);
+            Box::pin(ready(self.answers.lock().pop_front().flatten()))
         }
 
         fn settled(&self, _request_id: &str) {}
@@ -313,6 +333,47 @@ mod openssh {
         release
     }
 
+    fn fixture_config(
+        root: &Path,
+        release: &Path,
+        ssh_program: PathBuf,
+        ssh_config: PathBuf,
+        remote_port: u16,
+    ) -> SshManagerConfig {
+        let remote_env = [
+            ("HOME", root.join("home").display().to_string()),
+            ("PATH", "/usr/bin:/bin:/usr/sbin:/sbin".to_string()),
+            (
+                "KINGSCODE_INSTALL_DIR",
+                root.join("install").display().to_string(),
+            ),
+            ("KINGSCODE_BIN_DIR", root.join("bin").display().to_string()),
+            (
+                "KINGSCODE_DATA_DIR",
+                root.join("data").display().to_string(),
+            ),
+            (
+                "KINGSCODE_SSH_BIN",
+                root.join("bin/kingscode").display().to_string(),
+            ),
+            ("KINGSCODE_TEST_VERSION", VERSION.to_string()),
+            ("KINGSCODE_TEST_ENVIRONMENT_ID", ENVIRONMENT_ID.to_string()),
+            ("KINGSCODE_TEST_PORT", remote_port.to_string()),
+        ];
+        SshManagerConfig {
+            ssh_program,
+            control_dir: root.join("control"),
+            app_version: VERSION.to_string(),
+            asset_base_url: Some(format!("file://{}", release.display())),
+            local_hostname: ALIAS.to_string(),
+            ssh_config_file: Some(ssh_config),
+            remote_env: remote_env
+                .into_iter()
+                .map(|(name, value)| (name.to_string(), value))
+                .collect(),
+        }
+    }
+
     async fn serve_descriptor(listener: TcpListener, starts: PathBuf) {
         let body =
             json!({ "environmentId": ENVIRONMENT_ID, "label": ALIAS, "serverVersion": VERSION });
@@ -365,7 +426,7 @@ mod openssh {
             "ensure SSH environment",
         ) {
             EnsureOutcome::Ready(bootstrap) => bootstrap,
-            outcome => panic!("expected a key-authenticated SSH connection: {outcome:?}"),
+            outcome => panic!("expected a ready SSH connection: {outcome:?}"),
         }
     }
 
@@ -452,7 +513,7 @@ mod openssh {
         );
     }
 
-    fn assert_daemon_running(starts: &Path) -> Pid {
+    fn assert_daemon_running(starts: &Path, runs_as_other_user: bool) -> Pid {
         let launches = require_ok(fs::read_to_string(starts), "read daemon start markers");
         assert_eq!(
             launches.lines().count(),
@@ -461,10 +522,10 @@ mod openssh {
         );
         let pid = Pid::from_raw(require_ok(launches.trim().parse(), "parse stub daemon PID"));
         assert!(pid.as_raw() > 0, "invalid daemon PID: {pid}");
-        require_ok(
-            kill(pid, None),
-            "check that the stub daemon is still running",
-        );
+        let liveness = kill(pid, None);
+        if !(runs_as_other_user && liveness == Err(Errno::EPERM)) {
+            require_ok(liveness, "check that the stub daemon is still running");
+        }
         pid
     }
 
@@ -539,34 +600,13 @@ mod openssh {
             "bind IPv6 preview listener on the same port",
         );
         let manager = SshManager::new(
-            SshManagerConfig {
-                ssh_program: fixture.ssh_program.clone(),
-                control_dir: fixture.control_dir.clone(),
-                app_version: VERSION.to_string(),
-                asset_base_url: Some(format!("file://{}", release.display())),
-                local_hostname: ALIAS.to_string(),
-                ssh_config_file: Some(fixture.ssh_config.clone()),
-                remote_env: vec![
-                    ("HOME".to_string(), root.join("home").display().to_string()),
-                    (
-                        "PATH".to_string(),
-                        "/usr/bin:/bin:/usr/sbin:/sbin".to_string(),
-                    ),
-                    (
-                        "KINGSCODE_INSTALL_DIR".to_string(),
-                        install.display().to_string(),
-                    ),
-                    ("KINGSCODE_BIN_DIR".to_string(), bin.display().to_string()),
-                    ("KINGSCODE_DATA_DIR".to_string(), data.display().to_string()),
-                    ("KINGSCODE_SSH_BIN".to_string(), cli.display().to_string()),
-                    ("KINGSCODE_TEST_VERSION".to_string(), VERSION.to_string()),
-                    (
-                        "KINGSCODE_TEST_ENVIRONMENT_ID".to_string(),
-                        ENVIRONMENT_ID.to_string(),
-                    ),
-                    ("KINGSCODE_TEST_PORT".to_string(), remote_port.to_string()),
-                ],
-            },
+            fixture_config(
+                root,
+                &release,
+                fixture.ssh_program.clone(),
+                fixture.ssh_config.clone(),
+                remote_port,
+            ),
             Arc::new(NoPassword),
         );
 
@@ -591,7 +631,7 @@ mod openssh {
         );
         let first_address = assert_descriptor_through_forward(&first).await;
         assert_eq!(first.ws_base_url, format!("ws://{first_address}/ws"));
-        let original_pid = assert_daemon_running(&starts);
+        let original_pid = assert_daemon_running(&starts, false);
         let before_reuse = require_ok(
             fs::read_to_string(&commands),
             "read CLI invocations before reuse",
@@ -698,7 +738,7 @@ mod openssh {
         assert_eq!(reconnected.remote_server_kind, RemoteServerKind::External);
         assert_eq!(reconnected.pairing_token.as_deref(), Some(PAIR_CODE));
         let new_address = assert_descriptor_through_forward(&reconnected).await;
-        assert_eq!(assert_daemon_running(&starts), original_pid);
+        assert_eq!(assert_daemon_running(&starts, false), original_pid);
         let new_preview = require_ok(
             manager
                 .open_preview_forward(&fixture.target, preview_port)
@@ -713,9 +753,150 @@ mod openssh {
         );
         wait_for_forward_to_close(new_address).await;
         wait_for_forward_to_close(SocketAddr::from(([127, 0, 0, 1], new_preview))).await;
-        assert_eq!(assert_daemon_running(&starts), original_pid);
+        assert_eq!(assert_daemon_running(&starts, false), original_pid);
         manager.shutdown().await;
         daemon_http.abort();
         preview_echo.abort();
+    }
+
+    #[tokio::test]
+    async fn logs_in_with_a_password() {
+        if !cfg!(target_os = "linux") || std::env::var_os("CI").is_none() {
+            eprintln!("skipping password SSH integration test: requires the Linux CI fixture");
+            return;
+        }
+        let (Ok(username), Ok(password), Ok(port), Some(known_hosts)) = (
+            std::env::var("KC_SSH_PASSWORD_USER"),
+            std::env::var("KC_SSH_PASSWORD"),
+            std::env::var("KC_SSH_PASSWORD_PORT"),
+            std::env::var_os("KC_SSH_PASSWORD_KNOWN_HOSTS"),
+        ) else {
+            skip_unless_ci("password fixture environment is incomplete");
+            return;
+        };
+        assert!(!password.is_empty(), "password fixture credential is empty");
+        let port = require_ok(port.parse::<u16>(), "parse password fixture SSH port");
+        let Some(ssh) = find_program("ssh") else {
+            skip_unless_ci("ssh not found");
+            return;
+        };
+
+        let temp = require_ok(
+            tempfile::Builder::new()
+                .prefix("kc-pass-")
+                .tempdir_in("/tmp"),
+            "create short password SSH fixture directory",
+        );
+        let root = temp.path();
+        let release = package_release(root);
+        for dir in [root, release.as_path()] {
+            require_ok(
+                fs::set_permissions(dir, fs::Permissions::from_mode(0o755)),
+                "make password fixture files accessible to the SSH user",
+            );
+        }
+        for name in ["home", "install", "bin", "data"] {
+            let dir = root.join(name);
+            require_ok(fs::create_dir(&dir), "create shared fixture directory");
+            require_ok(
+                fs::set_permissions(dir, fs::Permissions::from_mode(0o777)),
+                "allow the SSH user to write fixture files",
+            );
+        }
+        let ssh_config = root.join("ssh_config");
+        require_ok(
+            fs::write(
+                &ssh_config,
+                format!(
+                    "Host {ALIAS}\n  HostName {HOST}\n  Port {port}\n  User {username}\n\
+                     PubkeyAuthentication no\n  IdentityAgent none\n\
+                     PreferredAuthentications password\n  StrictHostKeyChecking yes\n\
+                     UserKnownHostsFile \"{}\"\n  GlobalKnownHostsFile /dev/null\n",
+                    Path::new(&known_hosts).display(),
+                ),
+            ),
+            "write password SSH client configuration",
+        );
+        let target = SshTarget {
+            alias: ALIAS.to_string(),
+            hostname: HOST.to_string(),
+            username: Some(username.clone()),
+            port: Some(port),
+        };
+        let starts = root.join("data/starts");
+        let listener = require_ok(
+            TcpListener::bind((HOST, 0)).await,
+            "bind stub daemon listener",
+        );
+        let remote_port = require_ok(listener.local_addr(), "read stub daemon address").port();
+        let daemon_http = tokio::spawn(serve_descriptor(listener, starts.clone()));
+        let prompter = Arc::new(ScriptedPasswords {
+            requests: Mutex::new(Vec::new()),
+            answers: Mutex::new(VecDeque::from([
+                None,
+                Some(format!("{password}x")),
+                Some(password.clone()),
+                Some(password),
+            ])),
+        });
+        let manager = SshManager::new(
+            fixture_config(root, &release, ssh, ssh_config, remote_port),
+            prompter.clone(),
+        );
+
+        assert!(matches!(
+            require_ok(
+                manager.ensure(&target, EnsureOptions::default()).await,
+                "cancel password authentication",
+            ),
+            EnsureOutcome::PromptCancelled { .. }
+        ));
+        assert_eq!(prompter.requests.lock().len(), 1);
+        assert!(!starts.exists(), "daemon started after prompt cancellation");
+
+        let first = ensure_ready(&manager, &target, false).await;
+        assert_eq!(
+            prompter.requests.lock().len(),
+            3,
+            "expected two login prompts"
+        );
+        assert_eq!(first.remote_server_kind, RemoteServerKind::Managed);
+        let first_address = assert_descriptor_through_forward(&first).await;
+        let original_pid = assert_daemon_running(&starts, true);
+
+        let reused = ensure_ready(&manager, &target, false).await;
+        assert_eq!(
+            prompter.requests.lock().len(),
+            3,
+            "master reuse prompted again"
+        );
+        assert_eq!(reused.http_base_url, first.http_base_url);
+
+        require_ok(
+            manager.disconnect(&target).await,
+            "disconnect SSH environment",
+        );
+        wait_for_forward_to_close(first_address).await;
+        let reconnected = ensure_ready(&manager, &target, false).await;
+        assert_eq!(
+            prompter.requests.lock().len(),
+            4,
+            "expected one reconnect prompt"
+        );
+        assert_descriptor_through_forward(&reconnected).await;
+        assert_eq!(assert_daemon_running(&starts, true), original_pid);
+
+        let destination = format!("{username}@{HOST}");
+        for request in prompter.requests.lock().iter() {
+            assert_eq!(request.username.as_deref(), Some(username.as_str()));
+            assert_eq!(request.destination, destination);
+            assert!(!request.prompt.trim().is_empty());
+        }
+        manager.shutdown().await;
+        daemon_http.abort();
+        require_ok(
+            fs::remove_dir_all(root.join("data")),
+            "stop the stub daemon",
+        );
     }
 }

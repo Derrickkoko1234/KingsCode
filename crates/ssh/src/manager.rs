@@ -401,6 +401,10 @@ impl SshManager {
             Ok(file) => file,
             Err(error) => return Err(io_error(ACTION, error)),
         };
+        // Command-line options take precedence over an explicitly supplied SSH config.
+        if self.config.ssh_config_file.is_none() {
+            command.args(["-o", "StrictHostKeyChecking=accept-new"]);
+        }
         command
             .args([
                 "-M",
@@ -416,8 +420,6 @@ impl SshManager {
                 "ConnectTimeout=15",
                 "-o",
                 "BatchMode=no",
-                "-o",
-                "StrictHostKeyChecking=accept-new",
                 "-o",
                 "ClearAllForwardings=yes",
                 "-N",

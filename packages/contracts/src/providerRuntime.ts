@@ -27,6 +27,19 @@ export function isToolLifecycleItemType(value: string): value is ToolLifecycleIt
   return TOOL_LIFECYCLE_ITEM_TYPES.includes(value as ToolLifecycleItemType);
 }
 
+/**
+ * How used context splits up: instructions and tools (system prompt, tool definitions, MCP
+ * tools, memory files), the conversation, and room reserved for compaction. `estimated` marks
+ * a split the agent did not report.
+ */
+export const ContextWindowBreakdown = Schema.Struct({
+  instructionsTokens: NonNegativeInt,
+  conversationTokens: NonNegativeInt,
+  reservedTokens: NonNegativeInt,
+  estimated: Schema.Boolean,
+});
+export type ContextWindowBreakdown = typeof ContextWindowBreakdown.Type;
+
 export const ThreadTokenUsageSnapshot = Schema.Struct({
   usedTokens: NonNegativeInt,
   totalProcessedTokens: Schema.optional(NonNegativeInt),
@@ -44,6 +57,7 @@ export const ThreadTokenUsageSnapshot = Schema.Struct({
   durationMs: Schema.optional(NonNegativeInt),
   compactsAutomatically: Schema.optional(Schema.Boolean),
   autoCompactThreshold: Schema.optional(PositiveInt),
+  breakdown: Schema.optional(ContextWindowBreakdown),
   cost: Schema.optional(
     Schema.Struct({
       amount: Schema.Number.check(Schema.isFinite()),

@@ -115,12 +115,12 @@ export function mergeParsedEnvRows(
  * Validates and converts rows to the `Record<string, string>` payload for `project.update`.
  * Blank rows (both key and value empty) are ignored; rows with invalid or duplicate keys fail.
  */
-export function serializeEnvRows(
-  rows: ReadonlyArray<ProjectEnvVarRow>,
-): { readonly ok: true; readonly envVars: Record<string, string> } | {
-  readonly ok: false;
-  readonly error: string;
-} {
+export function serializeEnvRows(rows: ReadonlyArray<ProjectEnvVarRow>):
+  | { readonly ok: true; readonly envVars: Record<string, string> }
+  | {
+      readonly ok: false;
+      readonly error: string;
+    } {
   const envVars: Record<string, string> = {};
   for (const row of rows) {
     const key = row.key.trim();

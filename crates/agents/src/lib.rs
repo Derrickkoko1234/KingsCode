@@ -5,6 +5,7 @@ pub mod acp;
 mod antigravity_usage;
 pub mod claude;
 pub mod codex;
+pub mod idle_compaction;
 mod install;
 mod login;
 pub mod manager;

@@ -23,9 +23,9 @@ use kingscode_protocol::{
     AcpAgentConfig, AgentAccount, AgentAuthMethod, AgentAuthMethodKind, AgentAuthState,
     AgentBackgroundTask, AgentConfigChoice, AgentConfigOption, AgentConfigValue, AgentProbe,
     AgentSlashCommand, AgentUsageLimits, AgentUsageLimitsUnavailableReason, AgentUsageWindow,
-    AgentUsageWindowKind, ApprovalDecision, ApprovalStatus, AttachmentRef, DurableEvent,
-    EphemeralDelta, InteractionMode, ProviderRetryStatus, ThreadStatus, TurnFailureClass,
-    TurnStatus, UserInputAction, UserInputStatus,
+    AgentUsageWindowKind, ApprovalDecision, ApprovalStatus, AttachmentRef, ContextBreakdown,
+    DurableEvent, EphemeralDelta, InteractionMode, ProviderRetryStatus, ThreadStatus,
+    TurnFailureClass, TurnStatus, UserInputAction, UserInputStatus,
 };
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
@@ -109,6 +109,87 @@ pub struct ClaudeLaunchConfig {
     /// for this project's sessions.
     pub trust_claude_settings: bool,
     pub retry_policy: NetworkRetryPolicy,
+    /// Whether the CLI may ask, when a long-idle session resumes, to compact it first
+    /// (`resume_return`). Off when the thread's idle compaction mode is "off".
+    pub resume_return_dialog: bool,
+}
+
+/// The `request_user_dialog` kind the CLI sends when a long-idle session resumes.
+const RESUME_RETURN_DIALOG_KIND: &str = "resume_return";
+/// The resume question's answers, matched by the UI (`packages/shared/src/claudeCompaction.ts`).
+const RESUME_COMPACTION_COMPACT_ANSWER: &str = "Compact and continue";
+const RESUME_COMPACTION_KEEP_ANSWER: &str = "Keep full history";
+const RESUME_COMPACTION_NEVER_ANSWER: &str = "Don't ask again";
+
+/// The resume question, worded exactly as `formatClaudeResumeCompactionQuestion` in the UI,
+/// which recognizes it by this text.
+fn resume_compaction_question(age_minutes: u64, estimated_tokens: u64) -> String {
+    let age = if age_minutes >= 60 {
+        format!("{}h {}m", age_minutes / 60, age_minutes % 60)
+    } else {
+        format!("{age_minutes}m")
+    };
+    format!(
+        "This session is {age} old and uses {} tokens. Compact it before continuing?",
+        group_thousands(estimated_tokens)
+    )
+}
+
+/// `1234567` as `1,234,567`, as `toLocaleString("en-US")` writes it.
+fn group_thousands(value: u64) -> String {
+    let digits = value.to_string();
+    let mut grouped = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            grouped.push(',');
+        }
+        grouped.push(digit);
+    }
+    grouped
+}
+
+/// The user-input schema for the resume question: one required choice keyed by the question
+/// text, so its answer reads as `{ question: label }` the way the UI looks for it.
+fn resume_compaction_schema(question: &str) -> Value {
+    let option = |label: &str, description: &str| json!({ "const": label, "title": label, "description": description });
+    json!({
+        "type": "object",
+        "properties": {
+            question: {
+                "type": "string",
+                "title": "Resume session",
+                "description": question,
+                "oneOf": [
+                    option(
+                        RESUME_COMPACTION_COMPACT_ANSWER,
+                        "Resume with a summary and use fewer tokens.",
+                    ),
+                    option(
+                        RESUME_COMPACTION_KEEP_ANSWER,
+                        "Resume without changing the conversation.",
+                    ),
+                    option(
+                        RESUME_COMPACTION_NEVER_ANSWER,
+                        "Keep full history and skip future resume prompts.",
+                    ),
+                ],
+            },
+        },
+        "required": [question],
+    })
+}
+
+/// The CLI's `resume_return` result for the user's answer: `compact`, `never`, or `continue`
+/// (keep full history, also for a declined or unrecognized answer).
+fn resume_return_result(question: &str, content: Option<&Value>) -> &'static str {
+    match content
+        .and_then(|content| content.get(question))
+        .and_then(Value::as_str)
+    {
+        Some(RESUME_COMPACTION_COMPACT_ANSWER) => "compact",
+        Some(RESUME_COMPACTION_NEVER_ANSWER) => "never",
+        _ => "continue",
+    }
 }
 
 /// The effort a model runs at when the user has not picked one. Without `--effort` the CLI uses
@@ -492,12 +573,76 @@ struct AskUserQuestion {
     multi_select: bool,
 }
 
-/// An inbound `can_use_tool` (`AskUserQuestion`) waiting for the user's answers.
+/// Prefix of the `get_context_usage` control requests the session sends.
+const CONTEXT_USAGE_REQUEST_PREFIX: &str = "ctx";
+
+/// What a `get_context_usage` answer says about the context: tokens of the system prompt, tools,
+/// MCP tools, memory files, skills and agents, and room held back for compaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ClaudeContextSplit {
+    instructions: u64,
+    reserved: u64,
+}
+
+/// A `ContextUsage` event as appended, to append again with a newer breakdown.
+#[derive(Debug, Clone, PartialEq)]
+struct LastContextUsage {
+    turn_id: String,
+    used: u64,
+    size: u64,
+    cost_usd: Option<f64>,
+    auto_compact_threshold: Option<u64>,
+    breakdown: Option<ContextBreakdown>,
+}
+
+/// Reads a `get_context_usage` answer's categories. Each has a `kind` (`used`, `free`,
+/// `buffer`, `deferred`); older CLIs leave it out, so it falls back to the category id the way
+/// the CLI itself does. Every used category except `messages` is instructions and tools;
+/// buffers are reserved. `None` without a category list.
+fn parse_context_split(response: &Value) -> Option<ClaudeContextSplit> {
+    let Some(categories) = response.get("categories").and_then(Value::as_array) else {
+        return None;
+    };
+    let mut split = ClaudeContextSplit {
+        instructions: 0,
+        reserved: 0,
+    };
+    for category in categories {
+        let tokens = match category.get("tokens").and_then(Value::as_f64) {
+            Some(tokens) if tokens.is_finite() && tokens > 0.0 => tokens.round() as u64,
+            _ => continue,
+        };
+        let id = category.get("id").and_then(Value::as_str);
+        let name = category.get("name").and_then(Value::as_str);
+        let kind = match category.get("kind").and_then(Value::as_str) {
+            Some(kind) => kind,
+            None if id == Some("free_space") => "free",
+            None if matches!(id, Some("autocompact_buffer" | "compact_buffer")) => "buffer",
+            None if category.get("isDeferred").and_then(Value::as_bool) == Some(true) => "deferred",
+            None => "used",
+        };
+        let is_messages = id == Some("messages") || (id.is_none() && name == Some("Messages"));
+        match kind {
+            "buffer" => split.reserved = split.reserved.saturating_add(tokens),
+            "used" if !is_messages => {
+                split.instructions = split.instructions.saturating_add(tokens);
+            }
+            _ => {}
+        }
+    }
+    Some(split)
+}
+
+/// An inbound `can_use_tool` (`AskUserQuestion`) or `request_user_dialog` waiting for the
+/// user's answers.
 struct PendingClaudeUserInput {
     request_id: String,
     original_input: Value,
     questions: Vec<AskUserQuestion>,
     turn_id: Option<String>,
+    /// For a `resume_return` dialog, its question text; the answer then goes back as a dialog
+    /// result instead of `AskUserQuestion` input.
+    resume_question: Option<String>,
 }
 
 fn extract_ask_user_questions(input: &Value) -> Option<Vec<AskUserQuestion>> {
@@ -798,6 +943,8 @@ pub fn spawn_claude_session_actor(
             active_turn: None,
             pending_approvals: HashMap::new(),
             pending_user_inputs: HashMap::new(),
+            context_split: None,
+            last_context_usage: None,
             pending_retry: None,
             interrupt_stage: None,
             background_tasks: Vec::new(),
@@ -837,6 +984,12 @@ struct ClaudeActor {
     active_turn: Option<ClaudeTurn>,
     pending_approvals: HashMap<String, PendingClaudeApproval>,
     pending_user_inputs: HashMap<String, PendingClaudeUserInput>,
+    /// The instructions-and-tools and reserved token counts from the CLI's last
+    /// `get_context_usage` answer.
+    context_split: Option<ClaudeContextSplit>,
+    /// The last `ContextUsage` event, so a later `get_context_usage` answer can add or correct
+    /// its breakdown.
+    last_context_usage: Option<LastContextUsage>,
     pending_retry: Option<PendingClaudeRetry>,
     interrupt_stage: Option<(Instant, InterruptStage)>,
     /// Background tasks the running CLI last reported (`background_tasks_changed`), as published
@@ -1078,10 +1231,19 @@ impl ClaudeActor {
         self.pending_frames.clear();
         self.current_permission_mode = "default".to_string();
         self.launched_settings = Some((self.model.clone(), self.effort.clone()));
+        // The CLI asks only with dialog kinds the client declares it can show.
+        let initialize = if self.config.resume_return_dialog {
+            json!({
+                "subtype": "initialize",
+                "supportedDialogKinds": [RESUME_RETURN_DIALOG_KIND],
+            })
+        } else {
+            json!({ "subtype": "initialize" })
+        };
         self.send_json(&json!({
             "type": "control_request",
             "request_id": INIT_REQUEST_ID,
-            "request": { "subtype": "initialize" },
+            "request": initialize,
         }))
         .await
     }
@@ -1565,15 +1727,16 @@ impl ClaudeActor {
         let entries: Vec<(String, PendingClaudeUserInput)> =
             self.pending_user_inputs.drain().collect();
         for (request_id, entry) in entries {
-            self.send_control_success(
-                &entry.request_id,
+            let response = if entry.resume_question.is_some() {
+                json!({ "behavior": "cancelled" })
+            } else {
                 json!({
                     "behavior": "deny",
                     "message": "Turn interrupted by user",
                     "interrupt": interrupt,
-                }),
-            )
-            .await;
+                })
+            };
+            self.send_control_success(&entry.request_id, response).await;
             if let Err(err) = self.store.cancel_pending_user_input(&request_id).await {
                 warn!(error = %err, "failed to cancel pending user input");
             }
@@ -1975,6 +2138,27 @@ impl ClaudeActor {
         let Some(entry) = self.pending_user_inputs.remove(&request_id) else {
             return;
         };
+        if let Some(question) = entry.resume_question.as_deref() {
+            let (status, resolved_content) = match action {
+                UserInputAction::Accept => (
+                    UserInputStatus::Answered,
+                    Some(match content {
+                        Some(val) if val.is_object() => val,
+                        _ => json!({}),
+                    }),
+                ),
+                UserInputAction::Decline => (UserInputStatus::Declined, None),
+            };
+            let result = resume_return_result(question, resolved_content.as_ref());
+            self.send_control_success(
+                &entry.request_id,
+                json!({ "behavior": "completed", "result": result }),
+            )
+            .await;
+            self.finish_user_input(request_id, entry.turn_id, status, resolved_content)
+                .await;
+            return;
+        }
         let (updated_input, status, resolved_content) = match action {
             UserInputAction::Accept => {
                 let reply_content = match content {
@@ -2002,6 +2186,19 @@ impl ClaudeActor {
             }),
         )
         .await;
+        self.finish_user_input(request_id, entry.turn_id, status, resolved_content)
+            .await;
+    }
+
+    /// Returns the thread to running once nothing else waits on the user, and records the
+    /// answered prompt.
+    async fn finish_user_input(
+        &mut self,
+        request_id: String,
+        turn_id: Option<String>,
+        status: UserInputStatus,
+        content: Option<Value>,
+    ) {
         if self.pending_approvals.is_empty()
             && self.pending_user_inputs.is_empty()
             && self.active_turn.is_some()
@@ -2012,13 +2209,13 @@ impl ClaudeActor {
                 .await;
         }
         self.append_event(
-            entry.turn_id.as_deref(),
+            turn_id.as_deref(),
             DurableEvent::UserInputResolved {
                 thread_id: self.config.thread_id.clone(),
-                turn_id: entry.turn_id.clone(),
+                turn_id: turn_id.clone(),
                 request_id,
                 status,
-                content: resolved_content,
+                content,
             },
         )
         .await;
@@ -2193,7 +2390,10 @@ impl ClaudeActor {
             None => "",
         };
         let is_error = response.get("subtype").and_then(Value::as_str) == Some("error");
-        if is_error {
+        // A CLI without `get_context_usage` rejects every ask; that only leaves usage unsplit.
+        let is_context_request =
+            request_id.starts_with(&format!("{CONTEXT_USAGE_REQUEST_PREFIX}-"));
+        if is_error && !is_context_request {
             warn!(
                 thread_id = %self.config.thread_id,
                 request_id = %request_id,
@@ -2201,10 +2401,18 @@ impl ClaudeActor {
                 "Claude Code rejected a control request"
             );
         }
+        if is_context_request {
+            if let Some(split) = response.get("response").and_then(parse_context_split) {
+                self.apply_context_split(split).await;
+            }
+            return;
+        }
         if request_id == INIT_REQUEST_ID && !self.initialized {
             // A CLI without `initialize` still runs stream-json turns, so an error here is
             // not fatal.
             self.initialized = true;
+            // Asked ahead of the first prompt, so the first turn's usage can already split.
+            self.request_context_split().await;
             let frames = std::mem::take(&mut self.pending_frames);
             for pending in frames {
                 if let Err(err) = self.send_json(&pending).await {
@@ -2217,6 +2425,59 @@ impl ClaudeActor {
                 }
             }
         }
+    }
+
+    /// Asks the CLI how its context splits up (`detail: summary` answers from local estimates,
+    /// without token-count API calls). The answer arrives as a `control_response`.
+    async fn request_context_split(&mut self) {
+        if let Err(err) = self
+            .send_control_request(
+                CONTEXT_USAGE_REQUEST_PREFIX,
+                json!({ "subtype": "get_context_usage", "detail": "summary" }),
+            )
+            .await
+        {
+            debug!(error = %err, "could not ask Claude Code for its context usage");
+        }
+    }
+
+    /// Records a fresh split. When it changes the last usage event's breakdown (the first
+    /// answer of a session, or tools that changed), that usage is appended again with it.
+    async fn apply_context_split(&mut self, split: ClaudeContextSplit) {
+        self.context_split = Some(split);
+        let Some(last) = self.last_context_usage.clone() else {
+            return;
+        };
+        let breakdown = Some(ContextBreakdown::split(
+            last.used,
+            split.instructions,
+            split.reserved,
+            false,
+        ));
+        if breakdown != last.breakdown {
+            self.append_context_usage(last).await;
+        }
+    }
+
+    /// Appends a `ContextUsage` event, split by the latest `get_context_usage` answer.
+    async fn append_context_usage(&mut self, mut usage: LastContextUsage) {
+        usage.breakdown = self.context_split.map(|split| {
+            ContextBreakdown::split(usage.used, split.instructions, split.reserved, false)
+        });
+        self.append_event(
+            Some(&usage.turn_id),
+            DurableEvent::ContextUsage {
+                thread_id: self.config.thread_id.clone(),
+                turn_id: usage.turn_id.clone(),
+                used: usage.used,
+                size: usage.size,
+                cost_usd: usage.cost_usd,
+                auto_compact_threshold: usage.auto_compact_threshold,
+                breakdown: usage.breakdown,
+            },
+        )
+        .await;
+        self.last_context_usage = Some(usage);
     }
 
     async fn handle_control_request(&mut self, frame: &Value) {
@@ -2249,6 +2510,10 @@ impl ClaudeActor {
         };
         if subtype == "can_use_tool" {
             self.handle_can_use_tool(request_id, request).await;
+            return;
+        }
+        if subtype == "request_user_dialog" {
+            self.handle_user_dialog(request_id, request).await;
             return;
         }
         self.send_control_error(
@@ -2448,6 +2713,70 @@ impl ClaudeActor {
         };
 
         let (message, requested_schema) = ask_user_questions_to_schema(&questions);
+        let failure = json!({
+            "behavior": "deny",
+            "message": "KingsCode could not record the user input request",
+            "interrupt": false,
+        });
+        self.request_user_input(
+            message,
+            requested_schema,
+            failure,
+            PendingClaudeUserInput {
+                request_id: control_request_id,
+                original_input: input,
+                questions,
+                turn_id: None,
+                resume_question: None,
+            },
+        )
+        .await;
+    }
+
+    /// Answers a `request_user_dialog`. A `resume_return` (a long-idle session resuming) asks
+    /// the user whether to compact first; the CLI only sends kinds the `initialize` declared, so
+    /// any other kind is cancelled.
+    async fn handle_user_dialog(&mut self, control_request_id: String, request: &Value) {
+        if request.get("dialog_kind").and_then(Value::as_str) != Some(RESUME_RETURN_DIALOG_KIND) {
+            self.send_control_success(&control_request_id, json!({ "behavior": "cancelled" }))
+                .await;
+            return;
+        }
+        let number = |key: &str| {
+            request
+                .pointer(&format!("/payload/{key}"))
+                .and_then(Value::as_f64)
+                .filter(|value| value.is_finite() && *value > 0.0)
+                .map_or(0, |value| value.floor() as u64)
+        };
+        let question =
+            resume_compaction_question(number("sessionAgeMinutes"), number("estimatedTokens"));
+        let schema = resume_compaction_schema(&question);
+        self.request_user_input(
+            question.clone(),
+            schema,
+            // Without a prompt to show, the session resumes as it is.
+            json!({ "behavior": "completed", "result": "continue" }),
+            PendingClaudeUserInput {
+                request_id: control_request_id,
+                original_input: Value::Null,
+                questions: Vec::new(),
+                turn_id: None,
+                resume_question: Some(question),
+            },
+        )
+        .await;
+    }
+
+    /// Records a durable user-input prompt for `entry` and waits on the user's answer, or
+    /// answers the CLI with `failure` when the prompt cannot be recorded.
+    async fn request_user_input(
+        &mut self,
+        message: String,
+        requested_schema: Value,
+        failure: Value,
+        mut entry: PendingClaudeUserInput,
+    ) {
         let turn_id = self.active_turn.as_ref().map(|turn| turn.turn_id.clone());
         let pending = match self
             .store
@@ -2461,30 +2790,16 @@ impl ClaudeActor {
         {
             Ok(pending) => pending,
             Err(err) => {
-                warn!(error = %err, "failed to persist pending user input; denying");
-                self.send_control_success(
-                    &control_request_id,
-                    json!({
-                        "behavior": "deny",
-                        "message": "KingsCode could not record the user input request",
-                        "interrupt": false,
-                    }),
-                )
-                .await;
+                warn!(error = %err, "failed to persist pending user input");
+                self.send_control_success(&entry.request_id, failure).await;
                 return;
             }
         };
 
         let user_input_id = pending.id.clone();
-        self.pending_user_inputs.insert(
-            user_input_id.clone(),
-            PendingClaudeUserInput {
-                request_id: control_request_id,
-                original_input: input,
-                questions,
-                turn_id: turn_id.clone(),
-            },
-        );
+        entry.turn_id = turn_id.clone();
+        self.pending_user_inputs
+            .insert(user_input_id.clone(), entry);
         let _ = self
             .store
             .update_thread_status(&self.config.thread_id, ThreadStatus::WaitingApproval, None)
@@ -2876,18 +3191,19 @@ impl ClaudeActor {
                 None
             };
             turn.last_cost_usd = cost_usd;
-            self.append_event(
-                Some(&turn_id),
-                DurableEvent::ContextUsage {
-                    thread_id: self.config.thread_id.clone(),
-                    turn_id: turn_id.clone(),
-                    used,
-                    size,
-                    cost_usd,
-                    auto_compact_threshold: claude_auto_compact_threshold(&self.config.env, size),
-                },
-            )
+            let auto_compact_threshold = claude_auto_compact_threshold(&self.config.env, size);
+            self.append_context_usage(LastContextUsage {
+                turn_id: turn_id.clone(),
+                used,
+                size,
+                cost_usd,
+                auto_compact_threshold,
+                breakdown: None,
+            })
             .await;
+            // The turn may have changed the tools (an MCP server connected) or compacted, so
+            // the next usage splits by a fresh answer.
+            self.request_context_split().await;
         }
 
         let subtype = match frame.get("subtype").and_then(Value::as_str) {
@@ -4113,16 +4429,88 @@ fn parse_claude_background_tasks(
 #[cfg(test)]
 mod tests {
     use super::{
-        AgentAuthState, AgentProbe, BTreeMap, CLAUDE_AUTO_COMPACT_WINDOW_ENV, HashMap, TurnEnd,
-        apply_ask_elicitation_response, ask_user_questions_to_schema,
+        AgentAuthState, AgentProbe, BTreeMap, CLAUDE_AUTO_COMPACT_WINDOW_ENV, ClaudeContextSplit,
+        HashMap, TurnEnd, apply_ask_elicitation_response, ask_user_questions_to_schema,
         claude_auto_compact_threshold, claude_default_efforts, claude_model_effort_options,
         claude_session_args, default_claude_effort, extract_ask_user_questions, is_auth_error,
-        launch_effort, parse_claude_background_tasks, parse_claude_models, parse_result_usage,
-        thinking_configured_outside, usage_limits_from_response, with_anthropic_base_url_hint,
+        launch_effort, parse_claude_background_tasks, parse_claude_models, parse_context_split,
+        parse_result_usage, resume_compaction_question, resume_compaction_schema,
+        resume_return_result, thinking_configured_outside, usage_limits_from_response,
+        with_anthropic_base_url_hint,
     };
     use kingscode_protocol::AgentBackgroundTask;
     use kingscode_protocol::AgentUsageLimitsUnavailableReason;
     use serde_json::json;
+
+    #[test]
+    fn context_split_counts_used_categories_but_messages_as_instructions() {
+        // Captured from Claude Code 2.1.337 (`get_context_usage`, `detail: summary`) before any
+        // message, plus a `messages` row and an MCP tool row without `kind`.
+        let response = json!({
+            "categories": [
+                { "id": "system_prompt", "name": "System prompt", "tokens": 2769, "kind": "used" },
+                { "id": "system_tools", "name": "System tools", "tokens": 2844, "kind": "used" },
+                { "id": "system_tools_deferred", "name": "System tools (deferred)", "tokens": 16388, "isDeferred": true, "kind": "deferred" },
+                { "id": "skills", "name": "Skills", "tokens": 5585, "kind": "used" },
+                { "id": "mcp_tools", "name": "MCP tools", "tokens": 400 },
+                { "name": "Messages", "tokens": 1200 },
+                { "id": "autocompact_buffer", "name": "Autocompact buffer", "tokens": 33000, "kind": "buffer" },
+                { "id": "free_space", "name": "Free space", "tokens": 955802, "kind": "free" }
+            ],
+            "totalTokens": 12798,
+            "maxTokens": 1000000
+        });
+        assert_eq!(
+            parse_context_split(&response),
+            Some(ClaudeContextSplit {
+                instructions: 2769 + 2844 + 5585 + 400,
+                reserved: 33_000,
+            })
+        );
+        assert_eq!(parse_context_split(&json!({ "totalTokens": 5 })), None);
+    }
+
+    #[test]
+    fn resume_compaction_question_matches_the_ui_wording() {
+        assert_eq!(
+            resume_compaction_question(134, 312_000),
+            "This session is 2h 14m old and uses 312,000 tokens. Compact it before continuing?"
+        );
+        assert_eq!(
+            resume_compaction_question(45, 1_234_567),
+            "This session is 45m old and uses 1,234,567 tokens. Compact it before continuing?"
+        );
+        assert_eq!(
+            resume_compaction_question(0, 999),
+            "This session is 0m old and uses 999 tokens. Compact it before continuing?"
+        );
+    }
+
+    #[test]
+    fn resume_compaction_answers_map_to_dialog_results() {
+        let question = resume_compaction_question(90, 250_000);
+        let schema = resume_compaction_schema(&question);
+        // Keyed by the question text so the UI can recognize the answer.
+        assert!(
+            schema
+                .pointer("/properties")
+                .is_some_and(|properties| { properties.get(&question).is_some() })
+        );
+        let answer = |label: &str| json!({ question.clone(): label });
+        assert_eq!(
+            resume_return_result(&question, Some(&answer("Compact and continue"))),
+            "compact"
+        );
+        assert_eq!(
+            resume_return_result(&question, Some(&answer("Don't ask again"))),
+            "never"
+        );
+        assert_eq!(
+            resume_return_result(&question, Some(&answer("Keep full history"))),
+            "continue"
+        );
+        assert_eq!(resume_return_result(&question, None), "continue");
+    }
 
     #[test]
     fn background_tasks_frame_lists_live_tasks_with_their_calls_and_skips_ambient_ones() {

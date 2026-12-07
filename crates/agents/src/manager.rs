@@ -1435,6 +1435,28 @@ impl AgentManager {
         let checkpoint_hook = self.checkpoint_hook.get().cloned();
         let env = self.agent_env_with_project(&agent, &project.env_vars);
         let retry_policy = *self.network_retry_policy.lock();
+        // Read at launch: a session started while idle compaction is "off" never asks to
+        // compact when it resumes, like the UI's own suggestion.
+        let resume_return_dialog = if is_claude {
+            let settings = match self.store.get_ui_settings().await {
+                Ok(Some(settings)) => settings,
+                Ok(None) => serde_json::Value::Null,
+                Err(err) => {
+                    warn!(error = %err, "could not read UI settings; using defaults");
+                    serde_json::Value::Null
+                }
+            };
+            let instance_id = match crate::idle_compaction::claude_instance_id(
+                agent.provider,
+                &thread.provider_agent_id,
+            ) {
+                Some(instance_id) => instance_id,
+                None => "claudeAgent",
+            };
+            crate::idle_compaction::idle_compaction_mode(&settings, instance_id) != "off"
+        } else {
+            false
+        };
         let is_subq = agent.provider == ProviderKind::Subq;
         let handle =
             if is_subq {
@@ -1491,6 +1513,7 @@ impl AgentManager {
                             env,
                             trust_claude_settings: project.trust_claude_settings,
                             retry_policy,
+                            resume_return_dialog,
                         },
                         self.store.clone(),
                         Arc::clone(&self.active_turns),

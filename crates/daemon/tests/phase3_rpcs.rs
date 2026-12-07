@@ -863,6 +863,7 @@ async fn thread_tool_output_resolves_spilled_blobs_and_context_usage_updates_tur
                     size: 200_000,
                     cost_usd: Some(0.0125),
                     auto_compact_threshold: None,
+                    breakdown: None,
                 },
             )
             .await,

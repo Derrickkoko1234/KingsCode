@@ -1427,6 +1427,103 @@ async fn delegation_tools_expose_capabilities_and_enforce_permission_cap() {
         Some(parent.id.as_str())
     );
 
+    // Each agent lists the model ids and option values it offers.
+    let providers = some_or_panic(caps.get("providers").and_then(Value::as_array), "providers");
+    let opencode = some_or_panic(
+        providers
+            .iter()
+            .find(|provider| provider.get("agentId") == Some(&json!("opencode"))),
+        "opencode provider",
+    );
+    let model_ids: Vec<&str> = some_or_panic(
+        opencode.get("models").and_then(Value::as_array),
+        "opencode models",
+    )
+    .iter()
+    .filter_map(|model| model.get("id").and_then(Value::as_str))
+    .collect();
+    assert_eq!(model_ids, vec!["default", "opus"], "{opencode}");
+    assert_eq!(opencode.get("currentModel"), Some(&json!("default")));
+    let effort = some_or_panic(
+        opencode
+            .get("options")
+            .and_then(Value::as_array)
+            .and_then(|options| {
+                options
+                    .iter()
+                    .find(|option| option.get("id") == Some(&json!("effort")))
+            }),
+        "effort option",
+    );
+    assert_eq!(
+        effort.get("values"),
+        Some(&json!(["medium", "high", "rejected", "stall"]))
+    );
+
+    // A model or option value the agent does not offer is refused, naming the real ids.
+    let (model_err, model_msg) = h
+        .call_tool(
+            &token,
+            "delegate_task",
+            json!({
+                "task": "Check files",
+                "target": { "agentId": "opencode", "model": "gpt-6.2-sol/high" },
+            }),
+        )
+        .await;
+    assert!(model_err, "expected an unknown-model error: {model_msg}");
+    assert!(
+        model_msg
+            .as_str()
+            .is_some_and(|msg| msg.contains("`opus` (Opus)")),
+        "{model_msg}"
+    );
+    let (option_err, option_msg) = h
+        .call_tool(
+            &token,
+            "thread_launch",
+            json!({
+                "prompt": "hi",
+                "agentId": "opencode",
+                "model": "opus",
+                "options": { "effort": "extreme" },
+            }),
+        )
+        .await;
+    assert!(option_err, "expected an unknown-value error: {option_msg}");
+    assert!(
+        option_msg
+            .as_str()
+            .is_some_and(|msg| msg.contains("`medium` (Medium)")),
+        "{option_msg}"
+    );
+
+    // A model named by its display name resolves to its id, and the options are applied.
+    let (launch_err, launched) = h
+        .call_tool(
+            &token,
+            "thread_launch",
+            json!({
+                "prompt": "hi",
+                "agentId": "opencode",
+                "model": "Opus",
+                "options": { "effort": "High" },
+            }),
+        )
+        .await;
+    assert!(!launch_err, "{launched}");
+    assert_eq!(launched.get("model"), Some(&json!("opus")));
+    assert_eq!(launched.get("options"), Some(&json!({ "effort": "high" })));
+    let launched_id = some_or_panic(
+        launched.get("threadId").and_then(Value::as_str),
+        "launched thread id",
+    );
+    let launched_thread = ok_or_panic(
+        h.state().store.get_thread(launched_id).await,
+        "launched thread",
+    );
+    assert_eq!(launched_thread.model.as_deref(), Some("opus"));
+
     // A child cannot escalate above the parent's runtimeMode.
     let (cap_err, cap_msg) = h
         .call_tool(

@@ -988,6 +988,58 @@ async fn proxy_sandboxes_http_strips_credentials_and_rewrites_redirects() {
 }
 
 #[tokio::test]
+async fn proxy_response_body_outlives_header_timeout() {
+    let (_data_dir, handle) = start_test_daemon().await;
+    let app = build_router(Arc::clone(handle.state()));
+    let (listener, port) = bind_loopback().await;
+    let release_body = Arc::new(tokio::sync::Notify::new());
+    let upstream_signal = Arc::clone(&release_body);
+    let upstream = tokio::spawn(async move {
+        let route = Router::new().route(
+            "/",
+            get(move || {
+                let signal = Arc::clone(&upstream_signal);
+                async move {
+                    Body::from_stream(futures_util::stream::once(async move {
+                        signal.notified().await;
+                        Ok::<_, std::io::Error>(Bytes::from_static(b"late chunk"))
+                    }))
+                }
+            }),
+        );
+        let _ = axum::serve(listener, route).await;
+    });
+    discover_ipv4_ports(&handle, &[port]);
+    let mut rpc = connect_rpc(&handle, handle.state().token.as_str()).await;
+    let preview = open_preview(&mut rpc, port).await;
+    let response = send_http_request(
+        &app,
+        &handle,
+        Method::GET,
+        &preview.proxy_path,
+        &[],
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(31)).await;
+    tokio::task::yield_now().await;
+    tokio::time::resume();
+    release_body.notify_one();
+    let bytes = ok_or_panic(
+        to_bytes(response.into_body(), 64).await,
+        "read delayed preview body",
+    );
+    assert_eq!(bytes.as_ref(), b"late chunk");
+
+    drop(rpc);
+    upstream.abort();
+    handle.shutdown().await;
+}
+
+#[tokio::test]
 async fn proxy_grant_stops_working_when_the_minting_session_expires() {
     let (_data_dir, handle) = start_test_daemon().await;
     let app = build_router(Arc::clone(handle.state()));

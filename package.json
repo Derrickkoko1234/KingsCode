@@ -15,7 +15,7 @@
     "protocol:check": "cargo test -p kingscode-protocol --test ts_drift",
     "check:rust": "cargo clippy --workspace --all-targets -- -D warnings",
     "test:rust": "cargo test --workspace",
-    "test:e2e": "node apps/web/e2e/smoke.mjs",
+    "test:e2e": "node apps/web/e2e/smoke.mjs && node apps/web/e2e/browserMode.mjs",
     "check": "pnpm protocol:check && pnpm build:web && pnpm check:rust && pnpm test:rust"
   },
   "devDependencies": {

@@ -6,12 +6,13 @@ import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
+import { fileURLToPath } from "node:url";
 
 const require = createRequire(new URL("../package.json", import.meta.url));
-const { chromium } = require("playwright");
+export const { chromium } = require("playwright");
 
-const REPO_ROOT = path.resolve(import.meta.dirname, "../../..");
-const WEB_DIST_DIR = path.join(REPO_ROOT, "apps/web/dist");
+export const REPO_ROOT = path.resolve(import.meta.dirname, "../../..");
+export const WEB_DIST_DIR = path.join(REPO_ROOT, "apps/web/dist");
 // What each fake answers once its permission request is approved: fake-acp-agent, fake-claude-cli.
 const APPROVED_REPLY = /^(Approved and executed\.|permission_allowed)$/;
 
@@ -32,7 +33,7 @@ const MIME_TYPES = {
   ".webmanifest": "application/manifest+json; charset=utf-8",
 };
 
-function resolveChromiumExecutable() {
+export function resolveChromiumExecutable() {
   try {
     const defaultPath = chromium.executablePath();
     if (defaultPath && fs.existsSync(defaultPath)) {
@@ -75,7 +76,7 @@ function resolveChromiumExecutable() {
   );
 }
 
-function runCommand(cmd, args, opts = {}) {
+export function runCommand(cmd, args, opts = {}) {
   console.log(`[e2e] $ ${cmd} ${args.join(" ")}`);
   execFileSync(cmd, args, {
     cwd: REPO_ROOT,
@@ -195,7 +196,7 @@ async function spawnTestDaemon(binPath, envVars) {
   return { child, ready };
 }
 
-async function stopDaemon(child) {
+export async function stopDaemon(child) {
   if (!child || child.exitCode !== null || child.signalCode !== null) {
     return;
   }
@@ -634,7 +635,15 @@ async function main() {
   }
 }
 
-main().catch((err) => {
-  console.error("[e2e] FAILED:", err);
-  process.exit(1);
-});
+// Compare real paths so a symlinked checkout can't make the suite silently skip itself.
+const isDirectExecution =
+  typeof process.argv[1] === "string" &&
+  fs.realpathSync(path.resolve(process.argv[1])) ===
+    fs.realpathSync(fileURLToPath(import.meta.url));
+
+if (isDirectExecution) {
+  main().catch((err) => {
+    console.error("[e2e] FAILED:", err);
+    process.exit(1);
+  });
+}

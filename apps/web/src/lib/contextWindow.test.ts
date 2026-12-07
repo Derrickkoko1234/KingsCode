@@ -52,6 +52,28 @@ describe("V2 context window presentation", () => {
     expect(snapshot?.totalProcessedTokens).toBe(10_000);
   });
 
+  it("keeps the instructions split through a compaction and shrinks the conversation", () => {
+    const liveUsage = decodeTokenUsage({
+      usedTokens: 10_000,
+      maxTokens: 200_000,
+      breakdown: {
+        instructionsTokens: 1_500,
+        conversationTokens: 8_500,
+        reservedTokens: 33_000,
+        estimated: false,
+      },
+      updatedAt: "2026-06-19T00:00:00.000Z",
+    });
+    const snapshot = deriveLatestContextWindowSnapshot([compactionEntry(null)], liveUsage);
+    expect(snapshot?.usedTokens).toBe(2_000);
+    expect(snapshot?.breakdown).toEqual({
+      instructionsTokens: 1_500,
+      conversationTokens: 500,
+      reservedTokens: 33_000,
+      estimated: false,
+    });
+  });
+
   it("ignores a retired provider thread's compaction after a provider switch", () => {
     const activeProviderThread = {
       id: ProviderThreadId.make("acp-thread"),

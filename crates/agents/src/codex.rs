@@ -17,8 +17,8 @@ use kingscode_core::rules::{RuleVerdict, permission_subject, rule_candidate};
 use kingscode_protocol::{
     AcpAgentConfig, AgentAccount, AgentAuthMethod, AgentAuthMethodKind, AgentAuthState,
     AgentConfigChoice, AgentConfigOption, AgentConfigValue, AgentProbe, ApprovalDecision,
-    ApprovalStatus, AttachmentRef, DurableEvent, EphemeralDelta, InteractionMode, PlanEntry,
-    ProviderRetryStatus, ThreadStatus, TurnFailureClass, TurnStatus, UserInputAction,
+    ApprovalStatus, AttachmentRef, ContextBreakdown, DurableEvent, EphemeralDelta, InteractionMode,
+    PlanEntry, ProviderRetryStatus, ThreadStatus, TurnFailureClass, TurnStatus, UserInputAction,
     UserInputStatus,
 };
 use serde_json::{Value, json};
@@ -608,6 +608,8 @@ pub fn spawn_codex_session_actor(
             mode_known: false,
             fresh_thread_note: false,
             file_changes: HashMap::new(),
+            context_instructions: None,
+            context_instructions_looked_up: false,
         };
         actor.run(cmd_rx).await;
     });
@@ -670,6 +672,8 @@ struct TurnState {
     context_size: Option<i64>,
     /// Codex is retrying the model request: `(attempt, max attempts, message)`.
     retry: Option<(u32, Option<u32>, String)>,
+    /// A rough token count of the prompt that started the turn (four characters a token).
+    prompt_tokens: u64,
 }
 
 impl TurnState {
@@ -695,6 +699,7 @@ impl TurnState {
             context_used: None,
             context_size: None,
             retry: None,
+            prompt_tokens: 0,
         }
     }
 }
@@ -808,6 +813,11 @@ struct CodexActor {
     fresh_thread_note: bool,
     /// Changes of `fileChange` items seen so far, by item id, for their approval requests.
     file_changes: HashMap<String, Value>,
+    /// Estimated tokens of Codex's instructions and tools: the thread's first request less its
+    /// prompt, or the last estimate stored for a resumed thread.
+    context_instructions: Option<u64>,
+    /// Whether the stored estimate was looked up already.
+    context_instructions_looked_up: bool,
 }
 
 impl CodexActor {
@@ -1201,11 +1211,12 @@ impl CodexActor {
         // A Stop that arrived with no turn running must not cut this one short.
         self.interrupt_deadline = None;
         self.increment_active_turns();
-        self.turn = Some(TurnState::new(
-            turn_id,
-            pre_commit_sha,
-            prompt.interaction_mode,
-        ));
+        let mut turn = TurnState::new(turn_id, pre_commit_sha, prompt.interaction_mode);
+        turn.prompt_tokens = match u64::try_from(prompt.text.chars().count().div_ceil(4)) {
+            Ok(tokens) => tokens,
+            Err(_) => u64::MAX,
+        };
+        self.turn = Some(turn);
         self.pending_prompt = Some(prompt);
         if self.process.is_none() {
             self.spawn_process().await;
@@ -2030,6 +2041,46 @@ impl CodexActor {
         }
     }
 
+    /// Codex does not say how much of its context is instructions and tools, so this estimates
+    /// it once per thread. The thread's first request (its running total is still that one
+    /// request) carries the instructions, tools and first prompt, so less the prompt it is the
+    /// instructions. A resumed thread reuses the estimate stored with its earlier usage.
+    async fn context_instructions(
+        &mut self,
+        usage: Option<&Value>,
+        used: u64,
+        prompt_tokens: u64,
+    ) -> Option<u64> {
+        if self.context_instructions.is_some() {
+            return self.context_instructions;
+        }
+        let total = usage
+            .and_then(|usage| usage.pointer("/total/totalTokens"))
+            .and_then(Value::as_u64);
+        let input = usage
+            .and_then(|usage| usage.pointer("/last/inputTokens"))
+            .and_then(Value::as_u64);
+        if self.config.existing_session_id.is_none()
+            && total == Some(used)
+            && let Some(input) = input
+        {
+            self.context_instructions = Some(input.saturating_sub(prompt_tokens));
+        } else if !self.context_instructions_looked_up {
+            self.context_instructions_looked_up = true;
+            match self
+                .store
+                .latest_context_breakdown(&self.config.thread_id)
+                .await
+            {
+                Ok(breakdown) => {
+                    self.context_instructions = breakdown.map(|breakdown| breakdown.instructions);
+                }
+                Err(err) => warn!(error = %err, "could not read the stored context breakdown"),
+            }
+        }
+        self.context_instructions
+    }
+
     async fn handle_notification(&mut self, message: &Value) {
         let method = match str_field(message, "method") {
             Some(method) => method.to_string(),
@@ -2136,6 +2187,10 @@ impl CodexActor {
                 if let (Some(used), Some(size)) = (used, size) {
                     turn.context_used = i64::try_from(used).ok();
                     turn.context_size = i64::try_from(size).ok();
+                    let breakdown = self
+                        .context_instructions(usage, used, turn.prompt_tokens)
+                        .await
+                        .map(|instructions| ContextBreakdown::split(used, instructions, 0, true));
                     self.append_event(
                         Some(&turn.turn_id),
                         DurableEvent::ContextUsage {
@@ -2145,6 +2200,7 @@ impl CodexActor {
                             size,
                             cost_usd: None,
                             auto_compact_threshold: None,
+                            breakdown,
                         },
                     )
                     .await;

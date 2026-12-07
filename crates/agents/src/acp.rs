@@ -2552,6 +2552,7 @@ impl AcpActor {
                             &self.config.env,
                             size,
                         ),
+                        breakdown: None,
                     },
                 )
                 .await;

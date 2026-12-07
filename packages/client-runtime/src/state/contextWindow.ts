@@ -1,5 +1,6 @@
 import {
   resolveIdleCompaction,
+  type ContextWindowBreakdown,
   type ModelSelection,
   type OrchestrationV2ProviderTurn,
   type OrchestrationV2ProviderTurnTokenUsage,
@@ -76,6 +77,24 @@ export function latestProviderTurnTokenUsage(
   );
 }
 
+/**
+ * `source`'s split applied to `usedTokens`: the instructions and tools stay as reported (they
+ * do not change with the conversation), and the conversation is the rest.
+ */
+function splitContextWindow(
+  usedTokens: number,
+  source: ContextWindowBreakdown | null | undefined,
+): ContextWindowBreakdown | null {
+  if (source == null) return null;
+  const instructionsTokens = Math.min(Math.max(0, source.instructionsTokens), usedTokens);
+  return {
+    instructionsTokens,
+    conversationTokens: usedTokens - instructionsTokens,
+    reservedTokens: Math.max(0, source.reservedTokens),
+    estimated: source.estimated,
+  };
+}
+
 type CompactionItem = Extract<ThreadStructureTurnItem, { readonly type: "compaction" }>;
 
 // A retired provider thread's items say nothing about the active conversation.
@@ -94,6 +113,7 @@ function compactionSnapshot(
   item: CompactionItem,
   maxTokens: number | null,
   updatedAt: string,
+  breakdown: ContextWindowBreakdown | null | undefined,
 ): ContextWindowSnapshot | null {
   const usedTokens = asFiniteNumber(item.afterTokenCount);
   if (usedTokens === null || usedTokens < 0) return null;
@@ -119,6 +139,7 @@ function compactionSnapshot(
     durationMs: null,
     compactsAutomatically: true,
     autoCompactThreshold: null,
+    breakdown: splitContextWindow(usedTokens, breakdown),
     cost: null,
     updatedAt,
   };
@@ -151,6 +172,7 @@ export function deriveLatestContextWindowSnapshot(
         latestCompletedCompaction,
         liveUsage?.maxTokens ?? asFiniteNumber(providerThread?.contextUsage?.maxTokens),
         compactedAt,
+        liveUsage?.breakdown ?? providerThread?.contextUsage?.breakdown,
       );
     }
   }
@@ -183,6 +205,7 @@ export function deriveLatestContextWindowSnapshot(
       durationMs: null,
       compactsAutomatically: true,
       autoCompactThreshold: liveUsage.autoCompactThreshold ?? null,
+      breakdown: splitContextWindow(usedTokens, liveUsage.breakdown),
       cost: null,
       updatedAt: liveUsage.updatedAt,
     };
@@ -219,6 +242,7 @@ export function deriveLatestContextWindowSnapshot(
       compactsAutomatically: providerUsage.compactsAutomatically ?? null,
       cost: providerUsage.cost ?? null,
       autoCompactThreshold: providerUsage.autoCompactThreshold ?? null,
+      breakdown: splitContextWindow(usedTokens, providerUsage.breakdown),
       updatedAt: DateTime.formatIso(providerUsageUpdatedAt),
     };
   }
@@ -231,6 +255,7 @@ export function deriveLatestContextWindowSnapshot(
       item,
       null,
       DateTime.formatIso(item.startedAt ?? item.updatedAt),
+      null,
     );
     if (snapshot !== null) return snapshot;
   }

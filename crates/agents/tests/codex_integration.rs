@@ -13,10 +13,10 @@ use kingscode_core::queue::NewQueuedMessage;
 use kingscode_core::{CoreDb, CoreStore, ThreadBroadcastItem};
 use kingscode_env::EnvResolver;
 use kingscode_protocol::{
-    AgentAuthState, AgentConfigValue, AppSettings, ApprovalDecision, DurableEvent, EphemeralDelta,
-    InteractionMode, ProjectAddParams, ProjectTrackedFolder, ProjectUpdateParams, ProviderKind,
-    ProviderRetryStatus, ThreadCreateParams, ThreadStatus, TurnFailureClass, TurnStatus,
-    UserInputAction,
+    AgentAuthState, AgentConfigValue, AppSettings, ApprovalDecision, ContextBreakdown,
+    DurableEvent, EphemeralDelta, InteractionMode, ProjectAddParams, ProjectTrackedFolder,
+    ProjectUpdateParams, ProviderKind, ProviderRetryStatus, ThreadCreateParams, ThreadStatus,
+    TurnFailureClass, TurnStatus, UserInputAction,
 };
 use serde_json::{Value, json};
 
@@ -281,11 +281,19 @@ async fn codex_streams_reasoning_and_text_and_resumes_its_thread() {
         .collect();
     assert_eq!(delta_ids.len(), 2);
     assert!(delta_ids.iter().all(|id| *id == message_id.as_str()));
+    // The first request (300 input tokens) less the prompt (~3 tokens) estimates the
+    // instructions and tools.
     assert!(events.iter().any(|event| matches!(
         event,
         DurableEvent::ContextUsage {
             used: 321,
             size: 200_000,
+            breakdown: Some(ContextBreakdown {
+                instructions: 297,
+                conversation: 24,
+                reserved: 0,
+                estimated: true,
+            }),
             ..
         }
     )));

@@ -781,25 +781,7 @@ pub const IDLE_COMPACTION_PROMPT: &str = "/compact";
 /// The idle compaction mode for a provider instance: its own override unless that is
 /// `default`, else the environment-wide one (`resolveIdleCompaction` in the UI).
 pub fn resolve_idle_compaction(view: &UiSettingsView, instance_id: &str) -> String {
-    let instance = view
-        .value("providerInstances")
-        .and_then(|instances| instances.get(instance_id))
-        .and_then(|instance| instance.get("config"))
-        .and_then(|config| config.get("idleCompaction"))
-        .and_then(Value::as_str);
-    if let Some(mode) = instance
-        && mode != "default"
-    {
-        return mode.to_string();
-    }
-    if let Some(mode) = view.value("idleCompaction").and_then(Value::as_str) {
-        return mode.to_string();
-    }
-    match view.value("compactIdleThreads") {
-        Some(Value::String(mode)) => mode.clone(),
-        Some(Value::Bool(true)) => "beforeCacheExpires".to_string(),
-        _ => "onReturn".to_string(),
-    }
+    kingscode_agents::idle_compaction::idle_compaction_mode(&view.0, instance_id)
 }
 
 /// Whether an idle Claude thread is due its "Before the cache expires" compaction: it is over
@@ -819,22 +801,7 @@ pub fn is_idle_compaction_due(
             .contains(&idle_ms)
 }
 
-/// The UI provider instance of a Claude thread, or `None` for other agents, which would get
-/// `/compact` as a plain prompt. The built-in native `claude-code` agent is the default
-/// `claudeAgent` instance; other agents keep their id as the instance id
-/// (`instanceIdForAgentId` in the adapter).
-pub fn claude_instance_id(
-    provider: kingscode_protocol::ProviderKind,
-    agent_id: &str,
-) -> Option<&str> {
-    if agent_id == "claude-code" {
-        return Some("claudeAgent");
-    }
-    if provider == kingscode_protocol::ProviderKind::ClaudeCode || agent_id == "claude-agent-acp" {
-        return Some(agent_id);
-    }
-    agent_id.starts_with("claudeAgent_").then_some(agent_id)
-}
+pub use kingscode_agents::idle_compaction::claude_instance_id;
 
 /// Checks idle Claude threads every minute and sends `/compact` to the ones whose prompt cache
 /// is about to expire, when their idle compaction mode is "Before the cache expires".

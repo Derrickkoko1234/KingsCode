@@ -14,7 +14,7 @@ import {
 } from "@t3tools/shared/usageLimits";
 import { formatDuration, limitsNotice } from "@t3tools/shared/usageLimitsCopy";
 import { Link } from "@tanstack/react-router";
-import { msg, useGT, useLocale, useMessages } from "gt-react";
+import { msg, useGT, useMessages } from "gt-react";
 import type { ReactNode } from "react";
 
 import { usePrimarySettings } from "../../hooks/useSettings";
@@ -24,7 +24,7 @@ import { formatContextWindowTokens } from "../../lib/contextWindow";
 import { cn } from "../../lib/utils";
 import { formatUpcomingTimestamp } from "../../timestampFormat";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
-import { formatContextWindowCompactionMessage } from "./compaction.logic";
+import { ContextWindowCard } from "./ContextWindowCard";
 import { ThreadDetailsSection } from "./ThreadDetailsSection";
 import {
   nextPoolReset,
@@ -132,35 +132,9 @@ export function describeContextWindowUsage(usage: ContextWindowSnapshot) {
   return { maxTokens, used, threshold, tick, tone };
 }
 
-/** The context window's tooltip lines: percentage, token counts and the auto-compaction point. */
+/** The context window's tooltip: the context window card. */
 export function ContextWindowTooltipContent({ usage }: { readonly usage: ContextWindowSnapshot }) {
-  const { maxTokens, used, threshold } = describeContextWindowUsage(usage);
-  const gt = useGT();
-  const m = useMessages();
-  const locale = useLocale();
-  const usedTokens = formatContextWindowTokens(usage.usedTokens);
-  return (
-    <>
-      <span className="text-foreground">
-        {used !== null
-          ? gt("Context: {used}% used", { used })
-          : gt("Context: {usedTokens} tokens used", { usedTokens })}
-      </span>
-      {maxTokens !== null ? (
-        <span className="text-muted-foreground">
-          {gt("{used} of {max} tokens", {
-            used: usage.usedTokens.toLocaleString(locale),
-            max: maxTokens.toLocaleString(locale),
-          })}
-        </span>
-      ) : null}
-      {threshold !== null && threshold > 0 ? (
-        <span className="text-muted-foreground">
-          {formatContextWindowCompactionMessage(threshold, m)}
-        </span>
-      ) : null}
-    </>
-  );
+  return <ContextWindowCard usage={usage} />;
 }
 
 /** The thread's context window. The bar fills as context is used; the tick marks auto-compaction. */

@@ -123,6 +123,7 @@ import type {
   ThreadWorktreeOccupantsResult,
   ThreadsSubscribeResult,
   Turn as DaemonTurn,
+  ContextBreakdown as DaemonContextBreakdown,
   UserInputRespondParams,
   WorkspaceGetMetadataResult as DaemonWorkspaceGetMetadataResult,
   WorkspaceListEntriesResult as DaemonWorkspaceListEntriesResult,
@@ -258,6 +259,7 @@ import {
   type WorkspaceListFoldersResult,
   type WorkspaceScanFoldersInput,
   type WorkspaceScanFoldersResult,
+  type ContextWindowBreakdown,
   type OrchestrationV2ProviderThread,
   type OrchestrationV2ProviderTurnTokenUsage,
   type OrchestrationV2Run,
@@ -1012,15 +1014,33 @@ function nonNegativeIntOrUndefined(value: number | null | undefined): number | u
   return Math.max(0, Math.trunc(value));
 }
 
+/** A turn's newest `context_usage` event. */
+interface DaemonContextUsage {
+  readonly used: number;
+  readonly size: number;
+  readonly autoCompactThreshold: number | null;
+  readonly breakdown: DaemonContextBreakdown | null;
+  readonly updatedAt: DateTime.Utc;
+}
+
+/** The daemon's context split, in the contract's shape. */
+function contextWindowBreakdown(
+  breakdown: DaemonContextBreakdown | null,
+): ContextWindowBreakdown | undefined {
+  if (breakdown === null) return undefined;
+  const instructionsTokens = nonNegativeIntOrUndefined(breakdown.instructions);
+  const conversationTokens = nonNegativeIntOrUndefined(breakdown.conversation);
+  if (instructionsTokens === undefined || conversationTokens === undefined) return undefined;
+  return {
+    instructionsTokens,
+    conversationTokens,
+    reservedTokens: nonNegativeIntOrUndefined(breakdown.reserved) ?? 0,
+    estimated: breakdown.estimated,
+  };
+}
+
 function buildProviderTurnTokenUsage(
-  usageEvt:
-    | {
-        readonly used: number;
-        readonly size: number;
-        readonly autoCompactThreshold: number | null;
-        readonly updatedAt: DateTime.Utc;
-      }
-    | undefined,
+  usageEvt: DaemonContextUsage | undefined,
   turn: DaemonTurn | undefined,
 ): OrchestrationV2ProviderTurnTokenUsage | undefined {
   const inputTokens = nonNegativeIntOrUndefined(turn?.inputTokens);
@@ -1030,10 +1050,12 @@ function buildProviderTurnTokenUsage(
     const maxTokens =
       Number.isFinite(usageEvt.size) && usageEvt.size > 0 ? Math.trunc(usageEvt.size) : null;
     const autoCompactThreshold = nonNegativeIntOrUndefined(usageEvt.autoCompactThreshold);
+    const breakdown = contextWindowBreakdown(usageEvt.breakdown);
     return {
       usedTokens,
       maxTokens,
       ...(autoCompactThreshold ? { autoCompactThreshold } : {}),
+      ...(breakdown !== undefined ? { breakdown } : {}),
       ...(inputTokens !== undefined ? { inputTokens } : {}),
       ...(outputTokens !== undefined ? { outputTokens } : {}),
       updatedAt: DateTime.formatIso(usageEvt.updatedAt),
@@ -3702,15 +3724,7 @@ export class IncrementalThreadProjection {
   private readonly userInputItemIndexById = new Map<string, number>();
   private readonly providerRetryItemIndexByTurnId = new Map<string, number>();
   private readonly userInputSpecsById = new Map<string, UserInputPromptSpec>();
-  private readonly contextUsageByTurnId = new Map<
-    string,
-    {
-      readonly used: number;
-      readonly size: number;
-      readonly autoCompactThreshold: number | null;
-      readonly updatedAt: DateTime.Utc;
-    }
-  >();
+  private readonly contextUsageByTurnId = new Map<string, DaemonContextUsage>();
   private latestQueue: ReadonlyArray<DaemonQueuedMessage> = [];
   private setupFailure: { readonly message: string; readonly atMs: number } | null = null;
 
@@ -4744,6 +4758,7 @@ export class IncrementalThreadProjection {
           used: evt.used,
           size: evt.size,
           autoCompactThreshold: evt.auto_compact_threshold ?? null,
+          breakdown: evt.breakdown ?? null,
           updatedAt: evtTimestamp,
         });
         break;

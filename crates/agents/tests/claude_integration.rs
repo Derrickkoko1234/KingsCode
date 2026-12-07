@@ -17,9 +17,9 @@ use kingscode_protocol::ProjectUpdateParams;
 use kingscode_protocol::{
     AgentAuthMethodKind, AgentAuthState, AgentConfigValue, AppSettings, ApprovalDecision,
     ApprovalRuleDecision, ApprovalRulesUpsertParams, ApprovalStatus, CheckpointFileSummary,
-    DurableEvent, EphemeralDelta, InteractionMode, PendingRequestKind, ProjectAddParams,
-    ProviderKind, ProviderRetryStatus, RuntimeMode, ThreadCreateParams, ThreadStatus, TurnStatus,
-    UserInputAction, UserInputStatus,
+    ContextBreakdown, DurableEvent, EphemeralDelta, InteractionMode, PendingRequestKind,
+    ProjectAddParams, ProviderKind, ProviderRetryStatus, RuntimeMode, ThreadCreateParams,
+    ThreadStatus, TurnStatus, UserInputAction, UserInputStatus,
 };
 use kingscode_test_fixtures::fake_claude_cli_bin_path;
 use parking_lot::Mutex;
@@ -282,6 +282,24 @@ async fn claude_streams_thinking_and_text_persists_session_and_survives_drift() 
         ev,
         DurableEvent::ContextUsage { used: 120, cost_usd: Some(cost), .. } if (*cost - 0.0042).abs() < 1e-9
     )));
+    // `get_context_usage`: the system prompt, tools and skills (100) are the instructions, the
+    // rest of the 120 the conversation; the autocompact buffer is reserved.
+    assert!(
+        events.iter().any(|ev| matches!(
+            ev,
+            DurableEvent::ContextUsage {
+                used: 120,
+                breakdown: Some(ContextBreakdown {
+                    instructions: 100,
+                    conversation: 20,
+                    reserved: 33_000,
+                    estimated: false,
+                }),
+                ..
+            }
+        )),
+        "{events:#?}"
+    );
     assert!(matches!(
         events.last(),
         Some(DurableEvent::TurnCompleted { .. })
@@ -1499,6 +1517,125 @@ async fn claude_ask_user_question_prompts_even_under_full_access_and_populates_a
             DurableEvent::MessageCompleted { text, .. } if text == "ask_user_answers:{}"
         )),
         "{events2:#?}"
+    );
+
+    fx.manager.shutdown_all().await;
+}
+
+/// A long-idle session resuming: the CLI's `resume_return` dialog becomes a "Resume session"
+/// question keyed by its text, and the answer goes back as the dialog's result.
+#[tokio::test]
+async fn claude_resume_return_dialog_asks_whether_to_compact() {
+    let fx = setup(None).await;
+    let mut sub = ok_or_panic(
+        fx.store.subscribe_thread(&fx.thread_id, 0).await,
+        "subscribe",
+    );
+    let question =
+        "This session is 2h 14m old and uses 312,000 tokens. Compact it before continuing?";
+
+    fx.send("trigger_resume_return").await;
+    let request_id = match wait_for_event(&mut sub.live_rx, |ev| {
+        matches!(ev, DurableEvent::UserInputRequested { .. })
+    })
+    .await
+    {
+        DurableEvent::UserInputRequested {
+            request_id,
+            message,
+            requested_schema,
+            ..
+        } => {
+            assert_eq!(message, question);
+            let field = requested_schema
+                .pointer("/properties")
+                .and_then(|p| p.get(question));
+            assert_eq!(
+                field.and_then(|field| field.pointer("/oneOf/0/const")),
+                Some(&json!("Compact and continue"))
+            );
+            request_id
+        }
+        other => panic!("expected UserInputRequested, got {other:?}"),
+    };
+    ok_or_panic(
+        fx.manager
+            .respond_user_input(
+                &fx.thread_id,
+                &request_id,
+                UserInputAction::Accept,
+                Some(json!({ question: "Compact and continue" })),
+            )
+            .await,
+        "respond accept",
+    );
+    let events = durable_events(&collect_until(&mut sub.live_rx, is_turn_end).await);
+    assert!(
+        events.iter().any(|ev| matches!(
+            ev,
+            DurableEvent::MessageCompleted { text, .. }
+                if text == "resume_return:completed:compact"
+        )),
+        "{events:#?}"
+    );
+
+    // Declining keeps the full history.
+    fx.send("trigger_resume_return").await;
+    let request_id = match wait_for_event(&mut sub.live_rx, |ev| {
+        matches!(ev, DurableEvent::UserInputRequested { .. })
+    })
+    .await
+    {
+        DurableEvent::UserInputRequested { request_id, .. } => request_id,
+        other => panic!("expected UserInputRequested, got {other:?}"),
+    };
+    ok_or_panic(
+        fx.manager
+            .respond_user_input(&fx.thread_id, &request_id, UserInputAction::Decline, None)
+            .await,
+        "respond decline",
+    );
+    let events = durable_events(&collect_until(&mut sub.live_rx, is_turn_end).await);
+    assert!(
+        events.iter().any(|ev| matches!(
+            ev,
+            DurableEvent::MessageCompleted { text, .. }
+                if text == "resume_return:completed:continue"
+        )),
+        "{events:#?}"
+    );
+
+    fx.manager.shutdown_all().await;
+}
+
+/// With idle compaction off, the session never declares the dialog, so the CLI never asks.
+#[tokio::test]
+async fn claude_resume_return_dialog_is_not_declared_when_idle_compaction_is_off() {
+    let fx = setup(None).await;
+    ok_or_panic(
+        fx.store
+            .set_ui_settings(&json!({ "idleCompaction": "off" }))
+            .await,
+        "set_ui_settings",
+    );
+    let mut sub = ok_or_panic(
+        fx.store.subscribe_thread(&fx.thread_id, 0).await,
+        "subscribe",
+    );
+    fx.send("trigger_resume_return").await;
+    let events = durable_events(&collect_until(&mut sub.live_rx, is_turn_end).await);
+    assert!(
+        events.iter().any(|ev| matches!(
+            ev,
+            DurableEvent::MessageCompleted { text, .. } if text == "resume_return:undeclared"
+        )),
+        "{events:#?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|ev| matches!(ev, DurableEvent::UserInputRequested { .. })),
+        "{events:#?}"
     );
 
     fx.manager.shutdown_all().await;

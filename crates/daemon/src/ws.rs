@@ -1041,6 +1041,21 @@ async fn dispatch_rpc_inner(
     }
 
     match method {
+        "peerLinks.subscribeThread" => {
+            crate::peer_links::subscribe(state, params, reply_tx, subs, req_seq, start_after).await
+        }
+        "peerLinks.list"
+        | "peerLinks.names"
+        | "peerLinks.link"
+        | "peerLinks.unlink"
+        | "peerLinks.answerRequest"
+        | "peerLinks.threadHistoryPage"
+        | "peerLinks.threadItem"
+        | "peerLinks.pairClient"
+        | "peerLinks.pairLink"
+        | "peerLinks.unsubscribeThread" => {
+            crate::peer_links::dispatch(state, auth, method, params, subs, req_seq).await
+        }
         other if crate::automation_rpc::handles(other) => {
             crate::automation_rpc::dispatch(state, other, params, reply_tx, req_seq, subs).await
         }
@@ -2129,6 +2144,13 @@ async fn dispatch_rpc_inner(
                 Ok(p) => p,
                 Err(e) => return Err(e),
             };
+            // Link-card answers must claim the separate request row before any exchange.
+            if crate::peer_links::is_link_card_id(&parsed.request_id) {
+                return Err(RpcError {
+                    code: "invalid_params".to_string(),
+                    message: "Use peerLinks.answerRequest for link requests".to_string(),
+                });
+            }
             let res = match state
                 .agent_manager
                 .respond_user_input(
@@ -3707,8 +3729,26 @@ mod branch_naming_tests {
 /// attaching persisted delegated subagent metadata from creation time.
 pub(crate) async fn create_thread_internal(
     state: &Arc<DaemonState>,
+    parsed: ThreadCreateParams,
+    subagent: Option<kingscode_protocol::ThreadSubagentMeta>,
+) -> Result<kingscode_protocol::Thread, RpcError> {
+    create_thread_with_origin(state, parsed, subagent, None).await
+}
+
+/// Creates a peer thread with its credential owner and runtime ceiling on the initial row.
+pub(crate) async fn create_peer_thread_internal(
+    state: &Arc<DaemonState>,
+    parsed: ThreadCreateParams,
+    origin: kingscode_core::PeerThreadOrigin,
+) -> Result<kingscode_protocol::Thread, RpcError> {
+    create_thread_with_origin(state, parsed, None, Some(origin)).await
+}
+
+async fn create_thread_with_origin(
+    state: &Arc<DaemonState>,
     mut parsed: ThreadCreateParams,
     subagent: Option<kingscode_protocol::ThreadSubagentMeta>,
+    origin: Option<kingscode_core::PeerThreadOrigin>,
 ) -> Result<kingscode_protocol::Thread, RpcError> {
     let settings = match state.store.get_settings().await {
         Ok(s) => s,
@@ -3723,11 +3763,21 @@ pub(crate) async fn create_thread_internal(
             Ok(pair) => pair,
             Err(e) => return Err(e),
         };
-    let thread = match state
-        .store
-        .create_thread_with_subagent(parsed, &settings.default_agent_id, subagent)
-        .await
-    {
+    let created = match origin {
+        Some(origin) => {
+            state
+                .store
+                .create_peer_thread(parsed, &settings.default_agent_id, origin)
+                .await
+        }
+        None => {
+            state
+                .store
+                .create_thread_with_subagent(parsed, &settings.default_agent_id, subagent)
+                .await
+        }
+    };
+    let thread = match created {
         Ok(t) => t,
         Err(err) => return Err(map_core_error(err)),
     };

@@ -6,9 +6,9 @@ KingsCode runs the T3 Code web UI against its own Rust daemon. `apps/web/src/cli
 
 | Status          | Meaning                                                                                                                                                                                                                                                                          | Count |
 | --------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----- |
-| **wired**       | The adapter does the work, through the daemon or Tauri. It may cover only part of what T3's server does.                                                                                                                                                                         | 90    |
-| **empty**       | Returns a schema-correct empty value because "there is nothing" is true. A subscription sends it once and stays open. Two background reports with no result (`server.reportClientActivity`, `pullRequests.invalidate`) are accepted, since KingsCode has nothing to do for them. | 32    |
-| **unavailable** | Fails with "&lt;Feature&gt; isn't available in KingsCode yet." Used for actions, and for reads where an empty answer would be false (a diff, a search, a usage total).                                                                                                           | 135   |
+| **wired**       | The adapter does the work, through the daemon or Tauri. It may cover only part of what T3's server does.                                                                                                                                                                         | 100   |
+| **empty**       | Returns a schema-correct empty value because "there is nothing" is true. A subscription sends it once and stays open. Two background reports with no result (`server.reportClientActivity`, `pullRequests.invalidate`) are accepted, since KingsCode has nothing to do for them. | 30    |
+| **unavailable** | Fails with "&lt;Feature&gt; isn't available in KingsCode yet." Used for actions, and for reads where an empty answer would be false (a diff, a search, a usage total).                                                                                                           | 127   |
 | **stream-idle** | An event feed with nothing to report: it stays open and never emits.                                                                                                                                                                                                             | 4     |
 
 Total: 261 methods (`WS_METHODS` and `ORCHESTRATION_V2_WS_METHODS`).
@@ -311,19 +311,23 @@ This table is per method, so it doesn't show these:
 | Method                        | Kind     | Status          | UI use                                                                                   |
 | ----------------------------- | -------- | --------------- | ---------------------------------------------------------------------------------------- |
 | `subscribeAuthAccess`         | stream   | **empty**       | Connections settings: pairing links and clients                                          |
-| `peerLinks.list`              | query    | **empty**       | Linked environments in settings                                                          |
-| `peerLinks.names`             | query    | **empty**       | Names of linked environments                                                             |
-| `peerLinks.link`              | mutation | **unavailable** | Link an environment. Fails as "Linking environments"                                     |
-| `peerLinks.unlink`            | mutation | **unavailable** | Unlink. Fails as "Unlinking environments"                                                |
-| `peerLinks.answerRequest`     | mutation | **unavailable** | Answer a link request. Fails as "Answering environment link requests"                    |
-| `peerLinks.subscribeThread`   | stream   | **unavailable** | A linked environment's thread. Fails as "Viewing threads from linked environments"       |
-| `peerLinks.threadHistoryPage` | query    | **unavailable** | Older history of that thread. Fails as "Viewing threads from linked environments"        |
-| `peerLinks.threadItem`        | query    | **unavailable** | One entry of that thread. Fails as "Viewing threads from linked environments"            |
-| `peerLinks.pairClient`        | mutation | **unavailable** | Pair with a linked environment. Fails as "Pairing with a linked environment"             |
-| `peerLinks.pairLink`          | mutation | **unavailable** | Pair with a linked environment. Fails as "Pairing with a linked environment"             |
+| `peerLinks.list`              | query    | **wired** | Lists directional links with health and expiry in Connections |
+| `peerLinks.names`             | query    | **wired** | Supplies unexpired link names to thread readers |
+| `peerLinks.link`              | mutation | **wired** | Links a peer with its one-use code and ordered verified addresses |
+| `peerLinks.unlink`            | mutation | **wired** | Removes the link and reports whether the session ended on the peer |
+| `peerLinks.answerRequest`     | mutation | **wired** | Answers an agent’s link request and records its outcome in the timeline |
+| `peerLinks.subscribeThread`   | stream   | **wired** | Projects the initial linked thread snapshot and subsequent live updates |
+| `peerLinks.threadHistoryPage` | query    | **wired** | Projects older turns and merges them into the linked view |
+| `peerLinks.threadItem`        | query    | **wired** | Projects one item and hydrates spilled text output |
+| `peerLinks.pairClient`        | mutation | **wired** | Requests a direct client pairing credential through an eligible link |
+| `peerLinks.pairLink`          | mutation | **wired** | Requests a peer-link pairing credential through an eligible link |
 | `guestShare.create`           | mutation | **unavailable** | Guest share link. Fails as "Guest sharing"                                               |
 | `cloud.getRelayClientStatus`  | query    | **unavailable** | Relay check while linking to the cloud. Fails as "Remote access through the cloud relay" |
 | `cloud.installRelayClient`    | stream   | **unavailable** | Relay install. Fails as "Installing the cloud relay client"                              |
+
+Linked environments use the KingsCode peer-link protocol version 1 and appear when enabled in Labs. On the issuing environment, open **Sharing & access → Authorized clients → Pair peer** and choose the access level, project scope, and workspace policy. Paste its code into **Link environment** on the consuming environment. The automatic mint grants access to all registered projects with worktree-only execution and delegated pairing disabled. Delegated pairing requires explicit permission on a full-access, all-project link with local and worktree execution allowed.
+
+Use a verified HTTPS endpoint or an explicitly entered loopback URL, such as an SSH forward on the consuming machine. Linked views support timeline text and tool text, with attachments and images outside this phase. The peer transport connects KingsCode daemons. Threads created with a worktree-only grant retain that workspace requirement for follow-up turns.
 
 ## Workflows, scheduled tasks and agent requests
 

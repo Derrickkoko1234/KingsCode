@@ -202,15 +202,14 @@ describe("KingsCode feature gating", () => {
     expect(searchSettings("welcome page").some((item) => item.id === "welcome-page")).toBe(true);
   });
 
-  it("enables serverless remote access while hiding cloud relay, guest links, peer links, and mobile app promos", () => {
+  it("enables serverless remote access and peer links while hiding cloud relay, guest links, and mobile app promos", () => {
     expect(KINGSCODE_SUPPORTS.remoteAccess).toBe(true);
     expect(KINGSCODE_SUPPORTS.cloudRelay).toBe(false);
     expect(KINGSCODE_SUPPORTS.guestLinks).toBe(false);
-    expect(KINGSCODE_SUPPORTS.peerLinks).toBe(false);
+    expect(KINGSCODE_SUPPORTS.peerLinks).toBe(true);
     expect(KINGSCODE_SUPPORTS.mobileApp).toBe(false);
 
-    // Even if cloud config and peer-link hosts were reported available, disabled flags keep them
-    // out of both Settings search and the Command Palette's settings items.
+    // Exercise the settings surfaced when the active daemon supports peer links.
     const available = filterAvailableSettingsSearchItems({
       hasCloudPublicConfig: true,
       hasEnvironment: true,
@@ -227,6 +226,8 @@ describe("KingsCode feature gating", () => {
     expect(paletteSettingsIds.has("remote-environments")).toBe(true);
     expect(paletteSettingsIds.has("connections-environment")).toBe(true);
     expect(paletteSettingsIds.has("network-access")).toBe(true);
+    expect(paletteSettingsIds.has("linked-environments")).toBe(true);
+    expect(paletteSettingsIds.has("linked-environments-beta")).toBe(true);
 
     for (const hiddenId of [
       "t3-connect",
@@ -234,8 +235,6 @@ describe("KingsCode feature gating", () => {
       "hold-webhooks-while-offline",
       "publish-agent-activity",
       "guest-links",
-      "linked-environments",
-      "linked-environments-beta",
       "mobile-app",
     ]) {
       expect(paletteSettingsIds.has(hiddenId), hiddenId).toBe(false);

@@ -1,3 +1,4 @@
+import { randomUUID } from "../lib/utils";
 /**
  * Protocol adapter translating between the KingsCode Rust daemon's domain/RPC
  * types (`@kingscode/protocol`) and `@t3tools/client-runtime`'s Effect RPC
@@ -144,6 +145,22 @@ import {
   type ServerProviderUsageLimits,
   type UsagePricing,
   type UsageSummaryInput,
+  AuthAccessReadScope,
+  AuthAccessWriteScope,
+  AuthEnvironmentScope,
+  AuthMcpClientAccess,
+  AuthOrchestrationReadScope,
+  authScopeRequiredResponse,
+  EnvironmentAuthorizationError,
+  OrchestrationV2LinkRequestStatus,
+  PeerLink,
+  PeerLinkClientPairingResult,
+  PeerLinkError,
+  PeerLinkRequestError,
+  PeerLinkSummary,
+  PeerLinkThreadReadError,
+  type PeerLinkThreadInput,
+  type PeerLinkThreadItemInput,
   AuthAccessStreamError,
   AuthAccessStreamEvent,
   AuthStandardClientScopes,
@@ -2457,6 +2474,7 @@ export function mapSystemToServerConfig(
     readonly environmentId?: EnvironmentId;
     readonly label?: string;
     readonly machine?: ExecutionEnvironmentDescriptor["platform"]["machine"];
+    readonly capabilities?: ExecutionEnvironmentDescriptor["capabilities"];
   },
 ): ServerConfig {
   const rawEnvironmentId = environmentOverride?.environmentId ?? info.environmentId.trim();
@@ -2571,6 +2589,15 @@ export function mapSystemToServerConfig(
     serverVersion: info.version || "0.1.0",
     orchestrationProtocolVersion: ORCHESTRATION_PROTOCOL_VERSION,
     capabilities: {
+      ...(environmentOverride?.capabilities?.kingsCodePeerLinkProtocol === 1
+        ? {
+            kingsCodePeerLinkProtocol: 1,
+            peerLinks: true,
+            ...(environmentOverride.capabilities.peerLinkPairingCodes === true
+              ? { peerLinkPairingCodes: true }
+              : {}),
+          }
+        : {}),
       repositoryIdentity: true,
       storageCleanup: true,
       storageCleanupRun: true,
@@ -4572,6 +4599,40 @@ export class IncrementalThreadProjection {
       }
 
       case "user_input_requested": {
+        const request = asConfigRecord(evt.requested_schema);
+        if (request.kind === "kingscode.peer-link") {
+          const idx = this.rawItems.length;
+          this.userInputItemIndexById.set(evt.request_id, idx);
+          this.rawItems.push({
+            id: TurnItemId.make(`item-peer-link-${evt.request_id}`),
+            threadId,
+            runId: toRunId(evt.turn_id),
+            nodeId: NodeId.make(`node-peer-link-${evt.request_id}`),
+            providerThreadId: ctx.activeProviderThreadId,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: idx,
+            status: "running",
+            title: null,
+            startedAt: evtTimestamp,
+            completedAt: null,
+            updatedAt: evtTimestamp,
+            type: "link_request",
+            reason: typeof request.reason === "string" ? request.reason : evt.message,
+            ...(typeof request.url === "string" && request.url.trim() ? { url: request.url } : {}),
+            ...(typeof request.environmentId === "string" && request.environmentId.trim()
+              ? { environmentId: EnvironmentId.make(request.environmentId) }
+              : {}),
+            ...(typeof request.label === "string" ? { label: request.label } : {}),
+            ...(typeof request.hint === "string" ? { hint: request.hint } : {}),
+            ...(Schema.is(AuthMcpClientAccess)(request.requestedAccess)
+              ? { requestedAccess: request.requestedAccess }
+              : {}),
+            linkStatus: "pending",
+          });
+          break;
+        }
         // A secret card (from the `request_secret` tool) is a `secret_request` item, not a question.
         const secretCard = readSecretCard(evt.requested_schema);
         if (secretCard !== null) {
@@ -4645,7 +4706,41 @@ export class IncrementalThreadProjection {
       }
 
       case "user_input_resolved": {
-        const secretIdx = this.userInputItemIndexById.get(evt.request_id);
+        const requestIndex = this.userInputItemIndexById.get(evt.request_id);
+        const linkItem = requestIndex === undefined ? undefined : this.rawItems[requestIndex];
+        if (requestIndex !== undefined && linkItem?.type === "link_request") {
+          const outcome = asConfigRecord(evt.content);
+          const linkStatus =
+            Schema.is(OrchestrationV2LinkRequestStatus)(outcome.linkStatus) &&
+            outcome.linkStatus !== "pending"
+              ? outcome.linkStatus
+              : "cancelled";
+          this.rawItems[requestIndex] = {
+            ...linkItem,
+            linkStatus,
+            status:
+              linkStatus === "failed"
+                ? "failed"
+                : linkStatus === "cancelled"
+                  ? "cancelled"
+                  : "completed",
+            completedAt: evtTimestamp,
+            updatedAt: evtTimestamp,
+            ...(typeof outcome.linkedEnvironmentId === "string" &&
+            outcome.linkedEnvironmentId.trim()
+              ? { linkedEnvironmentId: EnvironmentId.make(outcome.linkedEnvironmentId) }
+              : {}),
+            ...(typeof outcome.linkedLabel === "string"
+              ? { linkedLabel: outcome.linkedLabel }
+              : {}),
+            ...(Schema.is(AuthMcpClientAccess)(outcome.linkedAccess)
+              ? { linkedAccess: outcome.linkedAccess }
+              : {}),
+            ...(typeof outcome.failure === "string" ? { failure: outcome.failure } : {}),
+          };
+          break;
+        }
+        const secretIdx = requestIndex;
         const secretItem = secretIdx === undefined ? undefined : this.rawItems[secretIdx];
         if (secretIdx !== undefined && secretItem?.type === "secret_request") {
           this.rawItems[secretIdx] = resolveSecretRequestItem(secretItem, evt.status, evtTimestamp);
@@ -6807,6 +6902,97 @@ function mapAuthAccessSubscribeError(error: unknown): AuthAccessStreamError {
   });
 }
 
+// The peer envelopes are daemon-specific. The embedded thread types already have generated types.
+type PeerThreadHistoryReply = ThreadHistoryPageResult & {
+  thread: DaemonThread;
+  turns: DaemonTurn[];
+  snapshotSequence: number;
+};
+type PeerThreadItemReply = {
+  snapshot: ThreadSubscribeResult;
+  toolOutput: ThreadToolOutputResult | null;
+};
+type PeerThreadTopicEvent =
+  | { kind: "durable"; record: ThreadEventRecord }
+  | { kind: "delta"; delta: EphemeralDelta }
+  | { kind: "snapshot"; snapshot: ThreadSubscribeResult }
+  | { kind: "error"; error: unknown };
+
+const decodePeerLinks = Schema.decodeUnknownSync(
+  Schema.toCodecJson(Schema.Struct({ links: Schema.Array(PeerLinkSummary) })),
+);
+const decodePeerLink = Schema.decodeUnknownSync(Schema.toCodecJson(PeerLink));
+const decodePeerPairing = Schema.decodeUnknownSync(Schema.toCodecJson(PeerLinkClientPairingResult));
+const decodePeerLinkError = Schema.decodeUnknownOption(PeerLinkError);
+const decodePeerThreadError = Schema.decodeUnknownOption(PeerLinkThreadReadError);
+const decodePeerRequestError = Schema.decodeUnknownOption(PeerLinkRequestError);
+
+const peerThreadUnavailable = () =>
+  new PeerLinkThreadReadError({
+    reason: "unreachable",
+    label: null,
+    message: "Could not reach the linked thread.",
+  });
+
+function mapPeerRpcError(method: string, error: unknown): Error {
+  if (error instanceof DaemonRpcError) {
+    if (error.code === "forbidden") {
+      const reportedScope = /^This client lacks the (\S+) permission$/.exec(error.message)?.[1];
+      const requiredScope = Schema.is(AuthEnvironmentScope)(reportedScope)
+        ? reportedScope
+        : method === WS_METHODS.peerLinksList
+          ? AuthAccessReadScope
+          : method === WS_METHODS.peerLinksNames ||
+              method.startsWith("peerLinks.thread") ||
+              method === WS_METHODS.peerLinksSubscribeThread
+            ? AuthOrchestrationReadScope
+            : AuthAccessWriteScope;
+      return new EnvironmentAuthorizationError({
+        ...authScopeRequiredResponse(requiredScope),
+        message: "This session lacks the permissions for this peer link operation.",
+      });
+    }
+    const [family, reason] = error.code.split(":");
+    try {
+      const fields = asConfigRecord(JSON.parse(error.message));
+      if (family === "peer_link") {
+        const decoded = decodePeerLinkError({
+          _tag: "PeerLinkError",
+          reason,
+          message: fields.message,
+          answeredAs: fields.answeredAs,
+        });
+        if (Option.isSome(decoded)) return decoded.value;
+      }
+      if (family === "peer_thread") {
+        const decoded = decodePeerThreadError({
+          _tag: "PeerLinkThreadReadError",
+          reason,
+          message: fields.message,
+          label: fields.label,
+        });
+        if (Option.isSome(decoded)) return decoded.value;
+      }
+      if (family === "peer_request") {
+        const decoded = decodePeerRequestError({ _tag: "PeerLinkRequestError", reason });
+        if (Option.isSome(decoded)) return decoded.value;
+      }
+    } catch {
+      // A malformed daemon reply may contain sensitive input. Only surface decoded errors.
+    }
+  }
+  if (method === WS_METHODS.peerLinksSubscribeThread || method.startsWith("peerLinks.thread")) {
+    return peerThreadUnavailable();
+  }
+  if (method === WS_METHODS.peerLinksAnswerRequest) {
+    return new PeerLinkRequestError({ reason: "record_failed" });
+  }
+  return new PeerLinkError({
+    reason: "unreachable",
+    message: "Could not complete the peer link operation.",
+  });
+}
+
 function normalizeComparableUrl(rawUrl: string, defaultPath = ""): string | null {
   try {
     const parsed = new URL(rawUrl);
@@ -7449,6 +7635,9 @@ export function createKingsCodeRpcSessionLayer(
             {
               environmentId: connection.environmentId,
               label: connection.descriptor?.label || connection.label,
+              ...(connection.descriptor
+                ? { capabilities: connection.descriptor.capabilities }
+                : {}),
               ...(connection.descriptor?.platform.machine
                 ? { machine: connection.descriptor.platform.machine }
                 : {}),
@@ -10174,6 +10363,172 @@ export function createKingsCodeRpcSessionLayer(
           return { item };
         };
 
+        const supportsPeerLinks =
+          connection.descriptor?.capabilities.kingsCodePeerLinkProtocol === 1;
+        const runPeerRpc = <A>(
+          method: string,
+          payload: unknown,
+          convert: (reply: A) => unknown = (reply) => reply,
+        ) =>
+          Effect.tryPromise({
+            try: async () => convert(await daemonClient.request<A>(method, payload)),
+            catch: (error) => mapPeerRpcError(method, error),
+          });
+
+        const subscribePeerThread = (input: PeerLinkThreadInput) =>
+          Stream.callback<OrchestrationV2ThreadStreamItem, Error>((queue) =>
+            Effect.acquireRelease(
+              Effect.sync(() => {
+                const method = WS_METHODS.peerLinksSubscribeThread;
+                const subscriptionId = randomUUID();
+                const params = { subscriptionId };
+                const fold = createIncrementalThreadProjection();
+                let live: Parameters<typeof applyDurableEventToLiveMetadata>[1] | null = null;
+                let historyStartTurnIndex: number | null = null;
+                let snapshotSequence = 0;
+                let lastSeenSequence = 0;
+                const deltaIndex = new Map<string, number>();
+                let timer: ReturnType<typeof setTimeout> | undefined;
+                let closed = false;
+                let disconnected = false;
+                const emit = () => {
+                  clearTimeout(timer);
+                  timer = undefined;
+                  if (closed || !live?.currentThread) return;
+                  Queue.offerUnsafe(queue, {
+                    kind: "snapshot",
+                    // A bounded window keeps the same revision while its live contents change.
+                    // This lets the linked-thread reducer retain older pages it already loaded.
+                    snapshotSequence,
+                    historyCursor: threadHistoryCursor(historyStartTurnIndex),
+                    hasMoreHistory: historyStartTurnIndex !== null,
+                    projection: fold.build({
+                      thread: live.currentThread,
+                      turns: live.currentTurns,
+                      inFlight: live.currentInFlight,
+                      liveDeltas: live.currentLiveDeltas,
+                      historyStartTurnIndex,
+                    }),
+                  });
+                };
+                const seed = (snapshot: ThreadSubscribeResult) => {
+                  const isInitial = live === null;
+                  const nextBoundary = snapshot.historyStartTurnIndex ?? null;
+                  if (isInitial || nextBoundary !== historyStartTurnIndex) {
+                    snapshotSequence = snapshot.lastReplayedSeq;
+                  }
+                  historyStartTurnIndex = nextBoundary;
+                  lastSeenSequence = snapshot.lastReplayedSeq;
+                  fold.reset(snapshot.events);
+                  live = {
+                    currentThread: snapshot.thread,
+                    currentTurns: [...snapshot.turns],
+                    currentInFlight: snapshot.inFlight,
+                    currentLiveDeltas: [],
+                    setLiveDeltas(next) {
+                      this.currentLiveDeltas = next;
+                      indexCoalescedLiveDeltas(deltaIndex, next);
+                    },
+                  };
+                  deltaIndex.clear();
+                  emit();
+                  if (isInitial) Queue.offerUnsafe(queue, { kind: "synchronized" });
+                };
+                const fail = (error: Error) => {
+                  if (closed) return;
+                  closed = true;
+                  clearTimeout(timer);
+                  Queue.failCauseUnsafe(queue, Cause.fail(error));
+                };
+                const apply = (event: PeerThreadTopicEvent) => {
+                  if (closed) return;
+                  if (event.kind === "error") {
+                    const { reason, label, message } = asConfigRecord(event.error);
+                    const decoded = decodePeerThreadError({
+                      _tag: "PeerLinkThreadReadError",
+                      reason,
+                      label,
+                      message,
+                    });
+                    fail(Option.getOrElse(decoded, peerThreadUnavailable));
+                    return;
+                  }
+                  if (event.kind === "snapshot") {
+                    seed(event.snapshot);
+                    return;
+                  }
+                  if (!live) return;
+                  if (event.kind === "durable") {
+                    if (event.record.seq <= lastSeenSequence) return;
+                    lastSeenSequence = event.record.seq;
+                    fold.appendEvent(event.record);
+                    applyDurableEventToLiveMetadata(event.record.event, live);
+                  } else if (event.kind === "delta") {
+                    if (event.delta.kind === "background_tasks_changed") {
+                      live.currentInFlight = {
+                        ...live.currentInFlight,
+                        backgroundTasks: event.delta.tasks,
+                      };
+                    } else {
+                      appendCoalescedLiveDelta(live.currentLiveDeltas, deltaIndex, event.delta);
+                    }
+                  }
+                  timer ??= setTimeout(emit, 0);
+                };
+                // Topic pushes can land in the same socket tick as the response.
+                const buffered: PeerThreadTopicEvent[] = [];
+                const unlisten = daemonClient.subscribeTopic(
+                  `peer-thread:${subscriptionId}`,
+                  (raw) => {
+                    if (closed || disconnected) return;
+                    const event = raw as PeerThreadTopicEvent;
+                    if (live === null) buffered.push(event);
+                    else apply(event);
+                  },
+                );
+                let wasConnected = false;
+                const unlistenState = daemonClient.onConnectionStateChange?.((state) => {
+                  if (state === "connected") wasConnected = true;
+                  else if (wasConnected) {
+                    disconnected = true;
+                    fail(peerThreadUnavailable());
+                  }
+                });
+                const opening = daemonClient.request<{ snapshot: ThreadSubscribeResult }>(method, {
+                  ...input,
+                  ...params,
+                });
+                void opening
+                  .then(({ snapshot }) => {
+                    if (closed || disconnected) return;
+                    seed(snapshot);
+                    for (const event of buffered.splice(0)) apply(event);
+                  })
+                  .catch((error) => {
+                    if (!closed) fail(mapPeerRpcError(method, error));
+                  });
+                return () => {
+                  closed = true;
+                  clearTimeout(timer);
+                  buffered.length = 0;
+                  unlisten();
+                  unlistenState?.();
+                  const unsubscribe = () =>
+                    disconnected
+                      ? undefined
+                      : daemonClient.request("peerLinks.unsubscribeThread", params);
+                  // A connected daemon can cancel an opening topic immediately. If the socket
+                  // was still opening, wait for the reply so cancel cannot overtake subscribe.
+                  const cleanup = wasConnected
+                    ? unsubscribe()
+                    : opening.then(unsubscribe, () => undefined);
+                  void cleanup?.catch(() => undefined);
+                };
+              }),
+              (cleanup) => Effect.sync(cleanup),
+            ),
+          );
+
         const createCommandOutputStream = (
           input: OrchestrationV2SubscribeCommandOutputInput,
         ): Stream.Stream<OrchestrationV2CommandOutputFrame, Error> =>
@@ -10853,6 +11208,95 @@ export function createKingsCodeRpcSessionLayer(
           }
 
           switch (method) {
+            case WS_METHODS.peerLinksList:
+              return supportsPeerLinks
+                ? runPeerRpc(method, payload ?? {}, decodePeerLinks)
+                : Effect.succeed({ links: [] });
+            case WS_METHODS.peerLinksNames:
+              return supportsPeerLinks
+                ? runPeerRpc(method, payload ?? {})
+                : Effect.succeed({ links: [] });
+            case WS_METHODS.peerLinksLink:
+              return supportsPeerLinks
+                ? runPeerRpc(method, payload, decodePeerLink)
+                : answerUnsupportedRpc(method);
+            case WS_METHODS.peerLinksUnlink:
+              return supportsPeerLinks ? runPeerRpc(method, payload) : answerUnsupportedRpc(method);
+            case WS_METHODS.peerLinksPairClient:
+            case WS_METHODS.peerLinksPairLink:
+              return supportsPeerLinks
+                ? runPeerRpc(method, payload, decodePeerPairing)
+                : answerUnsupportedRpc(method);
+            case WS_METHODS.peerLinksAnswerRequest:
+              return supportsPeerLinks
+                ? runPeerRpc(method, payload, () => undefined)
+                : answerUnsupportedRpc(method);
+            case WS_METHODS.peerLinksSubscribeThread:
+              return supportsPeerLinks
+                ? subscribePeerThread(payload as PeerLinkThreadInput)
+                : Stream.fail(
+                    new PeerLinkThreadReadError({
+                      reason: "disabled",
+                      label: null,
+                      message: "Linked threads are unavailable on this daemon.",
+                    }),
+                  );
+            case WS_METHODS.peerLinksThreadHistoryPage:
+              return supportsPeerLinks
+                ? runPeerRpc(
+                    method,
+                    payload,
+                    (page: PeerThreadHistoryReply): OrchestrationV2ThreadHistoryPage => {
+                      const projection = buildThreadProjection(page);
+                      const nextCursor = threadHistoryCursor(page.historyStartTurnIndex ?? null);
+                      return {
+                        snapshotSequence: page.snapshotSequence,
+                        items: projection.visibleTurnItems,
+                        nextCursor,
+                        hasMoreHistory: nextCursor !== null,
+                        ...(projection.subagents.length > 0
+                          ? { subagents: projection.subagents }
+                          : {}),
+                      };
+                    },
+                  )
+                : answerUnsupportedRpc(method);
+            case WS_METHODS.peerLinksThreadItem:
+              return supportsPeerLinks
+                ? runPeerRpc(
+                    method,
+                    payload,
+                    ({
+                      snapshot,
+                      toolOutput,
+                    }: PeerThreadItemReply): OrchestrationV2GetTurnItemResult => {
+                      const { itemId } = payload as PeerLinkThreadItemInput;
+                      const projection = buildThreadProjectionWithClipping(snapshot, false);
+                      const item =
+                        projection.turnItems.find((entry) => entry.id === itemId) ?? null;
+                      if (
+                        toolOutput?.found &&
+                        item &&
+                        (item.type === "command_execution" || item.type === "dynamic_tool")
+                      ) {
+                        const fullText = extractRawOutputText(
+                          toolOutput.output,
+                          toolOutput.rawOutput,
+                        );
+                        if (fullText.length > 0) {
+                          const text = capFullTurnItemOutput(fullText);
+                          return {
+                            item:
+                              item.type === "dynamic_tool"
+                                ? { ...item, output: replaceToolOutputText(item.output, text) }
+                                : { ...item, output: text },
+                          };
+                        }
+                      }
+                      return { item };
+                    },
+                  )
+                : answerUnsupportedRpc(method);
             case WS_METHODS.serverGetConfig:
               return Effect.succeed(latestServerConfig);
             case WS_METHODS.serverProbe:

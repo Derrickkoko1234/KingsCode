@@ -516,6 +516,14 @@ const pairingCredentialFields = {
   scopes: Schema.optionalKey(AuthGrantScopes),
 };
 
+/** Optional project scope and execution policy for a peer-link pairing code. */
+export const AuthPeerPairingGrant = Schema.Struct({
+  projectIds: Schema.NullOr(Schema.NonEmptyArray(TrimmedNonEmptyString)),
+  workspace: Schema.Literals(["worktree-only", "local-and-worktree"]),
+  allowClientPairing: Schema.optionalKey(Schema.Boolean),
+});
+export type AuthPeerPairingGrant = typeof AuthPeerPairingGrant.Type;
+
 export const AuthCreatePairingCredentialInput = Schema.Union([
   Schema.Struct({
     ...pairingCredentialFields,
@@ -526,6 +534,8 @@ export const AuthCreatePairingCredentialInput = Schema.Union([
     ...pairingCredentialFields,
     access: AuthMcpClientAccess,
     purpose: Schema.Literal("peer-link"),
+    ttlMs: Schema.optionalKey(Schema.Number),
+    peerGrant: Schema.optionalKey(AuthPeerPairingGrant),
   }),
 ]);
 export type AuthCreatePairingCredentialInput = typeof AuthCreatePairingCredentialInput.Type;

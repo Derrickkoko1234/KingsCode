@@ -4,13 +4,13 @@
 //! Only SHA-256 hex hashes of pairing codes and bearer tokens are stored here;
 //! plaintext secrets are never persisted.
 
-use sqlx::sqlite::SqliteRow;
+use sqlx::{SqliteConnection, sqlite::SqliteRow};
 
 use crate::CoreError;
 use crate::store::{CoreStore, db_err, row_i64, row_opt_i64, row_opt_str, row_str};
 
 const PAIRING_TOKEN_COLUMNS: &str = "id, token_hash, label, scopes_json, client_kind, max_uses, \
-                                     use_count, expires_at_ms, revoked_at_ms, created_at_ms";
+                                     use_count, expires_at_ms, revoked_at_ms, created_at_ms, peer_access_json";
 
 const AUTH_CLIENT_COLUMNS: &str = "id, label, client_surface, token_hash, scopes_json, \
                                    peer_environment_id, mcp_access_json, created_at_ms, \
@@ -24,6 +24,7 @@ pub struct AuthPairingTokenRecord {
     pub label: String,
     pub scopes_json: String,
     pub client_kind: String,
+    pub peer_access_json: Option<String>,
     pub max_uses: i64,
     pub use_count: i64,
     pub expires_at_ms: i64,
@@ -39,6 +40,7 @@ pub struct NewAuthPairingToken {
     pub label: String,
     pub scopes_json: String,
     pub client_kind: String,
+    pub peer_access_json: Option<String>,
     pub max_uses: i64,
     pub expires_at_ms: i64,
     pub created_at_ms: i64,
@@ -115,7 +117,12 @@ fn row_to_pairing_token(row: &SqliteRow) -> Result<AuthPairingTokenRecord, CoreE
         Ok(value) => value,
         Err(err) => return Err(err),
     };
+    let peer_access_json = match row_opt_str(row, "peer_access_json") {
+        Ok(value) => value,
+        Err(err) => return Err(err),
+    };
     Ok(AuthPairingTokenRecord {
+        peer_access_json,
         id,
         token_hash,
         label,
@@ -189,6 +196,46 @@ fn row_to_auth_client(row: &SqliteRow) -> Result<AuthClientRecord, CoreError> {
     })
 }
 
+async fn insert_auth_client(
+    connection: &mut SqliteConnection,
+    input: NewAuthClient,
+) -> Result<AuthClientRecord, CoreError> {
+    if let Err(err) = sqlx::query(
+        "INSERT INTO auth_clients \
+             (id, label, client_surface, token_hash, scopes_json, peer_environment_id, \
+              mcp_access_json, created_at_ms, last_seen_at_ms, expires_at_ms, revoked_at_ms) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL)",
+    )
+    .bind(&input.id)
+    .bind(&input.label)
+    .bind(&input.client_surface)
+    .bind(&input.token_hash)
+    .bind(&input.scopes_json)
+    .bind(&input.peer_environment_id)
+    .bind(&input.mcp_access_json)
+    .bind(input.created_at_ms)
+    .bind(input.expires_at_ms)
+    .execute(connection)
+    .await
+    {
+        return Err(db_err("insert auth_clients", err));
+    }
+
+    Ok(AuthClientRecord {
+        id: input.id,
+        label: input.label,
+        client_surface: input.client_surface,
+        token_hash: input.token_hash,
+        scopes_json: input.scopes_json,
+        peer_environment_id: input.peer_environment_id,
+        mcp_access_json: input.mcp_access_json,
+        created_at_ms: input.created_at_ms,
+        last_seen_at_ms: None,
+        expires_at_ms: input.expires_at_ms,
+        revoked_at_ms: None,
+    })
+}
+
 impl CoreStore {
     /// Inserts a new pairing token into `auth_pairing_tokens` with `use_count = 0`.
     ///
@@ -201,8 +248,8 @@ impl CoreStore {
         if let Err(err) = sqlx::query(
             "INSERT INTO auth_pairing_tokens \
              (id, token_hash, label, scopes_json, client_kind, max_uses, use_count, \
-              expires_at_ms, revoked_at_ms, created_at_ms) \
-             VALUES (?, ?, ?, ?, ?, ?, 0, ?, NULL, ?)",
+              expires_at_ms, revoked_at_ms, created_at_ms, peer_access_json) \
+             VALUES (?, ?, ?, ?, ?, ?, 0, ?, NULL, ?, ?)",
         )
         .bind(&input.id)
         .bind(&input.token_hash)
@@ -212,6 +259,7 @@ impl CoreStore {
         .bind(input.max_uses)
         .bind(input.expires_at_ms)
         .bind(input.created_at_ms)
+        .bind(&input.peer_access_json)
         .execute(self.db().writer())
         .await
         {
@@ -224,6 +272,7 @@ impl CoreStore {
             label: input.label,
             scopes_json: input.scopes_json,
             client_kind: input.client_kind,
+            peer_access_json: input.peer_access_json,
             max_uses: input.max_uses,
             use_count: 0,
             expires_at_ms: input.expires_at_ms,
@@ -282,7 +331,7 @@ impl CoreStore {
         let query = format!(
             "UPDATE auth_pairing_tokens \
              SET use_count = use_count + 1 \
-             WHERE token_hash = ? \
+             WHERE token_hash = ? AND client_kind <> 'peer_link' \
                AND use_count < max_uses \
                AND revoked_at_ms IS NULL \
                AND expires_at_ms > ? \
@@ -372,40 +421,59 @@ impl CoreStore {
         &self,
         input: NewAuthClient,
     ) -> Result<AuthClientRecord, CoreError> {
-        if let Err(err) = sqlx::query(
-            "INSERT INTO auth_clients \
-             (id, label, client_surface, token_hash, scopes_json, peer_environment_id, \
-              mcp_access_json, created_at_ms, last_seen_at_ms, expires_at_ms, revoked_at_ms) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL)",
-        )
-        .bind(&input.id)
-        .bind(&input.label)
-        .bind(&input.client_surface)
-        .bind(&input.token_hash)
-        .bind(&input.scopes_json)
-        .bind(&input.peer_environment_id)
-        .bind(&input.mcp_access_json)
-        .bind(input.created_at_ms)
-        .bind(input.expires_at_ms)
-        .execute(self.db().writer())
-        .await
-        {
-            return Err(db_err("insert auth_clients", err));
-        }
+        let mut connection = match self.db().writer().acquire().await {
+            Ok(connection) => connection,
+            Err(err) => return Err(db_err("acquire auth writer", err)),
+        };
+        insert_auth_client(&mut connection, input).await
+    }
 
-        Ok(AuthClientRecord {
-            id: input.id,
-            label: input.label,
-            client_surface: input.client_surface,
-            token_hash: input.token_hash,
-            scopes_json: input.scopes_json,
-            peer_environment_id: input.peer_environment_id,
-            mcp_access_json: input.mcp_access_json,
-            created_at_ms: input.created_at_ms,
-            last_seen_at_ms: None,
-            expires_at_ms: input.expires_at_ms,
-            revoked_at_ms: None,
-        })
+    /// Consumes an active peer code and creates its session in one transaction.
+    /// A failed client insert leaves the code reusable.
+    pub async fn redeem_peer_pairing_token(
+        &self,
+        token_hash: &str,
+        now_ms: i64,
+        client: NewAuthClient,
+    ) -> Result<Option<(AuthPairingTokenRecord, AuthClientRecord)>, CoreError> {
+        if client.client_surface != "peer" || client.mcp_access_json.is_none() {
+            return Err(CoreError::InvalidInput(
+                "peer client grant required".to_string(),
+            ));
+        }
+        let mut tx = match self.db().writer().begin().await {
+            Ok(tx) => tx,
+            Err(err) => return Err(db_err("begin peer token redemption", err)),
+        };
+        let query = format!(
+            "UPDATE auth_pairing_tokens SET use_count = use_count + 1 \
+             WHERE token_hash = ? AND client_kind = 'peer_link' AND peer_access_json = ? \
+               AND use_count < max_uses AND revoked_at_ms IS NULL AND expires_at_ms > ? \
+             RETURNING {PAIRING_TOKEN_COLUMNS}"
+        );
+        let row = match sqlx::query(sqlx::AssertSqlSafe(query))
+            .bind(token_hash)
+            .bind(&client.mcp_access_json)
+            .bind(now_ms)
+            .fetch_optional(&mut *tx)
+            .await
+        {
+            Ok(Some(row)) => row,
+            Ok(None) => return Ok(None),
+            Err(err) => return Err(db_err("consume peer pairing token", err)),
+        };
+        let pairing = match row_to_pairing_token(&row) {
+            Ok(pairing) => pairing,
+            Err(err) => return Err(err),
+        };
+        let client = match insert_auth_client(&mut tx, client).await {
+            Ok(client) => client,
+            Err(err) => return Err(err),
+        };
+        match tx.commit().await {
+            Ok(()) => Ok(Some((pairing, client))),
+            Err(err) => Err(db_err("commit peer token redemption", err)),
+        }
     }
 
     /// Looks up an active (unrevoked, unexpired) client session by its SHA-256 hex token hash.
@@ -441,7 +509,8 @@ impl CoreStore {
         }
     }
 
-    /// Looks up an active (unrevoked, unexpired) client session by its session `id`.
+    /// Looks up an active (unrevoked, unexpired) generic client session by its session `id`.
+    /// The WebSocket ticket path uses this lookup and cannot resolve peer IDs.
     ///
     /// # Errors
     /// Returns `CoreError::Database` if SQLite fails to read or decode the row.
@@ -450,14 +519,33 @@ impl CoreStore {
         id: &str,
         now_ms: i64,
     ) -> Result<Option<AuthClientRecord>, CoreError> {
+        self.find_active_client_by_id(id, now_ms, false).await
+    }
+
+    /// Rechecks an active peer session for request and stream registrations.
+    pub async fn find_active_peer_client_by_id(
+        &self,
+        id: &str,
+        now_ms: i64,
+    ) -> Result<Option<AuthClientRecord>, CoreError> {
+        self.find_active_client_by_id(id, now_ms, true).await
+    }
+
+    async fn find_active_client_by_id(
+        &self,
+        id: &str,
+        now_ms: i64,
+        is_peer: bool,
+    ) -> Result<Option<AuthClientRecord>, CoreError> {
         let query = format!(
             "SELECT {AUTH_CLIENT_COLUMNS} FROM auth_clients \
-             WHERE id = ? \
+             WHERE id = ? AND (client_surface = 'peer') = ? \
                AND revoked_at_ms IS NULL \
                AND (expires_at_ms IS NULL OR expires_at_ms > ?)"
         );
         let row = match sqlx::query(sqlx::AssertSqlSafe(query))
             .bind(id)
+            .bind(is_peer)
             .bind(now_ms)
             .fetch_optional(self.db().reader())
             .await
@@ -648,6 +736,7 @@ mod tests {
                     label: "Laptop".to_string(),
                     scopes_json: r#"["orchestration:read"]"#.to_string(),
                     client_kind: "client".to_string(),
+                    peer_access_json: None,
                     max_uses: 1,
                     expires_at_ms: now_ms + 60_000,
                     created_at_ms: now_ms,
@@ -704,6 +793,7 @@ mod tests {
                     label: "Phone".to_string(),
                     scopes_json: r#"["orchestration:read"]"#.to_string(),
                     client_kind: "client".to_string(),
+                    peer_access_json: None,
                     max_uses: 2,
                     expires_at_ms: now_ms + 60_000,
                     created_at_ms: now_ms + 10,

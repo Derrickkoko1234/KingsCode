@@ -9,6 +9,7 @@ pub mod db;
 pub mod environment_meta;
 pub mod fork;
 pub mod organize;
+pub mod peer_link_store;
 pub mod queue;
 pub mod reconcile;
 pub mod retention;
@@ -31,6 +32,9 @@ pub use bus::{EventBus, GlobalBroadcastItem, ThreadBroadcastItem};
 pub use db::CoreDb;
 pub use environment_meta::{EnvironmentMeta, MachineKind};
 pub use fork::{ForkThreadRequest, ForkedThread};
+pub use peer_link_store::{
+    PeerLinkRecord, PeerLinkRequestRecord, PeerLinkRequestStatus, PeerThreadOrigin,
+};
 pub use reconcile::{ReconcileReport, reconcile_on_startup};
 pub use retention::{
     DEFAULT_HISTORY_KEEP_LATEST_PER_PARENT, DEFAULT_HISTORY_RETENTION_MS, HistoryPruneReport,

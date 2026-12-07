@@ -5,11 +5,14 @@ import { SessionPermissions } from "./SessionPermissions";
 import { useSearch } from "@tanstack/react-router";
 import { ChevronRightIcon, EllipsisIcon } from "lucide-react";
 import { useAtom, useAtomValue } from "@effect/atom-react";
-import { type ReactNode, useState } from "react";
+import { type ReactNode, useId, useRef, useState } from "react";
 import { T, useGT, useMessages, Var } from "gt-react";
 import {
   AuthAccessReadScope,
   AuthAccessWriteScope,
+  AuthMcpClientAccess,
+  mcpClientScopes,
+  type AuthPeerPairingGrant,
   AuthEnvironmentMaintainScope,
   AuthRelayReadScope,
   AuthRelayWriteScope,
@@ -30,6 +33,12 @@ import {
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 import * as Cause from "effect/Cause";
+import * as Result from "effect/Result";
+import { useProjects } from "~/state/entities";
+import { mintPairingCodeOn } from "~/state/peerPairingCode";
+import { Checkbox } from "../ui/checkbox";
+import { DialogTrigger } from "../ui/dialog";
+import { accessConfig } from "../auth/ConnectAgentSurface";
 
 import { isKingsCodeBrowserMode } from "../../client/daemonBootstrap";
 import { logoutBrowserSession } from "../../environments/primary";
@@ -260,6 +269,223 @@ function AccessSettings() {
       accessEnvironmentId={accessEnvironmentId}
       accessEnvironmentPicker={picker}
     />
+  );
+}
+
+/** Mints a one-use peer code with the project and workspace grant shown in the form. */
+export function PairPeerAction({ environmentId }: { readonly environmentId: EnvironmentId }) {
+  const gt = useGT();
+  const m = useMessages();
+  const formId = useId();
+  const projects = useProjects().filter((project) => project.environmentId === environmentId);
+  const [access, setAccess] = useState<AuthMcpClientAccess>("read-only");
+  const [allProjects, setAllProjects] = useState(true);
+  const [selectedProjects, setSelectedProjects] = useState<ReadonlySet<string>>(new Set());
+  const [allowLocal, setAllowLocal] = useState(false);
+  const [allowClientPairing, setAllowClientPairing] = useState(false);
+  const [code, setCode] = useState<string | null>(null);
+  const [failed, setFailed] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const inFlight = useRef(false);
+  const dialogSession = useRef(0);
+  const selectedIds = projects
+    .filter((project) => selectedProjects.has(project.id))
+    .map(({ id }) => id);
+  const [firstProjectId, ...otherProjectIds] = selectedIds;
+  const canDelegate = access === "full-access" && allProjects && allowLocal;
+  const mayMint = mcpClientScopes(access).every((scope) =>
+    readEnvironmentScope(environmentId, scope),
+  );
+  const submit = async () => {
+    if (
+      inFlight.current ||
+      (!allProjects && firstProjectId === undefined) ||
+      !readEnvironmentScope(environmentId, AuthAccessWriteScope) ||
+      !mayMint
+    )
+      return;
+    const peerGrant: AuthPeerPairingGrant = {
+      projectIds:
+        allProjects || firstProjectId === undefined ? null : [firstProjectId, ...otherProjectIds],
+      workspace: allowLocal ? "local-and-worktree" : "worktree-only",
+      allowClientPairing: canDelegate && allowClientPairing,
+    };
+    const session = dialogSession.current;
+    inFlight.current = true;
+    setBusy(true);
+    setFailed(false);
+    const minted = await mintPairingCodeOn(environmentId, access, peerGrant);
+    if (dialogSession.current === session) {
+      if (Result.isSuccess(minted)) setCode(minted.success);
+      else setFailed(true);
+    }
+    inFlight.current = false;
+    setBusy(false);
+  };
+
+  return (
+    <Dialog
+      onOpenChange={(open) => {
+        if (!open) {
+          dialogSession.current += 1;
+          setCode(null);
+          setFailed(false);
+        }
+      }}
+    >
+      <DialogTrigger render={<Button size="sm" variant="outline" />}>
+        <T>Pair peer</T>
+      </DialogTrigger>
+      <DialogPopup>
+        <DialogHeader>
+          <DialogTitle>
+            <T>Pair peer</T>
+          </DialogTitle>
+          <DialogDescription>
+            <T>
+              Create a one-use code to paste into Link environment on the other KingsCode
+              environment.
+            </T>
+          </DialogDescription>
+        </DialogHeader>
+        <DialogPanel>
+          {code === null ? (
+            <form
+              id={formId}
+              className="space-y-4"
+              onSubmit={(event) => {
+                event.preventDefault();
+                void submit();
+              }}
+            >
+              <label className="block space-y-1.5 text-sm">
+                <span className="block">
+                  <T>Peer access</T>
+                </span>
+                <select
+                  className="w-full rounded-md border bg-background p-2"
+                  value={access}
+                  disabled={busy}
+                  onChange={(event) => {
+                    setAccess(event.target.value as AuthMcpClientAccess);
+                    setAllowClientPairing(false);
+                  }}
+                >
+                  {AuthMcpClientAccess.literals.map((level) => (
+                    <option
+                      key={level}
+                      value={level}
+                      disabled={
+                        !mcpClientScopes(level).every((scope) =>
+                          readEnvironmentScope(environmentId, scope),
+                        )
+                      }
+                    >
+                      {m(accessConfig[level].label)}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <fieldset disabled={busy} className="space-y-2 text-sm">
+                <legend className="mb-2 font-medium">
+                  <T>Project access</T>
+                </legend>
+                <label className="flex items-center gap-2">
+                  <Checkbox
+                    checked={allProjects}
+                    onCheckedChange={(checked) => {
+                      setAllProjects(checked);
+                      setAllowClientPairing(false);
+                    }}
+                  />
+                  <T>All registered projects</T>
+                </label>
+                {!allProjects &&
+                  projects.map((project) => (
+                    <label key={project.id} className="flex items-center gap-2">
+                      <Checkbox
+                        checked={selectedProjects.has(project.id)}
+                        onCheckedChange={(checked) => {
+                          setSelectedProjects((current) => {
+                            const next = new Set(current);
+                            if (checked) next.add(project.id);
+                            else next.delete(project.id);
+                            return next;
+                          });
+                        }}
+                      />
+                      {project.title}
+                    </label>
+                  ))}
+              </fieldset>
+              <fieldset disabled={busy} className="space-y-2 text-sm">
+                <legend className="mb-2 font-medium">
+                  <T>Workspace policy</T>
+                </legend>
+                <p className="text-muted-foreground">
+                  <T>Execution is worktree-only by default.</T>
+                </p>
+                <label className="flex items-center gap-2">
+                  <Checkbox
+                    checked={allowLocal}
+                    onCheckedChange={(checked) => {
+                      setAllowLocal(checked);
+                      setAllowClientPairing(false);
+                    }}
+                  />
+                  <T>Also allow execution in local checkouts</T>
+                </label>
+                {canDelegate ? (
+                  <label className="flex items-center gap-2">
+                    <Checkbox
+                      checked={allowClientPairing}
+                      onCheckedChange={setAllowClientPairing}
+                    />
+                    <T>Allow this peer to mint pairing codes</T>
+                  </label>
+                ) : null}
+              </fieldset>
+              {failed ? (
+                <p role="alert" className="text-sm text-destructive">
+                  <T>
+                    Could not create a peer pairing code. Check the session’s permissions and try
+                    again.
+                  </T>
+                </p>
+              ) : null}
+            </form>
+          ) : (
+            <label className="block space-y-1.5 text-sm">
+              <span className="block">
+                <T>Peer pairing code</T>
+              </span>
+              <span className="block text-muted-foreground">{m(accessConfig[access].label)}</span>
+              <Input
+                aria-label={gt("Peer pairing code")}
+                value={code}
+                readOnly
+                spellCheck={false}
+                onFocus={(event) => event.currentTarget.select()}
+              />
+            </label>
+          )}
+        </DialogPanel>
+        <DialogFooter>
+          <DialogClose render={<Button variant="outline" />}>
+            {code === null ? gt("Cancel") : gt("Done")}
+          </DialogClose>
+          {code === null ? (
+            <Button
+              type="submit"
+              form={formId}
+              disabled={busy || !mayMint || (!allProjects && firstProjectId === undefined)}
+            >
+              {busy ? gt("Creating…") : gt("Create peer code")}
+            </Button>
+          ) : null}
+        </DialogFooter>
+      </DialogPopup>
+    </Dialog>
   );
 }
 
@@ -1508,20 +1734,31 @@ function ConnectionsSettingsContent({
               )}
               control={
                 canWriteAccess ? (
-                  <AuthorizedClientsHeaderAction
-                    environmentId={accessEnvironmentId}
-                    delegatableScopes={currentSessionScopes ?? []}
-                    onPairingLinkCreated={handlePairingLinkCreated}
-                    clientSessions={
-                      canReadAccess &&
-                      authAccessChanges.error === null &&
-                      authAccessChanges.data?.type === "snapshot"
-                        ? desktopClientSessions
-                        : null
-                    }
-                    isRevokingOtherClients={isRevokingOtherDesktopClients}
-                    onRevokeOtherClients={requestRevokeOtherClients}
-                  />
+                  <div className="flex items-center gap-2">
+                    {KINGSCODE_SUPPORTS.peerLinks &&
+                    accessEnvironmentId !== null &&
+                    managedCapabilityDenial(accessPolicy, "remoteClients", m) == null &&
+                    accessEnvironment?.connection.phase === "connected" &&
+                    accessEnvironment.serverConfig?.settings.linkedEnvironmentsEnabled &&
+                    accessEnvironment.serverConfig.environment.capabilities.peerLinkPairingCodes ===
+                      true ? (
+                      <PairPeerAction environmentId={accessEnvironmentId} />
+                    ) : null}
+                    <AuthorizedClientsHeaderAction
+                      environmentId={accessEnvironmentId}
+                      delegatableScopes={currentSessionScopes ?? []}
+                      onPairingLinkCreated={handlePairingLinkCreated}
+                      clientSessions={
+                        canReadAccess &&
+                        authAccessChanges.error === null &&
+                        authAccessChanges.data?.type === "snapshot"
+                          ? desktopClientSessions
+                          : null
+                      }
+                      isRevokingOtherClients={isRevokingOtherDesktopClients}
+                      onRevokeOtherClients={requestRevokeOtherClients}
+                    />
+                  </div>
                 ) : undefined
               }
             >

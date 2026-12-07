@@ -85,7 +85,7 @@ export const KINGSCODE_SUPPORTS: Readonly<
   /** Guest share links for watching a thread live in a browser. */
   guestLinks: false,
   /** Peer-to-peer linked environments (`LinkedEnvironmentsSettings`, linked-thread routes; Phase 6). */
-  peerLinks: false,
+  peerLinks: true,
   /** SSH-tunneled environments in Add Environment and SSH password prompts (Phase 4). */
   get sshEnvironments() {
     if (!isTauriRuntime()) return false;

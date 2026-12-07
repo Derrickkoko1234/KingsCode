@@ -428,6 +428,7 @@ async fn pairing_exchange_session_inspection_and_replay_or_expired_rejection() {
                 label: "Expired".to_string(),
                 scopes_json: r#"["orchestration:read"]"#.to_string(),
                 client_kind: "client".to_string(),
+                peer_access_json: None,
                 max_uses: 1,
                 expires_at_ms: past_ms,
                 created_at_ms: past_ms - 60_000,
@@ -1061,5 +1062,648 @@ async fn browser_session_cookie_authenticates_and_logout_revokes_and_clears_cook
     .await;
     assert_eq!(after_logout, StatusCode::UNAUTHORIZED);
 
+    handle.shutdown().await;
+}
+
+fn peer_exchange(code: &str, environment_id: &str, access: &str) -> Value {
+    json!({
+        "grant_type": GRANT_TYPE_EXCHANGE,
+        "subject_token": code,
+        "subject_token_type": TOKEN_TYPE_BOOTSTRAP,
+        "requested_token_type": TOKEN_TYPE_ACCESS,
+        "client_label": "Another daemon",
+        "peer_environment_id": "another-environment",
+        "expected_environment_id": environment_id,
+        "peer_access": access,
+    })
+}
+
+async fn send_peer_request(
+    app: &axum::Router,
+    host: &str,
+    method: Method,
+    uri: &str,
+    bearer: Option<&str>,
+    origin: Option<&str>,
+    body: Option<Value>,
+) -> axum::response::Response {
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::HOST, host);
+    if let Some(bearer) = bearer {
+        builder = builder.header(header::AUTHORIZATION, format!("Bearer {bearer}"));
+    }
+    if let Some(origin) = origin {
+        builder = builder.header(header::ORIGIN, origin);
+    }
+    let body = match body {
+        Some(body) => {
+            builder = builder.header(header::CONTENT_TYPE, "application/json");
+            Body::from(body.to_string())
+        }
+        None => Body::empty(),
+    };
+    let request = ok_or_panic(builder.body(body), "build peer request");
+    ok_or_panic(app.clone().oneshot(request).await, "send peer request")
+}
+
+async fn read_peer_response(response: axum::response::Response) -> Value {
+    let bytes = ok_or_panic(
+        to_bytes(response.into_body(), 1024 * 1024).await,
+        "read peer response",
+    );
+    ok_or_panic(serde_json::from_slice(&bytes), "decode peer response")
+}
+
+fn response_string<'a>(value: &'a Value, field: &str) -> &'a str {
+    some_or_panic(value.get(field).and_then(Value::as_str), field)
+}
+
+#[tokio::test]
+async fn peer_exchange_is_one_use_and_isolated_from_browser_and_generic_auth() {
+    let (_data_dir, handle) = start_test_daemon().await;
+    let state = handle.state().clone();
+    let app = build_router(state.clone());
+    let (host, owner) = (state.expected_host.as_str(), state.token.as_str());
+
+    let (_, _, minted) = send_json_request(
+        &app,
+        host,
+        Method::POST,
+        "/api/auth/pairing-token",
+        Some(owner),
+        None,
+        None,
+        Some(json!({"purpose": "peer-link", "access": "read-only"})),
+    )
+    .await;
+    let code = response_string(&minted, "credential");
+    assert_eq!(code.len(), 64);
+    assert!(
+        code.bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_lowercase())
+    );
+    let (status, _, _) = send_json_request(
+        &app,
+        host,
+        Method::POST,
+        "/api/auth/browser-session",
+        None,
+        None,
+        None,
+        Some(json!({"credential": code})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let exchange = |body| {
+        send_peer_request(
+            &app,
+            host,
+            Method::POST,
+            "/oauth/token",
+            None,
+            None,
+            Some(body),
+        )
+    };
+    assert_eq!(
+        exchange(peer_exchange(code, "wrong-environment", "read-only"))
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        exchange(peer_exchange(code, &state.environment_id, "full-access"))
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let payload = peer_exchange(code, &state.environment_id, "read-only");
+    let mut with_scope = payload.clone();
+    if let Some(fields) = with_scope.as_object_mut() {
+        fields.insert("scope".to_string(), Value::Null);
+    }
+    assert_eq!(exchange(with_scope).await.status(), StatusCode::BAD_REQUEST);
+
+    let (first, second) = tokio::join!(exchange(payload.clone()), exchange(payload));
+    let (accepted, refused) = if first.status() == StatusCode::OK {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    assert_eq!(accepted.status(), StatusCode::OK);
+    assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+    let response = read_peer_response(accepted).await;
+    assert_eq!(
+        response.get("peer_grant"),
+        Some(&json!({
+            "access": "read-only", "projectIds": null, "workspace": "worktree-only", "allowClientPairing": false,
+        }))
+    );
+    assert_eq!(
+        response.get("environment_id").and_then(Value::as_str),
+        Some(state.environment_id.as_str())
+    );
+    let bearer = response_string(&response, "access_token");
+    let session = response_string(&response, "session_id");
+    let expiry = some_or_panic(
+        response.get("expires_at_ms").and_then(Value::as_i64),
+        "expiry",
+    );
+    assert_eq!(bearer.len(), 64);
+    let record = some_or_panic(
+        ok_or_panic(
+            state
+                .store
+                .find_active_auth_client_by_hash(&sha256_hex(bearer), expiry - 1)
+                .await,
+            "find hashed peer session",
+        ),
+        "hashed peer session",
+    );
+    assert_eq!(record.client_surface, "peer");
+    assert_eq!(
+        record.peer_environment_id.as_deref(),
+        Some("another-environment")
+    );
+    assert!(record.token_hash != bearer);
+
+    for route in ["/api/auth/clients", "/api/auth/websocket-ticket/rpc"] {
+        let method = if route.ends_with("/rpc") {
+            Method::POST
+        } else {
+            Method::GET
+        };
+        let response = send_peer_request(&app, host, method, route, Some(bearer), None, None).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+    let cookie = format!("kingscode_session={bearer}");
+    let (_, _, cookie_session) = send_json_request(
+        &app,
+        host,
+        Method::GET,
+        "/api/auth/session",
+        None,
+        Some(&cookie),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(cookie_session.get("authenticated"), Some(&json!(false)));
+
+    let bootstrap = handle.bootstrap();
+    let (socket, frame) = connect_ws_expect_result(&bootstrap.ws_url, bearer).await;
+    assert!(matches!(frame, ServerFrame::AuthErr { .. }));
+    drop(socket);
+    // Even a ticket created by a privileged internal caller cannot promote a peer session.
+    let (ticket, _) = ok_or_panic(
+        state.auth.issue_ws_ticket(
+            &AuthContext::client(
+                session.to_string(),
+                kingscode_daemon::auth::SessionMethod::Bearer,
+                vec![kingscode_daemon::auth_scope::AuthScope::OrchestrationRead],
+                Some(expiry),
+            ),
+            Some(WsTicketUse::Rpc),
+            expiry - kingscode_daemon::auth::ACCESS_TOKEN_TTL_MS,
+        ),
+        "issue internal test ticket",
+    );
+    let (socket, frame) = connect_ws_expect_result(&bootstrap.ws_url, &ticket).await;
+    assert!(matches!(frame, ServerFrame::AuthErr { .. }));
+    drop(socket);
+    let logout = send_peer_request(
+        &app,
+        host,
+        Method::POST,
+        "/api/auth/logout",
+        Some(bearer),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(logout.status(), StatusCode::OK);
+    assert!(
+        ok_or_panic(
+            state
+                .store
+                .find_active_peer_client_by_id(session, expiry - 1)
+                .await,
+            "read revoked peer"
+        )
+        .is_none()
+    );
+    let logout_again = send_peer_request(
+        &app,
+        host,
+        Method::POST,
+        "/api/auth/logout",
+        Some(bearer),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(logout_again.status(), StatusCode::UNAUTHORIZED);
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn peer_exchange_rejects_wrong_kind_and_legacy_or_malformed_grants_without_consumption() {
+    let (_data_dir, handle) = start_test_daemon().await;
+    let state = handle.state().clone();
+    let app = build_router(state.clone());
+    let host = state.expected_host.as_str();
+    for (code, kind, grant) in [
+        ("ordinary", "client", None),
+        ("legacy-peer", "peer_link", None),
+        (
+            "invalid-grant",
+            "peer_link",
+            Some(r#"{"access":"read-only","projectIds":[],"workspace":"worktree-only"}"#),
+        ),
+        (
+            "missing-project-policy",
+            "peer_link",
+            Some(r#"{"access":"read-only","workspace":"worktree-only"}"#),
+        ),
+    ] {
+        let token_hash = sha256_hex(&normalize_pairing_code(code));
+        ok_or_panic(
+            state
+                .store
+                .insert_auth_pairing_token(NewAuthPairingToken {
+                    id: code.to_string(),
+                    token_hash: token_hash.clone(),
+                    label: "fixture".to_string(),
+                    scopes_json: r#"["orchestration:read"]"#.to_string(),
+                    client_kind: kind.to_string(),
+                    peer_access_json: grant.map(str::to_string),
+                    max_uses: 1,
+                    created_at_ms: 1,
+                    expires_at_ms: i64::MAX,
+                })
+                .await,
+            "seed pairing record",
+        );
+        let response = send_peer_request(
+            &app,
+            host,
+            Method::POST,
+            "/oauth/token",
+            None,
+            None,
+            Some(peer_exchange(code, &state.environment_id, "read-only")),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert!(
+            ok_or_panic(
+                state
+                    .store
+                    .find_active_auth_pairing_token_by_hash(&token_hash, 2)
+                    .await,
+                "read pairing record"
+            )
+            .is_some_and(|token| token.use_count == 0)
+        );
+    }
+    handle.shutdown().await;
+}
+
+async fn add_peer_test_thread(
+    state: &kingscode_daemon::DaemonState,
+    root: &std::path::Path,
+    project_id: &str,
+) -> kingscode_protocol::Thread {
+    let project_path = root.join(project_id);
+    ok_or_panic(
+        std::fs::create_dir(&project_path),
+        "create project directory",
+    );
+    ok_or_panic(
+        state
+            .store
+            .add_project(kingscode_protocol::ProjectAddParams {
+                id: Some(project_id.to_string()),
+                root_path: project_path.to_string_lossy().into_owned(),
+                name: Some(project_id.to_string()),
+                setup_script: None,
+            })
+            .await,
+        "add peer test project",
+    );
+    let params = ok_or_panic(
+        serde_json::from_value(json!({
+            "projectId": project_id, "provider": "acp",
+        })),
+        "thread params",
+    );
+    ok_or_panic(
+        state.store.create_thread(params, "codex").await,
+        "create peer test thread",
+    )
+}
+
+#[tokio::test]
+async fn peer_scoped_thread_routes_hide_other_projects_and_stop_a_pending_stream_on_revoke() {
+    let (data_dir, handle) = start_test_daemon().await;
+    let state = handle.state().clone();
+    let app = build_router(state.clone());
+    let (host, owner) = (state.expected_host.as_str(), state.token.as_str());
+    let allowed = add_peer_test_thread(&state, data_dir.path(), "allowed").await;
+    let denied = add_peer_test_thread(&state, data_dir.path(), "denied").await;
+    let turn = ok_or_panic(
+        state.store.create_turn(&allowed.id).await,
+        "create test turn",
+    );
+
+    ok_or_panic(
+        state
+            .store
+            .append_durable_event(
+                &allowed.id,
+                Some(&turn.id),
+                kingscode_protocol::DurableEvent::ToolCallFinished {
+                    thread_id: allowed.id.clone(),
+                    turn_id: turn.id.clone(),
+                    call_id: "test-call".to_string(),
+                    status: "completed".to_string(),
+                    output: Some("visible output ".repeat(7000)),
+                    raw_output: Some(json!({
+                        "source": "/private/daemon/internal",
+                        "assetUrl": "/api/assets/fake-capability/screenshot.png",
+                        "previewUrl": "http://localhost/api/preview-proxy/fake-preview-capability/",
+                    })),
+                    images: vec![],
+                },
+            )
+            .await,
+        "store tool output",
+    );
+
+    let (status, _, minted) = send_json_request(
+        &app,
+        host,
+        Method::POST,
+        "/api/auth/pairing-token",
+        Some(owner),
+        None,
+        None,
+        Some(json!({
+            "purpose": "peer-link", "access": "read-only",
+            "peerGrant": {"projectIds": ["allowed", "allowed"], "workspace": "worktree-only"},
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let code = response_string(&minted, "credential");
+    let redeemed = send_peer_request(
+        &app,
+        host,
+        Method::POST,
+        "/oauth/token",
+        None,
+        None,
+        Some(peer_exchange(code, &state.environment_id, "read-only")),
+    )
+    .await;
+    assert_eq!(redeemed.status(), StatusCode::OK);
+    let session = read_peer_response(redeemed).await;
+    assert_eq!(
+        session.pointer("/peer_grant/projectIds"),
+        Some(&json!(["allowed"]))
+    );
+    let bearer = response_string(&session, "access_token");
+    let session_id = response_string(&session, "session_id");
+    let get = |uri: String, origin: Option<&'static str>| {
+        let app = &app;
+        async move { send_peer_request(app, host, Method::GET, &uri, Some(bearer), origin, None).await }
+    };
+    let history_path =
+        |id: &str| format!("/api/links/thread/history?threadId={id}&cursor=turns-before:2");
+    let history = get(history_path(&allowed.id), None).await;
+    assert_eq!(history.status(), StatusCode::OK);
+    assert_eq!(
+        history.headers().get(header::CACHE_CONTROL),
+        Some(&header::HeaderValue::from_static("no-store"))
+    );
+    let history = read_peer_response(history).await;
+    assert_eq!(history.pointer("/thread/worktreePath"), Some(&Value::Null));
+    assert_eq!(history.get("historyStartTurnIndex"), Some(&Value::Null));
+
+    let item = get(
+        format!(
+            "/api/links/thread/item?threadId={}&itemId=item-tool-test-call",
+            allowed.id
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(item.status(), StatusCode::OK);
+    let item = read_peer_response(item).await;
+    assert!(
+        item.pointer("/toolOutput/output")
+            .and_then(Value::as_str)
+            .is_some_and(|output| output.starts_with("visible output") && output.len() > 64 * 1024)
+    );
+    let item_text = item.to_string();
+    assert!(!item_text.contains("fake-capability"));
+    assert!(!item_text.contains("fake-preview-capability"));
+    assert!(!item_text.contains("/private/daemon/internal"));
+
+    for path in [
+        history_path(&denied.id),
+        history_path("absent"),
+        format!("/api/links/thread/stream?threadId={}&afterSeq=5", denied.id),
+        format!(
+            "/api/links/thread/item?threadId={}&itemId=item-tool-test-call",
+            denied.id
+        ),
+    ] {
+        let response = get(path, None).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            read_peer_response(response)
+                .await
+                .get("reason")
+                .and_then(Value::as_str),
+            Some("thread_not_found")
+        );
+    }
+    assert_eq!(
+        get(history_path(&allowed.id), Some(TEST_ORIGIN))
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let denied_pairing = send_peer_request(
+        &app,
+        host,
+        Method::POST,
+        "/api/peer-link/client-pairing",
+        Some(bearer),
+        None,
+        Some(json!({"clientLabel":"Client", "scopes":["orchestration:read"]})),
+    )
+    .await;
+    assert_eq!(denied_pairing.status(), StatusCode::FORBIDDEN);
+
+    let stream_path = format!(
+        "/api/links/thread/stream?threadId={}&afterSeq=1",
+        allowed.id
+    );
+    let stream = get(stream_path.clone(), None).await;
+    assert_eq!(stream.status(), StatusCode::OK);
+    let mut stream = stream.into_body().into_data_stream();
+    let read_budget = Duration::from_secs(3);
+    let snapshot = ok_or_panic(
+        tokio::time::timeout(read_budget, stream.next()).await,
+        "wait for snapshot",
+    );
+    let snapshot = ok_or_panic(
+        some_or_panic(snapshot, "snapshot chunk"),
+        "read snapshot chunk",
+    );
+    let snapshot = ok_or_panic(std::str::from_utf8(&snapshot), "SSE snapshot text");
+    assert!(snapshot.starts_with("event: snapshot\n"));
+    assert!(snapshot.contains(r#""events":[]"#));
+    assert!(state.auth.is_client_connected(session_id));
+
+    let mut next = Box::pin(stream.next());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), &mut next)
+            .await
+            .is_err()
+    );
+    let (status, _, _) = send_json_request(
+        &app,
+        host,
+        Method::POST,
+        "/api/auth/clients/revoke",
+        Some(owner),
+        None,
+        None,
+        Some(json!({"sessionId":session_id})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let terminal = ok_or_panic(
+        tokio::time::timeout(read_budget, next).await,
+        "wait for terminal error",
+    );
+    let terminal = ok_or_panic(
+        some_or_panic(terminal, "terminal chunk"),
+        "read terminal chunk",
+    );
+    let terminal = ok_or_panic(std::str::from_utf8(&terminal), "SSE terminal text");
+    assert!(terminal.starts_with("event: error\n"));
+    assert!(terminal.contains(r#""reason":"rejected""#));
+    assert!(
+        ok_or_panic(
+            tokio::time::timeout(read_budget, stream.next()).await,
+            "wait for SSE close"
+        )
+        .is_none()
+    );
+    assert!(!state.auth.is_client_connected(session_id));
+    assert_eq!(
+        get(stream_path, None).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn explicitly_delegated_pairing_bounds_client_scopes_and_new_peer_grants() {
+    let (_data_dir, handle) = start_test_daemon().await;
+    let state = handle.state().clone();
+    let app = build_router(state.clone());
+    let (host, owner) = (state.expected_host.as_str(), state.token.as_str());
+    let (status, _, minted) = send_json_request(
+        &app, host, Method::POST, "/api/auth/pairing-token", Some(owner), None, None,
+        Some(json!({
+            "purpose":"peer-link", "access":"full-access",
+            "peerGrant":{"projectIds":null,"workspace":"local-and-worktree","allowClientPairing":true},
+        })),
+    ).await;
+    assert_eq!(status, StatusCode::OK);
+    let exchange = |body| {
+        send_peer_request(
+            &app,
+            host,
+            Method::POST,
+            "/oauth/token",
+            None,
+            None,
+            Some(body),
+        )
+    };
+    let linked = read_peer_response(
+        exchange(peer_exchange(
+            response_string(&minted, "credential"),
+            &state.environment_id,
+            "full-access",
+        ))
+        .await,
+    )
+    .await;
+    let bearer = response_string(&linked, "access_token");
+    let delegated = |body| {
+        send_peer_request(
+            &app,
+            host,
+            Method::POST,
+            "/api/peer-link/client-pairing",
+            Some(bearer),
+            None,
+            Some(body),
+        )
+    };
+
+    let response = delegated(json!({"scopes":["access:write"],"clientLabel":"Delegate"})).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let response = delegated(json!({
+        "scopes":["orchestration:read","access:write"], "clientLabel":"Delegate",
+    }))
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let credentials = read_peer_response(response).await;
+    let response = exchange(json!({
+        "grant_type": GRANT_TYPE_EXCHANGE,
+        "subject_token": response_string(&credentials, "credential"),
+        "subject_token_type": TOKEN_TYPE_BOOTSTRAP,
+        "requested_token_type": TOKEN_TYPE_ACCESS,
+    }))
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        read_peer_response(response)
+            .await
+            .get("scope")
+            .and_then(Value::as_str),
+        Some("orchestration:read")
+    );
+
+    let response = delegated(json!({
+        "scopes":[], "clientLabel":"Second peer", "link":{"access":"auto-accept-edits"},
+    }))
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let credentials = read_peer_response(response).await;
+    let response = exchange(peer_exchange(
+        response_string(&credentials, "credential"),
+        &state.environment_id,
+        "auto-accept-edits",
+    ))
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        read_peer_response(response).await.get("peer_grant"),
+        Some(&json!({
+            "access":"auto-accept-edits", "projectIds":null, "workspace":"worktree-only", "allowClientPairing":false,
+        }))
+    );
     handle.shutdown().await;
 }

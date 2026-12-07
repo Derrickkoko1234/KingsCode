@@ -355,6 +355,14 @@ pub async fn environment_descriptor_handler(State(state): State<Arc<DaemonState>
         "capabilities": {
             "repositoryIdentity": false,
             "connectionProbe": true,
+            "peerLinks": true,
+            "peerLinkPairingCodes": true,
+            "mcpModeLimitHeader": true,
+            "linkFence": true,
+            "linkThreadStream": true,
+            "linkClientPairing": true,
+            "linkPairingForLink": true,
+            "kingsCodePeerLinkProtocol": 1,
             "threadStop": true,
         },
     }))

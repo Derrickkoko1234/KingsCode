@@ -9,7 +9,7 @@ use axum::body::to_bytes;
 use axum::extract::{ConnectInfo, Path as AxumPath, Request, State};
 use axum::http::{Extensions, HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
-use kingscode_core::{NewAuthClient, NewAuthPairingToken};
+use kingscode_core::{AuthPairingTokenRecord, CoreError, NewAuthClient, NewAuthPairingToken};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -17,12 +17,14 @@ use uuid::Uuid;
 use crate::DaemonState;
 use crate::auth::{
     ACCESS_TOKEN_TTL_MS, ACCESS_TOKEN_TTL_SECS, AuthAccessChangeKind, AuthContext, AuthResolution,
-    PAIRING_TOKEN_TTL_MS, Principal, SESSION_COOKIE_NAME, WsTicketUse, auth_invalid_response,
-    format_client_sessions_json, generate_pairing_code, generate_random_hex_256, iso_utc_from_ms,
-    legacy_scopes_for, normalize_pairing_code, parse_stored_scopes, resolve_request_auth,
-    serialize_stored_scopes, sha256_hex,
+    PAIRING_TOKEN_TTL_MS, SESSION_COOKIE_NAME, WsTicketUse, auth_invalid_response,
+    constant_time_eq, format_client_sessions_json, generate_pairing_code, generate_random_hex_256,
+    iso_utc_from_ms, legacy_scopes_for, normalize_pairing_code, parse_stored_scopes,
+    resolve_request_auth, serialize_stored_scopes, sha256_hex,
 };
 use crate::auth_scope::{AuthScope, format_scope_list, parse_scope_list};
+pub use crate::peer_access::PeerAccess;
+use crate::peer_access::{PeerAuthError, PeerGrant, PeerWorkspace, authenticate_peer};
 
 const MAX_AUTH_BODY_BYTES: usize = 64 * 1024;
 const MIN_PAIRING_TTL_MS: i64 = 60 * 1_000;
@@ -151,27 +153,7 @@ fn server_auth_descriptor(state: &DaemonState) -> Value {
     })
 }
 
-fn map_mcp_client_scopes(access: &str) -> Option<Vec<AuthScope>> {
-    match access {
-        "read-only" => Some(vec![AuthScope::OrchestrationRead]),
-        "full-access" => Some(vec![
-            AuthScope::OrchestrationRead,
-            AuthScope::OrchestrationOperate,
-            AuthScope::SettingsWrite,
-            AuthScope::SourceControlWrite,
-        ]),
-        "approval-required" | "auto-accept-edits" | "auto" => Some(vec![
-            AuthScope::OrchestrationRead,
-            AuthScope::OrchestrationOperate,
-        ]),
-        _ => None,
-    }
-}
-
-fn map_client_surface(client_kind: &str, client_device_type: Option<&str>) -> &'static str {
-    if client_kind == "peer_link" {
-        return "peer";
-    }
+fn map_client_surface(client_device_type: Option<&str>) -> &'static str {
     match client_device_type {
         Some("desktop") => "desktop",
         Some("mobile" | "tablet") => "mobile-web",
@@ -191,17 +173,43 @@ async fn read_body_bytes(
     Ok((parts.headers, parts.uri, parts.extensions, bytes))
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Default, Deserialize)]
 struct TokenExchangeBody {
     grant_type: Option<String>,
     subject_token: Option<String>,
     subject_token_type: Option<String>,
     requested_token_type: Option<String>,
-    scope: Option<String>,
+    #[serde(default)]
+    scope: ExchangeScope,
+    peer_environment_id: Option<String>,
+    expected_environment_id: Option<String>,
+    peer_access: Option<String>,
     client_label: Option<String>,
     client_device_type: Option<String>,
     #[allow(dead_code)]
     client_os: Option<String>,
+}
+
+#[derive(Default)]
+enum ExchangeScope {
+    #[default]
+    Omitted,
+    Present(Option<String>),
+}
+
+impl ExchangeScope {
+    fn as_deref(&self) -> Option<&str> {
+        match self {
+            Self::Omitted => None,
+            Self::Present(value) => value.as_deref(),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ExchangeScope {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Option::<String>::deserialize(deserializer).map(Self::Present)
+    }
 }
 
 fn parse_token_exchange_body(headers: &HeaderMap, bytes: &[u8]) -> Result<TokenExchangeBody, ()> {
@@ -223,7 +231,10 @@ fn parse_token_exchange_body(headers: &HeaderMap, bytes: &[u8]) -> Result<TokenE
             "subject_token" => body.subject_token = Some(value.into_owned()),
             "subject_token_type" => body.subject_token_type = Some(value.into_owned()),
             "requested_token_type" => body.requested_token_type = Some(value.into_owned()),
-            "scope" => body.scope = Some(value.into_owned()),
+            "scope" => body.scope = ExchangeScope::Present(Some(value.into_owned())),
+            "peer_environment_id" => body.peer_environment_id = Some(value.into_owned()),
+            "expected_environment_id" => body.expected_environment_id = Some(value.into_owned()),
+            "peer_access" => body.peer_access = Some(value.into_owned()),
             "client_label" => body.client_label = Some(value.into_owned()),
             "client_device_type" => body.client_device_type = Some(value.into_owned()),
             "client_os" => body.client_os = Some(value.into_owned()),
@@ -260,6 +271,24 @@ pub struct CreatePairingTokenInput {
     pub access: Option<String>,
     pub purpose: Option<String>,
     pub ttl_ms: Option<i64>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CreatePeerGrantInput {
+    project_ids: Option<Vec<String>>,
+    #[serde(default)]
+    workspace: PeerWorkspace,
+    #[serde(default)]
+    allow_client_pairing: bool,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreatePairingTokenRequest {
+    #[serde(flatten)]
+    input: CreatePairingTokenInput,
+    peer_grant: Option<CreatePeerGrantInput>,
 }
 
 /// Result of minting a one-time pairing credential.
@@ -414,13 +443,27 @@ pub async fn oauth_token_handler(
         .find_active_auth_pairing_token_by_hash(&code_hash, now_ms)
         .await
     {
-        Ok(Some(record)) => record,
-        Ok(None) => {
+        Ok(Some(record)) if constant_time_eq(&record.token_hash, &code_hash) => record,
+        Ok(_) => {
             state.auth.record_pairing_failure(&peer_key, now_ms);
             return auth_invalid_response("invalid_credential");
         }
         Err(_) => return internal_error_response("bootstrap_validation_failed", None),
     };
+
+    if candidate.client_kind == "peer_link" {
+        if headers.contains_key(header::ORIGIN) {
+            return operation_forbidden_response("invalid_origin");
+        }
+        return redeem_peer_token(&state, &body, candidate, &code_hash, &peer_key, now_ms).await;
+    }
+    if body.peer_environment_id.is_some()
+        || body.expected_environment_id.is_some()
+        || body.peer_access.is_some()
+    {
+        state.auth.record_pairing_failure(&peer_key, now_ms);
+        return auth_invalid_response("invalid_credential");
+    }
 
     let pairing_scopes = parse_stored_scopes(&candidate.scopes_json);
     let granted_scopes: Vec<AuthScope> = match requested_scopes {
@@ -480,10 +523,7 @@ pub async fn oauth_token_handler(
             }
         }
     };
-    let client_surface = map_client_surface(
-        &consumed.client_kind,
-        body.client_device_type.as_deref().map(str::trim),
-    );
+    let client_surface = map_client_surface(body.client_device_type.as_deref().map(str::trim));
     let expires_at_ms = now_ms.saturating_add(ACCESS_TOKEN_TTL_MS);
 
     let client_record = match state
@@ -529,6 +569,114 @@ pub async fn oauth_token_handler(
         })),
     )
         .into_response()
+}
+
+async fn redeem_peer_token(
+    state: &DaemonState,
+    body: &TokenExchangeBody,
+    candidate: AuthPairingTokenRecord,
+    code_hash: &str,
+    peer_key: &str,
+    now_ms: i64,
+) -> Response {
+    let reject = || {
+        state.auth.record_pairing_failure(peer_key, now_ms);
+        auth_invalid_response("invalid_credential")
+    };
+    if matches!(body.scope, ExchangeScope::Present(_)) {
+        return request_invalid_response("invalid_scope");
+    }
+    let Some(peer_environment_id) = body.peer_environment_id.as_deref().filter(|id| {
+        !id.is_empty() && id.trim() == *id && id.len() <= 128 && *id != state.environment_id
+    }) else {
+        return reject();
+    };
+    let Some(grant_json) = candidate.peer_access_json else {
+        return reject();
+    };
+    let grant: PeerGrant = match serde_json::from_str(&grant_json) {
+        Ok(grant) => grant,
+        Err(_) => return reject(),
+    };
+    if body.expected_environment_id.as_deref() != Some(state.environment_id.as_str())
+        || body.peer_access.as_deref().and_then(PeerAccess::parse) != Some(grant.access)
+    {
+        return reject();
+    }
+
+    let bearer = match generate_random_hex_256() {
+        Ok(token) => token,
+        Err(_) => return internal_error_response("access_token_issuance_failed", None),
+    };
+    let scopes = grant.access.scopes();
+    let scopes_json = match serialize_stored_scopes(&scopes) {
+        Ok(json) => json,
+        Err(_) => return internal_error_response("access_token_issuance_failed", None),
+    };
+    let label = match body
+        .client_label
+        .as_deref()
+        .map(str::trim)
+        .filter(|label| !label.is_empty())
+    {
+        Some(label) => label.to_string(),
+        None if !candidate.label.trim().is_empty() => candidate.label,
+        None => "Linked environment".to_string(),
+    };
+    let session_id = Uuid::new_v4().to_string();
+    let now_ms = crate::now_ms();
+    let expires_at_ms = now_ms.saturating_add(ACCESS_TOKEN_TTL_MS);
+    let (consumed, record) = match state
+        .store
+        .redeem_peer_pairing_token(
+            code_hash,
+            now_ms,
+            NewAuthClient {
+                id: session_id.clone(),
+                label,
+                client_surface: "peer".to_string(),
+                token_hash: sha256_hex(&bearer),
+                scopes_json,
+                peer_environment_id: Some(peer_environment_id.to_string()),
+                mcp_access_json: Some(grant_json),
+                created_at_ms: now_ms,
+                expires_at_ms: Some(expires_at_ms),
+            },
+        )
+        .await
+    {
+        Ok(Some(records)) => records,
+        Ok(None) => return reject(),
+        Err(_) => return internal_error_response("access_token_issuance_failed", None),
+    };
+    state.auth.record_pairing_success(peer_key);
+    if consumed.use_count >= consumed.max_uses {
+        state
+            .auth
+            .publish_access_change(AuthAccessChangeKind::PairingLinkRemoved { id: consumed.id });
+    }
+    state
+        .auth
+        .publish_access_change(AuthAccessChangeKind::ClientUpserted {
+            record,
+            connected: false,
+        });
+    let mut response = Json(json!({
+        "access_token": bearer,
+        "issued_token_type": AUTH_ACCESS_TOKEN_TYPE,
+        "token_type": "Bearer",
+        "expires_in": ACCESS_TOKEN_TTL_SECS,
+        "scope": format_scope_list(&scopes),
+        "session_id": session_id,
+        "environment_id": state.environment_id,
+        "expires_at_ms": expires_at_ms,
+        "peer_grant": grant,
+    }))
+    .into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
 }
 
 /// `POST /api/auth/browser-session` — exchanges a one-time pairing code for an HttpOnly
@@ -591,11 +739,7 @@ pub async fn browser_session_handler(
             pairing_label.to_string()
         }
     };
-    let client_surface = if consumed.client_kind == "peer_link" {
-        "peer"
-    } else {
-        "web"
-    };
+    let client_surface = "web";
     let expires_at_ms = now_ms.saturating_add(ACCESS_TOKEN_TTL_MS);
 
     let client_record = match state
@@ -666,13 +810,27 @@ pub async fn logout_handler(State(state): State<Arc<DaemonState>>, request: Requ
     let uri = request.uri().clone();
     let extensions = request.extensions().clone();
 
-    if let AuthResolution::Authenticated(ctx) = resolve_request_auth(&state, &headers).await
-        && let Principal::Client { client_id, .. } = ctx.principal
-    {
+    let client_id = match resolve_request_auth(&state, &headers).await {
+        AuthResolution::Authenticated(ctx) => ctx.client_id().map(str::to_string),
+        AuthResolution::InvalidCredential
+            if headers.contains_key(header::AUTHORIZATION)
+                && !headers.contains_key(header::ORIGIN) =>
+        {
+            match authenticate_peer(&state, &headers).await {
+                Ok(peer) => Some(peer.client_id),
+                Err(PeerAuthError::Internal) => {
+                    return internal_error_response("client_session_revoke_failed", None);
+                }
+                Err(_) => return auth_invalid_response("invalid_credential"),
+            }
+        }
+        _ => None,
+    };
+    if let Some(client_id) = client_id {
         let now_ms = crate::now_ms();
         let revoked = match state.store.revoke_auth_client(&client_id, now_ms).await {
             Ok(flag) => flag,
-            Err(_) => false,
+            Err(_) => return internal_error_response("client_session_revoke_failed", None),
         };
         state.auth.unmark_browser_session(&client_id);
         state.auth.kick_client(&client_id);
@@ -747,6 +905,15 @@ pub async fn create_pairing_token(
     ctx: &AuthContext,
     input: CreatePairingTokenInput,
 ) -> Result<CreatedPairingToken, CreatePairingTokenError> {
+    create_pairing_token_with_peer_grant(state, ctx, input, None).await
+}
+
+async fn create_pairing_token_with_peer_grant(
+    state: &DaemonState,
+    ctx: &AuthContext,
+    input: CreatePairingTokenInput,
+    peer_grant: Option<CreatePeerGrantInput>,
+) -> Result<CreatedPairingToken, CreatePairingTokenError> {
     let purpose = match input
         .purpose
         .as_deref()
@@ -764,11 +931,74 @@ pub async fn create_pairing_token(
         .map(str::trim)
         .filter(|value| !value.is_empty())
     {
-        Some(raw_access) => match map_mcp_client_scopes(raw_access) {
-            Some(mapped) => Some((raw_access.to_string(), mapped)),
+        Some(raw_access) => match PeerAccess::parse(raw_access) {
+            Some(access) => Some(access),
             None => return Err(CreatePairingTokenError::InvalidRequest("invalid_command")),
         },
         None => None,
+    };
+
+    let peer_access_json = if purpose == Some("peer-link") {
+        let Some(access) = access_choice else {
+            return Err(CreatePairingTokenError::InvalidRequest("invalid_command"));
+        };
+        if input.scopes.is_some() {
+            return Err(CreatePairingTokenError::InvalidRequest("invalid_scope"));
+        }
+        if !ctx.has(AuthScope::AccessWrite) {
+            return Err(CreatePairingTokenError::InvalidRequest("scope_not_granted"));
+        }
+
+        let peer_grant = match peer_grant {
+            Some(grant) => grant,
+            None => CreatePeerGrantInput::default(),
+        };
+        let project_ids = if let Some(ids) = peer_grant.project_ids {
+            if ids.is_empty() {
+                return Err(CreatePairingTokenError::InvalidRequest("invalid_command"));
+            }
+            let mut unique = Vec::new();
+            for id in ids {
+                if id.is_empty() || id.trim() != id || id.len() > 128 {
+                    return Err(CreatePairingTokenError::InvalidRequest("invalid_command"));
+                }
+                if !unique.contains(&id) {
+                    match state.store.get_project(&id).await {
+                        Ok(_) => unique.push(id),
+                        Err(CoreError::NotFound(_)) => {
+                            return Err(CreatePairingTokenError::InvalidRequest("invalid_command"));
+                        }
+                        Err(_) => {
+                            return Err(CreatePairingTokenError::Internal(
+                                "pairing_credential_issuance_failed",
+                            ));
+                        }
+                    }
+                }
+            }
+            Some(unique)
+        } else {
+            None
+        };
+
+        let grant = PeerGrant {
+            access,
+            project_ids,
+            workspace: peer_grant.workspace,
+            allow_client_pairing: peer_grant.allow_client_pairing,
+        };
+        match serde_json::to_string(&grant) {
+            Ok(json) => Some(json),
+            Err(_) => {
+                return Err(CreatePairingTokenError::Internal(
+                    "pairing_credential_issuance_failed",
+                ));
+            }
+        }
+    } else if peer_grant.is_some() {
+        return Err(CreatePairingTokenError::InvalidRequest("invalid_command"));
+    } else {
+        None
     };
 
     let requested_scopes: Vec<AuthScope> = match input.scopes {
@@ -788,7 +1018,8 @@ pub async fn create_pairing_token(
                 }
             }
             parsed.sort_unstable();
-            if let Some((_, ref access_scopes)) = access_choice {
+            if let Some(access) = access_choice {
+                let access_scopes = access.scopes();
                 parsed.retain(|scope| access_scopes.contains(scope));
                 if parsed.is_empty() {
                     return Err(CreatePairingTokenError::InvalidRequest("invalid_scope"));
@@ -796,8 +1027,8 @@ pub async fn create_pairing_token(
             }
             parsed
         }
-        None => match &access_choice {
-            Some((_, access_scopes)) => access_scopes.clone(),
+        None => match access_choice {
+            Some(access) => access.scopes(),
             None => ctx.scopes.clone(),
         },
     };
@@ -811,7 +1042,12 @@ pub async fn create_pairing_token(
         }
     }
 
-    let raw_code = match generate_pairing_code() {
+    let generated = if peer_access_json.is_some() {
+        generate_random_hex_256().map(|code| code.to_ascii_uppercase())
+    } else {
+        generate_pairing_code()
+    };
+    let raw_code = match generated {
         Ok(code) => code,
         Err(_) => {
             return Err(CreatePairingTokenError::Internal(
@@ -848,13 +1084,14 @@ pub async fn create_pairing_token(
         .store
         .insert_auth_pairing_token(NewAuthPairingToken {
             id: id.clone(),
-            token_hash: sha256_hex(&raw_code),
+            token_hash: sha256_hex(&normalize_pairing_code(&raw_code)),
             label: match &label_trimmed {
                 Some(label) => label.clone(),
                 None => String::new(),
             },
             scopes_json,
             client_kind: client_kind.to_string(),
+            peer_access_json,
             max_uses: 1,
             expires_at_ms,
             created_at_ms: now_ms,
@@ -880,7 +1117,7 @@ pub async fn create_pairing_token(
         expires_at_ms,
         expires_at: iso_utc_from_ms(expires_at_ms),
         purpose,
-        access: access_choice.map(|(access_label, _)| access_label),
+        access: access_choice.map(|access| access.as_str().to_string()),
     })
 }
 
@@ -899,8 +1136,8 @@ pub async fn create_pairing_token_handler(
         return auth_invalid_response("missing_credential");
     };
 
-    let input: CreatePairingTokenInput = if bytes.iter().all(u8::is_ascii_whitespace) {
-        CreatePairingTokenInput::default()
+    let input: CreatePairingTokenRequest = if bytes.iter().all(u8::is_ascii_whitespace) {
+        CreatePairingTokenRequest::default()
     } else {
         match serde_json::from_slice(&bytes) {
             Ok(parsed) => parsed,
@@ -908,15 +1145,18 @@ pub async fn create_pairing_token_handler(
         }
     };
 
-    let created = match create_pairing_token(&state, &ctx, input).await {
-        Ok(created) => created,
-        Err(CreatePairingTokenError::InvalidRequest(reason)) => {
-            return request_invalid_response(reason);
-        }
-        Err(CreatePairingTokenError::Internal(reason)) => {
-            return internal_error_response(reason, None);
-        }
-    };
+    let created =
+        match create_pairing_token_with_peer_grant(&state, &ctx, input.input, input.peer_grant)
+            .await
+        {
+            Ok(created) => created,
+            Err(CreatePairingTokenError::InvalidRequest(reason)) => {
+                return request_invalid_response(reason);
+            }
+            Err(CreatePairingTokenError::Internal(reason)) => {
+                return internal_error_response(reason, None);
+            }
+        };
 
     let mut response_body = serde_json::Map::new();
     response_body.insert("id".to_string(), json!(created.id));

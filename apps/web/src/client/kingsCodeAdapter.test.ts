@@ -58,6 +58,8 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
+import * as Queue from "effect/Queue";
+import { followLinkedThread } from "@t3tools/client-runtime/linked-thread";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import type {
@@ -82,6 +84,7 @@ import { parsePrimaryBearerTokenOption } from "../connection/platform";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { providerErrorPresentation } from "../session-logic";
 import { setKingsCodeBrowserDaemonMode } from "./daemonBootstrap";
+import { DaemonRpcError } from "./daemonClient";
 import type {
   DaemonConnectionState,
   GlobalThreadsCallbacks,
@@ -290,6 +293,551 @@ function preparedKingsCodeConnection(): PreparedConnection {
     }),
   };
 }
+
+describe("KingsCode peer link RPCs", () => {
+  const environmentId = EnvironmentId.make("peer");
+  const threadId = ThreadId.make("thread-paged");
+  const target = { environmentId, threadId };
+  const peerUrl = "https://peer.example";
+  const linkedAt = "2026-11-01T00:00:00.000Z";
+  const expiresAt = "2099-01-01T00:00:00.000Z";
+  const rawLink = {
+    environmentId,
+    label: "Peer",
+    urls: [peerUrl],
+    access: "read-only",
+    linkedAt,
+    expiresAt,
+    lastReachedAt: null,
+    lastError: null,
+  } as const;
+
+  const thread: Thread = {
+    id: "thread-paged",
+    projectId: "proj-paged",
+    title: "Paged",
+    provider: "acp",
+    providerAgentId: "opencode",
+    model: "opencode-acp",
+    providerSessionId: "sess-paged",
+    workspaceMode: "local",
+    runtimeMode: "approval-required",
+    interactionMode: "default",
+    branch: null,
+    baseRef: null,
+    worktreePath: null,
+    status: "idle",
+    archived: false,
+    sideChat: false,
+    lastSeq: 4,
+    createdAtMs: 1_700_000_000_000,
+    updatedAtMs: 1_700_000_020_000,
+    latestTurnId: null,
+    latestTurnStatus: null,
+    latestTurnStartedAtMs: null,
+    latestTurnFinishedAtMs: null,
+  };
+  const makeTurn = (index: number): Turn => ({
+    id: `turn-${index}`,
+    threadId: "thread-paged",
+    turnIndex: index,
+    status: "completed",
+    headSha: null,
+    preTurnCommitSha: null,
+    preTurnIndexSha: null,
+    preTurnRef: null,
+    postTurnCommitSha: null,
+    postTurnRef: null,
+    inputTokens: null,
+    outputTokens: null,
+    contextUsedTokens: null,
+    contextWindowTokens: null,
+    costUsd: null,
+    startedAtMs: 1_700_000_000_000 + index * 1000,
+    finishedAtMs: 1_700_000_000_500 + index * 1000,
+    checkpointStatus: null,
+    checkpointWarning: null,
+    checkpointFiles: [],
+  });
+  const userMessage = (index: number, seq: number): ThreadEventRecord => ({
+    threadId: "thread-paged",
+    seq,
+    turnId: `turn-${index}`,
+    createdAtMs: 1_700_000_000_000 + index * 1000,
+    event: {
+      kind: "user_message",
+      thread_id: "thread-paged",
+      turn_id: `turn-${index}`,
+      message_id: `message-${index}`,
+      text: `turn ${index}`,
+      attachments: [],
+    },
+  });
+
+  const snapshot = {
+    thread,
+    turns: [makeTurn(1), makeTurn(2)],
+    events: [userMessage(2, 2)],
+    inFlight: { messages: [], pendingApprovals: [] },
+    lastReplayedSeq: 2,
+    historyStartTurnIndex: 2,
+  };
+  const threadHistory = {
+    thread,
+    turns: snapshot.turns,
+    events: [userMessage(1, 1)],
+    snapshotSequence: 3,
+    historyStartTurnIndex: null,
+  };
+  const descriptor = mapSystemToServerConfig(
+    sampleSystemInfo(),
+    sampleEnvHealth(),
+    sampleAppSettings(),
+  ).environment;
+  const connection = (supportsLinks: boolean): PreparedConnection => ({
+    ...preparedKingsCodeConnection(),
+    descriptor: {
+      ...descriptor,
+      capabilities: supportsLinks
+        ? { ...descriptor.capabilities, kingsCodePeerLinkProtocol: 1, peerLinkPairingCodes: true }
+        : descriptor.capabilities,
+    },
+  });
+
+  function mockPeer(onRequest: (method: string, params: unknown) => unknown) {
+    const topics = new Map<string, (payload: unknown) => void>();
+    const call = vi.fn(onRequest);
+    const client = {
+      ensureConnected: async () => undefined,
+      onConnectionStateChange: (listener: (state: DaemonConnectionState) => void) => {
+        listener("connected");
+        return () => undefined;
+      },
+      subscribeTopic: (topic: string, listener: (payload: unknown) => void) => {
+        topics.set(topic, listener);
+        return () => topics.delete(topic);
+      },
+      request: async (method: string, params: unknown) => {
+        if (method === "system.info") return sampleSystemInfo();
+        if (method === "system.env_health") return sampleEnvHealth();
+        if (method === "system.settings_get") return { settings: sampleAppSettings() };
+        if (method === "system.ui_settings_get") return { settings: null };
+        if (method === "system.keybindings_get") return { rules: [] };
+        if (method.startsWith("peerLinks.")) return call(method, params);
+        throw new Error(`Unexpected mock RPC method: ${method}`);
+      },
+    } as unknown as KingsCodeDaemonClient;
+    return { client, topics, call };
+  }
+
+  const requestId = "request-1";
+  const turnItemId = TurnItemId.make(`item-peer-link-${requestId}`);
+  const record = (seq: number, event: ThreadEventRecord["event"]): ThreadEventRecord => ({
+    threadId,
+    seq,
+    turnId: "turn-2",
+    createdAtMs: thread.createdAtMs + seq,
+    event,
+  });
+  const ids = { thread_id: threadId, turn_id: "turn-2" };
+  const requestEvents = [
+    record(3, {
+      kind: "user_input_requested",
+      ...ids,
+      request_id: requestId,
+      message: "Read the build logs",
+      requested_schema: {
+        kind: "kingscode.peer-link",
+        reason: "Read the build logs",
+        requestedAccess: "read-only",
+      },
+    }),
+    record(4, {
+      kind: "user_input_resolved",
+      ...ids,
+      request_id: requestId,
+      status: "answered",
+      content: {
+        linkStatus: "linked",
+        linkedEnvironmentId: environmentId,
+        linkedLabel: "Peer",
+        linkedAccess: "read-only",
+      },
+    }),
+  ];
+
+  it("dispatches the nine unary RPCs and decodes dates, item detail, and request outcomes", async () => {
+    const toolEvents = [
+      record(5, {
+        kind: "tool_call_started",
+        ...ids,
+        call_id: "call-1",
+        title: "Show logs",
+        tool_kind: "execute",
+        raw_input: null,
+      }),
+      record(6, {
+        kind: "tool_call_finished",
+        ...ids,
+        call_id: "call-1",
+        status: "completed",
+        output: "preview",
+        raw_output: null,
+      }),
+    ];
+    const peer = mockPeer((method, input) => {
+      switch (method) {
+        case "peerLinks.list":
+          return { links: [{ ...rawLink, status: "reachable" }] };
+        case "peerLinks.names":
+          return { links: [{ environmentId, label: "Peer" }] };
+        case "peerLinks.link":
+          return rawLink;
+        case "peerLinks.unlink":
+          return { removed: true, endedThere: true };
+        case "peerLinks.answerRequest":
+          return null;
+        case "peerLinks.pairClient":
+          return {
+            type: "credential",
+            environmentId,
+            label: "Peer",
+            urls: [peerUrl],
+            credential: "fixture",
+            expiresAt,
+          };
+        case "peerLinks.pairLink":
+          return {
+            type: "unsupported",
+            environmentId,
+            label: "Peer",
+            urls: [peerUrl],
+            reason: "link_access",
+          };
+        case "peerLinks.threadHistoryPage":
+          return threadHistory;
+        case "peerLinks.threadItem":
+          return {
+            snapshot: {
+              ...snapshot,
+              events: [...snapshot.events, ...requestEvents, ...toolEvents],
+            },
+            toolOutput:
+              (input as { itemId: string }).itemId === "item-tool-call-1"
+                ? { found: true, output: "Full tool log", rawOutput: null }
+                : null,
+          };
+        default:
+          throw new Error(method);
+      }
+    });
+    const created = {
+      url: peerUrl,
+      alternateUrls: ["https://alternate.example"],
+      pairingCode: "fixture",
+      access: "read-only",
+      expectedEnvironmentId: environmentId,
+    } as const;
+    const historyInput = { ...target, cursor: "turns-before:2" };
+    const toolInput = { ...target, itemId: TurnItemId.make("item-tool-call-1"), revision: "6" };
+    const requestInput = { ...target, itemId: turnItemId };
+    const pairLinkInput = { environmentId, access: "read-only" } as const;
+    const answer = {
+      threadId,
+      turnItemId,
+      answer: { type: "use-existing", environmentId },
+    } as const;
+
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const session = yield* (yield* RpcSessionFactory).connect(connection(true));
+          const { client } = session;
+          expect((yield* session.initialConfig).environment.capabilities).toMatchObject({
+            kingsCodePeerLinkProtocol: 1,
+            peerLinks: true,
+            peerLinkPairingCodes: true,
+          });
+          const listed = yield* client[WS_METHODS.peerLinksList]({});
+          expect(listed.links[0]?.status).toBe("reachable");
+          expect(DateTime.formatIso(listed.links[0]!.expiresAt)).toBe(expiresAt);
+          expect(yield* client[WS_METHODS.peerLinksNames]({})).toEqual({
+            links: [{ environmentId, label: "Peer" }],
+          });
+          expect(
+            DateTime.formatIso((yield* client[WS_METHODS.peerLinksLink](created)).linkedAt),
+          ).toBe(linkedAt);
+          expect(yield* client[WS_METHODS.peerLinksUnlink]({ environmentId })).toEqual({
+            removed: true,
+            endedThere: true,
+          });
+          const pairing = yield* client[WS_METHODS.peerLinksPairClient]({ environmentId });
+          expect(pairing.type === "credential" && DateTime.formatIso(pairing.expiresAt)).toBe(
+            expiresAt,
+          );
+          expect(yield* client[WS_METHODS.peerLinksPairLink](pairLinkInput)).toMatchObject({
+            type: "unsupported",
+            reason: "link_access",
+          });
+          const history = yield* client[WS_METHODS.peerLinksThreadHistoryPage](historyInput);
+          expect(history).toMatchObject({
+            snapshotSequence: 3,
+            nextCursor: null,
+            hasMoreHistory: false,
+          });
+          expect(history.items.map(({ item }) => item.type)).toContain("user_message");
+          expect((yield* client[WS_METHODS.peerLinksThreadItem](toolInput)).item).toMatchObject({
+            output: "Full tool log",
+          });
+          expect((yield* client[WS_METHODS.peerLinksThreadItem](requestInput)).item).toMatchObject({
+            type: "link_request",
+            reason: "Read the build logs",
+            linkStatus: "linked",
+            linkedEnvironmentId: environmentId,
+          });
+          expect(yield* client[WS_METHODS.peerLinksAnswerRequest](answer)).toBeUndefined();
+        }),
+      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(peer.client))),
+    );
+
+    expect(peer.call.mock.calls).toEqual([
+      ["peerLinks.list", {}],
+      ["peerLinks.names", {}],
+      ["peerLinks.link", created],
+      ["peerLinks.unlink", { environmentId }],
+      ["peerLinks.pairClient", { environmentId }],
+      ["peerLinks.pairLink", pairLinkInput],
+      ["peerLinks.threadHistoryPage", historyInput],
+      ["peerLinks.threadItem", toolInput],
+      ["peerLinks.threadItem", requestInput],
+      ["peerLinks.answerRequest", answer],
+    ]);
+  });
+
+  it("streams snapshots and live changes with older history retained until revocation", async () => {
+    const peer = mockPeer((method, input) => {
+      if (method === "peerLinks.subscribeThread") {
+        expect(input).toMatchObject(target);
+        expect(
+          peer.topics.has(`peer-thread:${(input as { subscriptionId: string }).subscriptionId}`),
+        ).toBe(true);
+        return { snapshot };
+      }
+      if (method === "peerLinks.threadHistoryPage") return threadHistory;
+      if (method === "peerLinks.unsubscribeThread") return { unsubscribed: true };
+      throw new Error(method);
+    });
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { client } = yield* (yield* RpcSessionFactory).connect(connection(true));
+          const views =
+            yield* Queue.unbounded<
+              import("@t3tools/client-runtime/linked-thread").LinkedThreadView
+            >();
+          const following = yield* followLinkedThread({
+            items: client[WS_METHODS.peerLinksSubscribeThread](target),
+            historyPage: (cursor) =>
+              client[WS_METHODS.peerLinksThreadHistoryPage]({ ...target, cursor }),
+          }).pipe(
+            Stream.runForEach((view) => Queue.offer(views, view)),
+            Effect.flip,
+            Effect.forkChild,
+          );
+          const opened = yield* Queue.take(views);
+          expect(opened.thread.historyCursor).toBe("turns-before:2");
+          opened.loadEarlier();
+          let latest = yield* Queue.take(views);
+          while (latest.thread.historyCursor !== null) latest = yield* Queue.take(views);
+          const push = [...peer.topics.values()][0]!;
+          push({
+            kind: "durable",
+            record: {
+              ...userMessage(2, 3),
+              event: { kind: "thread_updated", thread: { ...thread, title: "Live title" } },
+            },
+          });
+          push({
+            kind: "delta",
+            delta: {
+              kind: "text_delta",
+              thread_id: threadId,
+              turn_id: "turn-2",
+              message_id: "live",
+              content_index: 0,
+              offset: 0,
+              text: "Live preview",
+            },
+          });
+          for (const request of requestEvents) {
+            push({ kind: "durable", record: { ...request, seq: request.seq + 1 } });
+          }
+          while (latest.thread.projection?.thread.title !== "Live title")
+            latest = yield* Queue.take(views);
+          expect(latest.thread.historyCursor).toBeNull();
+          expect(latest.thread.projection?.visibleTurnItems.map((row) => row.item)).toEqual(
+            expect.arrayContaining([
+              expect.objectContaining({ type: "user_message", messageId: "message-1" }),
+              expect.objectContaining({ type: "assistant_message", messageId: "live" }),
+              expect.objectContaining({
+                type: "link_request",
+                linkStatus: "linked",
+                linkedEnvironmentId: environmentId,
+              }),
+            ]),
+          );
+          push({
+            kind: "error",
+            error: { reason: "rejected", label: "Peer", message: "The link was revoked." },
+          });
+          expect(yield* Fiber.join(following)).toMatchObject({
+            _tag: "PeerLinkThreadReadError",
+            reason: "rejected",
+            label: "Peer",
+          });
+        }),
+      ).pipe(
+        Effect.provide(createKingsCodeRpcSessionLayer(peer.client)),
+        Effect.timeout("2 seconds"),
+      ),
+    );
+    expect(peer.topics.size).toBe(0);
+    const subscribe = peer.call.mock.calls.find(
+      ([method]) => method === "peerLinks.subscribeThread",
+    );
+    expect(subscribe).toBeDefined();
+    expect(peer.call).toHaveBeenCalledWith("peerLinks.unsubscribeThread", {
+      subscriptionId: (subscribe?.[1] as { subscriptionId: string } | undefined)?.subscriptionId,
+    });
+  });
+
+  it("releases the topic even if the consumer leaves before the first snapshot reply", async () => {
+    const opening = Promise.withResolvers<{ snapshot: typeof snapshot }>();
+    const started = Promise.withResolvers<void>();
+    const peer = mockPeer((method) => {
+      if (method === "peerLinks.subscribeThread") {
+        started.resolve();
+        return opening.promise;
+      }
+      return { unsubscribed: true };
+    });
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { client } = yield* (yield* RpcSessionFactory).connect(connection(true));
+          const fiber = yield* Stream.runDrain(
+            client[WS_METHODS.peerLinksSubscribeThread](target),
+          ).pipe(Effect.forkChild);
+          yield* Effect.promise(() => started.promise);
+          yield* Fiber.interrupt(fiber);
+          expect(peer.topics.size).toBe(0);
+          const subscribe = peer.call.mock.calls[0]?.[1] as { subscriptionId: string };
+          expect(peer.call).toHaveBeenCalledWith("peerLinks.unsubscribeThread", {
+            subscriptionId: subscribe.subscriptionId,
+          });
+          opening.resolve({ snapshot });
+        }),
+      ).pipe(
+        Effect.provide(createKingsCodeRpcSessionLayer(peer.client)),
+        Effect.timeout("2 seconds"),
+      ),
+    );
+  });
+
+  it("preserves structured peer errors and maps forbidden to authorization", async () => {
+    const peer = mockPeer((method) => {
+      if (method === "peerLinks.link") {
+        throw new DaemonRpcError({
+          code: "peer_link:incompatible",
+          message: JSON.stringify({ message: "Wrong environment", answeredAs: "Other peer" }),
+        });
+      }
+      if (method === "peerLinks.threadItem") {
+        throw new DaemonRpcError({
+          code: "peer_thread:rejected",
+          message: JSON.stringify({ message: "Revoked", label: "Peer" }),
+        });
+      }
+      if (method === "peerLinks.answerRequest") {
+        throw new DaemonRpcError({
+          code: "peer_request:already_answered",
+          message: JSON.stringify({ message: "Already answered" }),
+        });
+      }
+      throw new DaemonRpcError({
+        code: "forbidden",
+        message: "This client lacks the access:read permission",
+      });
+    });
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { client } = yield* (yield* RpcSessionFactory).connect(connection(true));
+          expect(
+            yield* Effect.flip(
+              client[WS_METHODS.peerLinksLink]({
+                url: peerUrl,
+                pairingCode: "fixture",
+                access: "read-only",
+              }),
+            ),
+          ).toMatchObject({
+            _tag: "PeerLinkError",
+            reason: "incompatible",
+            answeredAs: "Other peer",
+          });
+          const turnItemId = TurnItemId.make("item-peer-link-request-1");
+          expect(
+            yield* Effect.flip(
+              client[WS_METHODS.peerLinksThreadItem]({ ...target, itemId: turnItemId }),
+            ),
+          ).toMatchObject({
+            _tag: "PeerLinkThreadReadError",
+            reason: "rejected",
+            label: "Peer",
+          });
+          expect(
+            yield* Effect.flip(
+              client[WS_METHODS.peerLinksAnswerRequest]({
+                threadId,
+                turnItemId,
+                answer: { type: "decline" },
+              }),
+            ),
+          ).toMatchObject({
+            _tag: "PeerLinkRequestError",
+            reason: "already_answered",
+          });
+          expect(yield* Effect.flip(client[WS_METHODS.peerLinksList]({}))).toMatchObject({
+            _tag: "EnvironmentAuthorizationError",
+            requiredScope: "access:read",
+          });
+        }),
+      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(peer.client))),
+    );
+  });
+
+  it("omits peer capabilities and never dispatches a peer RPC on an older daemon", async () => {
+    const peer = mockPeer(() => {
+      throw new Error("old daemon");
+    });
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const session = yield* (yield* RpcSessionFactory).connect(connection(false));
+          const { capabilities } = (yield* session.initialConfig).environment;
+          expect(capabilities).not.toHaveProperty("peerLinks");
+          expect(capabilities).not.toHaveProperty("kingsCodePeerLinkProtocol");
+          expect(capabilities).not.toHaveProperty("peerLinkPairingCodes");
+          expect(yield* session.client[WS_METHODS.peerLinksList]({})).toEqual({ links: [] });
+          expect(yield* session.client[WS_METHODS.peerLinksNames]({})).toEqual({ links: [] });
+          yield* Effect.flip(session.client[WS_METHODS.peerLinksUnlink]({ environmentId }));
+        }),
+      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(peer.client))),
+    );
+    expect(peer.call).not.toHaveBeenCalled();
+  });
+});
 
 describe("KingsCode adapter preview forwarding", () => {
   const threadId = ThreadId.make("preview-thread");

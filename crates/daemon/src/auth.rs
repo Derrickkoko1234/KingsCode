@@ -855,6 +855,11 @@ pub async fn resolve_client_token(
         Ok(None) | Err(_) => return None,
     };
 
+    // Peer credentials only authorize dedicated routes with project and ownership checks.
+    if record.client_surface == "peer" || !constant_time_eq(&hash, &record.token_hash) {
+        return None;
+    }
+
     if state.auth.should_touch_last_seen(&record.id, now_ms) {
         let store = state.store.clone();
         let client_id = record.id.clone();

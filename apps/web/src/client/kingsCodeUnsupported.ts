@@ -11,8 +11,6 @@ import {
   type DeviceServiceState,
   type IssueTrackerConnectionList,
   type OrchestrationV2OlderSettledThreadsPage,
-  type PeerLinkName,
-  type PeerLinkSummary,
   type ProviderRuntimeModeLimitsResult,
   type WorkspaceLayoutCommandsResult,
   type WorkspaceTaskFolderResult,
@@ -144,6 +142,16 @@ export const WIRED_RPC_METHODS: ReadonlySet<string> = new Set<string>([
   WS_METHODS.subscribePreviewEvents,
   WS_METHODS.subscribeDiscoveredLocalServers,
   WS_METHODS.subscribeAuthAccess,
+  WS_METHODS.peerLinksList,
+  WS_METHODS.peerLinksNames,
+  WS_METHODS.peerLinksLink,
+  WS_METHODS.peerLinksUnlink,
+  WS_METHODS.peerLinksAnswerRequest,
+  WS_METHODS.peerLinksSubscribeThread,
+  WS_METHODS.peerLinksThreadHistoryPage,
+  WS_METHODS.peerLinksThreadItem,
+  WS_METHODS.peerLinksPairClient,
+  WS_METHODS.peerLinksPairLink,
 ]);
 
 /**
@@ -176,14 +184,6 @@ export const EMPTY_RPC_VALUES: ReadonlyMap<string, unknown> = new Map<string, un
   [WS_METHODS.serverGetDatabaseStorage, null],
 
   // Linked environments and remote access
-  [
-    WS_METHODS.peerLinksList,
-    { links: [] } satisfies { readonly links: ReadonlyArray<PeerLinkSummary> },
-  ],
-  [
-    WS_METHODS.peerLinksNames,
-    { links: [] } satisfies { readonly links: ReadonlyArray<PeerLinkName> },
-  ],
 
   // Source control, pull requests and issues (listings the GitHub CLI backs are wired instead)
   [WS_METHODS.pullRequestsStack, null],
@@ -267,14 +267,6 @@ export const UNAVAILABLE_RPC_FEATURES: ReadonlyMap<string, string> = new Map<str
   [WS_METHODS.serverSignalProcess, "Stopping processes"],
 
   // Linked environments, remote access and cloud
-  [WS_METHODS.peerLinksLink, "Linking environments"],
-  [WS_METHODS.peerLinksUnlink, "Unlinking environments"],
-  [WS_METHODS.peerLinksAnswerRequest, "Answering environment link requests"],
-  [WS_METHODS.peerLinksSubscribeThread, "Viewing threads from linked environments"],
-  [WS_METHODS.peerLinksThreadHistoryPage, "Viewing threads from linked environments"],
-  [WS_METHODS.peerLinksThreadItem, "Viewing threads from linked environments"],
-  [WS_METHODS.peerLinksPairClient, "Pairing with a linked environment"],
-  [WS_METHODS.peerLinksPairLink, "Pairing with a linked environment"],
   [WS_METHODS.guestShareCreate, "Guest sharing"],
   [WS_METHODS.cloudGetRelayClientStatus, "Remote access through the cloud relay"],
   [WS_METHODS.cloudInstallRelayClient, "Installing the cloud relay client"],

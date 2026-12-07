@@ -18,6 +18,7 @@ import {
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 import {
+  AuthAccessReadScope,
   AuthAccessWriteScope,
   type AuthMcpClientAccess,
   type EnvironmentId,
@@ -30,7 +31,7 @@ import { CheckIcon, LinkIcon, MinusIcon, XIcon } from "lucide-react";
 import { useId, useRef, useState } from "react";
 
 import { useEnvironmentScope, usePreparedConnection } from "../../state/session";
-import { mintPairingCodeOn } from "../../state/peerPairingCode";
+import { mintPairingCodeOn, peerOrigins, usePeerLinkEndpoints } from "../../state/peerPairingCode";
 import { peerLinkEnvironment, useLinkableMachines } from "../../state/peerLinks";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { accessConfig } from "../auth/ConnectAgentSurface";
@@ -38,6 +39,7 @@ import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
 import { LinkAccessPicker } from "../settings/LinkAccessPicker";
 import { LinkAddressWarning, LinkMachineBadge } from "../settings/LinkMachineSelect";
 import { Button } from "../ui/button";
+import { Checkbox } from "../ui/checkbox";
 import { Dialog } from "../ui/dialog";
 import { Input } from "../ui/input";
 import { Radio, RadioGroup } from "../ui/radio-group";
@@ -192,6 +194,7 @@ function LinkRequestDialog(props: {
   const [address, setAddress] = useState(item.url ?? "");
   const [access, setAccess] = useState<AuthMcpClientAccess>(() => linkRequestDefaultAccess(item));
   const [pairingCode, setPairingCode] = useState("");
+  const [useProvidedCode, setUseProvidedCode] = useState(false);
   const [step, setStep] = useState<LinkStep>("machine");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -217,35 +220,45 @@ function LinkRequestDialog(props: {
       machines.some((machine) => machine.environmentId === target.environmentId)
     );
   const targetId = target.kind === "machine" ? target.environmentId : null;
-  const connected = usePreparedConnection(targetId);
+  const connected = Option.getOrNull(usePreparedConnection(targetId));
   const mayMint = useEnvironmentScope(targetId, AuthAccessWriteScope);
+  const mayReadEndpoints = useEnvironmentScope(targetId, AuthAccessReadScope);
+  const useExisting = target.kind === "machine" && target.linked;
+  const inventory = usePeerLinkEndpoints(connected, props.open && !useExisting && mayReadEndpoints);
+  const knownUrls = peerOrigins(
+    [...inventory.urls, ...(target.kind === "machine" ? target.urls : [])],
+    false,
+  );
+  const [manualUrl] = peerOrigins([address], true);
   const needsAddress =
-    target.kind === "address" || (target.kind === "machine" && target.urls.length === 0);
+    target.kind === "address" || (target.kind === "machine" && knownUrls.length === 0);
   // This client mints a code there when it is connected with a session that may
   // create pairing links, and only for its own addresses: anything can answer
   // as that machine at one typed in, so that one gets a code the user fetched.
   const canMint =
     targetId !== null &&
     !needsAddress &&
-    Option.isSome(connected) &&
+    connected?.descriptor?.capabilities.peerLinkPairingCodes === true &&
     mayMint &&
     !mintFailed.has(targetId);
-  // An address the agent gave is already filled in; only one the user must type is asked for.
-  const asksAddress = needsAddress && item.url === undefined;
-  const useExisting = target.kind === "machine" && target.linked;
+  const autoMint = canMint && !useProvidedCode;
+  const asksAddress =
+    needsAddress && (item.url === undefined || peerOrigins([item.url], true).length === 0);
   // A named machine with an address it answers at has nothing to choose before access.
   const steps: ReadonlyArray<LinkStep> =
     pickMachine || asksAddress ? ["machine", "access"] : ["access"];
   const current: LinkStep = steps.includes(step) ? step : "access";
   const machineReady =
-    target.kind !== "none" && (useExisting || !needsAddress || address.trim().length > 0);
-  const ready = machineReady && (useExisting || canMint || pairingCode.trim().length > 0);
+    target.kind !== "none" &&
+    (useExisting || (!inventory.pending && (!needsAddress || manualUrl !== undefined)));
+  const ready = machineReady && (useExisting || autoMint || pairingCode.trim().length > 0);
 
   const reset = () => {
     setChoice(null);
     setAddress(item.url ?? "");
     setAccess(linkRequestDefaultAccess(item));
     setPairingCode("");
+    setUseProvidedCode(false);
     setStep("machine");
     setError(null);
   };
@@ -266,7 +279,7 @@ function LinkRequestDialog(props: {
       });
     }
     let code = pairingCode;
-    if (canMint && targetId !== null) {
+    if (autoMint && targetId !== null) {
       const minted = await mintPairingCodeOn(targetId, access);
       if (Result.isFailure(minted)) {
         setMintFailed((failed) => new Set(failed).add(targetId));
@@ -275,16 +288,21 @@ function LinkRequestDialog(props: {
       }
       code = minted.success;
     }
-    return linkRequestAnswerInput(item, {
-      type: "link",
-      target: target.kind === "machine" && target.urls.length > 0 ? target : { url: address },
-      access,
-      pairingCode: code,
-    });
+    const urls = needsAddress && manualUrl !== undefined ? [manualUrl] : knownUrls;
+    const destination =
+      target.kind === "machine" ? { ...target, urls } : manualUrl && { url: manualUrl };
+    return destination
+      ? linkRequestAnswerInput(item, {
+          type: "link",
+          target: destination,
+          access,
+          pairingCode: code,
+        })
+      : null;
   };
 
   const submit = async () => {
-    if (inFlight.current || target.kind === "none") return;
+    if (inFlight.current || !ready) return;
     inFlight.current = true;
     setBusy(true);
     setError(null);
@@ -364,6 +382,10 @@ function LinkRequestDialog(props: {
                     value={selected}
                     disabled={busy}
                     onChange={(next) => {
+                      if (next !== selected) {
+                        setPairingCode("");
+                        setUseProvidedCode(false);
+                      }
                       setChoice(next);
                       setError(null);
                     }}
@@ -376,6 +398,7 @@ function LinkRequestDialog(props: {
                     </span>
                     <Input
                       value={address}
+                      aria-invalid={address.trim().length > 0 && manualUrl === undefined}
                       onChange={(event) => setAddress(event.target.value)}
                       placeholder="https://machine.tailnet.ts.net"
                       disabled={busy}
@@ -399,6 +422,7 @@ function LinkRequestDialog(props: {
                     ) : null}
                   </label>
                 ) : null}
+                {asksAddress ? <LinkAddressWarning address={address} /> : null}
               </>
             ) : (
               <>
@@ -408,7 +432,17 @@ function LinkRequestDialog(props: {
                 {useExisting ? null : (
                   <>
                     {needsAddress ? <LinkAddressWarning address={address} /> : null}
-                    {canMint ? null : (
+                    {canMint ? (
+                      <label className="flex items-center gap-2 text-sm">
+                        <Checkbox
+                          checked={useProvidedCode}
+                          disabled={busy}
+                          onCheckedChange={setUseProvidedCode}
+                        />
+                        <T>Use a pairing code I already have</T>
+                      </label>
+                    ) : null}
+                    {autoMint ? null : (
                       <label className="block space-y-1.5">
                         <span className="block text-xs font-medium text-foreground">
                           <T>Pairing code</T>
@@ -425,19 +459,24 @@ function LinkRequestDialog(props: {
                         <span className="block text-xs text-muted-foreground">
                           {unnamed ? (
                             <T>
-                              Create a link on a machine: Settings → Sharing & access → Authorized
-                              clients → Create link, then paste its code here.
+                              On the other machine, go to Settings → Sharing & access → Authorized
+                              clients → Pair peer, then paste its code here.
                             </T>
                           ) : (
                             <T>
-                              Create a link on <Var>{targetName}</Var>: Settings → Sharing & access
-                              → Authorized clients → Create link, then paste its code here.
+                              On <Var>{targetName}</Var>, go to Settings → Sharing & access →
+                              Authorized clients → Pair peer, then paste its code here.
                             </T>
                           )}
                         </span>
                       </label>
                     )}
                     <LinkAccessPicker value={access} onChange={setAccess} disabled={busy} />
+                    {autoMint ? null : (
+                      <p className="text-xs text-muted-foreground">
+                        <T>Choose the access level used to create the pairing code.</T>
+                      </p>
+                    )}
                   </>
                 )}
               </>

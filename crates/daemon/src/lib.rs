@@ -29,6 +29,9 @@ pub mod mcp;
 pub mod middleware;
 pub mod native_child_work;
 pub mod notifications;
+mod peer_access;
+mod peer_links;
+mod peer_thread_http;
 pub mod pr_rpc;
 mod preview;
 pub mod project_folders;
@@ -171,6 +174,8 @@ pub struct DaemonState {
     pub background: background::BackgroundState,
     /// KingsCode's own MCP server: per-session tokens and open secret requests.
     pub mcp: mcp::McpHub,
+    /// Identity-checked peer transport and local credential-generation coordination.
+    pub(crate) peer_links: peer_links::PeerLinks,
     /// On-demand poller for local dev servers attributed to threads.
     pub local_servers: Arc<local_servers::LocalServerMonitor>,
     /// Anonymous opt-in telemetry service (strictly off until opted in).
@@ -386,6 +391,13 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
             get(http::asset_get_handler),
         )
         .route("/mcp", mcp::route())
+        .route("/api/links/thread/stream", get(peer_thread_http::stream))
+        .route("/api/links/thread/history", get(peer_thread_http::history))
+        .route("/api/links/thread/item", get(peer_thread_http::item))
+        .route(
+            "/api/peer-link/client-pairing",
+            post(peer_thread_http::client_pairing),
+        )
         // Webhook callers are scripts and services, not the app: the URL token authenticates.
         .route(
             "/hooks/scheduled-tasks/{token}",
@@ -479,6 +491,10 @@ impl DaemonHandle {
         let threads_to_continue = background::threads_to_continue(&store).await;
         if let Err(err) = reconcile_on_startup(&store).await {
             warn!(error = %err, "startup crash reconciliation reported an error");
+        }
+        if let Err(err) = store.recover_interrupted_peer_link_requests().await {
+            lock.release();
+            return Err(DaemonError::Core(err));
         }
         // Runs a crash left "running" become failed, so they neither block the task nor linger.
         match store.reconcile_scheduled_runs().await {
@@ -613,6 +629,7 @@ impl DaemonHandle {
             sleep_inhibitor,
             background: background::BackgroundState::default(),
             mcp,
+            peer_links: peer_links::PeerLinks::new(),
             local_servers: Arc::new(local_servers::LocalServerMonitor::new()),
             telemetry,
             automation_hub: hub,

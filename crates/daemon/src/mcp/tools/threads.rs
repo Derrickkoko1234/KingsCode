@@ -15,15 +15,15 @@ use super::{ToolContext, ToolResult, ToolSpec, optional_text, required_text};
 use crate::DaemonState;
 use crate::ws::{self, ConnectionSubscriptions};
 
-const MAX_ID_CHARS: usize = 128;
-const MAX_TITLE_CHARS: usize = 120;
-const MAX_MODEL_CHARS: usize = 200;
-const MAX_REF_CHARS: usize = 200;
+pub(super) const MAX_ID_CHARS: usize = 128;
+pub(super) const MAX_TITLE_CHARS: usize = 120;
+pub(super) const MAX_MODEL_CHARS: usize = 200;
+pub(super) const MAX_REF_CHARS: usize = 200;
 /// Longest prompt or message one call may send.
-const MAX_PROMPT_CHARS: usize = 20_000;
-const DEFAULT_LIST_LIMIT: usize = 25;
-const MAX_LIST_LIMIT: usize = 100;
-const DEFAULT_READ_LIMIT: usize = 20;
+pub(super) const MAX_PROMPT_CHARS: usize = 20_000;
+pub(super) const DEFAULT_LIST_LIMIT: usize = 25;
+pub(super) const MAX_LIST_LIMIT: usize = 100;
+pub(super) const DEFAULT_READ_LIMIT: usize = 20;
 /// Longest message text `thread_read` returns per message.
 const MAX_READ_TEXT_CHARS: usize = 4_000;
 
@@ -105,7 +105,11 @@ pub(super) fn specs() -> Vec<ToolSpec> {
 }
 
 /// Runs a UI RPC handler for the tool, returning its result or a readable failure.
-async fn rpc(state: &Arc<DaemonState>, method: &str, params: Value) -> Result<Value, String> {
+pub(super) async fn rpc(
+    state: &Arc<DaemonState>,
+    method: &str,
+    params: Value,
+) -> Result<Value, String> {
     // These methods open no subscriptions, so the channel and bookkeeping stay unused.
     let (out_tx, _out_rx) = mpsc::channel(1);
     let subs = ConnectionSubscriptions::new();
@@ -125,11 +129,11 @@ async fn thread_in_scope(ctx: &ToolContext, id: &str) -> Result<Thread, String> 
     }
 }
 
-fn thread_id_arg(args: &Value) -> Result<String, String> {
+pub(super) fn thread_id_arg(args: &Value) -> Result<String, String> {
     required_text(args, "threadId", MAX_ID_CHARS)
 }
 
-fn limit_arg(args: &Value, default: usize, max: usize) -> Result<usize, String> {
+pub(super) fn limit_arg(args: &Value, default: usize, max: usize) -> Result<usize, String> {
     match args.get("limit") {
         None | Some(Value::Null) => Ok(default),
         Some(value) => match value.as_u64().and_then(|n| usize::try_from(n).ok()) {
@@ -139,9 +143,9 @@ fn limit_arg(args: &Value, default: usize, max: usize) -> Result<usize, String> 
     }
 }
 
-fn bool_arg(args: &Value, key: &str) -> Result<bool, String> {
+pub(super) fn bool_arg(args: &Value, key: &str, default: bool) -> Result<bool, String> {
     match args.get(key) {
-        None | Some(Value::Null) => Ok(false),
+        None | Some(Value::Null) => Ok(default),
         Some(Value::Bool(flag)) => Ok(*flag),
         Some(_) => Err(format!("`{key}` must be a boolean")),
     }
@@ -159,8 +163,8 @@ fn status_name(status: ThreadStatus) -> &'static str {
     }
 }
 
-fn thread_summary(thread: &Thread, current_thread_id: &str) -> Value {
-    json!({
+fn thread_summary(thread: &Thread, current_thread_id: Option<&str>) -> Value {
+    let mut summary = json!({
         "threadId": thread.id,
         "title": thread.title,
         "status": status_name(thread.status),
@@ -168,8 +172,13 @@ fn thread_summary(thread: &Thread, current_thread_id: &str) -> Value {
         "model": thread.model,
         "archived": thread.archived,
         "updatedAtMs": thread.updated_at_ms,
-        "isThisThread": thread.id == current_thread_id,
-    })
+    });
+    if let Some(id) = current_thread_id
+        && let Some(fields) = summary.as_object_mut()
+    {
+        fields.insert("isThisThread".to_string(), json!(thread.id == id));
+    }
+    summary
 }
 
 fn truncated(text: &str, max_chars: usize) -> String {
@@ -182,7 +191,7 @@ fn truncated(text: &str, max_chars: usize) -> String {
 }
 
 pub(super) async fn thread_list(ctx: &ToolContext, args: &Value) -> ToolResult {
-    let include_archived = match bool_arg(args, "includeArchived") {
+    let include_archived = match bool_arg(args, "includeArchived", false) {
         Ok(flag) => flag,
         Err(message) => return ToolResult::Err(message),
     };
@@ -190,21 +199,52 @@ pub(super) async fn thread_list(ctx: &ToolContext, args: &Value) -> ToolResult {
         Ok(limit) => limit,
         Err(message) => return ToolResult::Err(message),
     };
-    let threads = match ctx
-        .state
+    list_project_threads(
+        &ctx.state,
+        &ctx.session.project_id,
+        Some(&ctx.session.thread_id),
+        include_archived,
+        limit,
+    )
+    .await
+}
+
+pub(super) async fn list_project_threads(
+    state: &DaemonState,
+    project_id: &str,
+    current_thread_id: Option<&str>,
+    include_archived: bool,
+    limit: usize,
+) -> ToolResult {
+    let threads = match state
         .store
-        .list_threads(Some(&ctx.session.project_id), include_archived)
+        .list_threads(Some(project_id), include_archived)
         .await
     {
         Ok(threads) => threads,
-        Err(err) => return ToolResult::Err(format!("Could not list threads: {err}")),
+        Err(err) => {
+            return ToolResult::Err(match current_thread_id {
+                Some(_) => format!("Could not list threads: {err}"),
+                None => "Could not list threads.".to_string(),
+            });
+        }
     };
     let listed: Vec<Value> = threads
         .iter()
         .take(limit)
-        .map(|thread| thread_summary(thread, &ctx.session.thread_id))
+        .map(|thread| thread_summary(thread, current_thread_id))
         .collect();
     ToolResult::Ok(json!({ "threads": listed, "total": threads.len() }))
+}
+
+pub(super) fn before_seq_arg(args: &Value) -> Result<Option<i64>, String> {
+    match args.get("beforeSeq") {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => match value.as_i64() {
+            Some(seq) if seq >= 1 => Ok(Some(seq)),
+            _ => Err("`beforeSeq` must be a positive whole number".to_string()),
+        },
+    }
 }
 
 pub(super) async fn thread_read(ctx: &ToolContext, args: &Value) -> ToolResult {
@@ -216,25 +256,43 @@ pub(super) async fn thread_read(ctx: &ToolContext, args: &Value) -> ToolResult {
         Ok(limit) => limit,
         Err(message) => return ToolResult::Err(message),
     };
-    let before_seq = match args.get("beforeSeq") {
-        None | Some(Value::Null) => None,
-        Some(value) => match value.as_i64() {
-            Some(seq) if seq >= 1 => Some(seq),
-            _ => return ToolResult::Err("`beforeSeq` must be a positive whole number".to_string()),
-        },
+    let before_seq = match before_seq_arg(args) {
+        Ok(seq) => seq,
+        Err(message) => return ToolResult::Err(message),
     };
     let thread = match thread_in_scope(ctx, &thread_id).await {
         Ok(thread) => thread,
         Err(message) => return ToolResult::Err(message),
     };
-    let messages = match ctx
-        .state
+    read_thread_messages(
+        &ctx.state,
+        &thread,
+        Some(&ctx.session.thread_id),
+        before_seq,
+        limit,
+    )
+    .await
+}
+
+pub(super) async fn read_thread_messages(
+    state: &DaemonState,
+    thread: &Thread,
+    current_thread_id: Option<&str>,
+    before_seq: Option<i64>,
+    limit: usize,
+) -> ToolResult {
+    let messages = match state
         .store
         .recent_thread_messages(&thread.id, before_seq, limit)
         .await
     {
         Ok(messages) => messages,
-        Err(err) => return ToolResult::Err(format!("Could not read the thread: {err}")),
+        Err(err) => {
+            return ToolResult::Err(match current_thread_id {
+                Some(_) => format!("Could not read the thread: {err}"),
+                None => "Could not read the thread.".to_string(),
+            });
+        }
     };
     let next_before_seq = if messages.len() == limit {
         messages.first().map(|message| message.seq)
@@ -247,13 +305,17 @@ pub(super) async fn thread_read(ctx: &ToolContext, args: &Value) -> ToolResult {
             json!({
                 "seq": message.seq,
                 "role": message.role,
-                "text": truncated(&message.text, MAX_READ_TEXT_CHARS),
+                "text": if current_thread_id.is_some() {
+                    truncated(&message.text, MAX_READ_TEXT_CHARS)
+                } else {
+                    message.text.chars().take(MAX_READ_TEXT_CHARS).collect::<String>()
+                },
                 "createdAtMs": message.created_at_ms,
             })
         })
         .collect();
     ToolResult::Ok(json!({
-        "thread": thread_summary(&thread, &ctx.session.thread_id),
+        "thread": thread_summary(thread, current_thread_id),
         "messages": messages,
         "nextBeforeSeq": next_before_seq,
     }))
@@ -280,7 +342,7 @@ pub(super) async fn thread_launch(ctx: &ToolContext, args: &Value) -> ToolResult
         Ok(base_ref) => base_ref,
         Err(message) => return ToolResult::Err(message),
     };
-    let worktree = match bool_arg(args, "worktree") {
+    let worktree = match bool_arg(args, "worktree", false) {
         Ok(flag) => flag,
         Err(message) => return ToolResult::Err(message),
     };

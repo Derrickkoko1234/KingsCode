@@ -7,6 +7,7 @@
 import {
   type AuthCreatePairingCredentialInput,
   type AuthMcpClientAccess,
+  type AuthPeerPairingGrant,
   type AuthPairingCredentialResult,
 } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
@@ -107,14 +108,17 @@ export function createPeerPairingCodeCommand<R, E>(
 ) {
   return createEnvironmentCommand(runtime, {
     label: "environment-data:peer-pairing-code:mint",
-    execute: (access: AuthMcpClientAccess) =>
-      mintOnEnvironment({
+    execute: (
+      input: AuthMcpClientAccess | { access: AuthMcpClientAccess; peerGrant: AuthPeerPairingGrant },
+    ) => {
+      const grant = typeof input === "string" ? { access: input } : input;
+      return mintOnEnvironment({
         label: PEER_PAIRING_CODE_LABEL,
-        access,
+        ...grant,
         purpose: "peer-link",
       }).pipe(
         Effect.filterOrFail(
-          (minted) => minted.purpose === "peer-link" && minted.access === access,
+          (minted) => minted.purpose === "peer-link" && minted.access === grant.access,
           () =>
             new PeerPairingCodeError({
               reason: "unavailable",
@@ -122,7 +126,8 @@ export function createPeerPairingCodeCommand<R, E>(
             }),
         ),
         Effect.map((minted) => minted.credential),
-      ),
+      );
+    },
   });
 }
 

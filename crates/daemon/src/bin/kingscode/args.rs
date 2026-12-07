@@ -5,6 +5,7 @@
 
 use std::path::PathBuf;
 
+use kingscode_daemon::auth_http::PeerAccess;
 use kingscode_daemon::auth_scope::AuthScope;
 use kingscode_daemon::exposure::ExposureMode;
 
@@ -83,11 +84,15 @@ Options:
   --label <name>               Label for the pairing link
   --ttl <duration>             Expiry duration, e.g. 90s, 10m, 1h (max 24h; default: 10m)
   --scopes <preset|list>       owner | operator | readonly | comma-separated scope list (default: owner)
-  --peer                       Reserved (peer links arrive in a later release)
-  --url <base-url>             Override advertised base URL for the pairing link
+  --peer                       Mint a peer-link code for Link Environment on another KingsCode
+  --access <level>             Peer access: read-only | approval-required | auto-accept-edits | auto | full-access (default: read-only; requires --peer)
+  --project <id>               Limit a peer grant to one registered project (repeatable; default: all projects; requires --peer)
+  --allow-local                Peer may use local-and-worktree workspaces (default: worktree-only; requires --peer)
+  --allow-client-pairing       Let the peer mint client pairing codes on this machine (requires --peer)
+  --url <base-url>             Override advertised base URL for the pairing link (peer mode: A-side loopback origin)
   --qr                         Render a terminal QR code (default when stdout is a TTY)
   --no-qr                      Suppress terminal QR code output
-  --json                       Print {code,url,expiresAt,scopes} as JSON only
+  --json                       Print code, expiry and pairing details as JSON only
   --data-dir <path>            State directory (default: $KINGSCODE_DATA_DIR or ~/.kingscode)
   -h, --help                   Print this help message";
 
@@ -234,6 +239,10 @@ pub struct PairArgs {
     pub ttl_ms: Option<i64>,
     pub scopes: Vec<AuthScope>,
     pub peer: bool,
+    pub peer_access: Option<PeerAccess>,
+    pub projects: Vec<String>,
+    pub allow_local: bool,
+    pub allow_client_pairing: bool,
     pub url: Option<String>,
     pub qr_mode: QrMode,
     pub json: bool,
@@ -770,6 +779,10 @@ fn parse_pair(stream: &mut TokenStream) -> Result<CliAction, CliParseError> {
         ttl_ms: None,
         scopes: AuthScope::ALL.to_vec(),
         peer: false,
+        peer_access: None,
+        projects: Vec::new(),
+        allow_local: false,
+        allow_client_pairing: false,
         url: None,
         qr_mode: QrMode::Auto,
         json: false,
@@ -820,6 +833,47 @@ fn parse_pair(stream: &mut TokenStream) -> Result<CliAction, CliParseError> {
                 }
                 parsed.peer = true;
             }
+            FlagToken::Long { name, inline } if name == "access" => {
+                let value = match take_value(&name, inline, stream, topic) {
+                    Ok(val) => val,
+                    Err(err) => return Err(err),
+                };
+                let level = match PeerAccess::parse(value.trim()) {
+                    Some(level) => level,
+                    None => {
+                        return Err(CliParseError::new(
+                            topic,
+                            "--access requires read-only, approval-required, auto-accept-edits, auto, or full-access.",
+                        ));
+                    }
+                };
+                parsed.peer_access = Some(level);
+            }
+            FlagToken::Long { name, inline } if name == "project" => {
+                let value = match take_value(&name, inline, stream, topic) {
+                    Ok(val) => val,
+                    Err(err) => return Err(err),
+                };
+                let trimmed = value.trim();
+                if trimmed.is_empty() {
+                    return Err(CliParseError::new(topic, "--project cannot be empty."));
+                }
+                if !parsed.projects.iter().any(|existing| existing == trimmed) {
+                    parsed.projects.push(trimmed.to_string());
+                }
+            }
+            FlagToken::Long { name, inline } if name == "allow-local" => {
+                if let Err(err) = reject_inline(&name, inline, topic) {
+                    return Err(err);
+                }
+                parsed.allow_local = true;
+            }
+            FlagToken::Long { name, inline } if name == "allow-client-pairing" => {
+                if let Err(err) = reject_inline(&name, inline, topic) {
+                    return Err(err);
+                }
+                parsed.allow_client_pairing = true;
+            }
             FlagToken::Long { name, inline } if name == "url" => {
                 let value = match take_value(&name, inline, stream, topic) {
                     Ok(val) => val,
@@ -869,6 +923,17 @@ fn parse_pair(stream: &mut TokenStream) -> Result<CliAction, CliParseError> {
                 ));
             }
         }
+    }
+
+    let peer_only_flag_set = parsed.peer_access.is_some()
+        || !parsed.projects.is_empty()
+        || parsed.allow_local
+        || parsed.allow_client_pairing;
+    if !parsed.peer && peer_only_flag_set {
+        return Err(CliParseError::new(
+            topic,
+            "--access, --project, --allow-local, and --allow-client-pairing require --peer.",
+        ));
     }
 
     Ok(CliAction::Pair(parsed))
@@ -1434,7 +1499,7 @@ mod tests {
     use kingscode_daemon::auth_scope::AuthScope;
 
     use super::{
-        CliAction, ClientsCommand, ExposureArg, HelpTopic, OPERATOR_SCOPES, QrMode,
+        CliAction, ClientsCommand, ExposureArg, HelpTopic, OPERATOR_SCOPES, PeerAccess, QrMode,
         READONLY_SCOPES, RevokeTarget, ServiceCommand, parse_args, parse_scopes_arg, parse_ttl_ms,
         resolve_data_dir,
     };
@@ -1646,6 +1711,50 @@ mod tests {
         assert!(parse_ttl_ms("10x").is_err());
         assert!(parse_ttl_ms("").is_err());
         assert!(parse_ttl_ms("m").is_err());
+    }
+
+    #[test]
+    fn parses_peer_pair_flags_and_rejects_them_without_peer() {
+        let peer = match parse_args(vec_args(&[
+            "pair",
+            "--peer",
+            "--access",
+            "auto",
+            "--project",
+            "alpha",
+            "--project",
+            " beta ",
+            "--project",
+            "alpha",
+            "--allow-local",
+            "--allow-client-pairing",
+            "--url",
+            "http://127.0.0.1:4773",
+        ])) {
+            Ok(CliAction::Pair(args)) => args,
+            other => panic!("unexpected peer pair parse: {other:?}"),
+        };
+        assert!(peer.peer);
+        assert_eq!(peer.peer_access, Some(PeerAccess::Auto));
+        assert_eq!(peer.projects, vec!["alpha".to_string(), "beta".to_string()]);
+        assert!(peer.allow_local);
+        assert!(peer.allow_client_pairing);
+
+        let defaults = match parse_args(vec_args(&["pair", "--peer"])) {
+            Ok(CliAction::Pair(args)) => args,
+            other => panic!("unexpected peer default parse: {other:?}"),
+        };
+        assert_eq!(defaults.peer_access, None);
+        assert!(defaults.projects.is_empty());
+        assert!(!defaults.allow_local);
+        assert!(!defaults.allow_client_pairing);
+
+        assert!(parse_args(vec_args(&["pair", "--peer", "--access", "owner"])).is_err());
+        assert!(parse_args(vec_args(&["pair", "--peer", "--project", "  "])).is_err());
+        assert!(parse_args(vec_args(&["pair", "--access", "read-only"])).is_err());
+        assert!(parse_args(vec_args(&["pair", "--project", "alpha"])).is_err());
+        assert!(parse_args(vec_args(&["pair", "--allow-local"])).is_err());
+        assert!(parse_args(vec_args(&["pair", "--allow-client-pairing"])).is_err());
     }
 
     #[test]

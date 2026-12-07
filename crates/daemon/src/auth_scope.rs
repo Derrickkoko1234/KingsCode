@@ -352,6 +352,18 @@ pub fn required_scope_for_method(method: &str) -> AuthScope {
 
         "workspace.write_file" => AuthScope::FilesystemWrite,
 
+        "peerLinks.names"
+        | "peerLinks.subscribeThread"
+        | "peerLinks.unsubscribeThread"
+        | "peerLinks.threadHistoryPage"
+        | "peerLinks.threadItem" => AuthScope::OrchestrationRead,
+        "peerLinks.list" => AuthScope::AccessRead,
+        "peerLinks.link"
+        | "peerLinks.unlink"
+        | "peerLinks.pairClient"
+        | "peerLinks.pairLink"
+        | "peerLinks.answerRequest" => AuthScope::AccessWrite,
+
         "auth.access_subscribe" => AuthScope::AccessRead,
         "auth.access_unsubscribe" => AuthScope::AccessRead,
         "exposure.get_state" => AuthScope::AccessRead,

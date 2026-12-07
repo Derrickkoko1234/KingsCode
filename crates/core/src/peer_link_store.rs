@@ -19,6 +19,7 @@ pub struct PeerLinkRecord {
     pub expires_at_ms: i64,
     pub last_reached_at_ms: Option<i64>,
     pub last_error: Option<String>,
+    pub peer_public_key: Option<String>,
 }
 
 type PeerLinkRow = (
@@ -31,6 +32,7 @@ type PeerLinkRow = (
     i64,
     i64,
     Option<i64>,
+    Option<String>,
     Option<String>,
 );
 
@@ -47,6 +49,7 @@ impl From<PeerLinkRow> for PeerLinkRecord {
             expires_at_ms,
             last_reached_at_ms,
             last_error,
+            peer_public_key,
         ): PeerLinkRow,
     ) -> Self {
         Self {
@@ -60,6 +63,7 @@ impl From<PeerLinkRow> for PeerLinkRecord {
             expires_at_ms,
             last_reached_at_ms,
             last_error,
+            peer_public_key,
         }
     }
 }
@@ -111,7 +115,7 @@ impl CoreStore {
     pub async fn list_peer_links(&self) -> Result<Vec<PeerLinkRecord>, CoreError> {
         sqlx::query_as::<_, PeerLinkRow>(
             "SELECT environment_id, label, urls_json, access_json, bearer_token, issuer_session_id,
-                    linked_at_ms, expires_at_ms, last_reached_at_ms, last_error
+                    linked_at_ms, expires_at_ms, last_reached_at_ms, last_error, peer_public_key
              FROM peer_links ORDER BY linked_at_ms DESC, environment_id ASC",
         )
         .fetch_all(self.db().reader())
@@ -127,7 +131,7 @@ impl CoreStore {
     ) -> Result<Option<PeerLinkRecord>, CoreError> {
         sqlx::query_as::<_, PeerLinkRow>(
             "SELECT environment_id, label, urls_json, access_json, bearer_token, issuer_session_id,
-                    linked_at_ms, expires_at_ms, last_reached_at_ms, last_error
+                    linked_at_ms, expires_at_ms, last_reached_at_ms, last_error, peer_public_key
              FROM peer_links WHERE environment_id = ?",
         )
         .bind(environment_id)
@@ -141,13 +145,15 @@ impl CoreStore {
     pub async fn upsert_peer_link(&self, link: &PeerLinkRecord) -> Result<(), CoreError> {
         sqlx::query(
             "INSERT INTO peer_links (environment_id, label, urls_json, access_json, bearer_token,
-                 issuer_session_id, linked_at_ms, expires_at_ms, last_reached_at_ms, last_error)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 issuer_session_id, linked_at_ms, expires_at_ms, last_reached_at_ms, last_error,
+                 peer_public_key)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(environment_id) DO UPDATE SET label = excluded.label,
                  urls_json = excluded.urls_json, access_json = excluded.access_json,
                  bearer_token = excluded.bearer_token, issuer_session_id = excluded.issuer_session_id,
                  linked_at_ms = excluded.linked_at_ms, expires_at_ms = excluded.expires_at_ms,
-                 last_reached_at_ms = excluded.last_reached_at_ms, last_error = excluded.last_error",
+                 last_reached_at_ms = excluded.last_reached_at_ms, last_error = excluded.last_error,
+                 peer_public_key = excluded.peer_public_key",
         )
         .bind(&link.environment_id)
         .bind(&link.label)
@@ -159,6 +165,7 @@ impl CoreStore {
         .bind(link.expires_at_ms)
         .bind(link.last_reached_at_ms)
         .bind(&link.last_error)
+        .bind(&link.peer_public_key)
         .execute(self.db().writer())
         .await
         .map(|_| ())
@@ -631,10 +638,14 @@ mod tests {
             expires_at_ms: 100,
             last_reached_at_ms: None,
             last_error: None,
+            peer_public_key: None,
         };
         checked(store.upsert_peer_link(&link).await);
+        assert!(checked(store.get_peer_link("peer").await).is_some_and(|saved| saved == link));
         link.issuer_session_id = "second".to_string();
+        link.peer_public_key = Some("test-public-key".to_string());
         checked(store.upsert_peer_link(&link).await);
+        assert!(checked(store.list_peer_links().await) == vec![link]);
         assert!(!checked(
             store
                 .record_peer_link_reachability("peer", "first", Some(3), None)
@@ -654,7 +665,8 @@ mod tests {
         assert!(
             checked(store.get_peer_link("peer").await)
                 .is_some_and(|link| link.last_reached_at_ms == Some(4)
-                    && link.last_error.as_deref() == Some("unreachable"))
+                    && link.last_error.as_deref() == Some("unreachable")
+                    && link.peer_public_key.as_deref() == Some("test-public-key"))
         );
         assert!(checked(
             store

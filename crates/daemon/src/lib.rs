@@ -30,6 +30,7 @@ pub mod middleware;
 pub mod native_child_work;
 pub mod notifications;
 mod peer_access;
+mod peer_identity;
 mod peer_links;
 mod peer_thread_http;
 pub mod pr_rpc;
@@ -182,6 +183,7 @@ pub struct DaemonState {
     pub mcp: mcp::McpHub,
     /// Identity-checked peer transport and local credential-generation coordination.
     pub(crate) peer_links: peer_links::PeerLinks,
+    pub(crate) peer_identity: peer_identity::PeerIdentity,
     /// On-demand poller for local dev servers attributed to threads.
     pub local_servers: Arc<local_servers::LocalServerMonitor>,
     /// Anonymous opt-in telemetry service (strictly off until opted in).
@@ -493,6 +495,13 @@ impl DaemonHandle {
                 return Err(DaemonError::Core(err));
             }
         };
+        let peer_identity = match peer_identity::PeerIdentity::load_or_create(&store).await {
+            Ok(identity) => identity,
+            Err(err) => {
+                lock.release();
+                return Err(err);
+            }
+        };
         // Read before reconciliation marks crashed turns interrupted.
         let threads_to_continue = background::threads_to_continue(&store).await;
         if let Err(err) = reconcile_on_startup(&store).await {
@@ -636,6 +645,7 @@ impl DaemonHandle {
             background: background::BackgroundState::default(),
             mcp,
             peer_links: peer_links::PeerLinks::new(),
+            peer_identity,
             local_servers: Arc::new(local_servers::LocalServerMonitor::new()),
             telemetry,
             automation_hub: hub,

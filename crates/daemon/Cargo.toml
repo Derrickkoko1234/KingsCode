@@ -40,6 +40,7 @@ kingscode-usage = { path = "../usage" }
 parking_lot.workspace = true
 qrcode.workspace = true
 reqwest.workspace = true
+ring.workspace = true
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true

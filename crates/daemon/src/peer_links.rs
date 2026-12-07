@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::http::{StatusCode, header};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use futures_util::{StreamExt, future::join_all, stream};
 use kingscode_core::{PeerLinkRecord, PeerLinkRequestStatus};
 use kingscode_protocol::{
@@ -22,6 +23,7 @@ use uuid::Uuid;
 use crate::DaemonState;
 use crate::auth::{AuthContext, iso_utc_from_ms};
 use crate::peer_access::{PeerAccess, PeerGrant, PeerWorkspace};
+use crate::peer_identity::{generate_challenge, verify_proof};
 use crate::ws::{ConnectionSubscriptions, WsOutbound};
 
 const MAX_ORIGINS: usize = 8;
@@ -99,6 +101,14 @@ const DESCRIPTOR: PeerLinkFailure = failure(
     "not_a_t3_environment",
     "The address did not serve a KingsCode environment descriptor.",
 );
+const IDENTITY_MISMATCH: PeerLinkFailure = failure(
+    "identity_mismatch",
+    "Peer identity mismatch at the linked address.",
+);
+const RELINK: PeerLinkFailure = failure(
+    "relink_required",
+    "Re-link this environment to establish its peer identity.",
+);
 const UNKNOWN: PeerLinkFailure = failure("unknown_link", "This environment is not linked.");
 const EXPIRED: PeerLinkFailure = failure("expired", "This link has expired.");
 const STORAGE: PeerLinkFailure = failure(
@@ -151,7 +161,9 @@ impl PeerLinkFailure {
         let reason = match self.reason {
             "unknown_link" | "expired" | "rejected" | "unreachable" | "thread_not_found"
             | "incompatible" => self.reason,
-            "not_a_t3_environment" | "self" => "incompatible",
+            "not_a_t3_environment" | "self" | "identity_mismatch" | "relink_required" => {
+                "incompatible"
+            }
             _ => "unreachable",
         };
         json!({"reason": reason, "message": self.message, "label": label})
@@ -179,12 +191,14 @@ struct Descriptor {
     environment_id: String,
     label: String,
     capabilities: DescriptorCapabilities,
+    peer_identity_proof: Option<String>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DescriptorCapabilities {
     kings_code_peer_link_protocol: Option<u32>,
+    peer_public_key: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -208,6 +222,8 @@ struct ExchangeReply {
     environment_id: String,
     expires_at_ms: i64,
     peer_grant: PeerGrant,
+    #[serde(rename = "peerPublicKey")]
+    peer_public_key: String,
 }
 
 #[derive(Serialize)]
@@ -223,8 +239,14 @@ struct PublicLink {
     last_error: Option<String>,
 }
 
+struct ProvenDescriptor {
+    environment_id: String,
+    label: String,
+    peer_public_key: String,
+}
+
 struct VerifiedOrigins {
-    descriptor: Descriptor,
+    descriptor: ProvenDescriptor,
     origins: Vec<String>,
 }
 
@@ -305,10 +327,40 @@ fn json_post(client: &Client, url: String, value: &Value) -> RequestBuilder {
         .body(value.to_string())
 }
 
-async fn probe(client: &Client, origin: &str) -> Result<Descriptor, PeerLinkFailure> {
+fn request_host(url: &Url) -> Option<String> {
+    // Url retains IPv6 brackets in host_str and strips explicit scheme-default ports.
+    let host = url.host_str();
+    host.map(|host| match url.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_string(),
+    })
+}
+
+async fn probe(
+    client: &Client,
+    origin: &str,
+    expected_key: Option<&str>,
+) -> Result<ProvenDescriptor, PeerLinkFailure> {
+    let Ok(url) = Url::parse(origin) else {
+        return Err(DESCRIPTOR);
+    };
+    let Some(host) = request_host(&url) else {
+        return Err(DESCRIPTOR);
+    };
+    let Ok(challenge) = generate_challenge() else {
+        return Err(failure(
+            "internal",
+            "Could not generate a peer identity challenge.",
+        ));
+    };
+    let challenge_param = URL_SAFE_NO_PAD.encode(challenge);
     let response = match send(
         client
-            .get(format!("{origin}/.well-known/t3/environment"))
+            .get(with_query(
+                origin,
+                "/.well-known/t3/environment",
+                &[("peerChallenge", &challenge_param)],
+            ))
             .timeout(DESCRIPTOR_TIMEOUT),
     )
     .await
@@ -329,15 +381,40 @@ async fn probe(client: &Client, origin: &str) -> Result<Descriptor, PeerLinkFail
     if descriptor.environment_id.trim().is_empty() || descriptor.label.trim().is_empty() {
         return Err(DESCRIPTOR);
     }
-    Ok(descriptor)
+    if descriptor.capabilities.kings_code_peer_link_protocol != Some(1) {
+        return Err(INCOMPATIBLE);
+    }
+    let (Some(peer_public_key), Some(proof)) = (
+        descriptor.capabilities.peer_public_key,
+        descriptor.peer_identity_proof,
+    ) else {
+        return Err(IDENTITY_MISMATCH);
+    };
+    if expected_key.is_some_and(|key| key != peer_public_key)
+        || !verify_proof(
+            expected_key.map_or(peer_public_key.as_str(), |key| key),
+            &proof,
+            &descriptor.environment_id,
+            host.as_bytes(),
+            &challenge,
+        )
+    {
+        return Err(IDENTITY_MISMATCH);
+    }
+    Ok(ProvenDescriptor {
+        environment_id: descriptor.environment_id,
+        label: descriptor.label,
+        peer_public_key,
+    })
 }
 
 async fn verify_origins<'a>(
     state: &DaemonState,
     raw_origins: impl IntoIterator<Item = &'a str>,
-    expected: Option<&str>,
+    expected_environment_id: Option<&str>,
+    expected_key: Option<&str>,
 ) -> Result<VerifiedOrigins, (PeerLinkFailure, Option<String>)> {
-    if expected == Some(state.environment_id.as_str()) {
+    if expected_environment_id == Some(state.environment_id.as_str()) {
         return Err((SELF_LINK, None));
     }
     let mut origins = Vec::new();
@@ -366,17 +443,21 @@ async fn verify_origins<'a>(
         Ok(client) => client,
         Err(err) => return Err((err, None)),
     };
-    let probes = join_all(origins.iter().map(|origin| probe(client, origin))).await;
+    let probes = join_all(
+        origins
+            .iter()
+            .map(|origin| probe(client, origin, expected_key)),
+    )
+    .await;
     let mut selected: Option<VerifiedOrigins> = None;
     let mut mismatch = None;
-    let mut incompatible = false;
     let mut self_link = false;
     let mut probe_failure = UNREACHABLE;
     for (origin, result) in origins.into_iter().zip(probes) {
         let descriptor = match result {
             Ok(descriptor) => descriptor,
             Err(err) => {
-                if probe_failure.reason == "unreachable" {
+                if probe_failure.reason == "unreachable" || err.reason == IDENTITY_MISMATCH.reason {
                     probe_failure = err;
                 }
                 continue;
@@ -386,7 +467,7 @@ async fn verify_origins<'a>(
             self_link = true;
             continue;
         }
-        if let Some(pinned) = expected.or_else(|| {
+        if let Some(pinned) = expected_environment_id.or_else(|| {
             selected
                 .as_ref()
                 .map(|entry| entry.descriptor.environment_id.as_str())
@@ -397,12 +478,11 @@ async fn verify_origins<'a>(
             }
             continue;
         }
-        if descriptor.capabilities.kings_code_peer_link_protocol != Some(1) {
-            incompatible = true;
-            continue;
-        }
         match &mut selected {
-            Some(entry) => entry.origins.push(origin),
+            Some(entry) if entry.descriptor.peer_public_key == descriptor.peer_public_key => {
+                entry.origins.push(origin);
+            }
+            Some(_) => {}
             None => {
                 selected = Some(VerifiedOrigins {
                     descriptor,
@@ -413,7 +493,6 @@ async fn verify_origins<'a>(
     }
     match selected {
         Some(selected) => Ok(selected),
-        None if incompatible => Err((INCOMPATIBLE, None)),
         None if mismatch.is_some() => Err((
             failure(
                 "not_a_t3_environment",
@@ -482,8 +561,13 @@ async fn link(state: &Arc<DaemonState>, input: LinkInput) -> Result<PublicLink, 
     let candidates =
         std::iter::once(input.url.as_str()).chain(input.alternate_urls.iter().map(String::as_str));
     let guard = state.peer_links.change_lock.lock().await;
-    let verified = match verify_origins(state, candidates, input.expected_environment_id.as_deref())
-        .await
+    let verified = match verify_origins(
+        state,
+        candidates,
+        input.expected_environment_id.as_deref(),
+        None,
+    )
+    .await
     {
         Ok(verified) => verified,
         Err((err, answered_as)) => {
@@ -541,6 +625,9 @@ async fn link(state: &Arc<DaemonState>, input: LinkInput) -> Result<PublicLink, 
         Err(err) if err.reason == "unreachable" => return Err(err.link_rpc(None)),
         Err(_) => return Err(PAIRING_REJECTED.link_rpc(None)),
     };
+    if reply.peer_public_key != verified.descriptor.peer_public_key {
+        return Err(IDENTITY_MISMATCH.link_rpc(None));
+    }
     let now = crate::now_ms();
     if reply.environment_id != environment_id
         || reply.session_id.trim().is_empty()
@@ -563,6 +650,7 @@ async fn link(state: &Arc<DaemonState>, input: LinkInput) -> Result<PublicLink, 
         urls_json: json!(verified.origins).to_string(),
         access_json: json!(reply.peer_grant).to_string(),
         bearer_token: reply.access_token,
+        peer_public_key: Some(verified.descriptor.peer_public_key),
         issuer_session_id: reply.session_id,
         linked_at_ms: now,
         expires_at_ms: reply.expires_at_ms,
@@ -585,6 +673,9 @@ async fn verified_link(
     state: &DaemonState,
     record: &PeerLinkRecord,
 ) -> Result<VerifiedOrigins, PeerLinkFailure> {
+    let Some(peer_public_key) = record.peer_public_key.as_deref() else {
+        return Err(RELINK);
+    };
     let urls = match stored_urls(record) {
         Ok(urls) => urls,
         Err(err) => return Err(err),
@@ -593,6 +684,7 @@ async fn verified_link(
         state,
         urls.iter().map(String::as_str),
         Some(&record.environment_id),
+        Some(peer_public_key),
     )
     .await
     .map_err(|(err, _)| err)
@@ -935,6 +1027,9 @@ async fn pair_through(
         Ok(record) => record,
         Err(err) => return Err(err.link_rpc(None)),
     };
+    if record.peer_public_key.is_none() {
+        return Err(RELINK.link_rpc(None));
+    }
     let link = match public_link(&record) {
         Ok(link) => link,
         Err(err) => return Err(err.link_rpc(None)),
@@ -1032,7 +1127,7 @@ async fn pair_through(
     }
     Ok(json!({
         "type": "credential", "environmentId": link.environment_id, "label": link.label,
-        "urls": link.urls, "credential": reply.credential, "expiresAt": reply.expires_at,
+        "urls": verified.origins, "credential": reply.credential, "expiresAt": reply.expires_at,
     }))
 }
 
@@ -1730,5 +1825,79 @@ pub(crate) async fn subscribe(
     match ready.await {
         Ok(result) => result,
         Err(_) => Err(REJECTED.thread_rpc(None)),
+    }
+}
+
+#[cfg(test)]
+mod peer_identity_tests {
+    use super::*;
+
+    #[test]
+    fn canonical_host_for_peer_identity() {
+        for (origin, expected) in [
+            ("http://localhost:80", "localhost"),
+            ("https://EXAMPLE.com:443", "example.com"),
+            ("https://example.com:8443", "example.com:8443"),
+            ("http://[0:0:0:0:0:0:0:1]:80", "[::1]"),
+            ("http://[::1]:3773", "[::1]:3773"),
+        ] {
+            let Ok(url) = Url::parse(origin) else {
+                panic!("parse test URL");
+            };
+            assert_eq!(request_host(&url).as_deref(), Some(expected));
+        }
+    }
+
+    async fn echo_host(headers: axum::http::HeaderMap) -> String {
+        match headers
+            .get(header::HOST)
+            .and_then(|host| host.to_str().ok())
+        {
+            Some(host) => host.to_string(),
+            None => String::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn peer_identity_host_matches_reqwest_on_the_wire() {
+        let listener = match tokio::net::TcpListener::bind("127.0.0.1:0").await {
+            Ok(listener) => listener,
+            Err(err) => panic!("bind test listener: {err}"),
+        };
+        let Ok(addr) = listener.local_addr() else {
+            panic!("read test listener address");
+        };
+        let server = tokio::spawn(async move {
+            let app = axum::Router::new().route("/", axum::routing::get(echo_host));
+            let _ = axum::serve(listener, app).await;
+        });
+        // Override resolution to exercise the default-port form without binding port 80.
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let Ok(client) = Client::builder()
+            .no_proxy()
+            .resolve("localhost", addr)
+            .build()
+        else {
+            panic!("build test client");
+        };
+        for origin in ["http://localhost:80".to_string(), format!("http://{addr}")] {
+            let Ok(url) = Url::parse(&origin) else {
+                panic!("parse test URL");
+            };
+            let response = match client
+                .get(url.clone())
+                .timeout(DESCRIPTOR_TIMEOUT)
+                .send()
+                .await
+            {
+                Ok(response) => response,
+                Err(err) => panic!("send test request: {err}"),
+            };
+            let Ok(host) = response.text().await else {
+                panic!("read echoed Host header");
+            };
+            assert_eq!(request_host(&url).as_deref(), Some(host.as_str()));
+        }
+        server.abort();
     }
 }

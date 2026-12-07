@@ -671,6 +671,7 @@ async fn redeem_peer_token(
         "environment_id": state.environment_id,
         "expires_at_ms": expires_at_ms,
         "peer_grant": grant,
+        "peerPublicKey": state.peer_identity.public_key(),
     }))
     .into_response();
     response

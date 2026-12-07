@@ -11,12 +11,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::Json;
 use axum::body::{Body, Bytes};
-use axum::extract::{Path as AxumPath, State};
+use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use futures_util::{StreamExt, stream};
 use kingscode_core::{BlobRecord, CoreError};
 use kingscode_protocol::{AttachmentRef, EnvHealth, SystemInfo};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use uuid::Uuid;
@@ -332,8 +333,33 @@ fn map_platform_arch(arch: &str) -> &'static str {
     }
 }
 
-/// Returns the T3-compatible environment descriptor for `GET /.well-known/t3/environment`.
-pub async fn environment_descriptor_handler(State(state): State<Arc<DaemonState>>) -> Json<Value> {
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct EnvironmentDescriptorQuery {
+    peer_challenge: Option<String>,
+}
+
+/// Returns the public T3 descriptor, signing an optional peer challenge for the incoming Host.
+pub(crate) async fn environment_descriptor_handler(
+    State(state): State<Arc<DaemonState>>,
+    Query(query): Query<EnvironmentDescriptorQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let proof = if let Some(challenge) = query.peer_challenge {
+        let (Some(challenge), Some(host)) = (
+            crate::peer_identity::decode_challenge(&challenge),
+            headers.get(header::HOST),
+        ) else {
+            return (StatusCode::BAD_REQUEST, "Invalid peer challenge").into_response();
+        };
+        Some(
+            state
+                .peer_identity
+                .sign(&state.environment_id, host.as_bytes(), &challenge),
+        )
+    } else {
+        None
+    };
     let info = state.system_info();
     let trimmed_version = info.version.trim();
     let server_version = if trimmed_version.is_empty() {
@@ -342,7 +368,7 @@ pub async fn environment_descriptor_handler(State(state): State<Arc<DaemonState>
         trimmed_version
     };
 
-    Json(json!({
+    let mut descriptor = json!({
         "environmentId": info.environment_id,
         "label": state.environment_label,
         "platform": {
@@ -363,9 +389,15 @@ pub async fn environment_descriptor_handler(State(state): State<Arc<DaemonState>
             "linkClientPairing": true,
             "linkPairingForLink": true,
             "kingsCodePeerLinkProtocol": 1,
+            "peerPublicKey": state.peer_identity.public_key(),
             "threadStop": true,
         },
-    }))
+    });
+    if let (Some(proof), Some(fields)) = (proof, descriptor.as_object_mut()) {
+        fields.insert("peerIdentityProof".to_string(), Value::String(proof));
+        return ([(header::CACHE_CONTROL, "no-store")], Json(descriptor)).into_response();
+    }
+    Json(descriptor).into_response()
 }
 
 pub async fn health_handler() -> Json<Value> {

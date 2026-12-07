@@ -164,6 +164,53 @@ impl CoreStore {
         }
     }
 
+    /// Loads the persisted PKCS#8 peer identity, if one has been initialized.
+    ///
+    /// # Errors
+    /// Returns `CoreError::Database` if SQLite fails to read the identity.
+    pub async fn load_peer_identity_pkcs8(&self) -> Result<Option<Vec<u8>>, CoreError> {
+        sqlx::query_scalar::<_, Option<Vec<u8>>>(
+            "SELECT peer_identity_pkcs8 FROM environment_meta WHERE id = 1",
+        )
+        .fetch_optional(self.db().reader())
+        .await
+        .map(Option::flatten)
+        .map_err(|err| db_err("load peer identity", err))
+    }
+
+    /// Initializes the peer identity on the existing environment row and returns the
+    /// persisted bytes. Concurrent callers all receive the first successfully stored identity.
+    ///
+    /// # Errors
+    /// Returns `CoreError::NotFound` if the environment row is missing or
+    /// `CoreError::Database` if SQLite fails to store or read the identity.
+    pub async fn initialize_peer_identity_pkcs8(&self, pkcs8: &[u8]) -> Result<Vec<u8>, CoreError> {
+        if let Err(err) = sqlx::query(
+            "UPDATE environment_meta SET peer_identity_pkcs8 = ? \
+             WHERE id = 1 AND peer_identity_pkcs8 IS NULL",
+        )
+        .bind(pkcs8)
+        .execute(self.db().writer())
+        .await
+        {
+            return Err(db_err("initialize peer identity", err));
+        }
+
+        // Read from the writer after the conditional update so both callers see the stored winner.
+        match sqlx::query_scalar::<_, Vec<u8>>(
+            "SELECT peer_identity_pkcs8 FROM environment_meta WHERE id = 1",
+        )
+        .fetch_optional(self.db().writer())
+        .await
+        {
+            Ok(Some(persisted)) => Ok(persisted),
+            Ok(None) => Err(CoreError::NotFound(
+                "environment_meta row does not exist".to_string(),
+            )),
+            Err(err) => Err(db_err("read initialized peer identity", err)),
+        }
+    }
+
     /// Persists the daemon's network exposure mode, bind host, and bind port.
     ///
     /// # Errors
@@ -359,6 +406,34 @@ mod tests {
             "read reopened environment_meta",
         );
         assert_eq!(persisted, created);
+    }
+
+    #[tokio::test]
+    async fn peer_identity_initializes_once_and_survives_reopen() {
+        let dir = ok_or_panic(TempDir::new(), "tempdir");
+        let store = CoreStore::new(ok_or_panic(CoreDb::open(dir.path()).await, "open db"));
+        ok_or_panic(
+            store
+                .load_or_create_environment_meta("Test", MachineKind::Desktop)
+                .await,
+            "create environment_meta",
+        );
+        assert!(matches!(store.load_peer_identity_pkcs8().await, Ok(None)));
+
+        let (first, second) = tokio::join!(
+            store.initialize_peer_identity_pkcs8(b"first"),
+            store.initialize_peer_identity_pkcs8(b"second"),
+        );
+        let winner = ok_or_panic(first, "initialize first candidate");
+        assert!(winner.as_slice() == b"first" || winner.as_slice() == b"second");
+        assert!(ok_or_panic(second, "initialize second candidate") == winner);
+
+        store.db().close().await;
+        let reopened = CoreStore::new(ok_or_panic(CoreDb::open(dir.path()).await, "reopen db"));
+        assert!(matches!(
+            reopened.load_peer_identity_pkcs8().await,
+            Ok(Some(persisted)) if persisted == winner
+        ));
     }
 
     #[tokio::test]

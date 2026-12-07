@@ -3,9 +3,13 @@
 use std::fmt::Debug;
 use std::future::Future;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use axum::extract::Request;
 use axum::http::{StatusCode, header};
+use axum::response::IntoResponse;
 use futures_util::{SinkExt, StreamExt};
 use kingscode_daemon::{DaemonConfig, DaemonHandle};
 use kingscode_protocol::{
@@ -239,6 +243,88 @@ impl ToolReply {
 async fn json_body(response: Response) -> Value {
     let body = ok(response.bytes().await, "read JSON body");
     ok(serde_json::from_slice(&body), "parse response JSON")
+}
+
+const PEER_DESCRIPTOR_PATH: &str = "/.well-known/t3/environment";
+
+struct AlternateOrigin {
+    url: String,
+    served_descriptor: Arc<AtomicBool>,
+    relayed_success: Arc<AtomicBool>,
+    saw_authorization: Arc<AtomicBool>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl AlternateOrigin {
+    async fn start(descriptor: Value, upstream: Option<(Client, String)>) -> Self {
+        let listener = ok(
+            TcpListener::bind("127.0.0.1:0").await,
+            "bind alternate origin",
+        );
+        let url = format!(
+            "http://{}",
+            ok(listener.local_addr(), "alternate origin address")
+        );
+        let served_descriptor = Arc::new(AtomicBool::new(false));
+        let relayed_success = Arc::new(AtomicBool::new(false));
+        let saw_authorization = Arc::new(AtomicBool::new(false));
+        let descriptor_seen = served_descriptor.clone();
+        let relay_success = relayed_success.clone();
+        let authorization_seen = saw_authorization.clone();
+        let app = axum::Router::new().fallback(move |request: Request| async move {
+            if request.headers().contains_key(header::AUTHORIZATION) {
+                authorization_seen.store(true, Ordering::SeqCst);
+                return StatusCode::UNAUTHORIZED.into_response();
+            }
+            if request.uri().path() != PEER_DESCRIPTOR_PATH {
+                return StatusCode::NOT_FOUND.into_response();
+            }
+            descriptor_seen.store(true, Ordering::SeqCst);
+            let Some((client, origin)) = upstream else {
+                return axum::Json(descriptor).into_response();
+            };
+            let Some(path) = request.uri().path_and_query() else {
+                return StatusCode::BAD_REQUEST.into_response();
+            };
+            // Reqwest sends B's Host to B. Forward the query unchanged so B signs A's nonce.
+            let Ok(response) = client
+                .get(format!("{origin}{path}"))
+                .timeout(DEADLINE)
+                .send()
+                .await
+            else {
+                return StatusCode::BAD_GATEWAY.into_response();
+            };
+            if !response.status().is_success() {
+                return StatusCode::BAD_GATEWAY.into_response();
+            }
+            let descriptor = json_body(response).await;
+            if descriptor
+                .get("peerIdentityProof")
+                .and_then(Value::as_str)
+                .is_some()
+            {
+                relay_success.store(true, Ordering::SeqCst);
+            }
+            axum::Json(descriptor).into_response()
+        });
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        Self {
+            url,
+            served_descriptor,
+            relayed_success,
+            saw_authorization,
+            task,
+        }
+    }
+}
+
+impl Drop for AlternateOrigin {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 fn git(root: &Path, args: &[&str]) {
@@ -543,6 +629,55 @@ async fn real_daemons_link_launch_read_send_stream_and_revoke() {
         names,
         json!({"links": [{"environmentId": b_id, "label": "Machine B"}]})
     );
+    let descriptor_response = ok(
+        client
+            .get(format!("{}{PEER_DESCRIPTOR_PATH}", b.origin))
+            .send()
+            .await,
+        "fetch B public descriptor",
+    );
+    assert_eq!(descriptor_response.status(), StatusCode::OK);
+    let descriptor = json_body(descriptor_response).await;
+    assert_eq!(string(&descriptor, "/environmentId"), b_id);
+    assert!(descriptor.get("peerIdentityProof").is_none());
+    let public_key = string(&descriptor, "/capabilities/peerPublicKey").to_string();
+    let malformed = ok(
+        client
+            .get(format!(
+                "{}{PEER_DESCRIPTOR_PATH}?peerChallenge=invalid",
+                b.origin
+            ))
+            .send()
+            .await,
+        "request descriptor with malformed challenge",
+    );
+    assert_eq!(malformed.status(), StatusCode::BAD_REQUEST);
+    let impostor = AlternateOrigin::start(descriptor.clone(), None).await;
+    let relay = AlternateOrigin::start(descriptor, Some((client.clone(), b.origin.clone()))).await;
+    let mut stored = some(
+        ok(
+            a.handle.state().store.get_peer_link(b_id).await,
+            "load outbound credential",
+        ),
+        "outbound credential",
+    );
+    assert_eq!(stored.peer_public_key.as_deref(), Some(public_key.as_str()));
+    stored.urls_json = json!([impostor.url, relay.url]).to_string();
+    ok(
+        a.handle.state().store.upsert_peer_link(&stored).await,
+        "store only impostor origins",
+    );
+    let impostor_health = ok(
+        ws.rpc("peerLinks.list", json!({})).await,
+        "check health with only impostor origins",
+    );
+    assert_eq!(string(&impostor_health, "/links/0/status"), "unreachable");
+    assert!(string(&impostor_health, "/links/0/lastError").contains("identity mismatch"));
+    stored.urls_json = json!([impostor.url, relay.url, b.origin]).to_string();
+    ok(
+        a.handle.state().store.upsert_peer_link(&stored).await,
+        "prepend alternate origins to stored link",
+    );
     let health = ok(
         ws.rpc("peerLinks.list", json!({})).await,
         "list link health",
@@ -554,13 +689,6 @@ async fn real_daemons_link_launch_read_send_stream_and_revoke() {
         "check pairing grant",
     );
     assert_eq!(string(&no_pairing, "/reason"), "link_access");
-    let stored = some(
-        ok(
-            a.handle.state().store.get_peer_link(b_id).await,
-            "load outbound credential",
-        ),
-        "outbound credential",
-    );
     let peer_bearer = stored.bearer_token.as_str();
 
     let catalogue = json_body(ok(
@@ -938,6 +1066,11 @@ async fn real_daemons_link_launch_read_send_stream_and_revoke() {
         ),
         json!({"removed": true, "endedThere": true})
     );
+    assert!(impostor.served_descriptor.load(Ordering::SeqCst));
+    assert!(relay.served_descriptor.load(Ordering::SeqCst));
+    assert!(relay.relayed_success.load(Ordering::SeqCst));
+    assert!(!impostor.saw_authorization.load(Ordering::SeqCst));
+    assert!(!relay.saw_authorization.load(Ordering::SeqCst));
     // An explicit full grant can delegate both kinds of code. Replacing its credential
     // through the same WS service must leave the old generation inactive on B.
     let delegated = b.owner_post(&client, "/api/auth/pairing-token", json!({
@@ -997,7 +1130,7 @@ async fn real_daemons_link_launch_read_send_stream_and_revoke() {
         "old B credential after replace",
     );
     assert_eq!(replaced.status(), StatusCode::UNAUTHORIZED);
-    let read_only = some(
+    let mut read_only = some(
         ok(
             a.handle.state().store.get_peer_link(b_id).await,
             "load read-only grant",
@@ -1055,6 +1188,28 @@ async fn real_daemons_link_launch_read_send_stream_and_revoke() {
         ),
         json!({"unsubscribed": true})
     );
+    read_only.peer_public_key = None;
+    read_only.urls_json = json!([impostor.url, relay.url]).to_string();
+    ok(
+        a.handle.state().store.upsert_peer_link(&read_only).await,
+        "store legacy link without a pinned key",
+    );
+    let Err(legacy) = read_ws
+        .rpc(
+            "peerLinks.threadHistoryPage",
+            json!({"environmentId": b_id, "threadId": thread_id, "cursor": "turns-before:3"}),
+        )
+        .await
+    else {
+        panic!("legacy link was used without a pinned key")
+    };
+    let message = legacy.message.to_ascii_lowercase();
+    assert!(
+        message.contains("re-link") || message.contains("relink") || message.contains("link again"),
+        "legacy link error should ask the user to link again"
+    );
+    assert!(!impostor.saw_authorization.load(Ordering::SeqCst));
+    assert!(!relay.saw_authorization.load(Ordering::SeqCst));
     let _ = read_ws.socket.close(None).await;
     let _ = ws.socket.close(None).await;
     a.handle.shutdown().await;

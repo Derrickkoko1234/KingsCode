@@ -2599,6 +2599,7 @@ dependencies = [
  "parking_lot",
  "qrcode",
  "reqwest",
+ "ring",
  "rustls",
  "serde",
  "serde_json",

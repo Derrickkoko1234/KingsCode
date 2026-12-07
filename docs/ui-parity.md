@@ -313,7 +313,7 @@ This table is per method, so it doesn't show these:
 | `subscribeAuthAccess`         | stream   | **empty**       | Connections settings: pairing links and clients                                          |
 | `peerLinks.list`              | query    | **wired** | Lists directional links with health and expiry in Connections |
 | `peerLinks.names`             | query    | **wired** | Supplies unexpired link names to thread readers |
-| `peerLinks.link`              | mutation | **wired** | Links a peer with its one-use code and ordered verified addresses |
+| `peerLinks.link`              | mutation | **wired** | Links a peer with its one-use code, pins its public key, and verifies candidate addresses |
 | `peerLinks.unlink`            | mutation | **wired** | Removes the link and reports whether the session ended on the peer |
 | `peerLinks.answerRequest`     | mutation | **wired** | Answers an agent’s link request and records its outcome in the timeline |
 | `peerLinks.subscribeThread`   | stream   | **wired** | Projects the initial linked thread snapshot and subsequent live updates |
@@ -328,6 +328,8 @@ This table is per method, so it doesn't show these:
 Linked environments use the KingsCode peer-link protocol version 1 and appear when enabled in Labs. On the issuing environment, open **Sharing & access → Authorized clients → Pair peer** and choose the access level, project scope, and workspace policy. Paste its code into **Link environment** on the consuming environment. The automatic mint grants access to all registered projects with worktree-only execution and delegated pairing disabled. Delegated pairing requires explicit permission on a full-access, all-project link with local and worktree execution allowed.
 
 Use a verified HTTPS endpoint or an explicitly entered loopback URL, such as an SSH forward on the consuming machine. Linked views support timeline text and tool text, with attachments and images outside this phase. The peer transport connects KingsCode daemons. Threads created with a worktree-only grant retain that workspace requirement for follow-up turns.
+
+Each daemon persists its Ed25519 identity locally. Pairing pins the peer’s public key. Before sending a bearer token to any origin, the consuming daemon requires a fresh signed proof from that origin bound to the requested Host and environment ID. Reverse proxies must preserve the requested Host for peer links. Older links without a pinned key must be linked again.
 
 ## Workflows, scheduled tasks and agent requests
 

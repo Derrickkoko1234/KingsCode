@@ -118,20 +118,20 @@ it("searches displayed prose and file-chip labels without hidden paths", () => {
       "a page.tsx · app/(a) and b page.tsx · app/(b)",
     ]);
   }
-  // KingsCode's sanitizer drops hrefs that are not http(s) or scheme-less (a `C:\` path reads as a
-  // scheme and `file://` is stripped), so those links render as plain text with no file chip.
+  // Local Windows drive-path links survive sanitization via `dataLocalHref` so they render and
+  // index as file chips without exposing `href="file://..."`.
   expect(
     assistantSegments(
       String.raw`[a](C:\repo\.a\page.tsx) and [b](C:\repo\.b\page.tsx)`,
       String.raw`C:\repo`,
     ),
-  ).toEqual(["a and b"]);
+  ).toEqual(["a page.tsx · repo/.a and b page.tsx · repo/.b"]);
   expect(
     assistantSegments(
       String.raw`[a](C:\repo\.a\x&amp;y\page.tsx) and [b](C:\repo\.b\x&amp;y\page.tsx)`,
       String.raw`C:\repo`,
     ),
-  ).toEqual(["a and b"]);
+  ).toEqual(["a page.tsx · .a/x&y and b page.tsx · .b/x&y"]);
   expect(
     assistantSegments("[a](/repo/a&amp;b/page.tsx) and [b](/repo/c&amp;d/page.tsx)", "/repo"),
   ).toEqual(["a page.tsx · repo/a&b and b page.tsx · repo/c&d"]);
@@ -156,8 +156,8 @@ it("keeps fence paths literal and indexes file-chip labels in user messages", ()
   ).toEqual(["file.ts · L42"]);
 });
 
-// `file://` link targets are not links in KingsCode (its sanitizer keeps only http(s) and scheme-less
-// hrefs), so the cases below that use them index just the link text, with no file-range chip.
+// Local `file:///` links preserve their path on `dataLocalHref` (never `href="file://"`) so they
+// index their file-range chips, while remote/UNC `file://host/...` targets stay plain text.
 it.each([
   {
     source: "user",
@@ -180,7 +180,10 @@ it.each([
       "`port:42-64`",
       "\n```text\n/tmp/notes.ts:42-64\n```",
     ].join(" "),
-    expected: ["notes.ts relative web reverse notes.ts · L64 port:42-64", "/tmp/notes.ts:42-64\n"],
+    expected: [
+      "notes.ts · L42–64 relative web reverse notes.ts · L64 port:42-64",
+      "/tmp/notes.ts:42-64\n",
+    ],
   },
   {
     source: "plan",

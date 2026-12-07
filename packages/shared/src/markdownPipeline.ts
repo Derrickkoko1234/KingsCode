@@ -28,12 +28,19 @@ import { isWindowsAbsolutePath } from "./path.ts";
 import {
   CHAT_MARKDOWN_SANITIZE_SCHEMA,
   chatMarkdownImageSource,
+  chatMarkdownLinkHref,
   rehypeNormalizeLocalFileLinks,
   rehypePreserveImageSourceMeta,
   type ChatMarkdownImageProperties,
+  type ChatMarkdownLinkProperties,
 } from "./markdownHast.ts";
 
-export { chatMarkdownImageSource, type ChatMarkdownImageProperties };
+export {
+  chatMarkdownImageSource,
+  chatMarkdownLinkHref,
+  type ChatMarkdownImageProperties,
+  type ChatMarkdownLinkProperties,
+};
 
 export { remarkEnableOrderedListNumbers } from "./markdownOrderedListNumbers.ts";
 

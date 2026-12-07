@@ -39,8 +39,10 @@ import {
   CHAT_MARKDOWN_REMARK_PLUGINS_WITH_BREAKS,
   CHAT_USER_MARKDOWN_REMARK_PLUGINS,
   chatMarkdownImageSource,
+  chatMarkdownLinkHref,
   decodeMarkdownLinkEscapes,
   type ChatMarkdownImageProperties,
+  type ChatMarkdownLinkProperties,
 } from "./markdownPipeline.ts";
 
 // Inline wrappers (including Shiki token spans) must not split a search phrase.
@@ -67,10 +69,10 @@ interface TextTree {
   readonly type: string;
   readonly tagName?: string;
   readonly value?: string;
-  readonly properties?: ChatMarkdownImageProperties & {
-    readonly href?: unknown;
-    readonly dataInlineCode?: unknown;
-  };
+  readonly properties?: ChatMarkdownImageProperties &
+    ChatMarkdownLinkProperties & {
+      readonly dataInlineCode?: unknown;
+    };
   readonly children?: ReadonlyArray<TextTree>;
 }
 
@@ -135,8 +137,8 @@ function markdownThreadFindText(
     }
     {
       let candidate: string | null = null;
-      if (node.tagName === "a" && typeof href === "string") {
-        candidate = href;
+      if (node.tagName === "a") {
+        candidate = chatMarkdownLinkHref(node.properties) ?? null;
       } else if (node.tagName === "img") {
         const source = chatMarkdownImageSource(node.properties, theme);
         if (source) {

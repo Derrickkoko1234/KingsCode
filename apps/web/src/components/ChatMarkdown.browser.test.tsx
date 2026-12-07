@@ -700,6 +700,40 @@ describe("ChatMarkdown workspace file opens", () => {
       });
     }
   });
+
+  it("opens local file:// links in the right preview panel without exposing file:// hrefs", async () => {
+    setup();
+    using openFile = vi.spyOn(useRightPanelStore.getState(), "openFile");
+    await using screen = await renderText(
+      [
+        "[welcome_screen_frontend_api.md](file:///Users/me/gasflo-backend/docs/welcome_screen_frontend_api.md#L12-L20)",
+        "[notes.md](file://localhost/Users/me/gasflo-backend/docs/notes.md)",
+        "[remote](file://attacker.test/share/secret.ts)",
+      ].join(" "),
+      {
+        cwd: "/Users/me/gasflo-backend",
+        threadRef,
+      },
+    );
+
+    const chips = screen.container.querySelectorAll<HTMLAnchorElement>("a.chat-markdown-file-link");
+    expect(chips).toHaveLength(2);
+    expect(chips[0]?.getAttribute("href")).not.toMatch(/^file:/i);
+    expect(chips[1]?.getAttribute("href")).not.toMatch(/^file:/i);
+
+    await act(async () => chips[0]!.click());
+    expect(openFile).toHaveBeenCalledWith(threadRef, "docs/welcome_screen_frontend_api.md", 12);
+
+    await act(async () => chips[1]!.click());
+    expect(openFile).toHaveBeenCalledWith(threadRef, "docs/notes.md", undefined);
+
+    const anchors = [...screen.container.querySelectorAll("a")];
+    const remoteAnchor = anchors.find((anchor) => anchor.textContent === "remote");
+    expect(remoteAnchor).toBeDefined();
+    expect(remoteAnchor?.classList.contains("chat-markdown-file-link")).toBe(false);
+    expect(remoteAnchor?.hasAttribute("href")).toBe(false);
+    expect(remoteAnchor?.hasAttribute("data-local-href")).toBe(false);
+  });
 });
 
 describe("ChatMarkdown skill chips", () => {

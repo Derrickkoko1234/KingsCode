@@ -22,7 +22,7 @@ import {
   AuthOrchestrationOperateScope,
   SOURCE_CONTROL_MEDIA_ASSET,
 } from "@t3tools/contracts";
-import { chatMarkdownImageSource } from "@t3tools/shared/markdownHast";
+import { chatMarkdownImageSource, chatMarkdownLinkHref } from "@t3tools/shared/markdownHast";
 import { useAtomValue } from "@effect/atom-react";
 import {
   COMPOSER_CONTEXT_CLIPBOARD_MIME,
@@ -1330,7 +1330,14 @@ const CHAT_MARKDOWN_COMPONENTS = {
         <span>{label}</span>
       );
     }
-    const normalizedHref = href ? normalizeMarkdownLinkHrefKey(href) : "";
+    const { "data-local-href": _dataLocalHref, ...anchorProps } = props as typeof props & {
+      "data-local-href"?: string;
+    };
+    const fileHref = chatMarkdownLinkHref({
+      href,
+      dataLocalHref: node?.properties?.dataLocalHref,
+    });
+    const normalizedHref = fileHref ? normalizeMarkdownLinkHrefKey(fileHref) : "";
     const fileLinkMeta = normalizedHref
       ? (markdownFileLinkMetaByHref.get(normalizedHref) ??
         resolveMarkdownFileLinkMeta(normalizedHref, cwd, imageBaseDir ?? cwd))
@@ -1339,7 +1346,7 @@ const CHAT_MARKDOWN_COMPONENTS = {
       const faviconHost = resolveExternalWebLinkHost(href);
       const hasText = hastHasText(node);
       const pullRequestAutolink = String(
-        (props as Record<string, unknown>)["data-pull-request-autolink"] ?? "",
+        (anchorProps as Record<string, unknown>)["data-pull-request-autolink"] ?? "",
       );
       const pullRequestCopy =
         pullRequestAutolink === "commit"
@@ -1374,14 +1381,14 @@ const CHAT_MARKDOWN_COMPONENTS = {
           ? null
           : { environmentId, input: issueTarget.ref };
       const isSameDocumentLink = href?.startsWith("#") ?? false;
-      const onClick = props.onClick;
+      const onClick = anchorProps.onClick;
       const canOpenInPreview =
         canOperatePreview && Boolean(threadRef && isPreviewAvailableFor(threadRef.environmentId));
       const linkChildren = <MarkdownLinkContext value>{children}</MarkdownLinkContext>;
       const link = (
         <a
-          {...props}
-          className={cn(props.className, pullRequestAutolink === "commit" && "font-mono")}
+          {...anchorProps}
+          className={cn(anchorProps.className, pullRequestAutolink === "commit" && "font-mono")}
           data-markdown-copy={pullRequestCopy}
           data-markdown-image-link={!hasText || undefined}
           href={href}

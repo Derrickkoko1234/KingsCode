@@ -80,4 +80,23 @@ describe("Markdown security hardening", () => {
       elements.some((el) => el.tagName === "a" && el.properties?.href === "https://kingscode.dev"),
     ).toBe(true);
   });
+
+  it("drops remote file:// hosts and authored data-local-href attributes", () => {
+    const markdown = [
+      "[remote](file://attacker.test/share/secret.txt)",
+      '<a data-local-href="/etc/passwd">forged</a>',
+    ].join("\n\n");
+
+    for (const tree of [
+      renderSafeMarkdownHast(markdown) as Root,
+      wordsHast(markdown, SAFE_WORDS_OPTIONS),
+      wordsHast(markdown, { ...SAFE_WORDS_OPTIONS, escapeHtml: false }),
+    ]) {
+      const html = toHtml(tree);
+      const elements = collectElements(tree);
+      expect(html).not.toContain('href="file://');
+      expect(elements.every((el) => el.properties?.dataLocalHref === undefined)).toBe(true);
+      expect(elements.every((el) => el.properties?.href === undefined)).toBe(true);
+    }
+  });
 });

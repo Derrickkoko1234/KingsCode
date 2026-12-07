@@ -53,12 +53,7 @@ pub struct LocalServerMonitor {
     wake: Arc<Notify>,
     tx: broadcast::Sender<LocalServersListResult>,
     latest: Arc<Mutex<LocalServersListResult>>,
-    /// Recent listener confirmations, so a page load's many proxied requests share one check.
-    confirmed: Mutex<HashMap<SocketAddr, (u32, std::time::Instant)>>,
 }
-
-/// How long a listener confirmation is reused before the owning process is checked again.
-const LISTENER_CONFIRMATION_TTL: Duration = Duration::from_secs(2);
 
 impl Default for LocalServerMonitor {
     fn default() -> Self {
@@ -78,7 +73,6 @@ impl LocalServerMonitor {
             wake: Arc::new(Notify::new()),
             tx,
             latest: Arc::new(Mutex::new(initial)),
-            confirmed: Mutex::new(HashMap::new()),
         }
     }
 
@@ -127,26 +121,7 @@ impl LocalServerMonitor {
         let Some(pid) = pid else {
             return false;
         };
-        let now = std::time::Instant::now();
-        if self
-            .confirmed
-            .lock()
-            .get(&addr)
-            .is_some_and(|&(confirmed_pid, at)| {
-                confirmed_pid == pid && now.duration_since(at) < LISTENER_CONFIRMATION_TTL
-            })
-        {
-            return true;
-        }
-        let owned = Self::listener_owned_by(addr, host, pid).await;
-        let mut confirmed = self.confirmed.lock();
-        confirmed.retain(|_, (_, at)| now.duration_since(*at) < LISTENER_CONFIRMATION_TTL);
-        if owned {
-            confirmed.insert(addr, (pid, now));
-        } else {
-            confirmed.remove(&addr);
-        }
-        owned
+        Self::listener_owned_by(addr, host, pid).await
     }
 
     async fn listener_owned_by(addr: SocketAddr, host: &str, pid: u32) -> bool {
@@ -1423,10 +1398,6 @@ nnot-a-port
             });
         assert!(monitor.confirm_listener(addr).await);
         drop(listener);
-        // A fresh confirmation is reused, so one page load doesn't rescan per request.
-        assert!(monitor.confirm_listener(addr).await);
-        // Once the confirmation ages out, the closed listener is rejected.
-        monitor.confirmed.lock().clear();
         assert!(!monitor.confirm_listener(addr).await);
     }
 

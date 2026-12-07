@@ -967,7 +967,7 @@ async fn handle_set_tailscale_serve(
             Some(port) => port,
             None => current_port,
         };
-        if let Err(message) = disable_tailscale_serve_cli(disable_port).await {
+        if let Err(message) = disable_tailscale_serve_cli(disable_port, state.listen_addr).await {
             return Err(RpcError {
                 code: "tailscale_error".to_string(),
                 message,
@@ -1378,21 +1378,22 @@ async fn enable_tailscale_serve_cli(
         Some(port) if port > 0 => port,
         _ => DEFAULT_TAILSCALE_HTTPS_PORT,
     };
-    let chosen_port = if desired_port == DEFAULT_TAILSCALE_HTTPS_PORT {
-        let serve_status_args = vec![
-            "serve".to_string(),
-            "status".to_string(),
-            "--json".to_string(),
-        ];
-        match run_tailscale_command(&binary, &serve_status_args).await {
-            Ok(serve_json) if serve_status_port_443_used_by_other(&serve_json, listen_addr) => {
-                FALLBACK_TAILSCALE_HTTPS_PORT
-            }
-            _ => DEFAULT_TAILSCALE_HTTPS_PORT,
-        }
+    let status = match read_serve_config(&binary).await {
+        Ok(status) => status,
+        Err(err) => return Err(err),
+    };
+    let chosen_port = if desired_port == DEFAULT_TAILSCALE_HTTPS_PORT
+        && serve_port_used_by_other(&status, desired_port, listen_addr)
+    {
+        FALLBACK_TAILSCALE_HTTPS_PORT
     } else {
         desired_port
     };
+    if serve_port_used_by_other(&status, chosen_port, listen_addr) {
+        return Err(format!(
+            "Tailscale Serve port {chosen_port} already has another target."
+        ));
+    }
 
     let enable_args = vec![
         "serve".to_string(),
@@ -1407,7 +1408,10 @@ async fn enable_tailscale_serve_cli(
     Ok((dns_name, chosen_port))
 }
 
-async fn disable_tailscale_serve_cli(https_port: u16) -> Result<(), String> {
+async fn disable_tailscale_serve_cli(
+    https_port: u16,
+    listen_addr: SocketAddr,
+) -> Result<(), String> {
     let binary = match find_tailscale_binary() {
         Some(path) => path,
         None => {
@@ -1418,6 +1422,15 @@ async fn disable_tailscale_serve_cli(https_port: u16) -> Result<(), String> {
         }
     };
     let port = effective_tailscale_port(https_port);
+    let status = match read_serve_config(&binary).await {
+        Ok(status) => status,
+        Err(err) => return Err(err),
+    };
+    if serve_port_used_by_other(&status, port, listen_addr) {
+        return Err(format!(
+            "Tailscale Serve port {port} belongs to another target."
+        ));
+    }
     let disable_args = vec![
         "serve".to_string(),
         format!("--https={port}"),
@@ -1488,24 +1501,32 @@ fn parse_tailscale_status_json(raw_json: &str) -> Result<String, String> {
     }
 }
 
-/// Checks whether `tailscale serve status --json` reports port 443 already mapped to a target
-/// other than the bound loopback listener.
-fn serve_status_port_443_used_by_other(status_json: &str, our_listen_addr: SocketAddr) -> bool {
-    let trimmed = status_json.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    let parsed: Value = match serde_json::from_str(trimmed) {
-        Ok(val) => val,
-        Err(_) => return false,
+async fn read_serve_config(binary: &Path) -> Result<Value, String> {
+    let args = vec![
+        "serve".to_string(),
+        "status".to_string(),
+        "--json".to_string(),
+    ];
+    let output = match run_tailscale_command(binary, &args).await {
+        Ok(output) => output,
+        Err(err) => return Err(err),
     };
+    match serde_json::from_str::<Value>(&output) {
+        Ok(value) if value.is_object() => Ok(value),
+        _ => Err("Could not read Tailscale Serve port assignments.".to_string()),
+    }
+}
 
+/// Protect other applications' listeners, including the fallback and custom HTTPS ports.
+fn serve_port_used_by_other(parsed: &Value, port: u16, our_listen_addr: SocketAddr) -> bool {
+    let suffix = format!(":{port}");
+    let mut found_own_handler = false;
     let our_target = format!("http://{our_listen_addr}");
     let our_target_slash = format!("http://{our_listen_addr}/");
 
     if let Some(web_map) = parsed.get("Web").and_then(Value::as_object) {
         for (host_port, web_entry) in web_map {
-            if !host_port.ends_with(":443") {
+            if !host_port.ends_with(&suffix) {
                 continue;
             }
             if let Some(handlers) = web_entry.get("Handlers").and_then(Value::as_object) {
@@ -1514,7 +1535,10 @@ fn serve_status_port_443_used_by_other(status_json: &str, our_listen_addr: Socke
                     match proxy {
                         Some(target)
                             if target.eq_ignore_ascii_case(&our_target)
-                                || target.eq_ignore_ascii_case(&our_target_slash) => {}
+                                || target.eq_ignore_ascii_case(&our_target_slash) =>
+                        {
+                            found_own_handler = true;
+                        }
                         _ => return true,
                     }
                 }
@@ -1524,17 +1548,17 @@ fn serve_status_port_443_used_by_other(status_json: &str, our_listen_addr: Socke
         }
     }
 
-    if let Some(tcp_443) = parsed
+    if let Some(tcp_port) = parsed
         .get("TCP")
         .and_then(Value::as_object)
-        .and_then(|tcp| tcp.get("443"))
+        .and_then(|tcp| tcp.get(&port.to_string()))
         .and_then(Value::as_object)
     {
-        let is_https = match tcp_443.get("HTTPS").and_then(Value::as_bool) {
+        let is_https = match tcp_port.get("HTTPS").and_then(Value::as_bool) {
             Some(flag) => flag,
             None => false,
         };
-        if !is_https {
+        if !is_https || !found_own_handler {
             return true;
         }
     }
@@ -1736,8 +1760,7 @@ mod tests {
 
     use super::{
         DEFAULT_LAN_PORT, DEFAULT_TAILSCALE_HTTPS_PORT, ExposureMode, ExposurePolicy,
-        build_advertised_endpoints, parse_tailscale_status_json,
-        serve_status_port_443_used_by_other,
+        build_advertised_endpoints, parse_tailscale_status_json, serve_port_used_by_other,
     };
 
     fn base_origins() -> HashSet<String> {
@@ -1929,19 +1952,16 @@ mod tests {
         let logged_out = parse_tailscale_status_json(r#"{"BackendState":"NeedsLogin"}"#);
         assert!(logged_out.is_err());
 
-        let ours = r#"{"TCP":{"443":{"HTTPS":true}},"Web":{"box.tailnet.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:51234"}}}}}"#;
-        assert!(!serve_status_port_443_used_by_other(
-            ours,
-            ([127, 0, 0, 1], 51234).into()
-        ));
-        assert!(serve_status_port_443_used_by_other(
-            ours,
+        let ours = serde_json::json!({"TCP":{"443":{"HTTPS":true}, "8443":{"TCPForward":"127.0.0.1:80"}},"Web":{"box.tailnet.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:51234"}}}}});
+        let addr = ([127, 0, 0, 1], 51234).into();
+        assert!(!serve_port_used_by_other(&ours, 443, addr));
+        assert!(serve_port_used_by_other(
+            &ours,
+            443,
             ([127, 0, 0, 1], 59999).into()
         ));
-        assert!(!serve_status_port_443_used_by_other(
-            "{}",
-            ([127, 0, 0, 1], 59999).into()
-        ));
+        assert!(serve_port_used_by_other(&ours, 8443, addr));
+        assert!(!serve_port_used_by_other(&ours, 10000, addr));
     }
 
     #[test]

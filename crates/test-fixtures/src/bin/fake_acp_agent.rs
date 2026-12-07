@@ -254,6 +254,29 @@ fn handle_prompt(
         }));
         return;
     }
+    if prompt_text.contains("trigger_background_tool_call") {
+        send_session_update(
+            session_id,
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call-bg-watch",
+                "title": "gh run watch 47856482119",
+                "kind": "execute",
+                "status": "in_progress",
+                "rawInput": { "command": "gh run watch 47856482119" }
+            }),
+        );
+        send_session_update(
+            session_id,
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Watching run in background." }
+            }),
+        );
+        send_result(req_id, json!({ "stopReason": "end_turn" }));
+        return;
+    }
+
     if prompt_text.contains("trigger_inline_network_retry") {
         settings.inline_network_failed = true;
         send_session_update(

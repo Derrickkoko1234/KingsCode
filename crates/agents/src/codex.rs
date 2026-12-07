@@ -2553,6 +2553,20 @@ impl CodexActor {
         }
     }
 
+    async fn close_open_tool_calls(&self) {
+        if let Err(err) = self
+            .store
+            .close_open_tool_calls(&self.config.thread_id, "interrupted")
+            .await
+        {
+            warn!(
+                thread_id = %self.config.thread_id,
+                error = %err,
+                "failed to close open tool calls on Codex session shutdown"
+            );
+        }
+    }
+
     /// Stops the process. A running turn ends as interrupted when `cancel_running`.
     async fn stop_process(&mut self, cancel_running: bool) {
         self.cancel_pending_requests().await;
@@ -2561,6 +2575,7 @@ impl CodexActor {
                 .await;
         }
         let Some(mut process) = self.process.take() else {
+            self.close_open_tool_calls().await;
             return;
         };
         let code = process.terminate(&self.store).await;
@@ -2568,6 +2583,8 @@ impl CodexActor {
         self.thread_ready = false;
         self.outgoing.clear();
         self.file_changes.clear();
+        // Any tool calls this process left running can never finish once it exits.
+        self.close_open_tool_calls().await;
         self.append_event(
             None,
             DurableEvent::SessionExited {

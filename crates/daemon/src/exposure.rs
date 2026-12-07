@@ -100,21 +100,19 @@ pub struct ExposurePolicy {
 impl ExposurePolicy {
     /// Checks whether an HTTP `Host` header value is permitted under this policy.
     ///
-    /// Matching is ASCII case-insensitive and never allows wildcards. Loopback hosts on
-    /// `listen_port` are always permitted.
+    /// Matching is ASCII case-insensitive and never allows wildcards. The loopback literals
+    /// `127.0.0.1`, `localhost`, and `[::1]` are always permitted with any valid port (or no
+    /// port), so an SSH `-L` forward that presents a different local port still authenticates.
+    /// This remains safe against DNS rebinding because a rebinding attack always carries the
+    /// attacker's domain as `Host`, never a loopback literal. All other names still require
+    /// their exact mode-specific rules.
     pub fn is_allowed_host(&self, host: &str) -> bool {
         if host.is_empty() || host.contains('*') || host.chars().any(char::is_whitespace) {
             return false;
         }
 
-        // Loopback on the daemon's primary listener port is always accepted.
-        let loopback_ipv4 = format!("127.0.0.1:{}", self.listen_port);
-        let loopback_name = format!("localhost:{}", self.listen_port);
-        let loopback_ipv6 = format!("[::1]:{}", self.listen_port);
-        if host.eq_ignore_ascii_case(&loopback_ipv4)
-            || host.eq_ignore_ascii_case(&loopback_name)
-            || host.eq_ignore_ascii_case(&loopback_ipv6)
-        {
+        // Loopback literals are accepted on any valid port (or none).
+        if is_loopback_host(host) {
             return true;
         }
 
@@ -1602,6 +1600,24 @@ fn normalize_origin(raw: &str) -> Option<String> {
     Some(trimmed.to_string())
 }
 
+/// Returns true when `host` is a loopback literal (`127.0.0.1`, `localhost`, or `[::1]`) with no
+/// port or a valid port in `1..=65535`.
+///
+/// The rejected forms are deliberate: `127.0.0.1.evil.com`, `localhost.`, and `127.0.0.2` are
+/// distinct names, `[::1]` must be bracketed, and port `0` is not a valid TCP port.
+fn is_loopback_host(host: &str) -> bool {
+    const LOOPBACK_LITERALS: [&str; 3] = ["127.0.0.1", "localhost", "[::1]"];
+    let Some((name, port)) = split_host_and_port(host) else {
+        return false;
+    };
+    if port == Some(0) {
+        return false;
+    }
+    LOOPBACK_LITERALS
+        .iter()
+        .any(|literal| name.eq_ignore_ascii_case(literal))
+}
+
 fn split_host_and_port(host: &str) -> Option<(&str, Option<u16>)> {
     if host.is_empty() || host.contains('*') || host.chars().any(char::is_whitespace) {
         return None;
@@ -1701,8 +1717,9 @@ mod tests {
         assert!(policy.is_allowed_host("localhost:51234"));
         assert!(policy.is_allowed_host("LOCALHOST:51234"));
         assert!(policy.is_allowed_host("[::1]:51234"));
+        // Loopback literals are accepted on any port, e.g. an SSH `-L` forwarded port.
+        assert!(policy.is_allowed_host("127.0.0.1:3773"));
 
-        assert!(!policy.is_allowed_host("127.0.0.1:3773"));
         assert!(!policy.is_allowed_host("192.168.1.20:3773"));
         assert!(!policy.is_allowed_host("my-mac.local:3773"));
         assert!(!policy.is_allowed_host("evil.example"));
@@ -1714,6 +1731,47 @@ mod tests {
         assert!(!policy.is_allowed_origin("*", &origins));
         assert!(!policy.is_allowed_origin("http://192.168.1.20:3773", &origins));
         assert!(!policy.is_allowed_origin("https://evil.example", &origins));
+    }
+
+    #[test]
+    fn loopback_literals_are_allowed_on_any_port_or_none() {
+        let policy = base_policy();
+
+        for host in [
+            "[::1]:8080",
+            "127.0.0.1",
+            "localhost",
+            "[::1]",
+            "LOCALHOST",
+            "127.0.0.1:1",
+            "127.0.0.1:65535",
+            "localhost:443",
+            "[::1]:65535",
+        ] {
+            assert!(policy.is_allowed_host(host), "expected host {host} allowed");
+        }
+
+        for host in [
+            "localhost:0",
+            "127.0.0.1:0",
+            "127.0.0.1:99999",
+            "127.0.0.1.evil.com:80",
+            "localhost.:80",
+            "127.0.0.2:80",
+            "::1:80",
+            "::1",
+            "[::2]:80",
+            "[::1]evil:80",
+            "127.0.0.1:",
+            "localhost:-1",
+            "127.0.0.1:*",
+            " 127.0.0.1:80",
+        ] {
+            assert!(
+                !policy.is_allowed_host(host),
+                "expected host {host} rejected"
+            );
+        }
     }
 
     #[test]

@@ -83,8 +83,9 @@ async fn local_only_mode_host_origin_mcp_and_missing_origin_policy() {
         );
     }
 
-    // Non-loopback hosts are rejected in local-only mode.
-    for bad_host in ["192.168.1.42:3773", "evil.example", "127.0.0.1:3773"] {
+    // Non-loopback hosts are rejected in local-only mode. A different port on a loopback
+    // literal is now allowed (SSH `-L` forwards), but a different 127.x address is not.
+    for bad_host in ["192.168.1.42:3773", "evil.example", "127.0.0.2:3773"] {
         let req = build_req(
             Method::GET,
             "/api/health",
@@ -156,6 +157,55 @@ async fn local_only_mode_host_origin_mcp_and_missing_origin_policy() {
             .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
             .is_none()
     );
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn forwarded_loopback_host_on_another_port_is_allowed_but_foreign_hosts_are_rejected() {
+    let (_data_dir, handle) = start_test_daemon(Vec::new()).await;
+    let state = handle.state().clone();
+    let app = build_router(state.clone());
+
+    // An SSH `-L 127.0.0.1:<local_port>:127.0.0.1:<daemon_port>` forward presents a loopback
+    // host on a different local port; the environment descriptor must still be served.
+    for host in [
+        "127.0.0.1:8080",
+        "127.0.0.1:1",
+        "localhost:8080",
+        "[::1]:8080",
+        "127.0.0.1",
+        "localhost",
+    ] {
+        let req = build_req(
+            Method::GET,
+            "/.well-known/t3/environment",
+            host,
+            Some("tauri://localhost"),
+            None,
+        );
+        let res = ok_or_panic(app.clone().oneshot(req).await, "forwarded loopback host");
+        assert_eq!(res.status(), StatusCode::OK, "host {host}");
+    }
+
+    // Rebinding-style and malformed hosts are still rejected.
+    for host in [
+        "evil.example:443",
+        "127.0.0.2:8080",
+        "127.0.0.1.evil.com:80",
+        "localhost.:80",
+        "localhost:0",
+    ] {
+        let req = build_req(
+            Method::GET,
+            "/.well-known/t3/environment",
+            host,
+            Some("tauri://localhost"),
+            None,
+        );
+        let res = ok_or_panic(app.clone().oneshot(req).await, "foreign host");
+        assert_eq!(res.status(), StatusCode::FORBIDDEN, "host {host}");
+    }
 
     handle.shutdown().await;
 }

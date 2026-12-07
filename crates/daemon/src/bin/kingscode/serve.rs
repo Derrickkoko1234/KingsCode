@@ -3,8 +3,8 @@
 //! Validates loopback-only `--host`, checks for an already-running daemon via
 //! `runtime.json`, selects the loopback port (using ephemeral port `0` when the
 //! effective exposure is `lan` so `exposure.rs`'s `0.0.0.0:<port>` listener does
-//! not collide on Linux), starts [`DaemonHandle`], applies `--exposure` and
-//! `--tailscale`, writes `<data-dir>/runtime.json` with mode `0600`, optionally
+//! not collide on Linux), starts [`DaemonHandle`] with any `--exposure` override,
+//! applies `--tailscale`, writes `<data-dir>/runtime.json` with mode `0600`, optionally
 //! emits one `--print-bootstrap-json` stdout line, and cleans up on SIGINT/SIGTERM.
 
 use std::io::{self, Write};
@@ -15,9 +15,7 @@ use std::sync::Arc;
 use kingscode_daemon::auth::AuthContext;
 use kingscode_daemon::auth_http::{CreatePairingTokenInput, create_pairing_token};
 use kingscode_daemon::auth_scope::AuthScope;
-use kingscode_daemon::exposure::{
-    ExposureMode, apply_exposure_mode, dispatch as dispatch_exposure,
-};
+use kingscode_daemon::exposure::{ExposureMode, dispatch as dispatch_exposure};
 use kingscode_daemon::web_ui::resolve_default_web_dir;
 use kingscode_daemon::{DaemonConfig, DaemonHandle, DaemonState, MachineKind};
 use serde_json::{Value, json};
@@ -229,6 +227,11 @@ pub async fn run(args: ServeArgs) -> i32 {
     config.machine_kind = MachineKind::Server;
     config.label = args.label.clone();
     config.public_hosts = args.public_hosts.clone();
+    config.exposure_override = args.exposure.map(ExposureArg::to_exposure_mode);
+    if effective_exposure == ExposureMode::Lan {
+        config.exposure_override = Some(ExposureMode::Lan);
+        config.lan_port_override = Some(args.port);
+    }
     config.web_dir = resolve_web_dir(args.no_web, args.web_dir.as_deref());
 
     let daemon = match DaemonHandle::start(listener, config).await {
@@ -239,20 +242,6 @@ pub async fn run(args: ServeArgs) -> i32 {
         }
     };
     let state = daemon.state();
-
-    if effective_exposure == ExposureMode::Lan {
-        if let Err(err) = apply_exposure_mode(state, ExposureMode::Lan, Some(args.port)).await {
-            eprintln!("Error: {err}");
-            daemon.shutdown().await;
-            return 1;
-        }
-    } else if let Some(requested) = args.exposure
-        && let Err(err) = apply_exposure_mode(state, requested.to_exposure_mode(), None).await
-    {
-        eprintln!("Error: {err}");
-        daemon.shutdown().await;
-        return 1;
-    }
 
     if args.tailscale
         && let Err(err) = dispatch_exposure(

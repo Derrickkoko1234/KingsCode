@@ -1,10 +1,13 @@
 //! Security, locking, and end-to-end WebSocket RPC integration tests for `kingscode-daemon`.
 
 use std::fmt::Debug;
+use std::time::Duration;
 
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
 use futures_util::{SinkExt, StreamExt};
+use kingscode_core::NewAuthClient;
+use kingscode_daemon::auth::{generate_random_hex_256, sha256_hex};
 use kingscode_daemon::{DaemonConfig, DaemonError, DaemonHandle, MachineKind, build_router};
 use kingscode_protocol::{
     ApprovalDecision, ClientFrame, DurableEvent, ServerFrame, ThreadSubscribeResult,
@@ -389,6 +392,43 @@ async fn connect_ws_authenticated(
         }
     ));
     ws
+}
+
+#[tokio::test]
+async fn authenticated_websocket_closes_when_client_session_expires() {
+    let (_data_dir, _proj_dir, handle) = start_test_daemon(5_000).await;
+    let token = ok_or_panic(generate_random_hex_256(), "generate client token");
+    let now_ms = jiff::Timestamp::now().as_millisecond();
+    let expires_at_ms = now_ms + 1_000;
+    ok_or_panic(
+        handle
+            .state()
+            .store
+            .insert_auth_client(NewAuthClient {
+                id: "expiring-client".to_string(),
+                label: "Expiring test client".to_string(),
+                client_surface: "remote-desktop".to_string(),
+                token_hash: sha256_hex(&token),
+                scopes_json: r#"["orchestration:read"]"#.to_string(),
+                peer_environment_id: None,
+                mcp_access_json: None,
+                created_at_ms: now_ms,
+                expires_at_ms: Some(expires_at_ms),
+            })
+            .await,
+        "insert expiring client",
+    );
+
+    let mut ws = connect_ws_authenticated(&handle.bootstrap().ws_url, &token).await;
+    let frame = ok_or_panic(
+        tokio::time::timeout(Duration::from_secs(2), ws.next()).await,
+        "wait for session expiry",
+    );
+    assert!(matches!(frame, Some(Ok(WsMessage::Close(_)))));
+    assert!(jiff::Timestamp::now().as_millisecond() >= expires_at_ms);
+
+    drop(ws);
+    handle.shutdown().await;
 }
 
 async fn ws_rpc(

@@ -114,6 +114,10 @@ pub struct DaemonConfig {
     pub label: Option<String>,
     /// Public reverse-proxy hostnames allowed in `remote-reachable` mode (e.g. CLI `--public-host`).
     pub public_hosts: Vec<String>,
+    /// Exposure mode to apply and persist instead of restoring the saved mode at startup.
+    pub exposure_override: Option<exposure::ExposureMode>,
+    /// LAN port to bind and persist when applying a LAN exposure override.
+    pub lan_port_override: Option<u16>,
     /// Built web UI (`apps/web/dist`) served by the daemon itself. `None` keeps the daemon
     /// API-only, which is what the desktop app uses because Tauri serves its own UI.
     pub web_dir: Option<PathBuf>,
@@ -131,6 +135,8 @@ impl DaemonConfig {
             machine_kind: MachineKind::Desktop,
             label: None,
             public_hosts: Vec::new(),
+            exposure_override: None,
+            lan_port_override: None,
             web_dir: None,
         }
     }
@@ -651,6 +657,12 @@ impl DaemonHandle {
             ),
         };
         state.services.install(services);
+        if let Err(err) =
+            exposure::start_exposure(&state, config.exposure_override, config.lan_port_override)
+                .await
+        {
+            return Err(DaemonError::Internal(err));
+        }
         scheduler::spawn_scheduler_loop(Arc::clone(&state));
         workflows::spawn_workflow_loop(Arc::clone(&state));
         automation_events::spawn_automation_event_loops(Arc::clone(&state));
@@ -666,8 +678,6 @@ impl DaemonHandle {
         storage_cleanup::spawn_daily_cleanup(Arc::clone(&state));
         background::spawn_restart_continuation(Arc::clone(&state), threads_to_continue);
         usage_limit_resume::spawn_usage_limit_resume_loop(Arc::clone(&state));
-        exposure::start_persisted_exposure(Arc::clone(&state)).await;
-
         let router = build_router(Arc::clone(&state));
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
 

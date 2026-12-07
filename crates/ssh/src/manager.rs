@@ -17,7 +17,9 @@ use tokio::time::{sleep, timeout};
 
 use crate::askpass::Askpass;
 use crate::bootstrap;
-use crate::discovery::{resolve_with_config, validate_alias};
+use crate::discovery::{
+    parse_resolved_host, resolve_config, should_accept_new_host_key, validate_alias,
+};
 use crate::process::{COMMAND_TIMEOUT, checked, io_error, run};
 use crate::{
     EnsureOptions, EnsureOutcome, PasswordPrompter, RemoteServerKind, SshBootstrap, SshError,
@@ -379,16 +381,24 @@ impl SshManager {
         };
         let mut command = self.ssh(&connection.target, &connection.socket);
         let mut prompt_target = connection.target.clone();
-        if prompt_target.username.is_none()
-            && let Ok(resolved) = resolve_with_config(
-                &self.config.ssh_program,
-                self.config.ssh_config_file.as_deref(),
-                &prompt_target.alias,
-            )
-            .await
+        if let Ok(resolved_config) = resolve_config(
+            &self.config.ssh_program,
+            self.config.ssh_config_file.as_deref(),
+            &connection.target.alias,
+            connection.target.username.as_deref(),
+            connection.target.port,
+        )
+        .await
         {
-            prompt_target.username = resolved.username;
-            prompt_target.hostname = resolved.hostname;
+            if should_accept_new_host_key(&resolved_config) {
+                command.args(["-o", "StrictHostKeyChecking=accept-new"]);
+            }
+            if prompt_target.username.is_none()
+                && let Ok(resolved) = parse_resolved_host(&prompt_target.alias, &resolved_config)
+            {
+                prompt_target.username = resolved.username;
+                prompt_target.hostname = resolved.hostname;
+            }
         }
         let registration = askpass.configure(&mut command, prompt_target);
         // The post-authentication background process inherits stderr. A pipe would stay
@@ -401,10 +411,6 @@ impl SshManager {
             Ok(file) => file,
             Err(error) => return Err(io_error(ACTION, error)),
         };
-        // Command-line options take precedence over an explicitly supplied SSH config.
-        if self.config.ssh_config_file.is_none() {
-            command.args(["-o", "StrictHostKeyChecking=accept-new"]);
-        }
         command
             .args([
                 "-M",
@@ -449,14 +455,15 @@ impl SshManager {
             Ok(read) => stderr.truncate(read),
             Err(_) => stderr.clear(),
         }
-        match checked(
-            Output {
-                status,
-                stdout: Vec::new(),
-                stderr,
-            },
-            ACTION,
-        ) {
+        let output = Output {
+            status,
+            stdout: Vec::new(),
+            stderr,
+        };
+        if is_unknown_host_key_error(&output) {
+            return Err(SshError::HostKeyNotKnown);
+        }
+        match checked(output, ACTION) {
             Ok(_) => self.control(connection, "check", None).await.map(|()| true),
             Err(error) => Err(error),
         }
@@ -636,6 +643,14 @@ impl SshManager {
     }
 }
 
+fn is_unknown_host_key_error(output: &Output) -> bool {
+    if output.status.success() {
+        return false;
+    }
+    let diagnostic = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
+    diagnostic.contains("host key is known") && diagnostic.contains("strict checking")
+}
+
 fn control_socket(directory: &Path, key: &str) -> Result<PathBuf, SshError> {
     use std::fmt::Write as _;
 
@@ -723,6 +738,23 @@ mod tests {
     use crate::PasswordPromptRequest;
     use parking_lot::Mutex as SyncMutex;
     use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::process::ExitStatusExt;
+
+    #[test]
+    fn recognizes_unknown_host_key_with_strict_checking() {
+        let output = Output {
+            status: std::process::ExitStatus::from_raw(255 << 8),
+            stdout: Vec::new(),
+            stderr: b"No ED25519 host key is known for server.example and you have requested strict checking.\n".to_vec(),
+        };
+        assert!(is_unknown_host_key_error(&output));
+
+        let changed_key = Output {
+            stderr: b"Host key verification failed.".to_vec(),
+            ..output
+        };
+        assert!(!is_unknown_host_key_error(&changed_key));
+    }
 
     #[test]
     fn keeps_socket_names_short_and_stable() {

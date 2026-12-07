@@ -146,6 +146,10 @@ pub enum SshError {
     Unsupported(&'static str),
     #[error("Invalid SSH destination. Use a bare host alias and a valid SSH username.")]
     InvalidAlias,
+    #[error(
+        "SSH host key is not in known_hosts. Add the server's verified host key, then reconnect."
+    )]
+    HostKeyNotKnown,
     /// The requested preview port is zero.
     #[error("The SSH preview port must be between 1 and 65535.")]
     InvalidPreviewPort,

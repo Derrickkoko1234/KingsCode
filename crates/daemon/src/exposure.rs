@@ -543,20 +543,31 @@ pub fn detect_lan_ipv4_addresses() -> Vec<String> {
     }
 }
 
-/// Restores persisted network exposure on daemon startup.
+/// Applies a startup override or restores the saved exposure mode.
 ///
-/// If the persisted mode is `lan`, binds and starts the LAN listener (falling back to
-/// `local-only` with a warning on bind failure). If `tailscale_serve_enabled` is persisted,
-/// spawns a background task to re-point Tailscale Serve at this launch's loopback port.
-pub async fn start_persisted_exposure(state: Arc<DaemonState>) {
+/// Returns an error if applying the override fails. A saved LAN mode falls back to local-only
+/// on bind failure. An explicit local-only override suppresses Tailscale Serve restoration for
+/// this launch while preserving its saved preference.
+pub(crate) async fn start_exposure(
+    state: &Arc<DaemonState>,
+    exposure_override: Option<ExposureMode>,
+    lan_port_override: Option<u16>,
+) -> Result<(), String> {
     let initial = state.exposure.policy();
-    if initial.mode == ExposureMode::Lan {
+    if let Some(mode) = exposure_override {
+        if mode == ExposureMode::LocalOnly {
+            state.exposure.policy.write().tailscale_serve_enabled = false;
+        }
+        if let Err(err) = apply_exposure_mode(state, mode, lan_port_override).await {
+            return Err(err);
+        }
+    } else if initial.mode == ExposureMode::Lan {
         let target_port = if initial.lan_port == 0 {
             DEFAULT_LAN_PORT
         } else {
             initial.lan_port
         };
-        match bind_and_spawn_lan_listener(&state, target_port).await {
+        match bind_and_spawn_lan_listener(state, target_port).await {
             Ok(bound_port) => {
                 let lan_addresses = detect_lan_ipv4_addresses();
                 let mut policy = state.exposure.policy.write();
@@ -581,8 +592,9 @@ pub async fn start_persisted_exposure(state: Arc<DaemonState>) {
         }
     }
 
-    if initial.tailscale_serve_enabled {
-        let state_bg = Arc::clone(&state);
+    if state.exposure.policy().tailscale_serve_enabled {
+        tracing::debug!(name: "tailscale_serve_restore", "restoring persisted Tailscale Serve");
+        let state_bg = Arc::clone(state);
         tokio::spawn(async move {
             let _guard = state_bg.exposure.transition_lock.lock().await;
             let requested_port =
@@ -609,6 +621,7 @@ pub async fn start_persisted_exposure(state: Arc<DaemonState>) {
             }
         });
     }
+    Ok(())
 }
 
 /// Returns whether `method` is handled by this module (`exposure.*`).
@@ -1175,6 +1188,7 @@ async fn bind_and_spawn_lan_listener(
             return Err(format!("Could not bind LAN listener on {bind_addr}: {err}"));
         }
     };
+    tracing::debug!(name: "lan_listener_bound", address = %bind_addr, "bound LAN exposure listener");
     let bound_port = match listener.local_addr() {
         Ok(addr) => addr.port(),
         Err(_) => target_port,

@@ -9,10 +9,43 @@ use kingscode_daemon::exposure::{
     DEFAULT_LAN_PORT, DEFAULT_TAILSCALE_HTTPS_PORT, ExposureMode, ExposurePolicy,
     dispatch as dispatch_exposure,
 };
-use kingscode_daemon::{DaemonConfig, DaemonHandle, build_router};
+use kingscode_daemon::{DaemonConfig, DaemonHandle, MachineKind, build_router};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tower::ServiceExt;
+use tracing::instrument::WithSubscriber;
+use tracing::span::{Attributes, Id, Record};
+use tracing::{Event, Metadata, Subscriber};
+
+struct LocalOnlyStartupObserver;
+
+impl Subscriber for LocalOnlyStartupObserver {
+    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+        metadata.is_event()
+            && matches!(
+                metadata.name(),
+                "lan_listener_bound" | "tailscale_serve_restore"
+            )
+    }
+
+    fn event(&self, event: &Event<'_>) {
+        if self.enabled(event.metadata()) {
+            panic!(
+                "unexpected exposure during startup: {}",
+                event.metadata().name()
+            );
+        }
+    }
+
+    fn new_span(&self, _attributes: &Attributes<'_>) -> Id {
+        Id::from_u64(1)
+    }
+
+    fn record(&self, _span: &Id, _values: &Record<'_>) {}
+    fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
+    fn enter(&self, _span: &Id) {}
+    fn exit(&self, _span: &Id) {}
+}
 
 fn ok_or_panic<T, E: Debug>(res: Result<T, E>, ctx: &str) -> T {
     match res {
@@ -30,6 +63,59 @@ async fn start_test_daemon(
     cfg.public_hosts = public_hosts;
     let handle = ok_or_panic(DaemonHandle::start(listener, cfg).await, "start daemon");
     (data_dir, handle)
+}
+
+#[tokio::test]
+async fn local_only_startup_override_skips_saved_lan_and_tailscale() {
+    let (data_dir, first_launch) = start_test_daemon(Vec::new()).await;
+    let lan_port_reservation =
+        ok_or_panic(TcpListener::bind("0.0.0.0:0").await, "reserve LAN port");
+    let lan_port = ok_or_panic(lan_port_reservation.local_addr(), "LAN address").port();
+    let store = &first_launch.state().store;
+    ok_or_panic(
+        store
+            .update_environment_exposure_mode("lan", "0.0.0.0", lan_port)
+            .await,
+        "save LAN mode",
+    );
+    ok_or_panic(
+        store.update_environment_tailscale_serve(true).await,
+        "save Tailscale Serve preference",
+    );
+    first_launch.shutdown().await;
+
+    let loopback = ok_or_panic(TcpListener::bind("127.0.0.1:0").await, "bind loopback");
+    let mut config = DaemonConfig::new(data_dir.path().to_path_buf(), "0.1.0-test");
+    config.exposure_override = Some(ExposureMode::LocalOnly);
+    drop(lan_port_reservation);
+    let handle = ok_or_panic(
+        DaemonHandle::start(loopback, config)
+            .with_subscriber(LocalOnlyStartupObserver)
+            .await,
+        "start override",
+    );
+
+    let policy = handle.state().exposure.policy();
+    assert_eq!(policy.mode, ExposureMode::LocalOnly);
+    assert!(policy.lan_addresses.is_empty());
+    assert!(!policy.tailscale_serve_enabled);
+    assert!(policy.tailscale_dns_name.is_none());
+    let _lan_port_available = ok_or_panic(
+        TcpListener::bind(("0.0.0.0", lan_port)).await,
+        "LAN port remains unbound",
+    );
+    let saved = ok_or_panic(
+        handle
+            .state()
+            .store
+            .load_or_create_environment_meta("test", MachineKind::Desktop)
+            .await,
+        "read saved exposure",
+    );
+    assert_eq!(saved.exposure_mode, "local-only");
+    assert!(saved.tailscale_serve_enabled);
+
+    handle.shutdown().await;
 }
 
 fn build_req(

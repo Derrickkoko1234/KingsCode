@@ -174,6 +174,9 @@ async fn answer_prompt(
     if cancelled.load(Ordering::Acquire) {
         return StatusCode::FORBIDDEN.into_response();
     }
+    if is_host_key_confirmation(&prompt) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
 
     let expires_at = match jiff::Timestamp::now().checked_add(PROMPT_TIMEOUT) {
         Ok(expires_at) => expires_at.to_string(),
@@ -213,6 +216,12 @@ async fn answer_prompt(
     }
 }
 
+fn is_host_key_confirmation(prompt: &str) -> bool {
+    let prompt = prompt.to_ascii_lowercase();
+    prompt.contains("are you sure you want to continue connecting")
+        || prompt.contains("authenticity of host")
+}
+
 fn session_details(
     broker: &Broker,
     id: &str,
@@ -224,4 +233,22 @@ fn session_details(
             session.closed.clone(),
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_host_key_confirmation;
+
+    #[test]
+    fn identifies_host_key_confirmation_prompts() {
+        assert!(is_host_key_confirmation(
+            "Are you sure you want to continue connecting (yes/no/[fingerprint])?"
+        ));
+        assert!(is_host_key_confirmation(
+            "The authenticity of host 'server' can't be established."
+        ));
+        assert!(!is_host_key_confirmation(
+            "alice@server.example's password:"
+        ));
+    }
 }

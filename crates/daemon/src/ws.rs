@@ -705,13 +705,19 @@ async fn run_ws_writer<S, E>(
     mut ws_sink: S,
     mut out_rx: mpsc::Receiver<WsOutbound>,
     mut pty_rx: mpsc::Receiver<WsOutbound>,
+    mut shutdown_rx: tokio::sync::oneshot::Receiver<Option<ServerFrame>>,
 ) where
     S: futures_util::Sink<Message, Error = E> + Unpin,
 {
     let mut pty_open = true;
+    let mut terminal_frame = None;
     loop {
         let item = tokio::select! {
             biased;
+            shutdown = &mut shutdown_rx => {
+                terminal_frame = shutdown.ok().flatten();
+                break;
+            }
             maybe_item = out_rx.recv() => {
                 match maybe_item {
                     Some(item) => item,
@@ -737,11 +743,36 @@ async fn run_ws_writer<S, E>(
             }
             WsOutbound::Binary(bytes) => Message::Binary(bytes.into()),
         };
-        if ws_sink.send(msg).await.is_err() {
+        let send_result = tokio::select! {
+            biased;
+            shutdown = &mut shutdown_rx => {
+                terminal_frame = shutdown.ok().flatten();
+                break;
+            }
+            result = ws_sink.send(msg) => result,
+        };
+        if send_result.is_err() {
             break;
         }
     }
-    let _ = ws_sink.close().await;
+    drop(out_rx);
+    drop(pty_rx);
+
+    // Preserve a terminal revoke error when possible, while reserving time for Close.
+    let close_deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    if let Some(frame) = terminal_frame
+        && let Ok(text) = serde_json::to_string(&frame)
+    {
+        let auth_err_deadline = close_deadline - Duration::from_millis(100);
+        let _ =
+            tokio::time::timeout_at(auth_err_deadline, ws_sink.send(Message::Text(text.into())))
+                .await;
+    }
+    let _ = tokio::time::timeout_at(close_deadline, async {
+        let _ = ws_sink.send(Message::Close(None)).await;
+        let _ = ws_sink.close().await;
+    })
+    .await;
 }
 
 async fn authenticate_ws_token(
@@ -880,29 +911,41 @@ async fn handle_ws_connection(socket: WebSocket, state: Arc<DaemonState>) {
 
     let (out_tx, out_rx) = mpsc::channel::<WsOutbound>(WS_MAIN_OUTBOUND_CAPACITY);
     let (pty_tx, pty_rx) = mpsc::channel::<WsOutbound>(WS_PTY_OUTBOUND_CAPACITY);
-    let writer_task = tokio::spawn(run_ws_writer(ws_sink, out_rx, pty_rx));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let writer_task = tokio::spawn(run_ws_writer(ws_sink, out_rx, pty_rx, shutdown_rx));
 
     let subs = ConnectionSubscriptions::with_pty_sender(pty_tx.downgrade());
+    let expires_at_ms = auth_ctx.expires_at_ms;
+    let session_expiry = async move {
+        match expires_at_ms {
+            Some(expires_at_ms) => {
+                let remaining_ms = expires_at_ms.saturating_sub(crate::now_ms()).max(0);
+                tokio::time::sleep(Duration::from_millis(remaining_ms as u64)).await;
+            }
+            None => std::future::pending::<()>().await,
+        }
+    };
+    tokio::pin!(session_expiry);
     let auth_ctx = Arc::new(auth_ctx);
     let mut next_req_seq: u64 = 0;
+    let mut terminal_frame = None;
 
     loop {
-        let next_msg = match kill_rx.as_mut() {
-            Some(rx) => {
-                tokio::select! {
-                    biased;
-                    _ = rx => {
-                        let _ = out_tx
-                            .send(WsOutbound::text(ServerFrame::AuthErr {
-                                message: "Session revoked".to_string(),
-                            }))
-                            .await;
-                        break;
-                    }
-                    maybe_msg = ws_stream.next() => maybe_msg,
+        let next_msg = tokio::select! {
+            biased;
+            _ = async {
+                match kill_rx.as_mut() {
+                    Some(rx) => { let _ = rx.await; }
+                    None => std::future::pending::<()>().await,
                 }
+            } => {
+                terminal_frame = Some(ServerFrame::AuthErr {
+                    message: "Session revoked".to_string(),
+                });
+                break;
             }
-            None => ws_stream.next().await,
+            _ = &mut session_expiry => break,
+            maybe_msg = ws_stream.next() => maybe_msg,
         };
         let Some(msg_res) = next_msg else {
             break;
@@ -978,6 +1021,8 @@ async fn handle_ws_connection(socket: WebSocket, state: Arc<DaemonState>) {
         }
     }
 
+    let _ = shutdown_tx.send(terminal_frame);
+    drop(ws_stream);
     subs.clear_all(&state);
     if let Some((client_id, conn_id)) = client_registration {
         let became_disconnected = state.auth.unregister_client_connection(&client_id, conn_id);
@@ -3864,11 +3909,13 @@ mod ws_writer_tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::task::{Context, Poll};
+    use std::time::Duration;
 
     use axum::extract::ws::Message;
     use futures_util::Sink;
     use kingscode_protocol::ServerFrame;
-    use tokio::sync::mpsc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+    use tokio::sync::{mpsc, oneshot};
 
     use super::{ConnectionSubscriptions, WsOutbound, run_ws_writer};
 
@@ -3940,7 +3987,8 @@ mod ws_writer_tests {
             sent_tx,
             closed: Arc::clone(&closed),
         };
-        let handle = tokio::spawn(run_ws_writer(sink, out_rx, pty_rx));
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let handle = tokio::spawn(run_ws_writer(sink, out_rx, pty_rx, shutdown_rx));
 
         let mut received = Vec::with_capacity(6);
         for _ in 0..6 {
@@ -3976,7 +4024,8 @@ mod ws_writer_tests {
             sent_tx,
             closed: Arc::clone(&closed),
         };
-        run_ws_writer(sink, out_rx, pty_rx).await;
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        run_ws_writer(sink, out_rx, pty_rx, shutdown_rx).await;
 
         assert!(closed.load(Ordering::SeqCst));
     }
@@ -3993,7 +4042,8 @@ mod ws_writer_tests {
             sent_tx,
             closed: Arc::clone(&closed),
         };
-        let handle = tokio::spawn(run_ws_writer(sink, out_rx, pty_rx));
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let handle = tokio::spawn(run_ws_writer(sink, out_rx, pty_rx, shutdown_rx));
 
         let frame = WsOutbound::text(ServerFrame::Res {
             id: "after-pty-close".to_string(),
@@ -4012,6 +4062,86 @@ mod ws_writer_tests {
 
         assert!(closed.load(Ordering::SeqCst));
         assert!(matches!(sent_rx.recv().await, Some(Message::Text(_))));
+        assert!(matches!(sent_rx.recv().await, Some(Message::Close(_))));
+        assert!(sent_rx.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn revoke_drops_non_reading_peer_with_full_send_buffer() {
+        let (mut transport, mut peer) = duplex(1);
+        assert!(transport.write_all(b"x").await.is_ok());
+        let (write_started_tx, write_started_rx) = oneshot::channel();
+        let sink = Box::pin(futures_util::sink::unfold(
+            (transport, Some(write_started_tx)),
+            |(mut transport, write_started_tx), _message: Message| async move {
+                if let Some(started) = write_started_tx {
+                    let _ = started.send(());
+                }
+                transport.write_all(b"x").await.map(|()| (transport, None))
+            },
+        ));
+
+        let (out_tx, out_rx) = mpsc::channel::<WsOutbound>(2);
+        let (pty_tx, pty_rx) = mpsc::channel::<WsOutbound>(1);
+        for bytes in [vec![1], vec![2]] {
+            assert!(out_tx.try_send(WsOutbound::Binary(bytes)).is_ok());
+        }
+        assert!(pty_tx.try_send(WsOutbound::Binary(vec![3])).is_ok());
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let writer = tokio::spawn(run_ws_writer(sink, out_rx, pty_rx, shutdown_rx));
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(1), write_started_rx).await,
+            Ok(Ok(()))
+        ));
+        assert!(
+            shutdown_tx
+                .send(Some(ServerFrame::AuthErr {
+                    message: "Session revoked".to_string(),
+                }))
+                .is_ok()
+        );
+
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_millis(1500), writer).await,
+            Ok(Ok(()))
+        ));
+        assert!(out_tx.is_closed());
+        assert!(pty_tx.is_closed());
+        let mut buffered = Vec::new();
+        assert!(peer.read_to_end(&mut buffered).await.is_ok());
+        assert_eq!(buffered, b"x");
+    }
+
+    #[tokio::test]
+    async fn revoke_terminal_error_bypasses_queued_frames_before_close() {
+        let (out_tx, out_rx) = mpsc::channel::<WsOutbound>(1);
+        let (pty_tx, pty_rx) = mpsc::channel::<WsOutbound>(1);
+        assert!(out_tx.try_send(WsOutbound::Binary(vec![1])).is_ok());
+        assert!(pty_tx.try_send(WsOutbound::Binary(vec![2])).is_ok());
+
+        let (sent_tx, mut sent_rx) = mpsc::unbounded_channel();
+        let sink = RecordingSink {
+            sent_tx,
+            closed: Arc::new(AtomicBool::new(false)),
+        };
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        assert!(
+            shutdown_tx
+                .send(Some(ServerFrame::AuthErr {
+                    message: "Session revoked".to_string(),
+                }))
+                .is_ok()
+        );
+        run_ws_writer(sink, out_rx, pty_rx, shutdown_rx).await;
+
+        let Some(Message::Text(text)) = sent_rx.recv().await else {
+            panic!("expected the terminal error");
+        };
+        assert!(matches!(
+            serde_json::from_str::<ServerFrame>(&text),
+            Ok(ServerFrame::AuthErr { message }) if message == "Session revoked"
+        ));
+        assert!(matches!(sent_rx.recv().await, Some(Message::Close(_))));
         assert!(sent_rx.recv().await.is_none());
     }
 

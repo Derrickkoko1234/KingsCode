@@ -105,15 +105,21 @@ pub(crate) fn validate_alias(alias: &str) -> Result<(), SshError> {
 /// Resolves a bare SSH alias using the configured OpenSSH executable and its default files.
 /// Returns an error if the alias is invalid or OpenSSH fails to report a complete target.
 pub async fn resolve_host(ssh_program: &Path, alias: &str) -> Result<SshTarget, SshError> {
-    resolve_with_config(ssh_program, None, alias).await
+    let output = match resolve_config(ssh_program, None, alias, None, None).await {
+        Ok(output) => output,
+        Err(error) => return Err(error),
+    };
+    parse_resolved_host(alias, &output)
 }
 
-/// Resolves an alias using an optional alternate OpenSSH config file passed with `-F`.
-pub(crate) async fn resolve_with_config(
+/// Returns the effective OpenSSH configuration for a destination, including CLI overrides.
+pub(crate) async fn resolve_config(
     ssh_program: &Path,
     ssh_config_file: Option<&Path>,
     alias: &str,
-) -> Result<SshTarget, SshError> {
+    username: Option<&str>,
+    port: Option<u16>,
+) -> Result<Vec<u8>, SshError> {
     if let Err(error) = validate_alias(alias) {
         return Err(error);
     }
@@ -121,6 +127,12 @@ pub(crate) async fn resolve_with_config(
     command.arg("-G");
     if let Some(ssh_config_file) = ssh_config_file {
         command.arg("-F").arg(ssh_config_file);
+    }
+    if let Some(port) = port {
+        command.arg("-p").arg(port.to_string());
+    }
+    if let Some(username) = username {
+        command.arg("-l").arg(username);
     }
     command.arg("--").arg(alias);
     let output = match run(command, RESOLVE_ACTION, COMMAND_TIMEOUT, None).await {
@@ -131,7 +143,24 @@ pub(crate) async fn resolve_with_config(
         Ok(output) => output,
         Err(error) => return Err(error),
     };
-    parse_resolved_host(alias, &output.stdout)
+    Ok(output.stdout)
+}
+
+/// Accepts new keys automatically only when OpenSSH would otherwise ask for confirmation.
+pub(crate) fn should_accept_new_host_key(output: &[u8]) -> bool {
+    let output = match std::str::from_utf8(output) {
+        Ok(output) => output,
+        Err(_) => return false,
+    };
+    for line in output.lines() {
+        let Some((key, value)) = line.split_once(char::is_whitespace) else {
+            continue;
+        };
+        if key == "stricthostkeychecking" {
+            return value.trim().eq_ignore_ascii_case("ask");
+        }
+    }
+    false
 }
 
 fn read_regular_file(path: &Path) -> Option<String> {
@@ -370,7 +399,8 @@ fn parse_port(value: &str) -> Option<u16> {
     }
 }
 
-fn parse_resolved_host(alias: &str, output: &[u8]) -> Result<SshTarget, SshError> {
+/// Parses the destination fields used by the UI from OpenSSH's effective configuration.
+pub(crate) fn parse_resolved_host(alias: &str, output: &[u8]) -> Result<SshTarget, SshError> {
     let Ok(output) = std::str::from_utf8(output) else {
         return Err(SshError::InvalidResponse(RESOLVE_ACTION));
     };
@@ -623,5 +653,28 @@ mod tests {
                 Err(SshError::InvalidResponse(_))
             ));
         }
+    }
+
+    #[test]
+    fn parses_effective_host_key_policy() {
+        for policy in ["ask", "ASK"] {
+            assert!(should_accept_new_host_key(
+                format!("stricthostkeychecking {policy}\n").as_bytes()
+            ));
+        }
+        for policy in [
+            "yes",
+            "true",
+            "accept-new",
+            "no",
+            "false",
+            "off",
+            "unexpected",
+        ] {
+            assert!(!should_accept_new_host_key(
+                format!("stricthostkeychecking {policy}\n").as_bytes()
+            ));
+        }
+        assert!(!should_accept_new_host_key(b"user deploy\n"));
     }
 }

@@ -2212,7 +2212,7 @@ impl ClaudeActor {
             turn_id.as_deref(),
             DurableEvent::UserInputResolved {
                 thread_id: self.config.thread_id.clone(),
-                turn_id,
+                turn_id: turn_id.clone(),
                 request_id,
                 status,
                 content,

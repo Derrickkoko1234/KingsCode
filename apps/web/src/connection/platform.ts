@@ -24,12 +24,8 @@ import { bootstrapRemoteBearerSession } from "@t3tools/client-runtime/authorizat
 import { fetchRemoteEnvironmentDescriptor } from "@t3tools/client-runtime/environment";
 import { managedRelayAccountChanges, managedRelaySessionAtom } from "@t3tools/client-runtime/relay";
 import { EnvironmentRpcRequestObserver } from "@t3tools/client-runtime/rpc";
-import {
-  getKingsCodeDaemonBootstrap,
-  isKingsCodeDaemonActive,
-  setKingsCodeLocalEnvironmentIdentity,
-} from "../client/daemonBootstrap";
-import { migrateLegacyLocalEnvironmentId } from "../client/migrateLegacyLocalEnvironmentId";
+import { getKingsCodeDaemonBootstrap, isKingsCodeDaemonActive } from "../client/daemonBootstrap";
+import { resolveKingsCodeLocalEnvironment } from "../client/localEnvironmentIdentity";
 import {
   AuthStandardClientScopes,
   type DesktopBridge,
@@ -492,30 +488,40 @@ const loadPrimaryConnectionRegistration = Effect.fn(
   "web.connectionPlatform.loadPrimaryConnectionRegistration",
 )(function* (resolved: PrimaryEnvironmentTarget) {
   const bootstrap = isKingsCodeDaemonActive() ? getKingsCodeDaemonBootstrap() : null;
-  const httpBaseUrl = bootstrap?.httpUrl ?? resolved.target.httpBaseUrl;
-  const wsBaseUrl = bootstrap?.wsUrl ?? resolved.target.wsBaseUrl;
+  if (bootstrap !== null) {
+    // The local daemon's descriptor is read without credentials: its CORS policy rejects the
+    // credentialed request `fetchRemoteEnvironmentDescriptor` makes.
+    const identity = yield* Effect.promise(() => resolveKingsCodeLocalEnvironment(bootstrap));
+    if (identity === null) {
+      return yield* new ConnectionTransientError({
+        reason: "transport",
+        detail: "Could not read the local KingsCode daemon's environment descriptor.",
+        hop: "server",
+        via: "direct",
+      });
+    }
+    return new PrimaryConnectionRegistration({
+      target: new PrimaryConnectionTarget({
+        environmentId: identity.environmentId,
+        label: identity.label,
+        httpBaseUrl: bootstrap.httpUrl,
+        wsBaseUrl: bootstrap.wsUrl,
+      }),
+    });
+  }
 
   const descriptor = yield* fetchRemoteEnvironmentDescriptor({
-    httpBaseUrl,
+    httpBaseUrl: resolved.target.httpBaseUrl,
   }).pipe(
     Effect.provide(PrimaryEnvironmentHttpLayer.layer),
     Effect.mapError(mapRemoteEnvironmentError),
   );
-  if (bootstrap !== null) {
-    setKingsCodeLocalEnvironmentIdentity({
-      environmentId: descriptor.environmentId,
-      label: descriptor.label,
-    });
-    yield* Effect.promise(() =>
-      migrateLegacyLocalEnvironmentId(descriptor.environmentId).catch(() => undefined),
-    );
-  }
   return new PrimaryConnectionRegistration({
     target: new PrimaryConnectionTarget({
       environmentId: descriptor.environmentId,
       label: descriptor.label,
-      httpBaseUrl,
-      wsBaseUrl,
+      httpBaseUrl: resolved.target.httpBaseUrl,
+      wsBaseUrl: resolved.target.wsBaseUrl,
     }),
   });
 });

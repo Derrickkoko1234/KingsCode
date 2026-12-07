@@ -18,14 +18,10 @@ import {
   getKingsCodeLocalEnvironmentLabel,
   loadTestBootstrapIfConfigured,
   setKingsCodeDaemonBootstrap,
-  setKingsCodeLocalEnvironmentIdentity,
-  type KingsCodeLocalEnvironmentIdentity,
 } from "../client/daemonBootstrap";
 import { getKingsCodeDaemonClient } from "../client/daemonClient";
-import {
-  migrateLegacyLocalEnvironmentId,
-  rewriteLegacyNotificationClickPayload,
-} from "../client/migrateLegacyLocalEnvironmentId";
+import { discoverKingsCodeLocalEnvironment } from "../client/localEnvironmentIdentity";
+import { rewriteLegacyNotificationClickPayload } from "../client/migrateLegacyLocalEnvironmentId";
 import { readBrowserClientSettings, writeBrowserClientSettings } from "../clientPersistenceStorage";
 import { showContextMenuFallback } from "../contextMenuFallback";
 import {
@@ -47,8 +43,6 @@ import { createTauriPreviewBridge } from "./tauriPreviewBridge";
 
 const CONNECTION_CATALOG_STORAGE_KEY = "kingscode:connection-catalog:v1";
 
-const LOCAL_DESCRIPTOR_FETCH_TIMEOUT_MS = 3_000;
-
 /**
  * Returns true only when a native OS folder picker request targets the local machine
  * (omitted target, primary sentinel, or the discovered local daemon UUID).
@@ -61,52 +55,6 @@ export function isLocalPickFolderTarget(
     return true;
   }
   return localEnvironmentId !== null && targetEnvironmentId === localEnvironmentId;
-}
-
-async function discoverAndMigrateLocalEnvironment(
-  bootstrap: DaemonBootstrap,
-): Promise<KingsCodeLocalEnvironmentIdentity | null> {
-  try {
-    const url = `${bootstrap.httpUrl.replace(/\/+$/, "")}/.well-known/t3/environment`;
-    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
-    const timeoutId =
-      controller !== null
-        ? globalThis.setTimeout(() => controller.abort(), LOCAL_DESCRIPTOR_FETCH_TIMEOUT_MS)
-        : null;
-    let response: Response;
-    try {
-      response = await fetch(url, {
-        credentials: "omit",
-        ...(controller !== null ? { signal: controller.signal } : {}),
-      });
-    } finally {
-      if (timeoutId !== null) {
-        globalThis.clearTimeout(timeoutId);
-      }
-    }
-    if (!response.ok) {
-      return null;
-    }
-    const raw = (await response.json()) as {
-      readonly environmentId?: unknown;
-      readonly label?: unknown;
-    };
-    if (typeof raw.environmentId !== "string" || raw.environmentId.trim().length === 0) {
-      return null;
-    }
-    const identity: KingsCodeLocalEnvironmentIdentity = {
-      environmentId: EnvironmentId.make(raw.environmentId.trim()),
-      label:
-        typeof raw.label === "string" && raw.label.trim().length > 0
-          ? raw.label.trim()
-          : "KingsCode Local",
-    };
-    setKingsCodeLocalEnvironmentIdentity(identity);
-    await migrateLegacyLocalEnvironmentId(identity.environmentId);
-    return identity;
-  } catch {
-    return null;
-  }
 }
 
 function detectElectronStylePlatform(): "darwin" | "win32" | "linux" {
@@ -479,7 +427,7 @@ export async function installTauriDesktopBridge(): Promise<void> {
       void getKingsCodeDaemonClient()
         .ensureConnected()
         .catch(() => undefined);
-      await discoverAndMigrateLocalEnvironment(testBootstrap);
+      await discoverKingsCodeLocalEnvironment(testBootstrap);
     }
     return;
   }
@@ -495,7 +443,7 @@ export async function installTauriDesktopBridge(): Promise<void> {
     void getKingsCodeDaemonClient()
       .ensureConnected()
       .catch(() => undefined);
-    await discoverAndMigrateLocalEnvironment(bootstrap);
+    await discoverKingsCodeLocalEnvironment(bootstrap);
   } catch (error) {
     console.warn("[KingsCode] Failed to fetch embedded daemon bootstrap:", error);
     setKingsCodeDaemonBootstrap(null);
@@ -553,7 +501,7 @@ export async function installTauriDesktopBridge(): Promise<void> {
       if (!bootstrap) return null;
       const known = getKingsCodeLocalEnvironmentId();
       if (known !== null) return known;
-      const discovered = await discoverAndMigrateLocalEnvironment(bootstrap);
+      const discovered = await discoverKingsCodeLocalEnvironment(bootstrap);
       return discovered?.environmentId ?? null;
     },
     // Keep empty so T3's `makePrimaryBroker` skips HTTP `/api/auth/ws-token` exchange;

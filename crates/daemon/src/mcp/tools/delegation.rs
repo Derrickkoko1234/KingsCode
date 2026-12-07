@@ -18,7 +18,7 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
-use super::{ToolContext, ToolResult, ToolSpec, optional_text, required_text};
+use super::{ToolContext, ToolResult, ToolSpec, model_choice, optional_text, required_text};
 use crate::DaemonState;
 use crate::ws::{self, ConnectionSubscriptions};
 
@@ -38,7 +38,7 @@ pub(super) fn specs() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
             name: "orchestrator_capabilities",
-            description: "Inspect active providers, models, and subagent delegation capabilities in this KingsCode workspace.",
+            description: "List the enabled agents and, for each, the models it offers (`models[].id`) and its options such as reasoning effort (`options[].id` and `values`). Pass those ids as `model` and `options` to `delegate_task` or `thread_launch`: a model's display name is not its id, and a value an agent does not offer is refused.",
             input_schema: json!({
                 "type": "object",
                 "properties": {},
@@ -65,14 +65,19 @@ pub(super) fn specs() -> Vec<ToolSpec> {
                         "enum": ["implementation", "research", "review", "design", "test", "general"],
                     },
                     "target": {
-                        "description": "Optional provider/model selection for the child subagent ({ provider?, agentId?, model? }).",
+                        "description": "Optional agent, model, and options for the child subagent ({ provider?, agentId?, model?, options? }). Take the ids from `orchestrator_capabilities`.",
                         "oneOf": [
                             {
                                 "type": "object",
                                 "properties": {
                                     "provider": { "type": "string", "maxLength": MAX_ID_CHARS },
                                     "agentId": { "type": "string", "maxLength": MAX_ID_CHARS },
-                                    "model": { "type": "string", "maxLength": MAX_MODEL_CHARS },
+                                    "model": {
+                                        "type": "string",
+                                        "maxLength": MAX_MODEL_CHARS,
+                                        "description": "A `models[].id` the agent offers.",
+                                    },
+                                    "options": model_choice::options_schema(),
                                 },
                             },
                             { "type": "string", "maxLength": 1024 },
@@ -156,19 +161,41 @@ pub(super) async fn orchestrator_capabilities(ctx: &ToolContext) -> ToolResult {
         .as_ref()
         .and_then(|t| t.subagent.as_deref().map(|s| s.parent_thread_id.clone()));
 
-    let providers: Vec<Value> = settings
+    let enabled: Vec<_> = settings
         .acp_agents
         .iter()
         .filter(|agent| agent.enabled)
-        .map(|agent| {
-            json!({
+        .collect();
+    let probes = futures_util::future::join_all(
+        enabled
+            .iter()
+            .map(|agent| model_choice::probe(&ctx.state, &agent.id)),
+    )
+    .await;
+    let providers: Vec<Value> = enabled
+        .iter()
+        .zip(probes)
+        .map(|(agent, probe)| {
+            let mut entry = json!({
                 "providerInstanceId": agent.id,
                 "agentId": agent.id,
                 "displayName": agent.display_name,
                 "provider": agent.provider,
                 "defaultModel": agent.default_model,
                 "isDefault": agent.id == settings.default_agent_id,
-            })
+            });
+            if let Value::Object(map) = &mut entry {
+                match probe {
+                    Ok(probe) => map.extend(model_choice::describe(&probe)),
+                    Err(error) => {
+                        map.insert(
+                            "modelsError".to_string(),
+                            json!(format!("Could not list this agent's models: {error}")),
+                        );
+                    }
+                }
+            }
+            entry
         })
         .collect();
 
@@ -190,6 +217,7 @@ pub(super) async fn orchestrator_capabilities(ctx: &ToolContext) -> ToolResult {
 struct ParsedTarget {
     agent_id: Option<String>,
     model: Option<String>,
+    options: Vec<(String, String)>,
 }
 
 fn parse_target_arg(args: &Value) -> Result<ParsedTarget, String> {
@@ -258,6 +286,10 @@ fn parse_target_arg(args: &Value) -> Result<ParsedTarget, String> {
             None => return Err("`target.model` must be a string".to_string()),
         }
     }
+    out.options = match model_choice::parse_options_arg(target_obj.get("options")) {
+        Ok(options) => options,
+        Err(msg) => return Err(msg.replace("`options", "`target.options")),
+    };
     Ok(out)
 }
 
@@ -431,11 +463,32 @@ pub(super) async fn delegate_task(ctx: &ToolContext, args: &Value) -> ToolResult
             Ok(m) => m,
             Err(msg) => return ToolResult::Err(msg),
         };
-    let model = match target.model {
+    // A child on the parent's agent inherits its model unless given one.
+    let requested_model = match target.model.clone() {
         Some(m) => Some(m),
         None if agent_id == parent.provider_agent_id => parent.model.clone(),
         None => None,
     };
+    let selection = if target.model.is_some() || !target.options.is_empty() {
+        match model_choice::check(
+            state,
+            &settings,
+            &agent_id,
+            requested_model.as_deref(),
+            &target.options,
+        )
+        .await
+        {
+            Ok(selection) => selection,
+            Err(msg) => return ToolResult::Err(msg),
+        }
+    } else {
+        model_choice::Selection {
+            model: requested_model,
+            config_values: Vec::new(),
+        }
+    };
+    let model = selection.model;
 
     let title = match title_opt {
         Some(t) => t,
@@ -499,7 +552,11 @@ pub(super) async fn delegate_task(ctx: &ToolContext, args: &Value) -> ToolResult
     if let Err(msg) = rpc(
         state,
         "turn.send",
-        json!({ "threadId": child.id, "text": task }),
+        json!({
+            "threadId": child.id,
+            "text": task,
+            "configValues": selection.config_values,
+        }),
     )
     .await
     {
@@ -518,7 +575,16 @@ pub(super) async fn delegate_task(ctx: &ToolContext, args: &Value) -> ToolResult
         Ok(t) => t,
         Err(_) => child,
     };
-    ToolResult::Ok(build_task_status_payload(state, &latest_child, wait_timed_out).await)
+    let mut payload = build_task_status_payload(state, &latest_child, wait_timed_out).await;
+    if !selection.config_values.is_empty()
+        && let Value::Object(map) = &mut payload
+    {
+        map.insert(
+            "options".to_string(),
+            model_choice::options_json(&selection.config_values),
+        );
+    }
+    ToolResult::Ok(payload)
 }
 
 async fn wait_for_child_turn(

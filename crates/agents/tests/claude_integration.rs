@@ -1569,7 +1569,8 @@ async fn claude_resume_return_dialog_asks_whether_to_compact() {
             .await,
         "respond accept",
     );
-    let events = durable_events(&collect_until(&mut sub.live_rx, is_turn_end).await);
+    let items = collect_until(&mut sub.live_rx, is_turn_end).await;
+    let events = durable_events(&items);
     assert!(
         events.iter().any(|ev| matches!(
             ev,
@@ -1595,7 +1596,8 @@ async fn claude_resume_return_dialog_asks_whether_to_compact() {
             .await,
         "respond decline",
     );
-    let events = durable_events(&collect_until(&mut sub.live_rx, is_turn_end).await);
+    let items = collect_until(&mut sub.live_rx, is_turn_end).await;
+    let events = durable_events(&items);
     assert!(
         events.iter().any(|ev| matches!(
             ev,
@@ -1623,7 +1625,8 @@ async fn claude_resume_return_dialog_is_not_declared_when_idle_compaction_is_off
         "subscribe",
     );
     fx.send("trigger_resume_return").await;
-    let events = durable_events(&collect_until(&mut sub.live_rx, is_turn_end).await);
+    let items = collect_until(&mut sub.live_rx, is_turn_end).await;
+    let events = durable_events(&items);
     assert!(
         events.iter().any(|ev| matches!(
             ev,

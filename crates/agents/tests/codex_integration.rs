@@ -357,7 +357,45 @@ async fn codex_streams_reasoning_and_text_and_resumes_its_thread() {
         resumes.first().and_then(|r| r.pointer("/params/threadId")),
         Some(&json!("thr-fake-1"))
     );
+    assert_eq!(
+        resumes.first().and_then(|r| r.pointer("/params/model")),
+        Some(&json!("gpt-fake"))
+    );
     assert_eq!(requests_named(&requests, "thread/start").len(), 1);
+}
+
+#[tokio::test]
+async fn codex_applies_the_threads_stored_model_on_start_and_resume() {
+    let fx = setup().await;
+    ok_or_panic(
+        fx.store
+            .update_thread_model(&fx.thread_id, Some("gpt-stored"))
+            .await,
+        "update_thread_model",
+    );
+    let mut sub = ok_or_panic(
+        fx.store.subscribe_thread(&fx.thread_id, 0).await,
+        "subscribe",
+    );
+
+    fx.send("first").await;
+    let _ = collect_until(&mut sub.live_rx, is_turn_end).await;
+
+    fx.manager.evict_session(&fx.thread_id).await;
+    fx.send("second").await;
+    let _ = collect_until(&mut sub.live_rx, is_turn_end).await;
+
+    let requests = sent_requests(fx.bin_dir.path());
+    let starts = requests_named(&requests, "thread/start");
+    assert_eq!(
+        starts.first().and_then(|r| r.pointer("/params/model")),
+        Some(&json!("gpt-stored"))
+    );
+    let resumes = requests_named(&requests, "thread/resume");
+    assert_eq!(
+        resumes.first().and_then(|r| r.pointer("/params/model")),
+        Some(&json!("gpt-stored"))
+    );
 }
 
 #[tokio::test]

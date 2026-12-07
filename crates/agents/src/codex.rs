@@ -564,6 +564,9 @@ pub struct CodexLaunchConfig {
     pub provider_agent_id: String,
     /// The Codex thread to resume, if the KingsCode thread already has one.
     pub existing_session_id: Option<String>,
+    /// The thread's stored model. Passed to `thread/start` and `thread/resume` when a turn does
+    /// not name a model itself, so Codex resumes directly on the recorded model.
+    pub model: Option<String>,
     pub cwd: PathBuf,
     pub command: String,
     pub args: Vec<String>,
@@ -584,6 +587,7 @@ pub fn spawn_codex_session_actor(
 ) -> mpsc::Sender<SessionCommand> {
     let (cmd_tx, cmd_rx) = mpsc::channel::<SessionCommand>(64);
     tokio::spawn(async move {
+        let desired_model = requested_model(config.model.as_deref());
         let actor = CodexActor {
             codex_thread_id: config.existing_session_id.clone(),
             config,
@@ -602,6 +606,7 @@ pub fn spawn_codex_session_actor(
             pending_approvals: HashMap::new(),
             pending_inputs: HashMap::new(),
             interrupt_deadline: None,
+            desired_model,
             thread_model: None,
             thread_effort: None,
             plan_mode_active: false,
@@ -799,6 +804,9 @@ struct CodexActor {
     pending_approvals: HashMap<String, PendingApprovalEntry>,
     pending_inputs: HashMap<String, PendingInputEntry>,
     interrupt_deadline: Option<Instant>,
+    /// The model explicitly chosen for this thread, sent on `thread/start` and `thread/resume`
+    /// even when a turn omits `model` (as after idle eviction or restart).
+    desired_model: Option<String>,
     /// The model the thread runs, from `thread/start|resume`; plan mode names it.
     thread_model: Option<String>,
     /// The effort the thread runs at, from `thread/start|resume` or the last turn that set one.
@@ -1206,10 +1214,15 @@ impl CodexActor {
         &mut self,
         turn_id: String,
         pre_commit_sha: Option<String>,
-        prompt: PendingPrompt,
+        mut prompt: PendingPrompt,
     ) {
         // A Stop that arrived with no turn running must not cut this one short.
         self.interrupt_deadline = None;
+        if let Some(ref raw_model) = prompt.model {
+            self.desired_model = requested_model(Some(raw_model));
+        } else if self.process.is_none() {
+            prompt.model = self.desired_model.clone();
+        }
         self.increment_active_turns();
         let mut turn = TurnState::new(turn_id, pre_commit_sha, prompt.interaction_mode);
         turn.prompt_tokens = match u64::try_from(prompt.text.chars().count().div_ceil(4)) {
@@ -1294,6 +1307,17 @@ impl CodexActor {
 
     async fn open_thread(&mut self) {
         let mut params = self.thread_params().await;
+        let open_model = match self
+            .pending_prompt
+            .as_ref()
+            .and_then(|prompt| requested_model(prompt.model.as_deref()))
+        {
+            Some(model) => Some(model),
+            None => self.desired_model.clone(),
+        };
+        if let Some(model) = open_model {
+            set_field(&mut params, "model", json!(model));
+        }
         let resume_id = self.codex_thread_id.clone();
         let (method, resumed) = match resume_id {
             Some(id) => {
@@ -1301,16 +1325,7 @@ impl CodexActor {
                 set_field(&mut params, "excludeTurns", json!(true));
                 ("thread/resume", true)
             }
-            None => {
-                if let Some(model) = self
-                    .pending_prompt
-                    .as_ref()
-                    .and_then(|prompt| requested_model(prompt.model.as_deref()))
-                {
-                    set_field(&mut params, "model", json!(model));
-                }
-                ("thread/start", false)
-            }
+            None => ("thread/start", false),
         };
         if let Err(err) = self
             .send_request(method, params, Outgoing::ThreadOpen { resumed })

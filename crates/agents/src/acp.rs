@@ -616,6 +616,62 @@ pub(crate) fn eager_auth_method(env: &BTreeMap<String, String>) -> Option<String
         .map(str::to_string)
 }
 
+/// Whether `command` launches the `codex-acp` adapter (as opposed to the native `codex` CLI).
+fn is_codex_acp_command(command: &str) -> bool {
+    let program = command.trim();
+    let base = match program.rsplit(['/', '\\']).next() {
+        Some(base) => base,
+        None => program,
+    };
+    base.eq_ignore_ascii_case("codex-acp")
+        || base.eq_ignore_ascii_case("codex-acp.exe")
+        || base.eq_ignore_ascii_case("codex-acp.cmd")
+        || base.eq_ignore_ascii_case("codex-acp.bat")
+}
+
+/// Returns a launch environment with `CODEX_CONFIG`'s `"model"` set for `codex-acp` so
+/// `thread/start` and `thread/resume` open directly on the thread's model instead of the
+/// account default (which otherwise triggers Codex's model-mismatch resume warning).
+/// Leaves `env` unchanged for non-`codex-acp` commands, empty/`"default"` models, or
+/// unparseable existing `CODEX_CONFIG` values.
+fn env_with_codex_acp_model(
+    command: &str,
+    env: &BTreeMap<String, String>,
+    model: Option<&str>,
+) -> BTreeMap<String, String> {
+    if !is_codex_acp_command(command) {
+        return env.clone();
+    }
+    let Some(model) = model
+        .map(str::trim)
+        .filter(|model| !model.is_empty() && *model != "default")
+    else {
+        return env.clone();
+    };
+
+    let mut config_map = match env.get("CODEX_CONFIG").map(|raw| raw.trim()) {
+        None | Some("") => serde_json::Map::new(),
+        Some(raw) => match serde_json::from_str::<Value>(raw) {
+            Ok(Value::Object(map)) => map,
+            Ok(_) => {
+                warn!("ignoring non-object CODEX_CONFIG when setting codex-acp launch model");
+                return env.clone();
+            }
+            Err(err) => {
+                warn!(error = %err, "ignoring invalid CODEX_CONFIG when setting codex-acp launch model");
+                return env.clone();
+            }
+        },
+    };
+    config_map.insert("model".to_string(), json!(model));
+    let Ok(serialized) = serde_json::to_string(&Value::Object(config_map)) else {
+        return env.clone();
+    };
+    let mut updated = env.clone();
+    updated.insert("CODEX_CONFIG".to_string(), serialized);
+    updated
+}
+
 /// Creates the folder `CODEX_HOME` names when it is missing. Codex refuses to start with a
 /// missing `CODEX_HOME`, and each ChatGPT account added in KingsCode starts with an empty one.
 pub(crate) async fn ensure_codex_home(env: &BTreeMap<String, String>) {
@@ -911,6 +967,7 @@ pub fn spawn_acp_session_actor(
 ) -> mpsc::Sender<SessionCommand> {
     let (cmd_tx, cmd_rx) = mpsc::channel::<SessionCommand>(64);
     tokio::spawn(async move {
+        let desired_model = config.model.clone();
         let actor = AcpActor {
             config,
             store,
@@ -934,6 +991,7 @@ pub fn spawn_acp_session_actor(
             queued_prompt: None,
             pending_retry: None,
             interrupt_deadline: None,
+            desired_model,
             session_config: SessionConfig::default(),
             session_modes: SessionModes::default(),
             pre_plan_mode: None,
@@ -987,6 +1045,9 @@ struct AcpActor {
     queued_prompt: Option<QueuedPrompt>,
     pending_retry: Option<PendingAcpRetry>,
     interrupt_deadline: Option<Instant>,
+    /// The thread's chosen model, kept across process respawns so a fresh ACP process
+    /// opens or switches back to it even when a turn omits `model`.
+    desired_model: Option<String>,
     /// Config options of the live ACP session, used to apply only changed values.
     session_config: SessionConfig,
     /// Session modes advertised in `session/new|load|resume` and `current_mode_update`.
@@ -1292,8 +1353,14 @@ impl AcpActor {
                 turn.original_attachments.clone(),
             )
         };
-        let pending_settings = turn
-            .requested_model
+        let respawn =
+            pending.needs_respawn || self.process.is_none() || self.acp_session_id.is_none();
+        let retry_model = match turn.requested_model.clone() {
+            Some(requested) => Some(requested),
+            None if respawn => self.desired_model.clone(),
+            None => None,
+        };
+        let pending_settings = retry_model
             .iter()
             .cloned()
             .map(RequestedSetting::Model)
@@ -1310,8 +1377,13 @@ impl AcpActor {
         let requested_config_values = turn.requested_config_values.clone();
         let interaction_mode = turn.interaction_mode;
 
-        if pending.needs_respawn || self.process.is_none() || self.acp_session_id.is_none() {
+        if respawn {
             self.shutdown_process(false).await;
+            let spawn_env = env_with_codex_acp_model(
+                &self.config.command,
+                &self.config.env,
+                retry_model.as_deref(),
+            );
             self.queued_prompt = Some(QueuedPrompt {
                 turn_id,
                 pre_commit_sha,
@@ -1327,7 +1399,7 @@ impl AcpActor {
                 &self.config.command,
                 &self.config.args,
                 &self.config.cwd,
-                &self.config.env,
+                &spawn_env,
                 Some(&self.config.thread_id),
                 &self.store,
             )
@@ -1552,11 +1624,22 @@ impl AcpActor {
             return;
         }
 
+        let launch_model = match self
+            .queued_prompt
+            .as_ref()
+            .and_then(|queued| queued.requested_model.as_deref())
+        {
+            Some(model) => Some(model),
+            None => self.desired_model.as_deref(),
+        };
+        let spawn_env =
+            env_with_codex_acp_model(&self.config.command, &self.config.env, launch_model);
+
         match spawn_acp_process(
             &self.config.command,
             &self.config.args,
             &self.config.cwd,
-            &self.config.env,
+            &spawn_env,
             Some(&self.config.thread_id),
             &self.store,
         )
@@ -3180,13 +3263,16 @@ impl AcpActor {
                 interaction_mode,
                 pre_commit_sha,
             } => {
-                // Turns only name a model when it changes, so the first prompt of a fresh
-                // session carries the thread's model; otherwise the agent stays on its default.
-                // Taken once, so a later explicit switch is never undone.
-                let launch_model = self.config.model.take();
+                // Turns only name a model when it changes, so every prompt that spawns a fresh
+                // process (initial start, resume after eviction, or crash respawn) carries the
+                // thread's latest chosen model; live processes already have it applied.
+                if let Some(ref requested) = model {
+                    self.desired_model = Some(requested.clone());
+                }
                 let model = match model {
                     Some(requested) => Some(requested),
-                    None => launch_model,
+                    None if self.process.is_none() => self.desired_model.clone(),
+                    None => None,
                 };
                 let pending_settings = model
                     .iter()
@@ -3705,5 +3791,79 @@ mod held_tool_update_tests {
         }
         assert_eq!(held.take_due(None).len(), 2);
         assert!(held.next_due_at().is_none());
+    }
+
+    #[test]
+    fn codex_acp_command_detection() {
+        assert!(is_codex_acp_command("codex-acp"));
+        assert!(is_codex_acp_command("/Users/me/bin/codex-acp"));
+        assert!(is_codex_acp_command("C:\\tools\\codex-acp.exe"));
+        assert!(is_codex_acp_command("C:\\tools\\codex-acp.cmd"));
+        assert!(!is_codex_acp_command("codex"));
+        assert!(!is_codex_acp_command("/usr/local/bin/agy"));
+        assert!(!is_codex_acp_command("opencode"));
+    }
+
+    #[test]
+    fn codex_acp_launch_env_sets_and_merges_codex_config_model() {
+        let base: BTreeMap<String, String> = BTreeMap::new();
+
+        // Injects CODEX_CONFIG when absent for codex-acp.
+        let injected = env_with_codex_acp_model("codex-acp", &base, Some("gpt-6.2-astra"));
+        let parsed = injected
+            .get("CODEX_CONFIG")
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+        assert_eq!(parsed, Some(json!({ "model": "gpt-6.2-astra" })));
+
+        // Merges into existing CODEX_CONFIG without dropping other keys, overriding an old model.
+        let mut with_existing = BTreeMap::new();
+        with_existing.insert(
+            "CODEX_CONFIG".to_string(),
+            r#"{"model":"gpt-6.2-sol","model_reasoning_effort":"high"}"#.to_string(),
+        );
+        let merged = env_with_codex_acp_model(
+            "/opt/bin/codex-acp",
+            &with_existing,
+            Some(" gpt-6.2-astra "),
+        );
+        let merged_parsed = merged
+            .get("CODEX_CONFIG")
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+        assert_eq!(
+            merged_parsed,
+            Some(json!({
+                "model": "gpt-6.2-astra",
+                "model_reasoning_effort": "high"
+            }))
+        );
+
+        // Skips non-codex-acp commands and empty / "default" models.
+        assert_eq!(
+            env_with_codex_acp_model("agy", &base, Some("gemini-4-neon")),
+            base
+        );
+        assert_eq!(env_with_codex_acp_model("codex-acp", &base, None), base);
+        assert_eq!(
+            env_with_codex_acp_model("codex-acp", &base, Some("  ")),
+            base
+        );
+        assert_eq!(
+            env_with_codex_acp_model("codex-acp", &base, Some("default")),
+            base
+        );
+
+        // Leaves unparseable or non-object CODEX_CONFIG untouched.
+        let mut invalid = BTreeMap::new();
+        invalid.insert("CODEX_CONFIG".to_string(), "not-json".to_string());
+        assert_eq!(
+            env_with_codex_acp_model("codex-acp", &invalid, Some("gpt-6.2-astra")),
+            invalid
+        );
+        let mut non_object = BTreeMap::new();
+        non_object.insert("CODEX_CONFIG".to_string(), "[1, 2]".to_string());
+        assert_eq!(
+            env_with_codex_acp_model("codex-acp", &non_object, Some("gpt-6.2-astra")),
+            non_object
+        );
     }
 }

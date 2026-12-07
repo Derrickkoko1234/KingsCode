@@ -1512,7 +1512,8 @@ async fn read_serve_config(binary: &Path) -> Result<Value, String> {
         Err(err) => return Err(err),
     };
     match serde_json::from_str::<Value>(&output) {
-        Ok(value) if value.is_object() => Ok(value),
+        // The CLI serializes an unconfigured node as a nil ServeConfig.
+        Ok(value) if value.is_object() || value.is_null() => Ok(value),
         _ => Err("Could not read Tailscale Serve port assignments.".to_string()),
     }
 }
@@ -1520,6 +1521,17 @@ async fn read_serve_config(binary: &Path) -> Result<Value, String> {
 /// Protect other applications' listeners, including the fallback and custom HTTPS ports.
 fn serve_port_used_by_other(parsed: &Value, port: u16, our_listen_addr: SocketAddr) -> bool {
     let suffix = format!(":{port}");
+    if parsed
+        .get("AllowFunnel")
+        .and_then(Value::as_object)
+        .is_some_and(|entries| {
+            entries.iter().any(|(host_port, enabled)| {
+                host_port.ends_with(&suffix) && enabled.as_bool() == Some(true)
+            })
+        })
+    {
+        return true;
+    }
     let mut found_own_handler = false;
     let our_target = format!("http://{our_listen_addr}");
     let our_target_slash = format!("http://{our_listen_addr}/");
@@ -1962,6 +1974,13 @@ mod tests {
         ));
         assert!(serve_port_used_by_other(&ours, 8443, addr));
         assert!(!serve_port_used_by_other(&ours, 10000, addr));
+        assert!(!serve_port_used_by_other(
+            &serde_json::Value::Null,
+            443,
+            addr
+        ));
+        let public = serde_json::json!({"AllowFunnel": {"box.tailnet.ts.net:443":true}});
+        assert!(serve_port_used_by_other(&public, 443, addr));
     }
 
     #[test]

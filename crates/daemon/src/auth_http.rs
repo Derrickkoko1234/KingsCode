@@ -257,7 +257,7 @@ fn parse_token_exchange_body(headers: &HeaderMap, bytes: &[u8]) -> Result<TokenE
     Ok(body)
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct BrowserSessionBody {
     credential: String,
 }
@@ -292,7 +292,7 @@ struct CreatePairingTokenRequest {
 }
 
 /// Result of minting a one-time pairing credential.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct CreatedPairingToken {
     pub id: String,
     pub credential: String,
@@ -301,6 +301,15 @@ pub struct CreatedPairingToken {
     pub expires_at: String,
     pub purpose: Option<&'static str>,
     pub access: Option<String>,
+}
+
+impl std::fmt::Debug for CreatedPairingToken {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CreatedPairingToken")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Errors returned when creating a pairing token.

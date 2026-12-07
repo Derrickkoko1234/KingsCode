@@ -2956,7 +2956,7 @@ pub struct PreviewOpenTunnelParams {
 }
 
 /// Connection details returned when a preview tunnel is opened.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct PreviewOpenTunnelResult {
     /// Token identifying the newly opened tunnel.
@@ -2969,12 +2969,46 @@ pub struct PreviewOpenTunnelResult {
     pub proxy_path: String,
 }
 
+impl std::fmt::Debug for PreviewOpenTunnelResult {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Both paths embed independently usable credentials.
+        formatter
+            .debug_struct("PreviewOpenTunnelResult")
+            .field("port", &self.port)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Parameters for closing an existing preview tunnel.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct PreviewCloseTunnelParams {
     /// Token returned when the tunnel was opened.
     pub token: String,
+}
+
+impl std::fmt::Debug for PreviewCloseTunnelParams {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PreviewCloseTunnelParams")
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn preview_debug_omits_credentials_and_paths() {
+    let opened = PreviewOpenTunnelResult {
+        token: String::from("secret-tunnel"),
+        port: 3000,
+        tunnel_path: String::from("/api/preview-tunnel/secret-tunnel"),
+        proxy_path: String::from("/api/preview-proxy/secret-proxy"),
+    };
+    assert!(!format!("{opened:?}").contains("secret"));
+    let closed = PreviewCloseTunnelParams {
+        token: opened.token,
+    };
+    assert!(!format!("{closed:?}").contains("secret"));
 }
 
 /// Empty response returned when a preview tunnel is closed.

@@ -52,6 +52,7 @@ fn peer_addr(last_octet: u8) -> SocketAddr {
     SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, last_octet)), 40_000)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn send_json_request(
     app: &axum::Router,
     host: &str,

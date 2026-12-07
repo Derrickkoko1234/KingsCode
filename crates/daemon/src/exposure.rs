@@ -185,6 +185,33 @@ impl ExposurePolicy {
         false
     }
 
+    /// Restricts peer identity proofs to authorities this daemon actually advertises.
+    /// Ordinary SSH clients may send a forwarded port in Host, but it cannot identify this peer.
+    pub(crate) fn can_sign_peer_host(&self, host: &str) -> bool {
+        build_advertised_endpoints(self, "server")
+            .iter()
+            .any(|endpoint| {
+                if endpoint.status != "available" {
+                    return false;
+                }
+                let Ok(url) = reqwest::Url::parse(&endpoint.http_base_url) else {
+                    return false;
+                };
+                let Some(name) = url.host_str() else {
+                    return false;
+                };
+                match url.port() {
+                    Some(port) => host.eq_ignore_ascii_case(&format!("{name}:{port}")),
+                    None => {
+                        host.eq_ignore_ascii_case(name)
+                            || url.port_or_known_default().is_some_and(|port| {
+                                host.eq_ignore_ascii_case(&format!("{name}:{port}"))
+                            })
+                    }
+                }
+            })
+    }
+
     /// Checks whether an HTTP `Origin` header value is permitted under this policy.
     ///
     /// Never permits `null` or wildcard (`*`) origins.
@@ -1734,6 +1761,22 @@ mod tests {
             listen_addr: ([127, 0, 0, 1], 51234).into(),
             lan_port: DEFAULT_LAN_PORT,
         }
+    }
+
+    #[test]
+    fn signs_only_available_peer_authorities_with_matching_ports() {
+        let mut policy = base_policy();
+        assert!(policy.can_sign_peer_host("127.0.0.1:51234"));
+        assert!(!policy.can_sign_peer_host("127.0.0.1:3773"));
+        assert!(!policy.can_sign_peer_host("[::1]:51234"));
+        policy.mode = ExposureMode::RemoteReachable;
+        policy.public_hosts = vec!["remote.example".to_string()];
+        assert!(policy.can_sign_peer_host("REMOTE.EXAMPLE:443"));
+        assert!(!policy.can_sign_peer_host("remote.example:8443"));
+        policy.tailscale_dns_name = Some("test.example.ts.net".to_string());
+        assert!(!policy.can_sign_peer_host("test.example.ts.net"));
+        policy.tailscale_serve_enabled = true;
+        assert!(policy.can_sign_peer_host("test.example.ts.net"));
     }
 
     #[test]

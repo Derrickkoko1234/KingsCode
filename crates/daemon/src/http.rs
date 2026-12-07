@@ -352,6 +352,12 @@ pub(crate) async fn environment_descriptor_handler(
         ) else {
             return (StatusCode::BAD_REQUEST, "Invalid peer challenge").into_response();
         };
+        if !host
+            .to_str()
+            .is_ok_and(|value| state.exposure.policy().can_sign_peer_host(value))
+        {
+            return (StatusCode::FORBIDDEN, "Unadvertised peer authority").into_response();
+        }
         Some(
             state
                 .peer_identity

@@ -632,6 +632,59 @@ async fn turn_applies_changed_model_and_config_values_before_prompt() {
     manager.shutdown_all().await;
 }
 
+/// Sends a `report_config` turn that names no model and returns the settings the agent saw.
+async fn run_report_turn_without_model(
+    manager: &AgentManager,
+    rx: &mut tokio::sync::broadcast::Receiver<ThreadBroadcastItem>,
+    thread_id: &str,
+) -> String {
+    ok_or_panic(
+        manager
+            .send_turn(
+                thread_id,
+                "report_config".to_string(),
+                Vec::new(),
+                None,
+                Vec::new(),
+                None,
+                None,
+                None,
+            )
+            .await,
+        "send report turn without a model",
+    );
+    let message =
+        wait_for_event(rx, |ev| matches!(ev, DurableEvent::MessageCompleted { .. })).await;
+    wait_for_event(rx, |ev| matches!(ev, DurableEvent::TurnCompleted { .. })).await;
+    match message {
+        DurableEvent::MessageCompleted { text, .. } => text,
+        other => panic!("expected MessageCompleted, got {other:?}"),
+    }
+}
+
+// A thread created with a model (as delegated subagents are) sends turns without one; the new
+// session must still switch the agent to the stored model instead of its own default.
+#[tokio::test]
+async fn new_session_applies_the_threads_stored_model() {
+    let (_data_dir, proj_dir, store, manager) = setup_manager().await;
+    let thread_id = create_thread_in(&store, &proj_dir).await;
+    ok_or_panic(
+        store.update_thread_model(&thread_id, Some("opus")).await,
+        "update_thread_model",
+    );
+    let mut sub = ok_or_panic(store.subscribe_thread(&thread_id, 0).await, "subscribe");
+    let rx = &mut sub.live_rx;
+
+    let first = run_report_turn_without_model(&manager, rx, &thread_id).await;
+    assert_eq!(first, "applied: model=opus");
+
+    // Applied once per session: the next turn has nothing to change.
+    let second = run_report_turn_without_model(&manager, rx, &thread_id).await;
+    assert_eq!(second, "applied: ");
+
+    manager.shutdown_all().await;
+}
+
 #[tokio::test]
 async fn legacy_agent_changes_model_with_set_model() {
     let (_data_dir, proj_dir, store, manager) = setup_manager().await;

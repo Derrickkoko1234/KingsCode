@@ -331,22 +331,61 @@ pub fn evaluate_rules(rules: &[ApprovalRule], subject: &PermissionSubject) -> Ru
 /// `rm -rf .git` or `cat .git/config`. Such commands always go to the user, whatever the
 /// runtime mode, because they can rewrite or destroy repository history directly.
 fn command_names_git(command: &Value) -> bool {
-    let names_git_segment = |text: &str| {
-        text.split(|c: char| {
-            c.is_whitespace() || matches!(c, '/' | '\\' | '"' | '\'' | '=' | ';' | '&' | '|')
-        })
-        .any(|segment| segment.eq_ignore_ascii_case(".git"))
-    };
     if let Some(text) = command.as_str() {
-        return names_git_segment(text);
+        return shell_text_names_git(text);
     }
     match command.as_array() {
-        Some(items) => items
-            .iter()
-            .filter_map(Value::as_str)
-            .any(names_git_segment),
+        // Joined so a flag and its value in separate argv items are read as a pair.
+        Some(items) => {
+            let argv: Vec<&str> = items.iter().filter_map(Value::as_str).collect();
+            shell_text_names_git(&argv.join(" "))
+        }
         None => false,
     }
+}
+
+/// Returns `true` when any word of a shell command names `.git`, except a word that only tells a
+/// search tool to skip it (`grep --exclude-dir=.git`, `rg -g '!.git'`): those never touch the
+/// git directory, so they shouldn't make a Full access thread stop for approval.
+fn shell_text_names_git(text: &str) -> bool {
+    let mut words = text.split_whitespace().peekable();
+    while let Some(raw_word) = words.next() {
+        let word = raw_word.trim_matches(['"', '\'']);
+        if let Some((flag, value)) = word.split_once('=')
+            && is_git_exclude_flag(flag, value)
+        {
+            continue;
+        }
+        if words
+            .peek()
+            .is_some_and(|value| is_git_exclude_flag(word, value))
+        {
+            words.next();
+            continue;
+        }
+        let names_git = word
+            .split(['/', '\\', '"', '\'', '=', ';', '&', '|'])
+            .any(|segment| segment.eq_ignore_ascii_case(".git"));
+        if names_git {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `flag value` excludes exactly the `.git` directory from a grep or ripgrep search.
+fn is_git_exclude_flag(flag: &str, value: &str) -> bool {
+    let value = value.trim_matches(['"', '\'']);
+    let excluded = match flag {
+        "--exclude-dir" | "--exclude" => value,
+        // ripgrep globs include by default; only a `!` prefix excludes.
+        "-g" | "--glob" | "--iglob" => match value.strip_prefix('!') {
+            Some(pattern) => pattern,
+            None => return false,
+        },
+        _ => return false,
+    };
+    matches!(excluded, ".git" | ".git/")
 }
 
 fn command_subject(command: &Value) -> RuleSubject {
@@ -1231,6 +1270,11 @@ mod tests {
             "rm -rf .git",
             "cat .git/config",
             "cp x ./.git/hooks/pre-commit",
+            // An exclude flag doesn't hide another word that names `.git`.
+            "grep -r x --exclude-dir=.git . ; rm -rf .git",
+            "grep -r x --exclude-dir=.git/hooks .",
+            "rg -g .git x",
+            "echo hi > .git/config --exclude-dir=.git",
         ] {
             let subject =
                 permission_subject_from_claude_tool("Bash", &json!({ "command": command }), root);
@@ -1240,6 +1284,9 @@ mod tests {
             "git commit -m wip",
             "git clone https://example.com/repo.git",
             "cat .gitignore",
+            "grep -rliE \"phase ?5\" --exclude-dir=node_modules --exclude-dir=.git . | head",
+            "grep -r x --exclude-dir .git --exclude='.git/' .",
+            "rg x -g '!.git' --glob=!.git/",
         ] {
             let subject =
                 permission_subject_from_claude_tool("Bash", &json!({ "command": command }), root);
@@ -1250,5 +1297,10 @@ mod tests {
             root,
         );
         assert!(acp.touches_git);
+        let acp_excluding = permission_subject(
+            &json!({ "toolCall": { "kind": "execute", "rawInput": { "command": ["grep", "-r", "x", "--exclude-dir", ".git", "."] } } }),
+            root,
+        );
+        assert!(!acp_excluding.touches_git);
     }
 }

@@ -695,9 +695,20 @@ async fn real_daemons_link_launch_read_send_stream_and_revoke() {
         assert_eq!(error.code, "peer_thread:thread_not_found");
     }
 
+    a.tool(
+        &client,
+        &source_token,
+        "peer_thread_launch",
+        json!({
+            "environmentId": b_id, "projectId": allowed_project, "prompt": "Do not launch",
+            "agentId": "opencode", "model": "unavailable-peer-model",
+        }),
+    )
+    .await
+    .failure();
     let launched = a.tool(&client, &source_token, "peer_thread_launch", json!({
         "environmentId": b_id, "projectId": allowed_project, "prompt": "report_prompt_text peer first turn",
-        "title": "Remote test thread", "agentId": "opencode",
+        "title": "Remote test thread", "agentId": "opencode", "model": "Opus",
     })).await.success();
     let thread_id = string(&launched, "/threadId");
     assert_eq!(
@@ -712,6 +723,7 @@ async fn real_daemons_link_launch_read_send_stream_and_revoke() {
         "persisted B thread",
     );
     assert_eq!(thread.project_id, allowed_project);
+    assert_eq!(thread.model.as_deref(), Some("opus"));
     assert_eq!(thread.workspace_mode, WorkspaceMode::Worktree);
     assert_eq!(thread.runtime_mode, RuntimeMode::ApprovalRequired);
     let origin = some(

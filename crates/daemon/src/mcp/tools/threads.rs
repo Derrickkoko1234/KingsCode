@@ -11,7 +11,7 @@ use kingscode_protocol::{Thread, ThreadStatus};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
-use super::{ToolContext, ToolResult, ToolSpec, optional_text, required_text};
+use super::{ToolContext, ToolResult, ToolSpec, model_choice, optional_text, required_text};
 use crate::DaemonState;
 use crate::ws::{self, ConnectionSubscriptions};
 
@@ -73,7 +73,8 @@ pub(super) fn specs() -> Vec<ToolSpec> {
                     "prompt": { "type": "string", "maxLength": MAX_PROMPT_CHARS, "description": "The first message of the new thread." },
                     "title": { "type": "string", "maxLength": MAX_TITLE_CHARS },
                     "agentId": { "type": "string", "maxLength": MAX_ID_CHARS, "description": "Which agent runs it (for example \"claude-code\", \"codex\", \"opencode\"). Defaults to the app's default agent." },
-                    "model": { "type": "string", "maxLength": MAX_MODEL_CHARS },
+                    "model": { "type": "string", "maxLength": MAX_MODEL_CHARS, "description": "A `models[].id` the agent offers, from `orchestrator_capabilities`." },
+                    "options": model_choice::options_schema(),
                     "worktree": { "type": "boolean", "description": "Run it in its own git worktree. Default false." },
                     "baseRef": { "type": "string", "maxLength": MAX_REF_CHARS, "description": "Git ref a worktree starts from (with worktree: true)." },
                 },
@@ -346,29 +347,45 @@ pub(super) async fn thread_launch(ctx: &ToolContext, args: &Value) -> ToolResult
         Ok(flag) => flag,
         Err(message) => return ToolResult::Err(message),
     };
+    let options = match model_choice::parse_options_arg(args.get("options")) {
+        Ok(options) => options,
+        Err(message) => return ToolResult::Err(message),
+    };
     let state = &ctx.state;
     let parent = match state.store.get_thread(&ctx.session.thread_id).await {
         Ok(parent) => parent,
         Err(_) => return ToolResult::Err("This thread no longer exists".to_string()),
     };
+    let settings = match state.store.get_settings().await {
+        Ok(settings) => settings,
+        Err(err) => return ToolResult::Err(format!("Could not read settings: {err}")),
+    };
     if let Some(agent_id) = &agent_id {
-        let known = match state.store.get_settings().await {
-            Ok(settings) => settings
-                .acp_agents
-                .iter()
-                .any(|agent| agent.enabled && agent.id == *agent_id),
-            Err(err) => return ToolResult::Err(format!("Could not read settings: {err}")),
-        };
+        let known = settings
+            .acp_agents
+            .iter()
+            .any(|agent| agent.enabled && agent.id == *agent_id);
         if !known {
             return ToolResult::Err(format!("`{agent_id}` is not an enabled agent"));
         }
     }
+    // Without `agentId`, `thread.create` uses the app's default agent.
+    let target_agent = match agent_id.as_deref() {
+        Some(agent_id) => agent_id,
+        None => settings.default_agent_id.as_str(),
+    };
+    let selection =
+        match model_choice::check(state, &settings, target_agent, model.as_deref(), &options).await
+        {
+            Ok(selection) => selection,
+            Err(message) => return ToolResult::Err(message),
+        };
     let base_ref = if worktree { base_ref } else { None };
     let create = json!({
         "projectId": parent.project_id,
         "title": title,
         "providerAgentId": agent_id,
-        "model": model,
+        "model": selection.model,
         "workspaceMode": if worktree { "worktree" } else { "local" },
         // Never more permission than the launcher has.
         "runtimeMode": parent.runtime_mode,
@@ -388,11 +405,27 @@ pub(super) async fn thread_launch(ctx: &ToolContext, args: &Value) -> ToolResult
     let sent = rpc(
         state,
         "turn.send",
-        json!({ "threadId": new_thread_id, "text": prompt }),
+        json!({
+            "threadId": new_thread_id,
+            "text": prompt,
+            "configValues": selection.config_values,
+        }),
     )
     .await;
+    let mut started = serde_json::Map::new();
+    started.insert("threadId".to_string(), json!(new_thread_id));
+    started.insert("started".to_string(), json!(true));
+    if let Some(model) = &selection.model {
+        started.insert("model".to_string(), json!(model));
+    }
+    if !selection.config_values.is_empty() {
+        started.insert(
+            "options".to_string(),
+            model_choice::options_json(&selection.config_values),
+        );
+    }
     match sent {
-        Ok(_) => ToolResult::Ok(json!({ "threadId": new_thread_id, "started": true })),
+        Ok(_) => ToolResult::Ok(Value::Object(started)),
         Err(message) => ToolResult::Err(format!(
             "Created thread {new_thread_id} but could not start it ({message})"
         )),

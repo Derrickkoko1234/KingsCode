@@ -15,7 +15,7 @@ use super::threads::{
     MAX_PROMPT_CHARS, MAX_REF_CHARS, MAX_TITLE_CHARS, before_seq_arg, bool_arg, limit_arg,
     list_project_threads, read_thread_messages, thread_id_arg,
 };
-use super::{ToolContext, ToolResult, ToolSpec, optional_text, required_text};
+use super::{ToolContext, ToolResult, ToolSpec, model_choice, optional_text, required_text};
 use crate::DaemonState;
 use crate::auth_scope::AuthScope;
 use crate::peer_access::{
@@ -422,13 +422,18 @@ async fn launch_thread(
     {
         return ToolResult::Err("The requested agent is not enabled.".to_string());
     }
+    let selection =
+        match model_choice::check(state, &settings, agent_id, args.model.as_deref(), &[]).await {
+            Ok(selection) => selection,
+            Err(error) => return ToolResult::Err(error),
+        };
     let create = ThreadCreateParams {
         id: None,
         project_id: args.project_id,
         title: args.title,
         provider: None,
         provider_agent_id: Some(agent_id.to_string()),
-        model: args.model,
+        model: selection.model,
         workspace_mode: Some(args.workspace),
         runtime_mode: Some(mode),
         interaction_mode: None,

@@ -43,8 +43,9 @@ it.each([
 // The chat's syntax in the shapes agents and review bots write it, and raw HTML, with the HTML
 // remark and the chat's plugins rendered for it before Words replaced them.
 // Links keep an href only for http(s) and scheme-less targets: KingsCode's sanitizer drops mailto:,
-// editor (cursor:// vscode://) and file: hrefs (see client/markdownSecurity.test.ts), so those links
-// render as bare anchors below.
+// editor (cursor:// vscode://) and file: hrefs (see client/markdownSecurity.test.ts). Local
+// file:/// and Windows drive-path links keep their decoded path on data-local-href so ChatMarkdown
+// still renders clickable file preview chips without exposing href="file://...".
 const CASES: ReadonlyArray<readonly [markdown: string, html: string]> = [
   [
     '<ol start="3">\n<li><a href="https://example.com/a">Alpha</a>\n<li><a href="https://example.com/b">Beta</a>\n</ol>',
@@ -144,7 +145,11 @@ const CASES: ReadonlyArray<readonly [markdown: string, html: string]> = [
   ],
   [
     "[file](C:\\work\\a.ts) and C:\\Users\\me\\.t3\\shot.png and \\*kept\\*",
-    '<p dir="ltr"><a>file</a> and C:\\Users\\me\\.t3\\shot.png and *kept*</p>',
+    '<p dir="ltr"><a data-local-href="C:/work/a.ts">file</a> and C:\\Users\\me\\.t3\\shot.png and *kept*</p>',
+  ],
+  [
+    "[local](file:///Users/me/repo/a.md#L10-L20) [localhost](file://localhost/tmp/b.ts) [remote](file://attacker.test/share/c.ts)",
+    '<p dir="ltr"><a data-local-href="/Users/me/repo/a.md#L10-L20">local</a> <a data-local-href="/tmp/b.ts">localhost</a> <a>remote</a></p>',
   ],
   [
     '```ts title="a.ts"\nconst a = 1;\n```',

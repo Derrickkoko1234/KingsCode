@@ -3,11 +3,13 @@ import type { Root } from "hast";
 import { defaultSchema, sanitize, type Schema } from "hast-util-sanitize";
 
 import { CODEX_ARTIFACT_TEMPLATE_HAST_PROPERTIES } from "./codexArtifactTemplates.ts";
+import { parseFileUrlHref } from "./fileLinks.ts";
 import {
   isWindowsDrivePathHref,
   normalizeMarkdownLinkDestination,
   parseMarkdownSandboxFileLink,
 } from "./markdownLinks.ts";
+import { isNetworkPath } from "./path.ts";
 
 type MarkdownImageHastNode = {
   type?: string;
@@ -132,13 +134,39 @@ function normalizeLocalFileHref(href: string): string {
   }
 }
 
+/**
+ * Extracts a local filesystem target (path plus optional line hash) from a `file:` link so it
+ * survives HAST sanitization via `dataLocalHref` while `href` itself stays strictly `http(s)`.
+ * Rejects network/UNC hosts such as `file://attacker.test/...`.
+ */
+function localFileLinkTarget(href: string): string | null {
+  const destination = normalizeMarkdownLinkDestination(href);
+  if (!/^file:/i.test(destination)) return null;
+  const target = parseFileUrlHref(destination);
+  if (!target || isNetworkPath(target.path)) return null;
+  return `${target.path}${target.hash}`;
+}
+
 export function rehypeNormalizeLocalFileLinks() {
   return (tree: MarkdownImageHastNode) => {
     const visit = (node: MarkdownImageHastNode) => {
-      const href = node.properties?.href;
-      if (node.type === "element" && node.tagName === "a" && typeof href === "string") {
-        const normalized = normalizeLocalFileHref(normalizeHttpScheme(href));
-        if (normalized !== href) node.properties = { ...node.properties, href: normalized };
+      if (node.type === "element" && node.tagName === "a") {
+        const href = node.properties?.href;
+        const localHref = typeof href === "string" ? localFileLinkTarget(href) : null;
+        const normalized =
+          typeof href === "string" ? normalizeLocalFileHref(normalizeHttpScheme(href)) : href;
+        if (
+          localHref !== null ||
+          normalized !== href ||
+          node.properties?.dataLocalHref !== undefined
+        ) {
+          const { dataLocalHref: _authoredLocalHref, ...rest } = node.properties ?? {};
+          node.properties = {
+            ...rest,
+            ...(typeof normalized === "string" ? { href: normalized } : {}),
+            ...(localHref !== null ? { dataLocalHref: localHref } : {}),
+          };
+        }
       }
       node.children?.forEach(visit);
     };
@@ -162,7 +190,7 @@ export const CHAT_MARKDOWN_SANITIZE_SCHEMA = {
     // Spaces typed at the start of a user's line (keepLeadingWhitespace).
     span: [...(defaultSchema.attributes?.span ?? []), "dataLeadingWhitespace"],
     div: [...(defaultSchema.attributes?.div ?? []), ...CODEX_ARTIFACT_TEMPLATE_HAST_PROPERTIES],
-    a: [...(defaultSchema.attributes?.a ?? []), "dataPullRequestAutolink"],
+    a: [...(defaultSchema.attributes?.a ?? []), "dataLocalHref", "dataPullRequestAutolink"],
     img: [
       ...(defaultSchema.attributes?.img ?? []),
       "dataDarkSrc",
@@ -184,6 +212,21 @@ export const CHAT_MARKDOWN_SANITIZE_SCHEMA = {
 /** Sanitizes one tree with the chat's schema, as the last rehype plugin does. */
 export const sanitizeChatHast = (tree: Root): Root =>
   sanitize(tree, CHAT_MARKDOWN_SANITIZE_SCHEMA) as Root;
+
+export type ChatMarkdownLinkProperties = {
+  readonly href?: unknown;
+  readonly dataLocalHref?: unknown;
+};
+
+/** Returns a link's effective href, falling back to a sanitized local file target. */
+export function chatMarkdownLinkHref(properties?: ChatMarkdownLinkProperties): string | undefined {
+  if (typeof properties?.href === "string" && properties.href.length > 0) {
+    return properties.href;
+  }
+  return typeof properties?.dataLocalHref === "string" && properties.dataLocalHref.length > 0
+    ? properties.dataLocalHref
+    : undefined;
+}
 
 export type ChatMarkdownImageProperties = {
   readonly src?: unknown;

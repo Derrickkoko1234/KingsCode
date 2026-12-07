@@ -13,6 +13,7 @@ mod bots;
 mod delegation;
 mod html_render;
 mod html_render_bootstrap;
+mod model_choice;
 pub(super) mod peers;
 mod secrets;
 mod threads;

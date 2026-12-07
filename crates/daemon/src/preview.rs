@@ -584,7 +584,7 @@ async fn handle_proxy(state: &DaemonState, mut request: Request) -> Response {
     tokio::select! {
         biased;
         () = lease.ended() => StatusCode::UNAUTHORIZED.into_response(),
-        result = timeout_at(deadline, send_proxy(state, request, upstream_uri, &token, &lease, browser_upgrade, deadline)) => {
+        result = timeout_at(deadline, send_proxy(state, request, upstream_uri, &token, &lease, browser_upgrade)) => {
             match result {
                 Ok(response) => response,
                 Err(_) => StatusCode::GATEWAY_TIMEOUT.into_response(),
@@ -600,7 +600,6 @@ async fn send_proxy(
     token: &str,
     lease: &PreviewLease,
     browser_upgrade: Option<OnUpgrade>,
-    deadline: Instant,
 ) -> Response {
     let (mut parts, body) = request.into_parts();
     let body = match to_bytes(body, MAX_REQUEST_BYTES).await {
@@ -638,7 +637,7 @@ async fn send_proxy(
         tokio::select! {
             biased;
             () = connection_lease.ended() => {}
-            _ = timeout_at(deadline, connection.with_upgrades()) => {}
+            _ = connection.with_upgrades() => {}
         }
     });
     let Ok(mut upstream) = sender
@@ -673,9 +672,15 @@ async fn send_proxy(
     }
     // Forward data frames only. Upstream trailers must not bypass header sanitization.
     let lease = lease.clone();
-    let stream = Body::new(body).into_data_stream().take_until(async move {
-        lease.ended().await;
-    });
+    let target = Arc::clone(&lease.target);
+    let stream = Body::new(body)
+        .into_data_stream()
+        .inspect(move |chunk| {
+            if chunk.is_ok() {
+                target.touch();
+            }
+        })
+        .take_until(async move { lease.ended().await });
     Response::from_parts(parts, Body::from_stream(stream))
 }
 

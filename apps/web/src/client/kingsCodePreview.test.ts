@@ -4,9 +4,48 @@ import * as Fiber from "effect/Fiber";
 import * as Stream from "effect/Stream";
 import { describe, expect, it, vi } from "vite-plus/test";
 
-import { createKingsCodePreviewRegistry } from "./kingsCodePreview";
+import {
+  createKingsCodePreviewRegistry,
+  existingForwardedPreviewUrl,
+  originalPreviewUrl,
+} from "./kingsCodePreview";
 
 describe("createKingsCodePreviewRegistry", () => {
+  it("keeps the original address after the webview reports navigation within the forward", async () => {
+    const registry = createKingsCodePreviewRegistry({
+      openForward: () => Effect.succeed({ baseUrl: "http://127.0.0.1:41002/", close: Effect.void }),
+    });
+    const threadId = ThreadId.make("remote-thread");
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const snapshot = yield* registry.open({ threadId, url: "http://localhost:3000/start" });
+        expect(
+          existingForwardedPreviewUrl(snapshot, "http://localhost:3000/next?key=value#hash"),
+        ).toBe("http://127.0.0.1:41002/next?key=value#hash");
+        expect(existingForwardedPreviewUrl(snapshot, "http://localhost:4000/")).toBeUndefined();
+        yield* registry.reportStatus({
+          threadId,
+          tabId: snapshot.tabId,
+          navStatus: {
+            _tag: "Success",
+            url: "http://127.0.0.1:41002/next?key=value#hash",
+            title: "Next",
+          },
+          canGoBack: true,
+          canGoForward: false,
+        });
+        const {
+          sessions: [updated],
+        } = yield* registry.list({ threadId });
+        expect(
+          updated &&
+            updated.navStatus._tag !== "Idle" &&
+            originalPreviewUrl(updated, updated.navStatus.url),
+        ).toBe("http://localhost:3000/next?key=value#hash");
+      }).pipe(Effect.ensuring(registry.dispose)),
+    );
+  });
+
   it("isolates tabs per thread, tracks monotonic revisions, and emits lifecycle events", async () => {
     let seq = 0;
     const registry = createKingsCodePreviewRegistry({

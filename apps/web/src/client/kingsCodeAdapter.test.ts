@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vite-plus/test";
+import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import {
   DEFAULT_SERVER_SETTINGS,
   EditorId,
@@ -14,6 +14,7 @@ import {
   ProviderAuthState,
   ProviderDriverKind,
   ProviderInstallState,
+  PreviewInvalidUrlError,
   ProviderInstanceId,
   ProjectId,
   ServerProvider,
@@ -36,11 +37,14 @@ import { tokenizeCliArgs } from "@t3tools/shared/cliArgs";
 import { derivePendingBackgroundWork } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
 import {
+  BearerConnectionTarget,
   ConnectionTransientError,
   PrimaryConnectionTarget,
+  SshConnectionProfile,
+  SshConnectionTarget,
   type PreparedConnection,
 } from "@t3tools/client-runtime/connection";
-import { RpcSessionFactory } from "@t3tools/client-runtime/rpc";
+import { RpcSessionFactory, type WsRpcProtocolClient } from "@t3tools/client-runtime/rpc";
 import { presentThreadShell } from "@t3tools/client-runtime/state/models";
 import {
   deriveLatestThreadRun,
@@ -73,8 +77,11 @@ import type {
 } from "@kingscode/protocol";
 
 import { resolveSidebarRowStatus } from "../components/Sidebar.logic";
+import { environmentCatalog } from "../connection/catalog";
 import { parsePrimaryBearerTokenOption } from "../connection/platform";
+import { appAtomRegistry } from "../rpc/atomRegistry";
 import { providerErrorPresentation } from "../session-logic";
+import { setKingsCodeBrowserDaemonMode } from "./daemonBootstrap";
 import type {
   DaemonConnectionState,
   GlobalThreadsCallbacks,
@@ -283,6 +290,273 @@ function preparedKingsCodeConnection(): PreparedConnection {
     }),
   };
 }
+
+describe("KingsCode adapter preview forwarding", () => {
+  const threadId = ThreadId.make("preview-thread");
+  const otherThreadId = ThreadId.make("other-preview-thread");
+  const remoteUrl = "http://localhost:3000/app?mode=dev#top";
+  const remote = preparedKingsCodeConnection();
+  const remoteConnection: PreparedConnection = {
+    ...remote,
+    httpBaseUrl: "https://daemon.test/",
+    socketUrl: "wss://daemon.test/ws",
+    httpAuthorization: { _tag: "Bearer", token: "test-bearer" },
+    target: BearerConnectionTarget.make({
+      environmentId: TEST_ENVIRONMENT_ID,
+      label: "Remote daemon",
+      connectionId: "remote",
+    }),
+  };
+  const tunnel = {
+    token: "test-tunnel",
+    port: 3000,
+    tunnelPath: "/api/preview-tunnel/test-tunnel",
+    proxyPath: "/api/preview-proxy/test-tunnel/",
+  };
+
+  afterEach(() => {
+    setKingsCodeBrowserDaemonMode(null);
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  function runPreview<A, E>(
+    connection: PreparedConnection,
+    useClient: (client: WsRpcProtocolClient) => Effect.Effect<A, E>,
+    onPreviewRpc: (method: string, params: unknown) => unknown,
+  ) {
+    const mockClient = {
+      ensureConnected: async () => undefined,
+      request: async (method: string, params: unknown) => {
+        if (method === "system.info") return sampleSystemInfo();
+        if (method === "system.env_health") return sampleEnvHealth();
+        if (method === "system.settings_get") return { settings: sampleAppSettings() };
+        if (method === "system.ui_settings_get") return { settings: null };
+        if (method === "system.keybindings_get") return { rules: [] };
+        if (method.startsWith("preview.")) return onPreviewRpc(method, params);
+        throw new Error(`Unexpected mock RPC method: ${method}`);
+      },
+    } as unknown as KingsCodeDaemonClient;
+    return Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const factory = yield* RpcSessionFactory;
+          const session = yield* factory.connect(connection);
+          return yield* useClient(session.client);
+        }),
+      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+    );
+  }
+
+  it("keeps localhost unchanged on a local connection", async () => {
+    const rpc = vi.fn();
+    const preview = await runPreview(
+      preparedKingsCodeConnection(),
+      (client) => client[WS_METHODS.previewOpen]({ threadId, url: remoteUrl }),
+      rpc,
+    );
+    expect(preview.navStatus).toMatchObject({ _tag: "Loading", url: remoteUrl });
+    expect(rpc).not.toHaveBeenCalled();
+  });
+
+  it("uses the existing SSH target and closes its forward with the tab", async () => {
+    const sshTarget = { alias: "devbox", hostname: "devbox.test", username: "dev", port: 22 };
+    const target = SshConnectionTarget.make({
+      environmentId: TEST_ENVIRONMENT_ID,
+      label: "SSH daemon",
+      connectionId: "ssh-devbox",
+    });
+    const getAtom = appAtomRegistry.get.bind(appAtomRegistry);
+    vi.spyOn(appAtomRegistry, "get").mockImplementation((atom) =>
+      atom === environmentCatalog.catalogValueAtom
+        ? {
+            isReady: true,
+            entries: new Map([
+              [
+                TEST_ENVIRONMENT_ID,
+                {
+                  target,
+                  profile: Option.some(
+                    SshConnectionProfile.make({
+                      environmentId: target.environmentId,
+                      label: target.label,
+                      connectionId: target.connectionId,
+                      target: sshTarget,
+                    }),
+                  ),
+                  enabled: true,
+                },
+              ],
+            ]),
+          }
+        : getAtom(atom),
+    );
+    const openSshPreviewForward = vi.fn(async () => ({ localPort: 41001 }));
+    const closeSshPreviewForward = vi.fn(async () => undefined);
+    vi.stubGlobal(
+      "window",
+      Object.assign(new EventTarget(), {
+        __TAURI_INTERNALS__: {},
+        desktopBridge: { openSshPreviewForward, closeSshPreviewForward },
+      }),
+    );
+    const rpc = vi.fn();
+    await runPreview(
+      { ...remote, target },
+      (client) =>
+        Effect.gen(function* () {
+          const preview = yield* client[WS_METHODS.previewOpen]({ threadId, url: remoteUrl });
+          expect(preview.navStatus).toMatchObject({
+            url: "http://127.0.0.1:41001/app?mode=dev#top",
+          });
+          expect(openSshPreviewForward).toHaveBeenCalledExactlyOnceWith(sshTarget, 3000);
+          expect(closeSshPreviewForward).not.toHaveBeenCalled();
+          yield* client[WS_METHODS.previewClose]({ threadId, tabId: preview.tabId });
+          expect(closeSshPreviewForward).toHaveBeenCalledExactlyOnceWith(sshTarget, 41001);
+        }),
+      rpc,
+    );
+    expect(rpc).not.toHaveBeenCalled();
+  });
+
+  it("shares a direct daemon forward across concurrent opens and cleans up both sides on disposal", async () => {
+    const openPreviewTunnelProxy = vi.fn(async () => ({ localPort: 41002 }));
+    const closePreviewTunnelProxy = vi.fn(async () => undefined);
+    vi.stubGlobal(
+      "window",
+      Object.assign(new EventTarget(), {
+        __TAURI_INTERNALS__: {},
+        desktopBridge: { openPreviewTunnelProxy, closePreviewTunnelProxy },
+      }),
+    );
+    const rpc = vi.fn(async (method: string) => (method === "preview.open_tunnel" ? tunnel : {}));
+    await runPreview(
+      remoteConnection,
+      (client) =>
+        Effect.gen(function* () {
+          const [first, second] = yield* Effect.all(
+            [
+              client[WS_METHODS.previewOpen]({ threadId, url: remoteUrl }),
+              client[WS_METHODS.previewOpen]({
+                threadId: otherThreadId,
+                url: "http://127.0.0.1:3000/second",
+              }),
+            ],
+            { concurrency: "unbounded" },
+          );
+          expect(first.navStatus).toMatchObject({ url: "http://127.0.0.1:41002/app?mode=dev#top" });
+          expect(second.navStatus).toMatchObject({ url: "http://127.0.0.1:41002/second" });
+          expect(openPreviewTunnelProxy).toHaveBeenCalledExactlyOnceWith({
+            httpBaseUrl: remoteConnection.httpBaseUrl,
+            bearerToken: "test-bearer",
+            tunnelPath: tunnel.tunnelPath,
+          });
+          yield* client[WS_METHODS.previewClose]({ threadId });
+          expect(closePreviewTunnelProxy).not.toHaveBeenCalled();
+          expect(rpc.mock.calls).toEqual([["preview.open_tunnel", { port: 3000 }]]);
+        }),
+      rpc,
+    );
+    expect(closePreviewTunnelProxy).toHaveBeenCalledExactlyOnceWith(41002);
+    expect(rpc.mock.calls).toEqual([
+      ["preview.open_tunnel", { port: 3000 }],
+      ["preview.close_tunnel", { token: tunnel.token }],
+    ]);
+  });
+
+  it("opens IPv6 loopback on the browser daemon proxy and closes it with the thread", async () => {
+    setKingsCodeBrowserDaemonMode({
+      httpUrl: remoteConnection.httpBaseUrl,
+      wsUrl: remoteConnection.socketUrl,
+      environmentId: TEST_ENVIRONMENT_ID,
+      label: "Browser daemon",
+    });
+    const connection = {
+      ...remoteConnection,
+      httpAuthorization: null,
+      target: PrimaryConnectionTarget.make({
+        environmentId: TEST_ENVIRONMENT_ID,
+        label: "Browser daemon",
+        httpBaseUrl: remoteConnection.httpBaseUrl,
+        wsBaseUrl: remoteConnection.socketUrl,
+      }),
+    };
+    const rpc = vi.fn(async (method: string) => (method === "preview.open_tunnel" ? tunnel : {}));
+    await runPreview(
+      connection,
+      (client) =>
+        Effect.gen(function* () {
+          const preview = yield* client[WS_METHODS.previewOpen]({
+            threadId,
+            url: "http://[::1]/a?b=c#d",
+          });
+          expect(preview.navStatus).toMatchObject({
+            url: "https://daemon.test/api/preview-proxy/test-tunnel/a?b=c#d",
+          });
+          yield* client[WS_METHODS.previewClose]({ threadId });
+          expect(rpc.mock.calls).toEqual([
+            ["preview.open_tunnel", { port: 80 }],
+            ["preview.close_tunnel", { token: tunnel.token }],
+          ]);
+        }),
+      rpc,
+    );
+  });
+
+  it.each(["http://devbox.test:3000/app", "https://localhost:3000/app"])(
+    "keeps %s unchanged on a remote connection",
+    async (url) => {
+      const rpc = vi.fn();
+      const preview = await runPreview(
+        remoteConnection,
+        (client) => client[WS_METHODS.previewOpen]({ threadId, url }),
+        rpc,
+      );
+      expect(preview.navStatus).toMatchObject({ url });
+      expect(rpc).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["daemon", "desktop"])(
+    "shows a preview error when the %s rejects the forward",
+    async (failure) => {
+      const rpc = vi.fn(async (method: string) => {
+        if (method === "preview.close_tunnel") return {};
+        if (failure === "daemon") throw new Error("Port is not discovered");
+        return tunnel;
+      });
+      const openPreviewTunnelProxy = vi.fn(async () => {
+        throw new Error("Proxy could not bind");
+      });
+      vi.stubGlobal(
+        "window",
+        Object.assign(new EventTarget(), {
+          __TAURI_INTERNALS__: {},
+          desktopBridge: { openPreviewTunnelProxy },
+        }),
+      );
+      await runPreview(
+        remoteConnection,
+        (client) =>
+          Effect.gen(function* () {
+            const error = yield* Effect.flip(
+              client[WS_METHODS.previewOpen]({ threadId, url: remoteUrl }),
+            );
+            expect(error).toBeInstanceOf(PreviewInvalidUrlError);
+            expect(error.message).toContain("Could not forward remote preview port 3000");
+            const list = yield* client[WS_METHODS.previewList]({ threadId });
+            expect(list.sessions).toEqual([]);
+          }),
+        rpc,
+      );
+      if (failure === "daemon") {
+        expect(openPreviewTunnelProxy).not.toHaveBeenCalled();
+      } else {
+        expect(rpc).toHaveBeenLastCalledWith("preview.close_tunnel", { token: tunnel.token });
+      }
+    },
+  );
+});
 
 function sampleClaudeProbe(overrides: Partial<AgentProbe> = {}): AgentProbe {
   return {

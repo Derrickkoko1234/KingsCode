@@ -122,6 +122,24 @@ function invokeSsh<T>(command: string, args?: Record<string, unknown>): Promise<
   });
 }
 
+/** Opens and closes desktop loopback listeners for previews hosted on other machines. */
+export function createTauriPreviewForwardBridge(): Pick<
+  DesktopBridge,
+  | "openSshPreviewForward"
+  | "closeSshPreviewForward"
+  | "openPreviewTunnelProxy"
+  | "closePreviewTunnelProxy"
+> {
+  return {
+    openSshPreviewForward: (target, remotePort) =>
+      invoke("open_ssh_preview_forward", { target, remotePort }),
+    closeSshPreviewForward: (target, localPort) =>
+      invoke("close_ssh_preview_forward", { target, localPort }),
+    openPreviewTunnelProxy: (input) => invoke("open_preview_tunnel_proxy", { ...input }),
+    closePreviewTunnelProxy: (localPort) => invoke("close_preview_tunnel_proxy", { localPort }),
+  };
+}
+
 async function fetchSshJson<T>(
   httpBaseUrl: string,
   path: string,
@@ -687,6 +705,7 @@ export async function installTauriDesktopBridge(): Promise<void> {
       }
     },
     ...createTauriSshBridge(),
+    ...createTauriPreviewForwardBridge(),
     requestSnapShotPermissions: noopAsync,
     getSnapShotState: async () => ({
       mode: "unavailable",

@@ -8,6 +8,7 @@ import {
 import { Atom } from "effect/reactivity";
 
 import { environmentCatalog } from "~/connection/catalog";
+import { isKingsCodeBrowserMode } from "~/client/daemonBootstrap";
 import { isElectron } from "~/env";
 import { isPreviewSupportedInRuntime } from "~/previewStateStore";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
@@ -61,12 +62,16 @@ export function useDesktopLoadsLoopback(environmentId: EnvironmentId): boolean {
 }
 
 export function isPreviewAvailableFor(environmentId: EnvironmentId): boolean {
-  return isPreviewSupportedInRuntime() || readEnvironmentSupportsServerBrowser(environmentId);
+  return (
+    isPreviewSupportedInRuntime() ||
+    isKingsCodeBrowserMode() ||
+    readEnvironmentSupportsServerBrowser(environmentId)
+  );
 }
 
 export function usePreviewAvailable(environmentId: EnvironmentId | null): boolean {
   const serverBrowser = useEnvironmentSupportsServerBrowser(environmentId);
-  return isPreviewSupportedInRuntime() || serverBrowser;
+  return isPreviewSupportedInRuntime() || isKingsCodeBrowserMode() || serverBrowser;
 }
 
 export function rendersServerTabNatively(

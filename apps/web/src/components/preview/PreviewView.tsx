@@ -73,6 +73,13 @@ import { primaryServerKeybindingsAtom } from "~/state/server";
 import { PreviewAnnotationSpeech } from "./PreviewAnnotationSpeech";
 import { KINGSCODE_SUPPORTS } from "~/kingsCodeFeatures";
 import { isTauriRuntime } from "~/bridge/tauriNative";
+import { isKingsCodeBrowserMode, isKingsCodeDaemonActive } from "~/client/daemonBootstrap";
+import {
+  existingForwardedPreviewUrl,
+  originalPreviewUrl,
+  previewLoopbackPort,
+} from "~/client/kingsCodePreview";
+import { isDesktopLocalConnectionTarget } from "~/connection/desktopLocal";
 import { focusTauriPreviewTab } from "~/bridge/tauriPreviewBridge";
 import { previewBridge } from "./previewBridge";
 import { subscribePreviewAction } from "./previewActionBus";
@@ -93,6 +100,7 @@ import { PreviewFileNotShown, PreviewUnreachable } from "./PreviewUnreachable";
 import type { MessageResolver } from "~/i18n/messages";
 import { revealInFileExplorerLabel } from "./fileExplorerLabel";
 import { Badge } from "~/components/ui/badge";
+import { Button } from "~/components/ui/button";
 import { BrowserSurfaceSlot } from "~/browser/BrowserSurfaceSlot";
 import {
   alternatePreviewRuntime,
@@ -219,7 +227,17 @@ export function PreviewView({
   const environmentHttpBaseUrl = useEnvironmentHttpBaseUrl(threadRef.environmentId);
   const open = useAtomCommand(previewEnvironment.open);
   const closePreview = useAtomCommand(previewEnvironment.close, "preview close");
-  const environmentLabel = useEnvironment(threadRef.environmentId)?.label ?? null;
+  const environment = useEnvironment(threadRef.environmentId);
+  const environmentLabel = environment?.label ?? null;
+  const environmentTarget = environment?.entry?.target;
+  const browserMode = isKingsCodeBrowserMode();
+  const isTauriPreview = isTauriRuntime();
+  const remoteDesktop =
+    isTauriPreview &&
+    isKingsCodeDaemonActive() &&
+    environmentTarget !== undefined &&
+    environmentTarget._tag !== "PrimaryConnectionTarget" &&
+    !isDesktopLocalConnectionTarget(environmentTarget);
   const primaryEnvironmentId = usePrimaryEnvironmentId();
   const serverBrowser = useEnvironmentSupportsServerBrowser(threadRef.environmentId);
   const desktopLoadsLoopback = useDesktopLoadsLoopback(threadRef.environmentId);
@@ -297,20 +315,39 @@ export function PreviewView({
       rememberPreviewUrl(threadRef, resolvedUrl);
       return activeProfileId;
     }
-    if (runtimeTabId && previewBridge) {
-      await previewBridge.navigate(runtimeTabId, resolvedUrl);
+    const existingForward = existingForwardedPreviewUrl(snapshot, resolvedUrl);
+    const needsForward =
+      remoteDesktop &&
+      existingForward === undefined &&
+      previewLoopbackPort(new URL(resolvedUrl)) !== undefined;
+    if (runtimeTabId && previewBridge && !needsForward) {
+      await previewBridge.navigate(runtimeTabId, existingForward ?? resolvedUrl);
       rememberPreviewUrl(threadRef, resolvedUrl);
       focusPreviewPage(runtimeTabId);
       return activeProfileId;
     }
-    const result = await openPreviewSession({ openPreview: open, threadRef, url: resolvedUrl });
+    const result = await openPreviewSession({
+      openPreview: open,
+      threadRef,
+      url: resolvedUrl,
+      ...(needsForward || browserMode ? { viewport, profileId: activeProfileId } : {}),
+    });
     if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
       const error = squashAtomCommandFailure(result);
-      if (isBrowserSettingsReadError(error)) {
+      if (needsForward || browserMode || isBrowserSettingsReadError(error)) {
         toastManager.add({
           type: "error",
           title: gt("Unable to open browser"),
-          description: error.message,
+          description: thrownErrorMessage(error, m) ?? gt("An error occurred."),
+        });
+      }
+    }
+    if (result._tag === "Success" && (needsForward || browserMode)) {
+      useRightPanelStore.getState().openBrowser(threadRef, result.value.tabId);
+      if (snapshot && showEmptyState) {
+        await closePreview({
+          environmentId: threadRef.environmentId,
+          input: { threadId: threadRef.threadId, tabId: snapshot.tabId },
         });
       }
     }
@@ -343,7 +380,7 @@ export function PreviewView({
   const handleOpenServerUrl = async (next: string) => {
     try {
       const resolved =
-        isServerTab || !previewBridge
+        isServerTab || !previewBridge || remoteDesktop
           ? normalizePreviewUrl(next)
           : resolveDiscoveredServerUrl(threadRef.environmentId, next);
       if (isHistoryProfile(await navigateToResolvedUrl(resolved))) {
@@ -403,7 +440,6 @@ export function PreviewView({
     if (next !== serverZoomFactor) void adjustServerTab({ zoomFactor: next });
   };
 
-  const isTauriPreview = isTauriRuntime();
   const canFindInPage =
     !isTauriPreview &&
     previewBridge !== null &&
@@ -474,8 +510,11 @@ export function PreviewView({
 
   const handleOpenInBrowser = () => {
     if (!localApi || !url) return;
-    // A desktop tab's localhost is the environment's; the system browser needs its own route there.
-    const externalUrl = isServerTab ? url : resolveExternalServerUrl(threadRef.environmentId, url);
+    // KingsCode forwards already give the system browser a reachable route.
+    const externalUrl =
+      isServerTab || browserMode || remoteDesktop
+        ? url
+        : resolveExternalServerUrl(threadRef.environmentId, url);
     void localApi.shell.openExternal(externalUrl).catch(() => undefined);
   };
 
@@ -1063,7 +1102,7 @@ export function PreviewView({
         />
       ) : null}
       <PreviewChromeRow
-        url={url}
+        url={originalPreviewUrl(snapshot, url)}
         loading={loading || serverStreamPending}
         canGoBack={canGoBack && !serverInputDisabled}
         canGoForward={canGoForward && !serverInputDisabled}
@@ -1203,6 +1242,12 @@ export function PreviewView({
             >
               {pageOverlays}
             </BrowserSurfaceSlot>
+          ) : browserMode && !isUnreachable ? (
+            <div className="flex h-full items-center justify-center p-8">
+              <Button onClick={handleOpenInBrowser}>
+                <T>Open in browser</T>
+              </Button>
+            </div>
           ) : (
             <div className="flex h-full items-center justify-center p-8 text-center">
               <p className="max-w-sm text-sm text-muted-foreground">

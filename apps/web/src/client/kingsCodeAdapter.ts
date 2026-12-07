@@ -4,6 +4,10 @@
  * session interface (`RpcSessionFactory` / `@t3tools/contracts`).
  */
 import type {
+  PreviewCloseTunnelParams,
+  PreviewCloseTunnelResult,
+  PreviewOpenTunnelParams,
+  PreviewOpenTunnelResult,
   AcpAgentConfig,
   AcpAgentEnvVar,
   AgentInstallLatest,
@@ -471,7 +475,9 @@ import {
   type NativeSubagentCallInfo,
 } from "./kingsCodeSubagents";
 import { createKingsCodePreviewRegistry } from "./kingsCodePreview";
-import { listAvailableEditorsNative } from "../bridge/tauriNative";
+import { isTauriRuntime, listAvailableEditorsNative } from "../bridge/tauriNative";
+import { isDesktopLocalConnectionTarget } from "../connection/desktopLocal";
+import { appAtomRegistry } from "../rpc/atomRegistry";
 import { pendingBackgroundTasksFromAgent } from "./kingsCodeBackgroundTasks";
 import {
   KINGSCODE_PULL_REQUEST_METHODS,
@@ -6844,11 +6850,12 @@ export function createKingsCodeRpcSessionLayer(
           matchesLocalDaemonBootstrap(connection, browserDaemon);
         // Browser mode connects to a daemon served over HTTP(S), never a Tauri local desktop.
         const isLocalConnection =
-          clientOverride !== undefined
+          !matchesBrowserDaemon &&
+          (clientOverride !== undefined
             ? localBootstrap !== null
               ? matchesLocalBootstrap
               : connection.target._tag === "PrimaryConnectionTarget"
-            : matchesLocalBootstrap;
+            : matchesLocalBootstrap);
 
         let daemonClient: KingsCodeDaemonClient;
         let ownsDaemonClient = false;
@@ -7749,7 +7756,84 @@ export function createKingsCodeRpcSessionLayer(
             setActiveKingsCodePullRequests(null, connection.environmentId, pullRequests),
           ),
         );
-        const previewRegistry = createKingsCodePreviewRegistry();
+        const openPreviewForward = Effect.fn("kingsCodeAdapter.openPreviewForward")(function* (
+          port: number,
+        ) {
+          const desktopBridge = isTauriRuntime() ? window.desktopBridge : undefined;
+          const target = connection.target;
+          if (desktopBridge && target._tag === "SshConnectionTarget") {
+            // The catalog depends on this adapter's runtime, and is ready by the first preview.
+            const { environmentCatalog } = yield* Effect.tryPromise(
+              () => import("../connection/catalog"),
+            );
+            const entry = appAtomRegistry
+              .get(environmentCatalog.catalogValueAtom)
+              .entries.get(connection.environmentId);
+            const route =
+              entry &&
+              [entry, ...(entry.alternateRoutes ?? [])].find(
+                ({ target: candidate }) =>
+                  candidate._tag === "SshConnectionTarget" &&
+                  candidate.connectionId === target.connectionId,
+              );
+            const profile = route && Option.getOrUndefined(route.profile);
+            if (profile?._tag !== "SshConnectionProfile") {
+              return yield* Effect.fail(new Error("The SSH preview target is unavailable."));
+            }
+            const sshTarget = profile.target;
+            const { localPort } = yield* Effect.tryPromise(() =>
+              desktopBridge.openSshPreviewForward(sshTarget, port),
+            );
+            return {
+              baseUrl: `http://127.0.0.1:${localPort}/`,
+              close: Effect.ignore(
+                Effect.tryPromise(() => desktopBridge.closeSshPreviewForward(sshTarget, localPort)),
+              ),
+            };
+          }
+
+          const auth = connection.httpAuthorization;
+          if (!browserDaemon && (!desktopBridge || auth?._tag !== "Bearer")) {
+            return yield* Effect.fail(
+              new Error("Preview forwarding is unavailable on this connection."),
+            );
+          }
+
+          const request: PreviewOpenTunnelParams = { port };
+          const { token, proxyPath, tunnelPath } = yield* runDaemonRpc<PreviewOpenTunnelResult>(
+            "preview.open_tunnel",
+            request,
+          );
+          const closeRequest: PreviewCloseTunnelParams = { token };
+          const closeTunnel = Effect.ignore(
+            runDaemonRpc<PreviewCloseTunnelResult>("preview.close_tunnel", closeRequest),
+          );
+          if (desktopBridge && auth?._tag === "Bearer") {
+            const { localPort } = yield* Effect.tryPromise(() =>
+              desktopBridge.openPreviewTunnelProxy({
+                httpBaseUrl: connection.httpBaseUrl,
+                bearerToken: auth.token,
+                tunnelPath,
+              }),
+            ).pipe(Effect.onError(() => closeTunnel));
+            return {
+              baseUrl: `http://127.0.0.1:${localPort}/`,
+              close: Effect.ignore(
+                Effect.tryPromise(() => desktopBridge.closePreviewTunnelProxy(localPort)),
+              ).pipe(Effect.andThen(closeTunnel)),
+            };
+          }
+          return {
+            baseUrl: `${new URL(connection.httpBaseUrl).origin}${proxyPath}`,
+            close: closeTunnel,
+          };
+        });
+        const localPreview = isLocalConnection || isDesktopLocalConnectionTarget(connection.target);
+        const previewRegistry = createKingsCodePreviewRegistry(
+          localPreview ? {} : { openForward: openPreviewForward },
+        );
+        // Revoke tunnel leases while the daemon client is still available.
+        yield* Effect.addFinalizer(() => previewRegistry.dispose);
         const localServerSubscribers = new Set<(list: DiscoveredLocalServerList) => void>();
         let latestLocalServers: DiscoveredLocalServerList | null = null;
         let localServerTopicUnlisten: (() => void) | null = null;
@@ -8734,7 +8818,7 @@ export function createKingsCodeRpcSessionLayer(
               await daemonClient.request("thread.delete", {
                 threadId: cmd.threadId,
               });
-              previewRegistry.closeThread(cmd.threadId);
+              await Effect.runPromise(previewRegistry.close({ threadId: cmd.threadId }));
               return { sequence: 0 };
             }
             case "message.dispatch": {

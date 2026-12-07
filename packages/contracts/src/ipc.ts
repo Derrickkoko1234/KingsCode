@@ -1175,6 +1175,17 @@ export interface DesktopBridge {
     options?: { issuePairingToken?: boolean },
   ) => Promise<DesktopSshEnvironmentBootstrap>;
   disconnectSshEnvironment: (target: DesktopSshEnvironmentTarget) => Promise<void>;
+  openSshPreviewForward: (
+    target: DesktopSshEnvironmentTarget,
+    remotePort: number,
+  ) => Promise<{ localPort: number }>;
+  closeSshPreviewForward: (target: DesktopSshEnvironmentTarget, localPort: number) => Promise<void>;
+  openPreviewTunnelProxy: (input: {
+    readonly httpBaseUrl: string;
+    readonly bearerToken: string;
+    readonly tunnelPath: string;
+  }) => Promise<{ localPort: number }>;
+  closePreviewTunnelProxy: (localPort: number) => Promise<void>;
   fetchSshEnvironmentDescriptor: (httpBaseUrl: string) => Promise<ExecutionEnvironmentDescriptor>;
   bootstrapSshBearerSession: (
     httpBaseUrl: string,

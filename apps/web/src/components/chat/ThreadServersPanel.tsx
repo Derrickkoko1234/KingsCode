@@ -49,7 +49,9 @@ import { THREAD_DETAILS_PANEL_ICON_CLASS } from "./threadDetailsPanelStyles";
 
 const SERVER_PAGE_COUNT = 4;
 
-const serverKey = (server: DiscoveredLocalServer) => `${server.pid}:${server.port}`;
+// Includes the host because one process can listen on the same port over IPv4 and IPv6, which
+// discovery reports as two entries.
+const serverKey = (server: DiscoveredLocalServer) => `${server.pid}:${server.host}:${server.port}`;
 
 interface ThreadServersPanelProps {
   readonly environmentId: EnvironmentId;

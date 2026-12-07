@@ -5,8 +5,10 @@ import {
   DEFAULT_PREVIEW_ZOOM_FACTOR,
   EnvironmentId,
   FILL_PREVIEW_VIEWPORT,
+  PreviewTabId,
   ThreadId,
 } from "@t3tools/contracts";
+import { AsyncResult } from "effect/reactivity";
 import { type ComponentProps } from "react";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
@@ -41,6 +43,7 @@ const mocks = vi.hoisted(() => ({
   recordingTabIds: new Set<string>(),
   recordingRuntimeTabId: null as string | null,
   recordVisitForThread: vi.fn(),
+  remoteDesktop: false,
 }));
 
 const STUB_BROWSER_DEFAULTS = {
@@ -149,7 +152,14 @@ vi.mock(import("~/previewStateStore"), async (original) => ({
 }));
 vi.mock(import("~/state/environments"), async (original) => ({
   ...(await original()),
-  useEnvironment: (() => ({ label: "WSL" })) as never,
+  useEnvironment: (() => ({
+    label: "Environment",
+    entry: {
+      target: mocks.remoteDesktop
+        ? { _tag: "BearerConnectionTarget", connectionId: "remote" }
+        : { _tag: "PrimaryConnectionTarget" },
+    },
+  })) as never,
   useEnvironmentHttpBaseUrl: () => "http://172.25.85.75:3773",
   usePrimaryEnvironmentId: () => null,
 }));
@@ -173,6 +183,7 @@ vi.mock(import("~/browser/previewRuntime"), async (original) => ({
 }));
 
 vi.mock(import("~/browser/browserViewportActions"), { spy: true });
+vi.mock(import("./openPreviewSession"), { spy: true });
 // The real surface opens a preview stream to the server; only its box matters here.
 vi.mock(import("~/browser/ServerBrowserSurface"), async (original) => ({
   ...(await original()),
@@ -182,6 +193,7 @@ vi.mock(import("~/browser/ServerBrowserSurface"), async (original) => ({
 }));
 
 import { useComposerDraftStore } from "~/composerDraftStore";
+import { getKingsCodeDaemonBootstrap, setKingsCodeDaemonBootstrap } from "~/client/daemonBootstrap";
 import { commitBrowserViewportChange } from "~/browser/browserViewportActions";
 import { resolveResponsiveBrowserViewportSize } from "~/browser/browserViewportLayout";
 import { useBrowserPointerStore } from "~/browser/browserPointerStore";
@@ -189,6 +201,7 @@ import { previewRuntimeTabId } from "~/browser/previewRuntimeTabId";
 import { usePreviewMiniPlayerStore } from "~/previewMiniPlayerStore";
 import { dispatchPreviewAction } from "./previewActionBus";
 import { PreviewView } from "./PreviewView";
+import { openPreviewSession } from "./openPreviewSession";
 import { ToastProvider } from "~/components/ui/toast";
 
 const TEST_THREAD_REF = {
@@ -242,6 +255,7 @@ function setup() {
   mocks.servers = [];
   mocks.recordingTabIds = new Set();
   mocks.recordingRuntimeTabId = null;
+  mocks.remoteDesktop = false;
   useComposerDraftStore.setState({
     addPreviewAnnotation: mocks.addPreviewAnnotation,
     addImage: mocks.addImage,
@@ -251,6 +265,53 @@ function setup() {
 }
 
 describe("PreviewView", () => {
+  it("sends a discovered remote server from the Browser empty state through preview open", async () => {
+    setup();
+    const bootstrap = getKingsCodeDaemonBootstrap();
+    using cleanup = new DisposableStack();
+    cleanup.defer(() => {
+      setKingsCodeDaemonBootstrap(bootstrap);
+      vi.unstubAllGlobals();
+      vi.mocked(openPreviewSession).mockClear();
+    });
+    const url = "http://localhost:3000/app";
+    vi.stubGlobal("__TAURI_INTERNALS__", {});
+    setKingsCodeDaemonBootstrap({
+      httpUrl: "http://127.0.0.1:43123",
+      wsUrl: "ws://127.0.0.1:43123/ws",
+      token: "local-test-token",
+    });
+    mocks.remoteDesktop = true;
+    mocks.idleDesktopOverlay = true;
+    mocks.showEmptyState = true;
+    mocks.servers = [
+      {
+        host: "localhost",
+        port: 3000,
+        url,
+        requestedUrl: url,
+        processName: "node",
+        pid: 1234,
+        terminal: null,
+        source: "scanner",
+      },
+    ];
+    vi.mocked(openPreviewSession).mockResolvedValueOnce(
+      AsyncResult.success({
+        threadId: TEST_THREAD_REF.threadId,
+        tabId: PreviewTabId.make("forwarded-tab"),
+        navStatus: { _tag: "Loading", url: "http://127.0.0.1:41002/app", title: "" },
+        canGoBack: false,
+        canGoForward: false,
+        updatedAt: "2026-12-07T00:00:00.000Z",
+      }),
+    );
+    await using _screen = await render(view());
+    await userEvent.click(page.getByRole("button", { name: /localhost:3000/ }));
+    expect(openPreviewSession).toHaveBeenCalledWith(expect.objectContaining({ url }));
+    expect(mocks.navigate).not.toHaveBeenCalled();
+  });
+
   it.each(["mailto:alice@example.com", "http://"])(
     "reports rejected address %s without navigating or recording it",
     async (address) => {

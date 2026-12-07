@@ -11,6 +11,7 @@ import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
 import {
   createDaemonExposureBridge,
+  createTauriPreviewForwardBridge,
   createTauriSshBridge,
   installWindowCloseShortcutGuard,
   isLocalPickFolderTarget,
@@ -29,6 +30,30 @@ vi.mock("@tauri-apps/api/event", async (original) => ({
   ...(await original<typeof import("@tauri-apps/api/event")>()),
   listen: listenMock,
 }));
+
+describe("createTauriPreviewForwardBridge", () => {
+  it("passes camelCase preview forward arguments to Tauri", async () => {
+    invokeMock.mockReset().mockResolvedValue({ localPort: 41001 });
+    const bridge = createTauriPreviewForwardBridge();
+    const target = { alias: "devbox", hostname: "devbox.test", username: null, port: 22 };
+    const proxy = {
+      httpBaseUrl: "https://daemon.test/",
+      bearerToken: "test-bearer",
+      tunnelPath: "/api/preview-tunnel/test-tunnel",
+    };
+    await expect(bridge.openSshPreviewForward(target, 3000)).resolves.toEqual({ localPort: 41001 });
+    await bridge.closeSshPreviewForward(target, 41001);
+    await expect(bridge.openPreviewTunnelProxy(proxy)).resolves.toEqual({ localPort: 41001 });
+    await bridge.closePreviewTunnelProxy(41001);
+    expect(invokeMock.mock.calls).toEqual([
+      ["open_ssh_preview_forward", { target, remotePort: 3000 }],
+      ["close_ssh_preview_forward", { target, localPort: 41001 }],
+      ["open_preview_tunnel_proxy", proxy],
+      ["close_preview_tunnel_proxy", { localPort: 41001 }],
+    ]);
+    invokeMock.mockReset();
+  });
+});
 
 describe("createTauriSshBridge", () => {
   const target = { alias: "devbox", hostname: "devbox.example.test", username: null, port: 22 };

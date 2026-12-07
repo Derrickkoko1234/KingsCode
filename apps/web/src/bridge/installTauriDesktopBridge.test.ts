@@ -1,7 +1,13 @@
-import { EnvironmentId, PRIMARY_LOCAL_ENVIRONMENT_ID } from "@t3tools/contracts";
+import {
+  type AdvertisedEndpoint,
+  type DesktopServerExposureState,
+  EnvironmentId,
+  PRIMARY_LOCAL_ENVIRONMENT_ID,
+} from "@t3tools/contracts";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import {
+  createDaemonExposureBridge,
   installWindowCloseShortcutGuard,
   isLocalPickFolderTarget,
   isWindowCloseShortcut,
@@ -70,5 +76,98 @@ describe("installWindowCloseShortcutGuard", () => {
 
     dispose();
     expect(dispatchKey({ metaKey: true, key: "w" })).not.toHaveBeenCalled();
+  });
+});
+
+describe("createDaemonExposureBridge", () => {
+  const sampleState: DesktopServerExposureState = {
+    mode: "network-accessible",
+    endpointUrl: "https://studio.tail1234.ts.net",
+    advertisedHost: "studio.tail1234.ts.net",
+    tailscaleServeEnabled: true,
+    tailscaleServePort: 443,
+  };
+
+  const sampleEndpoints: readonly AdvertisedEndpoint[] = [
+    {
+      id: "desktop-loopback:51234",
+      label: "This machine",
+      provider: {
+        id: "desktop-core",
+        label: "Local daemon",
+        kind: "core",
+        isAddon: false,
+      },
+      httpBaseUrl: "http://127.0.0.1:51234",
+      wsBaseUrl: "ws://127.0.0.1:51234",
+      reachability: "loopback",
+      compatibility: {
+        hostedHttpsApp: "mixed-content-blocked",
+        desktopApp: "compatible",
+      },
+      source: "desktop-core",
+      status: "available",
+    },
+    {
+      id: "tailscale-magicdns:https://studio.tail1234.ts.net",
+      label: "Tailscale HTTPS",
+      provider: {
+        id: "tailscale",
+        label: "Tailscale",
+        kind: "private-network",
+        isAddon: true,
+      },
+      httpBaseUrl: "https://studio.tail1234.ts.net",
+      wsBaseUrl: "wss://studio.tail1234.ts.net",
+      reachability: "private-network",
+      compatibility: {
+        hostedHttpsApp: "compatible",
+        desktopApp: "compatible",
+      },
+      source: "desktop-addon",
+      status: "available",
+      isDefault: true,
+    },
+  ];
+
+  it("forwards exposure.get_state, exposure.set_mode, exposure.set_tailscale_serve, and exposure.advertised_endpoints", async () => {
+    const request = vi.fn(async <TResult>(method: string, _params?: unknown): Promise<TResult> => {
+      if (method === "exposure.advertised_endpoints") {
+        return { endpoints: sampleEndpoints } as TResult;
+      }
+      return sampleState as TResult;
+    });
+    const bridge = createDaemonExposureBridge(request);
+
+    expect(await bridge.getServerExposureState()).toEqual(sampleState);
+    expect(request).toHaveBeenCalledWith("exposure.get_state", {});
+
+    expect(await bridge.setServerExposureMode("network-accessible")).toEqual(sampleState);
+    expect(request).toHaveBeenCalledWith("exposure.set_mode", { mode: "network-accessible" });
+
+    expect(await bridge.setTailscaleServeEnabled({ enabled: true, port: 8443 })).toEqual(
+      sampleState,
+    );
+    expect(request).toHaveBeenCalledWith("exposure.set_tailscale_serve", {
+      enabled: true,
+      port: 8443,
+    });
+
+    expect(await bridge.setTailscaleServeEnabled({ enabled: false })).toEqual(sampleState);
+    expect(request).toHaveBeenCalledWith("exposure.set_tailscale_serve", { enabled: false });
+
+    expect(await bridge.getAdvertisedEndpoints()).toEqual(sampleEndpoints);
+    expect(request).toHaveBeenCalledWith("exposure.advertised_endpoints", {});
+  });
+
+  it("propagates daemon RPC errors from exposure mutations", async () => {
+    const request = vi.fn(async () => {
+      throw new Error("Tailscale CLI was not found.");
+    });
+    const bridge = createDaemonExposureBridge(request);
+
+    await expect(bridge.setTailscaleServeEnabled({ enabled: true })).rejects.toThrow(
+      "Tailscale CLI was not found.",
+    );
   });
 });

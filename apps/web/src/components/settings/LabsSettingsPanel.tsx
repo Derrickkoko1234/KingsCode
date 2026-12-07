@@ -40,13 +40,15 @@ export function LabsSettingsPanel() {
     <SettingsPageContainer>
       <SettingsSection id="beta" title={gt("Beta")}>
         <BoringSidebarRow />
-        {KINGSCODE_SUPPORTS.remoteAccess ? (
-          <>
-            {/* Clerk is only mounted when this build has T3 Connect. */}
-            {hasCloudPublicConfig() ? <GuestLinksRowWithSignIn /> : <GuestLinksRow />}
-            <LinkedEnvironmentsRow />
-          </>
+        {KINGSCODE_SUPPORTS.guestLinks ? (
+          /* Clerk is only mounted when this build has T3 Connect. */
+          KINGSCODE_SUPPORTS.cloudRelay && hasCloudPublicConfig() ? (
+            <GuestLinksRowWithSignIn />
+          ) : (
+            <GuestLinksRow />
+          )
         ) : null}
+        {KINGSCODE_SUPPORTS.peerLinks ? <LinkedEnvironmentsRow /> : null}
         {KINGSCODE_SUPPORTS.workflows ? (
           <>
             <WorkflowsRow />

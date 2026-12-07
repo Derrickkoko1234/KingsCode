@@ -1,5 +1,4 @@
 import { Connection } from "@t3tools/client-runtime/connection";
-import { SessionStateLoader } from "@t3tools/client-runtime/state/session";
 import { ShellSnapshotLoader } from "@t3tools/client-runtime/state/shell";
 import {
   BoundedThreadSnapshotLoader,
@@ -13,10 +12,7 @@ import * as Option from "effect/Option";
 import { Atom } from "effect/reactivity";
 
 import { isKingsCodeDaemonActive } from "../client/daemonBootstrap";
-import {
-  createKingsCodeRpcSessionLayer,
-  kingsCodeAuthenticatedSessionState,
-} from "../client/kingsCodeAdapter";
+import { createKingsCodeRpcSessionLayer } from "../client/kingsCodeAdapter";
 import { layerKingsCodeHistoryHttpClient } from "../client/kingsCodeHistoryHttp";
 import { layerKingsCodePullRequestDiffLoader } from "../client/kingsCodePullRequests";
 import { isGuestPage } from "../guestPage";
@@ -40,9 +36,6 @@ const layerKingsCodeSnapshotLoader = Layer.mergeAll(
   }),
   Layer.succeed(ShellSnapshotLoader.ShellSnapshotLoader, {
     load: () => Effect.succeed(Option.none()),
-  }),
-  Layer.succeed(SessionStateLoader, {
-    load: () => Effect.succeed(kingsCodeAuthenticatedSessionState()),
   }),
   ThreadHistoryController.layer,
   layerKingsCodePullRequestDiffLoader,

@@ -14,6 +14,7 @@ import * as DateTime from "effect/DateTime";
 import { Atom } from "effect/reactivity";
 import { useContext, useEffect, useEffectEvent } from "react";
 
+import { KINGSCODE_SUPPORTS } from "../kingsCodeFeatures";
 import { useNowMinute } from "../hooks/useNowMinute";
 import { connectionAtomRuntime } from "../connection/runtime";
 import { environmentAtomList, environmentIdsKey } from "./environmentAtomList";
@@ -33,8 +34,10 @@ export const peerLinkListsAtom = environmentAtomList("peer-links:lists", (enviro
 
 /** Whether `environmentId` offers links, so its threads may name another machine. */
 export const offersLinkedEnvironmentsAtom = Atom.family((environmentId: EnvironmentId) =>
-  Atom.make((get) =>
-    offersLinkedEnvironments(get(environmentPresentations.serverConfigsAtom).get(environmentId)),
+  Atom.make(
+    (get) =>
+      KINGSCODE_SUPPORTS.peerLinks &&
+      offersLinkedEnvironments(get(environmentPresentations.serverConfigsAtom).get(environmentId)),
   ).pipe(Atom.withLabel(`peer-links:offered:${environmentId}`)),
 );
 
@@ -73,11 +76,13 @@ export function useLinkedEnvironments(
 
 export function usePeerLinkHosts() {
   const { environments } = useEnvironments();
-  const supported = environments.filter(
-    (environment) =>
-      environment.connection.phase === "connected" &&
-      offersLinkedEnvironments(environment.serverConfig),
-  );
+  const supported = KINGSCODE_SUPPORTS.peerLinks
+    ? environments.filter(
+        (environment) =>
+          environment.connection.phase === "connected" &&
+          offersLinkedEnvironments(environment.serverConfig),
+      )
+    : [];
   const readable = useEnvironmentsWithScope(supported, AuthAccessReadScope);
   return supported.filter((environment) => readable.has(environment.environmentId));
 }

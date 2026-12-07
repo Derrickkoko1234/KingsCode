@@ -352,14 +352,15 @@ export const prepareDesktopSshEnvironment = Effect.fn("web.connectionPlatform.ss
 );
 
 /**
- * Converts a primary desktop bearer token into an `Option`, treating empty strings
- * and active KingsCode embedded daemon sessions as `Option.none()` so T3's HTTP
- * `/api/auth/ws-token` exchange is skipped.
+ * Converts a primary desktop bearer token into an `Option`, treating empty or whitespace-only
+ * tokens as `Option.none()`. Active KingsCode daemon sessions return their launch token so
+ * primary HTTP requests (`/api/auth/session`, `/api/auth/pairing-token`, revocations) authorize
+ * with `Authorization: Bearer <token>` instead of credentialed cookies.
  */
 export function parsePrimaryBearerTokenOption(
   token: string | null | undefined,
 ): Option.Option<string> {
-  if (isKingsCodeDaemonActive() || !token || token.trim().length === 0) {
+  if (!token || token.trim().length === 0) {
     return Option.none();
   }
   return Option.some(token);

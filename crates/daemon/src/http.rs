@@ -84,10 +84,11 @@ pub fn insert_capability_token<T: CapabilityToken>(
     map.insert(token, value);
 }
 
-/// Prunes expired tokens from both capability maps.
+/// Prunes expired tokens from both capability maps and the remote-auth runtime.
 pub fn sweep_capability_tokens(state: &DaemonState, now_ms: i64) {
     prune_expired_tokens(&mut state.upload_tokens.lock(), now_ms);
     prune_expired_tokens(&mut state.asset_tokens.lock(), now_ms);
+    state.auth.sweep(now_ms);
 }
 
 /// Sweeps expired capability tokens every `CAPABILITY_TOKEN_SWEEP_INTERVAL` until shutdown, so

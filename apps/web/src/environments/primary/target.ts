@@ -1,6 +1,7 @@
 import { PRIMARY_LOCAL_ENVIRONMENT_ID, type DesktopEnvironmentBootstrap } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 
+import { getKingsCodeDaemonBootstrap } from "../../client/daemonBootstrap";
 import { isLocalEnvironmentDisabled } from "../../localEnvironment";
 import { msg } from "gt-react";
 import { m } from "../../i18n/messages";
@@ -291,6 +292,20 @@ export function resolvePrimaryEnvironmentHttpUrl(
   return url.toString();
 }
 
+function resolveKingsCodeBootstrapPrimaryTarget(): PrimaryEnvironmentTarget | null {
+  const bootstrap = getKingsCodeDaemonBootstrap();
+  if (!bootstrap) {
+    return null;
+  }
+  return {
+    source: "desktop-managed",
+    target: {
+      httpBaseUrl: normalizeBaseUrl(bootstrap.httpUrl, "desktop-managed", "http-base-url"),
+      wsBaseUrl: normalizeBaseUrl(bootstrap.wsUrl, "desktop-managed", "websocket-base-url"),
+    },
+  };
+}
+
 /** Null only for desktop with its local environment disabled; other hosts fall back to page origin. */
 export function readPrimaryEnvironmentTarget(): PrimaryEnvironmentTarget | null {
   if (isLocalEnvironmentDisabled()) {
@@ -298,6 +313,7 @@ export function readPrimaryEnvironmentTarget(): PrimaryEnvironmentTarget | null 
   }
   return (
     resolveDesktopPrimaryTarget() ??
+    resolveKingsCodeBootstrapPrimaryTarget() ??
     resolveConfiguredPrimaryTarget() ??
     resolveWindowOriginPrimaryTarget()
   );

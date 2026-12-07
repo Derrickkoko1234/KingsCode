@@ -623,6 +623,21 @@ impl ConnectionSubscriptions {
         }
     }
 
+    /// Stops and removes the forwarder for `topic`, returning `true` if one was active.
+    pub(crate) fn remove_topic_task(&self, topic: &str, req_seq: u64) -> bool {
+        let removed = {
+            let mut guard = self.inner.lock();
+            guard.topics.remove(topic, req_seq)
+        };
+        match removed {
+            Some(handle) => {
+                handle.abort();
+                true
+            }
+            None => false,
+        }
+    }
+
     fn clear_all(&self, state: &DaemonState) {
         let (
             thread_tasks,
@@ -729,6 +744,33 @@ async fn run_ws_writer<S, E>(
     let _ = ws_sink.close().await;
 }
 
+async fn authenticate_ws_token(
+    state: &DaemonState,
+    token: &str,
+) -> Option<crate::auth::AuthContext> {
+    if state.token.verify_constant_time(token) {
+        return Some(crate::auth::AuthContext::owner());
+    }
+    let now_ms = crate::now_ms();
+    if let Some(ctx) = state
+        .auth
+        .consume_ws_ticket(token, crate::auth::WsTicketUse::Rpc, now_ms)
+    {
+        if let Some(client_id) = ctx.client_id() {
+            match state
+                .store
+                .find_active_auth_client_by_id(client_id, now_ms)
+                .await
+            {
+                Ok(Some(_)) => return Some(ctx),
+                Ok(None) | Err(_) => return None,
+            }
+        }
+        return Some(ctx);
+    }
+    crate::auth::resolve_bearer(state, token).await
+}
+
 async fn handle_ws_connection(socket: WebSocket, state: Arc<DaemonState>) {
     let (mut ws_sink, mut ws_stream) = socket.split();
 
@@ -753,15 +795,15 @@ async fn handle_ws_connection(socket: WebSocket, state: Arc<DaemonState>) {
         }
     };
 
-    let auth_ok = match first_msg {
+    let auth_ctx = match first_msg {
         Message::Text(text) => match serde_json::from_str::<ClientFrame>(&text) {
-            Ok(ClientFrame::Auth { token }) => state.token.verify_constant_time(&token),
-            _ => false,
+            Ok(ClientFrame::Auth { token }) => authenticate_ws_token(&state, &token).await,
+            _ => None,
         },
-        _ => false,
+        _ => None,
     };
 
-    if !auth_ok {
+    let Some(auth_ctx) = auth_ctx else {
         if let Ok(text) = serde_json::to_string(&ServerFrame::AuthErr {
             message: "Invalid authentication token".to_string(),
         }) {
@@ -769,12 +811,70 @@ async fn handle_ws_connection(socket: WebSocket, state: Arc<DaemonState>) {
         }
         let _ = ws_sink.close().await;
         return;
+    };
+
+    let mut client_registration: Option<(String, u64)> = None;
+    let mut kill_rx: Option<tokio::sync::oneshot::Receiver<()>> = None;
+    if let Some(client_id) = auth_ctx.client_id().map(str::to_string) {
+        let (conn_id, rx, became_connected) = state.auth.register_client_connection(&client_id);
+        let now_ms = crate::now_ms();
+        // Re-check DB after registration so a concurrent revoke cannot slip past `kick_client`.
+        match state
+            .store
+            .find_active_auth_client_by_id(&client_id, now_ms)
+            .await
+        {
+            Ok(Some(mut record)) => {
+                state.auth.record_last_seen_now(&client_id, now_ms);
+                let _ = state
+                    .store
+                    .touch_auth_client_last_seen(&client_id, now_ms)
+                    .await;
+                record.last_seen_at_ms = Some(now_ms);
+                if became_connected {
+                    state.auth.publish_access_change(
+                        crate::auth::AuthAccessChangeKind::ClientUpserted {
+                            record,
+                            connected: true,
+                        },
+                    );
+                }
+                client_registration = Some((client_id, conn_id));
+                kill_rx = Some(rx);
+            }
+            Ok(None) | Err(_) => {
+                state.auth.unregister_client_connection(&client_id, conn_id);
+                if let Ok(text) = serde_json::to_string(&ServerFrame::AuthErr {
+                    message: "Session revoked".to_string(),
+                }) {
+                    let _ = ws_sink.send(Message::Text(text.into())).await;
+                }
+                let _ = ws_sink.close().await;
+                return;
+            }
+        }
     }
 
     if let Ok(text) = serde_json::to_string(&ServerFrame::AuthOk {
         protocol_version: PROTOCOL_VERSION,
     }) && ws_sink.send(Message::Text(text.into())).await.is_err()
     {
+        if let Some((ref client_id, conn_id)) = client_registration {
+            let became_disconnected = state.auth.unregister_client_connection(client_id, conn_id);
+            if became_disconnected
+                && let Ok(Some(record)) = state
+                    .store
+                    .find_active_auth_client_by_id(client_id, crate::now_ms())
+                    .await
+            {
+                state.auth.publish_access_change(
+                    crate::auth::AuthAccessChangeKind::ClientUpserted {
+                        record,
+                        connected: false,
+                    },
+                );
+            }
+        }
         return;
     }
 
@@ -783,9 +883,30 @@ async fn handle_ws_connection(socket: WebSocket, state: Arc<DaemonState>) {
     let writer_task = tokio::spawn(run_ws_writer(ws_sink, out_rx, pty_rx));
 
     let subs = ConnectionSubscriptions::with_pty_sender(pty_tx.downgrade());
+    let auth_ctx = Arc::new(auth_ctx);
     let mut next_req_seq: u64 = 0;
 
-    while let Some(msg_res) = ws_stream.next().await {
+    loop {
+        let next_msg = match kill_rx.as_mut() {
+            Some(rx) => {
+                tokio::select! {
+                    biased;
+                    _ = rx => {
+                        let _ = out_tx
+                            .send(WsOutbound::text(ServerFrame::AuthErr {
+                                message: "Session revoked".to_string(),
+                            }))
+                            .await;
+                        break;
+                    }
+                    maybe_msg = ws_stream.next() => maybe_msg,
+                }
+            }
+            None => ws_stream.next().await,
+        };
+        let Some(msg_res) = next_msg else {
+            break;
+        };
         let msg = match msg_res {
             Ok(msg) => msg,
             Err(err) => {
@@ -813,6 +934,7 @@ async fn handle_ws_connection(socket: WebSocket, state: Arc<DaemonState>) {
                         next_req_seq = next_req_seq.saturating_add(1);
                         let req_seq = next_req_seq;
                         let state = Arc::clone(&state);
+                        let auth_ctx = Arc::clone(&auth_ctx);
                         let subs = subs.clone();
                         // Weak so an in-flight RPC does not keep a closed socket's writer alive.
                         let reply_tx = out_tx.downgrade();
@@ -825,6 +947,7 @@ async fn handle_ws_connection(socket: WebSocket, state: Arc<DaemonState>) {
                                 &diagnostics_dir,
                                 dispatch_rpc_inner(
                                     &state,
+                                    &auth_ctx,
                                     &method,
                                     params,
                                     &reply_tx,
@@ -844,7 +967,9 @@ async fn handle_ws_connection(socket: WebSocket, state: Arc<DaemonState>) {
             }
             Message::Close(_) => break,
             Message::Binary(bytes) => {
-                if let Some((pty_id, payload)) = decode_pty_binary_frame(&bytes) {
+                if auth_ctx.has(crate::auth_scope::AuthScope::TerminalOperate)
+                    && let Some((pty_id, payload)) = decode_pty_binary_frame(&bytes)
+                {
                     let _ = state.pty_manager.write_bytes(pty_id, payload.to_vec());
                 }
                 continue;
@@ -854,6 +979,22 @@ async fn handle_ws_connection(socket: WebSocket, state: Arc<DaemonState>) {
     }
 
     subs.clear_all(&state);
+    if let Some((client_id, conn_id)) = client_registration {
+        let became_disconnected = state.auth.unregister_client_connection(&client_id, conn_id);
+        if became_disconnected
+            && let Ok(Some(record)) = state
+                .store
+                .find_active_auth_client_by_id(&client_id, crate::now_ms())
+                .await
+        {
+            state
+                .auth
+                .publish_access_change(crate::auth::AuthAccessChangeKind::ClientUpserted {
+                    record,
+                    connected: false,
+                });
+        }
+    }
     drop(out_tx);
     drop(pty_tx);
     let _ = writer_task.await;
@@ -867,11 +1008,14 @@ pub(crate) async fn dispatch_rpc(
     subs: &ConnectionSubscriptions,
     req_seq: u64,
 ) -> Result<Value, RpcError> {
-    dispatch_rpc_inner(state, method, params, reply_tx, subs, req_seq, None).await
+    let owner = crate::auth::AuthContext::owner();
+    dispatch_rpc_inner(state, &owner, method, params, reply_tx, subs, req_seq, None).await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn dispatch_rpc_inner(
     state: &Arc<DaemonState>,
+    auth: &crate::auth::AuthContext,
     method: &str,
     params: Value,
     reply_tx: &mpsc::WeakSender<WsOutbound>,
@@ -886,6 +1030,16 @@ async fn dispatch_rpc_inner(
         });
     }
 
+    if !auth.is_owner() {
+        let required = crate::auth_scope::required_scope_for_method(method);
+        if !auth.has(required) {
+            return Err(RpcError {
+                code: "forbidden".to_string(),
+                message: format!("This client lacks the {} permission", required.as_str()),
+            });
+        }
+    }
+
     match method {
         other if crate::automation_rpc::handles(other) => {
             crate::automation_rpc::dispatch(state, other, params, reply_tx, req_seq, subs).await
@@ -895,6 +1049,9 @@ async fn dispatch_rpc_inner(
         }
         other if crate::bot_rpc::handles(other) => {
             crate::bot_rpc::dispatch(state, other, params, reply_tx, req_seq, subs).await
+        }
+        other if crate::exposure::handles(other) => {
+            crate::exposure::dispatch(state, other, params).await
         }
         "system.info" => serialize_result(state.system_info()),
         // Cheap liveness check for the client's heartbeat. Browsers cannot send WebSocket
@@ -2385,6 +2542,13 @@ async fn dispatch_rpc_inner(
         other if other.starts_with("pty.") => {
             crate::pty_rpc::dispatch_pty_rpc(state, other, params, reply_tx, subs, req_seq).await
         }
+        "auth.access_subscribe" => {
+            subscribe_auth_access(state, auth, reply_tx, subs, req_seq, start_after).await
+        }
+        "auth.access_unsubscribe" => {
+            let unsubscribed = subs.remove_topic_task("auth.access", req_seq);
+            Ok(serde_json::json!({ "unsubscribed": unsubscribed }))
+        }
         "filesystem.browse" => crate::filesystem_rpc::dispatch(params).await,
         other
             if other == "thread.worktree_occupants"
@@ -2399,6 +2563,129 @@ async fn dispatch_rpc_inner(
         }
         other => Err(unknown_method(other)),
     }
+}
+
+async fn build_auth_access_snapshot(
+    state: &DaemonState,
+    revision: u64,
+    subscriber_client_id: Option<&str>,
+) -> Result<Value, RpcError> {
+    let now_ms = crate::now_ms();
+    let pairing_links = match state.store.list_active_auth_pairing_tokens(now_ms).await {
+        Ok(list) => list,
+        Err(err) => return Err(map_core_error(err)),
+    };
+    let client_sessions = match state.store.list_active_auth_clients(now_ms).await {
+        Ok(list) => list,
+        Err(err) => return Err(map_core_error(err)),
+    };
+    Ok(crate::auth::format_access_snapshot_event(
+        revision,
+        &pairing_links,
+        &client_sessions,
+        &state.auth,
+        subscriber_client_id,
+    ))
+}
+
+async fn subscribe_auth_access(
+    state: &Arc<DaemonState>,
+    auth: &crate::auth::AuthContext,
+    reply_tx: &mpsc::WeakSender<WsOutbound>,
+    subs: &ConnectionSubscriptions,
+    req_seq: u64,
+    start_after: Option<tokio::sync::oneshot::Receiver<()>>,
+) -> Result<Value, RpcError> {
+    // Subscribe before loading the snapshot so concurrent mutations cannot fall between the two.
+    let mut rx = state.auth.subscribe_access_changes();
+    let snapshot_revision = state.auth.current_access_revision();
+    let subscriber_client_id = auth.client_id().map(str::to_string);
+    let initial_snapshot =
+        match build_auth_access_snapshot(state, snapshot_revision, subscriber_client_id.as_deref())
+            .await
+        {
+            Ok(payload) => payload,
+            Err(err) => return Err(err),
+        };
+
+    if let Some(tx) = reply_tx.upgrade() {
+        let weak_state = Arc::downgrade(state);
+        let handle = tokio::spawn(async move {
+            if let Some(gate) = start_after {
+                let _ = gate.await;
+            }
+            if tx
+                .send(WsOutbound::text(ServerFrame::TopicEvent {
+                    topic: "auth.access".to_string(),
+                    payload: initial_snapshot,
+                }))
+                .await
+                .is_err()
+            {
+                return;
+            }
+
+            let mut last_revision = snapshot_revision;
+            loop {
+                match rx.recv().await {
+                    Ok(change) => {
+                        if change.revision <= last_revision {
+                            continue;
+                        }
+                        last_revision = change.revision;
+                        let Some(state) = weak_state.upgrade() else {
+                            break;
+                        };
+                        let payload = crate::auth::format_access_change_event(
+                            &change,
+                            &state.auth,
+                            subscriber_client_id.as_deref(),
+                        );
+                        if tx
+                            .send(WsOutbound::text(ServerFrame::TopicEvent {
+                                topic: "auth.access".to_string(),
+                                payload,
+                            }))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        let Some(state) = weak_state.upgrade() else {
+                            break;
+                        };
+                        let revision = state.auth.current_access_revision();
+                        let Ok(payload) = build_auth_access_snapshot(
+                            &state,
+                            revision,
+                            subscriber_client_id.as_deref(),
+                        )
+                        .await
+                        else {
+                            continue;
+                        };
+                        last_revision = revision;
+                        if tx
+                            .send(WsOutbound::text(ServerFrame::TopicEvent {
+                                topic: "auth.access".to_string(),
+                                payload,
+                            }))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+        subs.set_topic_task("auth.access", handle, req_seq);
+    }
+
+    Ok(serde_json::json!({ "subscribed": true }))
 }
 
 async fn create_new_project(

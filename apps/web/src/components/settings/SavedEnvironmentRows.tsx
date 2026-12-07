@@ -52,6 +52,7 @@ import {
   supportsDesktopAppUpdate,
 } from "~/versionSkew";
 import { hasCloudPublicConfig } from "~/cloud/publicConfig";
+import { KINGSCODE_SUPPORTS } from "../../kingsCodeFeatures";
 import { useT3ConnectTurnOn } from "~/cloud/useT3ConnectTurnOn";
 import { useCloudLinkController } from "~/cloud/useCloudLinkController";
 import { useManagedTunnelUsage } from "~/cloud/managedRelayState";
@@ -458,7 +459,7 @@ export function SavedBackendListRow({
             <RouteIcon />
             {routesOpen ? gt("Hide routes") : gt("Routes")}
           </MenuItem>
-          {mcpUrl ? (
+          {KINGSCODE_SUPPORTS.cloudRelay && mcpUrl ? (
             <MenuItem onClick={() => copyMcpUrl(mcpUrl, { url: mcpUrl })}>
               <T>Copy MCP URL</T>
             </MenuItem>
@@ -882,7 +883,7 @@ export function CloudLinkRow({
   readonly connectDeviceApproval: ConnectDeviceApprovalControl | null;
 }) {
   const gt = useGT();
-  if (!hasCloudPublicConfig()) return null;
+  if (!KINGSCODE_SUPPORTS.cloudRelay || !hasCloudPublicConfig()) return null;
   if (!canReadRelay) {
     return (
       <SettingsRow
@@ -935,6 +936,7 @@ export function CloudRemoteEnvironmentRows({
   readonly only?: EnvironmentId;
 }) {
   if (only !== undefined) {
+    if (!KINGSCODE_SUPPORTS.cloudRelay) return null;
     return (
       <CloudEnvironmentConnectRows
         only={only}
@@ -943,7 +945,7 @@ export function CloudRemoteEnvironmentRows({
       />
     );
   }
-  return hasCloudPublicConfig() ? (
+  return KINGSCODE_SUPPORTS.cloudRelay && hasCloudPublicConfig() ? (
     <CloudEnvironmentConnectRows
       primaryEnvironmentId={primaryEnvironmentId}
       savedEnvironments={savedEnvironments}

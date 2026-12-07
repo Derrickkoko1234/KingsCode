@@ -49,6 +49,7 @@ import {
 } from "react";
 
 import { hasCloudPublicConfig } from "~/cloud/publicConfig";
+import { KINGSCODE_SUPPORTS } from "../../kingsCodeFeatures";
 import { isElectron } from "~/env";
 import { useLiveRefresh } from "~/hooks/useLiveRefresh";
 import { useNowMinute } from "~/hooks/useNowMinute";
@@ -247,7 +248,13 @@ function useConnectMachines() {
   const discovery = useRelayEnvironmentDiscovery();
   const refresh = useAtomCommand(relayEnvironmentDiscovery.refresh, { reportFailure: false });
   const discoverIfUnasked = useEffectEvent(() => {
-    if (hasCloudPublicConfig() && !discovery.listed && !discovery.refreshing) void refresh();
+    if (
+      KINGSCODE_SUPPORTS.cloudRelay &&
+      hasCloudPublicConfig() &&
+      !discovery.listed &&
+      !discovery.refreshing
+    )
+      void refresh();
   });
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- one T3 Connect listing when the map mounts, the request the list makes on mount
   useEffect(() => {
@@ -549,7 +556,7 @@ export function EnvironmentsMap(
           onToggleStack={toggleStack}
         />
       </SettingsSearchTarget>
-      {linkRequest ? (
+      {KINGSCODE_SUPPORTS.peerLinks && linkRequest ? (
         <LinkEnvironmentDialog
           key={linkRequest.serial}
           environmentId={linkRequest.environmentId}
@@ -560,7 +567,7 @@ export function EnvironmentsMap(
           }
         />
       ) : null}
-      {batchRequest ? (
+      {KINGSCODE_SUPPORTS.peerLinks && batchRequest ? (
         <LinkSeveralEnvironmentsDialog
           key={batchRequest.serial}
           environmentId={batchRequest.environmentId}

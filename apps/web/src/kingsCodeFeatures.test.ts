@@ -1,7 +1,13 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vite-plus/test";
 
 import { isKeybindingCommandOffered } from "./components/settings/KeybindingsSettings.logic";
-import { searchSettings, settingsNavGroups } from "./components/settings/settingsSearch";
+import {
+  filterAvailableSettingsSearchItems,
+  searchSettings,
+  settingsForThisPlatform,
+  settingsNavGroups,
+} from "./components/settings/settingsSearch";
 import { KINGSCODE_SUPPORTS } from "./kingsCodeFeatures";
 
 describe("KingsCode feature gating", () => {
@@ -23,6 +29,8 @@ describe("KingsCode feature gating", () => {
       "/settings/projects",
       "/settings/source-control",
       "/settings/worktrees",
+      "/settings/connections",
+      "/settings/access",
       "/settings/maintenance",
       "/settings/labs",
       "/settings/about",
@@ -172,5 +180,57 @@ describe("KingsCode feature gating", () => {
   it("enables the welcome setup page and keeps its About settings search entry", () => {
     expect(KINGSCODE_SUPPORTS.welcomeSetup).toBe(true);
     expect(searchSettings("welcome page").some((item) => item.id === "welcome-page")).toBe(true);
+  });
+
+  it("enables serverless remote access while hiding cloud relay, guest links, peer links, SSH, and mobile app promos", () => {
+    expect(KINGSCODE_SUPPORTS.remoteAccess).toBe(true);
+    expect(KINGSCODE_SUPPORTS.cloudRelay).toBe(false);
+    expect(KINGSCODE_SUPPORTS.guestLinks).toBe(false);
+    expect(KINGSCODE_SUPPORTS.peerLinks).toBe(false);
+    expect(KINGSCODE_SUPPORTS.sshEnvironments).toBe(false);
+    expect(KINGSCODE_SUPPORTS.mobileApp).toBe(false);
+
+    // Even if cloud config and peer-link hosts were reported available, disabled flags keep them
+    // out of both Settings search and the Command Palette's settings items.
+    const available = filterAvailableSettingsSearchItems({
+      hasCloudPublicConfig: true,
+      hasEnvironment: true,
+      hasProviderSettingsEnvironment: true,
+      canManageLocalBackend: true,
+      isWslSettingsRowVisible: false,
+      hasThreadAutoSettlement: false,
+      managedTunnelActive: true,
+      hasPeerLinkHost: true,
+      hasPrimaryEnvironment: true,
+    });
+    const paletteSettingsIds = new Set(settingsForThisPlatform(available).map((item) => item.id));
+
+    expect(paletteSettingsIds.has("remote-environments")).toBe(true);
+    expect(paletteSettingsIds.has("connections-environment")).toBe(true);
+    expect(paletteSettingsIds.has("network-access")).toBe(true);
+
+    for (const hiddenId of [
+      "t3-connect",
+      "connect-device-approval",
+      "hold-webhooks-while-offline",
+      "publish-agent-activity",
+      "guest-links",
+      "linked-environments",
+      "linked-environments-beta",
+      "mobile-app",
+    ]) {
+      expect(paletteSettingsIds.has(hiddenId), hiddenId).toBe(false);
+    }
+
+    // Command Palette gates "Use KingsCode in another app (MCP)" on cloudRelay (off) while
+    // keeping "Connect an environment" available under remoteAccess (on).
+    const paletteSource = readFileSync(
+      new URL("./components/CommandPalette.tsx", import.meta.url),
+      "utf8",
+    );
+    expect(paletteSource).toContain(
+      'if (KINGSCODE_SUPPORTS.cloudRelay) {\n    actionItems.push({\n      kind: "action",\n      value: "action:use-in-another-app"',
+    );
+    expect(paletteSource).toContain("if (!KINGSCODE_SUPPORTS.remoteAccess) return [];");
   });
 });

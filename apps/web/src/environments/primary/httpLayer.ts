@@ -3,11 +3,14 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { FetchHttpClient, HttpClient, HttpClientError, HttpClientRequest } from "effect/http";
 
+import { isKingsCodeDaemonActive } from "../../client/daemonBootstrap";
 import { readDesktopPrimaryBearerToken } from "./desktopAuth";
 import { resolvePrimaryEnvironmentHttpUrl } from "./target";
 
 function isSameOriginBrowserPrimary(): boolean {
+  // The KingsCode daemon's CORS policy forbids credentialed requests; always use Bearer auth.
   if (
+    isKingsCodeDaemonActive() ||
     typeof window === "undefined" ||
     window.desktopBridge !== undefined ||
     !window.location.origin.startsWith("http")

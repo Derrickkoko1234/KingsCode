@@ -301,7 +301,6 @@ async fn environment_descriptor_and_cors_preflight() {
     let rejected_cases = [
         (expected_host.as_str(), Some("https://evil.example")),
         (expected_host.as_str(), Some("null")),
-        (expected_host.as_str(), None),
         ("evil.com", Some("tauri://localhost")),
     ];
     for (host, origin) in rejected_cases {
@@ -324,6 +323,29 @@ async fn environment_descriptor_and_cors_preflight() {
             );
         }
     }
+
+    // Missing Origin on a protected endpoint reaches the auth layer (401 without credentials)
+    // and never receives CORS headers.
+    let missing_origin_health = ok_or_panic(
+        Request::builder()
+            .method(Method::GET)
+            .uri("/api/health")
+            .header(header::HOST, &expected_host)
+            .body(Body::empty()),
+        "build missing origin health req",
+    );
+    let missing_origin_res = ok_or_panic(
+        app.clone().oneshot(missing_origin_health).await,
+        "missing origin health oneshot",
+    );
+    assert_eq!(missing_origin_res.status(), StatusCode::UNAUTHORIZED);
+    assert!(
+        missing_origin_res
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .is_none(),
+        "missing-Origin response must not set Access-Control-Allow-Origin"
+    );
 
     handle.shutdown().await;
 }

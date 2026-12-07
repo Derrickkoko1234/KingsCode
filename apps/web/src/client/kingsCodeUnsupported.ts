@@ -8,7 +8,6 @@ import {
   ORCHESTRATION_V2_WS_METHODS,
   WS_METHODS,
   WsRpcGroup,
-  type AuthAccessStreamEvent,
   type DeviceServiceState,
   type IssueTrackerConnectionList,
   type OrchestrationV2OlderSettledThreadsPage,
@@ -144,6 +143,7 @@ export const WIRED_RPC_METHODS: ReadonlySet<string> = new Set<string>([
   WS_METHODS.previewReportStatus,
   WS_METHODS.subscribePreviewEvents,
   WS_METHODS.subscribeDiscoveredLocalServers,
+  WS_METHODS.subscribeAuthAccess,
 ]);
 
 /**
@@ -183,15 +183,6 @@ export const EMPTY_RPC_VALUES: ReadonlyMap<string, unknown> = new Map<string, un
   [
     WS_METHODS.peerLinksNames,
     { links: [] } satisfies { readonly links: ReadonlyArray<PeerLinkName> },
-  ],
-  [
-    WS_METHODS.subscribeAuthAccess,
-    {
-      version: 1,
-      revision: 1,
-      type: "snapshot",
-      payload: { pairingLinks: [], clientSessions: [] },
-    } satisfies AuthAccessStreamEvent,
   ],
 
   // Source control, pull requests and issues (listings the GitHub CLI backs are wired instead)

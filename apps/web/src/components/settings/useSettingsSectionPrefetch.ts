@@ -2,6 +2,7 @@ import { RegistryContext } from "@effect/atom-react";
 import { useRouter } from "@tanstack/react-router";
 import { useContext } from "react";
 
+import { KINGSCODE_SUPPORTS } from "../../kingsCodeFeatures";
 import { peerLinkEnvironment, usePeerLinkHosts } from "../../state/peerLinks";
 import { serverEnvironment } from "../../state/server";
 import { sourceControlEnvironment } from "../../state/sourceControl";
@@ -32,7 +33,7 @@ export function useSettingsSectionPrefetch() {
         registry.mount(serverEnvironment.scheduledTasksLive(input))();
       }
     }
-    if (to === "/settings/connections") {
+    if (KINGSCODE_SUPPORTS.peerLinks && to === "/settings/connections") {
       for (const host of peerLinkHosts) {
         const input = { environmentId: host.environmentId, input: {} };
         registry.mount(peerLinkEnvironment.list(input))();

@@ -139,6 +139,8 @@ import {
   type ServerProviderUsageLimits,
   type UsagePricing,
   type UsageSummaryInput,
+  AuthAccessStreamError,
+  AuthAccessStreamEvent,
   AuthStandardClientScopes,
   CheckpointId,
   CheckpointRef,
@@ -395,8 +397,13 @@ import {
 import {
   ConnectionBlockedError,
   ConnectionTransientError,
+  type ConnectionAttemptError,
   type PreparedConnection,
 } from "@t3tools/client-runtime/connection";
+import {
+  applyAuthAccessStreamEvent,
+  EMPTY_AUTH_ACCESS_SNAPSHOT,
+} from "@t3tools/client-runtime/state/auth";
 import {
   RpcSessionFactory,
   type RpcSession,
@@ -497,7 +504,12 @@ import * as Stream from "effect/Stream";
 import { invoke } from "@tauri-apps/api/core";
 
 import { getKingsCodeDaemonBootstrap, getKingsCodeLocalEnvironmentId } from "./daemonBootstrap";
-import { DaemonRpcError, KingsCodeDaemonClient, getKingsCodeDaemonClient } from "./daemonClient";
+import {
+  DaemonAuthError,
+  DaemonRpcError,
+  KingsCodeDaemonClient,
+  getKingsCodeDaemonClient,
+} from "./daemonClient";
 import {
   answersFromElicitationContent,
   parseElicitationForm,
@@ -6745,6 +6757,30 @@ function createProviderInstallController({
   };
 }
 
+const isAuthAccessStreamEvent = Schema.is(AuthAccessStreamEvent);
+const decodeAuthAccessStreamEventOption = Schema.decodeUnknownOption(
+  Schema.toCodecJson(AuthAccessStreamEvent),
+);
+
+function decodeAuthAccessStreamEvent(raw: unknown): AuthAccessStreamEvent | null {
+  const decoded = decodeAuthAccessStreamEventOption(raw);
+  if (Option.isSome(decoded)) {
+    return decoded.value;
+  }
+  return isAuthAccessStreamEvent(raw) ? raw : null;
+}
+
+function mapAuthAccessSubscribeError(error: unknown): AuthAccessStreamError {
+  if (error instanceof DaemonRpcError && error.code === "forbidden") {
+    return new AuthAccessStreamError({
+      message: error.message || "Permission denied for auth access stream.",
+    });
+  }
+  return new AuthAccessStreamError({
+    message: error instanceof Error ? error.message : String(error),
+  });
+}
+
 function normalizeComparableUrl(rawUrl: string, defaultPath = ""): string | null {
   try {
     const parsed = new URL(rawUrl);
@@ -6827,14 +6863,16 @@ export function createKingsCodeRpcSessionLayer(
             catch: (cause) => (cause instanceof Error ? cause : new Error(String(cause))),
           });
 
-        const closedDeferred = yield* Deferred.make<never, ConnectionTransientError>();
+        const closedDeferred = yield* Deferred.make<never, ConnectionAttemptError>();
         let sessionActive = true;
         let unlistenConnectionState: () => void = () => undefined;
+        let unlistenAuthError: () => void = () => undefined;
         // Registered before connect, bootstrap, and subscription finalizers so LIFO teardown
         // disposes owned per-connection clients (or resets the local singleton) even if connect fails.
         yield* Effect.addFinalizer(() =>
           Effect.sync(() => {
             sessionActive = false;
+            unlistenAuthError();
             unlistenConnectionState();
             if (ownsDaemonClient) {
               daemonClient.dispose();
@@ -6847,16 +6885,44 @@ export function createKingsCodeRpcSessionLayer(
         yield* Effect.tryPromise({
           try: () => daemonClient.ensureConnected(),
           catch: (cause) =>
-            new ConnectionTransientError({
-              reason: "transport",
-              detail:
-                cause instanceof Error
-                  ? cause.message
-                  : `Could not connect to KingsCode daemon for ${connection.label}.`,
-              hop: "server",
-              via: "direct",
-            }),
+            cause instanceof DaemonAuthError
+              ? new ConnectionBlockedError({
+                  reason: "authentication",
+                  detail: cause.message,
+                  hop: "server",
+                  via: "direct",
+                })
+              : new ConnectionTransientError({
+                  reason: "transport",
+                  detail:
+                    cause instanceof Error
+                      ? cause.message
+                      : `Could not connect to KingsCode daemon for ${connection.label}.`,
+                  hop: "server",
+                  via: "direct",
+                }),
         });
+
+        // Listen for mid-session revocation (`auth_err`) before socket disconnect so the
+        // supervisor enters the blocked auth-error state instead of retrying forever.
+        unlistenAuthError =
+          typeof daemonClient.onAuthError === "function"
+            ? daemonClient.onAuthError((authError) => {
+                if (sessionActive) {
+                  Deferred.doneUnsafe(
+                    closedDeferred,
+                    Exit.fail(
+                      new ConnectionBlockedError({
+                        reason: "authentication",
+                        detail: authError.message,
+                        hop: "server",
+                        via: "direct",
+                      }),
+                    ),
+                  );
+                }
+              })
+            : () => undefined;
 
         unlistenConnectionState =
           typeof daemonClient.onConnectionStateChange === "function"
@@ -7653,6 +7719,12 @@ export function createKingsCodeRpcSessionLayer(
         const localServerSubscribers = new Set<(list: DiscoveredLocalServerList) => void>();
         let latestLocalServers: DiscoveredLocalServerList | null = null;
         let localServerTopicUnlisten: (() => void) | null = null;
+        const authAccessSubscribers = new Set<{
+          readonly onEvent: (event: AuthAccessStreamEvent) => void;
+          readonly onError: (error: AuthAccessStreamError) => void;
+        }>();
+        let latestAuthAccessSnapshotEvent: AuthAccessStreamEvent | null = null;
+        let authAccessTopicUnlisten: (() => void) | null = null;
         const mapDaemonLocalServers = (
           result: LocalServersListResult,
         ): DiscoveredLocalServerList => ({
@@ -7681,6 +7753,12 @@ export function createKingsCodeRpcSessionLayer(
             if (localServerTopicUnlisten) {
               localServerTopicUnlisten();
               localServerTopicUnlisten = null;
+            }
+            authAccessSubscribers.clear();
+            latestAuthAccessSnapshotEvent = null;
+            if (authAccessTopicUnlisten) {
+              authAccessTopicUnlisten();
+              authAccessTopicUnlisten = null;
             }
           }),
         );
@@ -12704,6 +12782,87 @@ export function createKingsCodeRpcSessionLayer(
                 ),
               );
             }
+            case WS_METHODS.subscribeAuthAccess: {
+              return Stream.callback<AuthAccessStreamEvent, AuthAccessStreamError>((queue) =>
+                Effect.acquireRelease(
+                  Effect.sync(() => {
+                    let active = true;
+                    const subscriber = {
+                      onEvent: (event: AuthAccessStreamEvent) => {
+                        if (!active) return;
+                        Queue.offerUnsafe(queue, event);
+                      },
+                      onError: (error: AuthAccessStreamError) => {
+                        if (!active) return;
+                        Queue.failCauseUnsafe(queue, Cause.fail(error));
+                      },
+                    };
+                    const wasEmpty = authAccessSubscribers.size === 0;
+                    authAccessSubscribers.add(subscriber);
+                    if (latestAuthAccessSnapshotEvent !== null) {
+                      Queue.offerUnsafe(queue, latestAuthAccessSnapshotEvent);
+                    }
+                    if (wasEmpty) {
+                      // Register topic listener before sending the subscribe RPC so the initial
+                      // snapshot frame cannot race ahead of listener attachment.
+                      authAccessTopicUnlisten = daemonClient.subscribeTopic(
+                        "auth.access",
+                        (raw) => {
+                          const decoded = decodeAuthAccessStreamEvent(raw);
+                          if (decoded === null) {
+                            console.warn("[KingsCode] Ignored malformed auth.access event:", raw);
+                            return;
+                          }
+                          const previousSnapshot =
+                            latestAuthAccessSnapshotEvent?.type === "snapshot"
+                              ? latestAuthAccessSnapshotEvent.payload
+                              : EMPTY_AUTH_ACCESS_SNAPSHOT;
+                          latestAuthAccessSnapshotEvent = {
+                            version: 1,
+                            revision: decoded.revision,
+                            type: "snapshot",
+                            payload: applyAuthAccessStreamEvent(previousSnapshot, decoded),
+                          };
+                          for (const sub of authAccessSubscribers) {
+                            sub.onEvent(decoded);
+                          }
+                        },
+                      );
+                      void daemonClient
+                        .request<{ readonly subscribed?: boolean }>("auth.access_subscribe", {})
+                        .catch((err) => {
+                          const mapped = mapAuthAccessSubscribeError(err);
+                          latestAuthAccessSnapshotEvent = null;
+                          if (authAccessTopicUnlisten) {
+                            authAccessTopicUnlisten();
+                            authAccessTopicUnlisten = null;
+                          }
+                          const pending = [...authAccessSubscribers];
+                          authAccessSubscribers.clear();
+                          for (const sub of pending) {
+                            sub.onError(mapped);
+                          }
+                        });
+                    }
+                    return () => {
+                      active = false;
+                      const hadSubscriber = authAccessSubscribers.delete(subscriber);
+                      if (hadSubscriber && authAccessSubscribers.size === 0) {
+                        latestAuthAccessSnapshotEvent = null;
+                        if (authAccessTopicUnlisten) {
+                          authAccessTopicUnlisten();
+                          authAccessTopicUnlisten = null;
+                        }
+                        void daemonClient
+                          .request("auth.access_unsubscribe", {})
+                          .catch(() => undefined);
+                      }
+                    };
+                  }),
+                  (cleanup) => Effect.sync(cleanup),
+                ),
+              );
+            }
             default:
               return answerUnsupportedRpc(method);
           }
@@ -12724,12 +12883,19 @@ export function createKingsCodeRpcSessionLayer(
         const probe = Effect.tryPromise({
           try: () => daemonClient.request<SystemInfo>("system.info"),
           catch: (cause) =>
-            new ConnectionTransientError({
-              reason: "transport",
-              detail: cause instanceof Error ? cause.message : String(cause),
-              hop: "server",
-              via: "direct",
-            }),
+            cause instanceof DaemonAuthError
+              ? new ConnectionBlockedError({
+                  reason: "authentication",
+                  detail: cause.message,
+                  hop: "server",
+                  via: "direct",
+                })
+              : new ConnectionTransientError({
+                  reason: "transport",
+                  detail: cause instanceof Error ? cause.message : String(cause),
+                  hop: "server",
+                  via: "direct",
+                }),
         }).pipe(Effect.asVoid);
 
         return {

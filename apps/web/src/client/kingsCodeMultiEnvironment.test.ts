@@ -13,15 +13,20 @@ import {
 } from "@t3tools/client-runtime/connection";
 import { RpcSessionFactory } from "@t3tools/client-runtime/rpc";
 import {
+  AuthAccessStreamError,
+  AuthSessionId,
   EnvironmentId,
   ORCHESTRATION_V2_WS_METHODS,
   WS_METHODS,
+  type AuthAccessStreamEvent,
   type FilesystemBrowseResult,
   type OrchestrationV2ShellStreamItem,
   type ServerLifecycleStreamEvent,
 } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
@@ -39,7 +44,11 @@ interface MockDaemonConfig {
   readonly projects: ReadonlyArray<DaemonProject>;
   readonly threads: ReadonlyArray<DaemonThread>;
   readonly envHealth: EnvHealth;
-  readonly onRequest?: (method: string, params: unknown) => unknown;
+  readonly onRequest?: (
+    method: string,
+    params: unknown,
+    socket: MultiDaemonWebSocket,
+  ) => unknown | { readonly __rpcError: { readonly code: string; readonly message: string } };
 }
 
 class MultiDaemonWebSocket {
@@ -113,6 +122,23 @@ class MultiDaemonWebSocket {
       queueMicrotask(() => {
         if (this.readyState !== MultiDaemonWebSocket.OPEN) return;
         const result = this.handleRpc(method, params);
+        if (
+          typeof result === "object" &&
+          result !== null &&
+          "__rpcError" in result &&
+          typeof (result as { __rpcError?: unknown }).__rpcError === "object"
+        ) {
+          this.dispatch("message", {
+            data: JSON.stringify({
+              type: "res",
+              id,
+              ok: false,
+              result: null,
+              error: (result as { __rpcError: { code: string; message: string } }).__rpcError,
+            }),
+          });
+          return;
+        }
         this.dispatch("message", {
           data: JSON.stringify({ type: "res", id, ok: true, result }),
         });
@@ -127,8 +153,13 @@ class MultiDaemonWebSocket {
     this.dispatch("close", {});
   }
 
+  emitServerFrame(frame: Record<string, unknown>): void {
+    if (this.readyState !== MultiDaemonWebSocket.OPEN) return;
+    this.dispatch("message", { data: JSON.stringify(frame) });
+  }
+
   private handleRpc(method: string, params: unknown): unknown {
-    const custom = this.config.onRequest?.(method, params);
+    const custom = this.config.onRequest?.(method, params, this);
     if (custom !== undefined) return custom;
     switch (method) {
       case "system.info":
@@ -527,5 +558,242 @@ describe("multi-environment KingsCode sessions", () => {
     expect(outcome.openEditorError.message).toBe(
       "Open in editor is only available for this computer.",
     );
+  });
+
+  it("streams auth.access snapshot and upsert events, unsubscribes on finalization, and maps forbidden to AuthAccessStreamError", async () => {
+    vi.stubGlobal("WebSocket", MultiDaemonWebSocket);
+    setKingsCodeDaemonBootstrap({
+      httpUrl: "http://127.0.0.1:43123",
+      wsUrl: "ws://127.0.0.1:43123/ws",
+      token: "token-local",
+    });
+
+    MultiDaemonWebSocket.handlersByWsPrefix.set("ws://127.0.0.1:43123/ws", {
+      environmentId: ENV_A,
+      label: "MacBook Pro",
+      token: "token-local",
+      projects: [],
+      threads: [],
+      envHealth: makeEnvHealth("/bin/zsh"),
+      onRequest: (method, _params, socket) => {
+        if (method === "auth.access_subscribe") {
+          queueMicrotask(() => {
+            socket.emitServerFrame({
+              type: "topic_event",
+              topic: "auth.access",
+              payload: {
+                version: 1,
+                revision: 1,
+                type: "snapshot",
+                payload: {
+                  pairingLinks: [],
+                  clientSessions: [
+                    {
+                      sessionId: "sess-owner",
+                      subject: "owner",
+                      scopes: ["access:read", "access:write"],
+                      permissions: ["access:read", "access:write"],
+                      method: "bearer-access-token",
+                      client: { deviceType: "desktop", label: "MacBook Pro" },
+                      issuedAt: "2026-12-07T10:00:00.000Z",
+                      expiresAt: "2026-12-08T10:00:00.000Z",
+                      lastConnectedAt: "2026-12-07T10:05:00.000Z",
+                      connected: true,
+                      current: true,
+                    },
+                  ],
+                },
+              },
+            });
+            socket.emitServerFrame({
+              type: "topic_event",
+              topic: "auth.access",
+              payload: {
+                version: 1,
+                revision: 2,
+                type: "pairingLinkUpserted",
+                payload: {
+                  id: "link-1",
+                  scopes: ["orchestration:read"],
+                  permissions: ["orchestration:read"],
+                  subject: "paired",
+                  label: "iPad",
+                  createdAt: "2026-12-07T10:10:00.000Z",
+                  expiresAt: "2026-12-07T11:10:00.000Z",
+                },
+              },
+            });
+          });
+          return { subscribed: true };
+        }
+        if (method === "auth.access_unsubscribe") {
+          return { unsubscribed: true };
+        }
+        return undefined;
+      },
+    });
+
+    MultiDaemonWebSocket.handlersByWsPrefix.set("ws://127.0.0.1:43124/ws", {
+      environmentId: ENV_B,
+      label: "Read-only Remote",
+      token: "token-readonly",
+      projects: [],
+      threads: [],
+      envHealth: makeEnvHealth("/bin/bash"),
+      onRequest: (method) => {
+        if (method === "auth.access_subscribe") {
+          return {
+            __rpcError: {
+              code: "forbidden",
+              message: "Missing access:read scope.",
+            },
+          };
+        }
+        return undefined;
+      },
+    });
+
+    const localConn: PreparedConnection = {
+      environmentId: ENV_A,
+      label: "MacBook Pro",
+      httpBaseUrl: "http://127.0.0.1:43123",
+      socketUrl: "ws://127.0.0.1:43123/ws",
+      httpAuthorization: { _tag: "Bearer", token: "token-local" },
+      target: PrimaryConnectionTarget.make({
+        environmentId: ENV_A,
+        label: "MacBook Pro",
+        httpBaseUrl: "http://127.0.0.1:43123",
+        wsBaseUrl: "ws://127.0.0.1:43123/ws",
+      }),
+    };
+    const remoteConn: PreparedConnection = {
+      environmentId: ENV_B,
+      label: "Read-only Remote",
+      httpBaseUrl: "http://127.0.0.1:43124",
+      socketUrl: "ws://127.0.0.1:43124/ws",
+      httpAuthorization: { _tag: "Bearer", token: "token-readonly" },
+      target: BearerConnectionTarget.make({
+        environmentId: ENV_B,
+        label: "Read-only Remote",
+        connectionId: "conn-b",
+      }),
+    };
+
+    const outcome = await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const factory = yield* RpcSessionFactory;
+          const localSession = yield* factory.connect(localConn);
+          const remoteSession = yield* factory.connect(remoteConn);
+
+          const events = yield* (
+            localSession.client[WS_METHODS.subscribeAuthAccess]({}) as Stream.Stream<
+              AuthAccessStreamEvent,
+              AuthAccessStreamError
+            >
+          ).pipe(Stream.take(2), Stream.runCollect);
+
+          const forbiddenError = yield* (
+            remoteSession.client[WS_METHODS.subscribeAuthAccess]({}) as Stream.Stream<
+              AuthAccessStreamEvent,
+              AuthAccessStreamError
+            >
+          ).pipe(Stream.runCollect, Effect.flip);
+
+          return { events: [...events], forbiddenError };
+        }),
+      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer())),
+    );
+
+    expect(outcome.events).toHaveLength(2);
+    const [snapshotEvent, upsertEvent] = outcome.events;
+    expect(snapshotEvent?.type).toBe("snapshot");
+    if (snapshotEvent?.type === "snapshot") {
+      expect(snapshotEvent.payload.clientSessions).toHaveLength(1);
+      expect(snapshotEvent.payload.clientSessions[0]?.sessionId).toBe(
+        AuthSessionId.make("sess-owner"),
+      );
+      expect(DateTime.formatIso(snapshotEvent.payload.clientSessions[0]!.issuedAt)).toBe(
+        "2026-12-07T10:00:00.000Z",
+      );
+    }
+    expect(upsertEvent?.type).toBe("pairingLinkUpserted");
+    if (upsertEvent?.type === "pairingLinkUpserted") {
+      expect(upsertEvent.payload.id).toBe("link-1");
+      expect(upsertEvent.payload.label).toBe("iPad");
+      expect(DateTime.formatIso(upsertEvent.payload.expiresAt)).toBe("2026-12-07T11:10:00.000Z");
+    }
+
+    expect(MultiDaemonWebSocket.instances[0]!.rpcMethods.map((call) => call.method)).toContain(
+      "auth.access_subscribe",
+    );
+    expect(MultiDaemonWebSocket.instances[0]!.rpcMethods.map((call) => call.method)).toContain(
+      "auth.access_unsubscribe",
+    );
+
+    expect(outcome.forbiddenError).toBeInstanceOf(AuthAccessStreamError);
+    expect(outcome.forbiddenError.message).toBe("Missing access:read scope.");
+  });
+
+  it("maps WebSocket auth_err on handshake and live revocation to ConnectionBlockedError(authentication)", async () => {
+    vi.stubGlobal("WebSocket", MultiDaemonWebSocket);
+    setKingsCodeDaemonBootstrap({
+      httpUrl: "http://127.0.0.1:43123",
+      wsUrl: "ws://127.0.0.1:43123/ws",
+      token: "token-local",
+    });
+
+    MultiDaemonWebSocket.handlersByWsPrefix.set("ws://127.0.0.1:43124/ws", {
+      environmentId: ENV_B,
+      label: "Linux GPU Box",
+      token: "token-valid",
+      projects: [],
+      threads: [],
+      envHealth: makeEnvHealth("/bin/bash"),
+    });
+
+    const baseRemote: Omit<PreparedConnection, "httpAuthorization"> = {
+      environmentId: ENV_B,
+      label: "Linux GPU Box",
+      httpBaseUrl: "http://127.0.0.1:43124",
+      socketUrl: "ws://127.0.0.1:43124/ws",
+      target: BearerConnectionTarget.make({
+        environmentId: ENV_B,
+        label: "Linux GPU Box",
+        connectionId: "conn-b",
+      }),
+    };
+
+    const handshakeError = await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const factory = yield* RpcSessionFactory;
+          return yield* factory
+            .connect({ ...baseRemote, httpAuthorization: { _tag: "Bearer", token: "revoked" } })
+            .pipe(Effect.flip);
+        }),
+      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer())),
+    );
+    expect(handshakeError).toBeInstanceOf(ConnectionBlockedError);
+    expect(handshakeError.reason).toBe("authentication");
+
+    const liveRevocationError = await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const factory = yield* RpcSessionFactory;
+          const session = yield* factory.connect({
+            ...baseRemote,
+            httpAuthorization: { _tag: "Bearer", token: "token-valid" },
+          });
+          const closedFiber = yield* Effect.forkChild(Effect.flip(session.closed));
+          const liveSocket = MultiDaemonWebSocket.instances.at(-1)!;
+          liveSocket.emitServerFrame({ type: "auth_err", message: "Session revoked" });
+          return yield* Fiber.join(closedFiber);
+        }),
+      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer())),
+    );
+    expect(liveRevocationError).toBeInstanceOf(ConnectionBlockedError);
+    expect(liveRevocationError.reason).toBe("authentication");
+    expect(liveRevocationError.detail).toContain("Session revoked");
   });
 });

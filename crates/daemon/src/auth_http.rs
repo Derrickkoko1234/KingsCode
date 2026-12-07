@@ -1,0 +1,959 @@
+//! HTTP endpoints for remote-control authentication, OAuth token exchange,
+//! browser cookie sessions, WebSocket ticket minting, and pairing/client management.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use axum::Json;
+use axum::body::to_bytes;
+use axum::extract::{ConnectInfo, Path as AxumPath, Request, State};
+use axum::http::{Extensions, HeaderMap, HeaderValue, StatusCode, Uri, header};
+use axum::response::{IntoResponse, Response};
+use kingscode_core::{NewAuthClient, NewAuthPairingToken};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use crate::DaemonState;
+use crate::auth::{
+    ACCESS_TOKEN_TTL_MS, ACCESS_TOKEN_TTL_SECS, AuthAccessChangeKind, AuthContext, AuthResolution,
+    PAIRING_TOKEN_TTL_MS, Principal, SESSION_COOKIE_NAME, WsTicketUse, auth_invalid_response,
+    generate_pairing_code, generate_random_hex_256, iso_utc_from_ms, legacy_scopes_for,
+    normalize_pairing_code, parse_stored_scopes, resolve_request_auth, serialize_stored_scopes,
+    sha256_hex,
+};
+use crate::auth_scope::{AuthScope, format_scope_list, parse_scope_list};
+
+const MAX_AUTH_BODY_BYTES: usize = 64 * 1024;
+const AUTH_TOKEN_EXCHANGE_GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:token-exchange";
+const AUTH_ACCESS_TOKEN_TYPE: &str = "urn:ietf:params:oauth:token-type:access_token";
+const AUTH_ENVIRONMENT_BOOTSTRAP_TOKEN_TYPE: &str =
+    "urn:t3:params:oauth:token-type:environment-bootstrap";
+
+fn request_invalid_response(reason: &'static str) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({
+            "_tag": "EnvironmentRequestInvalidError",
+            "code": "invalid_request",
+            "reason": reason,
+            "traceId": Uuid::new_v4().to_string(),
+        })),
+    )
+        .into_response()
+}
+
+fn operation_forbidden_response(reason: &'static str) -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        Json(json!({
+            "_tag": "EnvironmentOperationForbiddenError",
+            "code": "operation_forbidden",
+            "reason": reason,
+            "traceId": Uuid::new_v4().to_string(),
+        })),
+    )
+        .into_response()
+}
+
+fn rate_limited_response(retry_after_seconds: u64) -> Response {
+    let mut response = (
+        StatusCode::TOO_MANY_REQUESTS,
+        Json(json!({
+            "_tag": "EnvironmentRateLimitedError",
+            "code": "rate_limited",
+            "retryAfterSeconds": retry_after_seconds,
+            "message": "Too many failed pairing attempts. Try again later.",
+            "traceId": Uuid::new_v4().to_string(),
+        })),
+    )
+        .into_response();
+    if let Ok(value) = HeaderValue::from_str(&retry_after_seconds.to_string()) {
+        response.headers_mut().insert(header::RETRY_AFTER, value);
+    }
+    response
+}
+
+fn internal_error_response(reason: &'static str, detail: Option<String>) -> Response {
+    let mut object = serde_json::Map::new();
+    object.insert("_tag".to_string(), json!("EnvironmentInternalError"));
+    object.insert("code".to_string(), json!("internal_error"));
+    object.insert("reason".to_string(), json!(reason));
+    if let Some(text) = detail {
+        object.insert("detail".to_string(), json!(text));
+    }
+    object.insert("traceId".to_string(), json!(Uuid::new_v4().to_string()));
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(Value::Object(object)),
+    )
+        .into_response()
+}
+
+fn peer_ip_key(extensions: &Extensions) -> String {
+    match extensions.get::<ConnectInfo<SocketAddr>>() {
+        Some(ConnectInfo(addr)) => addr.ip().to_string(),
+        None => "unknown".to_string(),
+    }
+}
+
+fn is_https_request(headers: &HeaderMap, uri: &Uri) -> bool {
+    if uri
+        .scheme_str()
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https"))
+    {
+        return true;
+    }
+    headers
+        .get("x-forwarded-proto")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(',').next())
+        .is_some_and(|first| first.trim().eq_ignore_ascii_case("https"))
+}
+
+fn build_session_cookie_header(raw_token: &str, max_age_secs: i64, is_https: bool) -> String {
+    let secure_attr = if is_https { "; Secure" } else { "" };
+    format!(
+        "{SESSION_COOKIE_NAME}={raw_token}; HttpOnly; SameSite=Lax; Path=/; Max-Age={max_age_secs}{secure_attr}"
+    )
+}
+
+fn server_auth_descriptor(state: &DaemonState) -> Value {
+    let policy = if state.machine_kind == "desktop" {
+        "desktop-managed-local"
+    } else {
+        "remote-reachable"
+    };
+    json!({
+        "policy": policy,
+        "bootstrapMethods": ["desktop-bootstrap", "one-time-token"],
+        "sessionMethods": ["bearer-access-token", "browser-session-cookie"],
+        "sessionCookieName": SESSION_COOKIE_NAME,
+        "serverUpdateScope": AuthScope::EnvironmentMaintain.as_str(),
+    })
+}
+
+fn map_mcp_client_scopes(access: &str) -> Option<Vec<AuthScope>> {
+    match access {
+        "read-only" => Some(vec![AuthScope::OrchestrationRead]),
+        "full-access" => Some(vec![
+            AuthScope::OrchestrationRead,
+            AuthScope::OrchestrationOperate,
+            AuthScope::SettingsWrite,
+            AuthScope::SourceControlWrite,
+        ]),
+        "approval-required" | "auto-accept-edits" | "auto" => Some(vec![
+            AuthScope::OrchestrationRead,
+            AuthScope::OrchestrationOperate,
+        ]),
+        _ => None,
+    }
+}
+
+fn map_client_surface(client_kind: &str, client_device_type: Option<&str>) -> &'static str {
+    if client_kind == "peer_link" {
+        return "peer";
+    }
+    match client_device_type {
+        Some("desktop") => "desktop",
+        Some("mobile" | "tablet") => "mobile-web",
+        Some("bot") => "cli",
+        _ => "web",
+    }
+}
+
+async fn read_body_bytes(
+    request: Request,
+) -> Result<(HeaderMap, Uri, Extensions, Vec<u8>), Response> {
+    let (parts, body) = request.into_parts();
+    let bytes = match to_bytes(body, MAX_AUTH_BODY_BYTES).await {
+        Ok(bytes) => bytes.to_vec(),
+        Err(_) => return Err(request_invalid_response("invalid_command")),
+    };
+    Ok((parts.headers, parts.uri, parts.extensions, bytes))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct TokenExchangeBody {
+    grant_type: Option<String>,
+    subject_token: Option<String>,
+    subject_token_type: Option<String>,
+    requested_token_type: Option<String>,
+    scope: Option<String>,
+    client_label: Option<String>,
+    client_device_type: Option<String>,
+    #[allow(dead_code)]
+    client_os: Option<String>,
+}
+
+fn parse_token_exchange_body(headers: &HeaderMap, bytes: &[u8]) -> Result<TokenExchangeBody, ()> {
+    let is_json_content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().contains("application/json"));
+
+    if is_json_content_type {
+        return serde_json::from_slice(bytes).map_err(|_| ());
+    }
+
+    let mut body = TokenExchangeBody::default();
+    let mut saw_any = false;
+    for (key, value) in url::form_urlencoded::parse(bytes) {
+        saw_any = true;
+        match key.as_ref() {
+            "grant_type" => body.grant_type = Some(value.into_owned()),
+            "subject_token" => body.subject_token = Some(value.into_owned()),
+            "subject_token_type" => body.subject_token_type = Some(value.into_owned()),
+            "requested_token_type" => body.requested_token_type = Some(value.into_owned()),
+            "scope" => body.scope = Some(value.into_owned()),
+            "client_label" => body.client_label = Some(value.into_owned()),
+            "client_device_type" => body.client_device_type = Some(value.into_owned()),
+            "client_os" => body.client_os = Some(value.into_owned()),
+            _ => {}
+        }
+    }
+
+    // Fallback to JSON if a caller omitted `Content-Type: application/json` but sent JSON.
+    let trimmed = bytes
+        .iter()
+        .copied()
+        .find(|byte| !byte.is_ascii_whitespace());
+    if (!saw_any || body.grant_type.is_none()) && trimmed == Some(b'{') {
+        if let Ok(parsed) = serde_json::from_slice::<TokenExchangeBody>(bytes) {
+            return Ok(parsed);
+        }
+    }
+
+    Ok(body)
+}
+
+#[derive(Debug, Deserialize)]
+struct BrowserSessionBody {
+    credential: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct CreatePairingTokenBody {
+    label: Option<String>,
+    scopes: Option<Vec<String>>,
+    access: Option<String>,
+    purpose: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RevokePairingLinkBody {
+    id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RevokeClientSessionBody {
+    session_id: String,
+}
+
+/// `GET /api/auth/session` — returns the daemon's auth descriptor and, if the caller
+/// presents a valid Bearer token or `kingscode_session` cookie, the caller's scopes and session.
+pub async fn session_handler(State(state): State<Arc<DaemonState>>, request: Request) -> Response {
+    let auth_descriptor = server_auth_descriptor(&state);
+    match resolve_request_auth(&state, request.headers()).await {
+        AuthResolution::Authenticated(ctx) => {
+            let scopes = legacy_scopes_for(&ctx.scopes);
+            let mut body = serde_json::Map::new();
+            body.insert("authenticated".to_string(), json!(true));
+            body.insert("auth".to_string(), auth_descriptor);
+            body.insert("scopes".to_string(), json!(scopes));
+            body.insert("permissions".to_string(), json!(ctx.scopes));
+            body.insert(
+                "sessionMethod".to_string(),
+                json!(ctx.session_method().as_str()),
+            );
+            if let Some(client_id) = ctx.client_id() {
+                body.insert("sessionId".to_string(), json!(client_id));
+            }
+            if let Some(expires_at_ms) = ctx.expires_at_ms {
+                body.insert(
+                    "expiresAt".to_string(),
+                    json!(iso_utc_from_ms(expires_at_ms)),
+                );
+            }
+            (StatusCode::OK, Json(Value::Object(body))).into_response()
+        }
+        AuthResolution::MissingCredential | AuthResolution::InvalidCredential => (
+            StatusCode::OK,
+            Json(json!({
+                "authenticated": false,
+                "auth": auth_descriptor,
+            })),
+        )
+            .into_response(),
+    }
+}
+
+/// `POST /oauth/token` — exchanges a one-time pairing code (`environment-bootstrap`) for a
+/// persistent scoped Bearer access token. Rejects DPoP and access-token renewal requests.
+pub async fn oauth_token_handler(
+    State(state): State<Arc<DaemonState>>,
+    request: Request,
+) -> Response {
+    let (headers, _uri, extensions, bytes) = match read_body_bytes(request).await {
+        Ok(parts) => parts,
+        Err(resp) => return resp,
+    };
+
+    if headers.contains_key("dpop") {
+        return request_invalid_response("invalid_command");
+    }
+
+    let body = match parse_token_exchange_body(&headers, &bytes) {
+        Ok(parsed) => parsed,
+        Err(()) => return request_invalid_response("invalid_command"),
+    };
+
+    if body.grant_type.as_deref() != Some(AUTH_TOKEN_EXCHANGE_GRANT_TYPE) {
+        return request_invalid_response("invalid_command");
+    }
+    if body.requested_token_type.as_deref() != Some(AUTH_ACCESS_TOKEN_TYPE) {
+        return request_invalid_response("invalid_command");
+    }
+    match body.subject_token_type.as_deref() {
+        Some(AUTH_ENVIRONMENT_BOOTSTRAP_TOKEN_TYPE) => {}
+        // DPoP / access-token self-renewal is intentionally unsupported on KingsCode.
+        Some(AUTH_ACCESS_TOKEN_TYPE) | Some(_) | None => {
+            return request_invalid_response("invalid_command");
+        }
+    }
+
+    let raw_subject_token = match body
+        .subject_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(token) => token,
+        None => return auth_invalid_response("missing_credential"),
+    };
+
+    let requested_scopes = match body
+        .scope
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(raw_scope) => {
+            let parsed = parse_scope_list([raw_scope]);
+            if parsed.is_empty() {
+                return request_invalid_response("invalid_scope");
+            }
+            Some(parsed)
+        }
+        None => None,
+    };
+
+    let peer_key = peer_ip_key(&extensions);
+    let now_ms = crate::now_ms();
+    if let Err(retry_after_secs) = state.auth.check_pairing_rate_limit(&peer_key, now_ms) {
+        return rate_limited_response(retry_after_secs);
+    }
+
+    let normalized_code = normalize_pairing_code(raw_subject_token);
+    let code_hash = sha256_hex(&normalized_code);
+
+    // Check pairing token and scope intersection before atomically consuming so a bad scope
+    // request does not burn a valid one-time pairing code.
+    let candidate = match state
+        .store
+        .find_active_auth_pairing_token_by_hash(&code_hash, now_ms)
+        .await
+    {
+        Ok(Some(record)) => record,
+        Ok(None) => {
+            state.auth.record_pairing_failure(&peer_key, now_ms);
+            return auth_invalid_response("invalid_credential");
+        }
+        Err(_) => return internal_error_response("bootstrap_validation_failed", None),
+    };
+
+    let pairing_scopes = parse_stored_scopes(&candidate.scopes_json);
+    let granted_scopes: Vec<AuthScope> = match requested_scopes {
+        Some(requested) => {
+            let intersection: Vec<AuthScope> = pairing_scopes
+                .iter()
+                .copied()
+                .filter(|scope| requested.contains(scope))
+                .collect();
+            if intersection.is_empty() {
+                return request_invalid_response("scope_not_granted");
+            }
+            intersection
+        }
+        None => pairing_scopes,
+    };
+    if granted_scopes.is_empty() {
+        return request_invalid_response("scope_not_granted");
+    }
+
+    let consumed = match state
+        .store
+        .consume_auth_pairing_token_by_hash(&code_hash, now_ms)
+        .await
+    {
+        Ok(Some(record)) => record,
+        Ok(None) => {
+            state.auth.record_pairing_failure(&peer_key, now_ms);
+            return auth_invalid_response("invalid_credential");
+        }
+        Err(_) => return internal_error_response("bootstrap_validation_failed", None),
+    };
+
+    let raw_access_token = match generate_random_hex_256() {
+        Ok(token) => token,
+        Err(_) => return internal_error_response("access_token_issuance_failed", None),
+    };
+    let scopes_json = match serialize_stored_scopes(&granted_scopes) {
+        Ok(json_str) => json_str,
+        Err(_) => return internal_error_response("access_token_issuance_failed", None),
+    };
+
+    let client_id = Uuid::new_v4().to_string();
+    let label = match body
+        .client_label
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(label) => label.to_string(),
+        None => {
+            let pairing_label = consumed.label.trim();
+            if pairing_label.is_empty() {
+                "Remote client".to_string()
+            } else {
+                pairing_label.to_string()
+            }
+        }
+    };
+    let client_surface = map_client_surface(
+        &consumed.client_kind,
+        body.client_device_type.as_deref().map(str::trim),
+    );
+    let expires_at_ms = now_ms.saturating_add(ACCESS_TOKEN_TTL_MS);
+
+    let client_record = match state
+        .store
+        .insert_auth_client(NewAuthClient {
+            id: client_id,
+            label,
+            client_surface: client_surface.to_string(),
+            token_hash: sha256_hex(&raw_access_token),
+            scopes_json,
+            peer_environment_id: None,
+            mcp_access_json: None,
+            created_at_ms: now_ms,
+            expires_at_ms: Some(expires_at_ms),
+        })
+        .await
+    {
+        Ok(record) => record,
+        Err(_) => return internal_error_response("access_token_issuance_failed", None),
+    };
+
+    state.auth.record_pairing_success(&peer_key);
+    if consumed.use_count >= consumed.max_uses {
+        state
+            .auth
+            .publish_access_change(AuthAccessChangeKind::PairingLinkRemoved { id: consumed.id });
+    }
+    state
+        .auth
+        .publish_access_change(AuthAccessChangeKind::ClientUpserted {
+            record: client_record,
+            connected: false,
+        });
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "access_token": raw_access_token,
+            "issued_token_type": AUTH_ACCESS_TOKEN_TYPE,
+            "token_type": "Bearer",
+            "expires_in": ACCESS_TOKEN_TTL_SECS,
+            "scope": format_scope_list(&granted_scopes),
+        })),
+    )
+        .into_response()
+}
+
+/// `POST /api/auth/browser-session` — exchanges a one-time pairing code for an HttpOnly
+/// `kingscode_session` cookie and returns `AuthBrowserSessionResult`.
+pub async fn browser_session_handler(
+    State(state): State<Arc<DaemonState>>,
+    request: Request,
+) -> Response {
+    let (headers, uri, extensions, bytes) = match read_body_bytes(request).await {
+        Ok(parts) => parts,
+        Err(resp) => return resp,
+    };
+
+    let body: BrowserSessionBody = match serde_json::from_slice(&bytes) {
+        Ok(parsed) => parsed,
+        Err(_) => return auth_invalid_response("missing_credential"),
+    };
+    let trimmed_credential = body.credential.trim();
+    if trimmed_credential.is_empty() {
+        return auth_invalid_response("missing_credential");
+    }
+
+    let peer_key = peer_ip_key(&extensions);
+    let now_ms = crate::now_ms();
+    if let Err(retry_after_secs) = state.auth.check_pairing_rate_limit(&peer_key, now_ms) {
+        return rate_limited_response(retry_after_secs);
+    }
+
+    let normalized_code = normalize_pairing_code(trimmed_credential);
+    let code_hash = sha256_hex(&normalized_code);
+    let consumed = match state
+        .store
+        .consume_auth_pairing_token_by_hash(&code_hash, now_ms)
+        .await
+    {
+        Ok(Some(record)) => record,
+        Ok(None) => {
+            state.auth.record_pairing_failure(&peer_key, now_ms);
+            return auth_invalid_response("invalid_credential");
+        }
+        Err(_) => return internal_error_response("bootstrap_validation_failed", None),
+    };
+
+    let granted_scopes = parse_stored_scopes(&consumed.scopes_json);
+    let scopes_json = match serialize_stored_scopes(&granted_scopes) {
+        Ok(json_str) => json_str,
+        Err(_) => return internal_error_response("browser_session_issuance_failed", None),
+    };
+    let raw_token = match generate_random_hex_256() {
+        Ok(token) => token,
+        Err(_) => return internal_error_response("browser_session_issuance_failed", None),
+    };
+
+    let client_id = Uuid::new_v4().to_string();
+    let label = {
+        let pairing_label = consumed.label.trim();
+        if pairing_label.is_empty() {
+            "Browser".to_string()
+        } else {
+            pairing_label.to_string()
+        }
+    };
+    let client_surface = if consumed.client_kind == "peer_link" {
+        "peer"
+    } else {
+        "web"
+    };
+    let expires_at_ms = now_ms.saturating_add(ACCESS_TOKEN_TTL_MS);
+
+    let client_record = match state
+        .store
+        .insert_auth_client(NewAuthClient {
+            id: client_id.clone(),
+            label,
+            client_surface: client_surface.to_string(),
+            token_hash: sha256_hex(&raw_token),
+            scopes_json,
+            peer_environment_id: None,
+            mcp_access_json: None,
+            created_at_ms: now_ms,
+            expires_at_ms: Some(expires_at_ms),
+        })
+        .await
+    {
+        Ok(record) => record,
+        Err(_) => return internal_error_response("browser_session_issuance_failed", None),
+    };
+
+    state.auth.record_pairing_success(&peer_key);
+    state.auth.mark_browser_session(&client_id);
+    if consumed.use_count >= consumed.max_uses {
+        state
+            .auth
+            .publish_access_change(AuthAccessChangeKind::PairingLinkRemoved { id: consumed.id });
+    }
+    state
+        .auth
+        .publish_access_change(AuthAccessChangeKind::ClientUpserted {
+            record: client_record,
+            connected: false,
+        });
+
+    let cookie_str = build_session_cookie_header(
+        &raw_token,
+        ACCESS_TOKEN_TTL_SECS,
+        is_https_request(&headers, &uri),
+    );
+    let cookie_header = match HeaderValue::from_str(&cookie_str) {
+        Ok(value) => value,
+        Err(_) => return internal_error_response("browser_session_cookie_failed", None),
+    };
+
+    let scopes = legacy_scopes_for(&granted_scopes);
+    let mut response = (
+        StatusCode::OK,
+        Json(json!({
+            "authenticated": true,
+            "scopes": scopes,
+            "permissions": granted_scopes,
+            "sessionMethod": "browser-session-cookie",
+            "expiresAt": iso_utc_from_ms(expires_at_ms),
+        })),
+    )
+        .into_response();
+    response
+        .headers_mut()
+        .append(header::SET_COOKIE, cookie_header);
+    response
+}
+
+/// `POST /api/auth/logout` — revokes the caller's client session (no-op for Owner), clears
+/// the `kingscode_session` cookie, and immediately disconnects any open WebSockets.
+pub async fn logout_handler(State(state): State<Arc<DaemonState>>, request: Request) -> Response {
+    let headers = request.headers().clone();
+    let uri = request.uri().clone();
+
+    if let AuthResolution::Authenticated(ctx) = resolve_request_auth(&state, &headers).await
+        && let Principal::Client { client_id, .. } = ctx.principal
+    {
+        let now_ms = crate::now_ms();
+        let revoked = match state.store.revoke_auth_client(&client_id, now_ms).await {
+            Ok(flag) => flag,
+            Err(_) => false,
+        };
+        state.auth.unmark_browser_session(&client_id);
+        state.auth.kick_client(&client_id);
+        if revoked {
+            state
+                .auth
+                .publish_access_change(AuthAccessChangeKind::ClientRemoved {
+                    session_id: client_id,
+                });
+        }
+    }
+
+    let clear_cookie = build_session_cookie_header("", 0, is_https_request(&headers, &uri));
+    let mut response = (StatusCode::OK, Json(json!({ "ok": true }))).into_response();
+    if let Ok(cookie_header) = HeaderValue::from_str(&clear_cookie) {
+        response
+            .headers_mut()
+            .append(header::SET_COOKIE, cookie_header);
+    }
+    response
+}
+
+fn mint_ws_ticket(
+    state: &DaemonState,
+    extensions: &Extensions,
+    ticket_use: Option<WsTicketUse>,
+) -> Response {
+    let Some(ctx) = extensions.get::<AuthContext>() else {
+        return auth_invalid_response("missing_credential");
+    };
+    let now_ms = crate::now_ms();
+    match state.auth.issue_ws_ticket(ctx, ticket_use, now_ms) {
+        Ok((ticket, expires_at_ms)) => (
+            StatusCode::OK,
+            Json(json!({
+                "ticket": ticket,
+                "expiresAt": iso_utc_from_ms(expires_at_ms),
+            })),
+        )
+            .into_response(),
+        Err(_) => internal_error_response("websocket_ticket_issuance_failed", None),
+    }
+}
+
+/// `POST /api/auth/websocket-ticket` — mints an unbound single-use 30s WebSocket ticket.
+pub async fn websocket_ticket_handler(
+    State(state): State<Arc<DaemonState>>,
+    request: Request,
+) -> Response {
+    mint_ws_ticket(&state, request.extensions(), None)
+}
+
+/// `POST /api/auth/websocket-ticket/{use}` — mints a single-use 30s WebSocket ticket bound to
+/// `rpc` or `media`.
+pub async fn websocket_ticket_for_use_handler(
+    State(state): State<Arc<DaemonState>>,
+    AxumPath(raw_use): AxumPath<String>,
+    request: Request,
+) -> Response {
+    let Some(ticket_use) = WsTicketUse::parse(&raw_use) else {
+        return request_invalid_response("invalid_command");
+    };
+    mint_ws_ticket(&state, request.extensions(), Some(ticket_use))
+}
+
+/// `POST /api/auth/pairing-token` — creates a 10-minute, single-use pairing code whose scopes
+/// are a subset of the caller's scopes (requires `access:write`).
+pub async fn create_pairing_token_handler(
+    State(state): State<Arc<DaemonState>>,
+    request: Request,
+) -> Response {
+    let (_headers, _uri, extensions, bytes) = match read_body_bytes(request).await {
+        Ok(parts) => parts,
+        Err(resp) => return resp,
+    };
+    let Some(ctx) = extensions.get::<AuthContext>().cloned() else {
+        return auth_invalid_response("missing_credential");
+    };
+
+    let input: CreatePairingTokenBody = if bytes.iter().all(u8::is_ascii_whitespace) {
+        CreatePairingTokenBody::default()
+    } else {
+        match serde_json::from_slice(&bytes) {
+            Ok(parsed) => parsed,
+            Err(_) => return request_invalid_response("invalid_command"),
+        }
+    };
+
+    let purpose = match input
+        .purpose
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some("peer-link") => Some("peer-link"),
+        Some(_) => return request_invalid_response("invalid_command"),
+        None => None,
+    };
+
+    let access_choice = match input
+        .access
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(raw_access) => match map_mcp_client_scopes(raw_access) {
+            Some(mapped) => Some((raw_access.to_string(), mapped)),
+            None => return request_invalid_response("invalid_command"),
+        },
+        None => None,
+    };
+
+    let requested_scopes: Vec<AuthScope> = match input.scopes {
+        Some(raw_scopes) => {
+            if raw_scopes.is_empty() {
+                return request_invalid_response("invalid_scope");
+            }
+            let mut parsed = Vec::with_capacity(raw_scopes.len());
+            for raw in &raw_scopes {
+                match AuthScope::parse(raw.trim()) {
+                    Some(scope) => {
+                        if !parsed.contains(&scope) {
+                            parsed.push(scope);
+                        }
+                    }
+                    None => return request_invalid_response("invalid_scope"),
+                }
+            }
+            parsed.sort_unstable();
+            if let Some((_, ref access_scopes)) = access_choice {
+                parsed.retain(|scope| access_scopes.contains(scope));
+                if parsed.is_empty() {
+                    return request_invalid_response("invalid_scope");
+                }
+            }
+            parsed
+        }
+        None => match &access_choice {
+            Some((_, access_scopes)) => access_scopes.clone(),
+            None => ctx.scopes.clone(),
+        },
+    };
+
+    if requested_scopes.is_empty() {
+        return request_invalid_response("invalid_scope");
+    }
+    for scope in &requested_scopes {
+        if !ctx.has(*scope) {
+            return request_invalid_response("scope_not_granted");
+        }
+    }
+
+    let raw_code = match generate_pairing_code() {
+        Ok(code) => code,
+        Err(_) => return internal_error_response("pairing_credential_issuance_failed", None),
+    };
+    let scopes_json = match serialize_stored_scopes(&requested_scopes) {
+        Ok(json_str) => json_str,
+        Err(_) => return internal_error_response("pairing_credential_issuance_failed", None),
+    };
+
+    let id = Uuid::new_v4().to_string();
+    let now_ms = crate::now_ms();
+    let expires_at_ms = now_ms.saturating_add(PAIRING_TOKEN_TTL_MS);
+    let label_trimmed = input
+        .label
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let client_kind = if purpose == Some("peer-link") {
+        "peer_link"
+    } else {
+        "client"
+    };
+
+    let record = match state
+        .store
+        .insert_auth_pairing_token(NewAuthPairingToken {
+            id: id.clone(),
+            token_hash: sha256_hex(&raw_code),
+            label: match &label_trimmed {
+                Some(label) => label.clone(),
+                None => String::new(),
+            },
+            scopes_json,
+            client_kind: client_kind.to_string(),
+            max_uses: 1,
+            expires_at_ms,
+            created_at_ms: now_ms,
+        })
+        .await
+    {
+        Ok(record) => record,
+        Err(_) => return internal_error_response("pairing_credential_issuance_failed", None),
+    };
+
+    state
+        .auth
+        .publish_access_change(AuthAccessChangeKind::PairingLinkUpserted(record));
+
+    let mut response_body = serde_json::Map::new();
+    response_body.insert("id".to_string(), json!(id));
+    response_body.insert("credential".to_string(), json!(raw_code));
+    if let Some(label) = label_trimmed {
+        response_body.insert("label".to_string(), json!(label));
+    }
+    response_body.insert(
+        "expiresAt".to_string(),
+        json!(iso_utc_from_ms(expires_at_ms)),
+    );
+    if let Some(purpose_value) = purpose {
+        response_body.insert("purpose".to_string(), json!(purpose_value));
+    }
+    if let Some((access_label, _)) = access_choice {
+        response_body.insert("access".to_string(), json!(access_label));
+    }
+    (StatusCode::OK, Json(Value::Object(response_body))).into_response()
+}
+
+/// `POST /api/auth/pairing-links/revoke` — revokes an unused pairing link by `id`
+/// (requires `access:write`).
+pub async fn revoke_pairing_link_handler(
+    State(state): State<Arc<DaemonState>>,
+    request: Request,
+) -> Response {
+    let (_headers, _uri, _extensions, bytes) = match read_body_bytes(request).await {
+        Ok(parts) => parts,
+        Err(resp) => return resp,
+    };
+    let input: RevokePairingLinkBody = match serde_json::from_slice(&bytes) {
+        Ok(parsed) => parsed,
+        Err(_) => return request_invalid_response("invalid_command"),
+    };
+    let id = input.id.trim();
+    if id.is_empty() {
+        return request_invalid_response("invalid_command");
+    }
+
+    let now_ms = crate::now_ms();
+    let revoked = match state.store.revoke_auth_pairing_token(id, now_ms).await {
+        Ok(flag) => flag,
+        Err(_) => return internal_error_response("pairing_link_revoke_failed", None),
+    };
+    if revoked {
+        state
+            .auth
+            .publish_access_change(AuthAccessChangeKind::PairingLinkRemoved { id: id.to_string() });
+    }
+    (StatusCode::OK, Json(json!({ "revoked": revoked }))).into_response()
+}
+
+/// `POST /api/auth/clients/revoke` — revokes a paired client session by `sessionId` and
+/// immediately terminates its open WebSockets (requires `access:write`).
+pub async fn revoke_client_handler(
+    State(state): State<Arc<DaemonState>>,
+    request: Request,
+) -> Response {
+    let (_headers, _uri, extensions, bytes) = match read_body_bytes(request).await {
+        Ok(parts) => parts,
+        Err(resp) => return resp,
+    };
+    let Some(ctx) = extensions.get::<AuthContext>().cloned() else {
+        return auth_invalid_response("missing_credential");
+    };
+    let input: RevokeClientSessionBody = match serde_json::from_slice(&bytes) {
+        Ok(parsed) => parsed,
+        Err(_) => return request_invalid_response("invalid_command"),
+    };
+    let session_id = input.session_id.trim();
+    if session_id.is_empty() {
+        return request_invalid_response("invalid_command");
+    }
+
+    // Clients must use `/api/auth/logout` to end their own session.
+    if ctx.client_id() == Some(session_id) {
+        return operation_forbidden_response("current_session_revoke_not_allowed");
+    }
+
+    let now_ms = crate::now_ms();
+    let revoked = match state.store.revoke_auth_client(session_id, now_ms).await {
+        Ok(flag) => flag,
+        Err(_) => return internal_error_response("client_session_revoke_failed", None),
+    };
+    state.auth.unmark_browser_session(session_id);
+    state.auth.kick_client(session_id);
+    if revoked {
+        state
+            .auth
+            .publish_access_change(AuthAccessChangeKind::ClientRemoved {
+                session_id: session_id.to_string(),
+            });
+    }
+    (StatusCode::OK, Json(json!({ "revoked": revoked }))).into_response()
+}
+
+/// `POST /api/auth/clients/revoke-others` — revokes every active client session except the
+/// caller's own session (or every client session when called by Owner) and kicks their sockets
+/// (requires `access:write`).
+pub async fn revoke_other_clients_handler(
+    State(state): State<Arc<DaemonState>>,
+    request: Request,
+) -> Response {
+    let Some(ctx) = request.extensions().get::<AuthContext>().cloned() else {
+        return auth_invalid_response("missing_credential");
+    };
+    let now_ms = crate::now_ms();
+    let revoked_ids = match state
+        .store
+        .revoke_all_auth_clients_except(ctx.client_id(), now_ms)
+        .await
+    {
+        Ok(ids) => ids,
+        Err(_) => return internal_error_response("client_session_revoke_failed", None),
+    };
+
+    for session_id in &revoked_ids {
+        state.auth.unmark_browser_session(session_id);
+    }
+    state.auth.kick_clients(&revoked_ids);
+    for session_id in &revoked_ids {
+        state
+            .auth
+            .publish_access_change(AuthAccessChangeKind::ClientRemoved {
+                session_id: session_id.clone(),
+            });
+    }
+
+    (
+        StatusCode::OK,
+        Json(json!({ "revokedCount": revoked_ids.len() })),
+    )
+        .into_response()
+}

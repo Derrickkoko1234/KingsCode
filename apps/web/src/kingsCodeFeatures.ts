@@ -12,6 +12,11 @@ export const KINGSCODE_SUPPORTS: Readonly<
     | "pullRequestCheckout"
     | "sourceControlClone"
     | "remoteAccess"
+    | "cloudRelay"
+    | "guestLinks"
+    | "peerLinks"
+    | "sshEnvironments"
+    | "mobileApp"
     | "workflows"
     | "scheduledTasks"
     | "usage"
@@ -71,8 +76,18 @@ export const KINGSCODE_SUPPORTS: Readonly<
    * `git.clone` and `git.lookup_repository`. Independent of `pullRequests`.
    */
   sourceControlClone: true,
-  /** KingsCode Connect, pairing, the mobile app, other machines, guest links, and outside MCP apps. */
-  remoteAccess: false,
+  /** Serverless remote control: Settings → Environments & Sharing & access, Authorized clients, pairing links/codes, multi-machine sidebar, and `/pair`. */
+  remoteAccess: true,
+  /** Clerk sign-in, KingsCode/T3 Connect managed relay, relay client install, device approval, and MCP-over-Connect apps. */
+  cloudRelay: false,
+  /** Guest share links for watching a thread live in a browser. */
+  guestLinks: false,
+  /** Peer-to-peer linked environments (`LinkedEnvironmentsSettings`, linked-thread routes; Phase 6). */
+  peerLinks: false,
+  /** SSH-tunneled environments in Add Environment and SSH password prompts (Phase 4). */
+  sshEnvironments: false,
+  /** Mobile app / App Store / Google Play promos. */
+  mobileApp: false,
   workflows: true,
   scheduledTasks: true,
   /** The usage page, provider usage limits, and usage limits in thread details. */

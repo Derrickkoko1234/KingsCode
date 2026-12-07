@@ -41,6 +41,13 @@ const PING_TIMEOUT_MS = 15_000;
 
 export type DaemonConnectionState = "disconnected" | "connecting" | "connected";
 
+export class DaemonAuthError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "DaemonAuthError";
+  }
+}
+
 export class DaemonRpcError extends Error {
   readonly code: string;
 
@@ -115,6 +122,7 @@ export class KingsCodeDaemonClient {
   private connectPromise: Promise<void> | null = null;
   private connectionState: DaemonConnectionState = "disconnected";
   private readonly stateListeners = new Set<(state: DaemonConnectionState) => void>();
+  private readonly authErrorListeners = new Set<(error: DaemonAuthError) => void>();
   private readonly pendingRpcs = new Map<string, PendingRpc>();
   private readonly threadSubs = new Map<string, ActiveThreadSubscription>();
   private readonly globalSubs = new Set<GlobalSubscriptionEntry>();
@@ -148,6 +156,13 @@ export class KingsCodeDaemonClient {
     listener(this.connectionState);
     return () => {
       this.stateListeners.delete(listener);
+    };
+  }
+
+  onAuthError(listener: (error: DaemonAuthError) => void): () => void {
+    this.authErrorListeners.add(listener);
+    return () => {
+      this.authErrorListeners.delete(listener);
     };
   }
 
@@ -425,6 +440,7 @@ export class KingsCodeDaemonClient {
     }
     this.setState("disconnected");
     this.stateListeners.clear();
+    this.authErrorListeners.clear();
   }
 
   private clearAuthTimeout(): void {
@@ -558,7 +574,13 @@ export class KingsCodeDaemonClient {
             return;
           }
           if (frame.type === "auth_err") {
-            failHandshake(new Error(`Daemon authentication failed: ${frame.message}`));
+            failHandshake(
+              new DaemonAuthError(
+                frame.message
+                  ? `Daemon authentication failed: ${frame.message}`
+                  : "Daemon authentication failed",
+              ),
+            );
             ws.close();
             return;
           }
@@ -698,6 +720,14 @@ export class KingsCodeDaemonClient {
       }
 
       case "auth_err": {
+        const authError = new DaemonAuthError(
+          frame.message
+            ? `Daemon authentication failed: ${frame.message}`
+            : "Daemon authentication failed",
+        );
+        for (const listener of this.authErrorListeners) {
+          listener(authError);
+        }
         this.socket?.close();
         return;
       }

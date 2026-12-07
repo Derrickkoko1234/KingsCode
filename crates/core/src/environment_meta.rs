@@ -4,9 +4,12 @@ use sqlx::sqlite::SqliteRow;
 use uuid::Uuid;
 
 use crate::CoreError;
-use crate::store::{CoreStore, db_err, now_epoch_ms, row_str};
+use crate::store::{CoreStore, db_err, now_epoch_ms, row_i64, row_str};
 
 const FALLBACK_ENVIRONMENT_LABEL: &str = "KingsCode";
+const ENVIRONMENT_META_COLUMNS: &str = "environment_id, label, machine_kind, exposure_mode, \
+                                        bind_host, bind_port, tailscale_serve_enabled, \
+                                        allowed_origins_json";
 
 /// Machine classification persisted in `environment_meta.machine_kind`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,12 +28,21 @@ impl MachineKind {
     }
 }
 
-/// Persisted singleton identity for a KingsCode daemon environment.
+/// Persisted singleton identity and network exposure settings for a KingsCode daemon environment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnvironmentMeta {
     pub environment_id: String,
     pub label: String,
     pub machine_kind: String,
+    pub exposure_mode: String,
+    pub bind_host: String,
+    pub bind_port: u16,
+    pub tailscale_serve_enabled: bool,
+    pub allowed_origins: Vec<String>,
+}
+
+fn is_valid_exposure_mode(mode: &str) -> bool {
+    matches!(mode, "local-only" | "lan" | "remote-reachable")
 }
 
 fn row_to_environment_meta(row: &SqliteRow) -> Result<EnvironmentMeta, CoreError> {
@@ -46,10 +58,43 @@ fn row_to_environment_meta(row: &SqliteRow) -> Result<EnvironmentMeta, CoreError
         Ok(value) => value,
         Err(err) => return Err(err),
     };
+    let exposure_mode = match row_str(row, "exposure_mode") {
+        Ok(value) => value,
+        Err(err) => return Err(err),
+    };
+    let bind_host = match row_str(row, "bind_host") {
+        Ok(value) => value,
+        Err(err) => return Err(err),
+    };
+    let bind_port_raw = match row_i64(row, "bind_port") {
+        Ok(value) => value,
+        Err(err) => return Err(err),
+    };
+    let bind_port = match u16::try_from(bind_port_raw) {
+        Ok(port) => port,
+        Err(_) => 0,
+    };
+    let tailscale_raw = match row_i64(row, "tailscale_serve_enabled") {
+        Ok(value) => value,
+        Err(err) => return Err(err),
+    };
+    let allowed_origins_json = match row_str(row, "allowed_origins_json") {
+        Ok(value) => value,
+        Err(err) => return Err(err),
+    };
+    let allowed_origins = match serde_json::from_str::<Vec<String>>(&allowed_origins_json) {
+        Ok(origins) => origins,
+        Err(_) => Vec::new(),
+    };
     Ok(EnvironmentMeta {
         environment_id,
         label,
         machine_kind,
+        exposure_mode,
+        bind_host,
+        bind_port,
+        tailscale_serve_enabled: tailscale_raw != 0,
+        allowed_origins,
     })
 }
 
@@ -64,11 +109,11 @@ impl CoreStore {
         default_label: &str,
         default_machine_kind: MachineKind,
     ) -> Result<EnvironmentMeta, CoreError> {
-        let existing = match sqlx::query(
-            "SELECT environment_id, label, machine_kind FROM environment_meta WHERE id = 1",
-        )
-        .fetch_optional(self.db().reader())
-        .await
+        let select_sql =
+            format!("SELECT {ENVIRONMENT_META_COLUMNS} FROM environment_meta WHERE id = 1");
+        let existing = match sqlx::query(&select_sql)
+            .fetch_optional(self.db().reader())
+            .await
         {
             Ok(row) => row,
             Err(err) => return Err(db_err("read environment_meta", err)),
@@ -104,11 +149,9 @@ impl CoreStore {
         }
 
         // Read back from the writer connection so we see the winning row immediately.
-        let persisted = match sqlx::query(
-            "SELECT environment_id, label, machine_kind FROM environment_meta WHERE id = 1",
-        )
-        .fetch_optional(self.db().writer())
-        .await
+        let persisted = match sqlx::query(&select_sql)
+            .fetch_optional(self.db().writer())
+            .await
         {
             Ok(row) => row,
             Err(err) => return Err(db_err("reload environment_meta", err)),
@@ -119,6 +162,149 @@ impl CoreStore {
                 "environment_meta row missing after insert".to_string(),
             )),
         }
+    }
+
+    /// Persists the daemon's network exposure mode, bind host, and bind port.
+    ///
+    /// # Errors
+    /// Returns `CoreError::InvalidInput` if `exposure_mode` is not one of `"local-only"`,
+    /// `"lan"`, or `"remote-reachable"`, `CoreError::NotFound` if `environment_meta` has not
+    /// been initialized yet, or `CoreError::Database` on SQLite failure.
+    pub async fn update_environment_exposure_mode(
+        &self,
+        exposure_mode: &str,
+        bind_host: &str,
+        bind_port: u16,
+    ) -> Result<(), CoreError> {
+        if !is_valid_exposure_mode(exposure_mode) {
+            return Err(CoreError::InvalidInput(format!(
+                "invalid exposure_mode '{exposure_mode}'"
+            )));
+        }
+        let host = bind_host.trim();
+        if host.is_empty() {
+            return Err(CoreError::InvalidInput(
+                "bind_host cannot be empty".to_string(),
+            ));
+        }
+        let now_ms = now_epoch_ms();
+        let result = match sqlx::query(
+            "UPDATE environment_meta \
+             SET exposure_mode = ?, bind_host = ?, bind_port = ?, updated_at_ms = ? \
+             WHERE id = 1",
+        )
+        .bind(exposure_mode)
+        .bind(host)
+        .bind(i64::from(bind_port))
+        .bind(now_ms)
+        .execute(self.db().writer())
+        .await
+        {
+            Ok(res) => res,
+            Err(err) => return Err(db_err("update environment_meta exposure_mode", err)),
+        };
+        if result.rows_affected() == 0 {
+            return Err(CoreError::NotFound(
+                "environment_meta row does not exist".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Persists the daemon's configured LAN bind port.
+    ///
+    /// # Errors
+    /// Returns `CoreError::NotFound` if `environment_meta` has not been initialized yet,
+    /// or `CoreError::Database` on SQLite failure.
+    pub async fn update_environment_bind_port(&self, bind_port: u16) -> Result<(), CoreError> {
+        let now_ms = now_epoch_ms();
+        let result = match sqlx::query(
+            "UPDATE environment_meta SET bind_port = ?, updated_at_ms = ? WHERE id = 1",
+        )
+        .bind(i64::from(bind_port))
+        .bind(now_ms)
+        .execute(self.db().writer())
+        .await
+        {
+            Ok(res) => res,
+            Err(err) => return Err(db_err("update environment_meta bind_port", err)),
+        };
+        if result.rows_affected() == 0 {
+            return Err(CoreError::NotFound(
+                "environment_meta row does not exist".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Persists whether Tailscale Serve is enabled for this daemon environment.
+    ///
+    /// # Errors
+    /// Returns `CoreError::NotFound` if `environment_meta` has not been initialized yet,
+    /// or `CoreError::Database` on SQLite failure.
+    pub async fn update_environment_tailscale_serve(&self, enabled: bool) -> Result<(), CoreError> {
+        let now_ms = now_epoch_ms();
+        let enabled_flag: i64 = if enabled { 1 } else { 0 };
+        let result = match sqlx::query(
+            "UPDATE environment_meta \
+             SET tailscale_serve_enabled = ?, updated_at_ms = ? \
+             WHERE id = 1",
+        )
+        .bind(enabled_flag)
+        .bind(now_ms)
+        .execute(self.db().writer())
+        .await
+        {
+            Ok(res) => res,
+            Err(err) => {
+                return Err(db_err(
+                    "update environment_meta tailscale_serve_enabled",
+                    err,
+                ));
+            }
+        };
+        if result.rows_affected() == 0 {
+            return Err(CoreError::NotFound(
+                "environment_meta row does not exist".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Persists user-configured additional allowed browser origins as JSON.
+    ///
+    /// # Errors
+    /// Returns `CoreError::Serialization` if the origins cannot be serialized,
+    /// `CoreError::NotFound` if `environment_meta` has not been initialized yet,
+    /// or `CoreError::Database` on SQLite failure.
+    pub async fn update_environment_allowed_origins(
+        &self,
+        allowed_origins: &[String],
+    ) -> Result<(), CoreError> {
+        let serialized = match serde_json::to_string(allowed_origins) {
+            Ok(json) => json,
+            Err(err) => return Err(CoreError::Serialization(err.to_string())),
+        };
+        let now_ms = now_epoch_ms();
+        let result = match sqlx::query(
+            "UPDATE environment_meta \
+             SET allowed_origins_json = ?, updated_at_ms = ? \
+             WHERE id = 1",
+        )
+        .bind(serialized)
+        .bind(now_ms)
+        .execute(self.db().writer())
+        .await
+        {
+            Ok(res) => res,
+            Err(err) => return Err(db_err("update environment_meta allowed_origins_json", err)),
+        };
+        if result.rows_affected() == 0 {
+            return Err(CoreError::NotFound(
+                "environment_meta row does not exist".to_string(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -188,5 +374,78 @@ mod tests {
         );
         assert_eq!(created.label, "KingsCode");
         assert_eq!(created.machine_kind, "server");
+        assert_eq!(created.exposure_mode, "local-only");
+        assert_eq!(created.bind_host, "127.0.0.1");
+        assert_eq!(created.bind_port, 0);
+        assert!(!created.tailscale_serve_enabled);
+        assert!(created.allowed_origins.is_empty());
+    }
+
+    #[tokio::test]
+    async fn exposure_persistence_helpers_update_columns_and_survive_reopen() {
+        let dir = ok_or_panic(TempDir::new(), "tempdir");
+        let store = CoreStore::new(ok_or_panic(CoreDb::open(dir.path()).await, "open db"));
+
+        let created = ok_or_panic(
+            store
+                .load_or_create_environment_meta("Workstation", MachineKind::Desktop)
+                .await,
+            "create environment_meta",
+        );
+        assert_eq!(created.exposure_mode, "local-only");
+
+        let invalid_mode = store
+            .update_environment_exposure_mode("wildcard", "0.0.0.0", 3773)
+            .await;
+        assert!(matches!(
+            invalid_mode,
+            Err(crate::CoreError::InvalidInput(_))
+        ));
+
+        ok_or_panic(
+            store
+                .update_environment_exposure_mode("lan", "0.0.0.0", 3773)
+                .await,
+            "update exposure_mode to lan",
+        );
+        ok_or_panic(
+            store.update_environment_bind_port(4774).await,
+            "update bind_port",
+        );
+        ok_or_panic(
+            store.update_environment_tailscale_serve(true).await,
+            "enable tailscale serve",
+        );
+        let origins = vec![
+            "https://app.example.com".to_string(),
+            "https://desk.tail.ts.net".to_string(),
+        ];
+        ok_or_panic(
+            store.update_environment_allowed_origins(&origins).await,
+            "update allowed_origins",
+        );
+
+        let updated = ok_or_panic(
+            store
+                .load_or_create_environment_meta("Ignored", MachineKind::Server)
+                .await,
+            "reload updated environment_meta",
+        );
+        assert_eq!(updated.exposure_mode, "lan");
+        assert_eq!(updated.bind_host, "0.0.0.0");
+        assert_eq!(updated.bind_port, 4774);
+        assert!(updated.tailscale_serve_enabled);
+        assert_eq!(updated.allowed_origins, origins);
+
+        // Close and reopen SQLite to confirm persistence.
+        store.db().close().await;
+        let reopened = CoreStore::new(ok_or_panic(CoreDb::open(dir.path()).await, "reopen db"));
+        let persisted = ok_or_panic(
+            reopened
+                .load_or_create_environment_meta("Ignored", MachineKind::Server)
+                .await,
+            "reload reopened environment_meta",
+        );
+        assert_eq!(persisted, updated);
     }
 }

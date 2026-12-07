@@ -4,6 +4,8 @@
 pub mod agent_sessions;
 pub mod app_icon;
 pub mod auth;
+pub mod auth_http;
+pub mod auth_scope;
 pub mod automation_engine;
 pub mod automation_events;
 pub mod automation_hub;
@@ -15,6 +17,7 @@ pub mod bot_rpc;
 mod bot_runner;
 mod bot_templates;
 pub mod diagnostics;
+pub mod exposure;
 pub mod filesystem_rpc;
 pub mod git_rpc;
 pub mod host_resources;
@@ -74,7 +77,7 @@ use tracing::{info, warn};
 
 use crate::auth::LaunchToken;
 use crate::lock::DaemonLock;
-use crate::middleware::{bearer_auth_guard, default_allowed_origins, host_and_origin_guard};
+use crate::middleware::{default_allowed_origins, host_and_origin_guard};
 
 /// Errors produced by daemon startup, locking, or runtime operations.
 #[derive(Debug, Error)]
@@ -104,6 +107,8 @@ pub struct DaemonConfig {
     pub machine_kind: MachineKind,
     /// Optional default display label used only when creating `environment_meta` on first boot.
     pub label: Option<String>,
+    /// Public reverse-proxy hostnames allowed in `remote-reachable` mode (e.g. CLI `--public-host`).
+    pub public_hosts: Vec<String>,
 }
 
 impl DaemonConfig {
@@ -117,6 +122,7 @@ impl DaemonConfig {
             mcp_stdio_bridge: None,
             machine_kind: MachineKind::Desktop,
             label: None,
+            public_hosts: Vec::new(),
         }
     }
 }
@@ -127,6 +133,8 @@ pub struct DaemonState {
     pub expected_host: String,
     pub allowed_origins: HashSet<String>,
     pub token: LaunchToken,
+    pub auth: auth::AuthRuntime,
+    pub exposure: exposure::ExposureState,
     pub data_dir: PathBuf,
     pub app_version: String,
     pub environment_id: String,
@@ -228,38 +236,104 @@ pub(crate) fn new_projects_root() -> std::path::PathBuf {
     kingscode_git::workspace_fs::expand_tilde("~/KingsCode Projects")
 }
 
-/// Builds the full Axum router with Host/Origin/Bearer security middleware.
+/// Builds the full Axum router with Host/Origin/auth/scope security middleware.
 pub fn build_router(state: Arc<DaemonState>) -> Router {
-    let api_router = Router::new()
+    let api_read_router = Router::new()
         .route("/health", get(http::health_handler))
         .route("/system/info", get(http::system_info_handler))
         .route("/system/env-health", get(http::env_health_handler))
         .route("/blobs/{blob_id}", get(http::blob_get_handler))
-        .route(
-            "/attachments",
-            post(http::attachments_upload_bearer_handler)
-                .layer(DefaultBodyLimit::max(http::MAX_FILE_ATTACHMENT_BYTES)),
-        )
         .route_layer(axum_middleware::from_fn_with_state(
-            Arc::clone(&state),
-            bearer_auth_guard,
+            auth_scope::AuthScope::OrchestrationRead,
+            auth::require_scope_middleware,
         ));
 
-    let root_bearer_router = Router::new()
-        .route("/blobs/{blob_id}", get(http::blob_get_handler))
+    let api_operate_router = Router::new()
         .route(
             "/attachments",
             post(http::attachments_upload_bearer_handler)
                 .layer(DefaultBodyLimit::max(http::MAX_FILE_ATTACHMENT_BYTES)),
         )
         .route_layer(axum_middleware::from_fn_with_state(
-            Arc::clone(&state),
-            bearer_auth_guard,
+            auth_scope::AuthScope::OrchestrationOperate,
+            auth::require_scope_middleware,
         ));
+
+    let api_access_write_router = Router::new()
+        .route(
+            "/auth/pairing-token",
+            post(auth_http::create_pairing_token_handler),
+        )
+        .route(
+            "/auth/pairing-links/revoke",
+            post(auth_http::revoke_pairing_link_handler),
+        )
+        .route(
+            "/auth/clients/revoke",
+            post(auth_http::revoke_client_handler),
+        )
+        .route(
+            "/auth/clients/revoke-others",
+            post(auth_http::revoke_other_clients_handler),
+        )
+        .route_layer(axum_middleware::from_fn_with_state(
+            auth_scope::AuthScope::AccessWrite,
+            auth::require_scope_middleware,
+        ));
+
+    let api_authed_router = Router::new()
+        .route(
+            "/auth/websocket-ticket",
+            post(auth_http::websocket_ticket_handler),
+        )
+        .route(
+            "/auth/websocket-ticket/{use}",
+            post(auth_http::websocket_ticket_for_use_handler),
+        )
+        .merge(api_read_router)
+        .merge(api_operate_router)
+        .merge(api_access_write_router)
+        .route_layer(axum_middleware::from_fn_with_state(
+            Arc::clone(&state),
+            auth::require_auth,
+        ));
+
+    let api_public_auth_router = Router::new()
+        .route("/auth/session", get(auth_http::session_handler))
+        .route(
+            "/auth/browser-session",
+            post(auth_http::browser_session_handler),
+        )
+        .route("/auth/logout", post(auth_http::logout_handler));
+
+    let api_router = api_public_auth_router.merge(api_authed_router);
+
+    let root_read_router = Router::new()
+        .route("/blobs/{blob_id}", get(http::blob_get_handler))
+        .route_layer(axum_middleware::from_fn_with_state(
+            auth_scope::AuthScope::OrchestrationRead,
+            auth::require_scope_middleware,
+        ));
+
+    let root_operate_router = Router::new()
+        .route(
+            "/attachments",
+            post(http::attachments_upload_bearer_handler)
+                .layer(DefaultBodyLimit::max(http::MAX_FILE_ATTACHMENT_BYTES)),
+        )
+        .route_layer(axum_middleware::from_fn_with_state(
+            auth_scope::AuthScope::OrchestrationOperate,
+            auth::require_scope_middleware,
+        ));
+
+    let root_bearer_router = root_read_router.merge(root_operate_router).route_layer(
+        axum_middleware::from_fn_with_state(Arc::clone(&state), auth::require_auth),
+    );
 
     #[allow(unused_mut)]
     let mut app = Router::new()
         .route("/ws", get(ws::ws_upgrade_handler))
+        .route("/oauth/token", post(auth_http::oauth_token_handler))
         .route(
             "/.well-known/t3/environment",
             get(http::environment_descriptor_handler),
@@ -433,11 +507,22 @@ impl DaemonHandle {
         let workflow_data_dir = config.data_dir.clone();
         let hub = Arc::new(automation_hub::AutomationHub::new());
 
+        let allowed_origins = default_allowed_origins(&config.extra_allowed_origins);
+        let exposure = exposure::ExposureState::from_meta(
+            &env_meta,
+            port,
+            allowed_origins.clone(),
+            &config.public_hosts,
+            Some(default_environment_label()),
+        );
+
         let state = Arc::new(DaemonState {
             port,
             expected_host: format!("127.0.0.1:{port}"),
-            allowed_origins: default_allowed_origins(&config.extra_allowed_origins),
+            allowed_origins,
             token,
+            auth: auth::AuthRuntime::new(),
+            exposure,
             data_dir: config.data_dir,
             app_version: config.app_version,
             environment_id: env_meta.environment_id,
@@ -497,12 +582,17 @@ impl DaemonHandle {
         storage_cleanup::spawn_daily_cleanup(Arc::clone(&state));
         background::spawn_restart_continuation(Arc::clone(&state), threads_to_continue);
         usage_limit_resume::spawn_usage_limit_resume_loop(Arc::clone(&state));
+        exposure::start_persisted_exposure(Arc::clone(&state)).await;
 
         let router = build_router(Arc::clone(&state));
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
 
         let server_task = tokio::spawn(async move {
-            let server = axum::serve(listener, router).with_graceful_shutdown(async move {
+            let server = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
                 let _ = shutdown_rx.await;
             });
             if let Err(err) = server.await {
@@ -549,6 +639,7 @@ impl DaemonHandle {
         self.state.git_status_hub.shutdown_all();
         self.state.workspace_watcher.shutdown_all();
         self.state.telemetry.flush_and_shutdown().await;
+        self.state.exposure.shutdown().await;
 
         let tx_opt = self.shutdown_tx.lock().take();
         if let Some(tx) = tx_opt {

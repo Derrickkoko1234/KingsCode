@@ -12,6 +12,7 @@ use axum::response::{IntoResponse, Response};
 use tracing::warn;
 
 use crate::DaemonState;
+use crate::exposure::ExposureState;
 
 const DEFAULT_ALLOWED_CORS_HEADERS: &str =
     "authorization, content-type, traceparent, tracestate, b3";
@@ -35,24 +36,21 @@ pub fn default_allowed_origins(extra_origins: &[String]) -> HashSet<String> {
     set
 }
 
-fn validate_host_header(headers: &HeaderMap, expected_host: &str) -> bool {
+fn validate_host_header(headers: &HeaderMap, exposure: &ExposureState) -> bool {
     let Some(raw) = headers.get(header::HOST) else {
         return false;
     };
     let Ok(host) = raw.to_str() else {
         return false;
     };
-    host == expected_host
+    exposure.is_allowed_host(host)
 }
 
-fn validated_origin_header(
-    headers: &HeaderMap,
-    allowed_origins: &HashSet<String>,
-) -> Option<HeaderValue> {
+fn validated_origin_header(headers: &HeaderMap, exposure: &ExposureState) -> Option<HeaderValue> {
     headers
         .get(header::ORIGIN)
         .filter(|raw| match raw.to_str() {
-            Ok(origin) => !origin.eq_ignore_ascii_case("null") && allowed_origins.contains(origin),
+            Ok(origin) => exposure.is_allowed_origin(origin),
             Err(_) => false,
         })
         .cloned()
@@ -101,16 +99,17 @@ fn build_preflight_response(request_headers: &HeaderMap, allowed_origin: HeaderV
     response
 }
 
-/// Validates exact `Host: 127.0.0.1:<port>` and strict `Origin` allowlist on HTTP
-/// and WebSocket upgrade requests, answering CORS preflights and attaching
-/// allowlisted-origin CORS headers on non-upgrade HTTP responses.
+/// Validates `Host` and strict `Origin` allowlists against the active network exposure policy,
+/// answering CORS preflights and attaching allowlisted-origin CORS headers on non-upgrade HTTP
+/// responses. Requests without an `Origin` header pass through without CORS headers (non-browser
+/// clients and same-origin browser GETs still pass Host validation and route auth).
 pub async fn host_and_origin_guard(
     State(state): State<Arc<DaemonState>>,
     request: Request,
     next: Next,
 ) -> Response {
     let headers = request.headers();
-    if !validate_host_header(headers, &state.expected_host) {
+    if !validate_host_header(headers, &state.exposure) {
         warn!(
             host = ?headers.get(header::HOST),
             expected_host = %state.expected_host,
@@ -121,7 +120,7 @@ pub async fn host_and_origin_guard(
 
     #[cfg(feature = "test-bootstrap")]
     if request.uri().path() == "/__test_bootstrap" {
-        let maybe_origin = validated_origin_header(headers, &state.allowed_origins);
+        let maybe_origin = validated_origin_header(headers, &state.exposure);
         if request.method() == Method::OPTIONS {
             if let Some(allowed_origin) = maybe_origin {
                 return build_preflight_response(headers, allowed_origin);
@@ -135,13 +134,6 @@ pub async fn host_and_origin_guard(
             attach_cors_headers(response.headers_mut(), allowed_origin);
         }
         return response;
-    }
-
-    if request.method() == Method::GET
-        && request.uri().path().starts_with("/api/assets/")
-        && headers.get(header::ORIGIN).is_none()
-    {
-        return next.run(request).await;
     }
 
     // MCP clients (agents) are not browsers and send no `Origin`; they authenticate with a
@@ -173,13 +165,20 @@ pub async fn host_and_origin_guard(
         return next.run(request).await;
     }
 
-    let Some(allowed_origin) = validated_origin_header(headers, &state.allowed_origins) else {
+    // Non-browser clients (CLI, peer daemons) and same-origin GETs send no `Origin`. Let them
+    // through without CORS headers; Host validation above blocks DNS rebinding and route auth
+    // enforces credentials on every non-public endpoint.
+    if headers.get(header::ORIGIN).is_none() {
+        return next.run(request).await;
+    }
+
+    let Some(allowed_origin) = validated_origin_header(headers, &state.exposure) else {
         warn!(
             origin = ?headers.get(header::ORIGIN),
             path = %request.uri().path(),
-            "rejected request with disallowed or missing Origin header"
+            "rejected request with disallowed Origin header"
         );
-        return (StatusCode::FORBIDDEN, "Disallowed or missing Origin header").into_response();
+        return (StatusCode::FORBIDDEN, "Disallowed Origin header").into_response();
     };
 
     if request.method() == Method::OPTIONS {
@@ -191,22 +190,4 @@ pub async fn host_and_origin_guard(
         attach_cors_headers(response.headers_mut(), allowed_origin);
     }
     response
-}
-
-/// Verifies `Authorization: Bearer <launch_token>` in constant time for HTTP endpoints.
-pub async fn bearer_auth_guard(
-    State(state): State<Arc<DaemonState>>,
-    request: Request,
-    next: Next,
-) -> Response {
-    let Some(raw) = request.headers().get(header::AUTHORIZATION) else {
-        return (StatusCode::UNAUTHORIZED, "Missing Authorization header").into_response();
-    };
-    let Ok(value) = raw.to_str() else {
-        return (StatusCode::UNAUTHORIZED, "Invalid Authorization header").into_response();
-    };
-    if !state.token.verify_bearer_header(value) {
-        return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
-    }
-    next.run(request).await
 }

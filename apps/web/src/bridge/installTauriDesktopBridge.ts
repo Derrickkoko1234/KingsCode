@@ -6,7 +6,10 @@ import type { DaemonBootstrap } from "@kingscode/protocol";
 import {
   EnvironmentId,
   PRIMARY_LOCAL_ENVIRONMENT_ID,
+  type AdvertisedEndpoint,
   type DesktopBridge,
+  type DesktopServerExposureMode,
+  type DesktopServerExposureState,
   type DesktopUpdateActionResult,
   type DesktopUpdateCheckResult,
   type DesktopUpdateState,
@@ -96,6 +99,38 @@ function createTauriEventChannel<T>(eventName: string | null) {
 
 const menuActions = createTauriEventChannel<string>("kingscode://menu-action");
 const quitHints = createTauriEventChannel<QuitShortcutHintEvent>(null);
+const webLinkEvents = createTauriEventChannel<string>("kingscode://web-link");
+
+/**
+ * Bridges desktop network-exposure controls to the local KingsCode daemon's `exposure.*` RPCs.
+ */
+export function createDaemonExposureBridge(
+  request: <TResult>(method: string, params?: unknown) => Promise<TResult> = (method, params) =>
+    getKingsCodeDaemonClient().request(method, params),
+): Pick<
+  DesktopBridge,
+  | "getServerExposureState"
+  | "setServerExposureMode"
+  | "setTailscaleServeEnabled"
+  | "getAdvertisedEndpoints"
+> {
+  return {
+    getServerExposureState: () => request<DesktopServerExposureState>("exposure.get_state", {}),
+    setServerExposureMode: (mode: DesktopServerExposureMode) =>
+      request<DesktopServerExposureState>("exposure.set_mode", { mode }),
+    setTailscaleServeEnabled: (input) =>
+      request<DesktopServerExposureState>("exposure.set_tailscale_serve", {
+        enabled: input.enabled,
+        ...(input.port !== undefined ? { port: input.port } : {}),
+      }),
+    getAdvertisedEndpoints: async () => {
+      const result = await request<
+        readonly AdvertisedEndpoint[] | { readonly endpoints: readonly AdvertisedEndpoint[] }
+      >("exposure.advertised_endpoints", {});
+      return Array.isArray(result) ? result : result.endpoints;
+    },
+  };
+}
 
 /**
  * Quit presses: the macOS menu's Quit item (Cmd+Q) sends `kingscode://quit-requested`; Windows and
@@ -566,28 +601,7 @@ export async function installTauriDesktopBridge(): Promise<void> {
     onSshPasswordPrompt: noopUnsubscribe,
     onSshPasswordPromptSettled: noopUnsubscribe,
     resolveSshPasswordPrompt: noopAsync,
-    getServerExposureState: async () => ({
-      mode: "local-only",
-      endpointUrl: null,
-      advertisedHost: null,
-      tailscaleServeEnabled: false,
-      tailscaleServePort: 0,
-    }),
-    setServerExposureMode: async () => ({
-      mode: "local-only",
-      endpointUrl: null,
-      advertisedHost: null,
-      tailscaleServeEnabled: false,
-      tailscaleServePort: 0,
-    }),
-    setTailscaleServeEnabled: async () => ({
-      mode: "local-only",
-      endpointUrl: null,
-      advertisedHost: null,
-      tailscaleServeEnabled: false,
-      tailscaleServePort: 0,
-    }),
-    getAdvertisedEndpoints: async () => [],
+    ...createDaemonExposureBridge(),
     getWslState: async () => ({
       enabled: false,
       distro: null,
@@ -806,8 +820,10 @@ export async function installTauriDesktopBridge(): Promise<void> {
       }),
     },
     webLinks: {
-      setReady: noopAsync,
-      onOpen: noopUnsubscribe,
+      setReady: async (ready) => {
+        await invoke<void>("set_web_links_ready", { ready });
+      },
+      onOpen: (listener) => webLinkEvents.subscribe(listener),
     },
     appActivation: {
       setReady: noopAsync,

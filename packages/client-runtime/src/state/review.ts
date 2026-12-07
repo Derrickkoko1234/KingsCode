@@ -28,6 +28,9 @@ interface PreviewRevisionState {
   readonly revision: string | null;
 }
 
+/** Evict unmounted diff previews and per-file patches quickly so closed diff panels release memory. */
+const DIFF_BUFFER_IDLE_TTL_MS = 30_000;
+
 export function createReviewEnvironmentAtoms<R, E>(
   runtime: Atom.AtomRuntime<EnvironmentRegistry | R, E>,
   options: {
@@ -43,6 +46,7 @@ export function createReviewEnvironmentAtoms<R, E>(
     label: "environment-data:review:diff-preview",
     tag: WS_METHODS.reviewGetDiffPreview,
     staleTimeMs: 5_000,
+    idleTtlMs: DIFF_BUFFER_IDLE_TTL_MS,
     execute: Effect.fn("review.diffPreview")(function* (
       input: ReviewDiffPreviewInput,
       emit: (value: ReviewDiffPreviewResult) => Effect.Effect<void>,
@@ -120,6 +124,7 @@ export function createReviewEnvironmentAtoms<R, E>(
     diffFilePatch: createEnvironmentQueryAtomFamily(runtime, {
       label: "environment-data:review:diff-file-patch",
       staleTimeMs: 5 * 60_000,
+      idleTtlMs: DIFF_BUFFER_IDLE_TTL_MS,
       refreshTrigger: ({ environmentId, input }, patch) =>
         input.preview === undefined
           ? undefined

@@ -754,6 +754,20 @@ mod openssh {
         wait_for_forward_to_close(new_address).await;
         wait_for_forward_to_close(SocketAddr::from(([127, 0, 0, 1], new_preview))).await;
         assert_eq!(assert_daemon_running(&starts, false), original_pid);
+        require_ok(
+            fs::write(&cli, "#!/bin/sh\nexit 1\n"),
+            "simulate a broken remote CLI",
+        );
+        assert!(
+            manager
+                .ensure(&fixture.target, EnsureOptions::default())
+                .await
+                .is_err()
+        );
+        assert!(
+            fixture.control_socket().is_none(),
+            "failed provisioning left a persistent master"
+        );
         manager.shutdown().await;
         daemon_http.abort();
         preview_echo.abort();

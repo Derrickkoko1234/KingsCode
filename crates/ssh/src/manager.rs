@@ -151,16 +151,26 @@ impl SshManager {
             }
         }
 
+        let result = self.provision_forward(&mut connection, options).await;
+        if result.is_err() {
+            // A failed first connection has no caller to disconnect its persistent master.
+            let _ = self.close(&mut connection).await;
+        }
+        result
+    }
+
+    async fn provision_forward(
+        &self,
+        connection: &mut Connection,
+        options: EnsureOptions,
+    ) -> Result<EnsureOutcome, SshError> {
         let (remote_port, kind) =
-            match bootstrap::ensure_daemon(self, target, &connection.socket).await {
+            match bootstrap::ensure_daemon(self, &connection.target, &connection.socket).await {
                 Ok(server) => server,
                 Err(error) => return Err(error),
             };
         let remote_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, remote_port));
-        let forward = match self
-            .open_forward(&mut connection, remote_addr, Some(kind))
-            .await
-        {
+        let forward = match self.open_forward(connection, remote_addr, Some(kind)).await {
             Ok(forward) => forward,
             Err(error) => return Err(error),
         };
@@ -169,7 +179,7 @@ impl SshManager {
                 "The SSH tunnel could not reach the KingsCode environment endpoint.".into(),
             ));
         }
-        self.ready(&connection, forward, kind, options).await
+        self.ready(connection, forward, kind, options).await
     }
 
     /// Opens or reuses a preview forward on the target's existing control master.

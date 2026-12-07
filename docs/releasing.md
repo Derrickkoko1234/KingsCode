@@ -8,7 +8,8 @@ KingsCode ships two tracks from the single `main` branch:
 | Beta   | `X.Y.Z-beta.N` | marked **Pre-release** | people who chose Beta in Settings → Update track |
 
 Every build is made by GitHub Actions (`.github/workflows/release.yml`) for macOS Apple Silicon,
-macOS Intel, Windows x64 and Linux x64. Nothing is built on a developer machine.
+macOS Intel, Windows x64 and Linux x64. The same run also builds the headless `kingscode` CLI for
+Linux x64/arm64 and macOS arm64/x64. Nothing is built on a developer machine.
 
 ## Cutting a release
 
@@ -24,7 +25,8 @@ macOS Intel, Windows x64 and Linux x64. Nothing is built on a developer machine.
         next patch after the latest stable;
       - stable: promotes the version of the newest beta (`0.2.0-beta.4` → `0.2.0`);
    2. writes the release notes (`scripts/release/notes.mjs`) and creates a **draft** release;
-   3. builds all four platforms in parallel and uploads their installers to the draft;
+   3. builds all four desktop platforms and all four headless targets in parallel and uploads
+      their installers/tarballs to the draft;
    4. once every build succeeded: uploads `SHA256SUMS.txt` and the update feed `latest.json`,
       publishes the release (which creates the tag), and updates the Beta update feed.
 
@@ -37,17 +39,74 @@ minor).
 
 ## Release assets
 
-| File                                        | Platform                      |
-| ------------------------------------------- | ----------------------------- |
-| `KingsCode-<version>-macos-arm64.dmg`       | macOS, Apple Silicon          |
-| `KingsCode-<version>-macos-x64.dmg`         | macOS, Intel                  |
-| `KingsCode-<version>-windows-x64-setup.exe` | Windows x64 (NSIS installer)  |
-| `KingsCode-<version>-linux-x64.AppImage`    | Linux x64 (portable)          |
-| `KingsCode-<version>-linux-x64.deb`         | Debian / Ubuntu               |
-| `KingsCode-<version>-linux-x64.rpm`         | Fedora / RHEL / openSUSE      |
-| `SHA256SUMS.txt`                            | checksums of all of the above |
+| File                                            | Platform                         |
+| ----------------------------------------------- | -------------------------------- |
+| `KingsCode-<version>-macos-arm64.dmg`           | macOS, Apple Silicon             |
+| `KingsCode-<version>-macos-x64.dmg`             | macOS, Intel                     |
+| `KingsCode-<version>-windows-x64-setup.exe`     | Windows x64 (NSIS installer)     |
+| `KingsCode-<version>-linux-x64.AppImage`        | Linux x64 (portable)             |
+| `KingsCode-<version>-linux-x64.deb`             | Debian / Ubuntu                  |
+| `KingsCode-<version>-linux-x64.rpm`             | Fedora / RHEL / openSUSE         |
+| `kingscode-daemon-<version>-linux-x64.tar.gz`   | Linux x64 headless CLI           |
+| `kingscode-daemon-<version>-linux-arm64.tar.gz` | Linux arm64 headless CLI         |
+| `kingscode-daemon-<version>-macos-arm64.tar.gz` | macOS Apple Silicon headless CLI |
+| `kingscode-daemon-<version>-macos-x64.tar.gz`   | macOS Intel headless CLI         |
+| `SHA256SUMS.txt`                                | checksums of all of the above    |
 
-The `*.app.tar.gz`, `*.sig` and `latest.json` files are for the in-app updater.
+The `*.app.tar.gz`, `*.sig` and `latest.json` files are for the in-app updater. Headless tarballs
+are produced by `node scripts/release/release.mjs package-headless` and recorded as `kind:
+"headless"` build fragments by `release.mjs fragment`; `finalize` requires one fragment for every
+desktop and headless target, but only desktop fragments feed `latest.json`.
+
+## Headless CLI
+
+The standalone `kingscode` daemon (no desktop app) is for servers, Mac minis and cloud VMs. Each
+tarball contains `bin/kingscode`, the built web app in `share/kingscode/web`, `LICENSE` and a short
+`README.txt`. The daemon serves the web app from `<exe dir>/../share/kingscode/web` (it resolves
+symlinks first, so the installer's `current` link works).
+
+### One-line install
+
+```sh
+curl -fsSL https://kingscode.dev/install.sh | sh
+```
+
+`scripts/install.sh` is published verbatim as `apps/marketing/public/install.sh`
+(https://kingscode.dev/install.sh); a unit test keeps the two files byte-identical. It detects the
+OS/arch, downloads the matching tarball plus `SHA256SUMS.txt`, verifies SHA-256, installs into
+`~/.local/lib/kingscode/versions/<version>` and points `~/.local/bin/kingscode` at
+`~/.local/lib/kingscode/current`. It never uses sudo and keeps older versions.
+
+| Variable                  | Default                                                                     | Purpose                                                                                                                 |
+| ------------------------- | --------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| `KINGSCODE_VERSION`       | latest release                                                              | Version to install, e.g. `0.2.8`                                                                                        |
+| `KINGSCODE_DOWNLOAD_BASE` | `https://github.com/Derrickkoko1234/KingsCode/releases/download/v<version>` | Where the tarball and `SHA256SUMS.txt` come from; `file:///abs/dir` is supported (then `KINGSCODE_VERSION` is required) |
+| `KINGSCODE_INSTALL_DIR`   | `$HOME/.local/lib/kingscode`                                                | Versioned install root                                                                                                  |
+| `KINGSCODE_BIN_DIR`       | `$HOME/.local/bin`                                                          | Where the `kingscode` symlink goes                                                                                      |
+
+After installing, run `kingscode service install` (systemd user unit on Linux, launchd agent on
+macOS) and then `kingscode pair`.
+
+### Testing install.sh locally
+
+`scripts/install.sh` can install from a local directory, so no release is needed. Build a fake
+release directory containing `kingscode-daemon-9.9.9-<label>.tar.gz` (a stub `bin/kingscode` plus
+`share/kingscode/web/index.html`) and a matching `SHA256SUMS.txt`, then:
+
+```sh
+KINGSCODE_VERSION=9.9.9 \
+KINGSCODE_DOWNLOAD_BASE="file:///tmp/fake-release" \
+KINGSCODE_INSTALL_DIR=/tmp/kingscode-test/lib \
+KINGSCODE_BIN_DIR=/tmp/kingscode-test/bin \
+  sh scripts/install.sh
+```
+
+The `install.sh` tests in `scripts/release/lib.test.mjs` do exactly this, including a
+mismatched-checksum case that must install nothing:
+
+```sh
+node --test scripts/release/lib.test.mjs
+```
 
 ## Release notes
 

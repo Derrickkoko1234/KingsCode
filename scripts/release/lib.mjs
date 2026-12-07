@@ -191,6 +191,81 @@ export function assetFileName(version, label, nameSuffix) {
 }
 
 /**
+ * Headless `kingscode` CLI tarball targets. These are separate from `BUILD_TARGETS` (the desktop
+ * installers): they have no Tauri updater platforms, but their checksums go into the same
+ * `SHA256SUMS.txt`. Labels shared with desktop targets are distinguished by fragment `kind`.
+ */
+export const HEADLESS_TARGETS = {
+  "linux-x64": { rustTarget: "x86_64-unknown-linux-gnu" },
+  "linux-arm64": { rustTarget: "aarch64-unknown-linux-gnu" },
+  "macos-arm64": { rustTarget: "aarch64-apple-darwin" },
+  "macos-x64": { rustTarget: "x86_64-apple-darwin" },
+};
+
+/**
+ * Plans the headless tarball: its file name, top-level directory and the entries inside it.
+ * `bin/kingscode` is executable; the web app tree comes from the built `apps/web/dist`.
+ *
+ * @param {{ version: string, label: string, hasLicense?: boolean }} input
+ * @returns {{ name: string, root: string,
+ *   entries: Array<{ path: string, kind: "file" | "tree", mode?: number }> }}
+ * @throws {Error} on a malformed version or an unknown label.
+ */
+export function planHeadlessArchive({ version, label, hasLicense = false }) {
+  if (parseVersion(version) === null) {
+    throw new Error(`"${version}" is not a release version.`);
+  }
+  if (!(label in HEADLESS_TARGETS)) {
+    throw new Error(
+      `Unknown headless label "${label}"; expected one of ${Object.keys(HEADLESS_TARGETS).join(", ")}.`,
+    );
+  }
+  const root = `kingscode-daemon-${version}-${label}`;
+  const entries = [
+    { path: `${root}/bin/kingscode`, kind: /** @type {const} */ ("file"), mode: 0o755 },
+    { path: `${root}/share/kingscode/web`, kind: /** @type {const} */ ("tree") },
+  ];
+  if (hasLicense) entries.push({ path: `${root}/LICENSE`, kind: /** @type {const} */ ("file") });
+  entries.push({ path: `${root}/README.txt`, kind: /** @type {const} */ ("file") });
+  return { name: `${root}.tar.gz`, root, entries };
+}
+
+/**
+ * Identifies a build fragment. Desktop and headless targets share label names (`linux-x64`, …),
+ * so fragments are matched by kind and label, not label alone.
+ * @param {{ label: string, kind?: string }} fragment
+ */
+export function fragmentKey(fragment) {
+  return `${fragment.kind === "headless" ? "headless" : "desktop"}:${fragment.label}`;
+}
+
+/**
+ * Validates the fragments of one release and splits them into checksum entries and updater input.
+ * Every desktop and headless target must have exactly one fragment; headless fragments never feed
+ * the Tauri updater manifest.
+ *
+ * @param {{ fragments: Array<{ label: string, kind?: string,
+ *   checksums: Array<{ name: string, sha256: string }>, platforms?: object }> }} input
+ * @returns {{ checksums: Array<{ name: string, sha256: string }>,
+ *   updaterFragments: Array<{ label: string, platforms?: object }> }}
+ * @throws {Error} when a fragment is missing, duplicated or unexpected.
+ */
+export function planFinalize({ fragments }) {
+  const expected = [
+    ...Object.keys(BUILD_TARGETS).map((label) => `desktop:${label}`),
+    ...Object.keys(HEADLESS_TARGETS).map((label) => `headless:${label}`),
+  ].sort();
+  const got = fragments.map(fragmentKey).sort();
+  if (JSON.stringify(expected) !== JSON.stringify(got)) {
+    throw new Error(`Expected build fragments for ${expected.join(", ")}, got ${got.join(", ")}.`);
+  }
+  return {
+    checksums: fragments.flatMap((fragment) => fragment.checksums),
+    updaterFragments: fragments.filter((fragment) => fragment.kind !== "headless"),
+  };
+}
+
+/**
  * Builds a Tauri updater manifest (`latest.json`) from the per-target fragments the build jobs
  * produce. Platforms whose fragments carry no signature (updater keys not configured) are left out.
  *
@@ -204,7 +279,7 @@ export function buildUpdaterManifest({ version, notes, pubDate, fragments }) {
   /** @type {Record<string, { url: string, signature: string }>} */
   const platforms = {};
   for (const fragment of fragments) {
-    for (const [key, entry] of Object.entries(fragment.platforms)) {
+    for (const [key, entry] of Object.entries(fragment.platforms ?? {})) {
       if (key in platforms) throw new Error(`Updater platform ${key} was produced twice.`);
       if (entry.signature.trim() !== "") platforms[key] = entry;
     }

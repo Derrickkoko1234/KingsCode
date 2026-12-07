@@ -248,7 +248,7 @@ impl CoreStore {
                AND revoked_at_ms IS NULL \
                AND expires_at_ms > ?"
         );
-        let row = match sqlx::query(&query)
+        let row = match sqlx::query(sqlx::AssertSqlSafe(query))
             .bind(token_hash)
             .bind(now_ms)
             .fetch_optional(self.db().reader())
@@ -288,7 +288,7 @@ impl CoreStore {
                AND expires_at_ms > ? \
              RETURNING {PAIRING_TOKEN_COLUMNS}"
         );
-        let row = match sqlx::query(&query)
+        let row = match sqlx::query(sqlx::AssertSqlSafe(query))
             .bind(token_hash)
             .bind(now_ms)
             .fetch_optional(self.db().writer())
@@ -321,7 +321,7 @@ impl CoreStore {
                AND expires_at_ms > ? \
              ORDER BY created_at_ms DESC"
         );
-        let rows = match sqlx::query(&query)
+        let rows = match sqlx::query(sqlx::AssertSqlSafe(query))
             .bind(now_ms)
             .fetch_all(self.db().reader())
             .await
@@ -423,7 +423,7 @@ impl CoreStore {
                AND revoked_at_ms IS NULL \
                AND (expires_at_ms IS NULL OR expires_at_ms > ?)"
         );
-        let row = match sqlx::query(&query)
+        let row = match sqlx::query(sqlx::AssertSqlSafe(query))
             .bind(token_hash)
             .bind(now_ms)
             .fetch_optional(self.db().reader())
@@ -456,7 +456,7 @@ impl CoreStore {
                AND revoked_at_ms IS NULL \
                AND (expires_at_ms IS NULL OR expires_at_ms > ?)"
         );
-        let row = match sqlx::query(&query)
+        let row = match sqlx::query(sqlx::AssertSqlSafe(query))
             .bind(id)
             .bind(now_ms)
             .fetch_optional(self.db().reader())
@@ -488,7 +488,7 @@ impl CoreStore {
                AND (expires_at_ms IS NULL OR expires_at_ms > ?) \
              ORDER BY created_at_ms DESC"
         );
-        let rows = match sqlx::query(&query)
+        let rows = match sqlx::query(sqlx::AssertSqlSafe(query))
             .bind(now_ms)
             .fetch_all(self.db().reader())
             .await

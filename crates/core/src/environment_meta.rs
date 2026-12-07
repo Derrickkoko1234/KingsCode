@@ -111,7 +111,7 @@ impl CoreStore {
     ) -> Result<EnvironmentMeta, CoreError> {
         let select_sql =
             format!("SELECT {ENVIRONMENT_META_COLUMNS} FROM environment_meta WHERE id = 1");
-        let existing = match sqlx::query(&select_sql)
+        let existing = match sqlx::query(sqlx::AssertSqlSafe(select_sql.clone()))
             .fetch_optional(self.db().reader())
             .await
         {
@@ -149,7 +149,7 @@ impl CoreStore {
         }
 
         // Read back from the writer connection so we see the winning row immediately.
-        let persisted = match sqlx::query(&select_sql)
+        let persisted = match sqlx::query(sqlx::AssertSqlSafe(select_sql.clone()))
             .fetch_optional(self.db().writer())
             .await
         {

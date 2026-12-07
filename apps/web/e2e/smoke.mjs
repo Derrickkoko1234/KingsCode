@@ -265,12 +265,18 @@ async function daemonWsRpcFromBrowser(page, ready, method, params = {}) {
   );
 }
 
-async function fetchEnvironmentDescriptor(ready) {
-  const res = await fetch(`${ready.httpUrl.replace(/\/+$/, "")}/.well-known/t3/environment`);
-  if (!res.ok) {
-    throw new Error(`Environment descriptor request failed with HTTP ${res.status}`);
+/** Reads the daemon's environment descriptor from the page, the way the app does. */
+async function fetchEnvironmentDescriptor(page, ready) {
+  const { status, descriptor } = await page.evaluate(
+    async (url) => {
+      const res = await fetch(url, { credentials: "omit" });
+      return { status: res.status, descriptor: res.ok ? await res.json() : null };
+    },
+    `${ready.httpUrl.replace(/\/+$/, "")}/.well-known/t3/environment`,
+  );
+  if (descriptor === null) {
+    throw new Error(`Environment descriptor request failed with HTTP ${status}`);
   }
-  const descriptor = await res.json();
   if (typeof descriptor.environmentId !== "string" || descriptor.environmentId.length === 0) {
     throw new Error(`Environment descriptor has no environmentId: ${JSON.stringify(descriptor)}`);
   }
@@ -421,7 +427,7 @@ async function main() {
     console.log("[e2e] Observed the fake agent's reply after approval");
 
     // The local daemon is addressed by its persisted UUID, never the old `kingscode-local` id.
-    const descriptorA = await fetchEnvironmentDescriptor(ready);
+    const descriptorA = await fetchEnvironmentDescriptor(page, ready);
     const threadPath = new URL(page.url()).pathname;
     if (!threadPath.startsWith(`/${descriptorA.environmentId}/`)) {
       throw new Error(
@@ -559,7 +565,7 @@ async function main() {
     const readyB = daemonB.ready;
     console.log(`[e2e] Second test daemon listening on ${readyB.httpUrl}`);
 
-    const descriptorB = await fetchEnvironmentDescriptor(readyB);
+    const descriptorB = await fetchEnvironmentDescriptor(page, readyB);
     if (descriptorB.environmentId === descriptorA.environmentId) {
       throw new Error(`Both daemons report environment id ${descriptorA.environmentId}`);
     }

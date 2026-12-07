@@ -309,7 +309,7 @@ async fn lan_mode_allows_lan_host_and_origin_and_enforces_null_mcp_and_auth() {
         local_hostname: Some("Studio-Mac".to_string()),
         public_hosts: Vec::new(),
         user_allowed_origins: Vec::new(),
-        listen_port: state.port,
+        listen_addr: state.listen_addr,
         lan_port: DEFAULT_LAN_PORT,
     });
     let app = build_router(state.clone());
@@ -404,7 +404,7 @@ async fn tailscale_enabled_allows_magicdns_host_and_origin_and_enforces_null_mcp
         local_hostname: Some("devbox".to_string()),
         public_hosts: Vec::new(),
         user_allowed_origins: Vec::new(),
-        listen_port: state.port,
+        listen_addr: state.listen_addr,
         lan_port: DEFAULT_LAN_PORT,
     });
     let app = build_router(state.clone());
@@ -598,7 +598,7 @@ async fn exposure_dispatch_reports_state_and_advertised_endpoints() {
         local_hostname: Some("studio".to_string()),
         public_hosts: Vec::new(),
         user_allowed_origins: Vec::new(),
-        listen_port: state.port,
+        listen_addr: state.listen_addr,
         lan_port: DEFAULT_LAN_PORT,
     });
 

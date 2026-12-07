@@ -218,11 +218,6 @@ pub async fn run(args: ServeArgs) -> i32 {
             return 1;
         }
     };
-    let actual_local_ip = match listener.local_addr() {
-        Ok(addr) => addr.ip(),
-        Err(_) => bind_ip,
-    };
-
     let mut config = DaemonConfig::new(args.data_dir.clone(), env!("CARGO_PKG_VERSION"));
     config.machine_kind = MachineKind::Server;
     config.label = args.label.clone();
@@ -257,10 +252,7 @@ pub async fn run(args: ServeArgs) -> i32 {
     }
 
     let bootstrap = daemon.bootstrap();
-    let http_url = match actual_local_ip {
-        IpAddr::V6(v6) => format!("http://[{v6}]:{}", state.port),
-        IpAddr::V4(_) => bootstrap.http_url.clone(),
-    };
+    let http_url = bootstrap.http_url;
     let runtime_file = RuntimeFile {
         pid: std::process::id(),
         version: state.app_version.clone(),

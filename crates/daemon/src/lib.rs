@@ -146,6 +146,7 @@ impl DaemonConfig {
 /// Shared runtime state held by the daemon and Tauri IPC handlers.
 pub struct DaemonState {
     pub port: u16,
+    pub listen_addr: std::net::SocketAddr,
     pub expected_host: String,
     pub allowed_origins: HashSet<String>,
     pub token: LaunchToken,
@@ -240,8 +241,8 @@ impl DaemonState {
 
     pub fn bootstrap(&self) -> DaemonBootstrap {
         DaemonBootstrap {
-            ws_url: format!("ws://127.0.0.1:{}/ws", self.port),
-            http_url: format!("http://127.0.0.1:{}", self.port),
+            ws_url: format!("ws://{}/ws", self.listen_addr),
+            http_url: format!("http://{}", self.listen_addr),
             token: self.token.as_str().to_string(),
         }
     }
@@ -598,6 +599,7 @@ impl DaemonHandle {
         // send the daemon's own loopback Origin. Accept those only while the web UI is enabled.
         if web_ui_enabled {
             for origin in [
+                format!("http://{local_addr}"),
                 format!("http://127.0.0.1:{port}"),
                 format!("http://localhost:{port}"),
                 format!("http://[::1]:{port}"),
@@ -607,7 +609,7 @@ impl DaemonHandle {
         }
         let exposure = exposure::ExposureState::from_meta(
             &env_meta,
-            port,
+            local_addr,
             allowed_origins.clone(),
             &config.public_hosts,
             Some(default_environment_label()),
@@ -615,7 +617,8 @@ impl DaemonHandle {
 
         let state = Arc::new(DaemonState {
             port,
-            expected_host: format!("127.0.0.1:{port}"),
+            listen_addr: local_addr,
+            expected_host: local_addr.to_string(),
             allowed_origins,
             token,
             auth: auth::AuthRuntime::new(),

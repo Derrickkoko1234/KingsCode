@@ -93,7 +93,7 @@ pub struct ExposurePolicy {
     pub local_hostname: Option<String>,
     pub public_hosts: Vec<String>,
     pub user_allowed_origins: Vec<String>,
-    pub listen_port: u16,
+    pub listen_addr: SocketAddr,
     pub lan_port: u16,
 }
 
@@ -112,7 +112,9 @@ impl ExposurePolicy {
         }
 
         // Loopback literals are accepted on any valid port (or none).
-        if is_loopback_host(host) {
+        if is_loopback_host(host)
+            || (self.listen_addr.ip().is_loopback() && host == self.listen_addr.to_string())
+        {
             return true;
         }
 
@@ -355,7 +357,7 @@ impl ExposureState {
     /// configuration, and the daemon's primary loopback listen port.
     pub fn from_meta(
         meta: &EnvironmentMeta,
-        listen_port: u16,
+        listen_addr: SocketAddr,
         base_allowed_origins: HashSet<String>,
         configured_public_hosts: &[String],
         local_hostname: Option<String>,
@@ -395,7 +397,7 @@ impl ExposureState {
             local_hostname: local_hostname.and_then(|raw| normalize_local_hostname(&raw)),
             public_hosts,
             user_allowed_origins,
-            listen_port,
+            listen_addr,
             lan_port,
         };
 
@@ -599,7 +601,7 @@ pub(crate) async fn start_exposure(
             let _guard = state_bg.exposure.transition_lock.lock().await;
             let requested_port =
                 effective_tailscale_port(state_bg.exposure.policy().tailscale_https_port);
-            match enable_tailscale_serve_cli(state_bg.port, Some(requested_port)).await {
+            match enable_tailscale_serve_cli(state_bg.listen_addr, Some(requested_port)).await {
                 Ok((dns_name, active_port)) => {
                     let mut policy = state_bg.exposure.policy.write();
                     policy.tailscale_serve_enabled = true;
@@ -904,16 +906,16 @@ async fn handle_set_tailscale_serve(
     let _guard = state.exposure.transition_lock.lock().await;
 
     if input.enabled {
-        let (dns_name, active_port) = match enable_tailscale_serve_cli(state.port, input.port).await
-        {
-            Ok(result) => result,
-            Err(message) => {
-                return Err(RpcError {
-                    code: "tailscale_error".to_string(),
-                    message,
-                });
-            }
-        };
+        let (dns_name, active_port) =
+            match enable_tailscale_serve_cli(state.listen_addr, input.port).await {
+                Ok(result) => result,
+                Err(message) => {
+                    return Err(RpcError {
+                        code: "tailscale_error".to_string(),
+                        message,
+                    });
+                }
+            };
 
         if let Err(err) = state.store.update_environment_tailscale_serve(true).await {
             return Err(map_core_error(err));
@@ -1020,7 +1022,7 @@ pub fn build_advertised_endpoints(
 
     // 1. Always advertise the loopback endpoint for local clients.
     endpoints.push(AdvertisedEndpoint {
-        id: format!("desktop-loopback:{}", policy.listen_port),
+        id: format!("desktop-loopback:{}", policy.listen_addr.port()),
         label: "This machine".to_string(),
         provider: AdvertisedEndpointProvider {
             id: "desktop-core",
@@ -1028,8 +1030,8 @@ pub fn build_advertised_endpoints(
             kind: "core",
             is_addon: false,
         },
-        http_base_url: format!("http://127.0.0.1:{}", policy.listen_port),
-        ws_base_url: format!("ws://127.0.0.1:{}", policy.listen_port),
+        http_base_url: format!("http://{}", policy.listen_addr),
+        ws_base_url: format!("ws://{}", policy.listen_addr),
         reachability: "loopback",
         compatibility: AdvertisedEndpointCompatibility {
             hosted_https_app: "mixed-content-blocked",
@@ -1322,7 +1324,7 @@ async fn probe_tailscale_dns_name() -> Result<String, String> {
 }
 
 async fn enable_tailscale_serve_cli(
-    listen_port: u16,
+    listen_addr: SocketAddr,
     requested_port: Option<u16>,
 ) -> Result<(String, u16), String> {
     let binary = match find_tailscale_binary() {
@@ -1356,7 +1358,7 @@ async fn enable_tailscale_serve_cli(
             "--json".to_string(),
         ];
         match run_tailscale_command(&binary, &serve_status_args).await {
-            Ok(serve_json) if serve_status_port_443_used_by_other(&serve_json, listen_port) => {
+            Ok(serve_json) if serve_status_port_443_used_by_other(&serve_json, listen_addr) => {
                 FALLBACK_TAILSCALE_HTTPS_PORT
             }
             _ => DEFAULT_TAILSCALE_HTTPS_PORT,
@@ -1369,7 +1371,7 @@ async fn enable_tailscale_serve_cli(
         "serve".to_string(),
         "--bg".to_string(),
         format!("--https={chosen_port}"),
-        format!("http://127.0.0.1:{listen_port}"),
+        format!("http://{listen_addr}"),
     ];
     if let Err(err) = run_tailscale_command(&binary, &enable_args).await {
         return Err(err);
@@ -1460,8 +1462,8 @@ fn parse_tailscale_status_json(raw_json: &str) -> Result<String, String> {
 }
 
 /// Checks whether `tailscale serve status --json` reports port 443 already mapped to a target
-/// other than `http://127.0.0.1:<our_listen_port>`.
-fn serve_status_port_443_used_by_other(status_json: &str, our_listen_port: u16) -> bool {
+/// other than the bound loopback listener.
+fn serve_status_port_443_used_by_other(status_json: &str, our_listen_addr: SocketAddr) -> bool {
     let trimmed = status_json.trim();
     if trimmed.is_empty() {
         return false;
@@ -1471,8 +1473,8 @@ fn serve_status_port_443_used_by_other(status_json: &str, our_listen_port: u16) 
         Err(_) => return false,
     };
 
-    let our_target = format!("http://127.0.0.1:{our_listen_port}");
-    let our_target_slash = format!("http://127.0.0.1:{our_listen_port}/");
+    let our_target = format!("http://{our_listen_addr}");
+    let our_target_slash = format!("http://{our_listen_addr}/");
 
     if let Some(web_map) = parsed.get("Web").and_then(Value::as_object) {
         for (host_port, web_entry) in web_map {
@@ -1729,7 +1731,7 @@ mod tests {
             local_hostname: Some("My-Mac".to_string()),
             public_hosts: Vec::new(),
             user_allowed_origins: Vec::new(),
-            listen_port: 51234,
+            listen_addr: ([127, 0, 0, 1], 51234).into(),
             lan_port: DEFAULT_LAN_PORT,
         }
     }
@@ -1885,21 +1887,38 @@ mod tests {
         assert!(logged_out.is_err());
 
         let ours = r#"{"TCP":{"443":{"HTTPS":true}},"Web":{"box.tailnet.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:51234"}}}}}"#;
-        assert!(!serve_status_port_443_used_by_other(ours, 51234));
-        assert!(serve_status_port_443_used_by_other(ours, 59999));
-        assert!(!serve_status_port_443_used_by_other("{}", 59999));
+        assert!(!serve_status_port_443_used_by_other(
+            ours,
+            ([127, 0, 0, 1], 51234).into()
+        ));
+        assert!(serve_status_port_443_used_by_other(
+            ours,
+            ([127, 0, 0, 1], 59999).into()
+        ));
+        assert!(!serve_status_port_443_used_by_other(
+            "{}",
+            ([127, 0, 0, 1], 59999).into()
+        ));
     }
 
     #[test]
     fn advertised_endpoints_match_mode_and_tailscale_state() {
         let mut policy = base_policy();
         policy.mode = ExposureMode::Lan;
+        policy.listen_addr = ([127, 0, 0, 2], 51234).into();
+        assert!(policy.is_allowed_host("127.0.0.2:51234"));
         policy.lan_addresses = vec!["192.168.1.42".to_string()];
         policy.tailscale_serve_enabled = true;
         policy.tailscale_dns_name = Some("box.tailnet.ts.net".to_string());
 
         let endpoints = build_advertised_endpoints(&policy, "desktop");
         assert_eq!(endpoints.len(), 3);
+        assert_eq!(
+            endpoints
+                .first()
+                .map(|endpoint| endpoint.http_base_url.as_str()),
+            Some("http://127.0.0.2:51234")
+        );
         assert_eq!(endpoints.first().map(|e| e.reachability), Some("loopback"));
         assert_eq!(endpoints.get(1).map(|e| e.reachability), Some("lan"));
         assert_eq!(

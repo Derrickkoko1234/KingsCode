@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{Connection as _, Row as _};
-use url::{Host, Url};
+use std::net::SocketAddr;
 use uuid::Uuid;
 
 /// Filename storing the running daemon's PID, identity, port, URL, and per-launch token.
@@ -22,7 +22,7 @@ pub const NOT_RUNNING_MESSAGE: &str =
     "KingsCode isn't running. Start it with `kingscode serve` or `kingscode service install`.";
 
 /// Discovery metadata persisted to `<data_dir>/runtime.json` while `kingscode serve` runs.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RuntimeFile {
     pub pid: u32,
@@ -237,6 +237,7 @@ pub async fn read_persisted_environment_meta(data_dir: &Path) -> Option<Persiste
 pub struct DaemonHttpClient {
     http: reqwest::Client,
     info: RuntimeFile,
+    addr: SocketAddr,
 }
 
 impl DaemonHttpClient {
@@ -255,11 +256,21 @@ impl DaemonHttpClient {
 
     /// Prepares a loopback HTTP client directly from a parsed [`RuntimeFile`].
     pub fn from_runtime(info: RuntimeFile) -> Result<Self, DaemonClientError> {
+        let Some(addr) = info
+            .http_url
+            .strip_prefix("http://")
+            .and_then(|authority| authority.trim_end_matches('/').parse::<SocketAddr>().ok())
+            .filter(|addr| addr.ip().is_loopback() && addr.port() == info.port && info.port != 0)
+        else {
+            return Err(DaemonClientError::InvalidResponse(
+                "Invalid loopback daemon URL in runtime.json".to_string(),
+            ));
+        };
         let http = match build_reqwest_client() {
             Ok(client) => client,
             Err(err) => return Err(DaemonClientError::InvalidResponse(err)),
         };
-        Ok(Self { http, info })
+        Ok(Self { http, info, addr })
     }
 
     /// Returns the parsed `runtime.json` metadata.
@@ -286,35 +297,17 @@ impl DaemonHttpClient {
         self.get_json("/api/health").await.is_ok()
     }
 
-    fn base_url_and_host(&self) -> (String, String) {
-        let trimmed = self.info.http_url.trim().trim_end_matches('/');
-        if !trimmed.is_empty()
-            && let Ok(parsed) = Url::parse(trimmed)
-        {
-            let expected_host = match parsed.host() {
-                Some(Host::Ipv6(_)) => format!("[::1]:{}", self.info.port),
-                _ => format!("127.0.0.1:{}", self.info.port),
-            };
-            return (trimmed.to_string(), expected_host);
-        }
-        (
-            format!("http://127.0.0.1:{}", self.info.port),
-            format!("127.0.0.1:{}", self.info.port),
-        )
-    }
-
     async fn send_json(
         &self,
         method: reqwest::Method,
         path: &str,
         body: Option<&Value>,
     ) -> Result<Value, DaemonClientError> {
-        let (base_url, expected_host) = self.base_url_and_host();
-        let url = format!("{base_url}{path}");
+        let url = format!("http://{}{path}", self.addr);
         let mut request = self
             .http
             .request(method, &url)
-            .header(HOST, expected_host)
+            .header(HOST, self.addr.to_string())
             .header(AUTHORIZATION, format!("Bearer {}", self.info.token.trim()));
 
         if let Some(payload) = body {
@@ -481,7 +474,10 @@ mod tests {
             Ok(val) => val,
             Err(err) => panic!("read_runtime_file failed: {err}"),
         };
-        assert_eq!(loaded, info);
+        assert!(loaded == info);
+        let mut mismatched = loaded.clone();
+        mismatched.http_url = "http://127.0.0.1:1234".to_string();
+        assert!(super::DaemonHttpClient::from_runtime(mismatched).is_err());
 
         remove_runtime_file(dir.path());
         assert!(!path.exists());

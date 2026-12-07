@@ -6,7 +6,7 @@
  * one to the other and opens the daemon's change streams as Effect streams, so
  * `kingsCodeAdapter.ts` only calls into it.
  */
-import type { EnvironmentId, ScheduledTaskListResult, ScheduledTask } from "@t3tools/contracts";
+import type { ScheduledTaskListResult, ScheduledTask } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Queue from "effect/Queue";
@@ -374,6 +374,3 @@ export function invokeAutomationRpc(
     ),
   );
 }
-
-/** The environment id every daemon stream is tagged with, for streams that carry none. */
-export const DAEMON_ENVIRONMENT_ID = "kingscode-local" as EnvironmentId;

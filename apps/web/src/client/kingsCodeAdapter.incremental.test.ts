@@ -23,12 +23,13 @@ import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
 import type { KingsCodeDaemonClient, ThreadSubscriptionCallbacks } from "./daemonClient";
 import {
-  KINGSCODE_ENVIRONMENT_ID,
   buildThreadProjection,
   createIncrementalThreadProjection,
   createKingsCodeRpcSessionLayer,
 } from "./kingsCodeAdapter";
 import { makeNativeSubagentThreadId } from "./kingsCodeSubagents";
+
+const TEST_ENVIRONMENT_ID = EnvironmentId.make("11111111-1111-4111-8111-111111111111");
 
 function sampleThread(overrides: Partial<DaemonThread> = {}): DaemonThread {
   return {
@@ -613,11 +614,13 @@ describe("native subagent push subscription", () => {
     } as unknown as KingsCodeDaemonClient;
 
     const prepared: PreparedConnection = {
+      environmentId: TEST_ENVIRONMENT_ID,
+      label: "KingsCode Local",
       httpBaseUrl: "http://127.0.0.1:43123",
       socketUrl: "ws://127.0.0.1:43123/ws",
       httpAuthorization: null,
       target: PrimaryConnectionTarget.make({
-        environmentId: EnvironmentId.make(KINGSCODE_ENVIRONMENT_ID),
+        environmentId: TEST_ENVIRONMENT_ID,
         label: "KingsCode Local",
         httpBaseUrl: "http://127.0.0.1:43123",
         wsBaseUrl: "ws://127.0.0.1:43123/ws",

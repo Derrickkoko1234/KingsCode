@@ -3,17 +3,44 @@
  * Never persists the per-launch token to `localStorage` or URL query parameters.
  */
 import type { DaemonBootstrap } from "@kingscode/protocol";
+import type { EnvironmentId } from "@t3tools/contracts";
+
+export interface KingsCodeLocalEnvironmentIdentity {
+  readonly environmentId: EnvironmentId;
+  readonly label: string;
+}
 
 let activeBootstrap: DaemonBootstrap | null = null;
+let localEnvironmentIdentity: KingsCodeLocalEnvironmentIdentity | null = null;
 
 /** Stores the in-memory `DaemonBootstrap` resolved from Tauri IPC or test harness. */
 export function setKingsCodeDaemonBootstrap(bootstrap: DaemonBootstrap | null): void {
+  if (bootstrap === null || bootstrap.httpUrl !== activeBootstrap?.httpUrl) {
+    localEnvironmentIdentity = null;
+  }
   activeBootstrap = bootstrap;
 }
 
 /** Returns the active in-memory `DaemonBootstrap`, or `null` when running without the daemon. */
 export function getKingsCodeDaemonBootstrap(): DaemonBootstrap | null {
   return activeBootstrap;
+}
+
+/** Records the persisted identity discovered from the local daemon's environment descriptor. */
+export function setKingsCodeLocalEnvironmentIdentity(
+  identity: KingsCodeLocalEnvironmentIdentity | null,
+): void {
+  localEnvironmentIdentity = identity;
+}
+
+/** Returns the local daemon's resolved `EnvironmentId`, or `null` before discovery completes. */
+export function getKingsCodeLocalEnvironmentId(): EnvironmentId | null {
+  return localEnvironmentIdentity?.environmentId ?? null;
+}
+
+/** Returns the local daemon's resolved label, or `null` before discovery completes. */
+export function getKingsCodeLocalEnvironmentLabel(): string | null {
+  return localEnvironmentIdentity?.label ?? null;
 }
 
 /** True once the KingsCode daemon bootstrap has been loaded in memory. */

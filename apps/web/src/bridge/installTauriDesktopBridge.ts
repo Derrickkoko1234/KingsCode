@@ -4,6 +4,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import type { DaemonBootstrap } from "@kingscode/protocol";
 import {
+  EnvironmentId,
   PRIMARY_LOCAL_ENVIRONMENT_ID,
   type DesktopBridge,
   type DesktopUpdateActionResult,
@@ -13,10 +14,18 @@ import {
 } from "@t3tools/contracts";
 
 import {
+  getKingsCodeLocalEnvironmentId,
+  getKingsCodeLocalEnvironmentLabel,
   loadTestBootstrapIfConfigured,
   setKingsCodeDaemonBootstrap,
+  setKingsCodeLocalEnvironmentIdentity,
+  type KingsCodeLocalEnvironmentIdentity,
 } from "../client/daemonBootstrap";
 import { getKingsCodeDaemonClient } from "../client/daemonClient";
+import {
+  migrateLegacyLocalEnvironmentId,
+  rewriteLegacyNotificationClickPayload,
+} from "../client/migrateLegacyLocalEnvironmentId";
 import { readBrowserClientSettings, writeBrowserClientSettings } from "../clientPersistenceStorage";
 import { showContextMenuFallback } from "../contextMenuFallback";
 import {
@@ -36,9 +45,69 @@ import {
 import { createDocumentPasteTarget, pastePlainText, readClipboardText } from "./pasteAsText";
 import { createTauriPreviewBridge } from "./tauriPreviewBridge";
 
-const KINGSCODE_LOCAL_ENVIRONMENT_ID = "kingscode-local";
-
 const CONNECTION_CATALOG_STORAGE_KEY = "kingscode:connection-catalog:v1";
+
+const LOCAL_DESCRIPTOR_FETCH_TIMEOUT_MS = 3_000;
+
+/**
+ * Returns true only when a native OS folder picker request targets the local machine
+ * (omitted target, primary sentinel, or the discovered local daemon UUID).
+ */
+export function isLocalPickFolderTarget(
+  targetEnvironmentId: string | undefined,
+  localEnvironmentId: EnvironmentId | null = getKingsCodeLocalEnvironmentId(),
+): boolean {
+  if (targetEnvironmentId === undefined || targetEnvironmentId === PRIMARY_LOCAL_ENVIRONMENT_ID) {
+    return true;
+  }
+  return localEnvironmentId !== null && targetEnvironmentId === localEnvironmentId;
+}
+
+async function discoverAndMigrateLocalEnvironment(
+  bootstrap: DaemonBootstrap,
+): Promise<KingsCodeLocalEnvironmentIdentity | null> {
+  try {
+    const url = `${bootstrap.httpUrl.replace(/\/+$/, "")}/.well-known/t3/environment`;
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    const timeoutId =
+      controller !== null
+        ? globalThis.setTimeout(() => controller.abort(), LOCAL_DESCRIPTOR_FETCH_TIMEOUT_MS)
+        : null;
+    let response: Response;
+    try {
+      response = await fetch(url, {
+        credentials: "omit",
+        ...(controller !== null ? { signal: controller.signal } : {}),
+      });
+    } finally {
+      if (timeoutId !== null) {
+        globalThis.clearTimeout(timeoutId);
+      }
+    }
+    if (!response.ok) {
+      return null;
+    }
+    const raw = (await response.json()) as {
+      readonly environmentId?: unknown;
+      readonly label?: unknown;
+    };
+    if (typeof raw.environmentId !== "string" || raw.environmentId.trim().length === 0) {
+      return null;
+    }
+    const identity: KingsCodeLocalEnvironmentIdentity = {
+      environmentId: EnvironmentId.make(raw.environmentId.trim()),
+      label:
+        typeof raw.label === "string" && raw.label.trim().length > 0
+          ? raw.label.trim()
+          : "KingsCode Local",
+    };
+    setKingsCodeLocalEnvironmentIdentity(identity);
+    await migrateLegacyLocalEnvironmentId(identity.environmentId);
+    return identity;
+  } catch {
+    return null;
+  }
+}
 
 function detectElectronStylePlatform(): "darwin" | "win32" | "linux" {
   const hint =
@@ -332,7 +401,11 @@ function installNotificationApiAdapter(platform: "darwin" | "win32" | "linux"): 
   if (nativeClicks) {
     void listen<unknown>(NOTIFICATION_CLICKED_EVENT, (event) => {
       if (!isNotificationClickPayload(event.payload)) return;
-      routeNotificationClick(event.payload, registry, {
+      const payload = rewriteLegacyNotificationClickPayload(
+        event.payload,
+        getKingsCodeLocalEnvironmentId(),
+      );
+      routeNotificationClick(payload, registry, {
         dispatchClick: (notification) => notification.dispatchEvent(new Event("click")),
         navigate: (hash) => {
           window.location.hash = hash;
@@ -402,10 +475,11 @@ export async function installTauriDesktopBridge(): Promise<void> {
   if (!isTauriRuntime()) {
     const testBootstrap = await loadTestBootstrapIfConfigured();
     if (testBootstrap) {
-      // Pre-warm the daemon WebSocket while main.tsx evaluates.
+      // Pre-warm the daemon WebSocket while resolving the local environment identity and migration.
       void getKingsCodeDaemonClient()
         .ensureConnected()
         .catch(() => undefined);
+      await discoverAndMigrateLocalEnvironment(testBootstrap);
     }
     return;
   }
@@ -417,10 +491,11 @@ export async function installTauriDesktopBridge(): Promise<void> {
   try {
     bootstrap = await invoke<DaemonBootstrap>("get_daemon_bootstrap");
     setKingsCodeDaemonBootstrap(bootstrap);
-    // Pre-warm the daemon WebSocket in parallel while main.tsx imports and renders.
+    // Pre-warm the daemon WebSocket while resolving the local environment identity and migration.
     void getKingsCodeDaemonClient()
       .ensureConnected()
       .catch(() => undefined);
+    await discoverAndMigrateLocalEnvironment(bootstrap);
   } catch (error) {
     console.warn("[KingsCode] Failed to fetch embedded daemon bootstrap:", error);
     setKingsCodeDaemonBootstrap(null);
@@ -466,7 +541,7 @@ export async function installTauriDesktopBridge(): Promise<void> {
         ? [
             {
               id: PRIMARY_LOCAL_ENVIRONMENT_ID,
-              label: "KingsCode Local",
+              label: getKingsCodeLocalEnvironmentLabel() ?? "KingsCode Local",
               httpBaseUrl: bootstrap.httpUrl,
               wsBaseUrl: bootstrap.wsUrl,
             },
@@ -474,7 +549,13 @@ export async function installTauriDesktopBridge(): Promise<void> {
         : [],
     getLocalEnvironmentEnabled: () => bootstrap !== null,
     setLocalEnvironmentEnabled: noopAsync,
-    getHostEnvironmentId: async () => (bootstrap ? KINGSCODE_LOCAL_ENVIRONMENT_ID : null),
+    getHostEnvironmentId: async () => {
+      if (!bootstrap) return null;
+      const known = getKingsCodeLocalEnvironmentId();
+      if (known !== null) return known;
+      const discovered = await discoverAndMigrateLocalEnvironment(bootstrap);
+      return discovered?.environmentId ?? null;
+    },
     // Keep empty so T3's `makePrimaryBroker` skips HTTP `/api/auth/ws-token` exchange;
     // the Rust daemon authenticates via first-frame WebSocket `auth` in `KingsCodeDaemonClient`.
     getLocalEnvironmentBearerToken: async () => "",
@@ -592,6 +673,9 @@ export async function installTauriDesktopBridge(): Promise<void> {
       preflightError: null,
     }),
     pickFolder: async (options) => {
+      if (!isLocalPickFolderTarget(options?.targetEnvironmentId)) {
+        return null;
+      }
       const selected = await openDialog({
         directory: true,
         multiple: false,

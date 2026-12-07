@@ -15,6 +15,7 @@ pub mod bot_rpc;
 mod bot_runner;
 mod bot_templates;
 pub mod diagnostics;
+pub mod filesystem_rpc;
 pub mod git_rpc;
 pub mod host_resources;
 pub mod http;
@@ -41,6 +42,7 @@ pub mod ws;
 
 /// The stdio front for the MCP server, run by the app binary for ACP agents without HTTP MCP.
 pub use kingscode_agents::mcp_stdio_bridge;
+pub use kingscode_core::MachineKind;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -98,6 +100,10 @@ pub struct DaemonConfig {
     /// How ACP agents without HTTP MCP start the MCP stdio bridge. `None` leaves those agents
     /// without KingsCode's tools.
     pub mcp_stdio_bridge: Option<mcp_stdio_bridge::StdioBridgeCommand>,
+    /// Machine classification persisted on first boot (`"desktop"` or `"server"`).
+    pub machine_kind: MachineKind,
+    /// Optional default display label used only when creating `environment_meta` on first boot.
+    pub label: Option<String>,
 }
 
 impl DaemonConfig {
@@ -109,6 +115,8 @@ impl DaemonConfig {
             ws_auth_timeout_ms: 5_000,
             active_turns_hook: None,
             mcp_stdio_bridge: None,
+            machine_kind: MachineKind::Desktop,
+            label: None,
         }
     }
 }
@@ -121,6 +129,9 @@ pub struct DaemonState {
     pub token: LaunchToken,
     pub data_dir: PathBuf,
     pub app_version: String,
+    pub environment_id: String,
+    pub environment_label: String,
+    pub machine_kind: String,
     pub ws_auth_timeout_ms: u64,
     pub store: CoreStore,
     pub env_resolver: Arc<EnvResolver>,
@@ -199,7 +210,7 @@ impl DaemonState {
 
     pub fn system_info(&self) -> SystemInfo {
         SystemInfo {
-            environment_id: "kingscode-local".to_string(),
+            environment_id: self.environment_id.clone(),
             app_name: "KingsCode".to_string(),
             version: self.app_version.clone(),
             os: std::env::consts::OS.to_string(),
@@ -320,6 +331,25 @@ impl DaemonHandle {
         };
 
         let store = CoreStore::new(db);
+        let default_label = match config
+            .label
+            .as_deref()
+            .map(str::trim)
+            .filter(|label| !label.is_empty())
+        {
+            Some(label) => label.to_string(),
+            None => default_environment_label(),
+        };
+        let env_meta = match store
+            .load_or_create_environment_meta(&default_label, config.machine_kind)
+            .await
+        {
+            Ok(meta) => meta,
+            Err(err) => {
+                lock.release();
+                return Err(DaemonError::Core(err));
+            }
+        };
         // Read before reconciliation marks crashed turns interrupted.
         let threads_to_continue = background::threads_to_continue(&store).await;
         if let Err(err) = reconcile_on_startup(&store).await {
@@ -410,6 +440,9 @@ impl DaemonHandle {
             token,
             data_dir: config.data_dir,
             app_version: config.app_version,
+            environment_id: env_meta.environment_id,
+            environment_label: env_meta.label,
+            machine_kind: env_meta.machine_kind,
             ws_auth_timeout_ms: config.ws_auth_timeout_ms,
             store,
             env_resolver,
@@ -705,5 +738,63 @@ pub(crate) fn now_ms() -> i64 {
             Err(_) => i64::MAX,
         },
         Err(_) => 0,
+    }
+}
+
+/// Normalizes a candidate hostname into a display label, stripping macOS's `.local` suffix.
+fn normalize_hostname(raw: &str, strip_macos_local_suffix: bool) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let cleaned = if strip_macos_local_suffix {
+        match trimmed.strip_suffix(".local") {
+            Some(prefix) if !prefix.is_empty() => prefix,
+            _ => trimmed,
+        }
+    } else {
+        trimmed
+    };
+    Some(cleaned.to_string())
+}
+
+/// Resolves the default environment label from the OS hostname, falling back to
+/// `HOSTNAME`/`COMPUTERNAME` and finally `"KingsCode"`.
+fn default_environment_label() -> String {
+    let strip_local = cfg!(target_os = "macos");
+    if let Some(host) =
+        sysinfo::System::host_name().and_then(|raw| normalize_hostname(&raw, strip_local))
+    {
+        return host;
+    }
+    for key in ["HOSTNAME", "COMPUTERNAME"] {
+        if let Ok(val) = std::env::var(key)
+            && let Some(host) = normalize_hostname(&val, strip_local)
+        {
+            return host;
+        }
+    }
+    "KingsCode".to_string()
+}
+
+#[cfg(test)]
+mod environment_label_tests {
+    use super::normalize_hostname;
+
+    #[test]
+    fn normalize_hostname_trims_and_strips_macos_local_suffix() {
+        assert_eq!(
+            normalize_hostname("MacBook-Pro.local\n", true),
+            Some("MacBook-Pro".to_string())
+        );
+        assert_eq!(
+            normalize_hostname("MacBook-Pro.local", false),
+            Some("MacBook-Pro.local".to_string())
+        );
+        assert_eq!(
+            normalize_hostname(".local", true),
+            Some(".local".to_string())
+        );
+        assert_eq!(normalize_hostname("   ", true), None);
     }
 }

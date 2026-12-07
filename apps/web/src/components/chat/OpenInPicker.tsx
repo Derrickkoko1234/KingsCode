@@ -102,10 +102,12 @@ export const OpenInPicker = memo(function OpenInPicker({
   const panelAnchorRef = useRef<HTMLDivElement | null>(null);
   const openInEditorMutation = useAtomCommand(shellEnvironment.openInEditor, "open in editor");
   const remote = useRemoteOpenState(environmentId);
+  const isRemoteUnavailable = remote.mode === "remote-unavailable";
   const canOperateHost = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
   const isHostEditorDenied = remote.mode === "local-exec" && !canOperateHost;
-  const canOpenEditor = remote.mode !== "remote-unavailable" && !isHostEditorDenied;
-  const [menuOpen, setMenuOpen] = useComposerMenuState(isHostEditorDenied);
+  const canOpenEditor = !isRemoteUnavailable && !isHostEditorDenied;
+  const isMenuDisabled = isHostEditorDenied || isRemoteUnavailable;
+  const [menuOpen, setMenuOpen] = useComposerMenuState(isMenuDisabled);
   const remoteCapableEditors = useRemoteCapableEditors();
   const [remoteHintSeen, markRemoteHintSeen] = useRemoteOpenHint();
   const environmentLabel = useEnvironment(environmentId)?.label ?? null;
@@ -163,16 +165,17 @@ export const OpenInPicker = memo(function OpenInPicker({
       : gt("Open in editor")
     : gt("Open", { $context: "verb, opens the project in the preferred editor" });
 
-  const unavailableReason =
-    remote.mode === "remote-unavailable"
+  const localOnlyTooltip =
+    environmentLabel !== null
+      ? gt("No SSH route to {environment}", { environment: environmentLabel })
+      : gt("No SSH route to this machine");
+  const unavailableReason = isRemoteUnavailable
+    ? localOnlyTooltip
+    : remote.mode === "remote-links" && options.length === 0
       ? environmentLabel !== null
-        ? gt("No SSH route to {environment}", { environment: environmentLabel })
-        : gt("No SSH route to this machine")
-      : remote.mode === "remote-links" && options.length === 0
-        ? environmentLabel !== null
-          ? gt("Open from a computer to edit on {environment}", { environment: environmentLabel })
-          : gt("Open from a computer to edit on this machine")
-        : null;
+        ? gt("Open from a computer to edit on {environment}", { environment: environmentLabel })
+        : gt("Open from a computer to edit on this machine")
+      : null;
 
   const editorItems = (
     <>
@@ -245,7 +248,7 @@ export const OpenInPicker = memo(function OpenInPicker({
           </MenuItem>
         )}
         <MenuSub>
-          <MenuSubTrigger density="touch" disabled={isHostEditorDenied}>
+          <MenuSubTrigger density="touch" disabled={isMenuDisabled}>
             <SquareArrowOutUpRightIcon className="size-4" />
             <MenuItemLabel>
               <T>Open in…</T>
@@ -311,7 +314,10 @@ export const OpenInPicker = memo(function OpenInPicker({
         ? { className: THREAD_DETAILS_PANEL_SPLIT_GROUP_CLASS, ref: panelAnchorRef }
         : {})}
     >
-      <SharedTooltipTrigger render={primaryControl} label={primaryControlLabel} />
+      <SharedTooltipTrigger
+        render={primaryControl}
+        label={isRemoteUnavailable ? localOnlyTooltip : primaryControlLabel}
+      />
       {isPanel ? (
         <span aria-hidden="true" className={THREAD_DETAILS_PANEL_SPLIT_SEPARATOR_CLASS} />
       ) : (
@@ -321,7 +327,7 @@ export const OpenInPicker = memo(function OpenInPicker({
         <SharedTooltipTrigger
           render={
             <MenuTrigger
-              disabled={isHostEditorDenied}
+              disabled={isMenuDisabled}
               render={
                 <ThreadDetailsControl
                   aria-label={gt("Choose editor")}
@@ -335,9 +341,13 @@ export const OpenInPicker = memo(function OpenInPicker({
             />
           }
           label={
-            <>
-              <T>Choose editor</T>
-            </>
+            isRemoteUnavailable ? (
+              localOnlyTooltip
+            ) : (
+              <>
+                <T>Choose editor</T>
+              </>
+            )
           }
         >
           <ChevronDownIcon

@@ -23,7 +23,6 @@ import {
   buildNativeSubagentChildProjection,
   buildThreadProjection,
   createKingsCodeRpcSessionLayer,
-  KINGSCODE_ENVIRONMENT_ID,
   KINGSCODE_SESSION_CAPABILITIES,
   mapThreadToShell,
 } from "./kingsCodeAdapter";
@@ -35,6 +34,8 @@ import {
   readNativeSubagentCall,
 } from "./kingsCodeSubagents";
 import type { KingsCodeDaemonClient } from "./daemonClient";
+
+const TEST_ENVIRONMENT_ID = EnvironmentId.make("11111111-1111-4111-8111-111111111111");
 
 function sampleThread(overrides: Partial<DaemonThread> = {}): DaemonThread {
   return {
@@ -597,7 +598,7 @@ The subagent will send you a message when it has completed its task.`;
         requests.push({ method, params });
         if (method === "system.info") {
           return {
-            environmentId: KINGSCODE_ENVIRONMENT_ID,
+            environmentId: TEST_ENVIRONMENT_ID,
             appName: "KingsCode",
             protocolVersion: 1,
             version: "0.1.0",
@@ -673,11 +674,13 @@ The subagent will send you a message when it has completed its task.`;
     } as unknown as KingsCodeDaemonClient;
 
     const prepared: PreparedConnection = {
+      environmentId: TEST_ENVIRONMENT_ID,
+      label: "KingsCode Local",
       httpBaseUrl: "http://127.0.0.1:43123",
       socketUrl: "ws://127.0.0.1:43123/ws",
       httpAuthorization: null,
       target: PrimaryConnectionTarget.make({
-        environmentId: EnvironmentId.make(KINGSCODE_ENVIRONMENT_ID),
+        environmentId: TEST_ENVIRONMENT_ID,
         label: "KingsCode Local",
         httpBaseUrl: "http://127.0.0.1:43123",
         wsBaseUrl: "ws://127.0.0.1:43123/ws",

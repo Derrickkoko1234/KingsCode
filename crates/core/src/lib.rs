@@ -5,6 +5,7 @@ pub mod blobs;
 pub mod bots;
 pub mod bus;
 pub mod db;
+pub mod environment_meta;
 pub mod fork;
 pub mod organize;
 pub mod queue;
@@ -24,6 +25,7 @@ pub use blobs::{BLOB_SPILL_THRESHOLD_BYTES, BlobRecord, DEFAULT_UNBOUND_BLOB_MAX
 pub use bots::{BotFailureState, BotItemPatch, BotPatch, NewBot, NewBotItem, NewNotification};
 pub use bus::{EventBus, GlobalBroadcastItem, ThreadBroadcastItem};
 pub use db::CoreDb;
+pub use environment_meta::{EnvironmentMeta, MachineKind};
 pub use fork::{ForkThreadRequest, ForkedThread};
 pub use reconcile::{ReconcileReport, reconcile_on_startup};
 pub use retention::{

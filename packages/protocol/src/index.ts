@@ -158,6 +158,9 @@ export type { DiscoveredLocalServerInfo } from "./generated/DiscoveredLocalServe
 export type { DurableEvent } from "./generated/DurableEvent";
 export type { EnvHealth } from "./generated/EnvHealth";
 export type { EphemeralDelta } from "./generated/EphemeralDelta";
+export type { FilesystemBrowseEntry } from "./generated/FilesystemBrowseEntry";
+export type { FilesystemBrowseParams } from "./generated/FilesystemBrowseParams";
+export type { FilesystemBrowseResult } from "./generated/FilesystemBrowseResult";
 export type { GhAuthAccount } from "./generated/GhAuthAccount";
 export type { GhRunParams } from "./generated/GhRunParams";
 export type { GhRunResult } from "./generated/GhRunResult";

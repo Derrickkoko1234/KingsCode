@@ -5,7 +5,7 @@ use std::fmt::Debug;
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
 use futures_util::{SinkExt, StreamExt};
-use kingscode_daemon::{DaemonConfig, DaemonError, DaemonHandle, build_router};
+use kingscode_daemon::{DaemonConfig, DaemonError, DaemonHandle, MachineKind, build_router};
 use kingscode_protocol::{
     ApprovalDecision, ClientFrame, DurableEvent, ServerFrame, ThreadSubscribeResult,
 };
@@ -188,13 +188,23 @@ async fn environment_descriptor_and_cors_preflight() {
         let body_bytes = ok_or_panic(to_bytes(res.into_body(), 64 * 1024).await, "read body");
         let descriptor: Value =
             ok_or_panic(serde_json::from_slice(&body_bytes), "parse descriptor");
+        let sys_info = state.system_info();
+        assert!(
+            !sys_info.environment_id.is_empty(),
+            "system_info environment_id must not be empty"
+        );
+        assert_ne!(sys_info.environment_id, "kingscode-local");
         assert_eq!(
             descriptor.get("environmentId").and_then(Value::as_str),
-            Some("kingscode-local")
+            Some(sys_info.environment_id.as_str())
+        );
+        assert!(
+            !state.environment_label.is_empty(),
+            "environment_label must not be empty"
         );
         assert_eq!(
             descriptor.get("label").and_then(Value::as_str),
-            Some("KingsCode Local")
+            Some(state.environment_label.as_str())
         );
         assert_eq!(
             descriptor
@@ -1360,4 +1370,97 @@ async fn ws_slow_rpc_does_not_block_concurrent_rpcs() {
     assert_eq!(slow_ref_name.as_deref(), Some("feat/concurrent-check"));
 
     handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn filesystem_browse_rpc_returns_host_directories() {
+    let (_data_dir, proj_dir, handle) = start_test_daemon(5_000).await;
+    let child_dir = proj_dir.path().join("nested");
+    ok_or_panic(std::fs::create_dir(&child_dir), "create nested folder");
+    ok_or_panic(
+        std::fs::write(proj_dir.path().join("notes.txt"), "not a folder"),
+        "create notes file",
+    );
+    let parent_path = ok_or_panic(
+        std::fs::canonicalize(proj_dir.path()),
+        "canonicalize browse parent",
+    )
+    .to_string_lossy()
+    .into_owned();
+    let full_path = ok_or_panic(
+        std::fs::canonicalize(&child_dir),
+        "canonicalize browse child",
+    )
+    .to_string_lossy()
+    .into_owned();
+    let bootstrap = handle.state().bootstrap();
+    let mut ws = connect_ws_authenticated(&bootstrap.ws_url, &bootstrap.token).await;
+    let mut events = Vec::new();
+
+    let result = ws_rpc(
+        &mut ws,
+        "filesystem-browse-1",
+        "filesystem.browse",
+        json!({ "partialPath": parent_path }),
+        &mut events,
+    )
+    .await;
+
+    assert_eq!(
+        result.get("parentPath").and_then(Value::as_str),
+        Some(parent_path.as_str())
+    );
+    let entries = some_or_panic(
+        result.get("entries").and_then(Value::as_array),
+        "browse entries",
+    );
+    assert_eq!(entries.len(), 1);
+    let entry = some_or_panic(entries.first(), "browse entry");
+    assert_eq!(entry.get("name").and_then(Value::as_str), Some("nested"));
+    assert_eq!(
+        entry.get("fullPath").and_then(Value::as_str),
+        Some(full_path.as_str())
+    );
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn environment_id_persists_across_restarts_and_differs_per_data_dir() {
+    let data_dir_a = ok_or_panic(tempfile::tempdir(), "data tempdir a");
+    let data_dir_b = ok_or_panic(tempfile::tempdir(), "data tempdir b");
+
+    // First boot on data_dir_a creates a persisted identity with the initial defaults.
+    let listener1 = ok_or_panic(TcpListener::bind("127.0.0.1:0").await, "bind 1");
+    let mut cfg1 = DaemonConfig::new(data_dir_a.path().to_path_buf(), "0.1.0-test");
+    cfg1.machine_kind = MachineKind::Server;
+    cfg1.label = Some("Build Box".to_string());
+    let handle1 = ok_or_panic(DaemonHandle::start(listener1, cfg1).await, "start daemon 1");
+    let id_a1 = handle1.state().environment_id.clone();
+    assert!(!id_a1.is_empty());
+    assert_eq!(handle1.state().system_info().environment_id, id_a1);
+    assert_eq!(handle1.state().environment_label, "Build Box");
+    assert_eq!(handle1.state().machine_kind, "server");
+    handle1.shutdown().await;
+
+    // Second boot on data_dir_a keeps the exact same identity and does not overwrite label/kind.
+    let listener2 = ok_or_panic(TcpListener::bind("127.0.0.1:0").await, "bind 2");
+    let mut cfg2 = DaemonConfig::new(data_dir_a.path().to_path_buf(), "0.1.0-test");
+    cfg2.machine_kind = MachineKind::Desktop;
+    cfg2.label = Some("Should Not Overwrite".to_string());
+    let handle2 = ok_or_panic(DaemonHandle::start(listener2, cfg2).await, "start daemon 2");
+    assert_eq!(handle2.state().environment_id, id_a1);
+    assert_eq!(handle2.state().system_info().environment_id, id_a1);
+    assert_eq!(handle2.state().environment_label, "Build Box");
+    assert_eq!(handle2.state().machine_kind, "server");
+    handle2.shutdown().await;
+
+    // A separate data dir gets a distinct environment id.
+    let listener3 = ok_or_panic(TcpListener::bind("127.0.0.1:0").await, "bind 3");
+    let cfg3 = DaemonConfig::new(data_dir_b.path().to_path_buf(), "0.1.0-test");
+    let handle3 = ok_or_panic(DaemonHandle::start(listener3, cfg3).await, "start daemon 3");
+    assert!(!handle3.state().environment_id.is_empty());
+    assert_ne!(handle3.state().environment_id, id_a1);
+    assert_eq!(handle3.state().machine_kind, "desktop");
+    handle3.shutdown().await;
 }

@@ -348,11 +348,6 @@ async fn registered_workspace_roots(state: &DesktopDaemonState) -> Result<Vec<St
 }
 
 #[tauri::command]
-fn filesystem_browse(partial_path: String, cwd: Option<String>) -> Result<Value, String> {
-    local_fs::browse(&partial_path, cwd.as_deref())
-}
-
-#[tauri::command]
 async fn projects_list_entries(
     state: tauri::State<'_, DesktopDaemonState>,
     cwd: String,
@@ -1268,7 +1263,6 @@ fn base_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Se
         get_daemon_bootstrap,
         list_available_editors,
         open_in_editor,
-        filesystem_browse,
         projects_list_entries,
         vcs_list_refs,
         get_desktop_update_state,

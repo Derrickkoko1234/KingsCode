@@ -393,6 +393,7 @@ import {
   type WorktreeSetupSubscribeInput,
 } from "@t3tools/contracts";
 import {
+  ConnectionBlockedError,
   ConnectionTransientError,
   type PreparedConnection,
 } from "@t3tools/client-runtime/connection";
@@ -495,11 +496,8 @@ import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import { invoke } from "@tauri-apps/api/core";
 
-import {
-  DaemonRpcError,
-  getKingsCodeDaemonClient,
-  type KingsCodeDaemonClient,
-} from "./daemonClient";
+import { getKingsCodeDaemonBootstrap, getKingsCodeLocalEnvironmentId } from "./daemonBootstrap";
+import { DaemonRpcError, KingsCodeDaemonClient, getKingsCodeDaemonClient } from "./daemonClient";
 import {
   answersFromElicitationContent,
   parseElicitationForm,
@@ -518,22 +516,44 @@ import {
 import { deltaCoalesceKey, mergeDeltaPair } from "./deltaBatcher";
 import { truncateToolOutput } from "./toolOutputTruncate";
 
-/** Stable local environment identifier reported by the embedded KingsCode daemon. */
-export const KINGSCODE_ENVIRONMENT_ID = EnvironmentId.make("kingscode-local");
-
-let cachedKingsCodeEnvHealth: EnvHealth | null = null;
+const cachedKingsCodeEnvHealthByEnvironment = new Map<EnvironmentId, EnvHealth>();
+let latestKingsCodeEnvHealthEnvironmentId: EnvironmentId | null = null;
 const kingsCodeEnvHealthListeners = new Set<() => void>();
 
-function setCachedKingsCodeEnvHealth(next: EnvHealth | null): void {
-  cachedKingsCodeEnvHealth = next;
+function setCachedKingsCodeEnvHealth(environmentId: EnvironmentId, next: EnvHealth | null): void {
+  if (next === null) {
+    if (!cachedKingsCodeEnvHealthByEnvironment.delete(environmentId)) {
+      return;
+    }
+    if (latestKingsCodeEnvHealthEnvironmentId === environmentId) {
+      latestKingsCodeEnvHealthEnvironmentId =
+        cachedKingsCodeEnvHealthByEnvironment.keys().next().value ?? null;
+    }
+  } else {
+    cachedKingsCodeEnvHealthByEnvironment.set(environmentId, next);
+    latestKingsCodeEnvHealthEnvironmentId = environmentId;
+  }
   for (const listener of kingsCodeEnvHealthListeners) {
     listener();
   }
 }
 
-/** Latest `EnvHealth` snapshot observed by the active KingsCode daemon session. */
-export function getCachedKingsCodeEnvHealth(): EnvHealth | null {
-  return cachedKingsCodeEnvHealth;
+/** Latest `EnvHealth` snapshot observed by a KingsCode daemon session, scoped by environment. */
+export function getCachedKingsCodeEnvHealth(
+  environmentId?: EnvironmentId | null,
+): EnvHealth | null {
+  if (environmentId !== undefined && environmentId !== null) {
+    return cachedKingsCodeEnvHealthByEnvironment.get(environmentId) ?? null;
+  }
+  const localEnvironmentId = getKingsCodeLocalEnvironmentId();
+  if (localEnvironmentId !== null) {
+    const localHealth = cachedKingsCodeEnvHealthByEnvironment.get(localEnvironmentId);
+    if (localHealth !== undefined) return localHealth;
+  }
+  if (latestKingsCodeEnvHealthEnvironmentId !== null) {
+    return cachedKingsCodeEnvHealthByEnvironment.get(latestKingsCodeEnvHealthEnvironmentId) ?? null;
+  }
+  return null;
 }
 
 /** Subscribes to updates to `getCachedKingsCodeEnvHealth()` for `useSyncExternalStore`. */
@@ -851,19 +871,41 @@ type ThreadHistoryLoader = (
   loadAll: boolean,
 ) => Promise<OrchestrationV2ThreadHistoryPage>;
 
-/** History page loaders of the open thread streams, for `loadKingsCodeThreadHistoryPage`. */
-const threadHistoryLoaders = new Map<string, Set<ThreadHistoryLoader>>();
+interface RegisteredThreadHistoryLoader {
+  readonly httpOrigin: string | null;
+  readonly loader: ThreadHistoryLoader;
+}
 
-function registerThreadHistoryLoader(threadId: string, loader: ThreadHistoryLoader): () => void {
+function normalizeHttpOrigin(httpBaseUrl: string | undefined): string | null {
+  if (!httpBaseUrl) return null;
+  try {
+    return new URL(httpBaseUrl).origin;
+  } catch {
+    return httpBaseUrl.replace(/\/+$/, "");
+  }
+}
+
+/** History page loaders of the open thread streams, scoped by daemon origin + thread id. */
+const threadHistoryLoaders = new Map<string, Set<RegisteredThreadHistoryLoader>>();
+
+function registerThreadHistoryLoader(
+  threadId: string,
+  loader: ThreadHistoryLoader,
+  httpBaseUrl?: string,
+): () => void {
+  const entry: RegisteredThreadHistoryLoader = {
+    httpOrigin: normalizeHttpOrigin(httpBaseUrl),
+    loader,
+  };
   let loaders = threadHistoryLoaders.get(threadId);
   if (!loaders) {
     loaders = new Set();
     threadHistoryLoaders.set(threadId, loaders);
   }
-  loaders.add(loader);
+  loaders.add(entry);
   return () => {
     const current = threadHistoryLoaders.get(threadId);
-    current?.delete(loader);
+    current?.delete(entry);
     if (current?.size === 0) threadHistoryLoaders.delete(threadId);
   };
 }
@@ -877,11 +919,19 @@ export async function loadKingsCodeThreadHistoryPage(input: {
   readonly threadId: string;
   readonly cursor: string;
   readonly throughEntryId?: string | undefined;
+  readonly httpBaseUrl?: string | undefined;
 }): Promise<OrchestrationV2ThreadHistoryPage | null> {
-  const loaders = [...(threadHistoryLoaders.get(input.threadId) ?? [])];
-  if (loaders.length === 0) return null;
+  const targetOrigin = normalizeHttpOrigin(input.httpBaseUrl);
+  const allEntries = [...(threadHistoryLoaders.get(input.threadId) ?? [])];
+  const entries =
+    targetOrigin === null
+      ? allEntries
+      : allEntries.filter(
+          (entry) => entry.httpOrigin === null || entry.httpOrigin === targetOrigin,
+        );
+  if (entries.length === 0) return null;
   const pages = await Promise.all(
-    loaders.map((loader) => loader(input.cursor, input.throughEntryId !== undefined)),
+    entries.map((entry) => entry.loader(input.cursor, input.throughEntryId !== undefined)),
   );
   return pages.find((page) => page.items.length > 0) ?? pages[0] ?? null;
 }
@@ -2358,8 +2408,17 @@ export function mapSystemToServerConfig(
   latestVersionsByAgentId: ReadonlyMap<string, string> = new Map(),
   skills: KingsCodeSkillCatalog = EMPTY_SKILL_CATALOG,
   availableEditors: ReadonlyArray<EditorId> = [],
+  environmentOverride?: {
+    readonly environmentId?: EnvironmentId;
+    readonly label?: string;
+    readonly machine?: ExecutionEnvironmentDescriptor["platform"]["machine"];
+  },
 ): ServerConfig {
-  const environmentId = EnvironmentId.make(info.environmentId || KINGSCODE_ENVIRONMENT_ID);
+  const rawEnvironmentId = environmentOverride?.environmentId ?? info.environmentId.trim();
+  if (rawEnvironmentId.length === 0) {
+    throw new Error("KingsCode daemon did not report an environmentId.");
+  }
+  const environmentId = EnvironmentId.make(rawEnvironmentId);
   const dataDir = info.dataDir.trim() || "/";
   const checkedAt = isoFromMs(envHealth.refreshedAtMs ?? Date.now());
   const configuredAgents = selectConfiguredAgents(appSettings, envHealth);
@@ -2458,11 +2517,11 @@ export function mapSystemToServerConfig(
 
   const descriptor: ExecutionEnvironmentDescriptor = {
     environmentId,
-    label: "KingsCode Local",
+    label: environmentOverride?.label?.trim() || "KingsCode Local",
     platform: {
       os: mapPlatformOs(info.os),
       arch: mapPlatformArch(info.arch),
-      machine: "desktop",
+      machine: environmentOverride?.machine ?? "desktop",
     },
     serverVersion: info.version || "0.1.0",
     orchestrationProtocolVersion: ORCHESTRATION_PROTOCOL_VERSION,
@@ -6686,6 +6745,29 @@ function createProviderInstallController({
   };
 }
 
+function normalizeComparableUrl(rawUrl: string, defaultPath = ""): string | null {
+  try {
+    const parsed = new URL(rawUrl);
+    const trimmedPath = parsed.pathname.replace(/\/+$/, "");
+    const pathname = trimmedPath.length === 0 ? defaultPath : trimmedPath;
+    return `${parsed.protocol}//${parsed.host}${pathname}`;
+  } catch {
+    return null;
+  }
+}
+
+function matchesLocalDaemonBootstrap(
+  connection: PreparedConnection,
+  bootstrap: { readonly httpUrl: string; readonly wsUrl: string } | null,
+): boolean {
+  if (bootstrap === null) return false;
+  const connHttp = normalizeComparableUrl(connection.httpBaseUrl);
+  const bootHttp = normalizeComparableUrl(bootstrap.httpUrl);
+  const connWs = normalizeComparableUrl(connection.socketUrl, "/ws");
+  const bootWs = normalizeComparableUrl(bootstrap.wsUrl, "/ws");
+  return connHttp !== null && connHttp === bootHttp && connWs !== null && connWs === bootWs;
+}
+
 /**
  * Creates an Effect `Layer` providing `RpcSessionFactory` backed by the
  * `KingsCodeDaemonClient` WebSocket transport.
@@ -6697,13 +6779,70 @@ export function createKingsCodeRpcSessionLayer(
     RpcSessionFactory,
     RpcSessionFactory.of({
       connect: Effect.fn("kingsCodeAdapter.connect")(function* (connection: PreparedConnection) {
-        const daemonClient = clientOverride ?? getKingsCodeDaemonClient();
+        const localBootstrap = getKingsCodeDaemonBootstrap();
+        const matchesLocalBootstrap = matchesLocalDaemonBootstrap(connection, localBootstrap);
+        const isLocalConnection =
+          clientOverride !== undefined
+            ? localBootstrap !== null
+              ? matchesLocalBootstrap
+              : connection.target._tag === "PrimaryConnectionTarget"
+            : matchesLocalBootstrap;
+
+        let daemonClient: KingsCodeDaemonClient;
+        let ownsDaemonClient = false;
+        if (clientOverride !== undefined) {
+          daemonClient = clientOverride;
+        } else if (matchesLocalBootstrap) {
+          daemonClient = getKingsCodeDaemonClient();
+        } else {
+          const auth = connection.httpAuthorization;
+          if (auth?._tag === "Dpop") {
+            return yield* new ConnectionBlockedError({
+              reason: "authentication",
+              detail: "DPoP authentication is not yet supported for KingsCode daemon connections.",
+              hop: "server",
+              via: "direct",
+            });
+          }
+          if (auth === null || auth.token.trim().length === 0) {
+            return yield* new ConnectionBlockedError({
+              reason: "authentication",
+              detail: "Bearer authentication is required to connect to a remote KingsCode daemon.",
+              hop: "server",
+              via: "direct",
+            });
+          }
+          const remoteBootstrap = {
+            httpUrl: connection.httpBaseUrl,
+            wsUrl: connection.socketUrl,
+            token: auth.token,
+          };
+          daemonClient = new KingsCodeDaemonClient(() => remoteBootstrap);
+          ownsDaemonClient = true;
+        }
 
         const runDaemonRpc = <T>(method: string, params: unknown = {}): Effect.Effect<T, Error> =>
           Effect.tryPromise({
             try: () => daemonClient.request<T>(method, params),
             catch: (cause) => (cause instanceof Error ? cause : new Error(String(cause))),
           });
+
+        const closedDeferred = yield* Deferred.make<never, ConnectionTransientError>();
+        let sessionActive = true;
+        let unlistenConnectionState: () => void = () => undefined;
+        // Registered before connect, bootstrap, and subscription finalizers so LIFO teardown
+        // disposes owned per-connection clients (or resets the local singleton) even if connect fails.
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => {
+            sessionActive = false;
+            unlistenConnectionState();
+            if (ownsDaemonClient) {
+              daemonClient.dispose();
+            } else if (typeof daemonClient.resetConnection === "function") {
+              daemonClient.resetConnection("KingsCode session closed");
+            }
+          }),
+        );
 
         yield* Effect.tryPromise({
           try: () => daemonClient.ensureConnected(),
@@ -6719,9 +6858,7 @@ export function createKingsCodeRpcSessionLayer(
             }),
         });
 
-        const closedDeferred = yield* Deferred.make<never, ConnectionTransientError>();
-        let sessionActive = true;
-        const unlistenConnectionState =
+        unlistenConnectionState =
           typeof daemonClient.onConnectionStateChange === "function"
             ? daemonClient.onConnectionStateChange((nextState) => {
                 if (sessionActive && nextState === "disconnected") {
@@ -6739,17 +6876,6 @@ export function createKingsCodeRpcSessionLayer(
                 }
               })
             : () => undefined;
-        // Registered before bootstrap and subscription finalizers so LIFO teardown resets
-        // any wedged WebSocket after subscriptions clean up, and also resets on bootstrap failure.
-        yield* Effect.addFinalizer(() =>
-          Effect.sync(() => {
-            sessionActive = false;
-            unlistenConnectionState();
-            if (typeof daemonClient.resetConnection === "function") {
-              daemonClient.resetConnection("KingsCode session closed");
-            }
-          }),
-        );
 
         let cachedInfo: SystemInfo;
         let cachedEnvHealth: EnvHealth;
@@ -7120,7 +7246,9 @@ export function createKingsCodeRpcSessionLayer(
             runDaemonRpc<SystemKeybindingsGetResult>("system.keybindings_get").pipe(
               Effect.catch(() => Effect.succeed<SystemKeybindingsGetResult>({ rules: [] })),
             ),
-            Effect.promise(() => listAvailableEditorsNative()),
+            isLocalConnection
+              ? Effect.promise(() => listAvailableEditorsNative())
+              : Effect.succeed<ReadonlyArray<EditorId>>([]),
           ]).pipe(
             Effect.mapError(
               (cause) =>
@@ -7135,7 +7263,7 @@ export function createKingsCodeRpcSessionLayer(
 
         cachedInfo = info;
         cachedEnvHealth = envHealth;
-        setCachedKingsCodeEnvHealth(envHealth);
+        setCachedKingsCodeEnvHealth(connection.environmentId, envHealth);
         cachedAppSettings = settingsRes.settings;
         cachedServerSettings = yield* decodeStoredUiServerSettings(uiSettingsRes.settings);
         const compiledInitialKeybindings = compileKeybindingsWithIssues(keybindingsRes.rules);
@@ -7211,6 +7339,13 @@ export function createKingsCodeRpcSessionLayer(
             latestVersionsByAgentId,
             skillCatalog,
             cachedAvailableEditors,
+            {
+              environmentId: connection.environmentId,
+              label: connection.descriptor?.label || connection.label,
+              ...(connection.descriptor?.platform.machine
+                ? { machine: connection.descriptor.platform.machine }
+                : {}),
+            },
           );
         let latestServerConfig = buildServerConfig();
         // Every open server-config stream, so settings and provider changes reach the UI live.
@@ -7261,6 +7396,7 @@ export function createKingsCodeRpcSessionLayer(
           }
         };
         const refreshAvailableEditors = () => {
+          if (!isLocalConnection) return;
           void listAvailableEditorsNative()
             .then(updateAvailableEditors)
             .catch(() => {});
@@ -7269,10 +7405,13 @@ export function createKingsCodeRpcSessionLayer(
           refresh: true,
         }).pipe(
           Effect.andThen((refreshedHealth) =>
-            Effect.promise(() => listAvailableEditorsNative()).pipe(
+            (isLocalConnection
+              ? Effect.promise(() => listAvailableEditorsNative())
+              : Effect.succeed<ReadonlyArray<EditorId>>([])
+            ).pipe(
               Effect.map((nextEditors) => {
                 cachedEnvHealth = refreshedHealth;
-                setCachedKingsCodeEnvHealth(refreshedHealth);
+                setCachedKingsCodeEnvHealth(connection.environmentId, refreshedHealth);
                 updateAvailableEditors(nextEditors);
               }),
             ),
@@ -7504,8 +7643,12 @@ export function createKingsCodeRpcSessionLayer(
             }
           },
         });
-        setActiveKingsCodePullRequests(pullRequests);
-        yield* Effect.addFinalizer(() => Effect.sync(() => setActiveKingsCodePullRequests(null)));
+        setActiveKingsCodePullRequests(pullRequests, connection.environmentId);
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() =>
+            setActiveKingsCodePullRequests(null, connection.environmentId, pullRequests),
+          ),
+        );
         const previewRegistry = createKingsCodePreviewRegistry();
         const localServerSubscribers = new Set<(list: DiscoveredLocalServerList) => void>();
         let latestLocalServers: DiscoveredLocalServerList | null = null;
@@ -9583,7 +9726,11 @@ export function createKingsCodeRpcSessionLayer(
                   };
                 };
                 const unregisterHistoryLoader = acceptBoundedSnapshot
-                  ? registerThreadHistoryLoader(threadId, loadEarlierHistory)
+                  ? registerThreadHistoryLoader(
+                      threadId,
+                      loadEarlierHistory,
+                      connection.httpBaseUrl,
+                    )
                   : () => undefined;
 
                 // Refresh this parent stream whenever one of its `app_owned` subagent children updates.
@@ -11034,6 +11181,11 @@ export function createKingsCodeRpcSessionLayer(
                 }),
               );
             case WS_METHODS.shellOpenInEditor: {
+              if (!isLocalConnection) {
+                return Effect.fail(
+                  new Error("Open in editor is only available for this computer."),
+                );
+              }
               const { cwd, editor } = (payload ?? {}) as {
                 readonly cwd: string;
                 readonly editor: string;
@@ -11529,20 +11681,16 @@ export function createKingsCodeRpcSessionLayer(
                 })),
               );
             }
-            case WS_METHODS.filesystemBrowse:
-              return Effect.tryPromise({
-                try: () => {
-                  const input = payload as {
-                    readonly partialPath: string;
-                    readonly cwd?: string;
-                  };
-                  return invoke<FilesystemBrowseResult>("filesystem_browse", {
-                    partialPath: input.partialPath,
-                    cwd: input.cwd ?? null,
-                  });
-                },
-                catch: (cause) => (cause instanceof Error ? cause : new Error(String(cause))),
+            case WS_METHODS.filesystemBrowse: {
+              const input = payload as {
+                readonly partialPath: string;
+                readonly cwd?: string;
+              };
+              return runDaemonRpc<FilesystemBrowseResult>("filesystem.browse", {
+                partialPath: input.partialPath,
+                ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
               });
+            }
             case WS_METHODS.filesystemGetMetadata: {
               const input = payload as FilesystemGetMetadataInput;
               return runDaemonRpc<DaemonWorkspaceGetMetadataResult>("workspace.get_metadata", {

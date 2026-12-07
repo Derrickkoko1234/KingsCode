@@ -1,6 +1,6 @@
 import { PullRequestDiffLoader } from "@t3tools/client-runtime/state/pull-requests";
 import type { PreparedConnection } from "@t3tools/client-runtime/connection";
-import type { PullRequestDiffInput } from "@t3tools/contracts";
+import { EnvironmentId, type PullRequestDiffInput } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 
@@ -17,14 +17,16 @@ const input = {
   number: 21,
 } as unknown as PullRequestDiffInput;
 
-// The gh loader never reads the HTTP connection.
-const prepared = {} as PreparedConnection;
+const ENV_A = EnvironmentId.make("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
+const ENV_B = EnvironmentId.make("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb");
 
-const loadWith = (input: PullRequestDiffInput) =>
+const prepared = { environmentId: ENV_A } as PreparedConnection;
+
+const loadWith = (input: PullRequestDiffInput, connection: PreparedConnection = prepared) =>
   Effect.runPromiseExit(
     Effect.gen(function* () {
       const loader = yield* PullRequestDiffLoader.PullRequestDiffLoader;
-      return yield* loader.load(prepared, input);
+      return yield* loader.load(connection, input);
     }).pipe(Effect.provide(layerKingsCodePullRequestDiffLoader)),
   );
 
@@ -41,6 +43,7 @@ describe("layerKingsCodePullRequestDiffLoader", () => {
         seen.push(request);
         return { patch: "diff --git a/x b/x\n", truncated: false, nextCursor: null };
       }),
+      ENV_A,
     );
 
     const exit = await loadWith(input);
@@ -50,11 +53,29 @@ describe("layerKingsCodePullRequestDiffLoader", () => {
     expect(seen).toEqual([input]);
   });
 
+  it("routes pull request diff requests to the controller matching prepared.environmentId", async () => {
+    setActiveKingsCodePullRequests(
+      controller(async () => ({ patch: "patch-a", truncated: false, nextCursor: null })),
+      ENV_A,
+    );
+    setActiveKingsCodePullRequests(
+      controller(async () => ({ patch: "patch-b", truncated: false, nextCursor: null })),
+      ENV_B,
+    );
+
+    const exitA = await loadWith(input, { environmentId: ENV_A } as PreparedConnection);
+    const exitB = await loadWith(input, { environmentId: ENV_B } as PreparedConnection);
+
+    expect(exitA._tag === "Success" && exitA.value.patch).toBe("patch-a");
+    expect(exitB._tag === "Success" && exitB.value.patch).toBe("patch-b");
+  });
+
   it("fails with an environment error carrying gh's message", async () => {
     setActiveKingsCodePullRequests(
       controller(async () => {
         throw new Error("gh: Could not resolve to a PullRequest");
       }),
+      ENV_A,
     );
 
     const exit = await loadWith(input);

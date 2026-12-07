@@ -343,11 +343,11 @@ pub async fn environment_descriptor_handler(State(state): State<Arc<DaemonState>
 
     Json(json!({
         "environmentId": info.environment_id,
-        "label": "KingsCode Local",
+        "label": state.environment_label,
         "platform": {
             "os": map_platform_os(&info.os),
             "arch": map_platform_arch(&info.arch),
-            "machine": "desktop",
+            "machine": state.machine_kind,
         },
         "serverVersion": server_version,
         "orchestrationProtocolVersion": 2,

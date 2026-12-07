@@ -1,9 +1,24 @@
-import { describe, expect, it, vi } from "vitest";
+import { EnvironmentId, PRIMARY_LOCAL_ENVIRONMENT_ID } from "@t3tools/contracts";
+import { describe, expect, it, vi } from "vite-plus/test";
 
 import {
   installWindowCloseShortcutGuard,
+  isLocalPickFolderTarget,
   isWindowCloseShortcut,
 } from "./installTauriDesktopBridge";
+
+describe("isLocalPickFolderTarget", () => {
+  const localEnvId = EnvironmentId.make("11111111-1111-4111-8111-111111111111");
+  const remoteEnvId = EnvironmentId.make("22222222-2222-4222-8222-222222222222");
+
+  it("allows local targets and rejects remote environment ids", () => {
+    expect(isLocalPickFolderTarget(undefined, localEnvId)).toBe(true);
+    expect(isLocalPickFolderTarget(PRIMARY_LOCAL_ENVIRONMENT_ID, localEnvId)).toBe(true);
+    expect(isLocalPickFolderTarget(localEnvId, localEnvId)).toBe(true);
+    expect(isLocalPickFolderTarget(remoteEnvId, localEnvId)).toBe(false);
+    expect(isLocalPickFolderTarget(remoteEnvId, null)).toBe(false);
+  });
+});
 
 describe("installWindowCloseShortcutGuard", () => {
   it("prevents default on Cmd+W and Ctrl+W without blocking other shortcuts", () => {

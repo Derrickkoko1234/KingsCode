@@ -195,9 +195,10 @@ export function useSystemComposerBanners(input: SystemComposerBannersInput) {
     serverUpdateState === dismissedServerUpdateState ||
     isServerUpdateFailureDismissed(serverUpdateState);
   const kingsCodeDaemonActive = isKingsCodeDaemonActive();
+  const readActiveKingsCodeEnvHealth = () => getCachedKingsCodeEnvHealth(activeThreadEnvironmentId);
   const kingsCodeEnvHealth = useSyncExternalStore(
     kingsCodeDaemonActive ? subscribeKingsCodeEnvHealth : subscribeNoop,
-    kingsCodeDaemonActive ? getCachedKingsCodeEnvHealth : getNullEnvHealth,
+    kingsCodeDaemonActive ? readActiveKingsCodeEnvHealth : getNullEnvHealth,
     getNullEnvHealth,
   );
   const [dismissedAnthropicKeyWarning, setDismissedAnthropicKeyWarning] = useState(false);

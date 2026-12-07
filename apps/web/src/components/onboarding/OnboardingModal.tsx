@@ -51,6 +51,7 @@ import {
 } from "../../onboarding/onboardingModalStore";
 import { useProjects } from "../../state/entities";
 import { useEnvironments, usePrimaryEnvironmentId } from "../../state/environments";
+import { localEnvironmentIdAtom } from "../../state/primaryEnvironment";
 import { projectEnvironment } from "../../state/projects";
 import { providersIgnoringCheckedAtAtom, serverEnvironment } from "../../state/server";
 import { readEnvironmentScope, useEnvironmentScope } from "../../state/session";
@@ -240,20 +241,24 @@ export function OnboardingModal({
     void refreshServerProviders({ environmentId, input: { instanceId: provider.instanceId } });
   };
 
+  const localEnvironmentId = useAtomValue(localEnvironmentIdAtom);
   const handleOpenProjectFolder = () => {
     if (isAddingProject || isFinishing) return;
 
     const hasDesktopBridge =
       typeof window !== "undefined" &&
       Boolean((window as { desktopBridge?: unknown }).desktopBridge);
-    if (!hasDesktopBridge) {
+    const isLocalTarget = localEnvironmentId !== null && environmentId === localEnvironmentId;
+    if (!hasDesktopBridge || !isLocalTarget) {
       openCommandPalette({ open: "add-project" });
       return;
     }
 
     setIsAddingProject(true);
     void (async () => {
-      const pickedPath = await ensureLocalApi().dialogs.pickFolder();
+      const pickedPath = await ensureLocalApi().dialogs.pickFolder({
+        targetEnvironmentId: environmentId,
+      });
       if (!pickedPath) return;
 
       const existing = findProjectByPath(projects, pickedPath);

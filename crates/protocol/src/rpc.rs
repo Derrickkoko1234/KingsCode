@@ -1601,6 +1601,29 @@ pub struct WorkspaceGetMetadataResult {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
+pub struct FilesystemBrowseParams {
+    pub partial_path: String,
+    #[serde(default)]
+    #[ts(optional)]
+    pub cwd: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct FilesystemBrowseEntry {
+    pub name: String,
+    pub full_path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct FilesystemBrowseResult {
+    pub parent_path: String,
+    pub entries: Vec<FilesystemBrowseEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
 pub struct GitCwdParams {
     pub cwd: String,
 }

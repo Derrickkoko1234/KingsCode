@@ -24,8 +24,12 @@ import { bootstrapRemoteBearerSession } from "@t3tools/client-runtime/authorizat
 import { fetchRemoteEnvironmentDescriptor } from "@t3tools/client-runtime/environment";
 import { managedRelayAccountChanges, managedRelaySessionAtom } from "@t3tools/client-runtime/relay";
 import { EnvironmentRpcRequestObserver } from "@t3tools/client-runtime/rpc";
-import { getKingsCodeDaemonBootstrap, isKingsCodeDaemonActive } from "../client/daemonBootstrap";
-import { KINGSCODE_ENVIRONMENT_ID } from "../client/kingsCodeAdapter";
+import {
+  getKingsCodeDaemonBootstrap,
+  isKingsCodeDaemonActive,
+  setKingsCodeLocalEnvironmentIdentity,
+} from "../client/daemonBootstrap";
+import { migrateLegacyLocalEnvironmentId } from "../client/migrateLegacyLocalEnvironmentId";
 import {
   AuthStandardClientScopes,
   type DesktopBridge,
@@ -487,30 +491,31 @@ const layerCapabilities = Layer.effectContext(
 const loadPrimaryConnectionRegistration = Effect.fn(
   "web.connectionPlatform.loadPrimaryConnectionRegistration",
 )(function* (resolved: PrimaryEnvironmentTarget) {
-  if (isKingsCodeDaemonActive()) {
-    const bootstrap = getKingsCodeDaemonBootstrap();
-    return new PrimaryConnectionRegistration({
-      target: new PrimaryConnectionTarget({
-        environmentId: KINGSCODE_ENVIRONMENT_ID,
-        label: "KingsCode Local",
-        httpBaseUrl: bootstrap?.httpUrl ?? resolved.target.httpBaseUrl,
-        wsBaseUrl: bootstrap?.wsUrl ?? resolved.target.wsBaseUrl,
-      }),
-    });
-  }
+  const bootstrap = isKingsCodeDaemonActive() ? getKingsCodeDaemonBootstrap() : null;
+  const httpBaseUrl = bootstrap?.httpUrl ?? resolved.target.httpBaseUrl;
+  const wsBaseUrl = bootstrap?.wsUrl ?? resolved.target.wsBaseUrl;
 
   const descriptor = yield* fetchRemoteEnvironmentDescriptor({
-    httpBaseUrl: resolved.target.httpBaseUrl,
+    httpBaseUrl,
   }).pipe(
     Effect.provide(PrimaryEnvironmentHttpLayer.layer),
     Effect.mapError(mapRemoteEnvironmentError),
   );
+  if (bootstrap !== null) {
+    setKingsCodeLocalEnvironmentIdentity({
+      environmentId: descriptor.environmentId,
+      label: descriptor.label,
+    });
+    yield* Effect.promise(() =>
+      migrateLegacyLocalEnvironmentId(descriptor.environmentId).catch(() => undefined),
+    );
+  }
   return new PrimaryConnectionRegistration({
     target: new PrimaryConnectionTarget({
       environmentId: descriptor.environmentId,
       label: descriptor.label,
-      httpBaseUrl: resolved.target.httpBaseUrl,
-      wsBaseUrl: resolved.target.wsBaseUrl,
+      httpBaseUrl,
+      wsBaseUrl,
     }),
   });
 });

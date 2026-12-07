@@ -200,7 +200,11 @@ fn agent_for(settings: &AppSettings, source: SessionSource) -> Option<String> {
                 SessionSource::Codex => is_codex_cli_command(&agent.command),
             }
     };
-    let first = settings.acp_agents.iter().find(fits).map(|agent| agent.id.clone());
+    let first = settings
+        .acp_agents
+        .iter()
+        .find(fits)
+        .map(|agent| agent.id.clone());
     match settings
         .acp_agents
         .iter()

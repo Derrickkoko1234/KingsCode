@@ -2385,6 +2385,7 @@ async fn dispatch_rpc_inner(
         other if other.starts_with("pty.") => {
             crate::pty_rpc::dispatch_pty_rpc(state, other, params, reply_tx, subs, req_seq).await
         }
+        "filesystem.browse" => crate::filesystem_rpc::dispatch(params).await,
         other
             if other == "thread.worktree_occupants"
                 || other.starts_with("workspace.")

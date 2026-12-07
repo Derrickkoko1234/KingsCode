@@ -91,7 +91,6 @@ import {
   formatLaunchArgs,
   getCachedKingsCodeEnvHealth,
   isUntouchedDaemonDefaultInstance,
-  KINGSCODE_ENVIRONMENT_ID,
   loadKingsCodeThreadHistoryPage,
   kingsCodeAuthenticatedSessionState,
   kingsCodeProviderSessions,
@@ -117,9 +116,11 @@ import {
   unwrapRollbackConfirmationError,
 } from "./rollbackConfirmation";
 
+const TEST_ENVIRONMENT_ID = EnvironmentId.make("11111111-1111-4111-8111-111111111111");
+
 function sampleSystemInfo(): SystemInfo {
   return {
-    environmentId: "kingscode-local",
+    environmentId: TEST_ENVIRONMENT_ID,
     appName: "KingsCode",
     version: "0.1.0",
     os: "macos",
@@ -269,13 +270,13 @@ function sampleAppSettings(): AppSettings {
 
 function preparedKingsCodeConnection(): PreparedConnection {
   return {
-    environmentId: EnvironmentId.make(KINGSCODE_ENVIRONMENT_ID),
+    environmentId: TEST_ENVIRONMENT_ID,
     label: "KingsCode Local",
     httpBaseUrl: "http://127.0.0.1:43123",
     socketUrl: "ws://127.0.0.1:43123/ws",
     httpAuthorization: null,
     target: PrimaryConnectionTarget.make({
-      environmentId: EnvironmentId.make(KINGSCODE_ENVIRONMENT_ID),
+      environmentId: TEST_ENVIRONMENT_ID,
       label: "KingsCode Local",
       httpBaseUrl: "http://127.0.0.1:43123",
       wsBaseUrl: "ws://127.0.0.1:43123/ws",
@@ -1230,7 +1231,7 @@ describe("kingsCodeAdapter", () => {
       ["antigravity", "file-manager"],
     );
 
-    expect(config.environment.environmentId).toBe(KINGSCODE_ENVIRONMENT_ID);
+    expect(config.environment.environmentId).toBe(TEST_ENVIRONMENT_ID);
     expect(config.environment.platform).toEqual({
       os: "darwin",
       arch: "arm64",
@@ -1681,10 +1682,7 @@ describe("kingsCodeAdapter", () => {
     };
     const present = (changes: Partial<Thread>) =>
       asLaunchingThread(
-        presentThreadShell(
-          KINGSCODE_ENVIRONMENT_ID,
-          mapThreadToShell({ ...newThread, ...changes }),
-        ),
+        presentThreadShell(TEST_ENVIRONMENT_ID, mapThreadToShell({ ...newThread, ...changes })),
       );
     const turn = { latestTurnId: "turn-1", latestTurnStartedAtMs: 1_700_000_001_000 };
     const finishedTurn = { ...turn, latestTurnFinishedAtMs: 1_700_000_009_000 };
@@ -1725,7 +1723,7 @@ describe("kingsCodeAdapter", () => {
     expect(isThreadWorking(failed)).toBe(false);
 
     // With no turn yet there is no run, so only a client's own launch reads as preparing.
-    const unsent = presentThreadShell(KINGSCODE_ENVIRONMENT_ID, mapThreadToShell(newThread));
+    const unsent = presentThreadShell(TEST_ENVIRONMENT_ID, mapThreadToShell(newThread));
     expect(unsent.latestRun).toBeNull();
     expect(unsent.runtime).toBeNull();
   });

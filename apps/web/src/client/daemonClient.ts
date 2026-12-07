@@ -126,6 +126,7 @@ export class KingsCodeDaemonClient {
   private reconnectAttempt = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  private authTimeout: ReturnType<typeof setTimeout> | null = null;
   private lastInboundAtMs = 0;
   private pingCounter = 0;
   private disposed = false;
@@ -182,6 +183,7 @@ export class KingsCodeDaemonClient {
   resetConnection(reason = "KingsCode daemon connection reset"): void {
     this.connectionEpoch += 1;
     this.stopHeartbeat();
+    this.clearAuthTimeout();
     if (this.reconnectTimer !== null) {
       globalThis.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -385,6 +387,7 @@ export class KingsCodeDaemonClient {
     this.disposed = true;
     this.connectionEpoch += 1;
     this.stopHeartbeat();
+    this.clearAuthTimeout();
     if (this.reconnectTimer !== null) {
       globalThis.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -421,6 +424,14 @@ export class KingsCodeDaemonClient {
       }
     }
     this.setState("disconnected");
+    this.stateListeners.clear();
+  }
+
+  private clearAuthTimeout(): void {
+    if (this.authTimeout !== null) {
+      globalThis.clearTimeout(this.authTimeout);
+      this.authTimeout = null;
+    }
   }
 
   private setState(next: DaemonConnectionState): void {
@@ -446,7 +457,11 @@ export class KingsCodeDaemonClient {
           this.connectingSocket = null;
         }
       };
+      this.clearAuthTimeout();
       const authTimeout = globalThis.setTimeout(() => {
+        if (this.authTimeout === authTimeout) {
+          this.authTimeout = null;
+        }
         if (!settled) {
           settled = true;
           clearConnecting();
@@ -457,6 +472,7 @@ export class KingsCodeDaemonClient {
           reject(new Error("Timed out authenticating with KingsCode daemon"));
         }
       }, AUTH_TIMEOUT_MS);
+      this.authTimeout = authTimeout;
 
       const failHandshake = (err: Error) => {
         if (settled) {
@@ -464,6 +480,9 @@ export class KingsCodeDaemonClient {
         }
         settled = true;
         clearConnecting();
+        if (this.authTimeout === authTimeout) {
+          this.authTimeout = null;
+        }
         globalThis.clearTimeout(authTimeout);
         if (epoch === this.connectionEpoch && !this.disposed) {
           this.setState("disconnected");
@@ -526,6 +545,9 @@ export class KingsCodeDaemonClient {
             }
             settled = true;
             clearConnecting();
+            if (this.authTimeout === authTimeout) {
+              this.authTimeout = null;
+            }
             globalThis.clearTimeout(authTimeout);
             this.socket = ws;
             this.reconnectAttempt = 0;

@@ -1009,7 +1009,7 @@ async fn browser_session_cookie_authenticates_and_logout_revokes_and_clears_cook
     .to_string();
     assert!(set_cookie.starts_with("kingscode_session="));
     assert!(set_cookie.contains("HttpOnly"));
-    assert!(set_cookie.contains("SameSite=Lax"));
+    assert!(set_cookie.contains("SameSite=Strict"));
     let cookie_pair = some_or_panic(set_cookie.split(';').next(), "cookie pair").to_string();
 
     // Cookie authenticates `/api/health` and `/api/auth/session`.

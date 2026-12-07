@@ -23,7 +23,10 @@ import {
   setKingsCodeDaemonBootstrap,
 } from "../client/daemonBootstrap";
 import { getKingsCodeDaemonClient } from "../client/daemonClient";
-import { discoverKingsCodeLocalEnvironment } from "../client/localEnvironmentIdentity";
+import {
+  detectKingsCodeBrowserDaemonMode,
+  discoverKingsCodeLocalEnvironment,
+} from "../client/localEnvironmentIdentity";
 import { rewriteLegacyNotificationClickPayload } from "../client/migrateLegacyLocalEnvironmentId";
 import { readBrowserClientSettings, writeBrowserClientSettings } from "../clientPersistenceStorage";
 import { showContextMenuFallback } from "../contextMenuFallback";
@@ -463,7 +466,9 @@ export async function installTauriDesktopBridge(): Promise<void> {
         .ensureConnected()
         .catch(() => undefined);
       await discoverKingsCodeLocalEnvironment(testBootstrap);
+      return;
     }
+    await detectKingsCodeBrowserDaemonMode();
     return;
   }
   if (window.desktopBridge !== undefined) {

@@ -14,6 +14,7 @@ import * as Schema from "effect/Schema";
 import { Atom } from "effect/reactivity";
 import { useAtomValue } from "@effect/atom-react";
 
+import { isKingsCodeBrowserMode } from "~/client/daemonBootstrap";
 import { browserClientOs, type BrowserIdentity } from "~/connection/clientMetadata";
 import { isDesktopLocalConnectionTarget } from "~/connection/desktopLocal";
 import { isLoopbackHostname } from "~/environments/primary/target";
@@ -71,6 +72,7 @@ export function resolveRemoteOpenState(input: {
   readonly remoteOpenTargets: ReadonlyArray<RemoteOpenTarget> | undefined;
   readonly isDesktopRenderer: boolean;
   readonly hostEnvironmentId: string | null;
+  readonly isBrowserDaemonMode?: boolean;
 }): RemoteOpenState {
   const { target } = input;
   if (target === null || target.environmentId === input.hostEnvironmentId) {
@@ -81,9 +83,11 @@ export function resolveRemoteOpenState(input: {
     if (input.isDesktopRenderer) {
       return LOCAL_EXEC;
     }
-    const hostname = parseHostname(target.httpBaseUrl);
-    if (hostname !== null && isLoopbackHostname(hostname)) {
-      return LOCAL_EXEC;
+    if (!input.isBrowserDaemonMode) {
+      const hostname = parseHostname(target.httpBaseUrl);
+      if (hostname !== null && isLoopbackHostname(hostname)) {
+        return LOCAL_EXEC;
+      }
     }
   } else if (isDesktopLocalConnectionTarget(target)) {
     return LOCAL_EXEC;
@@ -137,6 +141,7 @@ const remoteOpenResolutionAtom = Atom.family((environmentId: EnvironmentId) =>
         remoteOpenTargets: presentation?.serverConfig?.remoteOpenTargets,
         isDesktopRenderer: window.desktopBridge !== undefined,
         hostEnvironmentId: get(hostEnvironmentIdAtom),
+        isBrowserDaemonMode: isKingsCodeBrowserMode(),
       }),
       isResolved: true,
     };

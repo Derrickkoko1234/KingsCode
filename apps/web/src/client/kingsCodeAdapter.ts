@@ -505,7 +505,12 @@ import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import { invoke } from "@tauri-apps/api/core";
 
-import { getKingsCodeDaemonBootstrap, getKingsCodeLocalEnvironmentId } from "./daemonBootstrap";
+import {
+  getKingsCodeBrowserDaemonMode,
+  getKingsCodeDaemonBootstrap,
+  getKingsCodeLocalEnvironmentId,
+} from "./daemonBootstrap";
+import { notifyBrowserSessionLost } from "../environments/primary/auth";
 import {
   DaemonAuthError,
   DaemonRpcError,
@@ -6831,7 +6836,13 @@ export function createKingsCodeRpcSessionLayer(
     RpcSessionFactory.of({
       connect: Effect.fn("kingsCodeAdapter.connect")(function* (connection: PreparedConnection) {
         const localBootstrap = getKingsCodeDaemonBootstrap();
+        const browserDaemon = getKingsCodeBrowserDaemonMode();
         const matchesLocalBootstrap = matchesLocalDaemonBootstrap(connection, localBootstrap);
+        const matchesBrowserDaemon =
+          !matchesLocalBootstrap &&
+          connection.target._tag === "PrimaryConnectionTarget" &&
+          matchesLocalDaemonBootstrap(connection, browserDaemon);
+        // Browser mode connects to a daemon served over HTTP(S), never a Tauri local desktop.
         const isLocalConnection =
           clientOverride !== undefined
             ? localBootstrap !== null
@@ -6843,7 +6854,7 @@ export function createKingsCodeRpcSessionLayer(
         let ownsDaemonClient = false;
         if (clientOverride !== undefined) {
           daemonClient = clientOverride;
-        } else if (matchesLocalBootstrap) {
+        } else if (matchesLocalBootstrap || matchesBrowserDaemon) {
           daemonClient = getKingsCodeDaemonClient();
         } else {
           const auth = connection.httpAuthorization;
@@ -6899,23 +6910,28 @@ export function createKingsCodeRpcSessionLayer(
 
         yield* Effect.tryPromise({
           try: () => daemonClient.ensureConnected(),
-          catch: (cause) =>
-            cause instanceof DaemonAuthError
-              ? new ConnectionBlockedError({
-                  reason: "authentication",
-                  detail: cause.message,
-                  hop: "server",
-                  via: "direct",
-                })
-              : new ConnectionTransientError({
-                  reason: "transport",
-                  detail:
-                    cause instanceof Error
-                      ? cause.message
-                      : `Could not connect to KingsCode daemon for ${connection.label}.`,
-                  hop: "server",
-                  via: "direct",
-                }),
+          catch: (cause) => {
+            if (cause instanceof DaemonAuthError) {
+              if (matchesBrowserDaemon) {
+                notifyBrowserSessionLost();
+              }
+              return new ConnectionBlockedError({
+                reason: "authentication",
+                detail: cause.message,
+                hop: "server",
+                via: "direct",
+              });
+            }
+            return new ConnectionTransientError({
+              reason: "transport",
+              detail:
+                cause instanceof Error
+                  ? cause.message
+                  : `Could not connect to KingsCode daemon for ${connection.label}.`,
+              hop: "server",
+              via: "direct",
+            });
+          },
         });
 
         // Listen for mid-session revocation (`auth_err`) before socket disconnect so the
@@ -6923,6 +6939,9 @@ export function createKingsCodeRpcSessionLayer(
         unlistenAuthError =
           typeof daemonClient.onAuthError === "function"
             ? daemonClient.onAuthError((authError) => {
+                if (matchesBrowserDaemon) {
+                  notifyBrowserSessionLost();
+                }
                 if (sessionActive) {
                   Deferred.doneUnsafe(
                     closedDeferred,

@@ -18,13 +18,15 @@ use crate::DaemonState;
 use crate::auth::{
     ACCESS_TOKEN_TTL_MS, ACCESS_TOKEN_TTL_SECS, AuthAccessChangeKind, AuthContext, AuthResolution,
     PAIRING_TOKEN_TTL_MS, Principal, SESSION_COOKIE_NAME, WsTicketUse, auth_invalid_response,
-    generate_pairing_code, generate_random_hex_256, iso_utc_from_ms, legacy_scopes_for,
-    normalize_pairing_code, parse_stored_scopes, resolve_request_auth, serialize_stored_scopes,
-    sha256_hex,
+    format_client_sessions_json, generate_pairing_code, generate_random_hex_256, iso_utc_from_ms,
+    legacy_scopes_for, normalize_pairing_code, parse_stored_scopes, resolve_request_auth,
+    serialize_stored_scopes, sha256_hex,
 };
 use crate::auth_scope::{AuthScope, format_scope_list, parse_scope_list};
 
 const MAX_AUTH_BODY_BYTES: usize = 64 * 1024;
+const MIN_PAIRING_TTL_MS: i64 = 60 * 1_000;
+const MAX_PAIRING_TTL_MS: i64 = 24 * 60 * 60 * 1_000;
 const AUTH_TOKEN_EXCHANGE_GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:token-exchange";
 const AUTH_ACCESS_TOKEN_TYPE: &str = "urn:ietf:params:oauth:token-type:access_token";
 const AUTH_ENVIRONMENT_BOOTSTRAP_TOKEN_TYPE: &str =
@@ -97,12 +99,28 @@ fn peer_ip_key(extensions: &Extensions) -> String {
     }
 }
 
-fn is_https_request(headers: &HeaderMap, uri: &Uri) -> bool {
+fn is_https_request(headers: &HeaderMap, uri: &Uri, extensions: &Extensions) -> bool {
     if uri
         .scheme_str()
         .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https"))
     {
         return true;
+    }
+    // A page loaded over HTTPS (including Tailscale Serve) sends an HTTPS Origin.
+    if headers
+        .get(header::ORIGIN)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|origin| origin.trim().to_ascii_lowercase().starts_with("https://"))
+    {
+        return true;
+    }
+    // Only trust `X-Forwarded-Proto` from a loopback proxy such as Tailscale Serve; otherwise a
+    // plain-http LAN peer could talk us into a Secure cookie the browser will drop.
+    let from_loopback_peer = extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .is_some_and(|ConnectInfo(addr)| addr.ip().is_loopback());
+    if !from_loopback_peer {
+        return false;
     }
     headers
         .get("x-forwarded-proto")
@@ -114,7 +132,7 @@ fn is_https_request(headers: &HeaderMap, uri: &Uri) -> bool {
 fn build_session_cookie_header(raw_token: &str, max_age_secs: i64, is_https: bool) -> String {
     let secure_attr = if is_https { "; Secure" } else { "" };
     format!(
-        "{SESSION_COOKIE_NAME}={raw_token}; HttpOnly; SameSite=Lax; Path=/; Max-Age={max_age_secs}{secure_attr}"
+        "{SESSION_COOKIE_NAME}={raw_token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={max_age_secs}{secure_attr}"
     )
 }
 
@@ -233,12 +251,42 @@ struct BrowserSessionBody {
     credential: String,
 }
 
+/// Request parameters for minting a one-time pairing credential.
 #[derive(Debug, Default, Deserialize)]
-struct CreatePairingTokenBody {
-    label: Option<String>,
-    scopes: Option<Vec<String>>,
-    access: Option<String>,
-    purpose: Option<String>,
+#[serde(rename_all = "camelCase")]
+pub struct CreatePairingTokenInput {
+    pub label: Option<String>,
+    pub scopes: Option<Vec<String>>,
+    pub access: Option<String>,
+    pub purpose: Option<String>,
+    pub ttl_ms: Option<i64>,
+}
+
+/// Result of minting a one-time pairing credential.
+#[derive(Debug, Clone)]
+pub struct CreatedPairingToken {
+    pub id: String,
+    pub credential: String,
+    pub label: Option<String>,
+    pub expires_at_ms: i64,
+    pub expires_at: String,
+    pub purpose: Option<&'static str>,
+    pub access: Option<String>,
+}
+
+/// Errors returned when creating a pairing token.
+#[derive(Debug, Clone)]
+pub enum CreatePairingTokenError {
+    InvalidRequest(&'static str),
+    Internal(&'static str),
+}
+
+/// Resolves an optional pairing TTL in milliseconds, clamping supplied values to `[1 min, 24 h]`.
+pub fn resolve_pairing_ttl_ms(ttl_ms: Option<i64>) -> i64 {
+    match ttl_ms {
+        Some(raw) => raw.clamp(MIN_PAIRING_TTL_MS, MAX_PAIRING_TTL_MS),
+        None => PAIRING_TOKEN_TTL_MS,
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -586,7 +634,7 @@ pub async fn browser_session_handler(
     let cookie_str = build_session_cookie_header(
         &raw_token,
         ACCESS_TOKEN_TTL_SECS,
-        is_https_request(&headers, &uri),
+        is_https_request(&headers, &uri, &extensions),
     );
     let cookie_header = match HeaderValue::from_str(&cookie_str) {
         Ok(value) => value,
@@ -616,6 +664,7 @@ pub async fn browser_session_handler(
 pub async fn logout_handler(State(state): State<Arc<DaemonState>>, request: Request) -> Response {
     let headers = request.headers().clone();
     let uri = request.uri().clone();
+    let extensions = request.extensions().clone();
 
     if let AuthResolution::Authenticated(ctx) = resolve_request_auth(&state, &headers).await
         && let Principal::Client { client_id, .. } = ctx.principal
@@ -636,7 +685,8 @@ pub async fn logout_handler(State(state): State<Arc<DaemonState>>, request: Requ
         }
     }
 
-    let clear_cookie = build_session_cookie_header("", 0, is_https_request(&headers, &uri));
+    let clear_cookie =
+        build_session_cookie_header("", 0, is_https_request(&headers, &uri, &extensions));
     let mut response = (StatusCode::OK, Json(json!({ "ok": true }))).into_response();
     if let Ok(cookie_header) = HeaderValue::from_str(&clear_cookie) {
         response
@@ -689,29 +739,14 @@ pub async fn websocket_ticket_for_use_handler(
     mint_ws_ticket(&state, request.extensions(), Some(ticket_use))
 }
 
-/// `POST /api/auth/pairing-token` — creates a 10-minute, single-use pairing code whose scopes
-/// are a subset of the caller's scopes (requires `access:write`).
-pub async fn create_pairing_token_handler(
-    State(state): State<Arc<DaemonState>>,
-    request: Request,
-) -> Response {
-    let (_headers, _uri, extensions, bytes) = match read_body_bytes(request).await {
-        Ok(parts) => parts,
-        Err(resp) => return *resp,
-    };
-    let Some(ctx) = extensions.get::<AuthContext>().cloned() else {
-        return auth_invalid_response("missing_credential");
-    };
-
-    let input: CreatePairingTokenBody = if bytes.iter().all(u8::is_ascii_whitespace) {
-        CreatePairingTokenBody::default()
-    } else {
-        match serde_json::from_slice(&bytes) {
-            Ok(parsed) => parsed,
-            Err(_) => return request_invalid_response("invalid_command"),
-        }
-    };
-
+/// Mints and persists a single-use pairing code whose scopes are a subset of `ctx.scopes`.
+///
+/// Used by both `POST /api/auth/pairing-token` and in-process CLI bootstrap token minting.
+pub async fn create_pairing_token(
+    state: &DaemonState,
+    ctx: &AuthContext,
+    input: CreatePairingTokenInput,
+) -> Result<CreatedPairingToken, CreatePairingTokenError> {
     let purpose = match input
         .purpose
         .as_deref()
@@ -719,7 +754,7 @@ pub async fn create_pairing_token_handler(
         .filter(|value| !value.is_empty())
     {
         Some("peer-link") => Some("peer-link"),
-        Some(_) => return request_invalid_response("invalid_command"),
+        Some(_) => return Err(CreatePairingTokenError::InvalidRequest("invalid_command")),
         None => None,
     };
 
@@ -731,7 +766,7 @@ pub async fn create_pairing_token_handler(
     {
         Some(raw_access) => match map_mcp_client_scopes(raw_access) {
             Some(mapped) => Some((raw_access.to_string(), mapped)),
-            None => return request_invalid_response("invalid_command"),
+            None => return Err(CreatePairingTokenError::InvalidRequest("invalid_command")),
         },
         None => None,
     };
@@ -739,7 +774,7 @@ pub async fn create_pairing_token_handler(
     let requested_scopes: Vec<AuthScope> = match input.scopes {
         Some(raw_scopes) => {
             if raw_scopes.is_empty() {
-                return request_invalid_response("invalid_scope");
+                return Err(CreatePairingTokenError::InvalidRequest("invalid_scope"));
             }
             let mut parsed = Vec::with_capacity(raw_scopes.len());
             for raw in &raw_scopes {
@@ -749,14 +784,14 @@ pub async fn create_pairing_token_handler(
                             parsed.push(scope);
                         }
                     }
-                    None => return request_invalid_response("invalid_scope"),
+                    None => return Err(CreatePairingTokenError::InvalidRequest("invalid_scope")),
                 }
             }
             parsed.sort_unstable();
             if let Some((_, ref access_scopes)) = access_choice {
                 parsed.retain(|scope| access_scopes.contains(scope));
                 if parsed.is_empty() {
-                    return request_invalid_response("invalid_scope");
+                    return Err(CreatePairingTokenError::InvalidRequest("invalid_scope"));
                 }
             }
             parsed
@@ -768,26 +803,35 @@ pub async fn create_pairing_token_handler(
     };
 
     if requested_scopes.is_empty() {
-        return request_invalid_response("invalid_scope");
+        return Err(CreatePairingTokenError::InvalidRequest("invalid_scope"));
     }
     for scope in &requested_scopes {
         if !ctx.has(*scope) {
-            return request_invalid_response("scope_not_granted");
+            return Err(CreatePairingTokenError::InvalidRequest("scope_not_granted"));
         }
     }
 
     let raw_code = match generate_pairing_code() {
         Ok(code) => code,
-        Err(_) => return internal_error_response("pairing_credential_issuance_failed", None),
+        Err(_) => {
+            return Err(CreatePairingTokenError::Internal(
+                "pairing_credential_issuance_failed",
+            ));
+        }
     };
     let scopes_json = match serialize_stored_scopes(&requested_scopes) {
         Ok(json_str) => json_str,
-        Err(_) => return internal_error_response("pairing_credential_issuance_failed", None),
+        Err(_) => {
+            return Err(CreatePairingTokenError::Internal(
+                "pairing_credential_issuance_failed",
+            ));
+        }
     };
 
     let id = Uuid::new_v4().to_string();
     let now_ms = crate::now_ms();
-    let expires_at_ms = now_ms.saturating_add(PAIRING_TOKEN_TTL_MS);
+    let ttl_ms = resolve_pairing_ttl_ms(input.ttl_ms);
+    let expires_at_ms = now_ms.saturating_add(ttl_ms);
     let label_trimmed = input
         .label
         .as_deref()
@@ -818,30 +862,103 @@ pub async fn create_pairing_token_handler(
         .await
     {
         Ok(record) => record,
-        Err(_) => return internal_error_response("pairing_credential_issuance_failed", None),
+        Err(_) => {
+            return Err(CreatePairingTokenError::Internal(
+                "pairing_credential_issuance_failed",
+            ));
+        }
     };
 
     state
         .auth
         .publish_access_change(AuthAccessChangeKind::PairingLinkUpserted(record));
 
+    Ok(CreatedPairingToken {
+        id,
+        credential: raw_code,
+        label: label_trimmed,
+        expires_at_ms,
+        expires_at: iso_utc_from_ms(expires_at_ms),
+        purpose,
+        access: access_choice.map(|(access_label, _)| access_label),
+    })
+}
+
+/// `POST /api/auth/pairing-token` — creates a single-use pairing code whose scopes are a subset
+/// of the caller's scopes (requires `access:write`). Defaults to 10 minutes; optional `ttlMs` is
+/// clamped to 1 minute – 24 hours.
+pub async fn create_pairing_token_handler(
+    State(state): State<Arc<DaemonState>>,
+    request: Request,
+) -> Response {
+    let (_headers, _uri, extensions, bytes) = match read_body_bytes(request).await {
+        Ok(parts) => parts,
+        Err(resp) => return *resp,
+    };
+    let Some(ctx) = extensions.get::<AuthContext>().cloned() else {
+        return auth_invalid_response("missing_credential");
+    };
+
+    let input: CreatePairingTokenInput = if bytes.iter().all(u8::is_ascii_whitespace) {
+        CreatePairingTokenInput::default()
+    } else {
+        match serde_json::from_slice(&bytes) {
+            Ok(parsed) => parsed,
+            Err(_) => return request_invalid_response("invalid_command"),
+        }
+    };
+
+    let created = match create_pairing_token(&state, &ctx, input).await {
+        Ok(created) => created,
+        Err(CreatePairingTokenError::InvalidRequest(reason)) => {
+            return request_invalid_response(reason);
+        }
+        Err(CreatePairingTokenError::Internal(reason)) => {
+            return internal_error_response(reason, None);
+        }
+    };
+
     let mut response_body = serde_json::Map::new();
-    response_body.insert("id".to_string(), json!(id));
-    response_body.insert("credential".to_string(), json!(raw_code));
-    if let Some(label) = label_trimmed {
+    response_body.insert("id".to_string(), json!(created.id));
+    response_body.insert("credential".to_string(), json!(created.credential));
+    if let Some(label) = created.label {
         response_body.insert("label".to_string(), json!(label));
     }
-    response_body.insert(
-        "expiresAt".to_string(),
-        json!(iso_utc_from_ms(expires_at_ms)),
-    );
-    if let Some(purpose_value) = purpose {
+    response_body.insert("expiresAt".to_string(), json!(created.expires_at));
+    if let Some(purpose_value) = created.purpose {
         response_body.insert("purpose".to_string(), json!(purpose_value));
     }
-    if let Some((access_label, _)) = access_choice {
+    if let Some(access_label) = created.access {
         response_body.insert("access".to_string(), json!(access_label));
     }
     (StatusCode::OK, Json(Value::Object(response_body))).into_response()
+}
+
+/// `GET /api/auth/clients` — lists active paired client sessions as `AuthClientSession` objects
+/// (requires `access:read`).
+pub async fn list_clients_handler(
+    State(state): State<Arc<DaemonState>>,
+    request: Request,
+) -> Response {
+    let Some(ctx) = request.extensions().get::<AuthContext>().cloned() else {
+        return auth_invalid_response("missing_credential");
+    };
+    let now_ms = crate::now_ms();
+    let client_sessions = match state.store.list_active_auth_clients(now_ms).await {
+        Ok(list) => list,
+        Err(_) => return internal_error_response("client_sessions_list_failed", None),
+    };
+    let sessions = format_client_sessions_json(&client_sessions, &state.auth, ctx.client_id());
+    (StatusCode::OK, Json(json!({ "clientSessions": sessions }))).into_response()
+}
+
+/// `GET /api/exposure/endpoints` — returns the same `AdvertisedEndpointsResponse` JSON as the
+/// `exposure.advertised_endpoints` RPC (requires `access:read`).
+pub async fn exposure_endpoints_handler(State(state): State<Arc<DaemonState>>) -> Response {
+    match crate::exposure::dispatch(&state, "exposure.advertised_endpoints", Value::Null).await {
+        Ok(payload) => (StatusCode::OK, Json(payload)).into_response(),
+        Err(err) => internal_error_response("exposure_endpoints_failed", Some(err.message)),
+    }
 }
 
 /// `POST /api/auth/pairing-links/revoke` — revokes an unused pairing link by `id`

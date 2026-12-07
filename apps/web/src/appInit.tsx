@@ -30,6 +30,12 @@ import { startThreadNotifications } from "./components/ThreadNotificationCoordin
 import { startGuideRunNotifications } from "./components/pullRequest/guide/PullRequestGuideRunCoordinator";
 import { APP_BASE_NAME, APP_DISPLAY_NAME, APP_STAGE_LABEL } from "./branding";
 import { resolveServerBackedAppDisplayName, resolveWindowTitle } from "./branding.logic";
+import { getKingsCodeDaemonClient } from "./client/daemonClient";
+import {
+  capturePendingPairingTokenFromUrl,
+  notifyBrowserSessionLost,
+  onBrowserSessionInvalidated,
+} from "./environments/primary";
 import { isElectron } from "./env";
 import {
   subscribeComposerDraftModelReconciliation,
@@ -257,15 +263,34 @@ function startThreadOverlayRetention(router: AppRouter): void {
 }
 
 /**
+ * Redirects daemon-served browser sessions back to `/pair` whenever the session cookie is
+ * revoked or invalidated (WS auth error, WS ticket 401, HTTP 401 `auth_invalid`, or logout).
+ */
+function startBrowserSessionLossGuard(router: AppRouter): void {
+  getKingsCodeDaemonClient().onAuthError(() => {
+    notifyBrowserSessionLost();
+  });
+  onBrowserSessionInvalidated(() => {
+    if (router.state.location.pathname === "/pair") {
+      void router.invalidate().catch(() => undefined);
+      return;
+    }
+    void router.navigate({ to: "/pair", replace: true }).catch(() => undefined);
+  });
+}
+
+/**
  * Starts every app-lifetime service once, before the first render, and returns the router.
  * They run for the life of the page, so their disposers are dropped here.
  */
 export function startAppServices(): AppRouter {
-  // Ahead of the history: the provider auth code must leave the address before anything reads it.
+  // Ahead of the history: auth/pairing tokens must leave the address before anything reads them.
   startProviderAuthDelivery();
+  capturePendingPairingTokenFromUrl();
 
   // Electron loads the app from a file-backed shell, so hash history avoids path resolution issues.
   const router = getRouter(isElectron ? createHashHistory() : createBrowserHistory());
+  startBrowserSessionLossGuard(router);
 
   if (isElectron) {
     syncDocumentElectronPlatformClasses(navigator.platform);

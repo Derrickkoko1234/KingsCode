@@ -39,6 +39,7 @@ pub mod subagent_completion;
 pub mod telemetry;
 pub mod turn_wait;
 pub mod usage_limit_resume;
+pub mod web_ui;
 pub mod webhooks;
 pub mod workflows;
 pub mod ws;
@@ -109,6 +110,9 @@ pub struct DaemonConfig {
     pub label: Option<String>,
     /// Public reverse-proxy hostnames allowed in `remote-reachable` mode (e.g. CLI `--public-host`).
     pub public_hosts: Vec<String>,
+    /// Built web UI (`apps/web/dist`) served by the daemon itself. `None` keeps the daemon
+    /// API-only, which is what the desktop app uses because Tauri serves its own UI.
+    pub web_dir: Option<PathBuf>,
 }
 
 impl DaemonConfig {
@@ -123,6 +127,7 @@ impl DaemonConfig {
             machine_kind: MachineKind::Desktop,
             label: None,
             public_hosts: Vec::new(),
+            web_dir: None,
         }
     }
 }
@@ -137,6 +142,8 @@ pub struct DaemonState {
     pub exposure: exposure::ExposureState,
     pub data_dir: PathBuf,
     pub app_version: String,
+    /// Built web UI served by the daemon; mirrors `DaemonConfig::web_dir`.
+    pub web_dir: Option<PathBuf>,
     pub environment_id: String,
     pub environment_label: String,
     pub machine_kind: String,
@@ -259,6 +266,17 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
             auth::require_scope_middleware,
         ));
 
+    let api_access_read_router = Router::new()
+        .route("/auth/clients", get(auth_http::list_clients_handler))
+        .route(
+            "/exposure/endpoints",
+            get(auth_http::exposure_endpoints_handler),
+        )
+        .route_layer(axum_middleware::from_fn_with_state(
+            auth_scope::AuthScope::AccessRead,
+            auth::require_scope_middleware,
+        ));
+
     let api_access_write_router = Router::new()
         .route(
             "/auth/pairing-token",
@@ -292,6 +310,7 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         )
         .merge(api_read_router)
         .merge(api_operate_router)
+        .merge(api_access_read_router)
         .merge(api_access_write_router)
         .route_layer(axum_middleware::from_fn_with_state(
             Arc::clone(&state),
@@ -360,6 +379,19 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
     #[cfg(feature = "test-bootstrap")]
     {
         app = app.route("/__test_bootstrap", get(http::test_bootstrap_handler));
+    }
+
+    // Serve the built web UI from the daemon itself when configured. Without `index.html` there
+    // is nothing to fall back to, so stay API-only rather than 500 on every unknown path.
+    if let Some(web_dir) = state.web_dir.clone() {
+        if web_ui::has_index_html(&web_dir) {
+            app = app.fallback_service(web_ui::service(web_dir));
+        } else {
+            warn!(
+                dir = %web_dir.display(),
+                "web UI directory has no index.html; serving the API only"
+            );
+        }
     }
 
     app.layer(axum_middleware::from_fn_with_state(
@@ -507,7 +539,22 @@ impl DaemonHandle {
         let workflow_data_dir = config.data_dir.clone();
         let hub = Arc::new(automation_hub::AutomationHub::new());
 
-        let allowed_origins = default_allowed_origins(&config.extra_allowed_origins);
+        let web_ui_enabled = config
+            .web_dir
+            .as_deref()
+            .is_some_and(web_ui::has_index_html);
+        let mut allowed_origins = default_allowed_origins(&config.extra_allowed_origins);
+        // A page served by the daemon is same-origin: its fetch POSTs and WebSocket handshakes
+        // send the daemon's own loopback Origin. Accept those only while the web UI is enabled.
+        if web_ui_enabled {
+            for origin in [
+                format!("http://127.0.0.1:{port}"),
+                format!("http://localhost:{port}"),
+                format!("http://[::1]:{port}"),
+            ] {
+                allowed_origins.insert(origin);
+            }
+        }
         let exposure = exposure::ExposureState::from_meta(
             &env_meta,
             port,
@@ -525,6 +572,7 @@ impl DaemonHandle {
             exposure,
             data_dir: config.data_dir,
             app_version: config.app_version,
+            web_dir: config.web_dir.clone(),
             environment_id: env_meta.environment_id,
             environment_label: env_meta.label,
             machine_kind: env_meta.machine_kind,

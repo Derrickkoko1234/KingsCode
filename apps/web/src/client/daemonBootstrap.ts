@@ -10,20 +10,51 @@ export interface KingsCodeLocalEnvironmentIdentity {
   readonly label: string;
 }
 
+/**
+ * Primary daemon target when `apps/web` is served directly by a KingsCode daemon in a regular
+ * browser (no Tauri runtime, no test bootstrap). Authenticates via same-origin session cookie
+ * and single-use WebSocket tickets instead of an in-memory launch token.
+ */
+export interface KingsCodeBrowserDaemonMode {
+  readonly httpUrl: string;
+  readonly wsUrl: string;
+  readonly environmentId: EnvironmentId;
+  readonly label: string;
+}
+
 let activeBootstrap: DaemonBootstrap | null = null;
 let localEnvironmentIdentity: KingsCodeLocalEnvironmentIdentity | null = null;
+let browserDaemonMode: KingsCodeBrowserDaemonMode | null = null;
 
 /** Stores the in-memory `DaemonBootstrap` resolved from Tauri IPC or test harness. */
 export function setKingsCodeDaemonBootstrap(bootstrap: DaemonBootstrap | null): void {
   if (bootstrap === null || bootstrap.httpUrl !== activeBootstrap?.httpUrl) {
     localEnvironmentIdentity = null;
   }
+  if (bootstrap !== null) {
+    browserDaemonMode = null;
+  }
   activeBootstrap = bootstrap;
 }
 
-/** Returns the active in-memory `DaemonBootstrap`, or `null` when running without the daemon. */
+/** Returns the active in-memory `DaemonBootstrap`, or `null` when running without a launch-token daemon. */
 export function getKingsCodeDaemonBootstrap(): DaemonBootstrap | null {
   return activeBootstrap;
+}
+
+/** Records or clears daemon-served browser mode discovered from `window.location.origin`. */
+export function setKingsCodeBrowserDaemonMode(mode: KingsCodeBrowserDaemonMode | null): void {
+  browserDaemonMode = mode;
+}
+
+/** Returns the active daemon-served browser target, or `null` in desktop/test/non-daemon modes. */
+export function getKingsCodeBrowserDaemonMode(): KingsCodeBrowserDaemonMode | null {
+  return activeBootstrap === null ? browserDaemonMode : null;
+}
+
+/** True when `apps/web` is running in a normal browser served directly by a KingsCode daemon. */
+export function isKingsCodeBrowserMode(): boolean {
+  return activeBootstrap === null && browserDaemonMode !== null;
 }
 
 /** Records the persisted identity discovered from the local daemon's environment descriptor. */
@@ -43,9 +74,9 @@ export function getKingsCodeLocalEnvironmentLabel(): string | null {
   return localEnvironmentIdentity?.label ?? null;
 }
 
-/** True once the KingsCode daemon bootstrap has been loaded in memory. */
+/** True once a KingsCode daemon (desktop, test-bootstrap, or daemon-served browser) is active. */
 export function isKingsCodeDaemonActive(): boolean {
-  return activeBootstrap !== null;
+  return activeBootstrap !== null || browserDaemonMode !== null;
 }
 
 /**

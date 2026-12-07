@@ -31,6 +31,8 @@ import {
 } from "@t3tools/client-runtime/state/runtime";
 import * as Cause from "effect/Cause";
 
+import { isKingsCodeBrowserMode } from "../../client/daemonBootstrap";
+import { logoutBrowserSession } from "../../environments/primary";
 import { isLocalEnvironmentDisabled } from "../../localEnvironment";
 import {
   applyWslEnableSelection,
@@ -395,6 +397,8 @@ function ConnectionsSettingsContent({
   const [removingSavedEnvironmentId, setRemovingSavedEnvironmentId] =
     useState<EnvironmentId | null>(null);
   const [isUpdatingDesktopServerExposure, setIsUpdatingDesktopServerExposure] = useState(false);
+  const [isSigningOutBrowser, setIsSigningOutBrowser] = useState(false);
+  const [browserSignOutError, setBrowserSignOutError] = useState<string | null>(null);
   const [isUpdatingTailscaleServe, setIsUpdatingTailscaleServe] = useState(false);
   const [isUpdatingWslBackend, setIsUpdatingWslBackend] = useState(false);
   const [desktopWslMutationError, setDesktopWslMutationError] = useState<string | null>(null);
@@ -512,6 +516,21 @@ function ConnectionsSettingsContent({
     parsedTailscaleServePort,
     isTailscaleServePortValid,
   );
+
+  const isBrowserDaemonPrimaryAccess = isPrimaryAccess && isKingsCodeBrowserMode();
+  const handleSignOutBrowser = async () => {
+    if (isSigningOutBrowser) return;
+    setIsSigningOutBrowser(true);
+    setBrowserSignOutError(null);
+    try {
+      await logoutBrowserSession();
+    } catch (error) {
+      setBrowserSignOutError(
+        thrownErrorMessage(error, resolveMessage) ?? gt("Failed to sign out of this browser."),
+      );
+      setIsSigningOutBrowser(false);
+    }
+  };
 
   const handleDesktopServerExposureChange = async (checked: boolean) => {
     if (
@@ -1429,6 +1448,30 @@ function ConnectionsSettingsContent({
                       void updateAccessSettings({ enablePreviewTunnel: enabled })
                     }
                   />
+                }
+              />
+            ) : null}
+            {isBrowserDaemonPrimaryAccess ? (
+              <SettingsRow
+                title={gt("Browser session")}
+                description={gt(
+                  "Revoke this browser's session cookie and return to the pairing screen.",
+                )}
+                status={
+                  browserSignOutError ? (
+                    <span className="block text-destructive">{browserSignOutError}</span>
+                  ) : null
+                }
+                control={
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={isSigningOutBrowser}
+                    onClick={() => void handleSignOutBrowser()}
+                  >
+                    {isSigningOutBrowser ? gt("Signing out…") : gt("Sign out of this browser")}
+                  </Button>
                 }
               />
             ) : null}

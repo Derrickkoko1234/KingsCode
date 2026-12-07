@@ -1,3 +1,4 @@
+import { layerRemoteHttpClient } from "@t3tools/client-runtime/rpc";
 import { Connection } from "@t3tools/client-runtime/connection";
 import { ShellSnapshotLoader } from "@t3tools/client-runtime/state/shell";
 import {
@@ -15,6 +16,7 @@ import { isKingsCodeDaemonActive } from "../client/daemonBootstrap";
 import { createKingsCodeRpcSessionLayer } from "../client/kingsCodeAdapter";
 import { layerKingsCodeHistoryHttpClient } from "../client/kingsCodeHistoryHttp";
 import { layerKingsCodePullRequestDiffLoader } from "../client/kingsCodePullRequests";
+import { createBrowserAuthAwareFetch } from "../environments/primary/auth";
 import { isGuestPage } from "../guestPage";
 
 import * as Runtime from "../lib/runtime";
@@ -70,8 +72,14 @@ const layerConnection = BackgroundActivityReporter.layer.pipe(
   Layer.provideMerge(layerProvidedClientConnection),
 );
 
-/** The runtime, with "load earlier" thread history served by the KingsCode adapter. */
+const layerKingsCodeBrowserAwareHttpClient = layerRemoteHttpClient(createBrowserAuthAwareFetch());
+
+/**
+ * The runtime, with "load earlier" thread history served by the KingsCode adapter and
+ * same-origin 401 `auth_invalid` responses handled in daemon-served browser mode.
+ */
 const layerKingsCodeRuntime = layerKingsCodeHistoryHttpClient.pipe(
+  Layer.provideMerge(layerKingsCodeBrowserAwareHttpClient),
   Layer.provideMerge(Runtime.layer),
 );
 

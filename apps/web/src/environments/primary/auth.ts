@@ -19,9 +19,15 @@ import {
   stripPairingTokenFromUrl as stripPairingTokenUrl,
 } from "@t3tools/shared/remote";
 
-import { isKingsCodeDaemonActive } from "../../client/daemonBootstrap";
+import {
+  getKingsCodeBrowserDaemonMode,
+  getKingsCodeDaemonBootstrap,
+  isKingsCodeBrowserMode,
+} from "../../client/daemonBootstrap";
 import { getKingsCodeDaemonClient } from "../../client/daemonClient";
+import { hasHostedPairingRequest } from "../../hostedPairing";
 import { PrimaryEnvironmentHttpClient } from "./httpClient";
+import { resolvePrimaryEnvironmentHttpUrl } from "./target";
 import { runPrimaryHttp } from "../../lib/runtime";
 import { msg } from "gt-react";
 import { m } from "../../i18n/messages";
@@ -145,17 +151,63 @@ type ServerAuthGateState =
       errorMessage?: string;
     };
 
+export const BROWSER_SESSION_SIGNED_OUT_MESSAGE =
+  "This browser was signed out. Pair again to continue.";
+
 let bootstrapPromise: Promise<ServerAuthGateState> | null = null;
 let resolvedAuthenticatedGateState: ServerAuthGateState | null = null;
 let explicitPairingRequested = false;
+let capturedPairingToken: string | null = null;
+let hasAuthenticatedBrowserSession = false;
+let pendingSessionLossMessage: string | null = null;
+let browserLogoutInProgress = false;
+const browserSessionInvalidatedListeners = new Set<() => void>();
 const AUTH_SESSION_ESTABLISH_TIMEOUT_MS = 2_000;
 const AUTH_SESSION_ESTABLISH_STEP_MS = 100;
 
+/**
+ * Captures a same-origin pairing token from the URL fragment/query and strips it via
+ * `history.replaceState` before router history or startup services can read or log it.
+ * Leaves hosted cross-origin pairing links (`?host=...#token=...`) untouched.
+ */
+export function capturePendingPairingTokenFromUrl(): string | null {
+  if (
+    typeof window === "undefined" ||
+    window.location === undefined ||
+    typeof window.location.href !== "string"
+  ) {
+    return null;
+  }
+  let url: URL;
+  try {
+    url = new URL(window.location.href);
+  } catch {
+    return null;
+  }
+  if (hasHostedPairingRequest(url)) {
+    return null;
+  }
+  const token = getPairingTokenFromUrl(url);
+  if (!token) {
+    return null;
+  }
+  capturedPairingToken = token;
+  const next = stripPairingTokenUrl(url);
+  if (next.toString() !== url.toString() && typeof window.history?.replaceState === "function") {
+    window.history.replaceState(window.history.state, document.title, next.toString());
+  }
+  return token;
+}
+
 export function peekPairingTokenFromUrl(): string | null {
+  if (capturedPairingToken !== null) {
+    return capturedPairingToken;
+  }
   return getPairingTokenFromUrl(new URL(window.location.href));
 }
 
 export function stripPairingTokenFromUrl() {
+  capturedPairingToken = null;
   const url = new URL(window.location.href);
   const next = stripPairingTokenUrl(url);
   if (next.toString() === url.toString()) {
@@ -171,6 +223,122 @@ export function takePairingTokenFromUrl(): string | null {
   }
   stripPairingTokenFromUrl();
   return token;
+}
+
+/** Subscribes to browser-mode session invalidation (revocation, 401 auth_invalid, or logout). */
+export function onBrowserSessionInvalidated(listener: () => void): () => void {
+  browserSessionInvalidatedListeners.add(listener);
+  return () => {
+    browserSessionInvalidatedListeners.delete(listener);
+  };
+}
+
+function emitBrowserSessionInvalidated(): void {
+  for (const listener of browserSessionInvalidatedListeners) {
+    listener();
+  }
+}
+
+/**
+ * Transitions daemon-served browser mode back to the pairing screen after session revocation,
+ * WebSocket auth failure, or an HTTP 401 `auth_invalid` response, stopping reconnect loops.
+ */
+export function notifyBrowserSessionLost(
+  message: string = BROWSER_SESSION_SIGNED_OUT_MESSAGE,
+): boolean {
+  if (!isKingsCodeBrowserMode() || !hasAuthenticatedBrowserSession || browserLogoutInProgress) {
+    return false;
+  }
+  hasAuthenticatedBrowserSession = false;
+  resolvedAuthenticatedGateState = null;
+  bootstrapPromise = null;
+  explicitPairingRequested = false;
+  pendingSessionLossMessage = message;
+  getKingsCodeDaemonClient().resetConnection(message);
+  emitBrowserSessionInvalidated();
+  return true;
+}
+
+/**
+ * Signs out the current daemon-served browser session via `POST /api/auth/logout` (same-origin
+ * cookie auth, no Bearer header), resets the daemon client, and returns to the pairing screen.
+ */
+export async function logoutBrowserSession(): Promise<void> {
+  browserLogoutInProgress = true;
+  let response: Response;
+  try {
+    response = await fetch(resolvePrimaryEnvironmentHttpUrl("/api/auth/logout"), {
+      method: "POST",
+      credentials: "include",
+    });
+  } catch (error) {
+    browserLogoutInProgress = false;
+    throw error;
+  }
+  if (!response.ok && response.status !== 401) {
+    browserLogoutInProgress = false;
+    throw new Error(
+      m(msg("Failed to sign out of this browser (HTTP {status}).", { status: response.status })),
+    );
+  }
+  hasAuthenticatedBrowserSession = false;
+  resolvedAuthenticatedGateState = null;
+  bootstrapPromise = null;
+  explicitPairingRequested = false;
+  pendingSessionLossMessage = null;
+  getKingsCodeDaemonClient().resetConnection("Browser session signed out");
+  browserLogoutInProgress = false;
+  emitBrowserSessionInvalidated();
+}
+
+/**
+ * Wraps `fetch` so any same-origin HTTP 401 `auth_invalid` response in daemon-served browser
+ * mode (excluding pairing token exchanges) invalidates the browser session instead of looping.
+ */
+export function createBrowserAuthAwareFetch(
+  baseFetch: typeof globalThis.fetch = (input, init) => globalThis.fetch(input, init),
+): typeof globalThis.fetch {
+  return async (input, init) => {
+    const response = await baseFetch(input, init);
+    if (response.status !== 401 || !isKingsCodeBrowserMode()) {
+      return response;
+    }
+    const browserMode = getKingsCodeBrowserDaemonMode();
+    if (browserMode === null) {
+      return response;
+    }
+    const rawUrl =
+      input instanceof Request
+        ? input.url
+        : input instanceof URL
+          ? input.toString()
+          : String(input);
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(rawUrl, browserMode.httpUrl);
+    } catch {
+      return response;
+    }
+    if (
+      parsedUrl.origin !== browserMode.httpUrl ||
+      parsedUrl.pathname === "/api/auth/browser-session" ||
+      parsedUrl.pathname === "/oauth/token"
+    ) {
+      return response;
+    }
+    try {
+      const body = (await response.clone().json()) as {
+        readonly code?: unknown;
+        readonly _tag?: unknown;
+      };
+      if (body.code === "auth_invalid" || body._tag === "EnvironmentAuthInvalidError") {
+        notifyBrowserSessionLost();
+      }
+    } catch {
+      // Non-JSON 401 responses are left for the caller to handle.
+    }
+    return response;
+  };
 }
 
 function getDesktopBootstrapCredential(): string | null {
@@ -321,6 +489,7 @@ function isTransportError(error: unknown): boolean {
 async function bootstrapServerAuth(urlCredential: string | null): Promise<ServerAuthGateState> {
   const currentSession = await fetchSessionState();
   if (currentSession.authenticated && !urlCredential) {
+    pendingSessionLossMessage = null;
     return { status: "authenticated" };
   }
 
@@ -329,12 +498,14 @@ async function bootstrapServerAuth(urlCredential: string | null): Promise<Server
     return {
       status: "requires-auth",
       auth: currentSession.auth,
+      ...(pendingSessionLossMessage ? { errorMessage: pendingSessionLossMessage } : {}),
     };
   }
 
   try {
     await exchangeBootstrapCredential(bootstrapCredential);
     await waitForAuthenticatedSessionAfterBootstrap();
+    pendingSessionLossMessage = null;
     return { status: "authenticated" };
   } catch (error) {
     return {
@@ -357,13 +528,19 @@ export async function submitServerAuthCredential(credential: string): Promise<vo
   await exchangeBootstrapCredential(trimmedCredential);
   await waitForAuthenticatedSessionAfterBootstrap();
   resolvedAuthenticatedGateState = { status: "authenticated" };
+  pendingSessionLossMessage = null;
+  if (isKingsCodeBrowserMode()) {
+    hasAuthenticatedBrowserSession = true;
+  }
   bootstrapPromise = null;
   explicitPairingRequested = false;
   stripPairingTokenFromUrl();
 }
 
 export async function resolveInitialServerAuthGateState(): Promise<ServerAuthGateState> {
-  if (isKingsCodeDaemonActive()) {
+  // Desktop and test-bootstrap daemons authenticate with an in-memory launch token rather than a
+  // browser session cookie, so only they skip `/api/auth/session`.
+  if (getKingsCodeDaemonBootstrap() !== null) {
     await getKingsCodeDaemonClient().ensureConnected();
     resolvedAuthenticatedGateState = { status: "authenticated" };
     return resolvedAuthenticatedGateState;
@@ -407,6 +584,10 @@ export async function resolveInitialServerAuthGateState(): Promise<ServerAuthGat
     .then((result) => {
       if (bootstrapPromise === nextPromise && result.status === "authenticated") {
         resolvedAuthenticatedGateState = result;
+        pendingSessionLossMessage = null;
+        if (isKingsCodeBrowserMode()) {
+          hasAuthenticatedBrowserSession = true;
+        }
       }
       return result;
     })
@@ -421,4 +602,9 @@ export function __resetServerAuthBootstrapForTests() {
   bootstrapPromise = null;
   resolvedAuthenticatedGateState = null;
   explicitPairingRequested = false;
+  capturedPairingToken = null;
+  hasAuthenticatedBrowserSession = false;
+  pendingSessionLossMessage = null;
+  browserLogoutInProgress = false;
+  browserSessionInvalidatedListeners.clear();
 }

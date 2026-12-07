@@ -24,7 +24,11 @@ import { bootstrapRemoteBearerSession } from "@t3tools/client-runtime/authorizat
 import { fetchRemoteEnvironmentDescriptor } from "@t3tools/client-runtime/environment";
 import { managedRelayAccountChanges, managedRelaySessionAtom } from "@t3tools/client-runtime/relay";
 import { EnvironmentRpcRequestObserver } from "@t3tools/client-runtime/rpc";
-import { getKingsCodeDaemonBootstrap, isKingsCodeDaemonActive } from "../client/daemonBootstrap";
+import {
+  getKingsCodeBrowserDaemonMode,
+  getKingsCodeDaemonBootstrap,
+  isKingsCodeDaemonActive,
+} from "../client/daemonBootstrap";
 import { resolveKingsCodeLocalEnvironment } from "../client/localEnvironmentIdentity";
 import {
   AuthStandardClientScopes,
@@ -46,6 +50,7 @@ import * as Stream from "effect/Stream";
 import { FetchHttpClient } from "effect/http";
 
 import { APP_VERSION } from "../branding";
+import { resolveInitialServerAuthGateState } from "../environments/primary/auth";
 import { readDesktopPrimaryBearerToken } from "../environments/primary/desktopAuth";
 import * as PrimaryEnvironmentHttpLayer from "../environments/primary/httpLayer";
 import {
@@ -507,6 +512,38 @@ const loadPrimaryConnectionRegistration = Effect.fn(
         label: identity.label,
         httpBaseUrl: bootstrap.httpUrl,
         wsBaseUrl: bootstrap.wsUrl,
+      }),
+    });
+  }
+
+  const browserDaemon = getKingsCodeBrowserDaemonMode();
+  if (browserDaemon !== null) {
+    // Wait until the browser session cookie is established before exposing the primary target
+    // so unauthenticated `/pair` visits never trigger wasted WebSocket ticket 401s.
+    const authGate = yield* Effect.tryPromise({
+      try: resolveInitialServerAuthGateState,
+      catch: () =>
+        new ConnectionTransientError({
+          reason: "transport",
+          detail: "Could not verify the browser session for this KingsCode daemon.",
+          hop: "server",
+          via: "direct",
+        }),
+    });
+    if (authGate.status !== "authenticated") {
+      return yield* new ConnectionBlockedError({
+        reason: "authentication",
+        detail: "Pair this browser before connecting to this KingsCode daemon.",
+        hop: "server",
+        via: "direct",
+      });
+    }
+    return new PrimaryConnectionRegistration({
+      target: new PrimaryConnectionTarget({
+        environmentId: browserDaemon.environmentId,
+        label: browserDaemon.label,
+        httpBaseUrl: browserDaemon.httpUrl,
+        wsBaseUrl: browserDaemon.wsUrl,
       }),
     });
   }

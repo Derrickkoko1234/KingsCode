@@ -1035,6 +1035,23 @@ pub fn format_client_session_json(
     })
 }
 
+/// Formats active client session records as wire `AuthClientSession` JSON objects.
+pub fn format_client_sessions_json(
+    client_sessions: &[AuthClientRecord],
+    auth: &AuthRuntime,
+    current_client_id: Option<&str>,
+) -> Vec<Value> {
+    client_sessions
+        .iter()
+        .map(|record| {
+            let connected = auth.is_client_connected(&record.id);
+            let current = current_client_id == Some(record.id.as_str());
+            let method = auth.session_method_for_client(&record.id);
+            format_client_session_json(record, connected, current, method)
+        })
+        .collect()
+}
+
 /// Formats an `AuthAccessStreamEvent` `"snapshot"` payload tailored to `subscriber_client_id`.
 pub fn format_access_snapshot_event(
     revision: u64,
@@ -1044,15 +1061,7 @@ pub fn format_access_snapshot_event(
     subscriber_client_id: Option<&str>,
 ) -> Value {
     let links_json: Vec<Value> = pairing_links.iter().map(format_pairing_link_json).collect();
-    let clients_json: Vec<Value> = client_sessions
-        .iter()
-        .map(|record| {
-            let connected = auth.is_client_connected(&record.id);
-            let current = subscriber_client_id == Some(record.id.as_str());
-            let method = auth.session_method_for_client(&record.id);
-            format_client_session_json(record, connected, current, method)
-        })
-        .collect();
+    let clients_json = format_client_sessions_json(client_sessions, auth, subscriber_client_id);
     json!({
         "version": 1,
         "revision": revision,

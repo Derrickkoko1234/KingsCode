@@ -630,6 +630,130 @@ pub async fn dispatch(
     }
 }
 
+/// Applies and persists an explicit network exposure mode (and optional LAN bind port) on a
+/// running daemon, coordinating listener startup/shutdown under `transition_lock`.
+pub async fn apply_exposure_mode(
+    state: &Arc<DaemonState>,
+    target_mode: ExposureMode,
+    lan_port_override: Option<u16>,
+) -> Result<ExposureStateResponse, String> {
+    let _guard = state.exposure.transition_lock.lock().await;
+    let previous = state.exposure.policy();
+
+    match target_mode {
+        ExposureMode::Lan => {
+            let target_port = match lan_port_override {
+                Some(port) => port,
+                None if previous.lan_port > 0 => previous.lan_port,
+                None => DEFAULT_LAN_PORT,
+            };
+            let existing_bound = state
+                .exposure
+                .lan_listener
+                .lock()
+                .as_ref()
+                .map(|handle| handle.bound_port);
+
+            let (bound_port, started_new) = match existing_bound {
+                Some(port) if target_port == 0 || port == target_port => (port, false),
+                _ => match bind_and_spawn_lan_listener(state, target_port).await {
+                    Ok(port) => (port, true),
+                    Err(message) => return Err(message),
+                },
+            };
+
+            if let Err(err) = state
+                .store
+                .update_environment_exposure_mode(
+                    ExposureMode::Lan.as_db_str(),
+                    "0.0.0.0",
+                    bound_port,
+                )
+                .await
+            {
+                if started_new {
+                    state.exposure.shutdown().await;
+                }
+                return Err(format!("Failed to persist LAN exposure mode: {err}"));
+            }
+
+            let lan_addresses = detect_lan_ipv4_addresses();
+            let wire_state = {
+                let mut policy = state.exposure.policy.write();
+                policy.mode = ExposureMode::Lan;
+                policy.lan_port = bound_port;
+                policy.lan_addresses = lan_addresses;
+                policy.to_wire_state()
+            };
+            info!(port = bound_port, "enabled LAN network exposure");
+            Ok(wire_state)
+        }
+        ExposureMode::LocalOnly => {
+            let preserved_port = if previous.lan_port == 0 {
+                DEFAULT_LAN_PORT
+            } else {
+                previous.lan_port
+            };
+            if let Err(err) = state
+                .store
+                .update_environment_exposure_mode(
+                    ExposureMode::LocalOnly.as_db_str(),
+                    "127.0.0.1",
+                    preserved_port,
+                )
+                .await
+            {
+                return Err(format!("Failed to persist local-only exposure mode: {err}"));
+            }
+
+            state.exposure.shutdown().await;
+            let wire_state = {
+                let mut policy = state.exposure.policy.write();
+                policy.mode = ExposureMode::LocalOnly;
+                policy.lan_addresses.clear();
+                policy.to_wire_state()
+            };
+            info!("switched network exposure back to local-only");
+            Ok(wire_state)
+        }
+        ExposureMode::RemoteReachable => {
+            if previous.public_hosts.is_empty() {
+                return Err(
+                    "remote-reachable exposure mode requires at least one public host.".to_string(),
+                );
+            }
+            let preserved_port = if previous.lan_port == 0 {
+                DEFAULT_LAN_PORT
+            } else {
+                previous.lan_port
+            };
+            if let Err(err) = state
+                .store
+                .update_environment_exposure_mode(
+                    ExposureMode::RemoteReachable.as_db_str(),
+                    "127.0.0.1",
+                    preserved_port,
+                )
+                .await
+            {
+                return Err(format!(
+                    "Failed to persist remote-reachable exposure mode: {err}"
+                ));
+            }
+
+            state.exposure.shutdown().await;
+            let wire_state = {
+                let mut policy = state.exposure.policy.write();
+                policy.mode = ExposureMode::RemoteReachable;
+                policy.lan_addresses.clear();
+                policy.to_wire_state()
+            };
+            info!("switched network exposure to remote-reachable");
+            Ok(wire_state)
+        }
+    }
+}
+
 async fn handle_set_mode(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcError> {
     let input: SetExposureModeParams = match parse_params(params) {
         Ok(val) => val,

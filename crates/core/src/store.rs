@@ -2543,7 +2543,7 @@ impl CoreStore {
             WorkspaceMode::Local
         };
         let now_ms = now_epoch_ms();
-        let updated = sqlx::query(
+        let updated = match sqlx::query(
             "UPDATE threads SET branch = ?, worktree_path = ?, workspace_mode = ?, updated_at_ms = ?
              WHERE id = ? AND (peer_worktree_only = 0
                 OR ? <> (SELECT root_path FROM projects WHERE id = threads.project_id))",
@@ -2556,12 +2556,17 @@ impl CoreStore {
         .bind(&next_worktree)
         .execute(self.db.writer())
         .await
-        .map_err(|err| db_err("update_thread_workspace", err))?;
+        {
+            Ok(updated) => updated,
+            Err(err) => return Err(db_err("update_thread_workspace", err)),
+        };
         if updated.rows_affected() == 0 {
-            self.get_thread(thread_id).await?;
-            return Err(CoreError::InvalidInput(
-                "peer thread requires a worktree".to_string(),
-            ));
+            return match self.get_thread(thread_id).await {
+                Ok(_) => Err(CoreError::InvalidInput(
+                    "peer thread requires a worktree".to_string(),
+                )),
+                Err(err) => Err(err),
+            };
         }
         let thread = match self.get_thread(thread_id).await {
             Ok(t) => t,

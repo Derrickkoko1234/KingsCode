@@ -328,7 +328,11 @@ pub async fn stream(State(state): State<Arc<DaemonState>>, request: Request) -> 
             Ok(subscription) => subscription,
             Err(error) => return Err(error.into()),
         };
-        recheck_peer_thread(&state, &principal, &subscription.initial.thread).await?;
+        if let Err(error) =
+            recheck_peer_thread(&state, &principal, &subscription.initial.thread).await
+        {
+            return Err(error.into());
+        }
         let ThreadSubscription { initial, live_rx } = subscription;
         let last_seq = initial.last_replayed_seq;
         peer_payload(initial).map(|snapshot| (live_rx, last_seq, snapshot))
@@ -420,7 +424,9 @@ pub async fn history(State(state): State<Arc<DaemonState>>, request: Request) ->
             Ok(turns) => turns,
             Err(error) => return Err(error.into()),
         };
-        recheck_peer_thread(&state, &principal, &thread).await?;
+        if let Err(error) = recheck_peer_thread(&state, &principal, &thread).await {
+            return Err(error.into());
+        }
         peer_payload(PeerHistoryPage {
             snapshot_sequence: thread.last_seq,
             thread,
@@ -488,7 +494,9 @@ pub async fn item(State(state): State<Arc<DaemonState>>, request: Request) -> Re
         } else {
             None
         };
-        recheck_peer_thread(&state, &principal, &snapshot.thread).await?;
+        if let Err(error) = recheck_peer_thread(&state, &principal, &snapshot.thread).await {
+            return Err(error.into());
+        }
         peer_payload(PeerThreadItem {
             snapshot,
             tool_output,

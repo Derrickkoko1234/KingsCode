@@ -323,7 +323,10 @@ pub async fn recheck_peer_thread(
     principal: &PeerPrincipal,
     original: &Thread,
 ) -> Result<(), PeerAuthError> {
-    let current = require_peer_thread(state, principal, &original.id).await?;
+    let current = match require_peer_thread(state, principal, &original.id).await {
+        Ok(current) => current,
+        Err(error) => return Err(error),
+    };
     if current.project_id != original.project_id || current.created_at_ms != original.created_at_ms
     {
         return Err(PeerAuthError::ThreadNotFound);

@@ -154,7 +154,11 @@ impl SshState {
     pub fn new(app: &tauri::AppHandle) -> Self {
         // OpenSSH control sockets have a short path limit on macOS.
         #[cfg(unix)]
-        let control_dir = PathBuf::from(format!("/tmp/kingscode-ssh-{}", nix::unistd::geteuid()));
+        let control_dir = PathBuf::from(format!(
+            "/tmp/{}-ssh-{}",
+            app.config().identifier,
+            nix::unistd::geteuid()
+        ));
         #[cfg(not(unix))]
         let control_dir = std::env::temp_dir().join("kingscode-ssh");
 

@@ -83,7 +83,7 @@ pub fn seed_from_release(
     }
 
     // Database last: its presence marks the dev directory as seeded.
-    match runtime.block_on(CoreDb::snapshot_into(&release_db, &dev_db)) {
+    match runtime.block_on(CoreDb::seed_development_database(&release_db, dev_data_dir)) {
         Ok(()) => tracing::info!(
             from = %release_db.display(),
             "Seeded dev database from installed KingsCode"

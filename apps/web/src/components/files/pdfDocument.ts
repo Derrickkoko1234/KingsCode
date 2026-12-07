@@ -32,19 +32,82 @@ export class BinaryDataFactory {
 }
 
 // Without a shared worker, pdf.js starts a worker and recompiles its 1.3 MB script for every document.
-let worker: PDFWorker | undefined;
+// Tear it down after an idle grace period once every PDF preview has closed so the worker heap and
+// WASM decoders do not stay resident for the rest of the session.
+export const PDF_WORKER_IDLE_TTL_MS = 30_000;
 
-export function openPdf(bytes: ArrayBuffer) {
-  worker ??= new PDFWorker();
-  return getDocument({
-    worker,
-    data: new Uint8Array(bytes),
-    useSystemFonts: true,
-    useWorkerFetch: false,
-    BinaryDataFactory,
-    // PDF.js imports JavaScript decoders directly, bypassing BinaryDataFactory.
-    wasmUrl: new URL(".", new URL(fallbackUrl, window.location.href)).href,
-    canvasMaxAreaInBytes: 32 * 1024 * 1024,
-    useWasm: true,
+interface SharedPdfWorker {
+  readonly worker: PDFWorker;
+  activeDocuments: number;
+  idleTimer: ReturnType<typeof setTimeout> | undefined;
+}
+
+let sharedWorker: SharedPdfWorker | undefined;
+
+function acquirePdfWorker(): SharedPdfWorker {
+  const entry = (sharedWorker ??= {
+    worker: new PDFWorker(),
+    activeDocuments: 0,
+    idleTimer: undefined,
   });
+  if (entry.idleTimer !== undefined) {
+    clearTimeout(entry.idleTimer);
+    entry.idleTimer = undefined;
+  }
+  entry.activeDocuments += 1;
+  return entry;
+}
+
+function releasePdfWorker(entry: SharedPdfWorker): void {
+  entry.activeDocuments = Math.max(0, entry.activeDocuments - 1);
+  if (entry.activeDocuments !== 0) return;
+  entry.idleTimer = setTimeout(() => {
+    entry.idleTimer = undefined;
+    if (sharedWorker === entry) {
+      sharedWorker = undefined;
+    }
+    void entry.worker.destroy();
+  }, PDF_WORKER_IDLE_TTL_MS);
+}
+
+/**
+ * Opens a PDF document on the shared pdf.js worker and releases the worker lease
+ * once the returned loading task is destroyed.
+ */
+export function openPdf(bytes: ArrayBuffer) {
+  const entry = acquirePdfWorker();
+  let task: ReturnType<typeof getDocument>;
+  try {
+    task = getDocument({
+      worker: entry.worker,
+      data: new Uint8Array(bytes),
+      useSystemFonts: true,
+      useWorkerFetch: false,
+      BinaryDataFactory,
+      // PDF.js imports JavaScript decoders directly, bypassing BinaryDataFactory.
+      wasmUrl: new URL(".", new URL(fallbackUrl, window.location.href)).href,
+      canvasMaxAreaInBytes: 32 * 1024 * 1024,
+      useWasm: true,
+    });
+  } catch (error) {
+    releasePdfWorker(entry);
+    throw error;
+  }
+
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    releasePdfWorker(entry);
+  };
+  const originalDestroy = task.destroy.bind(task);
+  task.destroy = () => {
+    try {
+      return originalDestroy().finally(release);
+    } catch (error) {
+      release();
+      throw error;
+    }
+  };
+  return task;
 }

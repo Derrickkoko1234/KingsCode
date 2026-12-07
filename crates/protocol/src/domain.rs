@@ -481,6 +481,37 @@ pub struct ToolOutputImageRef {
     pub byte_size: u64,
 }
 
+/// How a thread's used context splits up, as the context window popup shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextBreakdown {
+    /// The system prompt, tool definitions, MCP tools, memory files, skills and agents.
+    #[ts(type = "number")]
+    pub instructions: u64,
+    /// The conversation: messages and tool results.
+    #[ts(type = "number")]
+    pub conversation: u64,
+    /// Room the agent holds back for compaction: part of the window, but never filled.
+    #[ts(type = "number")]
+    pub reserved: u64,
+    /// Whether the split is estimated, for agents that do not report one.
+    pub estimated: bool,
+}
+
+impl ContextBreakdown {
+    /// Splits `used` context tokens: `instructions` of them (capped at `used`) are the system
+    /// prompt and tools, the rest is the conversation.
+    pub fn split(used: u64, instructions: u64, reserved: u64, estimated: bool) -> Self {
+        let instructions = instructions.min(used);
+        Self {
+            instructions,
+            conversation: used - instructions,
+            reserved,
+            estimated,
+        }
+    }
+}
+
 /// A follow-up message waiting to start its own turn once the thread's active turn ends.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]

@@ -6,8 +6,8 @@ use ts_rs::TS;
 
 use crate::domain::{
     AgentBackgroundTask, ApprovalDecision, ApprovalRuleCandidate, ApprovalStatus, AttachmentRef,
-    CheckpointFileSummary, PlanEntry, Project, ProviderRetryStatus, QueuedMessage, Thread,
-    ThreadStatus, ToolOutputImageRef, TurnFailureClass, UserInputStatus,
+    CheckpointFileSummary, ContextBreakdown, PlanEntry, Project, ProviderRetryStatus,
+    QueuedMessage, Thread, ThreadStatus, ToolOutputImageRef, TurnFailureClass, UserInputStatus,
 };
 use crate::rpc::AgentSlashCommand;
 
@@ -171,6 +171,10 @@ pub enum DurableEvent {
         #[serde(default)]
         #[ts(optional = nullable, type = "number")]
         auto_compact_threshold: Option<u64>,
+        /// How `used` splits into instructions and conversation, when known.
+        #[serde(default)]
+        #[ts(optional = nullable)]
+        breakdown: Option<ContextBreakdown>,
     },
     TurnCompleted {
         thread_id: String,

@@ -153,6 +153,7 @@ export type { BranchNamingModeParam } from "./generated/BranchNamingModeParam";
 export type { CheckpointFileSummary } from "./generated/CheckpointFileSummary";
 export type { ClaudeSettingsSource } from "./generated/ClaudeSettingsSource";
 export type { ClientFrame } from "./generated/ClientFrame";
+export type { ContextBreakdown } from "./generated/ContextBreakdown";
 export type { DaemonBootstrap } from "./generated/DaemonBootstrap";
 export type { DiscoveredLocalServerInfo } from "./generated/DiscoveredLocalServerInfo";
 export type { DurableEvent } from "./generated/DurableEvent";

@@ -11,9 +11,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use kingscode_protocol::{
     AcpAgentConfig, AppSettings, ApprovalDecision, ApprovalRuleCandidate, ApprovalRuleDecision,
     ApprovalRuleRecord, ApprovalRulesUpsertParams, ApprovalStatus, CheckpointFileSummary,
-    DurableEvent, EphemeralDelta, InteractionMode, PendingApproval, PendingRequestKind,
-    PendingUserInput, Project, ProjectAddParams, ProjectTrackedFolder, ProjectUpdateParams,
-    ProviderKind, RuntimeMode, Thread, ThreadCreateParams, ThreadEventRecord,
+    ContextBreakdown, DurableEvent, EphemeralDelta, InteractionMode, PendingApproval,
+    PendingRequestKind, PendingUserInput, Project, ProjectAddParams, ProjectTrackedFolder,
+    ProjectUpdateParams, ProviderKind, RuntimeMode, Thread, ThreadCreateParams, ThreadEventRecord,
     ThreadHistoryPageResult, ThreadSearchMatch, ThreadSearchMessagesParams,
     ThreadSearchMessagesResult, ThreadStatus, ThreadSubagentMeta, ThreadSubscribeResult,
     ThreadToolOutputResult, Turn, TurnStatus, UserInputAction, UserInputStatus, WorkspaceMode,
@@ -4915,6 +4915,41 @@ impl CoreStore {
         match result {
             Ok(_) => Ok(()),
             Err(err) => Err(db_err("set_setting_value", err)),
+        }
+    }
+
+    /// The context breakdown of the thread's newest `context_usage` event that has one, so a
+    /// resumed session can keep splitting its usage the same way.
+    pub async fn latest_context_breakdown(
+        &self,
+        thread_id: &str,
+    ) -> Result<Option<ContextBreakdown>, CoreError> {
+        let row_opt = match sqlx::query(
+            "SELECT payload_json FROM thread_events \
+             WHERE thread_id = ? AND kind = 'context_usage' \
+             AND json_extract(payload_json, '$.breakdown') IS NOT NULL \
+             ORDER BY seq DESC LIMIT 1",
+        )
+        .bind(thread_id)
+        .fetch_optional(self.db.reader())
+        .await
+        {
+            Ok(row) => row,
+            Err(err) => return Err(db_err("latest_context_breakdown", err)),
+        };
+        let Some(row) = row_opt else {
+            return Ok(None);
+        };
+        let raw = match row_str(&row, "payload_json") {
+            Ok(val) => val,
+            Err(err) => return Err(err),
+        };
+        match serde_json::from_str::<DurableEvent>(&raw) {
+            Ok(DurableEvent::ContextUsage { breakdown, .. }) => Ok(breakdown),
+            Ok(_) => Ok(None),
+            Err(err) => Err(CoreError::Serialization(format!(
+                "decode context_usage event: {err}"
+            ))),
         }
     }
 

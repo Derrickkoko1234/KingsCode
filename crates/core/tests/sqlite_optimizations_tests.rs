@@ -820,6 +820,7 @@ async fn append_durable_events_batches_atomically_and_updates_read_tool_output()
                 size: 8000,
                 cost_usd: Some(0.05),
                 auto_compact_threshold: None,
+                breakdown: None,
             },
         ),
     ];

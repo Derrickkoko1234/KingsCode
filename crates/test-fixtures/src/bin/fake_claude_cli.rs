@@ -353,6 +353,8 @@ struct SessionState {
     emitted_init: bool,
     signed_out: bool,
     transient_result_failed: bool,
+    /// `supportedDialogKinds` from `initialize`: the CLI asks only with declared dialogs.
+    dialog_kinds: Vec<String>,
 }
 
 impl SessionState {
@@ -360,6 +362,17 @@ impl SessionState {
         match subtype {
             "initialize" => {
                 check_system_note_in_request(request, &mut self.has_system_note);
+                self.dialog_kinds = match request
+                    .get("supportedDialogKinds")
+                    .and_then(Value::as_array)
+                {
+                    Some(kinds) => kinds
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect(),
+                    None => Vec::new(),
+                };
                 let mut payload = json!({
                     "claude_code_version": "2.1.332",
                     "current_permission_mode": self.permission_mode,
@@ -418,6 +431,26 @@ impl SessionState {
                     self.model = model.to_string();
                 }
                 send_control_success(request_id, json!({}));
+            }
+            "get_context_usage" => {
+                // Shape captured from Claude Code 2.1.337; `skills` leaves out `kind`, as older
+                // CLIs do, and `messages` is the conversation, not instructions.
+                send_control_success(
+                    request_id,
+                    json!({
+                        "categories": [
+                            { "id": "system_prompt", "name": "System prompt", "tokens": 50, "kind": "used" },
+                            { "id": "system_tools", "name": "System tools", "tokens": 30, "kind": "used" },
+                            { "id": "system_tools_deferred", "name": "System tools (deferred)", "tokens": 9000, "isDeferred": true, "kind": "deferred" },
+                            { "id": "skills", "name": "Skills", "tokens": 20 },
+                            { "id": "messages", "name": "Messages", "tokens": 400, "kind": "used" },
+                            { "id": "autocompact_buffer", "name": "Autocompact buffer", "tokens": 33000, "kind": "buffer" },
+                            { "id": "free_space", "name": "Free space", "tokens": 157000, "kind": "free" }
+                        ],
+                        "totalTokens": 500,
+                        "maxTokens": 200000
+                    }),
+                );
             }
             _ => {
                 send_control_error(
@@ -752,6 +785,49 @@ fn handle_user_turn(msg: &Value, rx: &Receiver<Value>, state: &mut SessionState)
                 "result": "unknown_control_unexpected"
             }));
         }
+        return;
+    }
+
+    if prompt_text.contains("trigger_resume_return") {
+        // A long-idle session resuming: the CLI asks whether to compact first, but only
+        // when the client declared it can show the dialog.
+        if !state
+            .dialog_kinds
+            .iter()
+            .any(|kind| kind == "resume_return")
+        {
+            send_assistant_text(&state.session_id, "resume_return:undeclared");
+            send_result_success(&state.session_id);
+            return;
+        }
+        write_frame(&json!({
+            "type": "control_request",
+            "request_id": "dialog-1",
+            "request": {
+                "subtype": "request_user_dialog",
+                "dialog_kind": "resume_return",
+                "payload": { "sessionAgeMinutes": 134.6, "estimatedTokens": 312000 }
+            }
+        }));
+        let (resp_opt, interrupted) =
+            wait_for_control_response_or_interrupt(rx, "dialog-1", Duration::from_secs(10), state);
+        if interrupted {
+            send_result_interrupted(&state.session_id);
+            return;
+        }
+        let response = match resp_opt.and_then(|resp| resp.pointer("/response/response").cloned()) {
+            Some(response) => response,
+            None => Value::Null,
+        };
+        let field = |key: &str| match response.get(key).and_then(Value::as_str) {
+            Some(value) => value.to_string(),
+            None => "none".to_string(),
+        };
+        send_assistant_text(
+            &state.session_id,
+            &format!("resume_return:{}:{}", field("behavior"), field("result")),
+        );
+        send_result_success(&state.session_id);
         return;
     }
 
@@ -1329,6 +1405,7 @@ fn main() {
         emitted_init: false,
         signed_out,
         transient_result_failed: false,
+        dialog_kinds: Vec::new(),
     };
 
     if let Some(ms) = opts.startup_delay_ms {

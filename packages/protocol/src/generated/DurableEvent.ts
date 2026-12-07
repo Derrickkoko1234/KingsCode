@@ -5,6 +5,7 @@ import type { ApprovalRuleCandidate } from "./ApprovalRuleCandidate";
 import type { ApprovalStatus } from "./ApprovalStatus";
 import type { AttachmentRef } from "./AttachmentRef";
 import type { CheckpointFileSummary } from "./CheckpointFileSummary";
+import type { ContextBreakdown } from "./ContextBreakdown";
 import type { JsonValue } from "./serde_json/JsonValue";
 import type { PlanEntry } from "./PlanEntry";
 import type { Project } from "./Project";
@@ -48,7 +49,11 @@ rule_candidate: ApprovalRuleCandidate | null, } | { "kind": "permission_resolved
 /**
  * Context size at which the agent compacts on its own, when it is below `size`.
  */
-auto_compact_threshold?: number, } | { "kind": "turn_completed", thread_id: string, turn_id: string, stop_reason: string, finished_at_ms: number, } | { "kind": "turn_interrupted", thread_id: string, turn_id: string, reason: string, finished_at_ms: number, } | { "kind": "turn_failed", thread_id: string, turn_id: string, message: string, auth_required: boolean, 
+auto_compact_threshold?: number, 
+/**
+ * How `used` splits into instructions and conversation, when known.
+ */
+breakdown?: ContextBreakdown | null, } | { "kind": "turn_completed", thread_id: string, turn_id: string, stop_reason: string, finished_at_ms: number, } | { "kind": "turn_interrupted", thread_id: string, turn_id: string, reason: string, finished_at_ms: number, } | { "kind": "turn_failed", thread_id: string, turn_id: string, message: string, auth_required: boolean, 
 /**
  * Why the turn failed when the agent said so; `None` for an ordinary error. Missing in
  * events stored before failure classes existed.

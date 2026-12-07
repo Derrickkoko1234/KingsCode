@@ -1,18 +1,21 @@
 import type { ContextWindowSnapshot } from "@t3tools/client-runtime/state/context-window";
 import { useGT } from "gt-react";
+import { useState } from "react";
 
 import { formatContextWindowTokens } from "../../lib/contextWindow";
 import { cn } from "../../lib/utils";
-import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
+import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import type { ComposerControlSize } from "./ComposerControl";
-import { ContextWindowTooltipContent, describeContextWindowUsage } from "./ThreadDetailsUsage";
+import { ContextWindowCard } from "./ContextWindowCard";
+import { describeContextWindowUsage } from "./ThreadDetailsUsage";
 
 const RADIUS = 6;
 const CIRCUMFERENCE = 2 * Math.PI * RADIUS;
 
 /**
  * A ring beside the model picker that fills as the thread's context window is used. It turns
- * warning at 80% and error at 90%, matching the details panel; hovering shows the token counts.
+ * warning at 80% and error at 90%, matching the details panel. Hovering shows the context window
+ * card; clicking pins it open until the ring is clicked again (or Escape closes it).
  */
 export function ComposerContextIndicator({
   usage,
@@ -22,6 +25,8 @@ export function ComposerContextIndicator({
   readonly size: ComposerControlSize;
 }) {
   const gt = useGT();
+  const [pinned, setPinned] = useState(false);
+  const [hovered, setHovered] = useState(false);
   const { used, tone } = describeContextWindowUsage(usage);
   // Without a known window the ring cannot fill, so it stays an empty track.
   const fill = used ?? 0;
@@ -32,19 +37,40 @@ export function ComposerContextIndicator({
           usedTokens: formatContextWindowTokens(usage.usedTokens),
         });
   return (
-    <Tooltip>
-      <TooltipTrigger
+    <Popover
+      open={pinned || hovered}
+      onOpenChange={(open, details) => {
+        switch (details.reason) {
+          case "trigger-press":
+            // A click pins the card and the next one unpins it, whatever the hover did.
+            setPinned(!pinned);
+            setHovered(false);
+            return;
+          case "trigger-hover":
+            setHovered(open);
+            return;
+          case "escape-key":
+            setPinned(false);
+            setHovered(false);
+            return;
+          default:
+            // Clicking elsewhere or moving focus away leaves a pinned card open.
+            if (!open && !pinned) setHovered(false);
+        }
+      }}
+    >
+      <PopoverTrigger
+        openOnHover
+        delay={150}
+        closeDelay={100}
         render={
-          <span
-            tabIndex={0}
-            role="meter"
+          <button
+            type="button"
             aria-label={label}
-            aria-valuemin={0}
-            aria-valuemax={100}
-            {...(used !== null ? { "aria-valuenow": used } : {})}
+            aria-pressed={pinned}
             data-composer-context-indicator
             className={cn(
-              "inline-flex shrink-0 cursor-default items-center justify-center rounded-(--control-radius) outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+              "inline-flex shrink-0 cursor-pointer items-center justify-center rounded-(--control-radius) outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring aria-pressed:bg-accent",
               size === "xs" ? "size-7 sm:size-6" : "size-7",
             )}
           />
@@ -85,12 +111,10 @@ export function ComposerContextIndicator({
             />
           ) : null}
         </svg>
-      </TooltipTrigger>
-      <TooltipPopup side="top">
-        <div className="flex flex-col gap-0.5">
-          <ContextWindowTooltipContent usage={usage} />
-        </div>
-      </TooltipPopup>
-    </Tooltip>
+      </PopoverTrigger>
+      <PopoverPopup side="top" padding="compact" initialFocus={false} finalFocus={false}>
+        <ContextWindowCard usage={usage} />
+      </PopoverPopup>
+    </Popover>
   );
 }

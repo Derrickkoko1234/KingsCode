@@ -953,11 +953,14 @@ describe("KingsCode adapter preview forwarding", () => {
       { ...remote, target },
       (client) =>
         Effect.gen(function* () {
-          const preview = yield* client[WS_METHODS.previewOpen]({ threadId, url: remoteUrl });
+          const preview = yield* client[WS_METHODS.previewOpen]({
+            threadId,
+            url: "http://[::1]:3000/app?mode=dev#top",
+          });
           expect(preview.navStatus).toMatchObject({
             url: "http://127.0.0.1:41001/app?mode=dev#top",
           });
-          expect(openSshPreviewForward).toHaveBeenCalledExactlyOnceWith(sshTarget, 3000);
+          expect(openSshPreviewForward).toHaveBeenCalledExactlyOnceWith(sshTarget, 3000, "[::1]");
           expect(closeSshPreviewForward).not.toHaveBeenCalled();
           yield* client[WS_METHODS.previewClose]({ threadId, tabId: preview.tabId });
           expect(closeSshPreviewForward).toHaveBeenCalledExactlyOnceWith(sshTarget, 41001);
@@ -984,7 +987,10 @@ describe("KingsCode adapter preview forwarding", () => {
         Effect.gen(function* () {
           const [first, second] = yield* Effect.all(
             [
-              client[WS_METHODS.previewOpen]({ threadId, url: remoteUrl }),
+              client[WS_METHODS.previewOpen]({
+                threadId,
+                url: "http://127.0.0.1:3000/app?mode=dev#top",
+              }),
               client[WS_METHODS.previewOpen]({
                 threadId: otherThreadId,
                 url: "http://127.0.0.1:3000/second",
@@ -1001,13 +1007,15 @@ describe("KingsCode adapter preview forwarding", () => {
           });
           yield* client[WS_METHODS.previewClose]({ threadId });
           expect(closePreviewTunnelProxy).not.toHaveBeenCalled();
-          expect(rpc.mock.calls).toEqual([["preview.open_tunnel", { port: 3000 }]]);
+          expect(rpc.mock.calls).toEqual([
+            ["preview.open_tunnel", { port: 3000, host: "127.0.0.1" }],
+          ]);
         }),
       rpc,
     );
     expect(closePreviewTunnelProxy).toHaveBeenCalledExactlyOnceWith(41002);
     expect(rpc.mock.calls).toEqual([
-      ["preview.open_tunnel", { port: 3000 }],
+      ["preview.open_tunnel", { port: 3000, host: "127.0.0.1" }],
       ["preview.close_tunnel", { token: tunnel.token }],
     ]);
   });
@@ -1043,7 +1051,7 @@ describe("KingsCode adapter preview forwarding", () => {
           });
           yield* client[WS_METHODS.previewClose]({ threadId });
           expect(rpc.mock.calls).toEqual([
-            ["preview.open_tunnel", { port: 80 }],
+            ["preview.open_tunnel", { port: 80, host: "[::1]" }],
             ["preview.close_tunnel", { token: tunnel.token }],
           ]);
         }),

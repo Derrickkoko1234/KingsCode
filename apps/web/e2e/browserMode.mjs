@@ -12,6 +12,7 @@ import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 
+import { verifyRemotePreview } from "./remotePreview.mjs";
 import {
   REPO_ROOT,
   WEB_DIST_DIR,
@@ -595,6 +596,12 @@ async function main() {
     if (typeof ptyId !== "string" || ptyId.length === 0) {
       throw new Error(`pty.open did not return a ptyId: ${JSON.stringify(ptySnap)}`);
     }
+    const rpc = (method, params) => daemonWsRpcFromBrowserSession(page, ready.httpUrl, method, params);
+    const writePty = (command) =>
+      rpc("pty.write", {
+        ptyId,
+        dataBase64: Buffer.from(`${command}\n`).toString("base64"),
+      });
 
     const readPtyScrollback = async () => {
       const obs = await daemonWsRpcFromBrowserSession(page, ready.httpUrl, "pty.observe", {
@@ -615,13 +622,9 @@ async function main() {
       await new Promise((resolve) => setTimeout(resolve, 250));
     }
 
-    const writePayload = Buffer.from(`echo ${PTY_MARKER}\n`, "utf8").toString("base64");
     let sawPtyMarker = false;
     for (let writeAttempt = 0; writeAttempt < 3 && !sawPtyMarker; writeAttempt += 1) {
-      await daemonWsRpcFromBrowserSession(page, ready.httpUrl, "pty.write", {
-        ptyId,
-        dataBase64: writePayload,
-      });
+      await writePty(`echo ${PTY_MARKER}`);
       for (let poll = 0; poll < 30; poll += 1) {
         if ((await readPtyScrollback()).includes(PTY_MARKER)) {
           sawPtyMarker = true;
@@ -630,14 +633,24 @@ async function main() {
         await new Promise((resolve) => setTimeout(resolve, 250));
       }
     }
-    await daemonWsRpcFromBrowserSession(page, ready.httpUrl, "pty.close", {
-      threadId,
-      terminalId,
-    }).catch(() => undefined);
     if (!sawPtyMarker) {
       throw new Error(`Expected ${PTY_MARKER} in live PTY scrollback over browser session`);
     }
     console.log("[e2e:browser-mode] Verified live PTY output over browser-session WS ticket");
+
+    try {
+      await verifyRemotePreview({
+        page,
+        ready,
+        projectDir,
+        threadId,
+        writePty,
+        readPtyScrollback,
+        rpc,
+      });
+    } finally {
+      await rpc("pty.close", { threadId, terminalId }).catch(() => undefined);
+    }
 
     // 7. Revoke the E2E browser session via CLI and verify live sign-out in the open tab.
     let e2eClient = null;

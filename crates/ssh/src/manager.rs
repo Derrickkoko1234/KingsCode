@@ -1,7 +1,7 @@
 //! Per-target OpenSSH control masters and validated loopback forwards.
 
 use std::collections::HashMap;
-use std::net::TcpListener;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, FileExt, FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
@@ -27,15 +27,12 @@ use crate::{
 #[derive(Clone, Copy)]
 struct Forward {
     local_port: u16,
-    remote_port: u16,
+    remote_addr: SocketAddr,
 }
 
 impl Forward {
     fn specification(self) -> String {
-        format!(
-            "127.0.0.1:{}:127.0.0.1:{}",
-            self.local_port, self.remote_port
-        )
+        format!("127.0.0.1:{}:{}", self.local_port, self.remote_addr)
     }
 }
 
@@ -49,7 +46,7 @@ struct Connection {
     target: SshTarget,
     socket: PathBuf,
     daemon_forward: Option<(Forward, RemoteServerKind)>,
-    preview_forwards: HashMap<u16, PreviewForward>,
+    preview_forwards: HashMap<SocketAddr, PreviewForward>,
 }
 
 type Connections = HashMap<String, Arc<Mutex<Connection>>>;
@@ -157,8 +154,9 @@ impl SshManager {
                 Ok(server) => server,
                 Err(error) => return Err(error),
             };
+        let remote_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, remote_port));
         let forward = match self
-            .open_forward(&mut connection, remote_port, Some(kind))
+            .open_forward(&mut connection, remote_addr, Some(kind))
             .await
         {
             Ok(forward) => forward,
@@ -179,9 +177,27 @@ impl SshManager {
         target: &SshTarget,
         remote_port: u16,
     ) -> Result<u16, SshError> {
+        self.open_preview_forward_at(target, remote_port, None)
+            .await
+    }
+
+    /// Opens a preview forward for the selected remote loopback host and port.
+    pub async fn open_preview_forward_at(
+        &self,
+        target: &SshTarget,
+        remote_port: u16,
+        remote_host: Option<&str>,
+    ) -> Result<u16, SshError> {
         if remote_port == 0 {
             return Err(SshError::InvalidPreviewPort);
         }
+        let remote_addr = match remote_host {
+            None | Some("localhost" | "127.0.0.1") => {
+                SocketAddr::from((Ipv4Addr::LOCALHOST, remote_port))
+            }
+            Some("[::1]" | "::1") => SocketAddr::from((Ipv6Addr::LOCALHOST, remote_port)),
+            Some(_) => return Err(SshError::InvalidPreviewHost),
+        };
         let _lifecycle = self.lifecycle.read().await;
         let connection = self
             .connections
@@ -196,7 +212,7 @@ impl SshManager {
         if self.control(&connection, "check", None).await.is_err() {
             return Err(SshError::PreviewMasterUnavailable);
         }
-        if let Some(preview) = connection.preview_forwards.get(&remote_port).copied() {
+        if let Some(preview) = connection.preview_forwards.get(&remote_addr).copied() {
             if preview.confirmed {
                 return Ok(preview.forward.local_port);
             }
@@ -204,9 +220,9 @@ impl SshManager {
             let _ = self
                 .control(&connection, "cancel", Some(preview.forward))
                 .await;
-            connection.preview_forwards.remove(&remote_port);
+            connection.preview_forwards.remove(&remote_addr);
         }
-        self.open_forward(&mut connection, remote_port, None)
+        self.open_forward(&mut connection, remote_addr, None)
             .await
             .map(|forward| forward.local_port)
     }
@@ -245,7 +261,7 @@ impl SshManager {
         {
             return Err(error);
         }
-        connection.preview_forwards.remove(&forward.remote_port);
+        connection.preview_forwards.remove(&forward.remote_addr);
         Ok(())
     }
 
@@ -447,7 +463,7 @@ impl SshManager {
     async fn open_forward(
         &self,
         connection: &mut Connection,
-        remote_port: u16,
+        remote_addr: SocketAddr,
         daemon_kind: Option<RemoteServerKind>,
     ) -> Result<Forward, SshError> {
         const ACTION: &str = "select a local loopback port";
@@ -465,7 +481,7 @@ impl SshManager {
             };
             let forward = Forward {
                 local_port,
-                remote_port,
+                remote_addr,
             };
             drop(listener);
             // Track the attempt before sending it so teardown can cancel it even
@@ -474,7 +490,7 @@ impl SshManager {
                 connection.daemon_forward = Some((forward, kind));
             } else {
                 connection.preview_forwards.insert(
-                    remote_port,
+                    remote_addr,
                     PreviewForward {
                         forward,
                         confirmed: false,
@@ -483,7 +499,7 @@ impl SshManager {
             }
             match self.control(connection, "forward", Some(forward)).await {
                 Ok(()) => {
-                    if let Some(preview) = connection.preview_forwards.get_mut(&remote_port)
+                    if let Some(preview) = connection.preview_forwards.get_mut(&remote_addr)
                         && daemon_kind.is_none()
                     {
                         preview.confirmed = true;
@@ -496,7 +512,7 @@ impl SshManager {
                     if daemon_kind.is_some() {
                         connection.daemon_forward = None;
                     } else {
-                        connection.preview_forwards.remove(&remote_port);
+                        connection.preview_forwards.remove(&remote_addr);
                     }
                 }
             }
@@ -551,7 +567,7 @@ impl SshManager {
                 self,
                 &connection.target,
                 &connection.socket,
-                forward.remote_port,
+                forward.remote_addr.port(),
             )
             .await
             {
@@ -566,7 +582,7 @@ impl SshManager {
             http_base_url: format!("http://127.0.0.1:{}", forward.local_port),
             ws_base_url: format!("ws://127.0.0.1:{}/ws", forward.local_port),
             pairing_token,
-            remote_port: forward.remote_port,
+            remote_port: forward.remote_addr.port(),
             remote_server_kind: kind,
         }))
     }
@@ -586,7 +602,7 @@ impl SshManager {
                 .await
                 .is_ok()
             {
-                connection.preview_forwards.remove(&forward.remote_port);
+                connection.preview_forwards.remove(&forward.remote_addr);
             }
         }
         if let Some((forward, _)) = connection.daemon_forward {

@@ -149,6 +149,9 @@ pub enum SshError {
     /// The requested preview port is zero.
     #[error("The SSH preview port must be between 1 and 65535.")]
     InvalidPreviewPort,
+    /// The preview host does not identify either remote loopback address.
+    #[error("The SSH preview host must be 127.0.0.1 or ::1.")]
+    InvalidPreviewHost,
     /// The target has no live control master.
     #[error("Connect to the SSH environment before opening a preview forward.")]
     PreviewMasterUnavailable,
@@ -215,6 +218,16 @@ impl SshManager {
         &self,
         _target: &SshTarget,
         _remote_port: u16,
+    ) -> Result<u16, SshError> {
+        Err(SshError::Unsupported(UNSUPPORTED))
+    }
+
+    /// Reports that SSH preview forwards are unsupported on this platform.
+    pub async fn open_preview_forward_at(
+        &self,
+        _target: &SshTarget,
+        _remote_port: u16,
+        _remote_host: Option<&str>,
     ) -> Result<u16, SshError> {
         Err(SshError::Unsupported(UNSUPPORTED))
     }

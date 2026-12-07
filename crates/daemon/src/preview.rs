@@ -1,7 +1,7 @@
 //! Short-lived capabilities for discovered loopback dev servers and their preview transports.
 
 use std::collections::HashMap;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -169,31 +169,42 @@ fn is_reserved_port(state: &DaemonState, port: u16) -> bool {
         || state.exposure.uses_lan_port(port)
 }
 
-async fn discover_target(state: &DaemonState, port: u16) -> Option<SocketAddr> {
+async fn discover_target(
+    state: &DaemonState,
+    port: u16,
+    host: Option<IpAddr>,
+) -> Option<SocketAddr> {
     if let Some(addr) = select_target(
         &state.auth.previews.discovered_servers_for_tests.lock(),
         port,
+        host,
     ) {
         return Some(addr);
     }
     // Discovery sleeps when no one is subscribed, so a previous snapshot can be arbitrarily old.
     let snapshot = state.local_servers.poll_once(state).await;
-    select_target(&snapshot.servers, port)
+    select_target(&snapshot.servers, port, host)
 }
 
-fn select_target(servers: &[DiscoveredLocalServerInfo], port: u16) -> Option<SocketAddr> {
-    // Prefer an attributed IPv4 listener. An IPv6-only discovery authorizes IPv6 alone.
-    let mut has_ipv6 = false;
-    for server in servers.iter().filter(|server| server.port == port) {
-        match server.host.as_str() {
-            "[::1]" => has_ipv6 = true,
-            "127.0.0.1" => {
-                return Some(SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
-            }
-            _ => {}
-        }
+fn select_target(
+    servers: &[DiscoveredLocalServerInfo],
+    port: u16,
+    host: Option<IpAddr>,
+) -> Option<SocketAddr> {
+    let discovered = |host| {
+        servers
+            .iter()
+            .any(|server| server.port == port && server.host == host)
+    };
+    let ipv4 = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let ipv6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
+    match host {
+        None if discovered("127.0.0.1") => Some(SocketAddr::new(ipv4, port)),
+        None if discovered("[::1]") => Some(SocketAddr::new(ipv6, port)),
+        Some(addr) if addr == ipv4 && discovered("127.0.0.1") => Some(SocketAddr::new(addr, port)),
+        Some(addr) if addr == ipv6 && discovered("[::1]") => Some(SocketAddr::new(addr, port)),
+        _ => None,
     }
-    has_ipv6.then(|| SocketAddr::from((Ipv6Addr::LOCALHOST, port)))
 }
 
 fn target_not_allowed() -> RpcError {
@@ -208,11 +219,18 @@ pub(crate) async fn open(
     state: &DaemonState,
     auth: &AuthContext,
     port: u16,
+    host: Option<&str>,
 ) -> Result<PreviewOpenTunnelResult, RpcError> {
     if is_reserved_port(state, port) {
         return Err(target_not_allowed());
     }
-    let Some(addr) = discover_target(state, port).await else {
+    let host = match host {
+        None | Some("localhost") => None,
+        Some("127.0.0.1") => Some(Ipv4Addr::LOCALHOST.into()),
+        Some("[::1]" | "::1") => Some(Ipv6Addr::LOCALHOST.into()),
+        Some(_) => return Err(target_not_allowed()),
+    };
+    let Some(addr) = discover_target(state, port, host).await else {
         return Err(target_not_allowed());
     };
     if is_reserved_port(state, port) {

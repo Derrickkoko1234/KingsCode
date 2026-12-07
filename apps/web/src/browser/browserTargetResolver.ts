@@ -10,7 +10,7 @@ import type { ConnectionTarget } from "@t3tools/client-runtime/connection";
 
 import { isDesktopLocalConnectionTarget } from "~/connection/desktopLocal";
 import { isKingsCodeBrowserMode } from "~/client/daemonBootstrap";
-import { previewLoopbackPort } from "~/client/kingsCodePreview";
+import { previewLoopbackTarget } from "~/client/kingsCodePreview";
 import { isElectron } from "~/env";
 import { readPreparedConnection } from "~/state/session";
 
@@ -80,7 +80,7 @@ const resolveLoopbackUrl = (
     if (
       !isLoopbackHost(parsed.hostname) ||
       (inPreview &&
-        (isElectron || (isKingsCodeBrowserMode() && previewLoopbackPort(parsed) !== undefined)))
+        (isElectron || (isKingsCodeBrowserMode() && previewLoopbackTarget(parsed) !== undefined)))
     ) {
       return normalizedUrl;
     }

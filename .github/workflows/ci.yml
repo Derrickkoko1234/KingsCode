@@ -111,6 +111,24 @@ jobs:
       - name: Cargo test workspace
         run: cargo test --workspace --no-fail-fast
 
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+
+      - name: Install JS dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Install Playwright Chromium
+        run: pnpm --filter @kingscode/web exec playwright install --with-deps chromium
+
+      - name: Verify live remote Vite preview over a Linux PTY
+        run: node apps/web/e2e/browserMode.mjs
+
   rust-windows:
     name: Rust (Windows)
     runs-on: windows-latest

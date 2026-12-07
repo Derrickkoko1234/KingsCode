@@ -12,7 +12,7 @@ mod openssh {
     use std::fmt::Debug;
     use std::fs::{self, File};
     use std::future::{Future, ready};
-    use std::net::SocketAddr;
+    use std::net::{Ipv6Addr, SocketAddr};
     use std::os::unix::fs::{FileTypeExt, PermissionsExt};
     use std::path::{Path, PathBuf};
     use std::pin::Pin;
@@ -534,6 +534,10 @@ mod openssh {
                 let _ = tokio::io::copy(&mut reader, &mut writer).await;
             }
         });
+        let ipv6_preview = require_ok(
+            TcpListener::bind((Ipv6Addr::LOCALHOST, preview_port)).await,
+            "bind IPv6 preview listener on the same port",
+        );
         let manager = SshManager::new(
             SshManagerConfig {
                 ssh_program: fixture.ssh_program.clone(),
@@ -627,6 +631,38 @@ mod openssh {
             ),
             local_preview
         );
+        assert!(matches!(
+            manager
+                .open_preview_forward_at(&fixture.target, preview_port, Some("example.test"))
+                .await,
+            Err(SshError::InvalidPreviewHost)
+        ));
+        let ipv6_local_port = require_ok(
+            manager
+                .open_preview_forward_at(&fixture.target, preview_port, Some("[::1]"))
+                .await,
+            "open SSH IPv6 preview forward",
+        );
+        assert_ne!(ipv6_local_port, local_preview);
+        let ipv6_client = require_ok(
+            TcpStream::connect((HOST, ipv6_local_port)).await,
+            "connect through the IPv6 preview forward",
+        );
+        let (ipv6_server, _) = require_ok(
+            require_ok(
+                timeout(Duration::from_secs(5), ipv6_preview.accept()).await,
+                "wait for the IPv6 preview listener",
+            ),
+            "accept an IPv6 preview connection",
+        );
+        drop((ipv6_server, ipv6_client));
+        require_ok(
+            manager
+                .close_preview_forward(&fixture.target, ipv6_local_port)
+                .await,
+            "close only the IPv6 preview forward",
+        );
+        assert_preview_echo(local_preview).await;
         for _ in 0..2 {
             require_ok(
                 manager

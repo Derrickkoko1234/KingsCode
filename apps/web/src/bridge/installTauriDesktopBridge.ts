@@ -131,8 +131,12 @@ export function createTauriPreviewForwardBridge(): Pick<
   | "closePreviewTunnelProxy"
 > {
   return {
-    openSshPreviewForward: (target, remotePort) =>
-      invoke("open_ssh_preview_forward", { target, remotePort }),
+    openSshPreviewForward: (target, remotePort, remoteHost) =>
+      invoke("open_ssh_preview_forward", {
+        target,
+        remotePort,
+        ...(remoteHost === undefined ? {} : { remoteHost }),
+      }),
     closeSshPreviewForward: (target, localPort) =>
       invoke("close_ssh_preview_forward", { target, localPort }),
     openPreviewTunnelProxy: (input) => invoke("open_preview_tunnel_proxy", { ...input }),

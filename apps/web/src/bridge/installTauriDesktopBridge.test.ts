@@ -42,11 +42,15 @@ describe("createTauriPreviewForwardBridge", () => {
       tunnelPath: "/api/preview-tunnel/test-tunnel",
     };
     await expect(bridge.openSshPreviewForward(target, 3000)).resolves.toEqual({ localPort: 41001 });
+    await expect(bridge.openSshPreviewForward(target, 3000, "[::1]")).resolves.toEqual({
+      localPort: 41001,
+    });
     await bridge.closeSshPreviewForward(target, 41001);
     await expect(bridge.openPreviewTunnelProxy(proxy)).resolves.toEqual({ localPort: 41001 });
     await bridge.closePreviewTunnelProxy(41001);
     expect(invokeMock.mock.calls).toEqual([
       ["open_ssh_preview_forward", { target, remotePort: 3000 }],
+      ["open_ssh_preview_forward", { target, remotePort: 3000, remoteHost: "[::1]" }],
       ["close_ssh_preview_forward", { target, localPort: 41001 }],
       ["open_preview_tunnel_proxy", proxy],
       ["close_preview_tunnel_proxy", { localPort: 41001 }],

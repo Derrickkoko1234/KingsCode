@@ -39,8 +39,13 @@ interface PreviewForward {
 }
 
 interface ActivePreviewForward extends PreviewForward {
-  readonly port: number;
+  readonly key: string;
   tabs: number;
+}
+
+export interface PreviewLoopbackTarget {
+  readonly port: number;
+  readonly host?: "127.0.0.1" | "[::1]";
 }
 
 // The web client carries this metadata through snapshot updates without serializing it.
@@ -75,7 +80,8 @@ export interface KingsCodePreviewRegistryOptions {
   readonly now?: () => string;
   readonly createTabId?: () => string;
   readonly serverEpoch?: string;
-  readonly openForward?: (port: number) => Effect.Effect<PreviewForward, Error>;
+  readonly openForward?: (target: PreviewLoopbackTarget) => Effect.Effect<PreviewForward, Error>;
+  readonly defaultForwardHost?: PreviewLoopbackTarget["host"];
 }
 
 export interface KingsCodePreviewRegistry {
@@ -102,14 +108,13 @@ export interface KingsCodePreviewRegistry {
   readonly dispose: Effect.Effect<void>;
 }
 
-/** Finds HTTP ports that refer to the environment's own loopback interface. */
-export function previewLoopbackPort(url: URL): number | undefined {
-  if (
-    url.protocol === "http:" &&
-    (url.hostname === "localhost" || url.hostname === "127.0.0.1" || url.hostname === "[::1]")
-  ) {
-    return Number(url.port || 80);
-  }
+/** Finds HTTP addresses that refer to the environment's own loopback interface. */
+export function previewLoopbackTarget(url: URL): PreviewLoopbackTarget | undefined {
+  if (url.protocol !== "http:") return undefined;
+  const host = url.hostname;
+  const port = Number(url.port || 80);
+  if (host === "localhost") return { port };
+  if (host === "127.0.0.1" || host === "[::1]") return { port, host };
   return undefined;
 }
 
@@ -151,11 +156,11 @@ export function createKingsCodePreviewRegistry(
   const now = options.now ?? (() => new Date().toISOString());
   const createTabId = options.createTabId ?? (() => `tab-${randomUUID()}`);
   const serverEpoch = options.serverEpoch ?? `kingscode-${randomUUID()}`;
-  const { openForward } = options;
+  const { defaultForwardHost, openForward } = options;
 
   let revision = 0;
   const sessionsByThread = new Map<string, Map<string, PreviewSessionSnapshot>>();
-  const forwardsByPort = new Map<number, ActivePreviewForward>();
+  const forwardsByTarget = new Map<string, ActivePreviewForward>();
   const forwardsByTab = new Map<string, ActivePreviewForward>();
   const forwardLock = Semaphore.makeUnsafe(1);
   let disposed = false;
@@ -191,7 +196,7 @@ export function createKingsCodePreviewRegistry(
           forwardsByTab.delete(id);
           forward.tabs -= 1;
           if (forward.tabs === 0) {
-            forwardsByPort.delete(forward.port);
+            forwardsByTarget.delete(forward.key);
             cleanup.push(forward.close);
           }
         }
@@ -231,23 +236,24 @@ export function createKingsCodePreviewRegistry(
           }
           if (openForward) {
             const url = new URL(normalizedUrl);
-            const port = previewLoopbackPort(url);
-            if (port !== undefined) {
-              forward = forwardsByPort.get(port);
+            const target = previewLoopbackTarget(url);
+            if (target) {
+              const key = `${target.host ?? defaultForwardHost ?? "localhost"}:${target.port}`;
+              forward = forwardsByTarget.get(key);
               if (!forward) {
                 const inputLength = input.url.length;
-                const opened = yield* openForward(port).pipe(
+                const opened = yield* openForward(target).pipe(
                   Effect.mapError(
                     () =>
                       new PreviewForwardError({
                         inputLength,
                         reason: "unexpected",
-                        cause: `Could not forward remote preview port ${port}. Check that the environment is connected and the dev server appears in Servers.`,
+                        cause: `Could not forward remote preview port ${target.port}. Check that the environment is connected and the dev server appears in Servers.`,
                       }),
                   ),
                 );
-                forward = { ...opened, port, tabs: 0 };
-                forwardsByPort.set(port, forward);
+                forward = { ...opened, key, tabs: 0 };
+                forwardsByTarget.set(key, forward);
               }
               originalBaseUrl = `${url.origin}/`;
               normalizedUrl = `${forward.baseUrl}${url.pathname.slice(1)}${url.search}${url.hash}`;

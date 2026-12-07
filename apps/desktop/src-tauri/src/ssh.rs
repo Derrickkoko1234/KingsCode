@@ -271,10 +271,11 @@ pub(crate) async fn open_ssh_preview_forward(
     state: tauri::State<'_, SshState>,
     target: SshTarget,
     remote_port: u16,
+    remote_host: Option<String>,
 ) -> Result<LocalPreviewPort, String> {
     state
         .manager
-        .open_preview_forward(&target, remote_port)
+        .open_preview_forward_at(&target, remote_port, remote_host.as_deref())
         .await
         .map(|local_port| LocalPreviewPort { local_port })
         .map_err(|error| error.to_string())

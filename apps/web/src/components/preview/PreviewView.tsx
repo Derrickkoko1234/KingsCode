@@ -77,7 +77,7 @@ import { isKingsCodeBrowserMode, isKingsCodeDaemonActive } from "~/client/daemon
 import {
   existingForwardedPreviewUrl,
   originalPreviewUrl,
-  previewLoopbackPort,
+  previewLoopbackTarget,
 } from "~/client/kingsCodePreview";
 import { isDesktopLocalConnectionTarget } from "~/connection/desktopLocal";
 import { focusTauriPreviewTab } from "~/bridge/tauriPreviewBridge";
@@ -319,7 +319,7 @@ export function PreviewView({
     const needsForward =
       remoteDesktop &&
       existingForward === undefined &&
-      previewLoopbackPort(new URL(resolvedUrl)) !== undefined;
+      previewLoopbackTarget(new URL(resolvedUrl)) !== undefined;
     if (runtimeTabId && previewBridge && !needsForward) {
       await previewBridge.navigate(runtimeTabId, existingForward ?? resolvedUrl);
       rememberPreviewUrl(threadRef, resolvedUrl);

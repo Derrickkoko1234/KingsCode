@@ -1178,6 +1178,7 @@ export interface DesktopBridge {
   openSshPreviewForward: (
     target: DesktopSshEnvironmentTarget,
     remotePort: number,
+    remoteHost?: "127.0.0.1" | "[::1]",
   ) => Promise<{ localPort: number }>;
   closeSshPreviewForward: (target: DesktopSshEnvironmentTarget, localPort: number) => Promise<void>;
   openPreviewTunnelProxy: (input: {

@@ -2945,11 +2945,14 @@ pub struct LocalServersListResult {
 }
 
 /// Parameters for opening a preview tunnel to a local server.
+/// Omit the loopback host to prefer IPv4 and fall back to IPv6.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct PreviewOpenTunnelParams {
     /// Local TCP port to forward through the tunnel.
     pub port: u16,
+    #[ts(optional)]
+    pub host: Option<String>,
 }
 
 /// Connection details returned when a preview tunnel is opened.

@@ -2556,7 +2556,7 @@ async fn dispatch_rpc_inner(
                 Ok(parsed) => parsed,
                 Err(error) => return Err(error),
             };
-            match crate::preview::open(state, auth, parsed.port).await {
+            match crate::preview::open(state, auth, parsed.port, parsed.host.as_deref()).await {
                 Ok(result) => serialize_result(result),
                 Err(error) => Err(error),
             }

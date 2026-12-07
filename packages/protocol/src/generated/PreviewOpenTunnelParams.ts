@@ -2,9 +2,10 @@
 
 /**
  * Parameters for opening a preview tunnel to a local server.
+ * Omit the loopback host to prefer IPv4 and fall back to IPv6.
  */
 export type PreviewOpenTunnelParams = { 
 /**
  * Local TCP port to forward through the tunnel.
  */
-port: number, };
+port: number, host?: string, };

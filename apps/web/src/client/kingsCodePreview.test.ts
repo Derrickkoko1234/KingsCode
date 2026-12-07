@@ -11,6 +11,41 @@ import {
 } from "./kingsCodePreview";
 
 describe("createKingsCodePreviewRegistry", () => {
+  it("keeps same-port forwards to different loopback hosts independent", async () => {
+    const closeIpv4 = vi.fn();
+    const closeIpv6 = vi.fn();
+    const openForward = vi.fn(({ host }: { host?: string }) =>
+      Effect.succeed(
+        host === "[::1]"
+          ? { baseUrl: "http://127.0.0.1:41006/", close: Effect.sync(closeIpv6) }
+          : { baseUrl: "http://127.0.0.1:41004/", close: Effect.sync(closeIpv4) },
+      ),
+    );
+    const registry = createKingsCodePreviewRegistry({
+      openForward,
+      defaultForwardHost: "127.0.0.1",
+    });
+    const threadId = ThreadId.make("remote-thread");
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const locallyNamed = yield* registry.open({ threadId, url: "http://localhost:3000/" });
+        const explicitIpv4 = yield* registry.open({ threadId, url: "http://127.0.0.1:3000/" });
+        const explicitIpv6 = yield* registry.open({ threadId, url: "http://[::1]:3000/" });
+        expect(locallyNamed.navStatus).toMatchObject({ url: "http://127.0.0.1:41004/" });
+        expect(explicitIpv4.navStatus).toMatchObject({ url: "http://127.0.0.1:41004/" });
+        expect(explicitIpv6.navStatus).toMatchObject({ url: "http://127.0.0.1:41006/" });
+        expect(openForward.mock.calls).toEqual([[{ port: 3000 }], [{ host: "[::1]", port: 3000 }]]);
+        yield* registry.close({ threadId, tabId: locallyNamed.tabId });
+        expect(closeIpv4).not.toHaveBeenCalled();
+        yield* registry.close({ threadId, tabId: explicitIpv6.tabId });
+        expect(closeIpv4).not.toHaveBeenCalled();
+        expect(closeIpv6).toHaveBeenCalledTimes(1);
+      }).pipe(Effect.ensuring(registry.dispose)),
+    );
+    expect(closeIpv4).toHaveBeenCalledTimes(1);
+    expect(closeIpv6).toHaveBeenCalledTimes(1);
+  });
+
   it("keeps the original address after the webview reports navigation within the forward", async () => {
     const registry = createKingsCodePreviewRegistry({
       openForward: () => Effect.succeed({ baseUrl: "http://127.0.0.1:41002/", close: Effect.void }),

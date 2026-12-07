@@ -239,8 +239,20 @@ async fn preview_rpc(
 }
 
 async fn open_preview(socket: &mut ClientSocket, port: u16) -> PreviewOpenTunnelResult {
+    open_preview_at(socket, port, None).await
+}
+
+async fn open_preview_at(
+    socket: &mut ClientSocket,
+    port: u16,
+    host: Option<&str>,
+) -> PreviewOpenTunnelResult {
+    let params = match host {
+        Some(host) => json!({ "port": port, "host": host }),
+        None => json!({ "port": port }),
+    };
     let result = ok_or_panic(
-        preview_rpc(socket, "preview.open_tunnel", json!({ "port": port })).await,
+        preview_rpc(socket, "preview.open_tunnel", params).await,
         "open preview tunnel",
     );
     let opened: PreviewOpenTunnelResult = ok_or_panic(
@@ -600,13 +612,20 @@ async fn tcp_tunnel_uses_the_discovered_address_family() {
 
     // Both sockets really listen throughout. When only IPv6 is tracked, the IPv4 socket
     // must get no connection. When both are tracked, the port-only RPC must prefer IPv4.
-    for (addresses, hosts, expected) in [
-        (vec![ipv6_addr], vec!["[::1]"], &ipv6),
-        (vec![ipv4_addr], vec!["127.0.0.1"], &ipv4),
+    for (addresses, hosts, requested, expected) in [
+        (vec![ipv6_addr], vec!["[::1]"], None, &ipv6),
+        (vec![ipv4_addr], vec!["127.0.0.1"], None, &ipv4),
         (
             vec![ipv6_addr, ipv4_addr],
             vec!["127.0.0.1", "[::1]"],
+            Some("localhost"),
             &ipv4,
+        ),
+        (
+            vec![ipv6_addr, ipv4_addr],
+            vec!["127.0.0.1", "[::1]"],
+            Some("[::1]"),
+            &ipv6,
         ),
     ] {
         let servers = attribute_test_listeners(addresses);
@@ -618,7 +637,7 @@ async fn tcp_tunnel_uses_the_discovered_address_family() {
             hosts
         );
         handle.state().set_preview_servers_for_tests(servers);
-        let preview = open_preview(&mut rpc, port).await;
+        let preview = open_preview_at(&mut rpc, port, requested).await;
         let mut tunnel = ok_or_panic(
             connect_websocket(&handle, &preview.tunnel_path, None, Some(owner)).await,
             "connect address-family preview tunnel",
@@ -633,6 +652,19 @@ async fn tcp_tunnel_uses_the_discovered_address_family() {
         close_preview(&mut rpc, &preview.token).await;
         assert_socket_closed(&mut tunnel).await;
         echo.abort();
+    }
+
+    discover_ipv4_ports(&handle, &[port]);
+    for host in ["[::1]", "0.0.0.0", "example.test"] {
+        assert_rpc_error(
+            preview_rpc(
+                &mut rpc,
+                "preview.open_tunnel",
+                json!({ "port": port, "host": host }),
+            )
+            .await,
+            "preview_target_not_allowed",
+        );
     }
 
     drop(rpc);

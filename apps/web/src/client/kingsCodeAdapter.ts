@@ -491,7 +491,7 @@ import {
   readNativeSubagentCall,
   type NativeSubagentCallInfo,
 } from "./kingsCodeSubagents";
-import { createKingsCodePreviewRegistry } from "./kingsCodePreview";
+import { createKingsCodePreviewRegistry, type PreviewLoopbackTarget } from "./kingsCodePreview";
 import { isTauriRuntime, listAvailableEditorsNative } from "../bridge/tauriNative";
 import { isDesktopLocalConnectionTarget } from "../connection/desktopLocal";
 import { appAtomRegistry } from "../rpc/atomRegistry";
@@ -7945,9 +7945,10 @@ export function createKingsCodeRpcSessionLayer(
             setActiveKingsCodePullRequests(null, connection.environmentId, pullRequests),
           ),
         );
-        const openPreviewForward = Effect.fn("kingsCodeAdapter.openPreviewForward")(function* (
-          port: number,
-        ) {
+        const openPreviewForward = Effect.fn("kingsCodeAdapter.openPreviewForward")(function* ({
+          port,
+          host,
+        }: PreviewLoopbackTarget) {
           const desktopBridge = isTauriRuntime() ? window.desktopBridge : undefined;
           const target = connection.target;
           if (desktopBridge && target._tag === "SshConnectionTarget") {
@@ -7971,7 +7972,7 @@ export function createKingsCodeRpcSessionLayer(
             }
             const sshTarget = profile.target;
             const { localPort } = yield* Effect.tryPromise(() =>
-              desktopBridge.openSshPreviewForward(sshTarget, port),
+              desktopBridge.openSshPreviewForward(sshTarget, port, host),
             );
             return {
               baseUrl: `http://127.0.0.1:${localPort}/`,
@@ -7988,7 +7989,7 @@ export function createKingsCodeRpcSessionLayer(
             );
           }
 
-          const request: PreviewOpenTunnelParams = { port };
+          const request: PreviewOpenTunnelParams = { port, ...(host === undefined ? {} : { host }) };
           const { token, proxyPath, tunnelPath } = yield* runDaemonRpc<PreviewOpenTunnelResult>(
             "preview.open_tunnel",
             request,
@@ -8019,7 +8020,15 @@ export function createKingsCodeRpcSessionLayer(
         });
         const localPreview = isLocalConnection || isDesktopLocalConnectionTarget(connection.target);
         const previewRegistry = createKingsCodePreviewRegistry(
-          localPreview ? {} : { openForward: openPreviewForward },
+          localPreview
+            ? {}
+            : {
+                openForward: openPreviewForward,
+                defaultForwardHost:
+                  isTauriRuntime() && connection.target._tag === "SshConnectionTarget"
+                    ? "127.0.0.1"
+                    : undefined,
+              },
         );
         // Revoke tunnel leases while the daemon client is still available.
         yield* Effect.addFinalizer(() => previewRegistry.dispose);

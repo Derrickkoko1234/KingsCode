@@ -485,19 +485,6 @@ pub async fn oauth_token_handler(
         return request_invalid_response("scope_not_granted");
     }
 
-    let consumed = match state
-        .store
-        .consume_auth_pairing_token_by_hash(&code_hash, now_ms)
-        .await
-    {
-        Ok(Some(record)) => record,
-        Ok(None) => {
-            attempt.fail(crate::now_ms());
-            return auth_invalid_response("invalid_credential");
-        }
-        Err(_) => return internal_error_response("bootstrap_validation_failed", None),
-    };
-
     let raw_access_token = match generate_random_hex_256() {
         Ok(token) => token,
         Err(_) => return internal_error_response("access_token_issuance_failed", None),
@@ -516,7 +503,7 @@ pub async fn oauth_token_handler(
     {
         Some(label) => label.to_string(),
         None => {
-            let pairing_label = consumed.label.trim();
+            let pairing_label = candidate.label.trim();
             if pairing_label.is_empty() {
                 "Remote client".to_string()
             } else {
@@ -527,22 +514,30 @@ pub async fn oauth_token_handler(
     let client_surface = map_client_surface(body.client_device_type.as_deref().map(str::trim));
     let expires_at_ms = now_ms.saturating_add(ACCESS_TOKEN_TTL_MS);
 
-    let client_record = match state
+    let (consumed, client_record) = match state
         .store
-        .insert_auth_client(NewAuthClient {
-            id: client_id,
-            label,
-            client_surface: client_surface.to_string(),
-            token_hash: sha256_hex(&raw_access_token),
-            scopes_json,
-            peer_environment_id: None,
-            mcp_access_json: None,
-            created_at_ms: now_ms,
-            expires_at_ms: Some(expires_at_ms),
-        })
+        .redeem_pairing_token(
+            &code_hash,
+            crate::now_ms(),
+            NewAuthClient {
+                id: client_id,
+                label,
+                client_surface: client_surface.to_string(),
+                token_hash: sha256_hex(&raw_access_token),
+                scopes_json,
+                peer_environment_id: None,
+                mcp_access_json: None,
+                created_at_ms: now_ms,
+                expires_at_ms: Some(expires_at_ms),
+            },
+        )
         .await
     {
-        Ok(record) => record,
+        Ok(Some(records)) => records,
+        Ok(None) => {
+            attempt.fail(crate::now_ms());
+            return auth_invalid_response("invalid_credential");
+        }
         Err(_) => return internal_error_response("access_token_issuance_failed", None),
     };
 
@@ -628,7 +623,7 @@ async fn redeem_peer_token(
     let expires_at_ms = now_ms.saturating_add(ACCESS_TOKEN_TTL_MS);
     let (consumed, record) = match state
         .store
-        .redeem_peer_pairing_token(
+        .redeem_pairing_token(
             code_hash,
             now_ms,
             NewAuthClient {
@@ -709,20 +704,20 @@ pub async fn browser_session_handler(
 
     let normalized_code = normalize_pairing_code(trimmed_credential);
     let code_hash = sha256_hex(&normalized_code);
-    let consumed = match state
+    let candidate = match state
         .store
-        .consume_auth_pairing_token_by_hash(&code_hash, now_ms)
+        .find_active_auth_pairing_token_by_hash(&code_hash, now_ms)
         .await
     {
-        Ok(Some(record)) => record,
-        Ok(None) => {
+        Ok(Some(record)) if record.client_kind == "client" => record,
+        Ok(_) => {
             attempt.fail(crate::now_ms());
             return auth_invalid_response("invalid_credential");
         }
         Err(_) => return internal_error_response("bootstrap_validation_failed", None),
     };
 
-    let granted_scopes = parse_stored_scopes(&consumed.scopes_json);
+    let granted_scopes = parse_stored_scopes(&candidate.scopes_json);
     let scopes_json = match serialize_stored_scopes(&granted_scopes) {
         Ok(json_str) => json_str,
         Err(_) => return internal_error_response("browser_session_issuance_failed", None),
@@ -734,7 +729,7 @@ pub async fn browser_session_handler(
 
     let client_id = Uuid::new_v4().to_string();
     let label = {
-        let pairing_label = consumed.label.trim();
+        let pairing_label = candidate.label.trim();
         if pairing_label.is_empty() {
             "Browser".to_string()
         } else {
@@ -744,22 +739,30 @@ pub async fn browser_session_handler(
     let client_surface = "web";
     let expires_at_ms = now_ms.saturating_add(ACCESS_TOKEN_TTL_MS);
 
-    let client_record = match state
+    let (consumed, client_record) = match state
         .store
-        .insert_auth_client(NewAuthClient {
-            id: client_id.clone(),
-            label,
-            client_surface: client_surface.to_string(),
-            token_hash: sha256_hex(&raw_token),
-            scopes_json,
-            peer_environment_id: None,
-            mcp_access_json: None,
-            created_at_ms: now_ms,
-            expires_at_ms: Some(expires_at_ms),
-        })
+        .redeem_pairing_token(
+            &code_hash,
+            crate::now_ms(),
+            NewAuthClient {
+                id: client_id.clone(),
+                label,
+                client_surface: client_surface.to_string(),
+                token_hash: sha256_hex(&raw_token),
+                scopes_json,
+                peer_environment_id: None,
+                mcp_access_json: None,
+                created_at_ms: now_ms,
+                expires_at_ms: Some(expires_at_ms),
+            },
+        )
         .await
     {
-        Ok(record) => record,
+        Ok(Some(records)) => records,
+        Ok(None) => {
+            attempt.fail(crate::now_ms());
+            return auth_invalid_response("invalid_credential");
+        }
         Err(_) => return internal_error_response("browser_session_issuance_failed", None),
     };
 

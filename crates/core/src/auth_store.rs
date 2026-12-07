@@ -428,31 +428,33 @@ impl CoreStore {
         insert_auth_client(&mut connection, input).await
     }
 
-    /// Consumes an active peer code and creates its session in one transaction.
+    /// Consumes an active pairing code and creates its session in one transaction.
     /// A failed client insert leaves the code reusable.
-    pub async fn redeem_peer_pairing_token(
+    pub async fn redeem_pairing_token(
         &self,
         token_hash: &str,
         now_ms: i64,
         client: NewAuthClient,
     ) -> Result<Option<(AuthPairingTokenRecord, AuthClientRecord)>, CoreError> {
-        if client.client_surface != "peer" || client.mcp_access_json.is_none() {
+        let is_peer = client.client_surface == "peer";
+        if is_peer != client.mcp_access_json.is_some() {
             return Err(CoreError::InvalidInput(
-                "peer client grant required".to_string(),
+                "pairing grant must match client surface".to_string(),
             ));
         }
         let mut tx = match self.db().writer().begin().await {
             Ok(tx) => tx,
-            Err(err) => return Err(db_err("begin peer token redemption", err)),
+            Err(err) => return Err(db_err("begin pairing token redemption", err)),
         };
         let query = format!(
             "UPDATE auth_pairing_tokens SET use_count = use_count + 1 \
-             WHERE token_hash = ? AND client_kind = 'peer_link' AND peer_access_json = ? \
+             WHERE token_hash = ? AND client_kind = ? AND peer_access_json IS ? \
                AND use_count < max_uses AND revoked_at_ms IS NULL AND expires_at_ms > ? \
              RETURNING {PAIRING_TOKEN_COLUMNS}"
         );
         let row = match sqlx::query(sqlx::AssertSqlSafe(query))
             .bind(token_hash)
+            .bind(if is_peer { "peer_link" } else { "client" })
             .bind(&client.mcp_access_json)
             .bind(now_ms)
             .fetch_optional(&mut *tx)
@@ -460,7 +462,7 @@ impl CoreStore {
         {
             Ok(Some(row)) => row,
             Ok(None) => return Ok(None),
-            Err(err) => return Err(db_err("consume peer pairing token", err)),
+            Err(err) => return Err(db_err("consume pairing token", err)),
         };
         let pairing = match row_to_pairing_token(&row) {
             Ok(pairing) => pairing,
@@ -472,7 +474,7 @@ impl CoreStore {
         };
         match tx.commit().await {
             Ok(()) => Ok(Some((pairing, client))),
-            Err(err) => Err(db_err("commit peer token redemption", err)),
+            Err(err) => Err(db_err("commit pairing token redemption", err)),
         }
     }
 

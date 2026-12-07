@@ -680,70 +680,65 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn peer_redemption_rolls_back_consumption_after_a_client_insert_failure() {
-        let temp = checked(tempfile::tempdir());
-        let store = CoreStore::new(checked(CoreDb::open(temp.path()).await));
-        let grant =
-            json!({"projectIds": null, "workspace": "worktree-only", "access": "read-only"})
-                .to_string();
-        let mut client = NewAuthClient {
-            id: "duplicate".to_string(),
-            label: "Peer".to_string(),
-            token_hash: "first-client-hash".to_string(),
-            client_surface: "peer".to_string(),
-            peer_environment_id: Some("their-environment".to_string()),
-            mcp_access_json: Some(grant.clone()),
-            scopes_json: r#"["orchestration:read"]"#.to_string(),
-            created_at_ms: 1,
-            expires_at_ms: Some(100),
-        };
-        checked(store.insert_auth_client(client.clone()).await);
-        checked(
-            store
-                .insert_auth_pairing_token(NewAuthPairingToken {
-                    id: "peer-code".to_string(),
-                    token_hash: "code-hash".to_string(),
-                    label: "Peer".to_string(),
-                    client_kind: "peer_link".to_string(),
-                    peer_access_json: Some(grant),
-                    scopes_json: client.scopes_json.clone(),
-                    max_uses: 1,
-                    created_at_ms: 1,
-                    expires_at_ms: 100,
-                })
-                .await,
-        );
-        assert!(
-            store
-                .redeem_peer_pairing_token("code-hash", 2, client.clone())
-                .await
-                .is_err()
-        );
-        assert!(
+    async fn redemption_rolls_back_consumption_after_a_client_insert_failure() {
+        for is_peer in [false, true] {
+            let temp = checked(tempfile::tempdir());
+            let store = CoreStore::new(checked(CoreDb::open(temp.path()).await));
+            let grant =
+                json!({"projectIds": null, "workspace": "worktree-only", "access": "read-only"})
+                    .to_string();
+            let mut client = NewAuthClient {
+                id: "duplicate".to_string(),
+                label: "Peer".to_string(),
+                token_hash: "first-client-hash".to_string(),
+                client_surface: if is_peer { "peer" } else { "web" }.to_string(),
+                peer_environment_id: is_peer.then(|| "their-environment".to_string()),
+                mcp_access_json: is_peer.then(|| grant.clone()),
+                scopes_json: r#"["orchestration:read"]"#.to_string(),
+                created_at_ms: 1,
+                expires_at_ms: Some(100),
+            };
+            checked(store.insert_auth_client(client.clone()).await);
             checked(
                 store
-                    .find_active_auth_pairing_token_by_hash("code-hash", 2)
-                    .await
-            )
-            .is_some_and(|record| record.use_count == 0)
-        );
-        client.id = "new-client".to_string();
-        client.token_hash = "new-client-hash".to_string();
-        assert!(
-            checked(
+                    .insert_auth_pairing_token(NewAuthPairingToken {
+                        id: "peer-code".to_string(),
+                        token_hash: "code-hash".to_string(),
+                        label: "Peer".to_string(),
+                        client_kind: if is_peer { "peer_link" } else { "client" }.to_string(),
+                        peer_access_json: is_peer.then_some(grant),
+                        scopes_json: client.scopes_json.clone(),
+                        max_uses: 1,
+                        created_at_ms: 1,
+                        expires_at_ms: 100,
+                    })
+                    .await,
+            );
+            assert!(
                 store
-                    .redeem_peer_pairing_token("code-hash", 3, client)
+                    .redeem_pairing_token("code-hash", 2, client.clone())
                     .await
-            )
-            .is_some()
-        );
-        assert!(
-            checked(
-                store
-                    .find_active_auth_pairing_token_by_hash("code-hash", 3)
-                    .await
-            )
-            .is_none()
-        );
+                    .is_err()
+            );
+            assert!(
+                checked(
+                    store
+                        .find_active_auth_pairing_token_by_hash("code-hash", 2)
+                        .await
+                )
+                .is_some_and(|record| record.use_count == 0)
+            );
+            client.id = "new-client".to_string();
+            client.token_hash = "new-client-hash".to_string();
+            assert!(checked(store.redeem_pairing_token("code-hash", 3, client).await).is_some());
+            assert!(
+                checked(
+                    store
+                        .find_active_auth_pairing_token_by_hash("code-hash", 3)
+                        .await
+                )
+                .is_none()
+            );
+        }
     }
 }

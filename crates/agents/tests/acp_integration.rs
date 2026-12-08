@@ -682,6 +682,88 @@ async fn new_session_applies_the_threads_stored_model() {
     let second = run_report_turn_without_model(&manager, rx, &thread_id).await;
     assert_eq!(second, "applied: ");
 
+    // After idle eviction, resuming on a fresh process reapplies the thread's stored model.
+    manager.evict_session(&thread_id).await;
+    let after_evict = run_report_turn_without_model(&manager, rx, &thread_id).await;
+    assert_eq!(after_evict, "applied: model=opus");
+
+    manager.shutdown_all().await;
+}
+
+// When launching or resuming `codex-acp`, KingsCode passes the thread's model in `CODEX_CONFIG`
+// so `codex app-server`'s `thread/resume` opens directly on that model without warning.
+#[cfg(unix)]
+#[tokio::test]
+async fn codex_acp_receives_codex_config_model_on_launch_and_resume() {
+    let (_data_dir, proj_dir, store, manager) = setup_manager().await;
+    let fake_bin = ok_or_panic(fake_acp_agent_bin_path(), "build fake-acp-agent");
+    let bin_dir = ok_or_panic(tempfile::tempdir(), "bin tempdir");
+    let codex_acp_link = bin_dir.path().join("codex-acp");
+    ok_or_panic(
+        std::os::unix::fs::symlink(&fake_bin, &codex_acp_link),
+        "symlink codex-acp",
+    );
+    manager.set_agent_override(
+        "opencode",
+        codex_acp_link.to_string_lossy().into_owned(),
+        Vec::new(),
+    );
+
+    let thread_id = create_thread_in(&store, &proj_dir).await;
+    ok_or_panic(
+        store.update_thread_model(&thread_id, Some("opus")).await,
+        "update_thread_model",
+    );
+    let mut sub = ok_or_panic(store.subscribe_thread(&thread_id, 0).await, "subscribe");
+    let rx = &mut sub.live_rx;
+
+    ok_or_panic(
+        manager
+            .send_turn(
+                &thread_id,
+                "report_codex_config".to_string(),
+                Vec::new(),
+                None,
+                Vec::new(),
+                None,
+                None,
+                None,
+            )
+            .await,
+        "send first codex-acp turn",
+    );
+    let first = wait_for_event(rx, |ev| matches!(ev, DurableEvent::MessageCompleted { .. })).await;
+    wait_for_event(rx, |ev| matches!(ev, DurableEvent::TurnCompleted { .. })).await;
+    assert!(
+        matches!(&first, DurableEvent::MessageCompleted { text, .. } if text == r#"codex_config: {"model":"opus"}"#),
+        "expected CODEX_CONFIG with opus on launch, got {first:?}"
+    );
+
+    // After eviction, resuming without naming a model still launches with the stored model.
+    manager.evict_session(&thread_id).await;
+    ok_or_panic(
+        manager
+            .send_turn(
+                &thread_id,
+                "report_codex_config".to_string(),
+                Vec::new(),
+                None,
+                Vec::new(),
+                None,
+                None,
+                None,
+            )
+            .await,
+        "send resumed codex-acp turn",
+    );
+    let resumed =
+        wait_for_event(rx, |ev| matches!(ev, DurableEvent::MessageCompleted { .. })).await;
+    wait_for_event(rx, |ev| matches!(ev, DurableEvent::TurnCompleted { .. })).await;
+    assert!(
+        matches!(&resumed, DurableEvent::MessageCompleted { text, .. } if text == r#"codex_config: {"model":"opus"}"#),
+        "expected CODEX_CONFIG with opus on resume, got {resumed:?}"
+    );
+
     manager.shutdown_all().await;
 }
 

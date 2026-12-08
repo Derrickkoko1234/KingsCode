@@ -428,6 +428,22 @@ fn handle_prompt(
         return;
     }
 
+    if prompt_text.contains("report_codex_config") {
+        let report = match std::env::var("CODEX_CONFIG") {
+            Ok(val) => format!("codex_config: {val}"),
+            Err(_) => "codex_config: <unset>".to_string(),
+        };
+        send_session_update(
+            session_id,
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": report }
+            }),
+        );
+        send_result(req_id, json!({ "stopReason": "end_turn" }));
+        return;
+    }
+
     // `report_mcp_servers` replies with the `mcpServers` the client sent when it opened the session.
     if prompt_text.contains("report_mcp_servers") {
         send_session_update(
@@ -1262,7 +1278,10 @@ fn main() {
                         "content": { "type": "text", "text": "Historical message replayed on load" }
                     }),
                 );
-                let mut payload = json!({ "sessionId": session_id });
+                let mut payload = json!({
+                    "sessionId": session_id,
+                    "configOptions": settings.config_options()
+                });
                 if !settings.no_plan_mode
                     && let Some(map) = payload.as_object_mut()
                 {

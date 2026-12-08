@@ -38,6 +38,7 @@ import {
 } from "./environments/primary";
 import { isElectron } from "./env";
 import { KINGSCODE_SUPPORTS } from "./kingsCodeFeatures";
+import { startNavigationHistoryTracking } from "./navigationHistory";
 import {
   subscribeComposerDraftModelReconciliation,
   subscribeDraftThreadPromotion,
@@ -337,6 +338,7 @@ export function startAppServices(): AppRouter {
     pendingThreadIdsAtom: threadEnvironment.pendingThreadIdsAtom,
   });
   startMainAppLocationTracking(router);
+  startNavigationHistoryTracking(router);
   startWorkspaceFocus(router);
   startBackgroundThreadAnnouncements(appAtomRegistry, router);
   startThreadVisitedMigration(appAtomRegistry);

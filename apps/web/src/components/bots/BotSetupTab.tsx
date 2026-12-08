@@ -1,8 +1,3 @@
-/**
- * Everything about how a bot works, top to bottom in the order people usually set it up: who it
- * is, its instructions, the model it thinks with (and its backups), when it works, what it may
- * do, how it gets your attention, what it remembers, and its limits.
- */
 import type {
   Bot,
   BotAvatar as BotAvatarValue,
@@ -11,31 +6,68 @@ import type {
   BotNotificationPolicy,
   BotNotificationTone,
 } from "@kingscode/protocol";
-import type { ModelSelection, RuntimeMode } from "@t3tools/contracts";
-import { useNavigate, useSearch } from "@tanstack/react-router";
+import type { ModelSelection } from "@t3tools/contracts";
+import { Link, useNavigate, useSearch } from "@tanstack/react-router";
 import { msg, useGT, useMessages } from "gt-react";
-import { ArrowDownIcon, ArrowUpIcon, PlusIcon, Volume2Icon, XIcon } from "lucide-react";
+import {
+  ArrowDownIcon,
+  ArrowUpIcon,
+  CheckIcon,
+  CopyIcon,
+  PlusIcon,
+  Volume2Icon,
+  XIcon,
+} from "lucide-react";
 import { useEffect, useState } from "react";
 
-import { runtimeModeConfig, runtimeModeOptions } from "../chat/runtimeModeConfig";
+import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
 import { SettingsSection } from "../settings/settingsLayout";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Switch } from "../ui/switch";
 import { Textarea } from "../ui/textarea";
+import { ToggleGroup, ToggleGroupItem } from "../ui/toggle-group";
 import { BotAvatarPicker } from "./BotAvatarPicker";
+import { BotCapabilityMatrix } from "./BotCapabilityMatrix";
 import { BotModelPicker, modelSelectionFromTask, taskModelSelection } from "./BotModelPicker";
+import { BotSkillsSection } from "./BotSkillsSection";
 import { BotTriggersTab } from "./BotTriggersTab";
 import { resolveBotAvatar } from "./botAvatar.logic";
+import {
+  addMemoryNote,
+  parseMemoryNotes,
+  parseSoulSections,
+  removeMemoryNote,
+  serializeSoulSections,
+  type SoulSections,
+} from "./botSetup.logic";
 import { BOT_NOTIFICATION_TONES, playBotTone, toneLabel } from "./botSounds";
 import { deleteBot, readBotHome, setBotPaused, updateBot, writeBotHome } from "./useBots";
 
 /** The most backup models a bot may keep; the daemon refuses more. */
 const MAX_BACKUPS = 3;
 
+const SETUP_SECTIONS = [
+  { id: "profile", label: msg("Profile") },
+  { id: "instructions", label: msg("Instructions") },
+  { id: "schedule", label: msg("Schedule") },
+  { id: "notifications", label: msg("Notifications") },
+  { id: "memory", label: msg("Memory") },
+  { id: "skills", label: msg("Guides") },
+  { id: "permissions", label: msg("Access") },
+  { id: "brain", label: msg("AI model") },
+  { id: "limits", label: msg("Safety") },
+] as const;
+
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+function scrollToSetupSection(section: string) {
+  document
+    .getElementById(`bot-setup-${section}`)
+    ?.scrollIntoView({ behavior: "smooth", block: "start" });
 }
 
 export function BotSetupTab({
@@ -47,56 +79,106 @@ export function BotSetupTab({
   readonly bots: ReadonlyArray<Bot>;
 }) {
   const gt = useGT();
+  const messages = useMessages();
   const search = useSearch({ from: "/_chat/bots" });
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- scrolls to the section a link asked for once the tab is drawn
   useEffect(() => {
-    if (search.section === undefined) return;
-    document
-      .getElementById(`bot-setup-${search.section}`)
-      ?.scrollIntoView({ behavior: "smooth", block: "start" });
+    if (search.section !== undefined) scrollToSetupSection(search.section);
   }, [search.section]);
 
   return (
     <div className="min-h-0 flex-1 overflow-y-auto">
-      <div className="mx-auto w-full max-w-3xl space-y-8 px-1 py-5 pb-16 sm:px-2">
+      <div className="mx-auto w-full max-w-3xl space-y-8 px-1 pb-16 sm:px-2 [&>section]:scroll-mt-16">
+        <nav
+          aria-label={gt("Setup sections")}
+          className="sticky top-0 z-10 flex gap-1.5 overflow-x-auto border-b border-border/60 bg-background/95 px-2 py-2.5 backdrop-blur supports-[backdrop-filter]:bg-background/85"
+        >
+          {SETUP_SECTIONS.map((section) => (
+            <Button
+              key={section.id}
+              render={
+                <Link
+                  to="/bots"
+                  search={{ bot: bot.id, tab: "setup", section: section.id }}
+                  resetScroll={false}
+                  onClick={() => {
+                    if (search.section === section.id) scrollToSetupSection(section.id);
+                  }}
+                  activeProps={{ "aria-current": "location" }}
+                />
+              }
+              size="xs"
+              variant="ghost-muted"
+              className="rounded-full border-border/60 bg-muted/35 px-2.5 data-[status=active]:border-primary/30 data-[status=active]:text-foreground"
+            >
+              {messages(section.label)}
+            </Button>
+          ))}
+        </nav>
         <ProfileSection bot={bot} />
-        <HomeFileEditor
-          botId={bot.id}
-          file="soul"
-          sectionId="instructions"
-          title={gt("Instructions")}
-          description={gt(
-            "Tell the bot who it is and how to do its job, like you'd brief a new teammate.",
-          )}
-        />
-        <BrainSection bot={bot} />
+        <InstructionsSection botId={bot.id} />
         <SettingsSection id="bot-setup-schedule" title={gt("When it works")} variant="plain">
           <p className="px-3 text-xs text-muted-foreground sm:px-4">
             {gt(
-              "Wake the bot on a schedule, or when something happens. Without any, it only works when you press Run now.",
+              "Pick a schedule or event so this bot checks in automatically. Without one, it only works when you ask.",
             )}
           </p>
           <BotTriggersTab bot={bot} bots={bots} embedded />
         </SettingsSection>
-        <PermissionsSection bot={bot} />
         <NotificationsSection bot={bot} />
-        <HomeFileEditor
-          botId={bot.id}
-          file="memory"
-          sectionId="memory"
-          title={gt("Memory")}
-          description={gt(
-            "What the bot has learned and keeps in mind. It updates this itself; you can correct it.",
-          )}
-        />
+        <MemorySection botId={bot.id} />
+        <BotSkillsSection bot={bot} bots={bots} />
+        <BotCapabilityMatrix bot={bot} />
+        <BrainSection bot={bot} />
         <LimitsSection bot={bot} />
         <DangerZoneSection bot={bot} />
-        <p className="px-3 text-xs text-muted-foreground sm:px-4">
-          {gt("The bot's files are in {path}.", { path: bot.homePath })}
-        </p>
+        <BotHomeFooter path={bot.homePath} />
       </div>
     </div>
+  );
+}
+
+function BotHomeFooter({ path }: { readonly path: string }) {
+  const gt = useGT();
+  const [error, setError] = useState<string | null>(null);
+  const { copyToClipboard, isCopied } = useCopyToClipboard({
+    onError: (cause) => setError(cause.message),
+  });
+  return (
+    <footer className="px-3 sm:px-4">
+      <details className="rounded-xl border border-border/60 bg-muted/20 px-3 py-2.5">
+        <summary className="cursor-pointer list-none text-xs font-medium text-muted-foreground hover:text-foreground">
+          {gt("Files on your computer")}
+        </summary>
+        <div className="mt-2.5 space-y-2">
+          <p className="text-xs text-muted-foreground">
+            {gt("Your bot's instructions, guides, and notes are stored in this folder.")}
+          </p>
+          <div className="flex flex-wrap items-center gap-2">
+            <code className="max-w-full rounded-full border border-border/70 bg-muted/45 px-3 py-1 font-mono text-xs break-all">
+              {path}
+            </code>
+            <Button
+              size="xs"
+              variant="outline"
+              className="rounded-full"
+              onClick={() => {
+                setError(null);
+                copyToClipboard(path);
+              }}
+            >
+              {isCopied ? <CheckIcon className="size-3.5" /> : <CopyIcon className="size-3.5" />}
+              {isCopied ? gt("Copied") : gt("Copy path")}
+            </Button>
+          </div>
+          {error === null ? null : (
+            <p role="alert" className="text-xs text-destructive">
+              {error}
+            </p>
+          )}
+        </div>
+      </details>
+    </footer>
   );
 }
 
@@ -179,36 +261,20 @@ function ProfileSection({ bot }: { readonly bot: Bot }) {
   );
 }
 
-function HomeFileEditor({
-  botId,
-  file,
-  sectionId,
-  title,
-  description,
-}: {
-  readonly botId: string;
-  readonly file: BotHomeFile;
-  readonly sectionId: string;
-  readonly title: string;
-  readonly description: string;
-}) {
+function useBotHomeFile(botId: string, file: BotHomeFile) {
   const gt = useGT();
-  const [content, setContent] = useState<string | null>(null);
   const [savedContent, setSavedContent] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [saved, setSaved] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [attempt, setAttempt] = useState(0);
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reads the file named by the bot when the editor opens
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reads the bot's home file when the editor opens
   useEffect(() => {
     let active = true;
-    setContent(null);
-    setSavedContent(null);
-    setError(null);
     readBotHome(botId, file)
       .then((result) => {
-        if (!active) return;
-        setContent(result.content);
-        setSavedContent(result.content);
+        if (active) setSavedContent(result.content);
       })
       .catch((cause: unknown) => {
         if (active) setError(errorText(cause));
@@ -216,47 +282,339 @@ function HomeFileEditor({
     return () => {
       active = false;
     };
-  }, [botId, file]);
+  }, [botId, file, attempt]);
 
-  const save = async () => {
-    if (content === null) return;
+  const retry = () => {
+    setError(null);
+    setAttempt((current) => current + 1);
+  };
+
+  const save = async (edit: string | ((latest: string) => string | null)) => {
+    if (savedContent === null || saving) return false;
     setSaving(true);
+    setSaved(false);
     setError(null);
     try {
-      await writeBotHome(botId, file, content);
-      setSavedContent(content);
+      let next: string;
+      if (typeof edit === "string") {
+        next = edit;
+      } else {
+        const { content: latest } = await readBotHome(botId, file);
+        const updated = edit(latest);
+        if (updated === null) {
+          setSavedContent(latest);
+          setError(gt("Memory changed on disk. Review it before trying again."));
+          setSaving(false);
+          return false;
+        }
+        next = updated;
+      }
+      await writeBotHome(botId, file, next);
+      setSavedContent(next);
+      setSaved(true);
     } catch (cause) {
       setError(errorText(cause));
+      setSaving(false);
+      return false;
     }
     setSaving(false);
+    return true;
+  };
+
+  return { savedContent, saving, saved, error, retry, save };
+}
+
+function HomeFileStatus({ dirty, saved }: { readonly dirty: boolean; readonly saved: boolean }) {
+  const gt = useGT();
+  return (
+    <span
+      role="status"
+      className="ml-1.5 inline-flex items-center gap-1 text-xs text-muted-foreground"
+    >
+      {dirty ? (
+        gt("Unsaved changes")
+      ) : saved ? (
+        <>
+          <CheckIcon className="size-3.5 text-success" />
+          {gt("Saved")}
+        </>
+      ) : null}
+    </span>
+  );
+}
+
+function HomeFileLoading({
+  error,
+  onRetry,
+}: {
+  readonly error: string | null;
+  readonly onRetry: () => void;
+}) {
+  const gt = useGT();
+  return error === null ? (
+    <p role="status" className="text-xs text-muted-foreground">
+      {gt("Loading…")}
+    </p>
+  ) : (
+    <div className="flex items-center justify-between gap-2">
+      <p role="alert" className="text-xs text-destructive">
+        {error}
+      </p>
+      <Button size="xs" variant="outline" onClick={onRetry}>
+        {gt("Retry")}
+      </Button>
+    </div>
+  );
+}
+
+const SOUL_FIELDS = [
+  { key: "purpose", label: msg("What it does") },
+  { key: "howIWork", label: msg("How it works") },
+  { key: "rules", label: msg("Boundaries (what not to do)") },
+  { key: "style", label: msg("Tone & style") },
+] as const;
+
+function InstructionsSection({ botId }: { readonly botId: string }) {
+  const gt = useGT();
+  const messages = useMessages();
+  const file = useBotHomeFile(botId, "soul");
+  const [mode, setMode] = useState<"structured" | "raw">("structured");
+  const [draft, setDraft] = useState<{ raw: string } | { sections: SoulSections } | null>(null);
+  const sections =
+    draft && "sections" in draft
+      ? draft.sections
+      : parseSoulSections(draft?.raw ?? file.savedContent ?? "");
+  const content = draft && "raw" in draft ? draft.raw : serializeSoulSections(sections);
+  const dirty = file.savedContent !== null && content !== file.savedContent;
+
+  return (
+    <SettingsSection
+      id="bot-setup-instructions"
+      title={gt("Instructions")}
+      titleAction={<HomeFileStatus dirty={dirty} saved={file.saved} />}
+      headerAction={
+        <ToggleGroup
+          aria-label={gt("Instructions editor")}
+          value={[mode]}
+          onValueChange={([next]) => {
+            if (next === "raw" || next === "structured") setMode(next);
+          }}
+        >
+          <ToggleGroupItem value="structured">{gt("Simple")}</ToggleGroupItem>
+          <ToggleGroupItem value="raw">{gt("Markdown")}</ToggleGroupItem>
+        </ToggleGroup>
+      }
+    >
+      <div className="space-y-3 px-3 py-4 sm:px-4">
+        <p className="text-xs text-muted-foreground">
+          {gt("Tell the bot who it is, how it should help, and any rules to follow.")}
+        </p>
+        {file.savedContent === null ? (
+          <HomeFileLoading error={file.error} onRetry={file.retry} />
+        ) : (
+          <>
+            {mode === "raw" ? (
+              <Textarea
+                aria-label={gt("Instructions Markdown")}
+                className="min-h-48 font-mono text-xs"
+                value={content}
+                disabled={file.saving}
+                onChange={(event) => setDraft({ raw: event.target.value })}
+              />
+            ) : (
+              <div className="space-y-3">
+                {sections.hasCustomSections ? (
+                  <p className="rounded-lg border border-border/60 bg-muted/35 px-3 py-2 text-xs text-muted-foreground">
+                    {gt(
+                      "Extra custom notes are preserved. Switch to Markdown to edit the full file.",
+                    )}
+                  </p>
+                ) : null}
+                {SOUL_FIELDS.map((field) => (
+                  <label key={field.key} className="grid gap-1.5 text-sm font-medium">
+                    {messages(field.label)}
+                    <Textarea
+                      rows={2}
+                      value={sections[field.key]}
+                      disabled={file.saving}
+                      onChange={(event) =>
+                        setDraft({ sections: { ...sections, [field.key]: event.target.value } })
+                      }
+                    />
+                  </label>
+                ))}
+              </div>
+            )}
+            <SaveRow
+              saving={file.saving}
+              dirty={dirty}
+              error={file.error}
+              onSave={() => {
+                void file.save(content).then((ok) => {
+                  if (ok) setDraft(null);
+                });
+              }}
+            />
+          </>
+        )}
+      </div>
+    </SettingsSection>
+  );
+}
+
+function MemorySection({ botId }: { readonly botId: string }) {
+  const gt = useGT();
+  const file = useBotHomeFile(botId, "memory");
+  const [mode, setMode] = useState<"notes" | "raw">("notes");
+  const [draft, setDraft] = useState<string | null>(null);
+  const [note, setNote] = useState("");
+  const content = draft ?? file.savedContent ?? "";
+  const parsed = parseMemoryNotes(content);
+  const dirty = file.savedContent !== null && content !== file.savedContent;
+
+  const remember = async () => {
+    if (!note.trim()) return;
+    const saved = await file.save((latest) => {
+      if (dirty && latest !== file.savedContent) return null;
+      return addMemoryNote(dirty ? content : latest, note);
+    });
+    if (saved) {
+      setDraft(null);
+      setNote("");
+    }
+  };
+
+  const forget = async (index: number) => {
+    const saved = await file.save((latest) => {
+      if (dirty && latest !== file.savedContent) return null;
+      if (!dirty && latest !== file.savedContent) {
+        const latestNotes = parseMemoryNotes(latest).notes;
+        if (
+          latestNotes.length !== parsed.notes.length ||
+          latestNotes.some((entry, at) => entry !== parsed.notes[at])
+        )
+          return null;
+      }
+      return removeMemoryNote(dirty ? content : latest, index);
+    });
+    if (saved) setDraft(null);
   };
 
   return (
-    <SettingsSection id={`bot-setup-${sectionId}`} title={title}>
-      <div className="space-y-2 px-3 py-4 sm:px-4">
-        <p className="text-xs text-muted-foreground">{description}</p>
-        <label className="sr-only" htmlFor={`bot-setup-file-${file}`}>
-          {title}
-        </label>
-        {content === null && error === null ? (
-          <p className="text-xs text-muted-foreground" role="status">
-            {gt("Loading…")}
-          </p>
+    <SettingsSection
+      id="bot-setup-memory"
+      title={gt("Memory")}
+      titleAction={<HomeFileStatus dirty={dirty} saved={file.saved} />}
+      headerAction={
+        <ToggleGroup
+          aria-label={gt("Memory editor")}
+          value={[mode]}
+          onValueChange={([next]) => {
+            if (next === "raw" || next === "notes") setMode(next);
+          }}
+        >
+          <ToggleGroupItem value="notes">{gt("List")}</ToggleGroupItem>
+          <ToggleGroupItem value="raw">{gt("Markdown")}</ToggleGroupItem>
+        </ToggleGroup>
+      }
+    >
+      <div className="space-y-3 px-3 py-4 sm:px-4">
+        <p className="text-xs text-muted-foreground">
+          {gt(
+            "Notes your bot remembers between conversations so you don't have to repeat yourself.",
+          )}
+        </p>
+        {file.savedContent === null ? (
+          <HomeFileLoading error={file.error} onRetry={file.retry} />
         ) : (
-          <Textarea
-            id={`bot-setup-file-${file}`}
-            className="min-h-40 font-mono text-xs"
-            value={content ?? ""}
-            disabled={content === null}
-            onChange={(event) => setContent(event.target.value)}
-          />
+          <>
+            {mode === "raw" ? (
+              <Textarea
+                aria-label={gt("Memory Markdown")}
+                className="min-h-40 font-mono text-xs"
+                value={content}
+                disabled={file.saving}
+                onChange={(event) => setDraft(event.target.value)}
+              />
+            ) : (
+              <>
+                {parsed.notes.length > 0 ? (
+                  <ul className="space-y-1.5">
+                    {parsed.notes.map((entry, index) => (
+                      <li
+                        key={`${parsed.noteLines[index]}:${entry}`}
+                        className="flex items-center justify-between gap-3 rounded-xl border border-border/65 bg-muted/30 py-1 pr-1.5 pl-3 text-sm"
+                      >
+                        <span className="min-w-0 break-words">{entry}</span>
+                        <Button
+                          size="icon-xs"
+                          variant="ghost-muted"
+                          aria-label={gt("Remove note: {note}", { note: entry })}
+                          disabled={file.saving}
+                          onClick={() => void forget(index)}
+                        >
+                          <XIcon className="size-3.5" />
+                        </Button>
+                      </li>
+                    ))}
+                  </ul>
+                ) : (
+                  <p className="text-sm text-muted-foreground">{gt("No notes yet.")}</p>
+                )}
+                {dirty ? (
+                  <p className="text-xs text-muted-foreground">
+                    {gt("Adding or removing a note also saves your Markdown changes.")}
+                  </p>
+                ) : null}
+                <form
+                  className="flex flex-wrap gap-2"
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    void remember();
+                  }}
+                >
+                  <Input
+                    aria-label={gt("New memory note")}
+                    className="min-w-40 flex-1"
+                    value={note}
+                    autoComplete="off"
+                    placeholder={gt("Add something to remember…")}
+                    readOnly={file.saving}
+                    onChange={(event) => setNote(event.target.value)}
+                  />
+                  <Button
+                    type="submit"
+                    size="sm"
+                    variant="outline"
+                    disabled={file.saving || !note.trim()}
+                    className="self-center"
+                  >
+                    <PlusIcon className="size-3.5" />
+                    {file.saving ? gt("Saving…") : gt("Remember")}
+                  </Button>
+                </form>
+              </>
+            )}
+            {mode === "raw" || dirty ? (
+              <SaveRow
+                saving={file.saving}
+                dirty={dirty}
+                error={file.error}
+                onSave={() => {
+                  void file
+                    .save((latest) => (latest === file.savedContent ? content : null))
+                    .then((ok) => {
+                      if (ok) setDraft(null);
+                    });
+                }}
+              />
+            ) : file.error === null ? null : (
+              <p role="alert" className="text-xs text-destructive">
+                {file.error}
+              </p>
+            )}
+          </>
         )}
-        <SaveRow
-          saving={saving}
-          dirty={content !== null && content !== savedContent}
-          error={error}
-          onSave={() => void save()}
-        />
       </div>
     </SettingsSection>
   );
@@ -303,7 +661,7 @@ function BrainSection({ bot }: { readonly bot: Bot }) {
     });
 
   return (
-    <SettingsSection id="bot-setup-brain" title={gt("Model")}>
+    <SettingsSection id="bot-setup-brain" title={gt("AI model")}>
       <div className="space-y-5 px-3 py-4 sm:px-4">
         <div className="grid gap-1.5">
           <span className="text-sm font-medium">{gt("Main model")}</span>
@@ -400,76 +758,6 @@ function BrainSection({ bot }: { readonly bot: Bot }) {
           />
         </div>
         <SaveRow saving={saving} error={error} onSave={() => void save()} />
-      </div>
-    </SettingsSection>
-  );
-}
-
-function PermissionsSection({ bot }: { readonly bot: Bot }) {
-  const gt = useGT();
-  const messages = useMessages();
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const RuntimeIcon = runtimeModeConfig[bot.runtimeMode].icon;
-
-  const save = async (runtimeMode: RuntimeMode) => {
-    setSaving(true);
-    setError(null);
-    try {
-      await updateBot({ id: bot.id, runtimeMode });
-    } catch (cause) {
-      setError(errorText(cause));
-    }
-    setSaving(false);
-  };
-
-  return (
-    <SettingsSection id="bot-setup-permissions" title={gt("What it's allowed to do")}>
-      <div className="space-y-2 px-3 py-4 sm:px-4">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="min-w-0">
-            <p className="text-sm font-medium">{gt("Permissions")}</p>
-            <p className="text-xs text-muted-foreground">
-              {gt("How much the bot may do on its own before it asks you.")}
-            </p>
-          </div>
-          <Select
-            value={bot.runtimeMode}
-            onValueChange={(value) => {
-              const mode = runtimeModeOptions.find((candidate) => candidate === value);
-              if (mode !== undefined && mode !== bot.runtimeMode) void save(mode);
-            }}
-          >
-            <SelectTrigger size="sm" aria-label={gt("Bot permissions")} disabled={saving}>
-              <RuntimeIcon className="size-3.5 shrink-0 text-muted-foreground" />
-              <SelectValue>{messages(runtimeModeConfig[bot.runtimeMode].label)}</SelectValue>
-            </SelectTrigger>
-            <SelectPopup align="end" alignItemWithTrigger={false}>
-              {runtimeModeOptions.map((mode) => {
-                const option = runtimeModeConfig[mode];
-                const Icon = option.icon;
-                return (
-                  <SelectItem key={mode} value={mode} className="min-w-64">
-                    <div className="grid gap-0.5">
-                      <span className="inline-flex items-center gap-1.5 font-medium">
-                        <Icon className="size-3.5 shrink-0 text-muted-foreground" />
-                        {messages(option.label)}
-                      </span>
-                      <span className="text-xs leading-4 text-muted-foreground">
-                        {messages(option.description)}
-                      </span>
-                    </div>
-                  </SelectItem>
-                );
-              })}
-            </SelectPopup>
-          </Select>
-        </div>
-        {error === null ? null : (
-          <p role="alert" className="text-xs text-destructive">
-            {error}
-          </p>
-        )}
       </div>
     </SettingsSection>
   );

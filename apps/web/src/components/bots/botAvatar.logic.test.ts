@@ -1,16 +1,22 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  ambientPhaseOffsetSeconds,
   avatarPalette,
+  BOT_AVATAR_STYLES,
   blobFrames,
   blobPath,
   dotLayout,
   faceFeatures,
   hashString,
   mixColor,
+  prismFeatures,
+  radarFeatures,
   resolveBotAvatar,
   seededRandom,
   shuffledAvatar,
+  terminalFaceForMood,
+  terminalFeatures,
 } from "./botAvatar.logic";
 
 describe("resolveBotAvatar", () => {
@@ -47,6 +53,9 @@ describe("seeded details", () => {
     const b = seededRandom(42);
     expect([a(), a(), a()]).toEqual([b(), b(), b()]);
     expect(faceFeatures(7)).toEqual(faceFeatures(7));
+    expect(terminalFeatures(7)).toEqual(terminalFeatures(7));
+    expect(radarFeatures(7)).toEqual(radarFeatures(7));
+    expect(prismFeatures(7)).toEqual(prismFeatures(7));
   });
 
   it("stay in range", () => {
@@ -56,6 +65,51 @@ describe("seeded details", () => {
       expect(value).toBeGreaterThanOrEqual(0);
       expect(value).toBeLessThan(1);
     }
+    const offset = ambientPhaseOffsetSeconds(99);
+    expect(offset).toBeLessThanOrEqual(0);
+    expect(offset).toBeGreaterThanOrEqual(-6);
+  });
+
+  it("exposes all seven avatar styles", () => {
+    expect(BOT_AVATAR_STYLES).toEqual([
+      "orb",
+      "blob",
+      "face",
+      "dots",
+      "terminal",
+      "radar",
+      "prism",
+    ]);
+  });
+});
+
+describe("terminalFaceForMood", () => {
+  it("maps moods and reactions to crisp ASCII expressions", () => {
+    expect(terminalFaceForMood("idle").glyph).toBe("•_•");
+    expect(terminalFaceForMood("working").glyph).toBe(">_>");
+    expect(terminalFaceForMood("celebrating").glyph).toBe("^_^");
+    expect(terminalFaceForMood("paused").glyph).toBe("-_-");
+    expect(terminalFaceForMood("failing").glyph).toBe("x_x");
+    expect(terminalFaceForMood("idle", "eager").glyph).toBe("!_!");
+    expect(terminalFaceForMood("paused", "eager").glyph).toBe("-_-");
+    expect(terminalFaceForMood("idle", "sleepy").glyph).toBe("-_-");
+    expect(terminalFaceForMood("idle", "worried").glyph).toBe("o_O");
+  });
+});
+
+describe("radar and prism features", () => {
+  it("places radar blips inside the scope", () => {
+    const radar = radarFeatures(37);
+    expect(radar.blips.length).toBeGreaterThanOrEqual(2);
+    for (const blip of radar.blips) {
+      const distance = Math.hypot(blip.x - 32, blip.y - 32);
+      expect(distance).toBeLessThanOrEqual(20);
+    }
+  });
+
+  it("picks valid prism geometry", () => {
+    const prism = prismFeatures(71);
+    expect([6, 8]).toContain(prism.sides);
   });
 });
 

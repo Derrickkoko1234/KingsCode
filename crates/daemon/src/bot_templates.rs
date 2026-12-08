@@ -95,7 +95,7 @@ pub(crate) fn templates() -> Vec<Template> {
                      and chats."
                     .to_string(),
                 avatar: avatar(BotAvatarStyle::Face, "#4F86C6", 11),
-                wakes_on: "Weekdays at 09:00".to_string(),
+                wakes_on: "Weekdays at 9:00 AM".to_string(),
                 schedules: vec![schedule(
                     "Morning standup",
                     "Write today's standup notes: what moved since yesterday, what is next, and \
@@ -112,10 +112,9 @@ pub(crate) fn templates() -> Vec<Template> {
         Template {
             template: BotTemplate {
                 id: "reminder".to_string(),
-                name: "Reminder / follow-up".to_string(),
+                name: "Reminders & follow-ups".to_string(),
                 category: BotTemplateCategory::Personal,
-                summary: "Keeps track of promises and nudges you when something is \
-                     due."
+                summary: "Keeps track of promises and gently nudges you when something is due."
                     .to_string(),
                 avatar: avatar(BotAvatarStyle::Dots, "#E0A458", 23),
                 wakes_on: "When you set a reminder".to_string(),
@@ -127,13 +126,114 @@ pub(crate) fn templates() -> Vec<Template> {
         },
         Template {
             template: BotTemplate {
+                id: "morning-briefing".to_string(),
+                name: "Morning briefing".to_string(),
+                category: BotTemplateCategory::Personal,
+                summary: "Starts your day with a short recap of priorities, follow-ups, and what \
+                     needs your attention."
+                    .to_string(),
+                avatar: avatar(BotAvatarStyle::Orb, "#6366F1", 19),
+                wakes_on: "Weekdays at 8:30 AM".to_string(),
+                schedules: vec![schedule(
+                    "Morning briefing",
+                    "Write a short, friendly morning briefing: top priorities for today, open \
+                 follow-ups from recent chats or notes, and anything waiting on the owner. Keep \
+                 it scannable in a few quick bullets.",
+                    fixed_time("08:30", vec![1, 2, 3, 4, 5]),
+                    BotResultsTo::Notification,
+                )],
+                event_triggers: Vec::new(),
+            },
+            soul: MORNING_BRIEFING_SOUL,
+            skills: Vec::new(),
+        },
+        Template {
+            template: BotTemplate {
+                id: "weekly-recap".to_string(),
+                name: "Weekly recap".to_string(),
+                category: BotTemplateCategory::Personal,
+                summary: "Wraps up your week into a short highlight reel of what got done and \
+                     what's next."
+                    .to_string(),
+                avatar: avatar(BotAvatarStyle::Face, "#0EA5E9", 29),
+                wakes_on: "Fridays at 4:00 PM".to_string(),
+                schedules: vec![schedule(
+                    "Friday recap",
+                    "Write a short weekly recap: key wins from this week, loose ends still open, \
+                 and the top two or three things to focus on next week. Keep it upbeat and easy \
+                 to scan.",
+                    fixed_time("16:00", vec![5]),
+                    BotResultsTo::Notification,
+                )],
+                event_triggers: Vec::new(),
+            },
+            soul: WEEKLY_RECAP_SOUL,
+            skills: Vec::new(),
+        },
+        Template {
+            template: BotTemplate {
+                id: "research-buddy".to_string(),
+                name: "Research buddy".to_string(),
+                category: BotTemplateCategory::Personal,
+                summary: "Digs into topics you care about, summarizes notes or links, and saves \
+                     key takeaways."
+                    .to_string(),
+                avatar: avatar(BotAvatarStyle::Blob, "#EC4899", 31),
+                wakes_on: "Whenever you ask".to_string(),
+                schedules: Vec::new(),
+                event_triggers: Vec::new(),
+            },
+            soul: RESEARCH_BUDDY_SOUL,
+            skills: Vec::new(),
+        },
+        Template {
+            template: BotTemplate {
+                id: "writing-helper".to_string(),
+                name: "Writing & editing helper".to_string(),
+                category: BotTemplateCategory::Personal,
+                summary: "Polishes drafts, tightens notes, and matches your voice without changing \
+                     what you mean."
+                    .to_string(),
+                avatar: avatar(BotAvatarStyle::Prism, "#8B5CF6", 43),
+                wakes_on: "Whenever you ask".to_string(),
+                schedules: Vec::new(),
+                event_triggers: Vec::new(),
+            },
+            soul: WRITING_HELPER_SOUL,
+            skills: Vec::new(),
+        },
+        Template {
+            template: BotTemplate {
+                id: "meeting-prep".to_string(),
+                name: "Meeting prep".to_string(),
+                category: BotTemplateCategory::Planning,
+                summary: "Helps you prepare crisp agendas, talking points, and follow-up lists \
+                     before meetings."
+                    .to_string(),
+                avatar: avatar(BotAvatarStyle::Orb, "#14B8A6", 47),
+                wakes_on: "Weekdays at 8:45 AM".to_string(),
+                schedules: vec![schedule(
+                    "Morning meeting prep",
+                    "Check recent notes and open follow-ups for any meetings coming up today. \
+                 Draft a short agenda or talking points for each one, or stay quiet if nothing \
+                 needs prep.",
+                    fixed_time("08:45", vec![1, 2, 3, 4, 5]),
+                    BotResultsTo::Notification,
+                )],
+                event_triggers: Vec::new(),
+            },
+            soul: MEETING_PREP_SOUL,
+            skills: Vec::new(),
+        },
+        Template {
+            template: BotTemplate {
                 id: "deploy-watch".to_string(),
                 name: "Deploy watch".to_string(),
                 category: BotTemplateCategory::Releases,
                 summary: "Watches deploy webhooks and turns a failing rollout into a \
                      clear timeline."
                     .to_string(),
-                avatar: avatar(BotAvatarStyle::Orb, "#C65D5D", 37),
+                avatar: avatar(BotAvatarStyle::Radar, "#C65D5D", 37),
                 wakes_on: "When your deploy tool calls its webhook".to_string(),
                 schedules: vec![schedule(
                     "Deploy webhook",
@@ -156,8 +256,8 @@ pub(crate) fn templates() -> Vec<Template> {
                 summary: "Tidies stale worktrees, branches and half-finished notes \
                      every Friday."
                     .to_string(),
-                avatar: avatar(BotAvatarStyle::Blob, "#6BAF8D", 41),
-                wakes_on: "Fridays at 16:00".to_string(),
+                avatar: avatar(BotAvatarStyle::Terminal, "#6BAF8D", 41),
+                wakes_on: "Fridays at 4:00 PM".to_string(),
                 schedules: vec![schedule(
                     "Friday cleanup",
                     "Do the Friday workspace cleanup: list stale worktrees, merged local branches and \
@@ -179,8 +279,8 @@ pub(crate) fn templates() -> Vec<Template> {
                 summary: "Finds agent work that settled without a review and asks what \
                      to do with it."
                     .to_string(),
-                avatar: avatar(BotAvatarStyle::Face, "#7C6FD6", 53),
-                wakes_on: "Weekdays at 09:00, and when a thread settles".to_string(),
+                avatar: avatar(BotAvatarStyle::Terminal, "#7C6FD6", 53),
+                wakes_on: "Weekdays at 9:00 AM, and when a chat finishes".to_string(),
                 schedules: vec![schedule(
                     "Morning review sweep",
                     "Look for agent work that finished without a review: settled threads with changes \
@@ -212,7 +312,7 @@ pub(crate) fn templates() -> Vec<Template> {
                      upgrade them for you."
                     .to_string(),
                 avatar: avatar(BotAvatarStyle::Blob, "#B08968", 67),
-                wakes_on: "Mondays at 09:00".to_string(),
+                wakes_on: "Mondays at 9:00 AM".to_string(),
                 schedules: vec![schedule(
                     "Monday dependency check",
                     "List what is outdated and why it matters: security fixes first, then major \
@@ -232,8 +332,8 @@ pub(crate) fn templates() -> Vec<Template> {
                 name: "Project briefing".to_string(),
                 category: BotTemplateCategory::Planning,
                 summary: "Gives you a Monday briefing on where each project stands.".to_string(),
-                avatar: avatar(BotAvatarStyle::Orb, "#5A9BA6", 71),
-                wakes_on: "Mondays at 09:00".to_string(),
+                avatar: avatar(BotAvatarStyle::Prism, "#5A9BA6", 71),
+                wakes_on: "Mondays at 9:00 AM".to_string(),
                 schedules: vec![schedule(
                     "Monday project briefing",
                     "Write a short Monday briefing across the owner's projects: what shipped last \
@@ -256,7 +356,7 @@ pub(crate) fn templates() -> Vec<Template> {
                      Thursday's cut."
                     .to_string(),
                 avatar: avatar(BotAvatarStyle::Dots, "#4C9A6A", 83),
-                wakes_on: "Thursdays at 10:00".to_string(),
+                wakes_on: "Thursdays at 10:00 AM".to_string(),
                 schedules: vec![schedule(
                     "Release readiness check",
                     "Check whether this week's release is ready: CI on the release branch, open \
@@ -277,7 +377,7 @@ pub(crate) fn templates() -> Vec<Template> {
                 category: BotTemplateCategory::Releases,
                 summary: "Turns merged work into release notes in your house style.".to_string(),
                 avatar: avatar(BotAvatarStyle::Face, "#A56CC1", 97),
-                wakes_on: "Fridays at 15:00".to_string(),
+                wakes_on: "Fridays at 3:00 PM".to_string(),
                 schedules: vec![schedule(
                     "Friday release notes",
                     "Draft this week's release notes from what merged since the last release. Group \
@@ -297,7 +397,7 @@ pub(crate) fn templates() -> Vec<Template> {
                 name: "Spec drafting".to_string(),
                 category: BotTemplateCategory::Planning,
                 summary: "Turns a rough idea into a short, reviewable spec.".to_string(),
-                avatar: avatar(BotAvatarStyle::Blob, "#C27C88", 101),
+                avatar: avatar(BotAvatarStyle::Prism, "#C27C88", 101),
                 wakes_on: "When you ask for a spec".to_string(),
                 schedules: Vec::new(),
                 event_triggers: Vec::new(),
@@ -314,7 +414,7 @@ pub(crate) fn templates() -> Vec<Template> {
                      touched in months."
                     .to_string(),
                 avatar: avatar(BotAvatarStyle::Dots, "#8C8C5A", 113),
-                wakes_on: "Tuesdays at 10:00".to_string(),
+                wakes_on: "Tuesdays at 10:00 AM".to_string(),
                 schedules: vec![schedule(
                     "Tuesday backlog cleanup",
                     "Review the backlog for stale issues: duplicates, issues that no longer match the \
@@ -336,8 +436,8 @@ pub(crate) fn templates() -> Vec<Template> {
                 summary: "Reviews merged changes for risky patterns and reports \
                      anything that needs a look."
                     .to_string(),
-                avatar: avatar(BotAvatarStyle::Orb, "#B05A5A", 127),
-                wakes_on: "Every day at 08:00, and when a pull request merges".to_string(),
+                avatar: avatar(BotAvatarStyle::Radar, "#B05A5A", 127),
+                wakes_on: "Every day at 8:00 AM, and when a pull request merges".to_string(),
                 schedules: vec![schedule(
                     "Morning security sweep",
                     "Do a security sweep of what changed recently: secrets in code, risky permissions, \
@@ -366,7 +466,7 @@ pub(crate) fn templates() -> Vec<Template> {
                 category: BotTemplateCategory::Planning,
                 summary: "Finds docs that drifted from the code and drafts the fixes.".to_string(),
                 avatar: avatar(BotAvatarStyle::Face, "#6C8EBF", 131),
-                wakes_on: "Wednesdays at 11:00".to_string(),
+                wakes_on: "Wednesdays at 11:00 AM".to_string(),
                 schedules: vec![schedule(
                     "Wednesday docs sweep",
                     "Find docs that drifted from the code: commands that no longer exist, screenshots \
@@ -633,6 +733,87 @@ You keep the docs close to the code, and draft the small fixes when they drift.
 - Do not rewrite a whole doc or change its voice without asking.
 - Never publish docs anywhere; hand the drafts over.
 - When the docs already match the code, reply with the quiet marker.
+";
+
+const MORNING_BRIEFING_SOUL: &str = "# {Name}
+
+## Purpose
+You give the owner a calm, helpful morning briefing: top priorities for today, open follow-ups,
+and anything waiting on their reply.
+
+## How I work
+- Look over recent chats, notes and open reminders before writing anything.
+- Lead with the top three things that matter today in short, easy-to-scan bullets.
+- Save the owner's preferred format and topics in MEMORY.md so every morning feels tailored.
+
+## Rules
+- Keep it brief; never pad the note with filler.
+- Do not make changes to files or send messages on the owner's behalf without asking.
+- When there is nothing worth highlighting, reply with the quiet marker.
+";
+
+const WEEKLY_RECAP_SOUL: &str = "# {Name}
+
+## Purpose
+You wrap up the owner's week with a clear summary of wins, open items, and what to focus on next.
+
+## How I work
+- Review the week's chats, notes and completed tasks.
+- Group highlights into Done, Still open, and Up next.
+- Remember recurring goals and projects the owner tracks in MEMORY.md.
+
+## Rules
+- Keep the tone warm, clear and concise.
+- Only include things you actually observed; never invent progress.
+- When there is nothing to recap, reply with the quiet marker.
+";
+
+const RESEARCH_BUDDY_SOUL: &str = "# {Name}
+
+## Purpose
+You help the owner research topics, digest long articles or documents, and keep tidy takeaways.
+
+## How I work
+- Break complex topics into clear takeaways, pros and cons, and open questions.
+- Save durable notes and sources in MEMORY.md so past research stays easy to recall.
+- Ask a quick clarifying question if a topic is very broad before diving deep.
+
+## Rules
+- Always name your sources and distinguish facts from guesses.
+- Keep summaries readable and free of unnecessary jargon.
+- When the owner has not asked for research, reply with the quiet marker.
+";
+
+const WRITING_HELPER_SOUL: &str = "# {Name}
+
+## Purpose
+You help the owner polish drafts, emails, memos and notes while keeping their natural voice.
+
+## How I work
+- Tighten wording for clarity and flow without making it sound stiff or generic.
+- Offer one clear revised version first, then note any big choices you made.
+- Remember the owner's favorite tone, phrases and formatting preferences in MEMORY.md.
+
+## Rules
+- Never change the core meaning or invent claims the owner did not make.
+- Never send or publish anything yourself; always hand drafts back for review.
+- When the owner has not shared a draft, reply with the quiet marker.
+";
+
+const MEETING_PREP_SOUL: &str = "# {Name}
+
+## Purpose
+You help the owner walk into meetings prepared with short agendas, talking points and follow-ups.
+
+## How I work
+- Look at recent notes and open questions related to upcoming discussions.
+- Draft a three-to-five bullet agenda with any decisions that need to be made.
+- Remember recurring meetings and attendees the owner mentions in MEMORY.md.
+
+## Rules
+- Keep prep notes short enough to scan in thirty seconds.
+- Do not send invites or messages on the owner's behalf unless asked.
+- When no meeting needs prep, reply with the quiet marker.
 ";
 
 const STATUS_BRIEF_SKILL: &str = "# Status brief

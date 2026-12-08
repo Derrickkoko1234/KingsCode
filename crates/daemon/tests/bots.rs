@@ -1780,3 +1780,74 @@ async fn a_bot_notification_carries_the_bot_sound() {
     );
     assert_eq!(from_bot.sound, Some(BotNotificationTone::Bell));
 }
+
+#[tokio::test]
+async fn bot_skills_rpcs_and_custom_soul_on_create_round_trip() {
+    let (_data_dir, handle) = start_daemon().await;
+    let mut ws = connect(&handle).await;
+
+    let custom_soul = "# Auth Watcher\n\n## Purpose\nWatch auth files for risky diffs.\n";
+    let created = call_ok(
+        &mut ws,
+        "bots.create",
+        json!({
+            "name": "Auth Watcher",
+            "purpose": "Watch auth files",
+            "soul": custom_soul,
+            "avatar": { "style": "radar", "color": "#ef4444", "seed": 42 },
+            "modelSelection": { "agentId": "claude-code" },
+        }),
+    )
+    .await;
+    let bot = some_or_panic(created.get("bot"), "created bot");
+    let bot_id = str_field(bot, "id", "created").to_string();
+
+    let soul = call_ok(
+        &mut ws,
+        "bots.readHome",
+        json!({ "id": bot_id, "file": "soul" }),
+    )
+    .await;
+    assert_eq!(str_field(&soul, "content", "soul"), custom_soul);
+
+    let initial = call_ok(&mut ws, "bots.skills.list", json!({ "id": bot_id })).await;
+    let initial_list = some_or_panic(
+        initial.get("skills").and_then(Value::as_array),
+        "initial skills",
+    );
+    assert!(initial_list.is_empty());
+
+    call_ok(
+        &mut ws,
+        "bots.skills.write",
+        json!({
+            "id": bot_id,
+            "name": "auth-checklist.md",
+            "content": "# Auth checklist\n- Verify token scopes\n",
+        }),
+    )
+    .await;
+
+    let listed = call_ok(&mut ws, "bots.skills.list", json!({ "id": bot_id })).await;
+    let skills = some_or_panic(
+        listed.get("skills").and_then(Value::as_array),
+        "listed skills",
+    );
+    assert_eq!(skills.len(), 1);
+    let first = some_or_panic(skills.first(), "first skill");
+    assert_eq!(str_field(first, "name", "skill"), "auth-checklist.md");
+    assert!(str_field(first, "content", "skill").contains("Verify token scopes"));
+
+    call_ok(
+        &mut ws,
+        "bots.skills.delete",
+        json!({ "id": bot_id, "name": "auth-checklist.md" }),
+    )
+    .await;
+    let after = call_ok(&mut ws, "bots.skills.list", json!({ "id": bot_id })).await;
+    let remaining = some_or_panic(
+        after.get("skills").and_then(Value::as_array),
+        "remaining skills",
+    );
+    assert!(remaining.is_empty());
+}

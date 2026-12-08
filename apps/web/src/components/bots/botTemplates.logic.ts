@@ -8,12 +8,12 @@ import { msg } from "gt-react";
 
 import { m, type MessageResolver } from "../../i18n/messages";
 
-/** The gallery's categories, in the order it shows them. */
+/** The gallery's categories, in the order it shows them — everyday helpers first. */
 export const TEMPLATE_CATEGORY_ORDER: ReadonlyArray<BotTemplateCategory> = [
+  "personal",
+  "planning",
   "coding",
   "releases",
-  "planning",
-  "personal",
 ];
 
 /** One category's templates, under the heading that names it. */

@@ -388,7 +388,7 @@ export function BotTriggersTab({
               ) : null
             ) : schedules.length === 0 ? (
               <p className="py-1 text-xs text-muted-foreground">
-                {gt("No schedules yet — add one to wake the bot at a set time or from a webhook.")}
+                {gt("No schedules yet — pick a time for this bot to check in automatically.")}
               </p>
             ) : (
               <ul className="space-y-2">
@@ -428,7 +428,7 @@ export function BotTriggersTab({
             ) : triggers.length === 0 ? (
               <p className="py-1 text-xs text-muted-foreground">
                 {gt(
-                  "No event triggers yet — add one to wake the bot when something happens in KingsCode.",
+                  "No automatic triggers yet — add one to wake the bot whenever something happens in your workspace.",
                 )}
               </p>
             ) : (

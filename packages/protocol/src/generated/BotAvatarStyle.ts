@@ -3,4 +3,4 @@
 /**
  * The look of a bot's drawn avatar.
  */
-export type BotAvatarStyle = "orb" | "blob" | "face" | "dots";
+export type BotAvatarStyle = "orb" | "blob" | "face" | "dots" | "terminal" | "radar" | "prism";

@@ -7,7 +7,11 @@ import type { TaskModelSelection } from "./TaskModelSelection";
 /**
  * `bots.create`: every setting not given gets the bot defaults.
  */
-export type BotCreateInput = { name: string, purpose?: string, avatar?: BotAvatar, 
+export type BotCreateInput = { name: string, purpose?: string, 
+/**
+ * Optional initial SOUL.md content; when set, overrides the default seed.
+ */
+soul?: string, avatar?: BotAvatar, 
 /**
  * The template to start from; omitted creates a blank bot.
  */

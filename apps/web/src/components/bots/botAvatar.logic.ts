@@ -1,26 +1,77 @@
 /**
- * The pure parts of a bot's drawn avatar: its colors, the seeded random details that make two
- * bots of the same style look different, and the blob outlines the Blob style morphs between.
+ * The pure parts of a bot's drawn avatar: its colors, seeded random details across all seven
+ * styles, expressive terminal glyphs per mood, and the blob outlines the Blob style morphs between.
  */
 import type { BotAvatar, BotAvatarStyle } from "@kingscode/protocol";
 import { msg } from "gt-react";
 
 import { m, type MessageResolver } from "../../i18n/messages";
 
-/** What a bot is doing, which the avatar shows with its motion and color. */
-export type BotMood = "idle" | "working" | "needs-you" | "paused" | "failing";
+/** What a bot is doing, which the avatar shows with its motion, expression, and status accents. */
+export type BotMood =
+  | "idle"
+  | "waking"
+  | "working"
+  | "backup"
+  | "needs-you"
+  | "celebrating"
+  | "quiet"
+  | "paused"
+  | "failing";
 
-export const BOT_AVATAR_STYLES: ReadonlyArray<BotAvatarStyle> = ["orb", "blob", "face", "dots"];
+/** Short-lived interactive reactions driven by hovering nearby controls (Run, Pause, Delete). */
+export type BotAvatarReaction = "none" | "eager" | "sleepy" | "worried";
+
+export const BOT_AVATAR_STYLES: ReadonlyArray<BotAvatarStyle> = [
+  "orb",
+  "blob",
+  "face",
+  "dots",
+  "terminal",
+  "radar",
+  "prism",
+];
+
+/** Moods shown in the avatar picker so users can preview every state live. */
+export const BOT_PREVIEW_MOODS: ReadonlyArray<BotMood> = [
+  "idle",
+  "working",
+  "needs-you",
+  "celebrating",
+  "paused",
+  "failing",
+];
 
 const STYLE_LABELS = {
   orb: msg("Orb", { $context: "bot avatar style: a glowing sphere" }),
   blob: msg("Blob", { $context: "bot avatar style: a soft shape that changes form" }),
   face: msg("Face", { $context: "bot avatar style: a rounded face that blinks" }),
   dots: msg("Dots", { $context: "bot avatar style: a cluster of pulsing dots" }),
+  terminal: msg("Retro", {
+    $context: "bot avatar style: a friendly retro screen with expressive eyes",
+  }),
+  radar: msg("Radar", { $context: "bot avatar style: a gentle sweeping scanner" }),
+  prism: msg("Crystal", { $context: "bot avatar style: a faceted crystal with a soft ring" }),
+} as const;
+
+const MOOD_LABELS = {
+  idle: msg("Idle"),
+  waking: msg("Waking"),
+  working: msg("Working"),
+  backup: msg("Working"),
+  "needs-you": msg("Waiting"),
+  celebrating: msg("Done"),
+  quiet: msg("All clear"),
+  paused: msg("Sleeping"),
+  failing: msg("Stuck"),
 } as const;
 
 export function avatarStyleLabel(style: BotAvatarStyle, resolve: MessageResolver = m): string {
   return resolve(STYLE_LABELS[style]);
+}
+
+export function botMoodLabel(mood: BotMood, resolve: MessageResolver = m): string {
+  return resolve(MOOD_LABELS[mood]);
 }
 
 /** The colors the avatar picker offers; any `#rrggbb` color still draws. */
@@ -54,6 +105,12 @@ export function shuffledAvatar(avatar: BotAvatar, random: () => number = Math.ra
   let seed = Math.floor(random() * 10_000);
   if (seed === avatar.seed) seed = (seed + 1) % 10_000;
   return { ...avatar, seed };
+}
+
+/** Deterministic negative animation phase offset so sibling bots breathe and blink out of sync. */
+export function ambientPhaseOffsetSeconds(seed: number): number {
+  const random = seededRandom(seed ^ 0x51f2);
+  return -Math.round(random() * 60) / 10;
 }
 
 /** FNV-1a: a small, stable hash so the same key always draws the same avatar. */
@@ -232,5 +289,109 @@ export function faceFeatures(seed: number): FaceFeatures {
     eyes: random() < 0.5 ? "round" : "capsule",
     antenna: random() < 0.5,
     cheeks: random() < 0.6,
+  };
+}
+
+/** The Terminal (CRT) style's seeded details. */
+export interface TerminalFeatures {
+  readonly cornerRadius: number;
+  readonly hasStand: boolean;
+  readonly promptSymbol: ">" | "$" | "~";
+}
+
+export function terminalFeatures(seed: number): TerminalFeatures {
+  const random = seededRandom(seed ^ 0x1337);
+  const symbols: ReadonlyArray<">" | "$" | "~"> = [">", "$", "~"];
+  return {
+    cornerRadius: random() < 0.5 ? 10 : 14,
+    hasStand: random() < 0.65,
+    promptSymbol: symbols[Math.floor(random() * symbols.length)] ?? ">",
+  };
+}
+
+/** The retro ASCII face drawn on the CRT screen for a given mood and hover reaction. */
+export function terminalFaceForMood(
+  mood: BotMood,
+  reaction: BotAvatarReaction = "none",
+): { readonly glyph: string; readonly showCursor: boolean } {
+  if (reaction === "eager" && mood !== "paused") {
+    return { glyph: "!_!", showCursor: true };
+  }
+  if (reaction === "sleepy") {
+    return { glyph: "-_-", showCursor: false };
+  }
+  if (reaction === "worried") {
+    return { glyph: "o_O", showCursor: false };
+  }
+  switch (mood) {
+    case "waking":
+      return { glyph: "o_o", showCursor: true };
+    case "working":
+      return { glyph: ">_>", showCursor: true };
+    case "backup":
+      return { glyph: "~_~", showCursor: true };
+    case "needs-you":
+      return { glyph: "?_?", showCursor: false };
+    case "celebrating":
+      return { glyph: "^_^", showCursor: false };
+    case "quiet":
+      return { glyph: "._.", showCursor: false };
+    case "paused":
+      return { glyph: "-_-", showCursor: false };
+    case "failing":
+      return { glyph: "x_x", showCursor: false };
+    case "idle":
+      return { glyph: "•_•", showCursor: true };
+  }
+}
+
+/** One target blip on the Radar sentinel's scope. */
+export interface RadarBlip {
+  readonly x: number;
+  readonly y: number;
+  readonly r: number;
+  readonly delaySec: number;
+}
+
+export interface RadarFeatures {
+  readonly blips: ReadonlyArray<RadarBlip>;
+  readonly startAngle: number;
+  readonly rings: 2 | 3;
+}
+
+export function radarFeatures(seed: number): RadarFeatures {
+  const random = seededRandom(seed ^ 0x7a12);
+  const count = random() < 0.5 ? 2 : 3;
+  const blips: Array<RadarBlip> = [];
+  for (let index = 0; index < count; index += 1) {
+    const angle = (index / count) * Math.PI * 2 + random() * 1.4;
+    const dist = 7 + random() * 12;
+    blips.push({
+      x: Math.round((32 + Math.cos(angle) * dist) * 100) / 100,
+      y: Math.round((32 + Math.sin(angle) * dist) * 100) / 100,
+      r: index === 0 ? 2.4 : 1.8,
+      delaySec: Math.round((angle / (Math.PI * 2)) * 24) / 10,
+    });
+  }
+  return {
+    blips,
+    startAngle: Math.floor(random() * 360),
+    rings: random() < 0.5 ? 2 : 3,
+  };
+}
+
+/** The Prism wireframe crystal's seeded details. */
+export interface PrismFeatures {
+  readonly ringTilt: number;
+  readonly ringSkew: number;
+  readonly sides: 6 | 8;
+}
+
+export function prismFeatures(seed: number): PrismFeatures {
+  const random = seededRandom(seed ^ 0x4c91);
+  return {
+    ringTilt: Math.round(-35 + random() * 70),
+    ringSkew: Math.round(10 + random() * 5),
+    sides: random() < 0.5 ? 6 : 8,
   };
 }

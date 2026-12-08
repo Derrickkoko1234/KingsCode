@@ -8,8 +8,11 @@ function bot(overrides: Partial<Pick<Bot, "paused" | "disabledReason" | "consecu
   return { paused: false, disabledReason: null, consecutiveFailures: 0, ...overrides } as Bot;
 }
 
-function run(status: BotRun["status"]): BotRun {
-  return { status } as BotRun;
+function run(
+  status: BotRun["status"],
+  extra: Partial<Pick<BotRun, "usedBackup" | "finishedAt">> = {},
+): BotRun {
+  return { status, usedBackup: false, finishedAt: null, ...extra } as BotRun;
 }
 
 function question(): BotItem {
@@ -31,6 +34,8 @@ function summary(overrides: Partial<BotSummary>): BotSummary {
 }
 
 describe("botMood", () => {
+  const nowMs = Date.parse("2026-12-05T09:05:00.000Z");
+
   it("shows paused over everything else", () => {
     expect(botMood(bot({ paused: true }), summary({ runs: [run("running")] }))).toBe("paused");
   });
@@ -38,6 +43,12 @@ describe("botMood", () => {
   it("shows working over a waiting question", () => {
     expect(botMood(bot({}), summary({ runs: [run("queued")], items: [question()] }))).toBe(
       "working",
+    );
+  });
+
+  it("shows backup when an active run switched to a backup model", () => {
+    expect(botMood(bot({}), summary({ runs: [run("running", { usedBackup: true })] }))).toBe(
+      "backup",
     );
   });
 
@@ -49,6 +60,30 @@ describe("botMood", () => {
 
   it("shows failing when the latest run failed", () => {
     expect(botMood(bot({}), summary({ runs: [run("failed"), run("done")] }))).toBe("failing");
+  });
+
+  it("shows celebrating or quiet right after a run finishes", () => {
+    expect(
+      botMood(
+        bot({}),
+        summary({ runs: [run("done", { finishedAt: "2026-12-05T09:03:00.000Z" })] }),
+        nowMs,
+      ),
+    ).toBe("celebrating");
+    expect(
+      botMood(
+        bot({}),
+        summary({ runs: [run("quiet", { finishedAt: "2026-12-05T09:04:00.000Z" })] }),
+        nowMs,
+      ),
+    ).toBe("quiet");
+    expect(
+      botMood(
+        bot({}),
+        summary({ runs: [run("done", { finishedAt: "2026-12-05T08:00:00.000Z" })] }),
+        nowMs,
+      ),
+    ).toBe("idle");
   });
 
   it("is idle otherwise", () => {
@@ -78,6 +113,19 @@ describe("botStatusLine", () => {
       nowMs,
     );
     expect(line.startsWith("Next run ")).toBe(true);
+  });
+
+  it("says when a run is on a backup model or recently finished", () => {
+    expect(
+      botStatusLine(bot({}), summary({ runs: [run("running", { usedBackup: true })] }), nowMs),
+    ).toBe("Working on backup model");
+    expect(
+      botStatusLine(
+        bot({}),
+        summary({ runs: [run("quiet", { finishedAt: "2026-12-05T08:59:00.000Z" })] }),
+        nowMs,
+      ),
+    ).toBe("Checked in — all clear");
   });
 
   it("says it only runs on request when nothing wakes it", () => {

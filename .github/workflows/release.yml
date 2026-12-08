@@ -322,7 +322,11 @@ jobs:
           KINGSCODE_TELEMETRY_ENDPOINT: ${{ secrets.KINGSCODE_TELEMETRY_ENDPOINT }}
           KINGSCODE_POSTHOG_HOST: ${{ secrets.KINGSCODE_POSTHOG_HOST }}
           KINGSCODE_POSTHOG_API_KEY: ${{ secrets.KINGSCODE_POSTHOG_API_KEY }}
-        run: cargo build --release --locked -p kingscode-daemon --bin kingscode --target "${{ matrix.rust_target }}"
+        # `set-version` bumps the workspace crates in Cargo.toml; sync only their Cargo.lock entries
+        # (dependencies stay pinned) so `--locked` still guards against dependency drift.
+        run: |
+          cargo update --workspace
+          cargo build --release --locked -p kingscode-daemon --bin kingscode --target "${{ matrix.rust_target }}"
 
       - name: Package headless tarball
         run: |

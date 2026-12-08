@@ -60,6 +60,7 @@ export interface KingsCodePreviewRegistry {
   ) => Effect.Effect<void, PreviewClearProfileError>;
   readonly reportProfiles: (input: PreviewReportProfilesInput) => Effect.Effect<void>;
   readonly subscribeEvents: () => Stream.Stream<PreviewEvent>;
+  readonly hasTab: (threadId: string, tabId: string) => boolean;
   readonly closeThread: (threadId: string) => void;
 }
 
@@ -372,6 +373,8 @@ export function createKingsCodePreviewRegistry(
           (cleanup) => Effect.sync(cleanup),
         ),
       ),
+
+    hasTab: (threadId, tabId) => sessionsByThread.get(threadId)?.has(tabId) === true,
 
     closeThread: closeThreadInternal,
   };

@@ -138,7 +138,8 @@ pub async fn host_and_origin_guard(
     }
 
     if request.method() == Method::GET
-        && request.uri().path().starts_with("/api/assets/")
+        && (request.uri().path().starts_with("/api/assets/")
+            || request.uri().path() == "/api/preview-stream/download")
         && headers.get(header::ORIGIN).is_none()
     {
         return next.run(request).await;

@@ -14,6 +14,7 @@ mod delegation;
 mod html_render;
 mod html_render_bootstrap;
 mod model_choice;
+mod preview;
 mod secrets;
 mod threads;
 mod user;
@@ -37,10 +38,17 @@ pub struct ToolContext {
     pub ended: watch::Receiver<bool>,
 }
 
+/// Base64-encoded image returned alongside JSON tool metadata (e.g. `preview_snapshot`).
+pub struct ToolImage {
+    pub mime_type: &'static str,
+    pub data: String,
+}
+
 /// A tool's outcome. `Err` is a failure the agent should read and adapt to (bad input, missing
 /// thread, ...), reported as an MCP tool error rather than a protocol error.
 pub enum ToolResult {
     Ok(Value),
+    OkWithImages { value: Value, images: Vec<ToolImage> },
     Err(String),
 }
 
@@ -67,6 +75,7 @@ pub async fn list(ctx: &ToolContext) -> Vec<Value> {
         secrets::specs(),
         user::specs(),
         html_render::specs(),
+        preview::specs(),
         threads::specs(),
         delegation::specs(),
         background_tasks::specs(),
@@ -92,6 +101,17 @@ pub async fn call(ctx: &ToolContext, name: &str, args: Value) -> Option<ToolResu
         "request_secret" => secrets::request_secret(ctx, &args).await,
         "send_to_user" => user::send_to_user(&args),
         "html_render" => html_render::html_render(ctx, &args).await,
+        "preview_status" => preview::preview_status(ctx, &args).await,
+        "preview_open" => preview::preview_open(ctx, &args).await,
+        "preview_navigate" => preview::preview_navigate(ctx, &args).await,
+        "preview_snapshot" => preview::preview_snapshot(ctx, &args).await,
+        "preview_act" => preview::preview_act(ctx, &args).await,
+        "preview_evaluate" => preview::preview_evaluate(ctx, &args).await,
+        "preview_wait_for" => preview::preview_wait_for(ctx, &args).await,
+        "preview_resize" => preview::preview_resize(ctx, &args).await,
+        "preview_set_appearance" => preview::preview_set_appearance(ctx, &args).await,
+        "preview_dialog" => preview::preview_dialog(ctx, &args).await,
+        "t3_preview_close" => preview::preview_close(ctx, &args).await,
         "thread_list" => threads::thread_list(ctx, &args).await,
         "thread_read" => threads::thread_read(ctx, &args).await,
         "thread_launch" => threads::thread_launch(ctx, &args).await,

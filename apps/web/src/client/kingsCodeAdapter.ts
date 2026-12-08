@@ -289,11 +289,14 @@ import {
   type PreviewAdjustInput,
   type PreviewClearProfileInput,
   type PreviewCloseInput,
+  type PreviewEvent,
   type PreviewListInput,
+  type PreviewListResult,
   type PreviewOpenInput,
   type PreviewReportProfilesInput,
   type PreviewReportStatusInput,
   type PreviewResizeInput,
+  type PreviewSessionSnapshot,
   type Project as ContractProject,
   type ProjectEnsureScratchResult,
   type ProjectListEntriesInput,
@@ -2511,6 +2514,7 @@ export function mapSystemToServerConfig(
       pullRequests: true,
       pullRequestChecks: true,
       issues: true,
+      serverBrowser: true,
     },
   };
 
@@ -7522,6 +7526,20 @@ export function createKingsCodeRpcSessionLayer(
         setActiveKingsCodePullRequests(pullRequests);
         yield* Effect.addFinalizer(() => Effect.sync(() => setActiveKingsCodePullRequests(null)));
         const previewRegistry = createKingsCodePreviewRegistry();
+        const previewEventSubscribers = new Set<(event: PreviewEvent) => void>();
+        let previewTopicUnlisten: (() => void) | null = null;
+        const isBrowserUnavailableError = (cause: unknown): boolean => {
+          if (typeof cause === "object" && cause !== null && "code" in cause) {
+            if ((cause as { readonly code?: unknown }).code === "UNAVAILABLE") return true;
+          }
+          if (cause instanceof Error) {
+            return (
+              cause.message.includes("UNAVAILABLE") ||
+              cause.message.includes("No preview browser is available")
+            );
+          }
+          return false;
+        };
         const localServerSubscribers = new Set<(list: DiscoveredLocalServerList) => void>();
         let latestLocalServers: DiscoveredLocalServerList | null = null;
         let localServerTopicUnlisten: (() => void) | null = null;
@@ -12491,31 +12509,135 @@ export function createKingsCodeRpcSessionLayer(
               );
             }
             case WS_METHODS.previewOpen: {
-              return previewRegistry.open(payload as PreviewOpenInput);
+              const input = payload as PreviewOpenInput;
+              if (input.runtime === "desktop") {
+                return previewRegistry.open(input);
+              }
+              return runDaemonRpc<PreviewSessionSnapshot>("preview.open", input).pipe(
+                Effect.catch((err) =>
+                  isBrowserUnavailableError(err) &&
+                  typeof window !== "undefined" &&
+                  "__TAURI_INTERNALS__" in window
+                    ? previewRegistry.open({ ...input, runtime: "desktop" })
+                    : Effect.fail(err),
+                ),
+              );
             }
             case WS_METHODS.previewResize: {
-              return previewRegistry.resize(payload as PreviewResizeInput);
+              const input = payload as PreviewResizeInput;
+              if (previewRegistry.hasTab(input.threadId, input.tabId)) {
+                return previewRegistry.resize(input);
+              }
+              return runDaemonRpc<PreviewSessionSnapshot>("preview.resize", input);
             }
             case WS_METHODS.previewAdjust: {
-              return previewRegistry.adjust(payload as PreviewAdjustInput);
+              const input = payload as PreviewAdjustInput;
+              if (previewRegistry.hasTab(input.threadId, input.tabId)) {
+                return previewRegistry.adjust(input);
+              }
+              return runDaemonRpc<PreviewSessionSnapshot>("preview.adjust", input);
             }
             case WS_METHODS.previewClose: {
-              return previewRegistry.close(payload as PreviewCloseInput);
+              const input = payload as PreviewCloseInput;
+              if (input.tabId && previewRegistry.hasTab(input.threadId, input.tabId)) {
+                return previewRegistry.close(input);
+              }
+              return runDaemonRpc("preview.close", input).pipe(
+                Effect.tap(() => (input.tabId ? Effect.void : previewRegistry.close(input))),
+                Effect.asVoid,
+              );
             }
             case WS_METHODS.previewList: {
-              return previewRegistry.list(payload as PreviewListInput);
+              const input = payload as PreviewListInput;
+              return Effect.all([
+                runDaemonRpc<PreviewListResult>("preview.list", input).pipe(
+                  Effect.catch(() => previewRegistry.list(input)),
+                ),
+                previewRegistry.list(input),
+              ]).pipe(
+                Effect.map(([serverList, desktopList]) => {
+                  if (desktopList.sessions.length === 0) return serverList;
+                  const seen = new Set(serverList.sessions.map((s) => s.tabId));
+                  const merged = [
+                    ...serverList.sessions,
+                    ...desktopList.sessions.filter((s) => !seen.has(s.tabId)),
+                  ];
+                  return {
+                    ...serverList,
+                    sessions: merged,
+                  };
+                }),
+              );
             }
             case WS_METHODS.previewClearProfile: {
-              return previewRegistry.clearProfile(payload as PreviewClearProfileInput);
+              const input = payload as PreviewClearProfileInput;
+              return runDaemonRpc("preview.clear_profile", input).pipe(
+                Effect.catch(() => Effect.void),
+                Effect.flatMap(() =>
+                  previewRegistry.clearProfile(input).pipe(Effect.catch(() => Effect.void)),
+                ),
+              );
             }
             case WS_METHODS.previewReportProfiles: {
-              return previewRegistry.reportProfiles(payload as PreviewReportProfilesInput);
+              const input = payload as PreviewReportProfilesInput;
+              return runDaemonRpc("preview.report_profiles", input).pipe(
+                Effect.catch(() => Effect.void),
+                Effect.flatMap(() => previewRegistry.reportProfiles(input)),
+              );
             }
             case WS_METHODS.previewReportStatus: {
-              return previewRegistry.reportStatus(payload as PreviewReportStatusInput);
+              const input = payload as PreviewReportStatusInput;
+              if (previewRegistry.hasTab(input.threadId, input.tabId)) {
+                return previewRegistry.reportStatus(input);
+              }
+              return Effect.void;
             }
             case WS_METHODS.subscribePreviewEvents: {
-              return previewRegistry.subscribeEvents();
+              const daemonStream = Stream.callback<PreviewEvent, Error>((queue) =>
+                Effect.acquireRelease(
+                  Effect.sync(() => {
+                    let active = true;
+                    const listener = (event: PreviewEvent) => {
+                      if (!active) return;
+                      Queue.offerUnsafe(queue, event);
+                    };
+                    const wasEmpty = previewEventSubscribers.size === 0;
+                    previewEventSubscribers.add(listener);
+                    if (wasEmpty) {
+                      previewTopicUnlisten = daemonClient.subscribeTopic(
+                        "preview_events",
+                        (raw) => {
+                          const event = raw as PreviewEvent;
+                          for (const sub of previewEventSubscribers) {
+                            sub(event);
+                          }
+                        },
+                      );
+                      void daemonClient.request("preview.subscribe", {}).catch((err) => {
+                        if (active) {
+                          Queue.failCauseUnsafe(
+                            queue,
+                            Cause.fail(err instanceof Error ? err : new Error(String(err))),
+                          );
+                        }
+                      });
+                    }
+                    return () => {
+                      active = false;
+                      previewEventSubscribers.delete(listener);
+                      if (previewEventSubscribers.size === 0) {
+                        if (previewTopicUnlisten) {
+                          previewTopicUnlisten();
+                          previewTopicUnlisten = null;
+                        }
+                        void daemonClient.request("preview.unsubscribe", {}).catch(() => undefined);
+                      }
+                    };
+                  }),
+                  (cleanup) => Effect.sync(cleanup),
+                ),
+              );
+              return Stream.merge(daemonStream, previewRegistry.subscribeEvents());
             }
             case WS_METHODS.subscribeDiscoveredLocalServers: {
               return Stream.callback<DiscoveredLocalServerList, Error>((queue) =>

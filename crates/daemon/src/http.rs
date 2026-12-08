@@ -53,6 +53,18 @@ impl CapabilityToken for AssetAccessToken {
     }
 }
 
+/// Short-lived reusable ticket for media / preview-stream WebSocket and HTTP routes.
+#[derive(Debug, Clone)]
+pub struct MediaTicket {
+    pub expires_at_ms: i64,
+}
+
+impl CapabilityToken for MediaTicket {
+    fn expires_at_ms(&self) -> i64 {
+        self.expires_at_ms
+    }
+}
+
 /// Drops every token that expired before `now_ms`, and reclaims excess map capacity once the
 /// map is mostly empty.
 pub fn prune_expired_tokens<T: CapabilityToken>(map: &mut HashMap<String, T>, now_ms: i64) {
@@ -84,10 +96,11 @@ pub fn insert_capability_token<T: CapabilityToken>(
     map.insert(token, value);
 }
 
-/// Prunes expired tokens from both capability maps.
+/// Prunes expired tokens from all capability maps.
 pub fn sweep_capability_tokens(state: &DaemonState, now_ms: i64) {
     prune_expired_tokens(&mut state.upload_tokens.lock(), now_ms);
     prune_expired_tokens(&mut state.asset_tokens.lock(), now_ms);
+    prune_expired_tokens(&mut state.media_tickets.lock(), now_ms);
 }
 
 /// Sweeps expired capability tokens every `CAPABILITY_TOKEN_SWEEP_INTERVAL` until shutdown, so
@@ -1004,6 +1017,40 @@ fn build_asset_response(
         h.insert(header::CONTENT_DISPOSITION, cd);
     }
     resp
+}
+
+/// Validates a short-lived media / preview-stream ticket without consuming it so a single ticket
+/// can cover WebSocket stream reconnects, uploads, and downloads until expiry.
+pub fn validate_media_ticket(state: &DaemonState, ticket: &str, now_ms: i64) -> bool {
+    let mut guard = state.media_tickets.lock();
+    prune_expired_tokens(&mut guard, now_ms);
+    match guard.get(ticket) {
+        Some(entry) => entry.expires_at_ms >= now_ms,
+        None => false,
+    }
+}
+
+/// `POST /api/auth/websocket-ticket` and `POST /api/auth/websocket-ticket/{use}`.
+///
+/// Mints a short-lived reusable ticket matching `AuthWebSocketTicketResult` in `@t3tools/contracts`.
+pub async fn websocket_ticket_handler(State(state): State<Arc<DaemonState>>) -> impl IntoResponse {
+    let now_ms = now_epoch_ms();
+    let expires_at_ms = now_ms.saturating_add(CAPABILITY_TOKEN_TTL_MS);
+    let ticket = Uuid::new_v4().to_string();
+    insert_capability_token(
+        &mut state.media_tickets.lock(),
+        ticket.clone(),
+        MediaTicket { expires_at_ms },
+        now_ms,
+    );
+    let expires_at = match jiff::Timestamp::from_millisecond(expires_at_ms) {
+        Ok(ts) => ts.to_string(),
+        Err(_) => jiff::Timestamp::now().to_string(),
+    };
+    Json(json!({
+        "ticket": ticket,
+        "expiresAt": expires_at,
+    }))
 }
 
 #[cfg(test)]

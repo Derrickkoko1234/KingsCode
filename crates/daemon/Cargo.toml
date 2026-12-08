@@ -25,6 +25,7 @@ futures-util.workspace = true
 getrandom.workspace = true
 jiff.workspace = true
 kingscode-agents = { path = "../agents" }
+kingscode-browser = { path = "../browser" }
 kingscode-core = { path = "../core" }
 kingscode-env = { path = "../env" }
 kingscode-git = { path = "../git" }

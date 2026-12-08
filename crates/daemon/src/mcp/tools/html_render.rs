@@ -353,7 +353,7 @@ mod tests {
         .await;
 
         let payload = match result {
-            ToolResult::Ok(value) => value,
+            ToolResult::Ok(value) | ToolResult::OkWithImages { value, .. } => value,
             ToolResult::Err(err) => panic!("expected Ok result, got Err({err})"),
         };
         let Some(html_render) = payload.get("htmlRender") else {

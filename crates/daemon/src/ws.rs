@@ -623,6 +623,16 @@ impl ConnectionSubscriptions {
         }
     }
 
+    pub(crate) fn remove_topic_task(&self, topic: &str, req_seq: u64) {
+        let removed = {
+            let mut guard = self.inner.lock();
+            guard.topics.remove(topic, req_seq)
+        };
+        if let Some(task) = removed {
+            task.abort();
+        }
+    }
+
     fn clear_all(&self, state: &DaemonState) {
         let (
             thread_tasks,
@@ -1596,6 +1606,7 @@ async fn dispatch_rpc_inner(
             // Stop the session first so a final post-turn checkpoint cannot recreate refs
             // after they are deleted below.
             state.agent_manager.evict_session(&parsed.thread_id).await;
+            state.browser.close_tabs(&parsed.thread_id, None).await;
             let pre_delete = match state.store.get_thread(&parsed.thread_id).await {
                 Ok(t) => state
                     .store
@@ -2384,6 +2395,10 @@ async fn dispatch_rpc_inner(
         }
         other if other.starts_with("pty.") => {
             crate::pty_rpc::dispatch_pty_rpc(state, other, params, reply_tx, subs, req_seq).await
+        }
+        other if other.starts_with("preview.") => {
+            crate::preview_rpc::dispatch_preview_rpc(state, other, params, reply_tx, subs, req_seq)
+                .await
         }
         other
             if other == "thread.worktree_occupants"

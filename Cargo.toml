@@ -9,6 +9,7 @@ members = [
   "crates/pty",
   "crates/usage",
   "crates/agents",
+  "crates/browser",
   "crates/daemon",
   "apps/desktop/src-tauri",
 ]
@@ -53,6 +54,7 @@ sysinfo = "0.33"
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = "0.26"
 tokio-util = { version = "0.7", features = ["codec"] }
 tower = { version = "0.5", features = ["util"] }
 tracing = "0.1"

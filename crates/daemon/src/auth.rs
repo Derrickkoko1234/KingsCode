@@ -547,7 +547,9 @@ impl AuthRuntime {
     pub fn peek_media_ticket(&self, raw_ticket: &str, now_ms: i64) -> Option<AuthContext> {
         let hash = sha256_hex(raw_ticket);
         let mut map = self.ws_tickets.lock();
-        let ticket = map.get(&hash)?;
+        let Some(ticket) = map.get(&hash) else {
+            return None;
+        };
         if ticket.expires_at_ms <= now_ms {
             map.remove(&hash);
             return None;

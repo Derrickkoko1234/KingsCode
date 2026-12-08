@@ -368,7 +368,20 @@ mod tests {
             agent_for(&settings, SessionSource::Claude).as_deref(),
             Some("claude-code")
         );
-        // No native Codex agent by default, so the Codex ACP adapter resumes it.
+        // Default Codex agent runs the native `codex` CLI and matches directly.
+        assert_eq!(
+            agent_for(&settings, SessionSource::Codex).as_deref(),
+            Some("codex-acp")
+        );
+        // When the built-in Codex slot still uses `codex-acp`, a separate native Codex CLI
+        // agent is preferred over the ACP adapter.
+        if let Some(codex_acp) = settings
+            .acp_agents
+            .iter_mut()
+            .find(|agent| agent.id == "codex-acp")
+        {
+            codex_acp.command = "codex-acp".to_string();
+        }
         assert_eq!(
             agent_for(&settings, SessionSource::Codex).as_deref(),
             Some("codex-acp")

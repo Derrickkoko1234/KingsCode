@@ -2126,6 +2126,26 @@ describe("kingsCodeAdapter", () => {
     expect(auth.scopes?.length).toBeGreaterThan(0);
   });
 
+  it("shows the PATH error instead of in-app install guidance when managed install is unavailable", () => {
+    const windowsInfo = { ...sampleSystemInfo(), os: "windows", arch: "x86_64" };
+    const baseHealth = sampleEnvHealth();
+    const envHealth: EnvHealth = {
+      ...baseHealth,
+      acpAgents: baseHealth.acpAgents.map((agent) =>
+        agent.command === "codex-acp"
+          ? { ...agent, error: "'codex-acp' was not found on PATH" }
+          : agent,
+      ),
+    };
+    const config = mapSystemToServerConfig(windowsInfo, envHealth, sampleAppSettings());
+
+    const codex = config.providers.find((p) => p.instanceId === "codex");
+    expect(codex?.installed).toBe(false);
+    expect(codex?.setup).toBeUndefined();
+    expect(codex?.message).toBe("'codex-acp' was not found on PATH");
+    expect(codex?.displayName).toBe("Codex");
+  });
+
   it("saves provider instance changes to the daemon's ACP agents", () => {
     const agents = sampleAppSettings().acpAgents;
     const claudeDriver = ProviderDriverKind.make("claudeAgent");
@@ -2349,8 +2369,8 @@ describe("kingsCodeAdapter", () => {
       },
     });
     expect(cleared.find((agent) => agent.id === "codex-acp")).toMatchObject({
-      displayName: "Codex (ACP)",
-      command: "codex-acp",
+      displayName: "Codex",
+      command: "codex",
       args: [],
       env: [{ name: "OPENAI_API_KEY", value: "sk-test" }],
     });

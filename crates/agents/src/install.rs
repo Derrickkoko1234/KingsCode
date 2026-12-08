@@ -156,9 +156,17 @@ pub(crate) fn is_registry_agent_id(id: &str) -> bool {
 /// registry agent's `kingscode-acp-<id>` command. A custom path never reaches the launcher.
 pub(crate) fn install_spec_for(agent: &AcpAgentConfig) -> Option<InstallSpec> {
     let command = agent.command.trim();
+    // Default Codex uses the native `codex` CLI when present; when neither `codex` nor
+    // `codex-acp` is installed, KingsCode's managed install fetches the `codex-acp` adapter
+    // which `resolve_agent_command_in_env` then falls back to.
+    let lookup = if command == "codex" {
+        "codex-acp"
+    } else {
+        command
+    };
     if let Some(builtin) = BUILTIN_INSTALLS
         .iter()
-        .find(|builtin| builtin.command == command)
+        .find(|builtin| builtin.command == lookup)
     {
         return Some(InstallSpec {
             command: builtin.command.to_string(),
@@ -1884,6 +1892,9 @@ mod tests {
 
     #[test]
     fn offers_installs_for_built_in_and_registry_commands() {
+        assert_eq!(spec("codex").command, "codex-acp");
+        assert_eq!(spec("codex").registry_id, "codex-acp");
+        assert_eq!(spec("codex-acp").registry_id, "codex-acp");
         assert_eq!(spec("kiro-cli").registry_id, "kiro");
         assert_eq!(spec("cursor-agent").registry_id, "cursor");
         assert_eq!(spec(" grok ").registry_id, "grok-build");

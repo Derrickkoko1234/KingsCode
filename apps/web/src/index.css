@@ -2875,20 +2875,64 @@ code {
   }
 }
 
-/* Bot avatars (components/bots/BotAvatar.tsx): idle breathing, a faster swirl while working,
-   an amber ring that pulses while the bot needs you, and gray stillness while paused. Only
-   transforms and opacity move, so many avatars on one page stay cheap. */
+/* Bot avatars & ambient motion (components/bots/BotAvatar.tsx, BotPipelineStrip.tsx, BotsHome.tsx):
+   Only transforms, opacity, and filter move so many live avatars on one page stay cheap. */
 .bot-avatar {
   --bot-avatar-speed: 1;
+  --bot-avatar-phase: 0s;
+  --bot-look-x: 0px;
+  --bot-look-y: 0px;
 }
 .bot-avatar[data-mood="working"] {
   --bot-avatar-speed: 0.35;
 }
-.bot-avatar[data-mood="paused"] .bot-avatar-art {
-  filter: grayscale(1);
-  opacity: 0.55;
+.bot-avatar[data-mood="waking"] {
+  --bot-avatar-speed: 0.45;
 }
-.bot-avatar-ring {
+.bot-avatar[data-mood="backup"] {
+  --bot-avatar-speed: 0.7;
+}
+.bot-avatar[data-mood="celebrating"] {
+  --bot-avatar-speed: 0.45;
+}
+.bot-avatar[data-mood="paused"] {
+  --bot-avatar-speed: 1.8;
+}
+.bot-avatar[data-mood="paused"] .bot-avatar-stage {
+  filter: saturate(0.35) brightness(0.85);
+  opacity: 0.78;
+  transform: translateY(2px) scale(0.96);
+  transition:
+    transform 280ms ease,
+    filter 280ms ease,
+    opacity 280ms ease;
+}
+.bot-avatar[data-interactive="true"] {
+  transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.bot-avatar[data-interactive="true"]:hover {
+  transform: translateY(-1.5px) scale(1.04);
+}
+.bot-avatar[data-reaction="eager"] .bot-avatar-stage {
+  transform: translateY(-2.5px) scale(1.06);
+  transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.bot-avatar[data-reaction="sleepy"] .bot-avatar-stage {
+  transform: translateY(2px) scale(0.95);
+  opacity: 0.8;
+  transition:
+    transform 240ms ease,
+    opacity 240ms ease;
+}
+.bot-avatar[data-reaction="worried"] .bot-avatar-stage {
+  animation: bot-avatar-shiver 0.38s ease-in-out infinite;
+}
+.bot-avatar-look-target {
+  transform: translate(var(--bot-look-x), var(--bot-look-y));
+  transition: transform 120ms ease-out;
+}
+.bot-avatar-ring,
+.bot-avatar-ring-secondary {
   position: absolute;
   inset: -3px;
   border-radius: 9999px;
@@ -2898,47 +2942,157 @@ code {
   pointer-events: none;
 }
 .bot-avatar[data-mood="needs-you"] .bot-avatar-ring,
-.bot-avatar[data-mood="failing"] .bot-avatar-ring {
+.bot-avatar[data-mood="failing"] .bot-avatar-ring,
+.bot-avatar[data-mood="working"] .bot-avatar-ring,
+.bot-avatar[data-mood="waking"] .bot-avatar-ring,
+.bot-avatar[data-mood="celebrating"] .bot-avatar-ring,
+.bot-avatar[data-mood="quiet"] .bot-avatar-ring {
   opacity: 1;
 }
-.bot-avatar-spin {
+.bot-avatar-spin,
+.bot-avatar-orbit,
+.bot-avatar-cooldown,
+.bot-avatar-radar-sweep,
+.bot-avatar-prism-ring,
+.bot-avatar-dots-orbit {
   transform-box: view-box;
   transform-origin: 32px 32px;
 }
+.bot-avatar-stage,
 .bot-avatar-breathe,
 .bot-avatar-glow,
 .bot-avatar-eye,
 .bot-avatar-eyes,
 .bot-avatar-dot,
-.bot-avatar-antenna {
+.bot-avatar-antenna,
+.bot-avatar-core-pulse,
+.bot-avatar-question,
+.bot-avatar-sparkle,
+.bot-avatar-radar-blip,
+.bot-avatar-quiet-badge,
+.bot-avatar-alert-badge {
   transform-box: fill-box;
   transform-origin: center;
 }
 .bot-avatar[data-animate="true"] .bot-avatar-breathe {
   animation: bot-avatar-breathe calc(4.2s * var(--bot-avatar-speed)) ease-in-out infinite;
+  animation-delay: var(--bot-avatar-phase);
 }
 .bot-avatar[data-animate="true"] .bot-avatar-glow {
   animation: bot-avatar-glow calc(4.2s * var(--bot-avatar-speed)) ease-in-out infinite;
+  animation-delay: var(--bot-avatar-phase);
 }
 .bot-avatar[data-animate="true"] .bot-avatar-spin {
   animation: bot-avatar-spin calc(14s * var(--bot-avatar-speed)) linear infinite;
 }
 .bot-avatar[data-animate="true"] .bot-avatar-eye {
   animation: bot-avatar-blink 5.5s ease-in-out infinite;
+  animation-delay: var(--bot-avatar-phase);
 }
 .bot-avatar[data-animate="true"][data-mood="working"] .bot-avatar-eyes {
-  animation: bot-avatar-look 2.6s ease-in-out infinite;
+  animation: bot-avatar-look 2.2s ease-in-out infinite;
+}
+.bot-avatar[data-animate="true"][data-mood="needs-you"] .bot-avatar-stage {
+  animation: bot-avatar-tilt 2.6s ease-in-out infinite;
+}
+.bot-avatar[data-animate="true"][data-mood="celebrating"] .bot-avatar-stage {
+  animation: bot-avatar-hop 1.4s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+.bot-avatar[data-animate="true"][data-mood="waking"] .bot-avatar-stage {
+  animation: bot-avatar-hop 0.9s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+.bot-avatar[data-animate="true"][data-mood="failing"] .bot-avatar-stage {
+  animation: bot-avatar-glitch 3.2s ease-in-out infinite;
 }
 .bot-avatar[data-animate="true"] .bot-avatar-antenna {
   transform-origin: 50% 100%;
   animation: bot-avatar-sway calc(3.2s * var(--bot-avatar-speed)) ease-in-out infinite;
+  animation-delay: var(--bot-avatar-phase);
 }
 .bot-avatar[data-animate="true"] .bot-avatar-dot {
-  animation: bot-avatar-dot calc(1.6s * var(--bot-avatar-speed) + 0.6s) ease-in-out infinite;
+  animation: bot-avatar-dot calc(1.6s * var(--bot-avatar-speed) + 0.55s) ease-in-out infinite;
+}
+.bot-avatar[data-animate="true"] .bot-avatar-dots-orbit {
+  animation: bot-avatar-spin 6.5s linear infinite;
+}
+.bot-avatar[data-animate="true"] .bot-avatar-core-pulse {
+  animation: bot-avatar-core-pulse 1.6s ease-in-out infinite;
+}
+.bot-avatar[data-animate="true"] .bot-avatar-orbit {
+  animation: bot-avatar-spin 2.8s linear infinite;
+}
+.bot-avatar[data-animate="true"] .bot-avatar-cooldown {
+  animation: bot-avatar-spin 5.5s linear infinite;
+}
+.bot-avatar[data-animate="true"] .bot-avatar-radar-sweep {
+  animation: bot-avatar-spin calc(4.8s * var(--bot-avatar-speed)) linear infinite;
+}
+.bot-avatar[data-animate="true"] .bot-avatar-radar-blip {
+  animation: bot-avatar-blip calc(4.8s * var(--bot-avatar-speed)) ease-out infinite;
+}
+.bot-avatar[data-animate="true"] .bot-avatar-prism-ring {
+  animation: bot-avatar-prism-ring calc(9s * var(--bot-avatar-speed)) linear infinite;
+}
+.bot-avatar[data-animate="true"] .bot-avatar-scanline {
+  animation: bot-avatar-scanline calc(3.6s * var(--bot-avatar-speed)) linear infinite;
+}
+.bot-avatar[data-animate="true"] .bot-avatar-cursor {
+  animation: bot-avatar-cursor 1.05s steps(2, start) infinite;
+}
+.bot-avatar[data-animate="true"] .bot-avatar-zzz {
+  opacity: 0;
+  animation: bot-avatar-zzz 3.2s ease-out infinite;
+}
+.bot-avatar[data-animate="true"] .bot-avatar-zzz-2 {
+  animation-delay: 0.9s;
+}
+.bot-avatar[data-animate="true"] .bot-avatar-zzz-3 {
+  animation-delay: 1.8s;
+}
+.bot-avatar[data-animate="true"] .bot-avatar-question {
+  animation: bot-avatar-bob 1.5s ease-in-out infinite;
+}
+.bot-avatar[data-animate="true"] .bot-avatar-sparkle {
+  animation: bot-avatar-sparkle 1.6s ease-in-out infinite;
+}
+.bot-avatar[data-animate="true"] .bot-avatar-sparkle-2 {
+  animation-delay: 0.35s;
+}
+.bot-avatar[data-animate="true"] .bot-avatar-sparkle-3 {
+  animation-delay: 0.7s;
+}
+.bot-avatar[data-animate="true"] .bot-avatar-sparkle-4 {
+  animation-delay: 1.05s;
 }
 .bot-avatar[data-animate="true"][data-mood="needs-you"] .bot-avatar-ring {
   animation: bot-avatar-ring 1.8s ease-out infinite;
 }
+.bot-avatar[data-animate="true"][data-mood="working"] .bot-avatar-ring {
+  animation: bot-avatar-ring 2.1s ease-out infinite;
+}
+.bot-avatar[data-animate="true"][data-mood="working"] .bot-avatar-ring-secondary {
+  opacity: 0.85;
+  animation: bot-avatar-ring 2.1s ease-out 1.05s infinite;
+}
+.bot-avatar[data-animate="true"][data-mood="waking"] .bot-avatar-ring {
+  animation: bot-avatar-ring 1.2s ease-out infinite;
+}
+.bot-avatar[data-animate="true"][data-mood="celebrating"] .bot-avatar-ring,
+.bot-avatar[data-animate="true"][data-mood="quiet"] .bot-avatar-ring {
+  animation: bot-avatar-ring 2.4s ease-out infinite;
+}
+
+/* Living bot cards & pipeline circuit animations */
+.bot-card-working {
+  position: relative;
+  box-shadow:
+    0 0 0 1px color-mix(in srgb, var(--bot-card-color, var(--primary)) 40%, transparent),
+    0 8px 24px -12px color-mix(in srgb, var(--bot-card-color, var(--primary)) 35%, transparent);
+}
+.bot-pipeline-pulse {
+  animation: bot-pipeline-pulse 2.4s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
 @keyframes bot-avatar-breathe {
   0%,
   100% {
@@ -2964,6 +3118,20 @@ code {
     rotate: 360deg;
   }
 }
+@keyframes bot-avatar-prism-ring {
+  0% {
+    rotate: 0deg;
+    scale: 1;
+  }
+  50% {
+    rotate: 180deg;
+    scale: 1.05;
+  }
+  100% {
+    rotate: 360deg;
+    scale: 1;
+  }
+}
 @keyframes bot-avatar-blink {
   0%,
   92%,
@@ -2979,11 +3147,11 @@ code {
   100% {
     translate: 0 0;
   }
-  30% {
-    translate: -2.5px 0;
+  28% {
+    translate: -2.6px 0;
   }
-  65% {
-    translate: 2.5px 0;
+  66% {
+    translate: 2.6px 0;
   }
 }
 @keyframes bot-avatar-sway {
@@ -3002,22 +3170,169 @@ code {
     opacity: 0.7;
   }
   40% {
-    scale: 1.08;
+    scale: 1.1;
     opacity: 1;
   }
 }
 @keyframes bot-avatar-ring {
   0% {
     scale: 0.92;
+    opacity: 0.95;
+  }
+  100% {
+    scale: 1.28;
+    opacity: 0;
+  }
+}
+@keyframes bot-avatar-core-pulse {
+  0%,
+  100% {
+    scale: 0.88;
+    opacity: 0.22;
+  }
+  50% {
+    scale: 1.15;
+    opacity: 0.5;
+  }
+}
+@keyframes bot-avatar-scanline {
+  0% {
+    transform: translateY(-2px);
+    opacity: 0.22;
+  }
+  100% {
+    transform: translateY(32px);
+    opacity: 0.05;
+  }
+}
+@keyframes bot-avatar-cursor {
+  0%,
+  49% {
+    opacity: 1;
+  }
+  50%,
+  100% {
+    opacity: 0;
+  }
+}
+@keyframes bot-avatar-blip {
+  0%,
+  10% {
+    opacity: 1;
+    scale: 1.25;
+  }
+  70%,
+  100% {
+    opacity: 0.2;
+    scale: 0.85;
+  }
+}
+@keyframes bot-avatar-zzz {
+  0% {
+    opacity: 0;
+    transform: translate(0, 4px) scale(0.75);
+  }
+  25% {
+    opacity: 0.9;
+  }
+  100% {
+    opacity: 0;
+    transform: translate(4px, -9px) scale(1.1);
+  }
+}
+@keyframes bot-avatar-bob {
+  0%,
+  100% {
+    transform: translateY(0);
+  }
+  50% {
+    transform: translateY(-3px) scale(1.06);
+  }
+}
+@keyframes bot-avatar-tilt {
+  0%,
+  100% {
+    rotate: 0deg;
+  }
+  30% {
+    rotate: -5deg;
+  }
+  70% {
+    rotate: 4deg;
+  }
+}
+@keyframes bot-avatar-hop {
+  0%,
+  100% {
+    transform: translateY(0) scale(1, 1);
+  }
+  25% {
+    transform: translateY(1.5px) scale(1.05, 0.94);
+  }
+  55% {
+    transform: translateY(-4px) scale(0.97, 1.05);
+  }
+}
+@keyframes bot-avatar-sparkle {
+  0%,
+  100% {
+    opacity: 0.25;
+    scale: 0.65;
+  }
+  50% {
+    opacity: 1;
+    scale: 1.18;
+  }
+}
+@keyframes bot-avatar-glitch {
+  0%,
+  84%,
+  100% {
+    transform: translateX(0);
+  }
+  87% {
+    transform: translateX(-2px);
+  }
+  90% {
+    transform: translateX(2.5px);
+  }
+  93% {
+    transform: translateX(-1.5px);
+  }
+  96% {
+    transform: translateX(1px);
+  }
+}
+@keyframes bot-avatar-shiver {
+  0%,
+  100% {
+    transform: translateX(0);
+  }
+  25% {
+    transform: translateX(-1.2px);
+  }
+  75% {
+    transform: translateX(1.2px);
+  }
+}
+@keyframes bot-pipeline-pulse {
+  0% {
+    transform: translateX(-100%);
+    opacity: 0;
+  }
+  15%,
+  85% {
     opacity: 1;
   }
   100% {
-    scale: 1.25;
+    transform: translateX(260%);
     opacity: 0;
   }
 }
 @media (prefers-reduced-motion: reduce) {
-  .bot-avatar * {
+  .bot-avatar *,
+  .bot-pipeline-pulse {
     animation: none !important;
+    transition: none !important;
   }
 }

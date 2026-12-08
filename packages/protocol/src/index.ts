@@ -140,6 +140,13 @@ export type { BotScheduleUpsertInput } from "./generated/BotScheduleUpsertInput"
 export type { BotSchedulesListInput } from "./generated/BotSchedulesListInput";
 export type { BotSchedulesListResult } from "./generated/BotSchedulesListResult";
 export type { BotSetPausedInput } from "./generated/BotSetPausedInput";
+export type { BotSkill } from "./generated/BotSkill";
+export type { BotSkillDeleteInput } from "./generated/BotSkillDeleteInput";
+export type { BotSkillDeleteResult } from "./generated/BotSkillDeleteResult";
+export type { BotSkillWriteInput } from "./generated/BotSkillWriteInput";
+export type { BotSkillWriteResult } from "./generated/BotSkillWriteResult";
+export type { BotSkillsListInput } from "./generated/BotSkillsListInput";
+export type { BotSkillsListResult } from "./generated/BotSkillsListResult";
 export type { BotTemplate } from "./generated/BotTemplate";
 export type { BotTemplateCategory } from "./generated/BotTemplateCategory";
 export type { BotTemplateEventTrigger } from "./generated/BotTemplateEventTrigger";

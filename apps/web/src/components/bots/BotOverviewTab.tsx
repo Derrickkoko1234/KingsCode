@@ -1,30 +1,43 @@
 /**
- * A bot at a glance: the questions it is waiting on (answerable right here), what it does and
- * when, the model it runs on, the tasks it is working on, and its recent activity.
+ * A bot at a glance: the run it is on right now, the questions it is waiting on (answerable
+ * right here), its trigger → bot → output pipeline, the tasks it is working on, and its recent
+ * activity.
  */
-import type { Bot, BotItem } from "@kingscode/protocol";
+import type { Bot, BotItem, BotRun } from "@kingscode/protocol";
+import { formatDuration } from "@t3tools/shared/orchestrationTiming";
 import { useNavigate } from "@tanstack/react-router";
 import { useGT, useMessages } from "gt-react";
-import { BrainIcon, CalendarClockIcon, CircleHelpIcon } from "lucide-react";
+import { CheckIcon, CircleHelpIcon, MessageSquareIcon } from "lucide-react";
 import { useState } from "react";
 
+import { useNowMinute } from "../../hooks/useNowMinute";
+import { useNowSecond } from "../../hooks/useNowSecond";
+import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { Textarea } from "../ui/textarea";
 import { BotActivityTab } from "./BotActivityTab";
 import { BotItemsTab } from "./BotItemsTab";
 import { useBotModelChoices } from "./BotModelPicker";
+import { BotPipelineStrip } from "./BotPipelineStrip";
+import { runSubjectLabel } from "./botActivity.logic";
+import type { BotMood } from "./botAvatar.logic";
 import { validateItemAnswer } from "./botItems.logic";
-import {
-  type BotSummary,
-  modelSelectionLabel,
-  needsYouItems,
-  selectionEffort,
-  wakeDescriptions,
-} from "./botStatus.logic";
+import { activeBotRun, type BotSummary, needsYouItems } from "./botStatus.logic";
 import { answerBotItem } from "./useBots";
 
 /** How many runs the Overview lists. */
 const RECENT_RUNS = 5;
+
+/** How long "Answer sent — waking…" stays up when no new run shows up. */
+const ANSWER_NOTICE_MS = 2 * 60_000;
+
+/** Answers sent from this tab, hidden from the questions until the summary catches up. */
+interface SentAnswers {
+  readonly itemIds: ReadonlySet<string>;
+  /** The runs the bot had when the last answer went, so a new one ends the notice. */
+  readonly runIdsBefore: ReadonlySet<string>;
+  readonly sentAtMs: number;
+}
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -34,25 +47,60 @@ export function BotOverviewTab({
   bot,
   bots,
   summary,
+  mood,
 }: {
   readonly bot: Bot;
   /** The `useBots` snapshot; its identity changes whenever the daemon pushes on the `bots` topic. */
   readonly bots: ReadonlyArray<Bot>;
   readonly summary: BotSummary;
+  /** The header avatar's mood, including the "waking" moment after Run now. */
+  readonly mood: BotMood;
 }) {
   const gt = useGT();
-  const questions = needsYouItems(summary);
+  const nowMinute = useNowMinute();
+  const nowMs = Date.parse(`${nowMinute}:00.000Z`);
+  const [sent, setSent] = useState<SentAnswers | null>(null);
+  const questions = needsYouItems(summary).filter((item) => sent?.itemIds.has(item.id) !== true);
+  const run = activeBotRun(summary);
+  const showSentNotice =
+    sent !== null &&
+    run === null &&
+    nowMs - sent.sentAtMs < ANSWER_NOTICE_MS &&
+    !summary.runs.some((candidate) => !sent.runIdsBefore.has(candidate.id));
+
+  const recordAnswer = (itemId: string) =>
+    setSent((current) => ({
+      itemIds: new Set([...(current?.itemIds ?? []), itemId]),
+      runIdsBefore: new Set(summary.runs.map((candidate) => candidate.id)),
+      sentAtMs: Date.now(),
+    }));
+
   return (
     <div className="min-h-0 flex-1 overflow-y-auto">
       <div className="mx-auto w-full max-w-3xl space-y-6 px-4 py-5 sm:px-6">
+        {run === null ? null : <LiveRunCard bot={bot} run={run} />}
+        {showSentNotice ? (
+          <p
+            role="status"
+            className="flex items-center gap-2 rounded-xl border border-success/30 bg-success/5 px-3 py-2 text-sm"
+          >
+            <CheckIcon aria-hidden="true" className="size-4 shrink-0 text-success-foreground" />
+            {gt("Answer sent — waking {bot}…", { bot: bot.name })}
+          </p>
+        ) : null}
         {questions.length === 0 ? null : (
           <section className="space-y-2">
             {questions.map((item) => (
-              <QuestionCard key={item.id} bot={bot} item={item} />
+              <QuestionCard
+                key={item.id}
+                bot={bot}
+                item={item}
+                onAnswered={() => recordAnswer(item.id)}
+              />
             ))}
           </section>
         )}
-        <AboutCard bot={bot} summary={summary} />
+        <BotPipelineStrip mode="live" bot={bot} summary={summary} mood={mood} />
         <section className="space-y-2">
           <h2 className="text-sm font-semibold">{gt("Tasks")}</h2>
           <BotItemsTab bot={bot} bots={bots} embedded />
@@ -67,7 +115,16 @@ export function BotOverviewTab({
 }
 
 /** One question the bot is waiting on, with its suggested answers and a box for your own. */
-function QuestionCard({ bot, item }: { readonly bot: Bot; readonly item: BotItem }) {
+function QuestionCard({
+  bot,
+  item,
+  onAnswered,
+}: {
+  readonly bot: Bot;
+  readonly item: BotItem;
+  /** Called once the daemon has the answer, so the tab can confirm it and hide the card. */
+  readonly onAnswered: () => void;
+}) {
   const gt = useGT();
   const navigate = useNavigate();
   const [answer, setAnswer] = useState("");
@@ -87,6 +144,7 @@ function QuestionCard({ bot, item }: { readonly bot: Bot; readonly item: BotItem
     try {
       await answerBotItem(item.id, value.trim());
       setAnswer("");
+      onAnswered();
     } catch (cause) {
       setError(errorText(cause));
     }
@@ -165,68 +223,63 @@ function QuestionCard({ bot, item }: { readonly bot: Bot; readonly item: BotItem
   );
 }
 
-/** What the bot does, when it works, and the model it thinks with. */
-function AboutCard({ bot, summary }: { readonly bot: Bot; readonly summary: BotSummary }) {
+/** The run the bot is on right now, with a way into the chat it is writing to. */
+function LiveRunCard({ bot, run }: { readonly bot: Bot; readonly run: BotRun }) {
   const gt = useGT();
   const messages = useMessages();
   const navigate = useNavigate();
+  const nowMs = useNowSecond();
   const { namer } = useBotModelChoices();
-  const wakes = wakeDescriptions(summary, messages);
-  const effort = selectionEffort(bot.modelSelection);
-  const backups = bot.fallback.models.map((model) => modelSelectionLabel(model, namer));
-  const openSetup = (section: string) =>
-    void navigate({ to: "/bots", search: { bot: bot.id, tab: "setup", section } });
-
+  const startedMs = Date.parse(run.startedAt);
+  const agent = run.agentId === null ? null : (namer.agentName(run.agentId) ?? run.agentId);
+  const model =
+    run.agentId === null || run.model === null
+      ? null
+      : (namer.modelName(run.agentId, run.model) ?? run.model);
+  const threadId = run.threadId;
   return (
-    <section className="grid gap-4 rounded-2xl border bg-card p-4 sm:grid-cols-2">
-      <div className="space-y-1.5">
-        <h2 className="flex items-center gap-1.5 text-xs font-semibold text-muted-foreground">
-          <CalendarClockIcon aria-hidden="true" className="size-3.5" />
-          {gt("When it works")}
+    <section className="space-y-2 rounded-2xl border border-primary/30 bg-primary/5 p-4">
+      <div className="flex flex-wrap items-center gap-2">
+        <span
+          aria-hidden="true"
+          className="size-2 shrink-0 rounded-full bg-primary motion-safe:visible-animate-pulse"
+        />
+        <h2 className="text-sm font-semibold">
+          {run.status === "queued"
+            ? gt("{bot} is queued to run", { bot: bot.name })
+            : gt("{bot} is working", { bot: bot.name })}
         </h2>
-        {wakes.length === 0 ? (
-          <div className="space-y-1.5">
-            <p className="text-sm text-foreground">{gt("Only when you press Run now.")}</p>
-            <Button size="xs" variant="outline" onClick={() => openSetup("schedule")}>
-              {gt("Set a schedule")}
-            </Button>
-          </div>
-        ) : (
-          <ul className="space-y-0.5 text-sm text-foreground">
-            {wakes.map((wake, index) => (
-              <li key={index}>{wake}</li>
-            ))}
-          </ul>
-        )}
+        {Number.isFinite(startedMs) ? (
+          <span className="font-mono text-xs text-muted-foreground tabular-nums">
+            {formatDuration(Math.max(0, nowMs - startedMs))}
+          </span>
+        ) : null}
+        <div className="min-w-0 flex-1" />
+        <Button
+          size="xs"
+          disabled={threadId === null}
+          onClick={() => {
+            if (threadId === null) return;
+            void navigate({ to: "/bots", search: { bot: bot.id, tab: "chat", chat: threadId } });
+          }}
+        >
+          <MessageSquareIcon className="size-3.5" />
+          {gt("Open live chat")}
+        </Button>
       </div>
-      <div className="space-y-1.5">
-        <h2 className="flex items-center gap-1.5 text-xs font-semibold text-muted-foreground">
-          <BrainIcon aria-hidden="true" className="size-3.5" />
-          {gt("Thinks with")}
-        </h2>
-        <p className="text-sm text-foreground">
-          {modelSelectionLabel(bot.modelSelection, namer)}
-          {effort === null ? null : (
-            <span className="text-muted-foreground">
-              {" "}
-              · {gt("{level} reasoning", { level: effort })}
-            </span>
-          )}
+      <p className="truncate font-mono text-xs text-foreground">
+        {run.subject === null ? gt("Run now") : runSubjectLabel(run.subject, messages)}
+      </p>
+      {agent === null ? null : (
+        <p className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+          <span>{model === null ? agent : `${agent} · ${model}`}</span>
+          {run.usedBackup ? (
+            <Badge size="sm" variant="warning">
+              {gt("Backup model")}
+            </Badge>
+          ) : null}
         </p>
-        {backups.length === 0 ? (
-          <button
-            type="button"
-            className="text-xs text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
-            onClick={() => openSetup("brain")}
-          >
-            {gt("No backup model. Add one so limits don't stop it.")}
-          </button>
-        ) : (
-          <p className="text-xs text-muted-foreground">
-            {gt("If it hits a limit: {models}", { models: backups.join(" → ") })}
-          </p>
-        )}
-      </div>
+      )}
     </section>
   );
 }

@@ -1,14 +1,15 @@
 /**
  * The New bot flow, one question per step: what to start from, who the bot is, what it thinks
- * with, and when it works. A template prefills every step; the triggers it brings are listed
- * with switches, so the owner decides right here which of them start on.
+ * with, and when it works. One sentence or a template prefills every step; a template's
+ * triggers are listed with switches, so the owner decides right here which of them start on.
+ * Quick create on the profile step skips the rest with the default model and permissions.
  */
 import type { BotAvatar as BotAvatarValue, BotTemplate } from "@kingscode/protocol";
 import type { ModelSelection, RuntimeMode } from "@t3tools/contracts";
 import { useNavigate } from "@tanstack/react-router";
 import { useGT, useMessages } from "gt-react";
-import { CalendarClockIcon, CheckIcon, PlusIcon, ZapIcon } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { CalendarClockIcon, CheckIcon, PlusIcon, SparklesIcon, ZapIcon } from "lucide-react";
+import { type FormEvent, useCallback, useEffect, useState } from "react";
 
 import { usePrimarySettings } from "../../hooks/useSettings";
 import { cn } from "../../lib/utils";
@@ -32,6 +33,7 @@ import { BotAvatar } from "./BotAvatar";
 import { BotAvatarPicker } from "./BotAvatarPicker";
 import { BotModelPicker, taskModelSelection, useBotModelChoices } from "./BotModelPicker";
 import { BOT_AVATAR_COLORS, hashString } from "./botAvatar.logic";
+import { draftBotFromPrompt } from "./botQuickDraft.logic";
 import { groupBotTemplates, templateCategoryLabel } from "./botTemplates.logic";
 import { eventTriggerDescription, scheduleDescription } from "./botTriggers.logic";
 import { createBot, listBotTemplates } from "./useBots";
@@ -78,6 +80,9 @@ export function NewBotDialog({
   const [name, setName] = useState("");
   const [purpose, setPurpose] = useState("");
   const [avatar, setAvatar] = useState<BotAvatarValue>(blankAvatar);
+  /** The starter `SOUL.md` a drafted bot brings; null leaves the daemon's default. */
+  const [soul, setSoul] = useState<string | null>(null);
+  const [sentence, setSentence] = useState("");
   const [model, setModel] = useState<ModelSelection | null>(null);
   const [backup, setBackup] = useState<ModelSelection | null>(null);
   const [runtimeMode, setRuntimeMode] = useState<RuntimeMode>(defaultRuntimeMode);
@@ -94,6 +99,7 @@ export function NewBotDialog({
     setName(picked?.name ?? "");
     setPurpose(picked?.summary ?? "");
     setAvatar(picked?.avatar ?? blankAvatar());
+    setSoul(null);
     // Everything a template brings starts on: the owner sees each one in the last step.
     setEnabledTriggers(
       new Set([
@@ -128,6 +134,35 @@ export function NewBotDialog({
     };
   }, [open, templatesAttempt, initialTemplateId, pick]);
 
+  /** Moves on from the gallery with a blank bot prefilled from one sentence. */
+  const draft = (description: string) => {
+    const drafted = draftBotFromPrompt(description);
+    if (drafted === null) {
+      setError(gt("Describe the bot in a sentence first."));
+      return;
+    }
+    setSentence(description);
+    setTemplate(null);
+    setName(drafted.name);
+    setPurpose(drafted.purpose);
+    setAvatar(drafted.avatar);
+    setSoul(drafted.soul);
+    setEnabledTriggers(new Set());
+    setError(null);
+    setStep("profile");
+  };
+
+  const submitSentence = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    draft(sentence);
+  };
+
+  const examples = [
+    gt("Watch main for risky auth changes"),
+    gt("Summarize yesterday's PRs every morning"),
+    gt("Clean stale git branches on Fridays"),
+  ];
+
   const close = (next: boolean) => {
     if (!next) {
       setStep("pick");
@@ -135,6 +170,8 @@ export function NewBotDialog({
       setName("");
       setPurpose("");
       setAvatar(blankAvatar());
+      setSoul(null);
+      setSentence("");
       setModel(null);
       setBackup(null);
       setEnabledTriggers(new Set());
@@ -182,6 +219,7 @@ export function NewBotDialog({
         avatar,
         runtimeMode,
         ...(purpose.trim().length === 0 ? {} : { purpose: purpose.trim() }),
+        ...(soul === null || soul.trim().length === 0 ? {} : { soul }),
         ...(shownModel === null ? {} : { modelSelection: taskModelSelection(shownModel) }),
         ...(backup === null
           ? {}
@@ -221,7 +259,7 @@ export function NewBotDialog({
           </DialogTitle>
           <DialogDescription>
             {step === "pick"
-              ? gt("Start from a ready-made bot, or from scratch.")
+              ? gt("Describe it in a sentence, start from a ready-made bot, or from scratch.")
               : step === "profile"
                 ? gt("A name, a face, and what it's for.")
                 : step === "model"
@@ -246,6 +284,42 @@ export function NewBotDialog({
 
         {step === "pick" ? (
           <DialogPanel className="space-y-5">
+            <form
+              className="space-y-2 rounded-xl border border-primary/30 bg-primary/5 p-3"
+              onSubmit={submitSentence}
+            >
+              <label className="grid gap-1.5" htmlFor="new-bot-sentence">
+                <span className="flex items-center gap-1.5 text-sm font-medium">
+                  <SparklesIcon aria-hidden="true" className="size-3.5 text-primary" />
+                  {gt("Describe a bot in one sentence")}
+                </span>
+              </label>
+              <div className="flex gap-2">
+                <Input
+                  id="new-bot-sentence"
+                  className="flex-1"
+                  value={sentence}
+                  placeholder={gt("e.g. Tell me when a deploy to staging fails")}
+                  autoComplete="off"
+                  onChange={(event) => setSentence(event.target.value)}
+                />
+                <Button type="submit" disabled={sentence.trim().length === 0}>
+                  {gt("Draft bot")}
+                </Button>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {examples.map((example) => (
+                  <button
+                    key={example}
+                    type="button"
+                    className="rounded-full border bg-card px-2 py-0.5 text-2xs text-muted-foreground transition-colors hover:border-foreground/20 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    onClick={() => draft(example)}
+                  >
+                    {example}
+                  </button>
+                ))}
+              </div>
+            </form>
             <button type="button" className={CARD_CLASS} onClick={() => pick(null)}>
               <span className="flex size-10 shrink-0 items-center justify-center rounded-full border border-dashed">
                 <PlusIcon aria-hidden="true" className="size-4 text-muted-foreground" />
@@ -336,6 +410,21 @@ export function NewBotDialog({
                 onChange={(event) => setPurpose(event.target.value)}
               />
             </label>
+            {soul === null ? null : (
+              <label className="grid gap-1.5" htmlFor="new-bot-soul">
+                <span className="text-sm font-medium">{gt("Starter SOUL.md")}</span>
+                <span className="text-xs text-muted-foreground">
+                  {gt("Drafted from your sentence. The bot keeps refining it as it learns.")}
+                </span>
+                <Textarea
+                  id="new-bot-soul"
+                  rows={6}
+                  className="font-mono text-xs"
+                  value={soul}
+                  onChange={(event) => setSoul(event.target.value)}
+                />
+              </label>
+            )}
           </DialogPanel>
         ) : step === "model" ? (
           <DialogPanel className="space-y-5">
@@ -475,6 +564,17 @@ export function NewBotDialog({
               {gt("Back")}
             </Button>
           )}
+          {step === "profile" && !isLast ? (
+            <Button
+              variant="outline"
+              disabled={saving}
+              title={gt("Create it now with the default model and permissions")}
+              onClick={() => void create()}
+            >
+              <ZapIcon className="size-3.5" />
+              {saving ? gt("Creating…") : gt("Quick create")}
+            </Button>
+          ) : null}
           {step === "pick" ? null : isLast ? (
             <Button disabled={saving} onClick={() => void create()}>
               <CheckIcon className="size-3.5" />

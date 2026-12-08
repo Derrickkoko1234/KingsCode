@@ -6,8 +6,15 @@
 import type { Bot } from "@kingscode/protocol";
 import { useNavigate, useSearch } from "@tanstack/react-router";
 import { T, useGT, useMessages } from "gt-react";
-import { CalendarPlusIcon, PauseIcon, PlayIcon, PlusIcon } from "lucide-react";
-import { useState } from "react";
+import {
+  CalendarPlusIcon,
+  ChevronDownIcon,
+  MessageCircleIcon,
+  PauseIcon,
+  PlayIcon,
+  PlusIcon,
+} from "lucide-react";
+import { type FormEvent, useState } from "react";
 
 import { isKingsCodeDaemonActive } from "../../client/daemonBootstrap";
 import { isElectron } from "~/env";
@@ -17,7 +24,10 @@ import { WorkspaceBreadcrumb, WorkspaceBreadcrumbItem } from "../WorkspaceBreadc
 import { WorkspacePageHeader } from "../WorkspacePageHeader";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
+import { Group, GroupSeparator } from "../ui/group";
+import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { SidebarInset } from "../ui/sidebar";
+import { Textarea } from "../ui/textarea";
 import { Toggle, ToggleGroup } from "../ui/toggle-group";
 import { BotAvatar } from "./BotAvatar";
 import { BotChatTab } from "./BotChatTab";
@@ -25,7 +35,14 @@ import { BotOverviewTab } from "./BotOverviewTab";
 import { BotSetupTab } from "./BotSetupTab";
 import { BotsHome } from "./BotsHome";
 import { NewBotDialog } from "./NewBotDialog";
-import { botMood, botStatusLine, hasActiveTriggers, needsYouItems } from "./botStatus.logic";
+import type { BotAvatarReaction, BotMood } from "./botAvatar.logic";
+import {
+  activeBotRun,
+  botMood,
+  botStatusLine,
+  hasActiveTriggers,
+  needsYouItems,
+} from "./botStatus.logic";
 import { useBotSummary } from "./useBotSummary";
 import { runBotNow, setBotPaused, useBots } from "./useBots";
 
@@ -38,6 +55,15 @@ export interface BotsSearch {
   readonly item?: string;
   /** A Setup section to scroll to. */
   readonly section?: string;
+}
+
+/** Longest the header shows "Waking up…" when the run it started never shows up in the summary. */
+const WAKE_TIMEOUT_MS = 60_000;
+
+/** A Run now the page is waiting to see: `runId` is null until the daemon answers. */
+interface PendingWake {
+  readonly runId: string | null;
+  readonly requestedAtMs: number;
 }
 
 function errorText(error: unknown): string {
@@ -133,30 +159,73 @@ function BotDetail({ bot, bots }: { readonly bot: Bot; readonly bots: ReadonlyAr
   const { summary, loaded } = useBotSummary(bot.id, bots);
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [reaction, setReaction] = useState<BotAvatarReaction>("none");
+  const [wake, setWake] = useState<PendingWake | null>(null);
+  const [promptOpen, setPromptOpen] = useState(false);
+  const [customPrompt, setCustomPrompt] = useState("");
   const tab: BotTab = search.tab ?? "overview";
-  const mood = botMood(bot, summary);
+  const mood = botMood(bot, summary, nowMs);
+  // "Waking up…" bridges the gap between pressing Run now and the run reaching the summary.
+  const waking =
+    wake !== null &&
+    !bot.paused &&
+    activeBotRun(summary) === null &&
+    nowMs - wake.requestedAtMs < WAKE_TIMEOUT_MS &&
+    (wake.runId === null || !summary.runs.some((run) => run.id === wake.runId));
+  const effectiveMood: BotMood = waking ? "waking" : mood;
   const questions = needsYouItems(summary).length;
   const unscheduled = loaded && !bot.paused && !hasActiveTriggers(summary);
+  const canRun = !bot.paused && !busy && mood !== "working" && mood !== "backup" && !waking;
 
   const select = (next: BotTab) =>
     void navigate({ to: "/bots", search: { bot: bot.id, tab: next } });
 
-  const act = async (work: () => Promise<unknown>) => {
+  /** Runs `work`, showing its error under the status line; resolves to whether it worked. */
+  const act = async (work: () => Promise<unknown>): Promise<boolean> => {
     setBusy(true);
     setActionError(null);
+    let succeeded = true;
     try {
       await work();
     } catch (cause) {
+      succeeded = false;
       setActionError(errorText(cause));
     }
     setBusy(false);
+    return succeeded;
+  };
+
+  const runNow = async (prompt?: string): Promise<boolean> => {
+    setReaction("none");
+    setWake({ runId: null, requestedAtMs: Date.now() });
+    const succeeded = await act(async () => {
+      const result = await runBotNow(bot.id, prompt);
+      setWake((current) => (current === null ? null : { ...current, runId: result.run.id }));
+    });
+    if (!succeeded) setWake(null);
+    return succeeded;
+  };
+
+  const submitCustomPrompt = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const prompt = customPrompt.trim();
+    if (prompt.length === 0) return;
+    setPromptOpen(false);
+    if (await runNow(prompt)) setCustomPrompt("");
   };
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <div className="border-b">
         <div className="mx-auto flex w-full max-w-5xl flex-wrap items-center gap-4 px-4 py-4 sm:px-6">
-          <BotAvatar avatar={bot.avatar} avatarKey={bot.id} size="xl" mood={mood} />
+          <BotAvatar
+            avatar={bot.avatar}
+            avatarKey={bot.id}
+            size="xl"
+            mood={effectiveMood}
+            reaction={reaction}
+            interactive
+          />
           <div className="min-w-0 flex-1 space-y-0.5">
             <h2 className="truncate text-lg font-semibold">{bot.name}</h2>
             <p
@@ -169,7 +238,7 @@ function BotDetail({ bot, bots }: { readonly bot: Bot; readonly bots: ReadonlyAr
                     : "text-muted-foreground",
               )}
             >
-              {botStatusLine(bot, summary, nowMs, messages)}
+              {waking ? gt("Waking up…") : botStatusLine(bot, summary, nowMs, messages)}
             </p>
             {bot.purpose.length === 0 ? null : (
               <p className="line-clamp-2 text-xs text-muted-foreground">{bot.purpose}</p>
@@ -181,29 +250,108 @@ function BotDetail({ bot, bots }: { readonly bot: Bot; readonly bots: ReadonlyAr
             )}
           </div>
           <div className="flex items-center gap-2">
-            <Button
-              size="sm"
-              disabled={bot.paused || busy || mood === "working"}
-              onClick={() =>
-                void act(async () => {
-                  await runBotNow(bot.id);
-                })
-              }
-            >
-              <PlayIcon className="size-3.5" />
-              {gt("Run now")}
-            </Button>
+            <Group aria-label={gt("Run {bot}", { bot: bot.name })}>
+              <Button
+                size="sm"
+                disabled={!canRun}
+                onPointerEnter={() => setReaction("eager")}
+                onPointerLeave={() => setReaction("none")}
+                onFocus={() => setReaction("eager")}
+                onBlur={() => setReaction("none")}
+                onClick={() => void runNow()}
+              >
+                <PlayIcon className="size-3.5" />
+                {gt("Run now")}
+              </Button>
+              <GroupSeparator />
+              <Popover open={promptOpen} onOpenChange={setPromptOpen}>
+                <PopoverTrigger
+                  disabled={!canRun}
+                  render={
+                    <Button
+                      size="icon-sm"
+                      aria-label={gt("Run with a prompt…")}
+                      title={gt("Run with a prompt…")}
+                    />
+                  }
+                >
+                  <ChevronDownIcon className="size-3.5" />
+                </PopoverTrigger>
+                <PopoverPopup align="end" width="md">
+                  <form className="grid gap-2" onSubmit={(event) => void submitCustomPrompt(event)}>
+                    <label className="grid gap-1.5" htmlFor="bot-run-prompt">
+                      <span className="text-sm font-medium">{gt("Run with a prompt")}</span>
+                      <span className="text-xs text-muted-foreground">
+                        {gt(
+                          "A one-off instruction for this run only. Its usual job stays the same.",
+                        )}
+                      </span>
+                    </label>
+                    <Textarea
+                      id="bot-run-prompt"
+                      rows={3}
+                      autoFocus
+                      value={customPrompt}
+                      placeholder={gt("e.g. Check staging deploy logs from the last hour")}
+                      onChange={(event) => setCustomPrompt(event.target.value)}
+                      onKeyDown={(event) => {
+                        if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+                          event.preventDefault();
+                          event.currentTarget.form?.requestSubmit();
+                        }
+                      }}
+                    />
+                    <Button
+                      type="submit"
+                      size="sm"
+                      className="justify-self-end"
+                      disabled={customPrompt.trim().length === 0}
+                    >
+                      <PlayIcon className="size-3.5" />
+                      {gt("Run")}
+                    </Button>
+                  </form>
+                </PopoverPopup>
+              </Popover>
+            </Group>
             <Button
               size="sm"
               variant="outline"
               disabled={busy}
-              onClick={() => void act(() => setBotPaused(bot.id, !bot.paused))}
+              onPointerEnter={() => setReaction(bot.paused ? "eager" : "sleepy")}
+              onPointerLeave={() => setReaction("none")}
+              onFocus={() => setReaction(bot.paused ? "eager" : "sleepy")}
+              onBlur={() => setReaction("none")}
+              onClick={() => {
+                setReaction("none");
+                void act(() => setBotPaused(bot.id, !bot.paused));
+              }}
             >
               {bot.paused ? <PlayIcon className="size-3.5" /> : <PauseIcon className="size-3.5" />}
               {bot.paused ? gt("Resume") : gt("Pause")}
             </Button>
           </div>
         </div>
+        {bot.firstRun && tab !== "chat" ? (
+          <div className="mx-auto w-full max-w-5xl px-4 pb-3 sm:px-6">
+            <div className="flex flex-wrap items-center gap-3 rounded-xl border border-primary/30 bg-primary/5 px-3 py-2.5">
+              <MessageCircleIcon aria-hidden="true" className="size-4 shrink-0 text-primary" />
+              <div className="min-w-0 flex-1">
+                <p className="text-sm font-medium">
+                  {gt("Brief {bot} in chat", { bot: bot.name })}
+                </p>
+                <p className="text-xs text-muted-foreground">
+                  {gt(
+                    "It's ready to interview you in its home chat, then tailor its SOUL.md and rules to how you work.",
+                  )}
+                </p>
+              </div>
+              <Button size="xs" onClick={() => select("chat")}>
+                {gt("Start the briefing")}
+              </Button>
+            </div>
+          </div>
+        ) : null}
         {unscheduled ? (
           <div className="mx-auto flex w-full max-w-5xl flex-wrap items-center gap-2 px-4 pb-3 text-xs text-muted-foreground sm:px-6">
             <CalendarPlusIcon aria-hidden="true" className="size-3.5" />
@@ -250,7 +398,7 @@ function BotDetail({ bot, bots }: { readonly bot: Bot; readonly bots: ReadonlyAr
         </div>
       </div>
       {tab === "overview" ? (
-        <BotOverviewTab bot={bot} bots={bots} summary={summary} />
+        <BotOverviewTab bot={bot} bots={bots} summary={summary} mood={effectiveMood} />
       ) : tab === "chat" ? (
         <BotChatTab bot={bot} />
       ) : (

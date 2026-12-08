@@ -1,6 +1,6 @@
 /**
  * What a bot is doing, in plain words: the mood its avatar shows, the one-line status under its
- * name, and when it works. Pure, so the wording can be tested without the daemon.
+ * name, its active run, and when it works. Pure, so the wording can be tested without the daemon.
  */
 import type {
   Bot,
@@ -15,6 +15,9 @@ import { msg } from "gt-react";
 import { m, type MessageResolver } from "../../i18n/messages";
 import type { BotMood } from "./botAvatar.logic";
 import { eventTriggerDescription, nextRunLabel, scheduleDescription } from "./botTriggers.logic";
+
+/** How long after a run finishes the avatar shows its done/all-clear celebration mood. */
+const RECENT_FINISH_WINDOW_MS = 5 * 60_000;
 
 /** What the page knows about one bot beyond its row: its latest runs, open items and triggers. */
 export interface BotSummary {
@@ -32,20 +35,40 @@ export function needsYouItems(summary: BotSummary): ReadonlyArray<BotItem> {
   return summary.items.filter((item) => item.status === "needs_you");
 }
 
-/** The mood a bot's avatar shows: paused beats working, which beats a question, then failure. */
-export function botMood(bot: Bot, summary: BotSummary): BotMood {
+/** The currently running or queued run, when the bot is active right now. */
+export function activeBotRun(summary: BotSummary): BotRun | null {
+  return summary.runs.find((run) => run.status === "running" || run.status === "queued") ?? null;
+}
+
+/**
+ * The mood a bot's avatar shows: paused beats working/backup, which beats a question, then
+ * failure, then a recently finished run (when `nowMs` is passed), then idle.
+ */
+export function botMood(bot: Bot, summary: BotSummary, nowMs?: number): BotMood {
   if (bot.paused) return "paused";
-  if (summary.runs.some((run) => run.status === "running" || run.status === "queued")) {
-    return "working";
+  const running = activeBotRun(summary);
+  if (running !== null) {
+    return running.usedBackup ? "backup" : "working";
   }
   if (needsYouItems(summary).length > 0) return "needs-you";
   const latest = summary.runs[0];
   if (bot.consecutiveFailures > 0 || latest?.status === "failed") return "failing";
+  if (nowMs !== undefined && latest?.finishedAt !== null && latest?.finishedAt !== undefined) {
+    const finishedMs = Date.parse(latest.finishedAt);
+    if (
+      Number.isFinite(finishedMs) &&
+      nowMs >= finishedMs &&
+      nowMs - finishedMs <= RECENT_FINISH_WINDOW_MS
+    ) {
+      if (latest.status === "done") return "celebrating";
+      if (latest.status === "quiet") return "quiet";
+    }
+  }
   return "idle";
 }
 
 /** The switched-on schedules, soonest first. */
-function activeSchedules(summary: BotSummary): ReadonlyArray<BotSchedule> {
+export function activeSchedules(summary: BotSummary): ReadonlyArray<BotSchedule> {
   return summary.schedules
     .filter((schedule) => schedule.task.enabled)
     .toSorted((a, b) => {
@@ -87,13 +110,20 @@ export function botStatusLine(
   nowMs: number,
   resolve: MessageResolver = m,
 ): string {
-  switch (botMood(bot, summary)) {
+  switch (botMood(bot, summary, nowMs)) {
     case "paused":
       return bot.disabledReason === null
-        ? resolve(msg("Paused"))
+        ? resolve(msg("Sleeping · paused"))
         : resolve(msg("Paused: {reason}", { reason: bot.disabledReason }));
-    case "working":
+    case "waking":
+      return resolve(msg("Waking up…"));
+    case "working": {
+      const running = activeBotRun(summary);
+      if (running?.status === "queued") return resolve(msg("Queued to run…"));
       return resolve(msg("Working now"));
+    }
+    case "backup":
+      return resolve(msg("Working on backup model"));
     case "needs-you": {
       const count = needsYouItems(summary).length;
       return resolve(
@@ -104,6 +134,10 @@ export function botStatusLine(
     }
     case "failing":
       return resolve(msg("Its last run didn't finish"));
+    case "celebrating":
+      return resolve(msg("Finished just now"));
+    case "quiet":
+      return resolve(msg("Checked in — all clear"));
     case "idle":
       break;
   }

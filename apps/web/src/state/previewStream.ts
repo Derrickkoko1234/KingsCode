@@ -10,8 +10,11 @@ import * as Option from "effect/Option";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 
 import { connectionAtomRuntime } from "../connection/runtime";
-import { getKingsCodeDaemonBootstrap, isKingsCodeDaemonActive } from "../client/daemonBootstrap";
-import { KINGSCODE_ENVIRONMENT_ID } from "../client/kingsCodeAdapter";
+import {
+  getKingsCodeDaemonBootstrap,
+  getKingsCodeLocalEnvironmentId,
+  isKingsCodeDaemonActive,
+} from "../client/daemonBootstrap";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { environmentSession } from "./session";
 
@@ -52,7 +55,7 @@ const resolveKingsCodePreviewStreamAccess = (
 const previewStreamAccessAtom = Atom.family((environmentId: EnvironmentId) =>
   connectionAtomRuntime
     .atom((get) => {
-      if (isKingsCodeDaemonActive() && environmentId === KINGSCODE_ENVIRONMENT_ID) {
+      if (isKingsCodeDaemonActive() && environmentId === getKingsCodeLocalEnvironmentId()) {
         const bootstrap = getKingsCodeDaemonBootstrap();
         if (bootstrap === null) return Effect.never;
         return resolveKingsCodePreviewStreamAccess(bootstrap.httpUrl, bootstrap.token);

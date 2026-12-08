@@ -246,11 +246,11 @@ function LiveRunCard({ bot, run }: { readonly bot: Bot; readonly run: BotRun }) 
         />
         <h2 className="text-sm font-semibold">
           {run.status === "queued"
-            ? gt("{bot} is queued to run", { bot: bot.name })
+            ? gt("{bot} is getting ready…", { bot: bot.name })
             : gt("{bot} is working", { bot: bot.name })}
         </h2>
         {Number.isFinite(startedMs) ? (
-          <span className="font-mono text-xs text-muted-foreground tabular-nums">
+          <span className="text-xs text-muted-foreground tabular-nums">
             {formatDuration(Math.max(0, nowMs - startedMs))}
           </span>
         ) : null}
@@ -264,22 +264,20 @@ function LiveRunCard({ bot, run }: { readonly bot: Bot; readonly run: BotRun }) 
           }}
         >
           <MessageSquareIcon className="size-3.5" />
-          {gt("Open live chat")}
+          {gt("Watch in chat")}
         </Button>
       </div>
-      <p className="truncate font-mono text-xs text-foreground">
-        {run.subject === null ? gt("Run now") : runSubjectLabel(run.subject, messages)}
+      <p className="truncate text-xs text-foreground">
+        {run.subject === null ? gt("Asked by you") : runSubjectLabel(run.subject, messages)}
       </p>
-      {agent === null ? null : (
+      {agent !== null && run.usedBackup ? (
         <p className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+          <Badge size="sm" variant="warning">
+            {gt("Using backup")}
+          </Badge>
           <span>{model === null ? agent : `${agent} · ${model}`}</span>
-          {run.usedBackup ? (
-            <Badge size="sm" variant="warning">
-              {gt("Backup model")}
-            </Badge>
-          ) : null}
         </p>
-      )}
+      ) : null}
     </section>
   );
 }

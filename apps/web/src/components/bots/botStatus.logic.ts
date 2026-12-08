@@ -119,7 +119,7 @@ export function botStatusLine(
       return resolve(msg("Waking up…"));
     case "working": {
       const running = activeBotRun(summary);
-      if (running?.status === "queued") return resolve(msg("Queued to run…"));
+      if (running?.status === "queued") return resolve(msg("Getting ready…"));
       return resolve(msg("Working now"));
     }
     case "backup":
@@ -133,7 +133,7 @@ export function botStatusLine(
       );
     }
     case "failing":
-      return resolve(msg("Its last run didn't finish"));
+      return resolve(msg("Ran into a snag"));
     case "celebrating":
       return resolve(msg("Finished just now"));
     case "quiet":

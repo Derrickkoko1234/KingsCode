@@ -51,13 +51,13 @@ const MAX_BACKUPS = 3;
 const SETUP_SECTIONS = [
   { id: "profile", label: msg("Profile") },
   { id: "instructions", label: msg("Instructions") },
-  { id: "skills", label: msg("Skills") },
-  { id: "brain", label: msg("Model") },
-  { id: "schedule", label: msg("Triggers") },
-  { id: "permissions", label: msg("Capabilities") },
-  { id: "memory", label: msg("Memory") },
+  { id: "schedule", label: msg("Schedule") },
   { id: "notifications", label: msg("Notifications") },
-  { id: "limits", label: msg("Limits") },
+  { id: "memory", label: msg("Memory") },
+  { id: "skills", label: msg("Guides") },
+  { id: "permissions", label: msg("Access") },
+  { id: "brain", label: msg("AI model") },
+  { id: "limits", label: msg("Safety") },
 ] as const;
 
 function errorText(error: unknown): string {
@@ -117,19 +117,19 @@ export function BotSetupTab({
         </nav>
         <ProfileSection bot={bot} />
         <InstructionsSection botId={bot.id} />
-        <BotSkillsSection bot={bot} bots={bots} />
-        <BrainSection bot={bot} />
         <SettingsSection id="bot-setup-schedule" title={gt("When it works")} variant="plain">
           <p className="px-3 text-xs text-muted-foreground sm:px-4">
             {gt(
-              "Wake the bot on a schedule, or when something happens. Without any, it only works when you press Run now.",
+              "Pick a schedule or event so this bot checks in automatically. Without one, it only works when you ask.",
             )}
           </p>
           <BotTriggersTab bot={bot} bots={bots} embedded />
         </SettingsSection>
-        <BotCapabilityMatrix bot={bot} />
-        <MemorySection botId={bot.id} />
         <NotificationsSection bot={bot} />
+        <MemorySection botId={bot.id} />
+        <BotSkillsSection bot={bot} bots={bots} />
+        <BotCapabilityMatrix bot={bot} />
+        <BrainSection bot={bot} />
         <LimitsSection bot={bot} />
         <DangerZoneSection bot={bot} />
         <BotHomeFooter path={bot.homePath} />
@@ -145,30 +145,39 @@ function BotHomeFooter({ path }: { readonly path: string }) {
     onError: (cause) => setError(cause.message),
   });
   return (
-    <footer className="space-y-2 px-3 sm:px-4">
-      <p className="text-xs font-medium text-muted-foreground">{gt("Bot home folder")}</p>
-      <div className="flex flex-wrap items-center gap-2">
-        <code className="max-w-full rounded-full border border-border/70 bg-muted/45 px-3 py-1.5 font-mono text-xs break-all">
-          {path}
-        </code>
-        <Button
-          size="xs"
-          variant="outline"
-          className="rounded-full"
-          onClick={() => {
-            setError(null);
-            copyToClipboard(path);
-          }}
-        >
-          {isCopied ? <CheckIcon className="size-3.5" /> : <CopyIcon className="size-3.5" />}
-          {isCopied ? gt("Copied") : gt("Copy path")}
-        </Button>
-      </div>
-      {error === null ? null : (
-        <p role="alert" className="text-xs text-destructive">
-          {error}
-        </p>
-      )}
+    <footer className="px-3 sm:px-4">
+      <details className="rounded-xl border border-border/60 bg-muted/20 px-3 py-2.5">
+        <summary className="cursor-pointer list-none text-xs font-medium text-muted-foreground hover:text-foreground">
+          {gt("Files on your computer")}
+        </summary>
+        <div className="mt-2.5 space-y-2">
+          <p className="text-xs text-muted-foreground">
+            {gt("Your bot's instructions, guides, and notes are stored in this folder.")}
+          </p>
+          <div className="flex flex-wrap items-center gap-2">
+            <code className="max-w-full rounded-full border border-border/70 bg-muted/45 px-3 py-1 font-mono text-xs break-all">
+              {path}
+            </code>
+            <Button
+              size="xs"
+              variant="outline"
+              className="rounded-full"
+              onClick={() => {
+                setError(null);
+                copyToClipboard(path);
+              }}
+            >
+              {isCopied ? <CheckIcon className="size-3.5" /> : <CopyIcon className="size-3.5" />}
+              {isCopied ? gt("Copied") : gt("Copy path")}
+            </Button>
+          </div>
+          {error === null ? null : (
+            <p role="alert" className="text-xs text-destructive">
+              {error}
+            </p>
+          )}
+        </div>
+      </details>
     </footer>
   );
 }
@@ -359,10 +368,10 @@ function HomeFileLoading({
 }
 
 const SOUL_FIELDS = [
-  { key: "purpose", label: msg("Purpose") },
-  { key: "howIWork", label: msg("How I work") },
-  { key: "rules", label: msg("Rules / Never do") },
-  { key: "style", label: msg("Style") },
+  { key: "purpose", label: msg("What it does") },
+  { key: "howIWork", label: msg("How it works") },
+  { key: "rules", label: msg("Boundaries (what not to do)") },
+  { key: "style", label: msg("Tone & style") },
 ] as const;
 
 function InstructionsSection({ botId }: { readonly botId: string }) {
@@ -391,14 +400,14 @@ function InstructionsSection({ botId }: { readonly botId: string }) {
             if (next === "raw" || next === "structured") setMode(next);
           }}
         >
-          <ToggleGroupItem value="structured">{gt("Structured")}</ToggleGroupItem>
-          <ToggleGroupItem value="raw">{gt("Raw Markdown")}</ToggleGroupItem>
+          <ToggleGroupItem value="structured">{gt("Simple")}</ToggleGroupItem>
+          <ToggleGroupItem value="raw">{gt("Markdown")}</ToggleGroupItem>
         </ToggleGroup>
       }
     >
       <div className="space-y-3 px-3 py-4 sm:px-4">
         <p className="text-xs text-muted-foreground">
-          {gt("Define the bot’s role, workflow, and rules in SOUL.md.")}
+          {gt("Tell the bot who it is, how it should help, and any rules to follow.")}
         </p>
         {file.savedContent === null ? (
           <HomeFileLoading error={file.error} onRetry={file.retry} />
@@ -417,7 +426,7 @@ function InstructionsSection({ botId }: { readonly botId: string }) {
                 {sections.hasCustomSections ? (
                   <p className="rounded-lg border border-border/60 bg-muted/35 px-3 py-2 text-xs text-muted-foreground">
                     {gt(
-                      "Additional Markdown is preserved. Open Raw Markdown to edit the full file.",
+                      "Extra custom notes are preserved. Switch to Markdown to edit the full file.",
                     )}
                   </p>
                 ) : null}
@@ -504,14 +513,16 @@ function MemorySection({ botId }: { readonly botId: string }) {
             if (next === "raw" || next === "notes") setMode(next);
           }}
         >
-          <ToggleGroupItem value="notes">{gt("Notes")}</ToggleGroupItem>
-          <ToggleGroupItem value="raw">{gt("Raw Markdown")}</ToggleGroupItem>
+          <ToggleGroupItem value="notes">{gt("List")}</ToggleGroupItem>
+          <ToggleGroupItem value="raw">{gt("Markdown")}</ToggleGroupItem>
         </ToggleGroup>
       }
     >
       <div className="space-y-3 px-3 py-4 sm:px-4">
         <p className="text-xs text-muted-foreground">
-          {gt("The bot keeps these notes between runs in MEMORY.md.")}
+          {gt(
+            "Notes your bot remembers between conversations so you don't have to repeat yourself.",
+          )}
         </p>
         {file.savedContent === null ? (
           <HomeFileLoading error={file.error} onRetry={file.retry} />
@@ -567,7 +578,7 @@ function MemorySection({ botId }: { readonly botId: string }) {
                     className="min-w-40 flex-1"
                     value={note}
                     autoComplete="off"
-                    placeholder={gt("+ Remember something…")}
+                    placeholder={gt("Add something to remember…")}
                     readOnly={file.saving}
                     onChange={(event) => setNote(event.target.value)}
                   />
@@ -650,7 +661,7 @@ function BrainSection({ bot }: { readonly bot: Bot }) {
     });
 
   return (
-    <SettingsSection id="bot-setup-brain" title={gt("Model")}>
+    <SettingsSection id="bot-setup-brain" title={gt("AI model")}>
       <div className="space-y-5 px-3 py-4 sm:px-4">
         <div className="grid gap-1.5">
           <span className="text-sm font-medium">{gt("Main model")}</span>

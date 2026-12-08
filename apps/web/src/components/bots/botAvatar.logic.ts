@@ -47,21 +47,23 @@ const STYLE_LABELS = {
   blob: msg("Blob", { $context: "bot avatar style: a soft shape that changes form" }),
   face: msg("Face", { $context: "bot avatar style: a rounded face that blinks" }),
   dots: msg("Dots", { $context: "bot avatar style: a cluster of pulsing dots" }),
-  terminal: msg("CRT", { $context: "bot avatar style: a retro terminal monitor with ASCII eyes" }),
-  radar: msg("Radar", { $context: "bot avatar style: a sweeping sonar sentinel" }),
-  prism: msg("Prism", { $context: "bot avatar style: a geometric crystal with rotating rings" }),
+  terminal: msg("Retro", {
+    $context: "bot avatar style: a friendly retro screen with expressive eyes",
+  }),
+  radar: msg("Radar", { $context: "bot avatar style: a gentle sweeping scanner" }),
+  prism: msg("Crystal", { $context: "bot avatar style: a faceted crystal with a soft ring" }),
 } as const;
 
 const MOOD_LABELS = {
   idle: msg("Idle"),
   waking: msg("Waking"),
   working: msg("Working"),
-  backup: msg("Backup"),
-  "needs-you": msg("Needs you"),
+  backup: msg("Working"),
+  "needs-you": msg("Waiting"),
   celebrating: msg("Done"),
   quiet: msg("All clear"),
   paused: msg("Sleeping"),
-  failing: msg("Error"),
+  failing: msg("Stuck"),
 } as const;
 
 export function avatarStyleLabel(style: BotAvatarStyle, resolve: MessageResolver = m): string {

@@ -1,6 +1,6 @@
 import type { Bot, BotTools, BotUpdateInput, ProjectListResult } from "@kingscode/protocol";
 import { msg, useGT, useMessages } from "gt-react";
-import { CheckIcon, PlusIcon, XIcon } from "lucide-react";
+import { CheckIcon, ChevronDownIcon, PlusIcon, XIcon } from "lucide-react";
 import { useEffect, useState } from "react";
 
 import { getKingsCodeDaemonClient } from "../../client/daemonClient";
@@ -16,39 +16,42 @@ import { ToggleGroup, ToggleGroupItem } from "../ui/toggle-group";
 import { capabilitySummaryBadges } from "./botSetup.logic";
 import { updateBot } from "./useBots";
 
-const TOOL_ACCESS = [
+const EVERYDAY_TOOLS = [
+  {
+    id: "network",
+    label: msg("Internet access"),
+    description: msg("Look up web pages and online information."),
+    enabled: (tools: BotTools) => tools.network,
+    patch: (tools: BotTools, network: boolean) => ({ ...tools, network }),
+  },
   {
     id: "github-read",
-    label: msg("GitHub Read"),
-    description: msg("Inspect pull requests, issues, and CI checks."),
+    label: msg("Read GitHub"),
+    description: msg("View repositories, issues, and pull requests."),
     enabled: (tools: BotTools) => tools.github.read,
     patch: (tools: BotTools, read: boolean) => ({ ...tools, github: { ...tools.github, read } }),
   },
   {
     id: "github-write",
-    label: msg("GitHub Write"),
-    description: msg("Post comments, open pull requests, and apply labels."),
+    label: msg("Write on GitHub"),
+    description: msg("Post comments, open pull requests, and add labels."),
     enabled: (tools: BotTools) => tools.github.write,
     patch: (tools: BotTools, write: boolean) => ({ ...tools, github: { ...tools.github, write } }),
   },
-  {
-    id: "network",
-    label: msg("Network access"),
-    description: msg("Let the bot's processes fetch URLs and call APIs."),
-    enabled: (tools: BotTools) => tools.network,
-    patch: (tools: BotTools, network: boolean) => ({ ...tools, network }),
-  },
+] as const;
+
+const ADVANCED_TOOLS = [
   {
     id: "workers",
-    label: msg("Sub-workers"),
-    description: msg("Spawn parallel coding workers during a run."),
+    label: msg("Background helpers"),
+    description: msg("Start extra parallel workers during big tasks."),
     enabled: (tools: BotTools) => tools.code.workers,
     patch: (tools: BotTools, workers: boolean) => ({ ...tools, code: { ...tools.code, workers } }),
   },
   {
     id: "host-mcp",
     label: msg("Host MCP servers"),
-    description: msg("Use MCP servers configured on the daemon host."),
+    description: msg("Use developer MCP tools configured on this computer."),
     enabled: (tools: BotTools) => tools.hostMcpServers,
     patch: (tools: BotTools, hostMcpServers: boolean) => ({ ...tools, hostMcpServers }),
   },
@@ -56,8 +59,8 @@ const TOOL_ACCESS = [
 
 const GITHUB_SUMMARY = {
   off: msg("GitHub off"),
-  read: msg("Read-only GitHub"),
-  write: msg("Write GitHub"),
+  read: msg("GitHub read-only"),
+  write: msg("GitHub can edit"),
 };
 
 type CapabilityPatch = Pick<BotUpdateInput, "projectIds" | "runtimeMode" | "tools">;
@@ -106,6 +109,8 @@ export function BotCapabilityMatrix({ bot }: { readonly bot: Bot }) {
   const RuntimeIcon = runtimeModeConfig[runtimeMode].icon;
   const server = serverName.trim();
   const duplicateServer = tools.mcpServers.includes(server);
+  const advancedEnabledCount =
+    Number(tools.code.workers) + Number(tools.hostMcpServers) + tools.mcpServers.length;
 
   const save = async (patch: CapabilityPatch): Promise<boolean> => {
     if (saving) return false;
@@ -125,7 +130,7 @@ export function BotCapabilityMatrix({ bot }: { readonly bot: Bot }) {
 
   const toggleProject = async (id: string) => {
     const selected = projectIds.includes(id);
-    // An empty list widens access. Only the explicit All projects control can set it.
+    // An empty list widens access. Only the explicit All workspaces control can set it.
     if (selected && projectIds.length === 1) return;
     const next = selected
       ? projectIds.filter((projectId) => projectId !== id)
@@ -136,7 +141,7 @@ export function BotCapabilityMatrix({ bot }: { readonly bot: Bot }) {
   return (
     <SettingsSection
       id="bot-setup-permissions"
-      title={gt("Capability & Scope Matrix")}
+      title={gt("What it can access")}
       headerAction={
         <span
           role="status"
@@ -155,25 +160,29 @@ export function BotCapabilityMatrix({ bot }: { readonly bot: Bot }) {
     >
       <div className="divide-y divide-border/60">
         <div className="flex flex-wrap items-center gap-1.5 px-3 py-3 sm:px-4">
-          <Badge variant="secondary" className="rounded-full px-2">
+          <Badge variant="secondary" className="rounded-full px-2.5">
             {summary.projectCount === 0
-              ? gt("All projects")
-              : gt("{count, plural, one {# project} other {# projects}}", {
+              ? gt("All workspaces")
+              : gt("{count, plural, one {# workspace} other {# workspaces}}", {
                   count: summary.projectCount,
                 })}
           </Badge>
+          <Badge variant={summary.network ? "info" : "secondary"} className="rounded-full px-2.5">
+            {summary.network ? gt("Internet on") : gt("Internet off")}
+          </Badge>
           <Badge
             variant={summary.github === "write" ? "warning" : "secondary"}
-            className="rounded-full px-2"
+            className="rounded-full px-2.5"
           >
             {messages(GITHUB_SUMMARY[summary.github])}
           </Badge>
-          <Badge variant={summary.network ? "info" : "secondary"} className="rounded-full px-2">
-            {summary.network ? gt("Network on") : gt("Network off")}
-          </Badge>
-          <Badge variant={summary.workers ? "info" : "secondary"} className="rounded-full px-2">
-            {summary.workers ? gt("Workers on") : gt("Workers off")}
-          </Badge>
+          {advancedEnabledCount > 0 ? (
+            <Badge variant="secondary" className="rounded-full px-2.5">
+              {gt("{count, plural, one {# advanced tool} other {# advanced tools}}", {
+                count: advancedEnabledCount,
+              })}
+            </Badge>
+          ) : null}
         </div>
 
         {error === null ? null : (
@@ -185,13 +194,13 @@ export function BotCapabilityMatrix({ bot }: { readonly bot: Bot }) {
         <div className="space-y-3 px-3 py-4 sm:px-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
-              <h3 className="text-sm font-medium">{gt("Project scope")}</h3>
+              <h3 className="text-sm font-medium">{gt("Workspaces")}</h3>
               <p className="text-xs text-muted-foreground">
-                {gt("Choose which workspace projects this bot can work in.")}
+                {gt("Choose which folders or projects this bot is allowed to look at.")}
               </p>
             </div>
             <ToggleGroup
-              aria-label={gt("Project scope")}
+              aria-label={gt("Workspace scope")}
               value={[showProjects ? "specific" : "all"]}
               disabled={saving}
               onValueChange={([value]) => {
@@ -202,8 +211,8 @@ export function BotCapabilityMatrix({ bot }: { readonly bot: Bot }) {
                 }
               }}
             >
-              <ToggleGroupItem value="all">{gt("All projects")}</ToggleGroupItem>
-              <ToggleGroupItem value="specific">{gt("Specific projects")}</ToggleGroupItem>
+              <ToggleGroupItem value="all">{gt("All workspaces")}</ToggleGroupItem>
+              <ToggleGroupItem value="specific">{gt("Selected")}</ToggleGroupItem>
             </ToggleGroup>
           </div>
           {showProjects ? (
@@ -215,18 +224,16 @@ export function BotCapabilityMatrix({ bot }: { readonly bot: Bot }) {
               )}
               {projects === null && projectError === null ? (
                 <p role="status" className="text-xs text-muted-foreground">
-                  {gt("Loading projects…")}
+                  {gt("Loading workspaces…")}
                 </p>
               ) : null}
               {projects?.length === 0 ? (
-                <p className="text-xs text-muted-foreground">
-                  {gt("There are no workspace projects yet.")}
-                </p>
+                <p className="text-xs text-muted-foreground">{gt("No workspaces added yet.")}</p>
               ) : null}
               <div
                 className="flex flex-wrap gap-1.5"
                 role="group"
-                aria-label={gt("Allowed projects")}
+                aria-label={gt("Allowed workspaces")}
               >
                 {[
                   ...(projects ?? []).map(({ id, name }) => ({ id, name, missing: false })),
@@ -251,7 +258,7 @@ export function BotCapabilityMatrix({ bot }: { readonly bot: Bot }) {
                     >
                       {selected ? <CheckIcon className="size-3" /> : null}
                       <span className="break-all whitespace-normal">
-                        {missing ? gt("Unavailable project ({id})", { id }) : name}
+                        {missing ? gt("Unavailable workspace ({id})", { id }) : name}
                       </span>
                     </Button>
                   );
@@ -260,8 +267,8 @@ export function BotCapabilityMatrix({ bot }: { readonly bot: Bot }) {
               {projectIds.length <= 1 ? (
                 <p className="text-xs text-muted-foreground">
                   {scoped
-                    ? gt("Keep at least one project selected, or switch to All projects.")
-                    : gt("Select a project to limit this bot's scope.")}
+                    ? gt("Keep at least one workspace selected, or switch to All workspaces.")
+                    : gt("Pick one or more workspaces to limit where this bot works.")}
                 </p>
               ) : null}
             </div>
@@ -270,9 +277,9 @@ export function BotCapabilityMatrix({ bot }: { readonly bot: Bot }) {
 
         <div className="flex flex-wrap items-center justify-between gap-3 px-3 py-4 sm:px-4">
           <div>
-            <h3 className="text-sm font-medium">{gt("Execution permission")}</h3>
+            <h3 className="text-sm font-medium">{gt("Independence")}</h3>
             <p className="text-xs text-muted-foreground">
-              {gt("Choose when commands and file changes require approval.")}
+              {gt("How much the bot can do on its own before asking for your approval.")}
             </p>
           </div>
           <Select
@@ -282,7 +289,7 @@ export function BotCapabilityMatrix({ bot }: { readonly bot: Bot }) {
               if (mode !== undefined && mode !== runtimeMode) void save({ runtimeMode: mode });
             }}
           >
-            <SelectTrigger size="sm" aria-label={gt("Execution permission")} disabled={saving}>
+            <SelectTrigger size="sm" aria-label={gt("Independence")} disabled={saving}>
               <RuntimeIcon className="size-3.5 shrink-0 text-muted-foreground" />
               <SelectValue>{messages(runtimeModeConfig[runtimeMode].label)}</SelectValue>
             </SelectTrigger>
@@ -309,9 +316,9 @@ export function BotCapabilityMatrix({ bot }: { readonly bot: Bot }) {
         </div>
 
         <div className="space-y-3 px-3 py-4 sm:px-4">
-          <h3 className="text-sm font-medium">{gt("Tool access")}</h3>
+          <h3 className="text-sm font-medium">{gt("Connected tools")}</h3>
           <div className="grid gap-2 sm:grid-cols-2">
-            {TOOL_ACCESS.map((tool) => {
+            {EVERYDAY_TOOLS.map((tool) => {
               const checked = tool.enabled(tools);
               const descriptionId = `bot-setup-tool-${tool.id}`;
               return (
@@ -320,7 +327,7 @@ export function BotCapabilityMatrix({ bot }: { readonly bot: Bot }) {
                   className={cn(
                     "flex items-start justify-between gap-3 rounded-xl border border-border/60 px-3 py-2.5",
                     checked && "bg-muted/35",
-                    tool.id === "host-mcp" && "sm:col-span-2",
+                    tool.id === "network" && "sm:col-span-2",
                   )}
                 >
                   <div className="min-w-0 space-y-1">
@@ -349,76 +356,124 @@ export function BotCapabilityMatrix({ bot }: { readonly bot: Bot }) {
             })}
           </div>
 
-          <div className="space-y-2 rounded-xl border border-border/60 px-3 py-2.5">
-            <label htmlFor="bot-setup-mcp-server" className="text-sm font-medium">
-              {gt("Allowed MCP servers")}
-            </label>
-            {tools.mcpServers.length > 0 ? (
-              <ul className="flex flex-wrap gap-1.5">
-                {tools.mcpServers.map((name) => (
-                  <li
-                    key={name}
-                    className="inline-flex max-w-full items-center gap-0.5 rounded-lg bg-secondary pl-2 text-xs"
-                  >
-                    <span className="font-mono break-all">{name}</span>
-                    <Button
-                      size="icon-xs"
-                      variant="ghost"
-                      aria-label={gt("Remove server {name}", { name })}
-                      disabled={saving}
-                      onClick={() =>
-                        void save({
-                          tools: {
-                            ...tools,
-                            mcpServers: tools.mcpServers.filter((entry) => entry !== name),
-                          },
-                        })
-                      }
+          <details className="group rounded-xl border border-border/60 bg-muted/15">
+            <summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-3 py-2.5 text-xs font-medium text-muted-foreground hover:text-foreground">
+              <span>{gt("Advanced developer tools")}</span>
+              <span className="inline-flex items-center gap-1.5">
+                {advancedEnabledCount > 0 ? (
+                  <Badge variant="secondary" size="sm" className="rounded-full">
+                    {advancedEnabledCount}
+                  </Badge>
+                ) : null}
+                <ChevronDownIcon className="size-3.5 transition-transform group-open:rotate-180" />
+              </span>
+            </summary>
+            <div className="space-y-3 border-t border-border/50 px-3 py-3">
+              <div className="grid gap-2 sm:grid-cols-2">
+                {ADVANCED_TOOLS.map((tool) => {
+                  const checked = tool.enabled(tools);
+                  const descriptionId = `bot-setup-tool-${tool.id}`;
+                  return (
+                    <div
+                      key={tool.id}
+                      className={cn(
+                        "flex items-start justify-between gap-3 rounded-xl border border-border/60 bg-card px-3 py-2.5",
+                        checked && "bg-muted/35",
+                      )}
                     >
-                      <XIcon className="size-3" />
-                    </Button>
-                  </li>
-                ))}
-              </ul>
-            ) : null}
-            <form
-              className="flex flex-wrap items-center gap-2"
-              onSubmit={(event) => {
-                event.preventDefault();
-                if (!server || duplicateServer || saving) return;
-                void save({ tools: { ...tools, mcpServers: [...tools.mcpServers, server] } }).then(
-                  (ok) => {
-                    if (ok) setServerName("");
-                  },
-                );
-              }}
-            >
-              <Input
-                id="bot-setup-mcp-server"
-                size="sm"
-                className="max-w-xs min-w-32 flex-1 font-mono"
-                placeholder={gt("Server name")}
-                autoComplete="off"
-                value={serverName}
-                disabled={saving}
-                onChange={(event) => setServerName(event.target.value)}
-              />
-              <Button
-                type="submit"
-                size="sm"
-                variant="outline"
-                disabled={!server || duplicateServer || saving}
-              >
-                <PlusIcon className="size-3.5" />
-                {gt("Add server")}
-              </Button>
-            </form>
-            {duplicateServer ? (
-              <p className="text-xs text-muted-foreground">
-                {gt("This server is already allowed.")}
-              </p>
-            ) : null}
-          </div>
+                      <div className="min-w-0 space-y-1">
+                        <span className="block text-sm font-medium">{messages(tool.label)}</span>
+                        <p id={descriptionId} className="text-xs text-muted-foreground">
+                          {messages(tool.description)}
+                        </p>
+                      </div>
+                      <Switch
+                        className="mt-0.5"
+                        aria-label={messages(tool.label)}
+                        aria-describedby={descriptionId}
+                        checked={checked}
+                        disabled={saving}
+                        onCheckedChange={(enabled) =>
+                          void save({ tools: tool.patch(tools, enabled) })
+                        }
+                      />
+                    </div>
+                  );
+                })}
+              </div>
+
+              <div className="space-y-2 rounded-xl border border-border/60 bg-card px-3 py-2.5">
+                <label htmlFor="bot-setup-mcp-server" className="text-sm font-medium">
+                  {gt("Custom MCP servers")}
+                </label>
+                {tools.mcpServers.length > 0 ? (
+                  <ul className="flex flex-wrap gap-1.5">
+                    {tools.mcpServers.map((name) => (
+                      <li
+                        key={name}
+                        className="inline-flex max-w-full items-center gap-0.5 rounded-lg bg-secondary pl-2 text-xs"
+                      >
+                        <span className="font-mono break-all">{name}</span>
+                        <Button
+                          size="icon-xs"
+                          variant="ghost"
+                          aria-label={gt("Remove server {name}", { name })}
+                          disabled={saving}
+                          onClick={() =>
+                            void save({
+                              tools: {
+                                ...tools,
+                                mcpServers: tools.mcpServers.filter((entry) => entry !== name),
+                              },
+                            })
+                          }
+                        >
+                          <XIcon className="size-3" />
+                        </Button>
+                      </li>
+                    ))}
+                  </ul>
+                ) : null}
+                <form
+                  className="flex flex-wrap items-center gap-2"
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    if (!server || duplicateServer || saving) return;
+                    void save({
+                      tools: { ...tools, mcpServers: [...tools.mcpServers, server] },
+                    }).then((ok) => {
+                      if (ok) setServerName("");
+                    });
+                  }}
+                >
+                  <Input
+                    id="bot-setup-mcp-server"
+                    size="sm"
+                    className="max-w-xs min-w-32 flex-1"
+                    placeholder={gt("Server name")}
+                    autoComplete="off"
+                    value={serverName}
+                    disabled={saving}
+                    onChange={(event) => setServerName(event.target.value)}
+                  />
+                  <Button
+                    type="submit"
+                    size="sm"
+                    variant="outline"
+                    disabled={!server || duplicateServer || saving}
+                  >
+                    <PlusIcon className="size-3.5" />
+                    {gt("Add server")}
+                  </Button>
+                </form>
+                {duplicateServer ? (
+                  <p className="text-xs text-muted-foreground">
+                    {gt("This server is already allowed.")}
+                  </p>
+                ) : null}
+              </div>
+            </div>
+          </details>
         </div>
       </div>
     </SettingsSection>

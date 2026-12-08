@@ -36,7 +36,7 @@ import {
   needsYouItems,
   wakeDescriptions,
 } from "./botStatus.logic";
-import { templateCategoryLabel } from "./botTemplates.logic";
+import { groupBotTemplates, templateCategoryLabel } from "./botTemplates.logic";
 import { nextRunLabel } from "./botTriggers.logic";
 import { useBotSummaries } from "./useBotSummary";
 import { listBotTemplates, runBotNow, setBotPaused } from "./useBots";
@@ -172,14 +172,14 @@ function BotCard({
         )}
         <div className="mt-auto flex flex-wrap gap-1.5">
           {unscheduled ? (
-            <span className="rounded-full bg-muted px-2 py-0.5 text-2xs text-muted-foreground">
-              {gt("Nothing scheduled")}
+            <span className="rounded-full bg-muted px-2.5 py-0.5 text-xs text-muted-foreground">
+              {gt("Runs when you ask")}
             </span>
           ) : (
             wakes.slice(0, 2).map((wake, index) => (
               <span
                 key={index}
-                className="inline-flex max-w-full items-center gap-1 truncate rounded-full bg-muted px-2 py-0.5 text-2xs text-muted-foreground"
+                className="inline-flex max-w-full items-center gap-1 truncate rounded-full bg-muted px-2.5 py-0.5 text-xs text-muted-foreground"
               >
                 <CalendarClockIcon aria-hidden="true" className="size-3 shrink-0" />
                 <span className="truncate">{wake}</span>
@@ -264,12 +264,12 @@ function ActiveRunPill({ run }: { readonly run: BotRun }) {
   const startedMs = Date.parse(run.startedAt);
   const label =
     run.status === "queued"
-      ? gt("Queued…")
+      ? gt("Getting ready…")
       : run.subject === null
-        ? gt("Running…")
+        ? gt("Working…")
         : runSubjectLabel(run.subject, messages);
   return (
-    <p className="flex min-w-0 items-center gap-2 rounded-lg bg-muted/60 px-2 py-1 font-mono text-2xs text-muted-foreground">
+    <p className="flex min-w-0 items-center gap-2 rounded-xl bg-muted/60 px-2.5 py-1.5 text-xs text-muted-foreground">
       <span
         aria-hidden="true"
         className="size-1.5 shrink-0 rounded-full bg-primary motion-safe:visible-animate-pulse"
@@ -391,7 +391,7 @@ function ComingUpStrip({
             >
               <BotAvatar avatar={bot.avatar} avatarKey={bot.id} size="xs" still />
               <span className="max-w-32 truncate font-medium">{bot.name}</span>
-              <span className="font-mono text-2xs text-muted-foreground tabular-nums">
+              <span className="text-xs text-muted-foreground tabular-nums">
                 {nextRunLabel(nextRunAt, nowMs, messages)}
               </span>
             </button>
@@ -420,22 +420,29 @@ function BotsIntro({ onNewBot }: { readonly onNewBot: (templateId?: string) => v
     };
   }, []);
 
-  // In the pipeline's order: what wakes it, what it does, where its work goes.
+  // Show everyday-friendly starters first (Personal & Planning before Coding & Releases).
+  const featured = groupBotTemplates(templates)
+    .flatMap((group) => group.templates)
+    .slice(0, FEATURED_TEMPLATES);
+
+  // In the same order as the visual walkthrough: when it wakes, what it does, how it updates you.
   const points = [
     {
       icon: CalendarClockIcon,
       title: gt("It works on its own"),
-      body: gt("On a schedule, or when something happens, like a pull request opening."),
+      body: gt("Pick a simple schedule, or ask it to step in whenever something changes."),
     },
     {
       icon: BriefcaseIcon,
-      title: gt("Give it a job"),
-      body: gt("Tell it what to look after, in plain words. It keeps its own notes as it learns."),
+      title: gt("Give it one job"),
+      body: gt("Describe what you need in plain words. It keeps notes and gets smarter over time."),
     },
     {
       icon: BellRingIcon,
       title: gt("It checks in with you"),
-      body: gt("You get a notification when it's done, or when it needs your answer."),
+      body: gt(
+        "Stays quiet when everything's fine, and pings you when it's done or has a question.",
+      ),
     },
   ];
 
@@ -443,24 +450,20 @@ function BotsIntro({ onNewBot }: { readonly onNewBot: (templateId?: string) => v
     <div className="min-h-0 flex-1 overflow-y-auto">
       <div className="mx-auto flex w-full max-w-3xl flex-col items-center gap-8 px-4 py-10 text-center sm:px-6">
         <div className="flex items-end gap-3" aria-hidden="true">
+          <BotAvatar avatar={{ style: "face", color: "#0ea5e9", seed: 4 }} size="lg" interactive />
           <BotAvatar
-            avatar={{ style: "terminal", color: "#22c55e", seed: 4 }}
-            size="lg"
-            interactive
-          />
-          <BotAvatar
-            avatar={{ style: "face", color: "#0ea5e9", seed: 12 }}
+            avatar={{ style: "orb", color: "#8b5cf6", seed: 12 }}
             size="xl"
             mood="celebrating"
             interactive
           />
-          <BotAvatar avatar={{ style: "radar", color: "#f59e0b", seed: 7 }} size="lg" interactive />
+          <BotAvatar avatar={{ style: "blob", color: "#ec4899", seed: 7 }} size="lg" interactive />
         </div>
         <div className="space-y-2">
           <h2 className="text-2xl font-semibold tracking-tight">{gt("Meet your bots")}</h2>
           <p className="mx-auto max-w-md text-sm text-muted-foreground">
             {gt(
-              "A bot is a helper with one job. It works in the background so you don't have to remember to.",
+              "A bot is a personal helper with one job. It works quietly in the background so you don't have to remember everything yourself.",
             )}
           </p>
         </div>
@@ -480,13 +483,13 @@ function BotsIntro({ onNewBot }: { readonly onNewBot: (templateId?: string) => v
           <PlusIcon className="size-4" />
           {gt("Create your first bot")}
         </Button>
-        {templates.length === 0 ? null : (
+        {featured.length === 0 ? null : (
           <div className="w-full space-y-3 text-left">
             <h3 className="text-xs font-semibold text-muted-foreground">
-              {gt("Or start from one of these")}
+              {gt("Or start with a ready-made helper")}
             </h3>
             <ul className="grid gap-2 sm:grid-cols-2">
-              {templates.slice(0, FEATURED_TEMPLATES).map((template) => (
+              {featured.map((template) => (
                 <li key={template.id}>
                   <StarterCard template={template} onPick={() => onNewBot(template.id)} />
                 </li>
@@ -533,7 +536,7 @@ function StarterCard({
           </span>
         </span>
         <span className="line-clamp-2 block text-xs text-muted-foreground">{template.summary}</span>
-        <span className="inline-flex items-center gap-1 rounded-md bg-muted/60 px-1.5 py-0.5 font-mono text-2xs text-muted-foreground">
+        <span className="inline-flex items-center gap-1 rounded-full bg-muted/70 px-2 py-0.5 text-2xs text-muted-foreground">
           <CalendarClockIcon aria-hidden="true" className="size-3" />
           {template.wakesOn}
         </span>

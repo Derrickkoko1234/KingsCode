@@ -1,22 +1,20 @@
 /**
- * A bot as a three-node circuit: what wakes it, the bot and the model it thinks with, and where
- * its work goes. The demo mode explains bots on the empty home with a made-up release checker;
- * the live mode shows a real bot's triggers, model and notifications, each node opening the
- * Setup section that changes it, with pulses running down the wires while the bot works.
+ * A bot as a friendly three-step overview: when it starts, how it works, and how it keeps you
+ * posted. Demo mode explains bots on the empty home with an everyday morning recap; live mode
+ * summarizes a real bot and lets you click any card to jump straight to that setting.
  */
 import type { Bot } from "@kingscode/protocol";
 import { useNavigate } from "@tanstack/react-router";
 import { useGT, useMessages } from "gt-react";
 import {
   BellRingIcon,
-  BrainIcon,
   CalendarClockIcon,
   CheckIcon,
   ChevronDownIcon,
   ChevronRightIcon,
-  GitMergeIcon,
-  SendIcon,
-  ZapIcon,
+  MessageCircleIcon,
+  SparklesIcon,
+  SunIcon,
 } from "lucide-react";
 import type { ReactNode } from "react";
 
@@ -24,18 +22,13 @@ import { cn } from "../../lib/utils";
 import { BotAvatar } from "./BotAvatar";
 import { useBotModelChoices } from "./BotModelPicker";
 import { type BotMood, resolveBotAvatar } from "./botAvatar.logic";
-import {
-  type BotSummary,
-  modelSelectionLabel,
-  selectionEffort,
-  wakeDescriptions,
-} from "./botStatus.logic";
+import { type BotSummary, modelSelectionLabel, wakeDescriptions } from "./botStatus.logic";
 
-/** How many triggers the live trigger node lists before "+N more". */
+/** How many schedules the live card lists before "+N more". */
 const SHOWN_WAKES = 2;
 
-/** The demo's bot: a green terminal that checks each merge and stays quiet when all is well. */
-const DEMO_AVATAR = { style: "terminal", color: "#22c55e", seed: 42 } as const;
+/** The demo's friendly helper on the empty home page. */
+const DEMO_AVATAR = { style: "face", color: "#0ea5e9", seed: 12 } as const;
 
 type BotPipelineStripProps =
   | { readonly mode: "demo" }
@@ -62,25 +55,25 @@ function DemoPipeline() {
       color={DEMO_AVATAR.color}
       active
       trigger={
-        <PipelineNode kicker={gt("trigger")} icon={<ZapIcon />}>
-          <Chip icon={<GitMergeIcon />}>{gt("PR merged")}</Chip>
-          <Chip icon={<CalendarClockIcon />}>{gt("09:00 · weekdays")}</Chip>
+        <PipelineNode kicker={gt("1. Starts on its own")} icon={<CalendarClockIcon />}>
+          <Chip icon={<SunIcon />}>{gt("Weekdays at 9:00")}</Chip>
+          <Chip icon={<MessageCircleIcon />}>{gt("Or whenever you ask")}</Chip>
         </PipelineNode>
       }
       brain={
-        <PipelineNode kicker={gt("bot")} icon={<BrainIcon />} centered>
+        <PipelineNode kicker={gt("2. Does its job")} icon={<SparklesIcon />} centered>
           <BotAvatar avatar={DEMO_AVATAR} size="md" mood="working" interactive />
-          <span className="text-sm font-medium text-foreground">{gt("Release checker")}</span>
-          <span className="font-mono text-2xs text-muted-foreground">
-            {gt("reads the diff · runs checks")}
+          <span className="text-sm font-medium text-foreground">{gt("Morning recap")}</span>
+          <span className="text-xs text-muted-foreground">
+            {gt("Gathers updates and remembers what matters")}
           </span>
         </PipelineNode>
       }
       output={
-        <PipelineNode kicker={gt("output")} icon={<SendIcon />}>
-          <Chip icon={<CheckIcon />}>{gt("Silent if OK")}</Chip>
+        <PipelineNode kicker={gt("3. Keeps you posted")} icon={<BellRingIcon />}>
+          <Chip icon={<CheckIcon />}>{gt("Stays quiet if nothing's new")}</Chip>
           <Chip icon={<BellRingIcon />} tone="warning">
-            {gt("Alerts if broken")}
+            {gt("Checks in when it matters")}
           </Chip>
         </PipelineNode>
       }
@@ -102,8 +95,6 @@ function LivePipeline({
   const navigate = useNavigate();
   const { namer } = useBotModelChoices();
   const wakes = wakeDescriptions(summary, messages);
-  const effort = selectionEffort(bot.modelSelection);
-  const backups = bot.fallback.models.map((model) => modelSelectionLabel(model, namer));
   const color = resolveBotAvatar(bot.avatar, bot.id).color;
   const active = mood === "working" || mood === "backup" || mood === "waking";
   const openSetup = (section: string) =>
@@ -112,7 +103,7 @@ function LivePipeline({
   const outputs = [
     notifications.taskComplete ? gt("Notifies when done") : null,
     notifications.needsYou ? gt("Asks when it needs you") : null,
-    notifications.couldNotFinish ? gt("Alerts if it fails") : null,
+    notifications.couldNotFinish ? gt("Alerts if something goes wrong") : null,
   ].filter((line) => line !== null);
 
   return (
@@ -122,15 +113,15 @@ function LivePipeline({
       active={active}
       trigger={
         <PipelineNode
-          kicker={gt("trigger")}
-          icon={<ZapIcon />}
+          kicker={gt("When it checks in")}
+          icon={<CalendarClockIcon />}
           onClick={() => openSetup("schedule")}
           actionLabel={gt("Change when it works")}
         >
           {wakes.length === 0 ? (
             <>
-              <Chip icon={<CalendarClockIcon />}>{gt("Run now only")}</Chip>
-              <span className="text-2xs text-muted-foreground">{gt("Set a schedule")}</span>
+              <Chip icon={<MessageCircleIcon />}>{gt("Only when you ask")}</Chip>
+              <span className="text-xs text-muted-foreground">{gt("Set a schedule →")}</span>
             </>
           ) : (
             <>
@@ -140,7 +131,7 @@ function LivePipeline({
                 </Chip>
               ))}
               {wakes.length > SHOWN_WAKES ? (
-                <span className="text-2xs text-muted-foreground">
+                <span className="text-xs text-muted-foreground">
                   {gt("+{count} more", { count: wakes.length - SHOWN_WAKES })}
                 </span>
               ) : null}
@@ -150,49 +141,37 @@ function LivePipeline({
       }
       brain={
         <PipelineNode
-          kicker={gt("bot")}
-          icon={<BrainIcon />}
-          onClick={() => openSetup("brain")}
-          actionLabel={gt("Change its model")}
+          kicker={gt("What it looks after")}
+          icon={<SparklesIcon />}
+          onClick={() => openSetup("instructions")}
+          actionLabel={gt("Edit instructions")}
           centered
         >
           <BotAvatar avatar={bot.avatar} avatarKey={bot.id} size="md" mood={mood} interactive />
-          <span className="max-w-full truncate text-sm font-medium text-foreground">
-            {modelSelectionLabel(bot.modelSelection, namer)}
+          <span className="line-clamp-2 max-w-full text-xs font-medium text-foreground">
+            {bot.purpose.trim().length > 0 ? bot.purpose : gt("Ready to help whenever you ask")}
           </span>
-          <span className="font-mono text-2xs text-muted-foreground">
+          <span className="max-w-full truncate text-2xs text-muted-foreground">
             {[
-              effort === null ? null : gt("{level} reasoning", { level: effort }),
               bot.projectIds.length === 0
-                ? gt("All projects")
-                : gt("{count, plural, one {# project} other {# projects}}", {
+                ? gt("All workspaces")
+                : gt("{count, plural, one {# workspace} other {# workspaces}}", {
                     count: bot.projectIds.length,
                   }),
-            ]
-              .filter((part) => part !== null)
-              .join(" · ")}
-          </span>
-          <span
-            className={cn(
-              "max-w-full truncate text-2xs",
-              backups.length === 0 ? "text-warning-foreground" : "text-muted-foreground",
-            )}
-          >
-            {backups.length === 0
-              ? gt("No backup model")
-              : gt("Backup: {models}", { models: backups.join(" → ") })}
+              modelSelectionLabel(bot.modelSelection, namer),
+            ].join(" · ")}
           </span>
         </PipelineNode>
       }
       output={
         <PipelineNode
-          kicker={gt("output")}
-          icon={<SendIcon />}
+          kicker={gt("How it updates you")}
+          icon={<BellRingIcon />}
           onClick={() => openSetup("notifications")}
-          actionLabel={gt("Change its notifications")}
+          actionLabel={gt("Change notifications")}
         >
           {outputs.length === 0 ? (
-            <Chip icon={<CheckIcon />}>{gt("Quiet · results stay in its chat")}</Chip>
+            <Chip icon={<CheckIcon />}>{gt("Quiet · updates stay in chat")}</Chip>
           ) : (
             outputs.map((line) => (
               <Chip key={line} icon={<BellRingIcon />}>
@@ -200,8 +179,8 @@ function LivePipeline({
               </Chip>
             ))
           )}
-          <span className="text-2xs text-muted-foreground">
-            {notifications.native ? gt("Desktop notifications") : gt("In-app only")}
+          <span className="text-xs text-muted-foreground">
+            {notifications.native ? gt("Sends desktop alerts") : gt("Quiet in-app updates")}
             {notifications.sound ? ` · ${gt("with sound")}` : ""}
           </span>
         </PipelineNode>
@@ -210,7 +189,7 @@ function LivePipeline({
   );
 }
 
-/** The three nodes in a row, with a pulsing wire between each pair. */
+/** The three cards in a row, with a soft animated connector between each step. */
 function PipelineFrame({
   label,
   color,
@@ -221,7 +200,7 @@ function PipelineFrame({
 }: {
   readonly label: string;
   readonly color: string;
-  /** Pulses run down the wires; otherwise they only show on hover. */
+  /** Pulses flow across the connectors; otherwise they appear gently on hover. */
   readonly active: boolean;
   readonly trigger: ReactNode;
   readonly brain: ReactNode;
@@ -248,11 +227,11 @@ function PipelineWire({
 }: {
   readonly color: string;
   readonly active: boolean;
-  /** Offsets the second wire so a pulse seems to pass through the bot. */
+  /** Offsets the second connector so motion flows left to right through the bot. */
   readonly delaySeconds: number;
 }) {
   return (
-    <div aria-hidden="true" className="flex items-center justify-center sm:w-14 sm:shrink-0">
+    <div aria-hidden="true" className="flex items-center justify-center sm:w-12 sm:shrink-0">
       <ChevronDownIcon className="size-3.5 text-muted-foreground/60 sm:hidden" />
       <div className="relative hidden h-0.5 flex-1 overflow-hidden rounded-full bg-border sm:block">
         {/* The keyframes animate the pulse's own opacity, so hover fades this wrapper instead. */}
@@ -284,18 +263,17 @@ function PipelineNode({
   centered = false,
   children,
 }: {
-  /** The node's role in lowercase monospace: trigger, brain or output. */
   readonly kicker: string;
   readonly icon: ReactNode;
-  /** Makes the node a button, such as one opening the Setup section it summarizes. */
+  /** Makes the card clickable, e.g. opening the matching Setup section. */
   readonly onClick?: () => void;
-  /** What clicking does, for the tooltip and screen readers. */
+  /** Tooltip and accessible description of what clicking does. */
   readonly actionLabel?: string;
   readonly centered?: boolean;
   readonly children: ReactNode;
 }) {
   const className = cn(
-    "flex min-w-0 flex-1 flex-col gap-1.5 rounded-xl border bg-card p-3 text-left",
+    "flex min-w-0 flex-1 flex-col gap-2 rounded-2xl border bg-card p-3.5 text-left",
     centered && "items-center text-center",
     onClick !== undefined &&
       "transition-colors hover:border-foreground/20 hover:bg-accent/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
@@ -304,7 +282,7 @@ function PipelineNode({
     <>
       <span
         className={cn(
-          "flex items-center gap-1 font-mono text-2xs uppercase tracking-wider text-muted-foreground [&_svg]:size-3",
+          "flex items-center gap-1.5 text-xs font-medium text-muted-foreground [&_svg]:size-3.5",
           centered && "self-stretch justify-center",
         )}
       >
@@ -334,10 +312,10 @@ function Chip({
   return (
     <span
       className={cn(
-        "inline-flex max-w-full items-center gap-1 self-start rounded-md px-1.5 py-0.5 font-mono text-2xs [&_svg]:size-3 [&_svg]:shrink-0",
+        "inline-flex max-w-full items-center gap-1.5 self-start rounded-full px-2.5 py-0.5 text-xs [&_svg]:size-3 [&_svg]:shrink-0",
         tone === "warning"
           ? "bg-warning/10 text-warning-foreground"
-          : "bg-muted text-muted-foreground",
+          : "bg-muted text-foreground/80",
       )}
     >
       {icon}

@@ -270,8 +270,8 @@ function BotDetail({ bot, bots }: { readonly bot: Bot; readonly bots: ReadonlyAr
                   render={
                     <Button
                       size="icon-sm"
-                      aria-label={gt("Run with a prompt…")}
-                      title={gt("Run with a prompt…")}
+                      aria-label={gt("Give a one-time task…")}
+                      title={gt("Give a one-time task…")}
                     />
                   }
                 >
@@ -280,10 +280,10 @@ function BotDetail({ bot, bots }: { readonly bot: Bot; readonly bots: ReadonlyAr
                 <PopoverPopup align="end" width="md">
                   <form className="grid gap-2" onSubmit={(event) => void submitCustomPrompt(event)}>
                     <label className="grid gap-1.5" htmlFor="bot-run-prompt">
-                      <span className="text-sm font-medium">{gt("Run with a prompt")}</span>
+                      <span className="text-sm font-medium">{gt("Give a one-time task")}</span>
                       <span className="text-xs text-muted-foreground">
                         {gt(
-                          "A one-off instruction for this run only. Its usual job stays the same.",
+                          "Ask for something specific right now. Its regular routine stays the same.",
                         )}
                       </span>
                     </label>
@@ -292,7 +292,9 @@ function BotDetail({ bot, bots }: { readonly bot: Bot; readonly bots: ReadonlyAr
                       rows={3}
                       autoFocus
                       value={customPrompt}
-                      placeholder={gt("e.g. Check staging deploy logs from the last hour")}
+                      placeholder={gt(
+                        "e.g. Give me a quick summary of what's most important today",
+                      )}
                       onChange={(event) => setCustomPrompt(event.target.value)}
                       onKeyDown={(event) => {
                         if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
@@ -337,17 +339,15 @@ function BotDetail({ bot, bots }: { readonly bot: Bot; readonly bots: ReadonlyAr
             <div className="flex flex-wrap items-center gap-3 rounded-xl border border-primary/30 bg-primary/5 px-3 py-2.5">
               <MessageCircleIcon aria-hidden="true" className="size-4 shrink-0 text-primary" />
               <div className="min-w-0 flex-1">
-                <p className="text-sm font-medium">
-                  {gt("Brief {bot} in chat", { bot: bot.name })}
-                </p>
+                <p className="text-sm font-medium">{gt("Say hello to {bot}", { bot: bot.name })}</p>
                 <p className="text-xs text-muted-foreground">
                   {gt(
-                    "It's ready to interview you in its home chat, then tailor its SOUL.md and rules to how you work.",
+                    "Have a quick chat so it learns what you want and how you like your updates.",
                   )}
                 </p>
               </div>
               <Button size="xs" onClick={() => select("chat")}>
-                {gt("Start the briefing")}
+                {gt("Open chat")}
               </Button>
             </div>
           </div>
@@ -356,7 +356,7 @@ function BotDetail({ bot, bots }: { readonly bot: Bot; readonly bots: ReadonlyAr
           <div className="mx-auto flex w-full max-w-5xl flex-wrap items-center gap-2 px-4 pb-3 text-xs text-muted-foreground sm:px-6">
             <CalendarPlusIcon aria-hidden="true" className="size-3.5" />
             <span className="min-w-0 flex-1">
-              {gt("Nothing wakes {bot} yet, so it only works when you press Run now.", {
+              {gt("{bot} only checks in when you ask. Want it to run on a schedule?", {
                 bot: bot.name,
               })}
             </span>
@@ -370,7 +370,7 @@ function BotDetail({ bot, bots }: { readonly bot: Bot; readonly bots: ReadonlyAr
                 })
               }
             >
-              {gt("Choose when it works")}
+              {gt("Set a schedule")}
             </Button>
           </div>
         ) : null}

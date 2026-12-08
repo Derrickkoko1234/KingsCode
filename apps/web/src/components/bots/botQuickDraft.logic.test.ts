@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import { BOT_AVATAR_COLORS } from "./botAvatar.logic";
-import { draftBotFromPrompt } from "./botQuickDraft.logic";
+import { draftBotFromPrompt, inferScheduleFromPrompt } from "./botQuickDraft.logic";
 
 describe("draftBotFromPrompt", () => {
   it("returns null for an empty or blank sentence", () => {
@@ -34,6 +34,16 @@ describe("draftBotFromPrompt", () => {
     expect(draftBotFromPrompt("Write a weekly brief for the team")?.name).toBe("Briefer");
   });
 
+  it("drafts approachable helpers for everyday prompts", () => {
+    expect(draftBotFromPrompt("Help me prep meeting agendas every Monday")?.avatar.style).toBe(
+      "orb",
+    );
+    expect(draftBotFromPrompt("Research AI news trends each week")?.avatar.style).toBe("blob");
+    expect(
+      draftBotFromPrompt("Remind me to follow up on open tasks on Fridays")?.avatar.style,
+    ).toBe("dots");
+  });
+
   it("falls back to a face named after the sentence's first words", () => {
     const draft = draftBotFromPrompt("Remind me to stretch every hour");
     expect(draft?.avatar.style).toBe("face");
@@ -63,5 +73,30 @@ describe("draftBotFromPrompt", () => {
     }
     expect(soul).toContain("Clean stale git branches on Fridays.");
     expect(soul).toContain("Never push, force-push");
+  });
+
+  it("extracts natural schedules from timing phrases", () => {
+    const weekday = inferScheduleFromPrompt(
+      "Send me a short morning summary every weekday at 8:30am",
+    );
+    expect(weekday?.schedule).toEqual({
+      type: "fixed_time",
+      timeOfDay: "08:30",
+      weekdays: [1, 2, 3, 4, 5],
+    });
+    expect(weekday?.label).toBe("Weekdays at 8:30 AM");
+
+    const friday = inferScheduleFromPrompt("Remind me to follow up on open tasks every Friday");
+    expect(friday?.schedule).toEqual({
+      type: "fixed_time",
+      timeOfDay: "16:00",
+      weekdays: [5],
+    });
+    expect(friday?.label).toBe("Fridays at 4:00 PM");
+
+    const hourly = inferScheduleFromPrompt("Remind me to stretch every hour");
+    expect(hourly?.schedule).toEqual({ type: "interval", everyMs: 3_600_000 });
+
+    expect(inferScheduleFromPrompt("Keep my notes organized")).toBeNull();
   });
 });

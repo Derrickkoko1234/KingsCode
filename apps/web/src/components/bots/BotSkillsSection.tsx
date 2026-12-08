@@ -11,6 +11,13 @@ import { Textarea } from "../ui/textarea";
 import { isValidSkillFileName, normalizeSkillFileName } from "./botSetup.logic";
 import { deleteBotSkill, listBotSkills, writeBotSkill } from "./useBots";
 
+/** Turns a file name like `status-brief.md` into a friendly title like `Status brief`. */
+function friendlyGuideTitle(fileName: string): string {
+  const stem = fileName.replace(/\.md$/i, "").replace(/-/g, " ").trim();
+  if (stem.length === 0) return fileName;
+  return stem.charAt(0).toUpperCase() + stem.slice(1);
+}
+
 export function BotSkillsSection({
   bot,
   bots,
@@ -22,14 +29,14 @@ export function BotSkillsSection({
   const [skills, setSkills] = useState<ReadonlyArray<BotSkill> | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
   const [drafts, setDrafts] = useState<ReadonlyMap<string, string>>(() => new Map());
-  const [newPlaybook, setNewPlaybook] = useState<{ name: string; content: string } | null>(null);
+  const [newGuide, setNewGuide] = useState<{ name: string; content: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<"saved" | "deleted" | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [loadAttempt, setLoadAttempt] = useState(0);
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- refreshes playbooks on bot snapshots and after local mutations
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- refreshes guides on bot snapshots and after local mutations
   useEffect(() => {
     if (busy) return;
     let active = true;
@@ -47,7 +54,7 @@ export function BotSkillsSection({
     };
   }, [bot.id, bots, busy, loadAttempt]);
 
-  const fileName = normalizeSkillFileName(newPlaybook?.name ?? "");
+  const fileName = normalizeSkillFileName(newGuide?.name ?? "");
   const duplicate = skills?.some((skill) => skill.name === fileName) ?? false;
 
   const forgetDraft = (name: string) => {
@@ -66,7 +73,7 @@ export function BotSkillsSection({
     try {
       // The write RPC also replaces existing files. Check fresh names before creating one.
       if (creating && (await listBotSkills(bot.id)).some((skill) => skill.name === name)) {
-        setError(gt("A playbook named {name} already exists.", { name }));
+        setError(gt("A guide named {name} already exists.", { name: friendlyGuideTitle(name) }));
         setBusy(false);
         return;
       }
@@ -77,7 +84,7 @@ export function BotSkillsSection({
         ),
       );
       if (creating) {
-        setNewPlaybook(null);
+        setNewGuide(null);
         setSelected(written.name);
       }
       forgetDraft(name);
@@ -89,7 +96,12 @@ export function BotSkillsSection({
   };
 
   const remove = async (name: string) => {
-    if (busy || !window.confirm(gt('Delete the playbook "{name}"?', { name }))) return;
+    if (
+      busy ||
+      !window.confirm(gt('Delete the guide "{name}"?', { name: friendlyGuideTitle(name) }))
+    ) {
+      return;
+    }
     setBusy(true);
     setError(null);
     setFeedback(null);
@@ -108,34 +120,34 @@ export function BotSkillsSection({
   return (
     <SettingsSection
       id="bot-setup-skills"
-      title={gt("Skills")}
+      title={gt("Guides & checklists")}
       headerAction={
         <Button
           size="sm"
           variant="outline"
-          disabled={busy || skills === null || newPlaybook !== null}
-          onClick={() => setNewPlaybook({ name: "", content: "" })}
+          disabled={busy || skills === null || newGuide !== null}
+          onClick={() => setNewGuide({ name: "", content: "" })}
         >
           <PlusIcon className="size-3.5" />
-          {gt("New playbook")}
+          {gt("New guide")}
         </Button>
       }
     >
       <div className="space-y-3 px-3 py-4 sm:px-4">
         <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
           <p className="text-xs text-muted-foreground">
-            {gt("Give the bot reusable Markdown playbooks for tasks it does often.")}
+            {gt("Reusable checklists or templates your bot can follow for tasks it does often.")}
           </p>
           <span
             role="status"
             className="inline-flex items-center gap-1.5 text-xs text-muted-foreground"
           >
             {busy ? (
-              gt("Working…")
+              gt("Saving…")
             ) : feedback ? (
               <>
                 <CheckIcon className="size-3.5 text-success" />
-                {feedback === "saved" ? gt("Saved") : gt("Playbook deleted")}
+                {feedback === "saved" ? gt("Saved") : gt("Guide deleted")}
               </>
             ) : null}
           </span>
@@ -164,71 +176,55 @@ export function BotSkillsSection({
         )}
         {skills === null && loadError === null ? (
           <p role="status" className="text-xs text-muted-foreground">
-            {gt("Loading playbooks…")}
+            {gt("Loading guides…")}
           </p>
         ) : null}
-        {skills?.length === 0 && newPlaybook === null ? (
+        {skills?.length === 0 && newGuide === null ? (
           <p className="rounded-xl border border-dashed border-border px-3 py-3 text-sm text-muted-foreground">
-            {gt("No playbooks yet.")}
+            {gt("No guides yet. Add a checklist or format you want this bot to follow.")}
           </p>
         ) : null}
 
-        {newPlaybook === null ? null : (
+        {newGuide === null ? null : (
           <form
             className="space-y-3 rounded-xl border border-border bg-muted/25 p-3"
             onSubmit={(event) => {
               event.preventDefault();
-              if (!duplicate) void save(fileName, newPlaybook.content, true);
+              if (!duplicate) void save(fileName, newGuide.content, true);
             }}
           >
-            <div className="flex flex-wrap items-end gap-2">
-              <label
-                className="grid min-w-40 flex-1 gap-1.5 text-sm font-medium"
-                htmlFor="bot-setup-skill-name"
-              >
-                {gt("Playbook name")}
-                <Input
-                  id="bot-setup-skill-name"
-                  value={newPlaybook.name}
-                  placeholder={gt("Deploy checklist")}
-                  autoComplete="off"
-                  disabled={busy}
-                  aria-describedby="bot-setup-skill-filename"
-                  onChange={(event) => setNewPlaybook({ ...newPlaybook, name: event.target.value })}
-                />
-              </label>
-              <span
-                id="bot-setup-skill-filename"
-                className="max-w-full rounded-md bg-secondary px-2 py-1.5 font-mono text-xs break-all text-muted-foreground"
-              >
-                {fileName || gt("Filename preview")}
-              </span>
-            </div>
+            <label className="grid gap-1.5 text-sm font-medium" htmlFor="bot-setup-skill-name">
+              {gt("Guide name")}
+              <Input
+                id="bot-setup-skill-name"
+                value={newGuide.name}
+                placeholder={gt("e.g. Weekly summary template")}
+                autoComplete="off"
+                disabled={busy}
+                onChange={(event) => setNewGuide({ ...newGuide, name: event.target.value })}
+              />
+            </label>
             {duplicate ? (
-              <p className="text-xs text-destructive">{gt("This filename is already in use.")}</p>
+              <p className="text-xs text-destructive">
+                {gt("You already have a guide with this name.")}
+              </p>
             ) : null}
             <label
               className="grid gap-1.5 text-sm font-medium"
               htmlFor="bot-setup-new-skill-content"
             >
-              {gt("Playbook Markdown")}
+              {gt("Steps or template")}
               <Textarea
                 id="bot-setup-new-skill-content"
-                className="min-h-32 font-mono text-xs"
-                value={newPlaybook.content}
+                className="min-h-32 text-xs"
+                placeholder={gt("Write the steps, checklist, or format you want the bot to use…")}
+                value={newGuide.content}
                 disabled={busy}
-                onChange={(event) =>
-                  setNewPlaybook({ ...newPlaybook, content: event.target.value })
-                }
+                onChange={(event) => setNewGuide({ ...newGuide, content: event.target.value })}
               />
             </label>
             <div className="flex justify-end gap-2">
-              <Button
-                size="sm"
-                variant="ghost"
-                disabled={busy}
-                onClick={() => setNewPlaybook(null)}
-              >
+              <Button size="sm" variant="ghost" disabled={busy} onClick={() => setNewGuide(null)}>
                 {gt("Cancel")}
               </Button>
               <Button
@@ -236,7 +232,7 @@ export function BotSkillsSection({
                 type="submit"
                 disabled={busy || duplicate || !isValidSkillFileName(fileName)}
               >
-                {gt("Save playbook")}
+                {gt("Save guide")}
               </Button>
             </div>
           </form>
@@ -250,8 +246,10 @@ export function BotSkillsSection({
               const draft = drafts.get(skill.name) ?? skill.content;
               const preview = skill.content
                 .trimStart()
+                .replace(/^#+\s*/, "")
                 .split(/\r\n?|\n/, 1)[0]
                 ?.trimEnd();
+              const title = friendlyGuideTitle(skill.name);
               return (
                 <li key={skill.name} className="rounded-xl border border-border/70">
                   <Button
@@ -263,9 +261,9 @@ export function BotSkillsSection({
                   >
                     <FileTextIcon className="size-4 text-muted-foreground" />
                     <span className="grid min-w-0 flex-1 gap-0.5">
-                      <span className="truncate font-mono text-xs font-semibold">{skill.name}</span>
+                      <span className="truncate text-sm font-medium">{title}</span>
                       <span className="truncate text-xs font-normal text-muted-foreground">
-                        {preview || gt("Empty playbook")}
+                        {preview || gt("Empty guide")}
                       </span>
                     </span>
                     <ChevronDownIcon
@@ -275,8 +273,8 @@ export function BotSkillsSection({
                   {expanded ? (
                     <div id={editorId} className="space-y-3 border-t border-border/60 p-3">
                       <Textarea
-                        aria-label={gt("Markdown for {name}", { name: skill.name })}
-                        className="min-h-36 font-mono text-xs"
+                        aria-label={gt("Guide content for {name}", { name: title })}
+                        className="min-h-36 text-xs"
                         value={draft}
                         disabled={busy}
                         onChange={(event) => {

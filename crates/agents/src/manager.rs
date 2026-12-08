@@ -473,11 +473,17 @@ impl AgentManager {
             .into_iter()
             .find(|agent| agent.id == agent_id);
         match found {
-            Some(agent) => {
+            Some(mut agent) => {
                 if !agent.enabled {
                     return Err(AgentError::InvalidState(format!(
                         "ACP agent '{agent_id}' is disabled in settings"
                     )));
+                }
+                let env = self.agent_env(&agent);
+                let resolved =
+                    kingscode_env::shell::resolve_agent_command_in_env(&agent.command, &env);
+                if resolved.as_ref() != agent.command {
+                    agent.command = resolved.into_owned();
                 }
                 Ok(agent)
             }
@@ -992,10 +998,17 @@ impl AgentManager {
                 "unknown ACP agent '{agent_id}'"
             )));
         };
+        let install_key = |candidate: &AcpAgentConfig| match crate::install::install_spec_for(
+            candidate,
+        ) {
+            Some(spec) => spec.command,
+            None => candidate.command.trim().to_string(),
+        };
+        let target_key = install_key(&agent);
         let sharing_ids = settings
             .acp_agents
             .iter()
-            .filter(|other| other.command.trim() == agent.command.trim())
+            .filter(|other| install_key(other) == target_key)
             .map(|other| other.id.clone())
             .collect();
         Ok((agent, sharing_ids))

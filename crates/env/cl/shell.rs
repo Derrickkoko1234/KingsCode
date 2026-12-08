@@ -276,6 +276,42 @@ pub fn resolve_command_in_env(
     resolve_command_in_env_for_platform(command, env_map, cfg!(windows))
 }
 
+/// Alternate bare command that can satisfy a built-in Codex default when the configured
+/// command is not on `PATH` (official `codex` CLI <-> legacy `codex-acp` ACP adapter).
+/// Explicit paths containing directory separators never fall back.
+pub fn fallback_agent_command(command: &str) -> Option<&'static str> {
+    match command.trim() {
+        "codex" => Some("codex-acp"),
+        "codex-acp" => Some("codex"),
+        _ => None,
+    }
+}
+
+/// Resolves the effective command for an agent in `env_map`: keeps `command` when it is
+/// found on `PATH`, otherwise falls back to [`fallback_agent_command`] when that resolves.
+pub fn resolve_agent_command_in_env<'a>(
+    command: &'a str,
+    env_map: &BTreeMap<String, String>,
+) -> std::borrow::Cow<'a, str> {
+    resolve_agent_command_in_env_for_platform(command, env_map, cfg!(windows))
+}
+
+fn resolve_agent_command_in_env_for_platform<'a>(
+    command: &'a str,
+    env_map: &BTreeMap<String, String>,
+    is_windows: bool,
+) -> std::borrow::Cow<'a, str> {
+    if resolve_command_in_env_for_platform(command, env_map, is_windows).is_some() {
+        return std::borrow::Cow::Borrowed(command);
+    }
+    if let Some(fallback) = fallback_agent_command(command)
+        && resolve_command_in_env_for_platform(fallback, env_map, is_windows).is_some()
+    {
+        return std::borrow::Cow::Borrowed(fallback);
+    }
+    std::borrow::Cow::Borrowed(command)
+}
+
 /// Platform-parameterized command resolution so Windows `PATHEXT` rules can be unit-tested
 /// on any host OS.
 fn resolve_command_in_env_for_platform(
@@ -556,11 +592,11 @@ fn missing_expected_probes(
         return true;
     }
     for agent in acp_agents {
-        if agent.enabled
-            && agent.provider != ProviderKind::Subq
-            && resolve_command_in_env(&agent.command, env_map).is_none()
-        {
-            return true;
+        if agent.enabled && agent.provider != ProviderKind::Subq {
+            let effective = resolve_agent_command_in_env(&agent.command, env_map);
+            if resolve_command_in_env(&effective, env_map).is_none() {
+                return true;
+            }
         }
     }
     false
@@ -634,10 +670,12 @@ pub async fn capture_login_env(
 mod tests {
     use std::collections::BTreeMap;
     use std::fs;
+    use std::path::Path;
 
     use super::{
         extract_sentinel_env, normalize_windows_env, parse_nul_env,
-        resolve_command_in_env_for_platform, sanitize_env,
+        resolve_agent_command_in_env_for_platform, resolve_command_in_env_for_platform,
+        sanitize_env,
     };
 
     #[test]
@@ -896,6 +934,89 @@ mod tests {
         assert_eq!(
             resolve_command_in_env_for_platform("helper.ps1", &env_map, true),
             None
+        );
+    }
+
+    #[test]
+    fn codex_default_commands_fall_back_between_codex_and_codex_acp() {
+        let temp = match tempfile::tempdir() {
+            Ok(dir) => dir,
+            Err(err) => panic!("failed to create tempdir: {err}"),
+        };
+        let only_codex_dir = temp.path().join("only-codex");
+        let only_acp_dir = temp.path().join("only-acp");
+        let both_dir = temp.path().join("both");
+        for dir in [&only_codex_dir, &only_acp_dir, &both_dir] {
+            if let Err(err) = fs::create_dir_all(dir) {
+                panic!("failed to create dir: {err}");
+            }
+        }
+        for file in [
+            only_codex_dir.join("codex.exe"),
+            only_acp_dir.join("codex-acp.cmd"),
+            both_dir.join("codex.exe"),
+            both_dir.join("codex-acp.cmd"),
+        ] {
+            if let Err(err) = fs::write(&file, "stub") {
+                panic!("failed to write stub {}: {err}", file.display());
+            }
+        }
+
+        let env_for = |dir: &Path| {
+            let mut map = BTreeMap::new();
+            map.insert("PATH".to_string(), dir.to_string_lossy().into_owned());
+            map
+        };
+
+        // Saved legacy `codex-acp` config falls back to `codex` when only `codex` is installed.
+        let only_codex_env = env_for(&only_codex_dir);
+        assert_eq!(
+            resolve_agent_command_in_env_for_platform("codex-acp", &only_codex_env, true),
+            "codex"
+        );
+        assert_eq!(
+            resolve_agent_command_in_env_for_platform("codex", &only_codex_env, true),
+            "codex"
+        );
+
+        // Default `codex` config falls back to `codex-acp` when only `codex-acp` is installed.
+        let only_acp_env = env_for(&only_acp_dir);
+        assert_eq!(
+            resolve_agent_command_in_env_for_platform("codex", &only_acp_env, true),
+            "codex-acp"
+        );
+        assert_eq!(
+            resolve_agent_command_in_env_for_platform("codex-acp", &only_acp_env, true),
+            "codex-acp"
+        );
+
+        // When both exist, each configured command keeps its own binary.
+        let both_env = env_for(&both_dir);
+        assert_eq!(
+            resolve_agent_command_in_env_for_platform("codex", &both_env, true),
+            "codex"
+        );
+        assert_eq!(
+            resolve_agent_command_in_env_for_platform("codex-acp", &both_env, true),
+            "codex-acp"
+        );
+
+        // Explicit paths never fall back to another binary.
+        assert_eq!(
+            resolve_agent_command_in_env_for_platform(
+                "C:\\custom\\codex-acp.exe",
+                &only_codex_env,
+                true
+            ),
+            "C:\\custom\\codex-acp.exe"
+        );
+        assert_eq!(
+            resolve_agent_command_in_env_for_platform(
+                "/custom/bin/codex",
+                &only_acp_env,
+                true
+            ),
+            "/custom/bin/codex"
         );
     }
 }

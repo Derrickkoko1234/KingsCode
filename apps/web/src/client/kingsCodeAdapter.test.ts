@@ -1007,8 +1007,10 @@ describe("KingsCode adapter preview forwarding", () => {
           });
           yield* client[WS_METHODS.previewClose]({ threadId });
           expect(closePreviewTunnelProxy).not.toHaveBeenCalled();
+          // Closing a whole thread also closes its daemon-hosted browser tabs.
           expect(rpc.mock.calls).toEqual([
             ["preview.open_tunnel", { port: 3000, host: "127.0.0.1" }],
+            ["preview.close", { threadId }],
           ]);
         }),
       rpc,
@@ -1016,6 +1018,7 @@ describe("KingsCode adapter preview forwarding", () => {
     expect(closePreviewTunnelProxy).toHaveBeenCalledExactlyOnceWith(41002);
     expect(rpc.mock.calls).toEqual([
       ["preview.open_tunnel", { port: 3000, host: "127.0.0.1" }],
+      ["preview.close", { threadId }],
       ["preview.close_tunnel", { token: tunnel.token }],
     ]);
   });
@@ -1052,6 +1055,7 @@ describe("KingsCode adapter preview forwarding", () => {
           yield* client[WS_METHODS.previewClose]({ threadId });
           expect(rpc.mock.calls).toEqual([
             ["preview.open_tunnel", { port: 80, host: "[::1]" }],
+            ["preview.close", { threadId }],
             ["preview.close_tunnel", { token: tunnel.token }],
           ]);
         }),
@@ -1078,6 +1082,7 @@ describe("KingsCode adapter preview forwarding", () => {
     async (failure) => {
       const rpc = vi.fn(async (method: string) => {
         if (method === "preview.close_tunnel") return {};
+        if (method === "preview.list") return { sessions: [], serverEpoch: "test", revision: 0 };
         if (failure === "daemon") throw new Error("Port is not discovered");
         return tunnel;
       });
@@ -1108,7 +1113,7 @@ describe("KingsCode adapter preview forwarding", () => {
       if (failure === "daemon") {
         expect(openPreviewTunnelProxy).not.toHaveBeenCalled();
       } else {
-        expect(rpc).toHaveBeenLastCalledWith("preview.close_tunnel", { token: tunnel.token });
+        expect(rpc).toHaveBeenCalledWith("preview.close_tunnel", { token: tunnel.token });
       }
     },
   );

@@ -13302,7 +13302,10 @@ export function createKingsCodeRpcSessionLayer(
             }
             case WS_METHODS.previewOpen: {
               const input = payload as PreviewOpenInput;
-              if (input.runtime === "desktop") {
+              // Only an explicit `server` request uses the daemon's Chromium; others keep the
+              // desktop registry's forwarding. Browser mode authenticates with a session cookie,
+              // which the Chromium stream does not accept, so it keeps the preview-proxy flow.
+              if (input.runtime !== "server" || getKingsCodeBrowserDaemonMode() !== null) {
                 return previewRegistry.open(input);
               }
               return runDaemonRpc<PreviewSessionSnapshot>("preview.open", input).pipe(

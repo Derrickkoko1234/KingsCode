@@ -31,6 +31,7 @@ hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 jiff.workspace = true
 kingscode-agents = { path = "../agents" }
+kingscode-browser = { path = "../browser" }
 kingscode-core = { path = "../core" }
 kingscode-env = { path = "../env" }
 kingscode-git = { path = "../git" }

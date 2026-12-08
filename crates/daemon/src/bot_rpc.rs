@@ -22,9 +22,9 @@ use kingscode_protocol::{
     BotScheduleRunNowInput, BotScheduleUpsertInput, BotSchedulesListInput, BotSchedulesListResult,
     BotSetPausedInput, BotSkill, BotSkillDeleteInput, BotSkillDeleteResult, BotSkillWriteInput,
     BotSkillWriteResult, BotSkillsListInput, BotSkillsListResult, BotTemplatesResult,
-    BotUpdateInput, BotWriteHomeInput, BotWriteHomeResult,
-    InteractionMode, RpcError, RuntimeMode, ScheduledTaskUpsertInput, TaskModelSelection,
-    TaskThreadMode, Thread, ThreadCreateParams, WorkspaceMode,
+    BotUpdateInput, BotWriteHomeInput, BotWriteHomeResult, InteractionMode, RpcError, RuntimeMode,
+    ScheduledTaskUpsertInput, TaskModelSelection, TaskThreadMode, Thread, ThreadCreateParams,
+    WorkspaceMode,
 };
 use serde::Serialize;
 use serde_json::Value;

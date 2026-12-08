@@ -44,6 +44,10 @@ pub const ACCESS_TOKEN_TTL_MS: i64 = ACCESS_TOKEN_TTL_SECS * 1_000;
 /// Short-lived single-use WebSocket ticket TTL (30 seconds).
 pub const WS_TICKET_TTL_MS: i64 = 30 * 1_000;
 
+/// `media` ticket TTL (10 minutes). Media tickets are reusable until they expire: the preview
+/// stream keeps one ticket for reconnects, uploads, and downloads.
+pub const MEDIA_TICKET_TTL_MS: i64 = 10 * 60 * 1_000;
+
 const MAX_WS_TICKETS: usize = 4_096;
 const PAIRING_RATE_WINDOW_MS: i64 = 60 * 1_000;
 const PAIRING_MAX_FAILURES_PER_KEY: usize = 10;
@@ -532,6 +536,30 @@ impl AuthRuntime {
         Some(AuthContext {
             principal: ticket.principal,
             scopes: ticket.scopes,
+            expires_at_ms: ticket.session_expires_at_ms,
+        })
+    }
+
+    /// Checks a `media` ticket without consuming it, so one ticket covers preview-stream
+    /// reconnects, uploads, and downloads until it expires.
+    ///
+    /// Returns `None` if the ticket does not exist, has expired, or is not bound to `media`.
+    pub fn peek_media_ticket(&self, raw_ticket: &str, now_ms: i64) -> Option<AuthContext> {
+        let hash = sha256_hex(raw_ticket);
+        let mut map = self.ws_tickets.lock();
+        let Some(ticket) = map.get(&hash) else {
+            return None;
+        };
+        if ticket.expires_at_ms <= now_ms {
+            map.remove(&hash);
+            return None;
+        }
+        if ticket.ticket_use != Some(WsTicketUse::Media) {
+            return None;
+        }
+        Some(AuthContext {
+            principal: ticket.principal.clone(),
+            scopes: ticket.scopes.clone(),
             expires_at_ms: ticket.session_expires_at_ms,
         })
     }
@@ -1182,8 +1210,8 @@ pub fn format_access_change_event(
 #[cfg(test)]
 mod tests {
     use super::{
-        AuthContext, AuthRuntime, PAIRING_CODE_ALPHABET, PAIRING_CODE_LENGTH, WsTicketUse,
-        generate_pairing_code, normalize_pairing_code,
+        AuthContext, AuthRuntime, MEDIA_TICKET_TTL_MS, PAIRING_CODE_ALPHABET, PAIRING_CODE_LENGTH,
+        WsTicketUse, generate_pairing_code, normalize_pairing_code,
     };
 
     #[test]
@@ -1312,5 +1340,45 @@ mod tests {
                 .consume_ws_ticket(&expiring_ticket, WsTicketUse::Rpc, expires_at)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn media_ticket_peek_is_reusable_media_only_and_expires() {
+        let runtime = AuthRuntime::new();
+        let owner = AuthContext::owner();
+        let now_ms = 1_700_000_000_000i64;
+
+        let (media_ticket, expires_at) = match runtime.issue_ws_ticket_with_ttl(
+            &owner,
+            Some(WsTicketUse::Media),
+            now_ms,
+            MEDIA_TICKET_TTL_MS,
+        ) {
+            Ok(pair) => pair,
+            Err(err) => panic!("issue media ticket failed: {err}"),
+        };
+        assert!(
+            runtime
+                .peek_media_ticket(&media_ticket, now_ms + 1)
+                .is_some()
+        );
+        assert!(
+            runtime
+                .peek_media_ticket(&media_ticket, now_ms + 2)
+                .is_some()
+        );
+        assert!(
+            runtime
+                .peek_media_ticket(&media_ticket, expires_at)
+                .is_none()
+        );
+
+        let (rpc_ticket, _) = match runtime.issue_ws_ticket(&owner, Some(WsTicketUse::Rpc), now_ms)
+        {
+            Ok(pair) => pair,
+            Err(err) => panic!("issue rpc ticket failed: {err}"),
+        };
+        assert!(runtime.peek_media_ticket(&rpc_ticket, now_ms + 1).is_none());
+        assert!(runtime.peek_media_ticket("unknown", now_ms + 1).is_none());
     }
 }

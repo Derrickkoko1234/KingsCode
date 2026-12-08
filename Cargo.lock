@@ -2554,6 +2554,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "kingscode-browser"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "futures-util",
+ "jiff 0.2.46",
+ "parking_lot",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-tungstenite 0.26.2",
+ "tracing",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "kingscode-core"
 version = "0.1.0"
 dependencies = [
@@ -2589,6 +2610,7 @@ dependencies = [
  "hyper-util",
  "jiff 0.2.46",
  "kingscode-agents",
+ "kingscode-browser",
  "kingscode-core",
  "kingscode-env",
  "kingscode-git",

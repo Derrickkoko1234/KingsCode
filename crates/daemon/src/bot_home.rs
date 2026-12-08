@@ -673,7 +673,10 @@ mod tests {
             Ok(skills) => skills,
             Err(err) => panic!("list_skills after delete failed: {err}"),
         };
-        assert_eq!(remaining, vec![("b-check.md".to_string(), "# B\n".to_string())]);
+        assert_eq!(
+            remaining,
+            vec![("b-check.md".to_string(), "# B\n".to_string())]
+        );
         match write_skill(&home, "../bad.md", "nope").await {
             Ok(()) => panic!("invalid skill file name should be rejected"),
             Err(err) => assert!(err.contains("invalid skill file name")),

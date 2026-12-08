@@ -191,9 +191,10 @@ pub(crate) fn templates() -> Vec<Template> {
                 id: "writing-helper".to_string(),
                 name: "Writing & editing helper".to_string(),
                 category: BotTemplateCategory::Personal,
-                summary: "Polishes drafts, tightens notes, and matches your voice without changing \
+                summary:
+                    "Polishes drafts, tightens notes, and matches your voice without changing \
                      what you mean."
-                    .to_string(),
+                        .to_string(),
                 avatar: avatar(BotAvatarStyle::Prism, "#8B5CF6", 43),
                 wakes_on: "Whenever you ask".to_string(),
                 schedules: Vec::new(),

@@ -35,6 +35,8 @@ mod peer_links;
 mod peer_thread_http;
 pub mod pr_rpc;
 mod preview;
+pub mod preview_rpc;
+pub mod preview_stream;
 pub mod project_folders;
 pub mod pty_rpc;
 pub mod scheduler;
@@ -65,6 +67,7 @@ use axum::routing::{any, get, post};
 use kingscode_agents::{
     AgentManager, CheckpointFuture, PostCheckpointOutcome, PreCheckpointOutcome, TurnCheckpointHook,
 };
+use kingscode_browser::BrowserManager;
 use kingscode_core::{CoreDb, CoreError, CoreStore, reconcile_on_startup};
 use kingscode_env::EnvResolver;
 use kingscode_git::{
@@ -175,6 +178,8 @@ pub struct DaemonState {
     pub usage: UsageService,
     pub upload_tokens: Mutex<HashMap<String, http::PendingUploadToken>>,
     pub asset_tokens: Mutex<HashMap<String, http::AssetAccessToken>>,
+    /// Daemon-hosted headless Chromium server browser shared across agents and UI viewers.
+    pub browser: Arc<BrowserManager>,
     pub shutting_down: AtomicBool,
     /// Keeps the computer awake while agents work (Settings → Maintenance).
     pub sleep_inhibitor: Arc<background::SleepInhibitor>,
@@ -399,6 +404,16 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
             "/api/assets/{token}/{filename}",
             get(http::asset_get_handler),
         )
+        .route("/api/preview-stream/ws", get(preview_stream::ws_handler))
+        .route(
+            "/api/preview-stream/upload",
+            post(preview_stream::upload_handler)
+                .layer(DefaultBodyLimit::max(http::MAX_FILE_ATTACHMENT_BYTES)),
+        )
+        .route(
+            "/api/preview-stream/download",
+            get(preview_stream::download_handler),
+        )
         .route("/mcp", mcp::route())
         .route("/api/links/thread/stream", get(peer_thread_http::stream))
         .route("/api/links/thread/history", get(peer_thread_http::history))
@@ -572,6 +587,7 @@ impl DaemonHandle {
         let pty_manager = PtyManager::new(store.clone(), Arc::clone(&env_resolver));
 
         let usage = UsageService::new(config.data_dir.clone());
+        let browser = BrowserManager::new(config.data_dir.clone());
 
         let mcp = mcp::McpHub::new(
             port,
@@ -643,6 +659,7 @@ impl DaemonHandle {
             usage,
             upload_tokens: Mutex::new(HashMap::new()),
             asset_tokens: Mutex::new(HashMap::new()),
+            browser,
             shutting_down: AtomicBool::new(false),
             sleep_inhibitor,
             background: background::BackgroundState::default(),
@@ -740,6 +757,7 @@ impl DaemonHandle {
         background::record_threads_to_continue(&self.state.store).await;
         self.state.pty_manager.shutdown_all().await;
         self.state.agent_manager.shutdown_all().await;
+        self.state.browser.shutdown().await;
         self.state.mcp.secrets.purge_files();
         self.state.sleep_inhibitor.set_active_turns(0);
         self.state.setup_runner.shutdown_all().await;

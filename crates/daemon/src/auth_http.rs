@@ -17,10 +17,10 @@ use uuid::Uuid;
 use crate::DaemonState;
 use crate::auth::{
     ACCESS_TOKEN_TTL_MS, ACCESS_TOKEN_TTL_SECS, AuthAccessChangeKind, AuthContext, AuthResolution,
-    PAIRING_TOKEN_TTL_MS, PairingAttempt, SESSION_COOKIE_NAME, WsTicketUse, auth_invalid_response,
-    constant_time_eq, format_client_sessions_json, generate_pairing_code, generate_random_hex_256,
-    iso_utc_from_ms, legacy_scopes_for, normalize_pairing_code, parse_stored_scopes,
-    resolve_request_auth, serialize_stored_scopes, sha256_hex,
+    MEDIA_TICKET_TTL_MS, PAIRING_TOKEN_TTL_MS, PairingAttempt, SESSION_COOKIE_NAME, WsTicketUse,
+    auth_invalid_response, constant_time_eq, format_client_sessions_json, generate_pairing_code,
+    generate_random_hex_256, iso_utc_from_ms, legacy_scopes_for, normalize_pairing_code,
+    parse_stored_scopes, resolve_request_auth, serialize_stored_scopes, sha256_hex,
 };
 use crate::auth_scope::{AuthScope, format_scope_list, parse_scope_list};
 pub use crate::peer_access::PeerAccess;
@@ -877,7 +877,14 @@ fn mint_ws_ticket(
         return auth_invalid_response("missing_credential");
     };
     let now_ms = crate::now_ms();
-    match state.auth.issue_ws_ticket(ctx, ticket_use, now_ms) {
+    let issued = if ticket_use == Some(WsTicketUse::Media) {
+        state
+            .auth
+            .issue_ws_ticket_with_ttl(ctx, ticket_use, now_ms, MEDIA_TICKET_TTL_MS)
+    } else {
+        state.auth.issue_ws_ticket(ctx, ticket_use, now_ms)
+    };
+    match issued {
         Ok((ticket, expires_at_ms)) => (
             StatusCode::OK,
             Json(json!({
@@ -899,7 +906,8 @@ pub async fn websocket_ticket_handler(
 }
 
 /// `POST /api/auth/websocket-ticket/{use}` — mints a single-use 30s WebSocket ticket bound to
-/// `rpc` or `media`.
+/// `rpc` or `media`. Media tickets last 10 minutes and are reusable (see
+/// [`crate::auth::AuthRuntime::peek_media_ticket`]).
 pub async fn websocket_ticket_for_use_handler(
     State(state): State<Arc<DaemonState>>,
     AxumPath(raw_use): AxumPath<String>,

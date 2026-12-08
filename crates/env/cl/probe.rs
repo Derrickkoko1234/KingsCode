@@ -1042,7 +1042,11 @@ mod tests {
             panic!("expected Codex probe status");
         };
         assert_eq!(codex.command, "codex-acp");
-        assert!(codex.found, "expected fallback to find codex: {:?}", codex.error);
+        assert!(
+            codex.found,
+            "expected fallback to find codex: {:?}",
+            codex.error
+        );
         assert_eq!(
             codex.path.as_deref(),
             Some(codex_path.to_string_lossy().as_ref())

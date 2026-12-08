@@ -998,12 +998,11 @@ impl AgentManager {
                 "unknown ACP agent '{agent_id}'"
             )));
         };
-        let install_key = |candidate: &AcpAgentConfig| match crate::install::install_spec_for(
-            candidate,
-        ) {
-            Some(spec) => spec.command,
-            None => candidate.command.trim().to_string(),
-        };
+        let install_key =
+            |candidate: &AcpAgentConfig| match crate::install::install_spec_for(candidate) {
+                Some(spec) => spec.command,
+                None => candidate.command.trim().to_string(),
+            };
         let target_key = install_key(&agent);
         let sharing_ids = settings
             .acp_agents

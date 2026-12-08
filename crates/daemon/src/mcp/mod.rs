@@ -7,7 +7,7 @@
 //! requests are told apart from the UI by carrying no `Origin` header. Browsers always send
 //! `Origin` on cross-origin POSTs, so any request with one is refused.
 //!
-//! Auth is a per-agent-session bearer token ([`sessions`]), never the UI's launch token. Agents
+//! Auth uses local agent-session tokens ([`sessions`]) or scoped peer bearers. Local agents
 //! get it from a `0600` file (Claude, and ACP agents through the stdio bridge) or the
 //! `session/new` body (ACP agents with HTTP MCP), and it dies with the agent process.
 
@@ -16,12 +16,13 @@ pub mod sessions;
 pub mod tools;
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::extract::{DefaultBodyLimit, FromRequest, Request, State};
+use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{MethodRouter, post};
 use kingscode_agents::acp::SecretReplyError;
@@ -37,6 +38,9 @@ use tracing::{debug, warn};
 use self::sessions::{McpSessionInfo, McpSessions};
 use self::tools::{AnswerError, BackgroundTaskRegistry, SecretAnswer, SecretRequests, ToolContext};
 use crate::DaemonState;
+use crate::peer_access::{
+    PeerAuthError, PeerConnection, authenticate_peer, register_peer_connection,
+};
 
 /// Largest request body: a message, a prompt, or one batch of them.
 const MAX_REQUEST_BYTES: usize = 256 * 1024;
@@ -107,6 +111,10 @@ impl McpSessionProvider for McpProvider {
         let store = self.store.clone();
         let url = self.url.clone();
         Box::pin(async move {
+            // An externally launched agent must never inherit the daemon's local agent tools.
+            if !matches!(store.get_peer_thread_origin(&thread_id).await, Ok(None)) {
+                return None;
+            }
             let thread = match store.get_thread(&thread_id).await {
                 Ok(thread) => thread,
                 Err(err) => {
@@ -171,11 +179,8 @@ fn json_response(status: StatusCode, body: &Value) -> Response {
     (status, axum::Json(body)).into_response()
 }
 
-async fn mcp_post(
-    State(state): State<Arc<DaemonState>>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
+async fn mcp_post(State(state): State<Arc<DaemonState>>, request: Request) -> Response {
+    let headers = request.headers();
     // Defense in depth; the origin guard already refuses these before they get here.
     if headers.contains_key(header::ORIGIN) {
         return (StatusCode::FORBIDDEN, "Browser origins may not use MCP").into_response();
@@ -186,36 +191,79 @@ async fn mcp_post(
     {
         return (StatusCode::SERVICE_UNAVAILABLE, "Daemon is shutting down").into_response();
     }
-    let session = match headers
+    if let Some(session) = headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| state.mcp.sessions.lookup_bearer(value))
     {
-        Some(session) => session,
-        None => {
-            return (
-                StatusCode::UNAUTHORIZED,
-                [(header::WWW_AUTHENTICATE, "Bearer")],
-                "Unauthorized",
-            )
-                .into_response();
+        let ctx = ToolContext {
+            state,
+            session: session.info,
+            ended: session.ended,
+        };
+        return handle_mcp_request(&protocol::Caller::Local(&ctx), request).await;
+    }
+    let principal = match authenticate_peer(&state, headers).await {
+        Ok(principal) => principal,
+        Err(err) => return peer_auth_response(err),
+    };
+    let connection = match register_peer_connection(&state, &principal).await {
+        Ok(connection) => connection,
+        Err(err) => return peer_auth_response(err),
+    };
+    let caller = protocol::Caller::Peer {
+        state: &state,
+        principal: &principal,
+        mode_limit: tools::peers::parse_mode_header(headers),
+    };
+    while_peer_active(connection, handle_mcp_request(&caller, request)).await
+}
+
+fn peer_auth_response(error: PeerAuthError) -> Response {
+    match error {
+        PeerAuthError::Unauthorized => (
+            StatusCode::UNAUTHORIZED,
+            [(header::WWW_AUTHENTICATE, "Bearer")],
+            "Unauthorized",
+        )
+            .into_response(),
+        PeerAuthError::Forbidden | PeerAuthError::ThreadNotFound => {
+            (StatusCode::FORBIDDEN, "Forbidden").into_response()
         }
+        PeerAuthError::Internal => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Peer authentication failed",
+        )
+            .into_response(),
+    }
+}
+
+async fn while_peer_active(
+    mut connection: PeerConnection,
+    response: impl Future<Output = Response>,
+) -> Response {
+    tokio::select! {
+        biased;
+        _ = connection.cancelled() => peer_auth_response(PeerAuthError::Unauthorized),
+        response = response => response,
+    }
+}
+
+async fn handle_mcp_request(caller: &protocol::Caller<'_>, request: Request) -> Response {
+    let body = match Bytes::from_request(request, &()).await {
+        Ok(body) => body,
+        Err(err) => return err.into_response(),
     };
     let message: Value = match serde_json::from_slice(&body) {
         Ok(message) => message,
         Err(_) => return json_response(StatusCode::BAD_REQUEST, &protocol::parse_error()),
-    };
-    let ctx = ToolContext {
-        state: Arc::clone(&state),
-        session: session.info,
-        ended: session.ended,
     };
     match message {
         // Older clients may batch; answer each request in order.
         Value::Array(messages) if !messages.is_empty() => {
             let mut replies = Vec::new();
             for message in messages {
-                if let Some(reply) = protocol::handle_message(&ctx, message).await {
+                if let Some(reply) = protocol::handle_message(caller, message).await {
                     replies.push(reply);
                 }
             }
@@ -225,7 +273,7 @@ async fn mcp_post(
                 json_response(StatusCode::OK, &Value::Array(replies))
             }
         }
-        message => match protocol::handle_message(&ctx, message).await {
+        message => match protocol::handle_message(caller, message).await {
             Some(reply) => json_response(StatusCode::OK, &reply),
             None => StatusCode::ACCEPTED.into_response(),
         },
@@ -365,4 +413,125 @@ pub fn spawn_turn_end_watcher(state: Arc<DaemonState>) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod peer_cancellation_tests {
+    use super::*;
+    use axum::body::{Body, to_bytes};
+    use axum::http::{HeaderMap, Request};
+    use kingscode_core::NewAuthClient;
+    use tokio::sync::oneshot;
+    use tokio::time::{Duration, timeout};
+    use tower::ServiceExt;
+
+    fn ok<T, E: std::fmt::Debug>(result: Result<T, E>, context: &str) -> T {
+        match result {
+            Ok(value) => value,
+            Err(err) => panic!("{context}: {err:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn revoke_aborts_a_registered_pending_mcp_operation() {
+        let dir = ok(tempfile::tempdir(), "create temporary data directory");
+        let listener = ok(
+            tokio::net::TcpListener::bind("127.0.0.1:0").await,
+            "bind daemon listener",
+        );
+        let config = crate::DaemonConfig::new(dir.path().to_path_buf(), "0.1.0-test");
+        let daemon = ok(
+            crate::DaemonHandle::start(listener, config).await,
+            "start daemon",
+        );
+        let state = daemon.state();
+        let bearer = ok(
+            crate::auth::generate_random_hex_256(),
+            "generate peer token",
+        );
+        let client_id = uuid::Uuid::new_v4().to_string();
+        let now = crate::now_ms();
+        ok(
+            state
+                .store
+                .insert_auth_client(NewAuthClient {
+                    id: client_id.clone(),
+                    label: "Pending MCP peer".to_string(),
+                    client_surface: "peer".to_string(),
+                    token_hash: crate::auth::sha256_hex(&bearer),
+                    scopes_json: json!(["orchestration:read"]).to_string(),
+                    peer_environment_id: Some("mcp-call-source".to_string()),
+                    mcp_access_json: Some(
+                        json!({
+                            "access": "read-only", "projectIds": null, "workspace": "worktree-only",
+                        })
+                        .to_string(),
+                    ),
+                    created_at_ms: now,
+                    expires_at_ms: Some(now.saturating_add(60_000)),
+                })
+                .await,
+            "seed peer credential",
+        );
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            ok(
+                format!("Bearer {bearer}").parse(),
+                "build Authorization header",
+            ),
+        );
+        let principal = ok(
+            authenticate_peer(state, &headers).await,
+            "authenticate peer",
+        );
+        let connection = ok(
+            register_peer_connection(state, &principal).await,
+            "register peer request",
+        );
+        let (entered, started) = oneshot::channel();
+        let (drop_notifier, dropped) = oneshot::channel::<()>();
+        let operation = tokio::spawn(while_peer_active(connection, async move {
+            let _ = entered.send(());
+            let _drop_on_cancel = drop_notifier;
+            std::future::pending().await
+        }));
+        let deadline = Duration::from_secs(2);
+        ok(
+            ok(timeout(deadline, started).await, "operation start deadline"),
+            "operation started",
+        );
+        assert!(state.auth.is_client_connected(&client_id));
+        let owner = daemon.bootstrap().token;
+        let request = ok(
+            Request::post("/api/auth/clients/revoke")
+                .header(header::HOST, &state.expected_host)
+                .header(header::AUTHORIZATION, format!("Bearer {owner}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({"sessionId": client_id}).to_string())),
+            "build revoke request",
+        );
+        let response = ok(
+            crate::build_router(state.clone()).oneshot(request).await,
+            "revoke peer",
+        );
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = ok(
+            to_bytes(response.into_body(), 4096).await,
+            "read revoke response",
+        );
+        let reply: Value = ok(serde_json::from_slice(&body), "parse revoke response");
+        assert_eq!(reply.get("revoked"), Some(&Value::Bool(true)));
+        let reply = ok(
+            ok(
+                timeout(deadline, operation).await,
+                "MCP cancellation deadline",
+            ),
+            "MCP response",
+        );
+        assert_eq!(reply.status(), StatusCode::UNAUTHORIZED);
+        assert!(ok(timeout(deadline, dropped).await, "operation drop deadline").is_err());
+        assert!(!state.auth.is_client_connected(&client_id));
+        daemon.shutdown().await;
+    }
 }

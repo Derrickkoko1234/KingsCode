@@ -1,9 +1,54 @@
 //! JSON-RPC 2.0 handling for the MCP server: `initialize`, `ping`, `tools/list`, `tools/call`
 //! and the `notifications/*` messages. Transport (HTTP, auth) lives in `mod.rs`.
 
+use std::sync::Arc;
+
+use kingscode_protocol::RuntimeMode;
 use serde_json::{Value, json};
 
-use super::tools::{self, ToolContext, ToolResult};
+use super::tools::{self, ToolContext, ToolResult, peers};
+use crate::DaemonState;
+use crate::peer_access::PeerPrincipal;
+
+/// MCP identities share framing but never share tool dispatch or a synthetic local thread.
+pub(super) enum Caller<'a> {
+    Local(&'a ToolContext),
+    Peer {
+        state: &'a Arc<DaemonState>,
+        principal: &'a PeerPrincipal,
+        mode_limit: Option<RuntimeMode>,
+    },
+}
+
+impl Caller<'_> {
+    fn server_info(&self) -> (&str, &'static str) {
+        match self {
+            Self::Local(ctx) => (&ctx.state.app_version, SERVER_INSTRUCTIONS),
+            Self::Peer { state, .. } => (
+                &state.app_version,
+                "Use only the tools authorized by this KingsCode peer link.",
+            ),
+        }
+    }
+
+    async fn list(&self) -> Vec<Value> {
+        match self {
+            Self::Local(ctx) => tools::list(ctx).await,
+            Self::Peer { principal, .. } => peers::inbound_specs(principal),
+        }
+    }
+
+    async fn call(&self, name: &str, arguments: Value) -> Option<ToolResult> {
+        match self {
+            Self::Local(ctx) => tools::call(ctx, name, arguments).await,
+            Self::Peer {
+                state,
+                principal,
+                mode_limit,
+            } => peers::inbound_call(state, principal, *mode_limit, name, &arguments).await,
+        }
+    }
+}
 
 const LATEST_PROTOCOL_VERSION: &str = "2025-06-18";
 /// MCP revisions this server speaks. A client asking for one gets it back; anything else is
@@ -73,7 +118,7 @@ fn tool_result_json(result: ToolResult) -> Value {
     }
 }
 
-async fn call_tool(ctx: &ToolContext, id: Value, params: &Value) -> Value {
+async fn call_tool(caller: &Caller<'_>, id: Value, params: &Value) -> Value {
     let Some(name) = params.get("name").and_then(Value::as_str) else {
         return error_response(id, INVALID_PARAMS, "tools/call needs a tool name");
     };
@@ -82,15 +127,22 @@ async fn call_tool(ctx: &ToolContext, id: Value, params: &Value) -> Value {
         Some(value) if value.is_object() => value.clone(),
         Some(_) => return error_response(id, INVALID_PARAMS, "Tool arguments must be an object"),
     };
-    match tools::call(ctx, name, arguments).await {
+    match caller.call(name, arguments).await {
         Some(result) => success(id, tool_result_json(result)),
-        None => error_response(id, INVALID_PARAMS, &format!("Unknown tool: {name}")),
+        None => match caller {
+            Caller::Local(_) => {
+                error_response(id, INVALID_PARAMS, &format!("Unknown tool: {name}"))
+            }
+            Caller::Peer { .. } => {
+                error_response(id, INVALID_PARAMS, "Tool unavailable to this peer")
+            }
+        },
     }
 }
 
 /// Answers one JSON-RPC message; `None` for notifications and client responses, which get no
 /// reply.
-pub(super) async fn handle_message(ctx: &ToolContext, message: Value) -> Option<Value> {
+pub(super) async fn handle_message(caller: &Caller<'_>, message: Value) -> Option<Value> {
     let Some(object) = message.as_object() else {
         return Some(error_response(
             Value::Null,
@@ -129,6 +181,7 @@ pub(super) async fn handle_message(ctx: &ToolContext, message: Value) -> Option<
         Some(params) => params,
         None => &null,
     };
+    let (version, instructions) = caller.server_info();
     Some(match method {
         "initialize" => success(
             id,
@@ -137,13 +190,13 @@ pub(super) async fn handle_message(ctx: &ToolContext, message: Value) -> Option<
                     params.get("protocolVersion").and_then(Value::as_str)
                 ),
                 "capabilities": { "tools": { "listChanged": false } },
-                "serverInfo": { "name": "kingscode", "version": ctx.state.app_version },
-                "instructions": SERVER_INSTRUCTIONS,
+                "serverInfo": { "name": "kingscode", "version": version },
+                "instructions": instructions,
             }),
         ),
         "ping" => success(id, json!({})),
-        "tools/list" => success(id, json!({ "tools": tools::list(ctx).await })),
-        "tools/call" => call_tool(ctx, id, params).await,
+        "tools/list" => success(id, json!({ "tools": caller.list().await })),
+        "tools/call" => call_tool(caller, id, params).await,
         _ => error_response(id, METHOD_NOT_FOUND, &format!("Method not found: {method}")),
     })
 }

@@ -166,6 +166,36 @@ async fn post(
     (status, value)
 }
 
+#[tokio::test]
+async fn allowlisted_preflight_to_unregistered_webhook_is_forbidden() {
+    let data = ok_or_panic(tempfile::tempdir(), "data tempdir");
+    let listener = ok_or_panic(TcpListener::bind("127.0.0.1:0").await, "bind");
+    let config = DaemonConfig::new(data.path().to_path_buf(), "0.1.0-test");
+    let handle = ok_or_panic(DaemonHandle::start(listener, config).await, "start daemon");
+    let state = Arc::clone(handle.state());
+    let request = ok_or_panic(
+        Request::builder()
+            .method("OPTIONS")
+            .uri("/hooks/x")
+            .header(header::HOST, &state.expected_host)
+            .header(header::ORIGIN, "tauri://localhost")
+            .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+            .body(Body::empty()),
+        "build webhook preflight",
+    );
+    let response = ok_or_panic(
+        build_router(state).oneshot(request).await,
+        "webhook preflight",
+    );
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert!(
+        !response
+            .headers()
+            .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+    );
+    handle.shutdown().await;
+}
+
 fn outcome(reply: &Value) -> Option<&str> {
     reply.get("outcome").and_then(Value::as_str)
 }

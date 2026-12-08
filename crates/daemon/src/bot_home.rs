@@ -168,6 +168,12 @@ pub(crate) async fn write_skill(home: &Path, file_name: &str, body: &str) -> Res
             "invalid skill file name '{file_name}': use lowercase letters, digits, dashes and .md"
         ));
     }
+    if body.len() > MAX_HOME_FILE_BYTES {
+        return Err(format!(
+            "{file_name} is too large ({} bytes; the limit is {MAX_HOME_FILE_BYTES})",
+            body.len()
+        ));
+    }
     let folder = home.join("skills");
     if let Err(err) = tokio::fs::create_dir_all(&folder).await {
         return Err(format!(
@@ -176,10 +182,75 @@ pub(crate) async fn write_skill(home: &Path, file_name: &str, body: &str) -> Res
         ));
     }
     let path = folder.join(file_name);
-    if let Err(err) = tokio::fs::write(&path, body).await {
-        return Err(format!("failed to write {}: {err}", path.display()));
+    let temporary = folder.join(format!("{file_name}.tmp"));
+    if let Err(err) = tokio::fs::write(&temporary, body).await {
+        return Err(format!("failed to write {}: {err}", temporary.display()));
+    }
+    if let Err(err) = tokio::fs::rename(&temporary, &path).await {
+        let _ = tokio::fs::remove_file(&temporary).await;
+        return Err(format!("failed to replace {}: {err}", path.display()));
     }
     Ok(())
+}
+
+/// Lists every valid `.md` skill file under `skills/`, sorted alphabetically by file name.
+pub(crate) async fn list_skills(home: &Path) -> Result<Vec<(String, String)>, String> {
+    let folder = home.join("skills");
+    let mut entries = match tokio::fs::read_dir(&folder).await {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => {
+            return Err(format!(
+                "failed to read skills folder {}: {err}",
+                folder.display()
+            ));
+        }
+    };
+    let mut names = Vec::new();
+    loop {
+        match entries.next_entry().await {
+            Ok(Some(entry)) => {
+                let file_name = entry.file_name().to_string_lossy().into_owned();
+                if is_valid_skill_file_name(&file_name) {
+                    names.push(file_name);
+                }
+            }
+            Ok(None) => break,
+            Err(err) => {
+                return Err(format!(
+                    "failed to list skills folder {}: {err}",
+                    folder.display()
+                ));
+            }
+        }
+    }
+    names.sort();
+    let mut skills = Vec::with_capacity(names.len());
+    for name in names {
+        let path = folder.join(&name);
+        let content = match tokio::fs::read_to_string(&path).await {
+            Ok(content) => content,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(format!("failed to read {}: {err}", path.display())),
+        };
+        skills.push((name, content));
+    }
+    Ok(skills)
+}
+
+/// Removes one skill file from `skills/<file_name>`. Deleting a missing file is not an error.
+pub(crate) async fn delete_skill(home: &Path, file_name: &str) -> Result<(), String> {
+    if !is_valid_skill_file_name(file_name) {
+        return Err(format!(
+            "invalid skill file name '{file_name}': use lowercase letters, digits, dashes and .md"
+        ));
+    }
+    let path = home.join("skills").join(file_name);
+    match tokio::fs::remove_file(&path).await {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!("failed to delete {}: {err}", path.display())),
+    }
 }
 
 /// Adds one durable note to MEMORY.md as a `- ` line. Notes are single lines because a memory
@@ -568,6 +639,47 @@ mod tests {
         match retire_bot_home(dir.path(), "../escape").await {
             Ok(()) => panic!("a bad slug should be rejected"),
             Err(err) => assert!(err.contains("invalid bot slug")),
+        }
+    }
+
+    #[tokio::test]
+    async fn skills_list_write_and_delete_round_trip() {
+        let dir = temp_data_dir();
+        let home = match ensure_bot_home(dir.path(), "skilled", "Skilled", "").await {
+            Ok(home) => home,
+            Err(err) => panic!("ensure_bot_home failed: {err}"),
+        };
+        if let Err(err) = write_skill(&home, "b-check.md", "# B\n").await {
+            panic!("write_skill b failed: {err}");
+        }
+        if let Err(err) = write_skill(&home, "a-check.md", "# A\n").await {
+            panic!("write_skill a failed: {err}");
+        }
+        let skills = match list_skills(&home).await {
+            Ok(skills) => skills,
+            Err(err) => panic!("list_skills failed: {err}"),
+        };
+        assert_eq!(
+            skills,
+            vec![
+                ("a-check.md".to_string(), "# A\n".to_string()),
+                ("b-check.md".to_string(), "# B\n".to_string()),
+            ]
+        );
+        if let Err(err) = delete_skill(&home, "a-check.md").await {
+            panic!("delete_skill failed: {err}");
+        }
+        let remaining = match list_skills(&home).await {
+            Ok(skills) => skills,
+            Err(err) => panic!("list_skills after delete failed: {err}"),
+        };
+        assert_eq!(
+            remaining,
+            vec![("b-check.md".to_string(), "# B\n".to_string())]
+        );
+        match write_skill(&home, "../bad.md", "nope").await {
+            Ok(()) => panic!("invalid skill file name should be rejected"),
+            Err(err) => assert!(err.contains("invalid skill file name")),
         }
     }
 }

@@ -24,8 +24,12 @@ import { bootstrapRemoteBearerSession } from "@t3tools/client-runtime/authorizat
 import { fetchRemoteEnvironmentDescriptor } from "@t3tools/client-runtime/environment";
 import { managedRelayAccountChanges, managedRelaySessionAtom } from "@t3tools/client-runtime/relay";
 import { EnvironmentRpcRequestObserver } from "@t3tools/client-runtime/rpc";
-import { getKingsCodeDaemonBootstrap, isKingsCodeDaemonActive } from "../client/daemonBootstrap";
-import { KINGSCODE_ENVIRONMENT_ID } from "../client/kingsCodeAdapter";
+import {
+  getKingsCodeBrowserDaemonMode,
+  getKingsCodeDaemonBootstrap,
+  isKingsCodeDaemonActive,
+} from "../client/daemonBootstrap";
+import { resolveKingsCodeLocalEnvironment } from "../client/localEnvironmentIdentity";
 import {
   AuthStandardClientScopes,
   type DesktopBridge,
@@ -46,6 +50,7 @@ import * as Stream from "effect/Stream";
 import { FetchHttpClient } from "effect/http";
 
 import { APP_VERSION } from "../branding";
+import { resolveInitialServerAuthGateState } from "../environments/primary/auth";
 import { readDesktopPrimaryBearerToken } from "../environments/primary/desktopAuth";
 import * as PrimaryEnvironmentHttpLayer from "../environments/primary/httpLayer";
 import {
@@ -54,6 +59,7 @@ import {
 } from "../environments/primary/target";
 import { clearComposerDraftsEnvironment } from "../composerDraftStore";
 import { isHostedStaticApp } from "../hostedPairing";
+import { KINGSCODE_SUPPORTS } from "../kingsCodeFeatures";
 import { isLocalEnvironmentDisabled } from "../localEnvironment";
 import { randomUUID } from "../lib/utils";
 import { appAtomRegistry } from "../rpc/atomRegistry";
@@ -352,14 +358,15 @@ export const prepareDesktopSshEnvironment = Effect.fn("web.connectionPlatform.ss
 );
 
 /**
- * Converts a primary desktop bearer token into an `Option`, treating empty strings
- * and active KingsCode embedded daemon sessions as `Option.none()` so T3's HTTP
- * `/api/auth/ws-token` exchange is skipped.
+ * Converts a primary desktop bearer token into an `Option`, treating empty or whitespace-only
+ * tokens as `Option.none()`. Active KingsCode daemon sessions return their launch token so
+ * primary HTTP requests (`/api/auth/session`, `/api/auth/pairing-token`, revocations) authorize
+ * with `Authorization: Bearer <token>` instead of credentialed cookies.
  */
 export function parsePrimaryBearerTokenOption(
   token: string | null | undefined,
 ): Option.Option<string> {
-  if (isKingsCodeDaemonActive() || !token || token.trim().length === 0) {
+  if (!token || token.trim().length === 0) {
     return Option.none();
   }
   return Option.some(token);
@@ -436,10 +443,12 @@ const layerCapabilities = Layer.effectContext(
       provision: Effect.fn("web.connectionPlatform.ssh.provision")(
         function* (target, expectedEnvironmentId) {
           const bridge = window.desktopBridge;
-          if (bridge === undefined) {
+          if (bridge === undefined || !KINGSCODE_SUPPORTS.sshEnvironments) {
             return yield* new ConnectionBlockedError({
               reason: "unsupported",
-              detail: m(msg("SSH environments are only available in the desktop app.")),
+              detail: m(
+                msg("SSH environments are only available in the macOS and Linux desktop app."),
+              ),
             });
           }
           return yield* provisionDesktopSshEnvironment(bridge, target, expectedEnvironmentId);
@@ -447,17 +456,19 @@ const layerCapabilities = Layer.effectContext(
       ),
       prepare: Effect.fn("web.connectionPlatform.ssh.prepare")(function* (input) {
         const bridge = window.desktopBridge;
-        if (bridge === undefined) {
+        if (bridge === undefined || !KINGSCODE_SUPPORTS.sshEnvironments) {
           return yield* new ConnectionBlockedError({
             reason: "unsupported",
-            detail: m(msg("SSH environments are only available in the desktop app.")),
+            detail: m(
+              msg("SSH environments are only available in the macOS and Linux desktop app."),
+            ),
           });
         }
         return yield* prepareDesktopSshEnvironment(bridge, input);
       }),
       disconnect: Effect.fn("web.connectionPlatform.ssh.disconnect")(function* (target) {
         const bridge = window.desktopBridge;
-        if (bridge === undefined) {
+        if (bridge === undefined || !KINGSCODE_SUPPORTS.sshEnvironments) {
           return;
         }
         pendingSshSetups.delete(sshTargetKey(target));
@@ -487,14 +498,57 @@ const layerCapabilities = Layer.effectContext(
 const loadPrimaryConnectionRegistration = Effect.fn(
   "web.connectionPlatform.loadPrimaryConnectionRegistration",
 )(function* (resolved: PrimaryEnvironmentTarget) {
-  if (isKingsCodeDaemonActive()) {
-    const bootstrap = getKingsCodeDaemonBootstrap();
+  const bootstrap = isKingsCodeDaemonActive() ? getKingsCodeDaemonBootstrap() : null;
+  if (bootstrap !== null) {
+    // The local daemon's descriptor is read without credentials: its CORS policy rejects the
+    // credentialed request `fetchRemoteEnvironmentDescriptor` makes.
+    const identity = yield* Effect.promise(() => resolveKingsCodeLocalEnvironment(bootstrap));
+    if (identity === null) {
+      return yield* new ConnectionTransientError({
+        reason: "transport",
+        detail: "Could not read the local KingsCode daemon's environment descriptor.",
+        hop: "server",
+        via: "direct",
+      });
+    }
     return new PrimaryConnectionRegistration({
       target: new PrimaryConnectionTarget({
-        environmentId: KINGSCODE_ENVIRONMENT_ID,
-        label: "KingsCode Local",
-        httpBaseUrl: bootstrap?.httpUrl ?? resolved.target.httpBaseUrl,
-        wsBaseUrl: bootstrap?.wsUrl ?? resolved.target.wsBaseUrl,
+        environmentId: identity.environmentId,
+        label: identity.label,
+        httpBaseUrl: bootstrap.httpUrl,
+        wsBaseUrl: bootstrap.wsUrl,
+      }),
+    });
+  }
+
+  const browserDaemon = getKingsCodeBrowserDaemonMode();
+  if (browserDaemon !== null) {
+    // Wait until the browser session cookie is established before exposing the primary target
+    // so unauthenticated `/pair` visits never trigger wasted WebSocket ticket 401s.
+    const authGate = yield* Effect.tryPromise({
+      try: resolveInitialServerAuthGateState,
+      catch: () =>
+        new ConnectionTransientError({
+          reason: "transport",
+          detail: "Could not verify the browser session for this KingsCode daemon.",
+          hop: "server",
+          via: "direct",
+        }),
+    });
+    if (authGate.status !== "authenticated") {
+      return yield* new ConnectionBlockedError({
+        reason: "authentication",
+        detail: "Pair this browser before connecting to this KingsCode daemon.",
+        hop: "server",
+        via: "direct",
+      });
+    }
+    return new PrimaryConnectionRegistration({
+      target: new PrimaryConnectionTarget({
+        environmentId: browserDaemon.environmentId,
+        label: browserDaemon.label,
+        httpBaseUrl: browserDaemon.httpUrl,
+        wsBaseUrl: browserDaemon.wsUrl,
       }),
     });
   }

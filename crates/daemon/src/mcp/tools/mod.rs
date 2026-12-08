@@ -14,6 +14,7 @@ mod delegation;
 mod html_render;
 mod html_render_bootstrap;
 mod model_choice;
+pub(super) mod peers;
 mod preview;
 mod secrets;
 mod threads;
@@ -48,7 +49,10 @@ pub struct ToolImage {
 /// thread, ...), reported as an MCP tool error rather than a protocol error.
 pub enum ToolResult {
     Ok(Value),
-    OkWithImages { value: Value, images: Vec<ToolImage> },
+    OkWithImages {
+        value: Value,
+        images: Vec<ToolImage>,
+    },
     Err(String),
 }
 
@@ -85,10 +89,15 @@ pub async fn list(ctx: &ToolContext) -> Vec<Value> {
     .collect();
     // Bot-only tools stay off the list for ordinary chats, so their agents never try them. A
     // thread that cannot be read is treated as an ordinary one.
-    let is_bot_chat = match ctx.state.store.get_thread(&ctx.session.thread_id).await {
-        Ok(thread) => thread.bot_id.is_some(),
-        Err(_) => false,
+    let (is_bot_chat, peer_writes) = match ctx.state.store.get_thread(&ctx.session.thread_id).await
+    {
+        Ok(thread) => (
+            thread.bot_id.is_some(),
+            thread.interaction_mode != kingscode_protocol::InteractionMode::Plan,
+        ),
+        Err(_) => (false, false),
     };
+    specs.extend(peers::outbound_specs(peer_writes));
     if is_bot_chat {
         specs.extend(bots::specs());
     }
@@ -134,7 +143,7 @@ pub async fn call(ctx: &ToolContext, name: &str, args: Value) -> Option<ToolResu
         "bot_schedule_delete" => bots::bot_schedule_delete(ctx, &args).await,
         "bot_list" => bots::bot_list(ctx, &args).await,
         "bot_chats" => bots::bot_chats(ctx, &args).await,
-        _ => return None,
+        _ => return peers::outbound_call(ctx, name, &args).await,
     })
 }
 

@@ -17,12 +17,18 @@ name = "kingscode-daemon-test"
 path = "src/bin/kingscode_daemon_test.rs"
 required-features = ["test-bootstrap"]
 
+[[bin]]
+name = "kingscode"
+path = "src/bin/kingscode/main.rs"
+
 [dependencies]
 axum.workspace = true
 base64.workspace = true
 fs4.workspace = true
 futures-util.workspace = true
 getrandom.workspace = true
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 jiff.workspace = true
 kingscode-agents = { path = "../agents" }
 kingscode-browser = { path = "../browser" }
@@ -33,11 +39,14 @@ kingscode-protocol = { path = "../protocol" }
 kingscode-pty = { path = "../pty" }
 kingscode-usage = { path = "../usage" }
 parking_lot.workspace = true
+qrcode.workspace = true
 reqwest.workspace = true
+ring.workspace = true
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+sqlx.workspace = true
 subtle.workspace = true
 sysinfo.workspace = true
 thiserror.workspace = true
@@ -48,6 +57,7 @@ tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 kingscode-test-fixtures = { path = "../test-fixtures" }
 tempfile.workspace = true
 tokio-tungstenite = "0.26"

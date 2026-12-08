@@ -1,22 +1,44 @@
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import type { DaemonBootstrap } from "@kingscode/protocol";
 import {
+  AuthAccessTokenResult,
+  AuthAccessTokenType,
+  AuthEnvironmentBootstrapTokenType,
+  AuthSessionState,
+  AuthStandardClientScopes,
+  AuthTokenExchangeGrantType,
+  DesktopSshPasswordPromptCancelledType,
+  EnvironmentId,
+  ExecutionEnvironmentDescriptor,
   PRIMARY_LOCAL_ENVIRONMENT_ID,
+  type AdvertisedEndpoint,
   type DesktopBridge,
+  type DesktopServerExposureMode,
+  type DesktopServerExposureState,
+  type DesktopSshEnvironmentEnsureResultSchema,
+  type DesktopSshPasswordPromptRequest,
   type DesktopUpdateActionResult,
   type DesktopUpdateCheckResult,
   type DesktopUpdateState,
   type QuitShortcutHintEvent,
 } from "@t3tools/contracts";
+import * as Schema from "effect/Schema";
 
 import {
+  getKingsCodeLocalEnvironmentId,
+  getKingsCodeLocalEnvironmentLabel,
   loadTestBootstrapIfConfigured,
   setKingsCodeDaemonBootstrap,
 } from "../client/daemonBootstrap";
 import { getKingsCodeDaemonClient } from "../client/daemonClient";
+import {
+  detectKingsCodeBrowserDaemonMode,
+  discoverKingsCodeLocalEnvironment,
+} from "../client/localEnvironmentIdentity";
+import { rewriteLegacyNotificationClickPayload } from "../client/migrateLegacyLocalEnvironmentId";
 import { readBrowserClientSettings, writeBrowserClientSettings } from "../clientPersistenceStorage";
 import { showContextMenuFallback } from "../contextMenuFallback";
 import {
@@ -36,9 +58,21 @@ import {
 import { createDocumentPasteTarget, pastePlainText, readClipboardText } from "./pasteAsText";
 import { createTauriPreviewBridge } from "./tauriPreviewBridge";
 
-const KINGSCODE_LOCAL_ENVIRONMENT_ID = "kingscode-local";
-
 const CONNECTION_CATALOG_STORAGE_KEY = "kingscode:connection-catalog:v1";
+
+/**
+ * Returns true only when a native OS folder picker request targets the local machine
+ * (omitted target, primary sentinel, or the discovered local daemon UUID).
+ */
+export function isLocalPickFolderTarget(
+  targetEnvironmentId: string | undefined,
+  localEnvironmentId: EnvironmentId | null = getKingsCodeLocalEnvironmentId(),
+): boolean {
+  if (targetEnvironmentId === undefined || targetEnvironmentId === PRIMARY_LOCAL_ENVIRONMENT_ID) {
+    return true;
+  }
+  return localEnvironmentId !== null && targetEnvironmentId === localEnvironmentId;
+}
 
 function detectElectronStylePlatform(): "darwin" | "win32" | "linux" {
   const hint =
@@ -79,6 +113,169 @@ function createTauriEventChannel<T>(eventName: string | null) {
 
 const menuActions = createTauriEventChannel<string>("kingscode://menu-action");
 const quitHints = createTauriEventChannel<QuitShortcutHintEvent>(null);
+const webLinkEvents = createTauriEventChannel<string>("kingscode://web-link");
+
+function invokeSsh<T>(command: string, args?: Record<string, unknown>): Promise<T> {
+  return invoke<T>(command, args).catch((error: unknown) => {
+    // Tauri rejects with the Rust error string, while the SSH dialogs expect an Error.
+    throw typeof error === "string" ? new Error(error) : error;
+  });
+}
+
+/** Opens and closes desktop loopback listeners for previews hosted on other machines. */
+export function createTauriPreviewForwardBridge(): Pick<
+  DesktopBridge,
+  | "openSshPreviewForward"
+  | "closeSshPreviewForward"
+  | "openPreviewTunnelProxy"
+  | "closePreviewTunnelProxy"
+> {
+  return {
+    openSshPreviewForward: (target, remotePort, remoteHost) =>
+      invoke("open_ssh_preview_forward", {
+        target,
+        remotePort,
+        ...(remoteHost === undefined ? {} : { remoteHost }),
+      }),
+    closeSshPreviewForward: (target, localPort) =>
+      invoke("close_ssh_preview_forward", { target, localPort }),
+    openPreviewTunnelProxy: (input) => invoke("open_preview_tunnel_proxy", { ...input }),
+    closePreviewTunnelProxy: (localPort) => invoke("close_preview_tunnel_proxy", { localPort }),
+  };
+}
+
+async function fetchSshJson<T>(
+  httpBaseUrl: string,
+  path: string,
+  decode: (body: unknown) => T,
+  init: RequestInit,
+): Promise<T> {
+  const url = new URL(path, httpBaseUrl);
+  if (url.protocol !== "http:" || url.hostname !== "127.0.0.1") {
+    throw new Error("SSH requests require a forwarded loopback URL.");
+  }
+  const response = await fetch(url.href, {
+    ...init,
+    credentials: "omit",
+    redirect: "error",
+    cache: "no-store",
+  });
+  if (!response.ok) {
+    const body = await response.text().catch(() => "");
+    throw new Error(`[ssh_http:${response.status}] ${body || response.statusText}`);
+  }
+  return decode(await response.json());
+}
+
+export function createTauriSshBridge(): Pick<
+  DesktopBridge,
+  | "discoverSshHosts"
+  | "resolveSshHost"
+  | "ensureSshEnvironment"
+  | "disconnectSshEnvironment"
+  | "fetchSshEnvironmentDescriptor"
+  | "bootstrapSshBearerSession"
+  | "fetchSshSessionState"
+  | "onSshPasswordPrompt"
+  | "onSshPasswordPromptSettled"
+  | "resolveSshPasswordPrompt"
+> {
+  const promptSubscriptions = new Set<Promise<UnlistenFn>>();
+  const subscribe = <T>(eventName: string, listener: Listener<T>): (() => void) => {
+    let active = true;
+    const registration = listen<T>(eventName, ({ payload }) => {
+      if (active) listener(payload);
+    });
+    promptSubscriptions.add(registration);
+    void registration.catch(() => undefined);
+    return () => {
+      if (!active) return;
+      active = false;
+      promptSubscriptions.delete(registration);
+      void registration.then((unlisten) => unlisten()).catch(() => undefined);
+    };
+  };
+
+  return {
+    discoverSshHosts: () => invokeSsh("discover_ssh_hosts"),
+    resolveSshHost: (alias) => invokeSsh("resolve_ssh_host", { alias }),
+    ensureSshEnvironment: async (target, options) => {
+      // A saved SSH connection can be prepared as soon as the app starts.
+      await Promise.all(promptSubscriptions);
+      const result = await invokeSsh<typeof DesktopSshEnvironmentEnsureResultSchema.Type>(
+        "ensure_ssh_environment",
+        { target, options },
+      );
+      if ("type" in result && result.type === DesktopSshPasswordPromptCancelledType) {
+        throw new Error(result.message);
+      }
+      return result;
+    },
+    disconnectSshEnvironment: (target) => invokeSsh("disconnect_ssh_environment", { target }),
+    fetchSshEnvironmentDescriptor: (httpBaseUrl) =>
+      fetchSshJson(
+        httpBaseUrl,
+        "/.well-known/t3/environment",
+        Schema.decodeUnknownSync(ExecutionEnvironmentDescriptor),
+        { method: "GET" },
+      ),
+    bootstrapSshBearerSession: (httpBaseUrl, credential) =>
+      fetchSshJson(httpBaseUrl, "/oauth/token", Schema.decodeUnknownSync(AuthAccessTokenResult), {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: AuthTokenExchangeGrantType,
+          subject_token: credential,
+          subject_token_type: AuthEnvironmentBootstrapTokenType,
+          requested_token_type: AuthAccessTokenType,
+          scope: AuthStandardClientScopes.join(" "),
+          client_device_type: "desktop",
+        }),
+      }),
+    fetchSshSessionState: (httpBaseUrl, bearerToken) =>
+      fetchSshJson(httpBaseUrl, "/api/auth/session", Schema.decodeUnknownSync(AuthSessionState), {
+        method: "GET",
+        headers: { Authorization: `Bearer ${bearerToken}` },
+      }),
+    onSshPasswordPrompt: (listener) =>
+      subscribe<DesktopSshPasswordPromptRequest>("kingscode://ssh-password-prompt", listener),
+    onSshPasswordPromptSettled: (listener) =>
+      subscribe<string>("kingscode://ssh-password-prompt-settled", listener),
+    resolveSshPasswordPrompt: (requestId, password) =>
+      invokeSsh("resolve_ssh_password_prompt", { requestId, password }),
+  };
+}
+
+/**
+ * Bridges desktop network-exposure controls to the local KingsCode daemon's `exposure.*` RPCs.
+ */
+export function createDaemonExposureBridge(
+  request: <TResult>(method: string, params?: unknown) => Promise<TResult> = (method, params) =>
+    getKingsCodeDaemonClient().request(method, params),
+): Pick<
+  DesktopBridge,
+  | "getServerExposureState"
+  | "setServerExposureMode"
+  | "setTailscaleServeEnabled"
+  | "getAdvertisedEndpoints"
+> {
+  return {
+    getServerExposureState: () => request<DesktopServerExposureState>("exposure.get_state", {}),
+    setServerExposureMode: (mode: DesktopServerExposureMode) =>
+      request<DesktopServerExposureState>("exposure.set_mode", { mode }),
+    setTailscaleServeEnabled: (input) =>
+      request<DesktopServerExposureState>("exposure.set_tailscale_serve", {
+        enabled: input.enabled,
+        ...(input.port !== undefined ? { port: input.port } : {}),
+      }),
+    getAdvertisedEndpoints: async () => {
+      const result = await request<
+        readonly AdvertisedEndpoint[] | { readonly endpoints: readonly AdvertisedEndpoint[] }
+      >("exposure.advertised_endpoints", {});
+      return Array.isArray(result) ? result : result.endpoints;
+    },
+  };
+}
 
 /**
  * Quit presses: the macOS menu's Quit item (Cmd+Q) sends `kingscode://quit-requested`; Windows and
@@ -332,7 +529,11 @@ function installNotificationApiAdapter(platform: "darwin" | "win32" | "linux"): 
   if (nativeClicks) {
     void listen<unknown>(NOTIFICATION_CLICKED_EVENT, (event) => {
       if (!isNotificationClickPayload(event.payload)) return;
-      routeNotificationClick(event.payload, registry, {
+      const payload = rewriteLegacyNotificationClickPayload(
+        event.payload,
+        getKingsCodeLocalEnvironmentId(),
+      );
+      routeNotificationClick(payload, registry, {
         dispatchClick: (notification) => notification.dispatchEvent(new Event("click")),
         navigate: (hash) => {
           window.location.hash = hash;
@@ -402,11 +603,14 @@ export async function installTauriDesktopBridge(): Promise<void> {
   if (!isTauriRuntime()) {
     const testBootstrap = await loadTestBootstrapIfConfigured();
     if (testBootstrap) {
-      // Pre-warm the daemon WebSocket while main.tsx evaluates.
+      // Pre-warm the daemon WebSocket while resolving the local environment identity and migration.
       void getKingsCodeDaemonClient()
         .ensureConnected()
         .catch(() => undefined);
+      await discoverKingsCodeLocalEnvironment(testBootstrap);
+      return;
     }
+    await detectKingsCodeBrowserDaemonMode();
     return;
   }
   if (window.desktopBridge !== undefined) {
@@ -417,10 +621,11 @@ export async function installTauriDesktopBridge(): Promise<void> {
   try {
     bootstrap = await invoke<DaemonBootstrap>("get_daemon_bootstrap");
     setKingsCodeDaemonBootstrap(bootstrap);
-    // Pre-warm the daemon WebSocket in parallel while main.tsx imports and renders.
+    // Pre-warm the daemon WebSocket while resolving the local environment identity and migration.
     void getKingsCodeDaemonClient()
       .ensureConnected()
       .catch(() => undefined);
+    await discoverKingsCodeLocalEnvironment(bootstrap);
   } catch (error) {
     console.warn("[KingsCode] Failed to fetch embedded daemon bootstrap:", error);
     setKingsCodeDaemonBootstrap(null);
@@ -466,7 +671,7 @@ export async function installTauriDesktopBridge(): Promise<void> {
         ? [
             {
               id: PRIMARY_LOCAL_ENVIRONMENT_ID,
-              label: "KingsCode Local",
+              label: getKingsCodeLocalEnvironmentLabel() ?? "KingsCode Local",
               httpBaseUrl: bootstrap.httpUrl,
               wsBaseUrl: bootstrap.wsUrl,
             },
@@ -474,7 +679,13 @@ export async function installTauriDesktopBridge(): Promise<void> {
         : [],
     getLocalEnvironmentEnabled: () => bootstrap !== null,
     setLocalEnvironmentEnabled: noopAsync,
-    getHostEnvironmentId: async () => (bootstrap ? KINGSCODE_LOCAL_ENVIRONMENT_ID : null),
+    getHostEnvironmentId: async () => {
+      if (!bootstrap) return null;
+      const known = getKingsCodeLocalEnvironmentId();
+      if (known !== null) return known;
+      const discovered = await discoverKingsCodeLocalEnvironment(bootstrap);
+      return discovered?.environmentId ?? null;
+    },
     // Keep empty so T3's `makePrimaryBroker` skips HTTP `/api/auth/ws-token` exchange;
     // the Rust daemon authenticates via first-frame WebSocket `auth` in `KingsCodeDaemonClient`.
     getLocalEnvironmentBearerToken: async () => "",
@@ -497,10 +708,8 @@ export async function installTauriDesktopBridge(): Promise<void> {
         return false;
       }
     },
-    discoverSshHosts: async () => [],
-    resolveSshHost: async () => {
-      throw new Error("SSH environments are out of scope in v1.");
-    },
+    ...createTauriSshBridge(),
+    ...createTauriPreviewForwardBridge(),
     requestSnapShotPermissions: noopAsync,
     getSnapShotState: async () => ({
       mode: "unavailable",
@@ -521,44 +730,7 @@ export async function installTauriDesktopBridge(): Promise<void> {
     setSnapShotAnimationDestination: noopAsync,
     dismissSnapShotAnimation: noopAsync,
     acknowledgeSnapShot: noopAsync,
-    ensureSshEnvironment: async () => {
-      throw new Error("SSH environments are out of scope in v1.");
-    },
-    disconnectSshEnvironment: noopAsync,
-    fetchSshEnvironmentDescriptor: async () => {
-      throw new Error("SSH environments are out of scope in v1.");
-    },
-    bootstrapSshBearerSession: async () => {
-      throw new Error("SSH environments are out of scope in v1.");
-    },
-    fetchSshSessionState: async () => {
-      throw new Error("SSH environments are out of scope in v1.");
-    },
-    onSshPasswordPrompt: noopUnsubscribe,
-    onSshPasswordPromptSettled: noopUnsubscribe,
-    resolveSshPasswordPrompt: noopAsync,
-    getServerExposureState: async () => ({
-      mode: "local-only",
-      endpointUrl: null,
-      advertisedHost: null,
-      tailscaleServeEnabled: false,
-      tailscaleServePort: 0,
-    }),
-    setServerExposureMode: async () => ({
-      mode: "local-only",
-      endpointUrl: null,
-      advertisedHost: null,
-      tailscaleServeEnabled: false,
-      tailscaleServePort: 0,
-    }),
-    setTailscaleServeEnabled: async () => ({
-      mode: "local-only",
-      endpointUrl: null,
-      advertisedHost: null,
-      tailscaleServeEnabled: false,
-      tailscaleServePort: 0,
-    }),
-    getAdvertisedEndpoints: async () => [],
+    ...createDaemonExposureBridge(),
     getWslState: async () => ({
       enabled: false,
       distro: null,
@@ -592,6 +764,9 @@ export async function installTauriDesktopBridge(): Promise<void> {
       preflightError: null,
     }),
     pickFolder: async (options) => {
+      if (!isLocalPickFolderTarget(options?.targetEnvironmentId)) {
+        return null;
+      }
       const selected = await openDialog({
         directory: true,
         multiple: false,
@@ -774,8 +949,10 @@ export async function installTauriDesktopBridge(): Promise<void> {
       }),
     },
     webLinks: {
-      setReady: noopAsync,
-      onOpen: noopUnsubscribe,
+      setReady: async (ready) => {
+        await invoke<void>("set_web_links_ready", { ready });
+      },
+      onOpen: (listener) => webLinkEvents.subscribe(listener),
     },
     appActivation: {
       setReady: noopAsync,

@@ -475,7 +475,9 @@ pub(super) async fn preview_open(ctx: &ToolContext, args: &Value) -> ToolResult 
         Err(err) => return ToolResult::Err(err),
     };
     if tab_id.is_some() && !reuse {
-        return ToolResult::Err("`tabId` cannot be combined with `reuseExistingTab: false`.".to_string());
+        return ToolResult::Err(
+            "`tabId` cannot be combined with `reuseExistingTab: false`.".to_string(),
+        );
     }
     let profile_id = match optional_text(args, "profileId", 64) {
         Ok(v) => v,
@@ -489,7 +491,9 @@ pub(super) async fn preview_open(ctx: &ToolContext, args: &Value) -> ToolResult 
         let existing = match tab_id.as_deref() {
             Some(id) => match ctx.state.browser.get_tab(&ctx.session.thread_id, id) {
                 Some(t) => Some(t),
-                None => return ToolResult::Err(BrowserError::TabNotFound(id.to_string()).to_string()),
+                None => {
+                    return ToolResult::Err(BrowserError::TabNotFound(id.to_string()).to_string());
+                }
             },
             None => ctx
                 .state
@@ -561,12 +565,18 @@ pub(super) async fn preview_navigate(ctx: &ToolContext, args: &Value) -> ToolRes
                     Ok(n) => n,
                     Err(err) => return ToolResult::Err(err.to_string()),
                 },
-                None => return ToolResult::Err("`target.url` is required for kind `url`.".to_string()),
+                None => {
+                    return ToolResult::Err("`target.url` is required for kind `url`.".to_string());
+                }
             },
             Some("environment-port") => {
                 let port = match target.get("port").and_then(Value::as_u64) {
                     Some(p) if p > 0 && p <= 65_535 => p as u16,
-                    _ => return ToolResult::Err("`target.port` must be an integer between 1 and 65535.".to_string()),
+                    _ => {
+                        return ToolResult::Err(
+                            "`target.port` must be an integer between 1 and 65535.".to_string(),
+                        );
+                    }
                 };
                 let protocol = target.get("protocol").and_then(Value::as_str);
                 let path = target.get("path").and_then(Value::as_str);
@@ -721,7 +731,9 @@ pub(super) async fn preview_act(ctx: &ToolContext, args: &Value) -> ToolResult {
                 .act_click(target.as_deref(), point, &button, click_count, timeout_ms)
                 .await
             {
-                Ok((x, y)) => ToolResult::Ok(json!({ "ok": true, "tabId": tab.tab_id, "x": x, "y": y })),
+                Ok((x, y)) => {
+                    ToolResult::Ok(json!({ "ok": true, "tabId": tab.tab_id, "x": x, "y": y }))
+                }
                 Err(err) => map_err(err),
             }
         }
@@ -735,7 +747,9 @@ pub(super) async fn preview_act(ctx: &ToolContext, args: &Value) -> ToolResult {
                 Err(err) => return ToolResult::Err(err),
             };
             match tab.act_hover(target.as_deref(), point, timeout_ms).await {
-                Ok((x, y)) => ToolResult::Ok(json!({ "ok": true, "tabId": tab.tab_id, "x": x, "y": y })),
+                Ok((x, y)) => {
+                    ToolResult::Ok(json!({ "ok": true, "tabId": tab.tab_id, "x": x, "y": y }))
+                }
                 Err(err) => map_err(err),
             }
         }
@@ -750,8 +764,12 @@ pub(super) async fn preview_act(ctx: &ToolContext, args: &Value) -> ToolResult {
             };
             let text = match args.get("text").and_then(Value::as_str) {
                 Some(t) if t.chars().count() <= MAX_TEXT_CHARS => t,
-                Some(_) => return ToolResult::Err(format!("`text` exceeds {MAX_TEXT_CHARS} characters.")),
-                None => return ToolResult::Err("`text` is required for `type` action.".to_string()),
+                Some(_) => {
+                    return ToolResult::Err(format!("`text` exceeds {MAX_TEXT_CHARS} characters."));
+                }
+                None => {
+                    return ToolResult::Err("`text` is required for `type` action.".to_string());
+                }
             };
             let clear = match optional_bool(args, "clear") {
                 Ok(Some(b)) => b,
@@ -769,7 +787,9 @@ pub(super) async fn preview_act(ctx: &ToolContext, args: &Value) -> ToolResult {
         "press" => {
             let key = match optional_text(args, "key", 64) {
                 Ok(Some(k)) => k,
-                Ok(None) => return ToolResult::Err("`key` is required for `press` action.".to_string()),
+                Ok(None) => {
+                    return ToolResult::Err("`key` is required for `press` action.".to_string());
+                }
                 Err(err) => return ToolResult::Err(err),
             };
             let modifiers = match parse_modifiers(args) {
@@ -784,28 +804,42 @@ pub(super) async fn preview_act(ctx: &ToolContext, args: &Value) -> ToolResult {
         "select" => {
             let target = match resolve_target_spec(args) {
                 Ok(Some(t)) => t,
-                Ok(None) => return ToolResult::Err("`select` requires `locator` or `selector`.".to_string()),
+                Ok(None) => {
+                    return ToolResult::Err(
+                        "`select` requires `locator` or `selector`.".to_string(),
+                    );
+                }
                 Err(err) => return ToolResult::Err(err),
             };
             let values = match optional_string_array(args, "values", 64) {
                 Ok(v) if !v.is_empty() => v,
-                Ok(_) => return ToolResult::Err("`values` must be a non-empty array of strings.".to_string()),
+                Ok(_) => {
+                    return ToolResult::Err(
+                        "`values` must be a non-empty array of strings.".to_string(),
+                    );
+                }
                 Err(err) => return ToolResult::Err(err),
             };
             match tab.act_select(&target, &values, timeout_ms).await {
-                Ok(selected) => ToolResult::Ok(json!({ "tabId": tab.tab_id, "selected": selected })),
+                Ok(selected) => {
+                    ToolResult::Ok(json!({ "tabId": tab.tab_id, "selected": selected }))
+                }
                 Err(err) => map_err(err),
             }
         }
         "drag" => {
             let source = match optional_text(args, "source", MAX_LOCATOR_CHARS) {
                 Ok(Some(s)) => s,
-                Ok(None) => return ToolResult::Err("`source` locator is required for `drag`.".to_string()),
+                Ok(None) => {
+                    return ToolResult::Err("`source` locator is required for `drag`.".to_string());
+                }
                 Err(err) => return ToolResult::Err(err),
             };
             let target = match optional_text(args, "target", MAX_LOCATOR_CHARS) {
                 Ok(Some(t)) => t,
-                Ok(None) => return ToolResult::Err("`target` locator is required for `drag`.".to_string()),
+                Ok(None) => {
+                    return ToolResult::Err("`target` locator is required for `drag`.".to_string());
+                }
                 Err(err) => return ToolResult::Err(err),
             };
             match tab.act_drag(&source, &target, timeout_ms).await {
@@ -820,7 +854,11 @@ pub(super) async fn preview_act(ctx: &ToolContext, args: &Value) -> ToolResult {
             };
             let paths = match optional_string_array(args, "paths", 32) {
                 Ok(p) if !p.is_empty() => p,
-                Ok(_) => return ToolResult::Err("`paths` must be a non-empty array of file paths.".to_string()),
+                Ok(_) => {
+                    return ToolResult::Err(
+                        "`paths` must be a non-empty array of file paths.".to_string(),
+                    );
+                }
                 Err(err) => return ToolResult::Err(err),
             };
             for path in &paths {
@@ -949,7 +987,9 @@ pub(super) async fn preview_resize(ctx: &ToolContext, args: &Value) -> ToolResul
     };
     let mode = match optional_text(args, "mode", 32) {
         Ok(Some(m)) => m,
-        Ok(None) => return ToolResult::Err("`mode` is required (fill, freeform, or preset).".to_string()),
+        Ok(None) => {
+            return ToolResult::Err("`mode` is required (fill, freeform, or preset).".to_string());
+        }
         Err(err) => return ToolResult::Err(err),
     };
     let setting = match mode.as_str() {
@@ -968,7 +1008,9 @@ pub(super) async fn preview_resize(ctx: &ToolContext, args: &Value) -> ToolResul
         "preset" => {
             let preset = match optional_text(args, "preset", 64) {
                 Ok(Some(p)) => p,
-                Ok(None) => return ToolResult::Err("`preset` is required for preset mode.".to_string()),
+                Ok(None) => {
+                    return ToolResult::Err("`preset` is required for preset mode.".to_string());
+                }
                 Err(err) => return ToolResult::Err(err),
             };
             let orientation = match optional_text(args, "orientation", 16) {
@@ -1016,7 +1058,11 @@ pub(super) async fn preview_set_appearance(ctx: &ToolContext, args: &Value) -> T
     };
     let color_scheme = match optional_text(args, "colorScheme", 16) {
         Ok(Some(c)) => c,
-        Ok(None) => return ToolResult::Err("`colorScheme` is required (system, light, or dark).".to_string()),
+        Ok(None) => {
+            return ToolResult::Err(
+                "`colorScheme` is required (system, light, or dark).".to_string(),
+            );
+        }
         Err(err) => return ToolResult::Err(err),
     };
     let caller = caller_id(ctx);

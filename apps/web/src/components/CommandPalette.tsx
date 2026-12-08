@@ -1771,7 +1771,7 @@ function OpenCommandPaletteDialog(props: {
     });
   }
 
-  if (KINGSCODE_SUPPORTS.remoteAccess) {
+  if (KINGSCODE_SUPPORTS.cloudRelay) {
     actionItems.push({
       kind: "action",
       value: "action:use-in-another-app",

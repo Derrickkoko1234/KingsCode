@@ -1,3 +1,5 @@
+import { isTauriRuntime } from "./bridge/tauriNative";
+
 /**
  * What KingsCode can back today. The UI's screens also cover features and hosted services the
  * KingsCode daemon lacks. Each `false` hides that feature's entry points
@@ -12,6 +14,11 @@ export const KINGSCODE_SUPPORTS: Readonly<
     | "pullRequestCheckout"
     | "sourceControlClone"
     | "remoteAccess"
+    | "cloudRelay"
+    | "guestLinks"
+    | "peerLinks"
+    | "sshEnvironments"
+    | "mobileApp"
     | "workflows"
     | "scheduledTasks"
     | "usage"
@@ -71,8 +78,22 @@ export const KINGSCODE_SUPPORTS: Readonly<
    * `git.clone` and `git.lookup_repository`. Independent of `pullRequests`.
    */
   sourceControlClone: true,
-  /** KingsCode Connect, pairing, the mobile app, other machines, guest links, and outside MCP apps. */
-  remoteAccess: false,
+  /** Serverless remote control: Settings → Environments & Sharing & access, Authorized clients, pairing links/codes, multi-machine sidebar, and `/pair`. */
+  remoteAccess: true,
+  /** Clerk sign-in, KingsCode/T3 Connect managed relay, relay client install, device approval, and MCP-over-Connect apps. */
+  cloudRelay: false,
+  /** Guest share links for watching a thread live in a browser. */
+  guestLinks: false,
+  /** Peer-to-peer linked environments (`LinkedEnvironmentsSettings`, linked-thread routes; Phase 6). */
+  peerLinks: true,
+  /** SSH-tunneled environments in Add Environment and SSH password prompts (Phase 4). */
+  get sshEnvironments() {
+    if (!isTauriRuntime()) return false;
+    const platform = window.desktopBridge?.getClientPlatform();
+    return platform === "darwin" || platform === "linux";
+  },
+  /** Mobile app / App Store / Google Play promos. */
+  mobileApp: false,
   workflows: true,
   scheduledTasks: true,
   /** The usage page, provider usage limits, and usage limits in thread details. */

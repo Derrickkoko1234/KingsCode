@@ -1,4 +1,10 @@
 export {
+  BROWSER_SESSION_SIGNED_OUT_MESSAGE,
+  capturePendingPairingTokenFromUrl,
+  createBrowserAuthAwareFetch,
+  logoutBrowserSession,
+  notifyBrowserSessionLost,
+  onBrowserSessionInvalidated,
   peekPairingTokenFromUrl,
   PrimaryEnvironmentPairingCredentialRejectedError,
   PrimaryEnvironmentRequestError,

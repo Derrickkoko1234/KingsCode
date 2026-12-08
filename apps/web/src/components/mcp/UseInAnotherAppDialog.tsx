@@ -27,6 +27,7 @@ import { type ReactNode, useEffect, useEffectEvent, useState } from "react";
 import { checkReachability, readLinkState } from "~/cloud/linkEnvironmentAtoms";
 import { isManagedTunnelActive } from "~/cloud/t3ConnectState";
 import { hasCloudPublicConfig } from "~/cloud/publicConfig";
+import { KINGSCODE_SUPPORTS } from "~/kingsCodeFeatures";
 import { readCachedCloudLinkState } from "~/cloud/cloudLinkState";
 import { useCloudLinkController } from "~/cloud/useCloudLinkController";
 import { isDesktopLocalConnectionTarget } from "~/connection/desktopLocal";
@@ -80,6 +81,7 @@ const close = () => appAtomRegistry.set(requestAtom, null);
 /** Hosted once at the root, so Cmd-K and Settings can open it from anywhere. */
 export function UseInAnotherAppDialogHost() {
   const request = useAtomValue(requestAtom);
+  if (!KINGSCODE_SUPPORTS.cloudRelay) return null;
   return request === null ? null : <UseInAnotherAppDialog requested={request.environmentId} />;
 }
 

@@ -1427,6 +1427,10 @@ impl AgentManager {
             }
         }
 
+        // Starting a fresh session means any tool calls left open by an earlier session can
+        // never finish.
+        self.close_open_tool_calls(thread_id).await;
+
         let turn_ended_tx = self.turn_ended_tx.clone();
         let turn_ended_hook: TurnEndedHook = Arc::new(move |ended_thread_id, outcome| {
             // Fails only once the manager is gone, when there is no queue to drain.
@@ -1533,6 +1537,7 @@ impl AgentManager {
                         thread_id: thread_id.to_string(),
                         provider_agent_id: thread.provider_agent_id,
                         existing_session_id: thread.provider_session_id,
+                        model: thread.model,
                         cwd,
                         command: agent.command,
                         args: agent.args,
@@ -2265,12 +2270,28 @@ impl AgentManager {
         }
     }
 
+    async fn close_open_tool_calls(&self, thread_id: &str) {
+        if let Err(err) = self
+            .store
+            .close_open_tool_calls(thread_id, "interrupted")
+            .await
+        {
+            warn!(
+                thread_id = %thread_id,
+                error = %err,
+                "failed to close open tool calls after stopping session"
+            );
+        }
+    }
+
     pub async fn evict_session(&self, thread_id: &str) {
         let handle_opt = self.sessions.lock().remove(thread_id);
-        let Some(handle) = handle_opt else {
-            return;
-        };
-        Self::stop_session(thread_id, handle).await;
+        if let Some(handle) = handle_opt {
+            Self::stop_session(thread_id, handle).await;
+        }
+        // Settle any open tool calls even when no live handle remained (e.g. an earlier
+        // session exited on its own or Shutdown timed out before handoff).
+        self.close_open_tool_calls(thread_id).await;
     }
 
     /// Asks a removed session's actor to shut down (its agent process, process-group watchdog,
@@ -2365,6 +2386,7 @@ impl AgentManager {
         };
         tracing::debug!(thread_id = %thread_id, "stopping idle agent session");
         Self::stop_session(thread_id, handle).await;
+        self.close_open_tool_calls(thread_id).await;
     }
 
     /// Stops all live agent sessions belonging to `project_id` so subsequent turns

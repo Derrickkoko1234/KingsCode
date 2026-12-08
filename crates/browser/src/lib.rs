@@ -11,7 +11,9 @@ pub mod types;
 pub mod url_policy;
 
 pub use binary::{ResolvedBrowserBinary, discover_local_browser, ensure_browser_binary};
-pub use manager::{BrowserManager, DEFAULT_PROFILE_ID, INCOGNITO_PROFILE_ID, MAX_OPEN_TABS, OpenTabOptions};
+pub use manager::{
+    BrowserManager, DEFAULT_PROFILE_ID, INCOGNITO_PROFILE_ID, MAX_OPEN_TABS, OpenTabOptions,
+};
 pub use tab::BrowserTab;
 pub use types::{
     ActionEvent, ActiveFileChooser, ActiveJsDialog, AutomationSnapshotResult, BrowserError,
@@ -110,7 +112,13 @@ mod integration_tests {
             panic!("act_type failed: {err}");
         }
         if let Err(err) = tab
-            .act_click(Some("role=button[name=\"Greet\"]"), None, "left", 1, Some(5_000))
+            .act_click(
+                Some("role=button[name=\"Greet\"]"),
+                None,
+                "left",
+                1,
+                Some(5_000),
+            )
             .await
         {
             panic!("act_click failed: {err}");
@@ -130,7 +138,11 @@ mod integration_tests {
         assert_eq!(snap.title, "KingsCode Test Page");
         assert!(snap.visible_text.contains("Hello Ada"));
         assert!(!snap.screenshot.data.is_empty());
-        assert!(snap.console_entries.iter().any(|c| c.text.contains("clicked-go")));
+        assert!(
+            snap.console_entries
+                .iter()
+                .any(|c| c.text.contains("clicked-go"))
+        );
 
         manager.shutdown().await;
         server.abort();

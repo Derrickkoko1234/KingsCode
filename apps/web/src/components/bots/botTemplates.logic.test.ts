@@ -48,7 +48,7 @@ function template(
 }
 
 describe("groupBotTemplates", () => {
-  it("orders the groups coding, releases, planning, personal", () => {
+  it("orders the groups personal, planning, coding, releases", () => {
     const groups = groupBotTemplates([
       template("personal-1", "personal"),
       template("planning-1", "planning"),
@@ -64,8 +64,8 @@ describe("groupBotTemplates", () => {
       template("coding-2", "coding"),
       template("planning-1", "planning"),
     ]);
-    expect(groups[0]?.templates.map((entry) => entry.id)).toEqual(["coding-1", "coding-2"]);
-    expect(groups[1]?.templates.map((entry) => entry.id)).toEqual(["planning-1"]);
+    expect(groups[0]?.templates.map((entry) => entry.id)).toEqual(["planning-1"]);
+    expect(groups[1]?.templates.map((entry) => entry.id)).toEqual(["coding-1", "coding-2"]);
   });
 
   it("drops categories that have no templates", () => {
@@ -81,10 +81,10 @@ describe("groupBotTemplates", () => {
 describe("templateCategoryLabel", () => {
   it("names every category in gallery order", () => {
     expect(TEMPLATE_CATEGORY_ORDER.map((category) => templateCategoryLabel(category))).toEqual([
+      "Personal",
+      "Planning",
       "Coding",
       "Releases",
-      "Planning",
-      "Personal",
     ]);
   });
 });

@@ -10,12 +10,13 @@ import type {
   ApprovalRulesListResult,
   ProjectListResult,
 } from "@kingscode/protocol";
+import type { EnvironmentId } from "@t3tools/contracts";
 import { ShieldCheckIcon, Trash2Icon } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { useGT } from "gt-react";
 
 import { isKingsCodeDaemonActive } from "../../client/daemonBootstrap";
-import { getKingsCodeDaemonClient } from "../../client/daemonClient";
+import { getKingsCodeDaemonClient, requestKingsCodeEnvironment } from "../../client/daemonClient";
 import { cn } from "../../lib/utils";
 import { Button } from "../ui/button";
 import { RefreshIcon } from "../ui/refresh-icon";
@@ -29,7 +30,9 @@ import { SettingsSection } from "./settingsLayout";
 export function ApprovalRulesPanel({
   projectId,
   projectName,
+  environmentId,
 }: {
+  readonly environmentId?: EnvironmentId;
   readonly projectId?: string;
   readonly projectName?: string;
 }) {
@@ -49,13 +52,23 @@ export function ApprovalRulesPanel({
     setLoading(true);
     setError(null);
     try {
-      const client = getKingsCodeDaemonClient();
       const params: ApprovalRulesListParams = projectId ? { projectId } : {};
       const [rulesResult, projectsResult] = await Promise.all([
-        client.request<ApprovalRulesListResult>("approval_rules.list", params),
+        environmentId
+          ? requestKingsCodeEnvironment<ApprovalRulesListResult>(
+              environmentId,
+              "approval_rules.list",
+              params,
+            )
+          : getKingsCodeDaemonClient().request<ApprovalRulesListResult>(
+              "approval_rules.list",
+              params,
+            ),
         projectId
           ? Promise.resolve<ProjectListResult | null>(null)
-          : client.request<ProjectListResult>("project.list", {}).catch(() => null),
+          : getKingsCodeDaemonClient()
+              .request<ProjectListResult>("project.list", {})
+              .catch(() => null),
       ]);
       setRules(rulesResult.rules);
       if (projectsResult) {
@@ -69,36 +82,42 @@ export function ApprovalRulesPanel({
     // After the catch rather than in a `finally`, which React Compiler cannot compile. The catch
     // never rethrows, so this still runs on every path.
     setLoading(false);
-  }, [daemonActive, projectId]);
+  }, [daemonActive, projectId, environmentId]);
 
   useEffect(() => {
     void fetchRules();
   }, [fetchRules]);
 
-  const handleDelete = useCallback(async (ruleId: string) => {
-    setError(null);
-    setDeletingIds((prev) => {
-      const next = new Set(prev);
-      next.add(ruleId);
-      return next;
-    });
-    try {
-      const params: ApprovalRulesDeleteParams = { ruleId };
-      await getKingsCodeDaemonClient().request<ApprovalRulesDeleteResult>(
-        "approval_rules.delete",
-        params,
-      );
-      setRules((prev) => (prev ? prev.filter((rule) => rule.id !== ruleId) : prev));
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    }
-    // After the catch rather than in a `finally`, which React Compiler cannot compile.
-    setDeletingIds((prev) => {
-      const next = new Set(prev);
-      next.delete(ruleId);
-      return next;
-    });
-  }, []);
+  const handleDelete = useCallback(
+    async (ruleId: string) => {
+      setError(null);
+      setDeletingIds((prev) => {
+        const next = new Set(prev);
+        next.add(ruleId);
+        return next;
+      });
+      try {
+        const params: ApprovalRulesDeleteParams = { ruleId };
+        if (environmentId)
+          await requestKingsCodeEnvironment(environmentId, "approval_rules.delete", params);
+        else
+          await getKingsCodeDaemonClient().request<ApprovalRulesDeleteResult>(
+            "approval_rules.delete",
+            params,
+          );
+        setRules((prev) => (prev ? prev.filter((rule) => rule.id !== ruleId) : prev));
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
+      // After the catch rather than in a `finally`, which React Compiler cannot compile.
+      setDeletingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(ruleId);
+        return next;
+      });
+    },
+    [environmentId],
+  );
 
   if (!daemonActive) {
     return null;

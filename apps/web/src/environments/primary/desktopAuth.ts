@@ -1,6 +1,14 @@
+import { getKingsCodeDaemonBootstrap } from "../../client/daemonBootstrap";
+
 let desktopBearerTokenPromise: Promise<string> | null = null;
 
 export function readDesktopPrimaryBearerToken(): Promise<string | null> {
+  // The embedded KingsCode daemon holds its per-launch owner token in memory and rejects
+  // credentialed cookie requests, so primary HTTP calls always authorize with this Bearer token.
+  const kingsCodeToken = getKingsCodeDaemonBootstrap()?.token?.trim();
+  if (kingsCodeToken) {
+    return Promise.resolve(kingsCodeToken);
+  }
   if (typeof window === "undefined") {
     return Promise.resolve(null);
   }

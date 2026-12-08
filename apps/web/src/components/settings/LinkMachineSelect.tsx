@@ -6,6 +6,7 @@ import {
 import { T, useGT } from "gt-react";
 import { useId } from "react";
 
+import { peerOrigins } from "../../state/peerPairingCode";
 import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
 import { Alert, AlertDescription, AlertTitle } from "../ui/alert";
 import { Badge } from "../ui/badge";
@@ -18,6 +19,17 @@ const T3_CONNECT_NAME = "KingsCode Connect";
  * machine, with where that address leads.
  */
 export function LinkAddressWarning({ address }: { readonly address: string }) {
+  if (address.trim().length === 0) return null;
+  if (peerOrigins([address], true).length === 0) {
+    return (
+      <p role="alert" className="text-xs text-destructive">
+        <T>
+          Use HTTPS for remote peer links. Enter an address without a path, query, or fragment.
+          Plain HTTP is allowed only at a loopback address, such as an SSH forward.
+        </T>
+      </p>
+    );
+  }
   return (
     <Alert variant="warning">
       <AlertTitle>

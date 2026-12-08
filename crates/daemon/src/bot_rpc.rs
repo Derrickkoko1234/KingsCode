@@ -20,9 +20,11 @@ use kingscode_protocol::{
     BotRunNowInput, BotRunNowResult, BotRunsIn, BotRunsListInput, BotRunsListResult, BotSchedule,
     BotScheduleDeleteInput, BotScheduleDeleteResult, BotScheduleMutationResult,
     BotScheduleRunNowInput, BotScheduleUpsertInput, BotSchedulesListInput, BotSchedulesListResult,
-    BotSetPausedInput, BotTemplatesResult, BotUpdateInput, BotWriteHomeInput, BotWriteHomeResult,
-    InteractionMode, RpcError, RuntimeMode, ScheduledTaskUpsertInput, TaskModelSelection,
-    TaskThreadMode, Thread, ThreadCreateParams, WorkspaceMode,
+    BotSetPausedInput, BotSkill, BotSkillDeleteInput, BotSkillDeleteResult, BotSkillWriteInput,
+    BotSkillWriteResult, BotSkillsListInput, BotSkillsListResult, BotTemplatesResult,
+    BotUpdateInput, BotWriteHomeInput, BotWriteHomeResult, InteractionMode, RpcError, RuntimeMode,
+    ScheduledTaskUpsertInput, TaskModelSelection, TaskThreadMode, Thread, ThreadCreateParams,
+    WorkspaceMode,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -364,6 +366,14 @@ async fn create_bot(state: &Arc<DaemonState>, params: Value) -> Result<Value, Rp
             }
         }
     }
+    if let Some(custom_soul) = input.soul.as_deref()
+        && !custom_soul.trim().is_empty()
+        && let Err(err) =
+            crate::bot_home::write_home_file(&home, BotHomeFile::Soul, custom_soul).await
+    {
+        delete_half_made_bot(state, &bot.id).await;
+        return Err(invalid_params(err));
+    }
     let thread = match open_bot_chat(state, &bot, None).await {
         Ok(thread) => thread,
         Err(err) => {
@@ -532,6 +542,68 @@ async fn write_home(state: &Arc<DaemonState>, params: Value) -> Result<Value, Rp
     }
     state.automation_hub.publish(HubEvent::BotsChanged);
     serialize(BotWriteHomeResult { file: input.file })
+}
+
+/// `bots.skills.list`: every markdown playbook in the bot's `skills/` folder.
+async fn list_skills(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcError> {
+    let input: BotSkillsListInput = match parse(params) {
+        Ok(input) => input,
+        Err(err) => return Err(err),
+    };
+    let bot = match get_bot(state, &input.id).await {
+        Ok(bot) => bot,
+        Err(err) => return Err(err),
+    };
+    let rows = match crate::bot_home::list_skills(Path::new(&bot.home_path)).await {
+        Ok(rows) => rows,
+        Err(err) => return Err(internal_error(err)),
+    };
+    let skills = rows
+        .into_iter()
+        .map(|(name, content)| BotSkill { name, content })
+        .collect();
+    serialize(BotSkillsListResult { skills })
+}
+
+/// `bots.skills.write`: creates or replaces a markdown playbook in `skills/`.
+async fn write_skill(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcError> {
+    let input: BotSkillWriteInput = match parse(params) {
+        Ok(input) => input,
+        Err(err) => return Err(err),
+    };
+    let bot = match get_bot(state, &input.id).await {
+        Ok(bot) => bot,
+        Err(err) => return Err(err),
+    };
+    if let Err(err) =
+        crate::bot_home::write_skill(Path::new(&bot.home_path), &input.name, &input.content).await
+    {
+        return Err(invalid_params(err));
+    }
+    state.automation_hub.publish(HubEvent::BotsChanged);
+    serialize(BotSkillWriteResult {
+        skill: BotSkill {
+            name: input.name,
+            content: input.content,
+        },
+    })
+}
+
+/// `bots.skills.delete`: removes a markdown playbook from `skills/`.
+async fn delete_skill(state: &Arc<DaemonState>, params: Value) -> Result<Value, RpcError> {
+    let input: BotSkillDeleteInput = match parse(params) {
+        Ok(input) => input,
+        Err(err) => return Err(err),
+    };
+    let bot = match get_bot(state, &input.id).await {
+        Ok(bot) => bot,
+        Err(err) => return Err(err),
+    };
+    if let Err(err) = crate::bot_home::delete_skill(Path::new(&bot.home_path), &input.name).await {
+        return Err(invalid_params(err));
+    }
+    state.automation_hub.publish(HubEvent::BotsChanged);
+    serialize(BotSkillDeleteResult { name: input.name })
 }
 
 /// `bots.chats.list`: the bot's home thread and its chats.
@@ -1234,6 +1306,9 @@ pub(crate) async fn dispatch(
         "bots.delete" => delete_bot(state, params).await,
         "bots.readHome" => read_home(state, params).await,
         "bots.writeHome" => write_home(state, params).await,
+        "bots.skills.list" => list_skills(state, params).await,
+        "bots.skills.write" => write_skill(state, params).await,
+        "bots.skills.delete" => delete_skill(state, params).await,
         "bots.chats.list" => list_chats(state, params).await,
         "bots.chats.new" => new_chat(state, params).await,
         "bots.schedules.list" => list_schedules(state, params).await,

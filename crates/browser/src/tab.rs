@@ -430,7 +430,9 @@ impl BrowserTab {
                     let mut guard = self.state.lock();
                     guard.file_chooser = Some(chooser.clone());
                 }
-                let _ = self.stream_tx.send(TabStreamPacket::FileChooserOpened(chooser));
+                let _ = self
+                    .stream_tx
+                    .send(TabStreamPacket::FileChooserOpened(chooser));
             }
             "Runtime.consoleAPICalled" => {
                 let level = match params.get("type").and_then(Value::as_str) {
@@ -484,7 +486,10 @@ impl BrowserTab {
                         Some(t) => t.to_string(),
                         None => String::new(),
                     };
-                    let source = entry.get("source").and_then(Value::as_str).map(String::from);
+                    let source = entry
+                        .get("source")
+                        .and_then(Value::as_str)
+                        .map(String::from);
                     if !text.is_empty() {
                         let mut guard = self.state.lock();
                         push_bounded(
@@ -710,7 +715,10 @@ impl BrowserTab {
             let mut guard = self.state.lock();
             let capped_w = max_width.clamp(320, 2560);
             let capped_h = max_height.clamp(240, 2560);
-            if prev == 0 || capped_w > guard.screencast_max_width || capped_h > guard.screencast_max_height {
+            if prev == 0
+                || capped_w > guard.screencast_max_width
+                || capped_h > guard.screencast_max_height
+            {
                 guard.screencast_max_width = capped_w;
                 guard.screencast_max_height = capped_h;
                 true
@@ -816,7 +824,9 @@ impl BrowserTab {
         };
         match STANDARD.decode(b64) {
             Ok(bytes) => Ok(bytes),
-            Err(err) => Err(BrowserError::Cdp(format!("invalid screenshot base64: {err}"))),
+            Err(err) => Err(BrowserError::Cdp(format!(
+                "invalid screenshot base64: {err}"
+            ))),
         }
     }
 
@@ -1296,7 +1306,11 @@ impl BrowserTab {
                 )));
             }
         };
-        match self.cdp.send(Some(&self.session_id), method, json!({})).await {
+        match self
+            .cdp
+            .send(Some(&self.session_id), method, json!({}))
+            .await
+        {
             Ok(_) => Ok(()),
             Err(err) => Err(BrowserError::Cdp(err.to_string())),
         }
@@ -1316,7 +1330,11 @@ impl BrowserTab {
         }
         match self
             .cdp
-            .send(Some(&self.session_id), "Page.handleJavaScriptDialog", params)
+            .send(
+                Some(&self.session_id),
+                "Page.handleJavaScriptDialog",
+                params,
+            )
             .await
         {
             Ok(_) => {
@@ -1664,7 +1682,9 @@ impl BrowserTab {
                 self.emit_agent_pointer("click", x, y);
             }
         } else if let Some((x, y)) = point {
-            let _ = self.act_click(None, Some((x, y)), "left", 1, timeout_ms).await;
+            let _ = self
+                .act_click(None, Some((x, y)), "left", 1, timeout_ms)
+                .await;
             if clear {
                 let _ = self.act_press("a", 2).await;
                 let _ = self.act_press("Backspace", 0).await;
@@ -1687,7 +1707,14 @@ impl BrowserTab {
         let action_id = self.record_action_start("press");
         let (code, key_code, text) = map_key_definition(key, modifiers);
         if let Err(err) = self
-            .dispatch_key("down", key, code, Some(key_code), text.as_deref(), modifiers)
+            .dispatch_key(
+                "down",
+                key,
+                code,
+                Some(key_code),
+                text.as_deref(),
+                modifiers,
+            )
             .await
         {
             self.record_action_finish(&action_id, Some(&err.to_string()));
@@ -1774,14 +1801,22 @@ impl BrowserTab {
             }
         };
         self.emit_agent_pointer("move", from.0, from.1);
-        let _ = self.dispatch_mouse("move", from.0, from.1, "none", 0, 0, 0).await;
+        let _ = self
+            .dispatch_mouse("move", from.0, from.1, "none", 0, 0, 0)
+            .await;
         self.emit_agent_pointer("click", from.0, from.1);
-        let _ = self.dispatch_mouse("down", from.0, from.1, "left", 1, 1, 0).await;
+        let _ = self
+            .dispatch_mouse("down", from.0, from.1, "left", 1, 1, 0)
+            .await;
         let mid_x = (from.0 + to.0) / 2.0;
         let mid_y = (from.1 + to.1) / 2.0;
-        let _ = self.dispatch_mouse("move", mid_x, mid_y, "left", 1, 0, 0).await;
+        let _ = self
+            .dispatch_mouse("move", mid_x, mid_y, "left", 1, 0, 0)
+            .await;
         self.emit_agent_pointer("move", to.0, to.1);
-        let _ = self.dispatch_mouse("move", to.0, to.1, "left", 1, 0, 0).await;
+        let _ = self
+            .dispatch_mouse("move", to.0, to.1, "left", 1, 0, 0)
+            .await;
         let _ = self.dispatch_mouse("up", to.0, to.1, "left", 0, 1, 0).await;
         self.record_action_finish(&action_id, None);
         Ok(())
@@ -1795,7 +1830,8 @@ impl BrowserTab {
     ) -> Result<(), BrowserError> {
         let action_id = self.record_action_start("upload");
         if paths.is_empty() {
-            let err = BrowserError::InvalidInput("upload requires at least one file path.".to_string());
+            let err =
+                BrowserError::InvalidInput("upload requires at least one file path.".to_string());
             self.record_action_finish(&action_id, Some(&err.to_string()));
             return Err(err);
         }
@@ -1993,9 +2029,8 @@ impl BrowserTab {
                 return Ok(());
             }
             if Instant::now() >= deadline {
-                let err = BrowserError::Timeout(
-                    "Timed out waiting for page condition.".to_string(),
-                );
+                let err =
+                    BrowserError::Timeout("Timed out waiting for page condition.".to_string());
                 self.record_action_finish(&action_id, Some(&err.to_string()));
                 return Err(err);
             }
@@ -2157,7 +2192,11 @@ impl BrowserTab {
             .await;
     }
 
-    async fn eval_json(&self, expression: &str, await_promise: bool) -> Result<Value, BrowserError> {
+    async fn eval_json(
+        &self,
+        expression: &str,
+        await_promise: bool,
+    ) -> Result<Value, BrowserError> {
         let res = match self
             .cdp
             .send(

@@ -1,14 +1,20 @@
 /**
- * The New bot flow, one question per step: what to start from, who the bot is, what it thinks
- * with, and when it works. A template prefills every step; the triggers it brings are listed
- * with switches, so the owner decides right here which of them start on.
+ * The New bot flow: start by describing what you want in a sentence or picking a ready-made
+ * helper (filtered by Everyday, Planning, Coding, Releases, or All). The next step lets you
+ * customize the look, name, job, and a one-tap schedule — then create immediately, or open
+ * "More options" for AI model, backup, and permissions.
  */
-import type { BotAvatar as BotAvatarValue, BotTemplate } from "@kingscode/protocol";
+import type {
+  BotAvatar as BotAvatarValue,
+  BotTemplate,
+  BotTemplateCategory,
+  ScheduledTaskUpsertSchedule,
+} from "@kingscode/protocol";
 import type { ModelSelection, RuntimeMode } from "@t3tools/contracts";
 import { useNavigate } from "@tanstack/react-router";
 import { useGT, useMessages } from "gt-react";
-import { CalendarClockIcon, CheckIcon, PlusIcon, ZapIcon } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { CalendarClockIcon, CheckIcon, PlusIcon, SparklesIcon, ZapIcon } from "lucide-react";
+import { type FormEvent, useCallback, useEffect, useState } from "react";
 
 import { usePrimarySettings } from "../../hooks/useSettings";
 import { cn } from "../../lib/utils";
@@ -32,11 +38,18 @@ import { BotAvatar } from "./BotAvatar";
 import { BotAvatarPicker } from "./BotAvatarPicker";
 import { BotModelPicker, taskModelSelection, useBotModelChoices } from "./BotModelPicker";
 import { BOT_AVATAR_COLORS, hashString } from "./botAvatar.logic";
-import { groupBotTemplates, templateCategoryLabel } from "./botTemplates.logic";
+import { draftBotFromPrompt, type DraftedSchedule } from "./botQuickDraft.logic";
+import {
+  groupBotTemplates,
+  TEMPLATE_CATEGORY_ORDER,
+  templateCategoryLabel,
+} from "./botTemplates.logic";
 import { eventTriggerDescription, scheduleDescription } from "./botTriggers.logic";
-import { createBot, listBotTemplates } from "./useBots";
+import { createBot, listBotTemplates, upsertBotSchedule } from "./useBots";
 
 type Step = "pick" | "profile" | "model" | "schedule";
+type GalleryFilter = "all" | BotTemplateCategory;
+type QuickScheduleChoice = "none" | "drafted" | "weekday_morning" | "friday_afternoon";
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -45,7 +58,7 @@ function errorText(error: unknown): string {
 const CARD_CLASS =
   "flex w-full items-start gap-3 rounded-xl border p-3 text-left transition-colors hover:bg-accent/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring";
 
-/** A new blank bot's avatar: a face in a color picked from its name, so it isn't always the same. */
+/** A new blank bot's avatar: a friendly face in a color picked from its seed. */
 function blankAvatar(): BotAvatarValue {
   const seed = Math.floor(Math.random() * 10_000);
   return {
@@ -53,6 +66,28 @@ function blankAvatar(): BotAvatarValue {
     color: BOT_AVATAR_COLORS[hashString(String(seed)) % BOT_AVATAR_COLORS.length] ?? "#6366f1",
     seed,
   };
+}
+
+function quickSchedulePayload(
+  choice: QuickScheduleChoice,
+  drafted: DraftedSchedule | null,
+): { readonly title: string; readonly schedule: ScheduledTaskUpsertSchedule } | null {
+  switch (choice) {
+    case "none":
+      return null;
+    case "drafted":
+      return drafted === null ? null : { title: drafted.title, schedule: drafted.schedule };
+    case "weekday_morning":
+      return {
+        title: "Morning check-in",
+        schedule: { type: "fixed_time", timeOfDay: "09:00", weekdays: [1, 2, 3, 4, 5] },
+      };
+    case "friday_afternoon":
+      return {
+        title: "Friday check-in",
+        schedule: { type: "fixed_time", timeOfDay: "16:00", weekdays: [5] },
+      };
+  }
 }
 
 export function NewBotDialog({
@@ -71,6 +106,7 @@ export function NewBotDialog({
   const defaultRuntimeMode = usePrimarySettings((settings) => settings.defaultRuntimeMode);
   const { settings, entries } = useBotModelChoices();
   const [step, setStep] = useState<Step>("pick");
+  const [galleryFilter, setGalleryFilter] = useState<GalleryFilter>("personal");
   const [template, setTemplate] = useState<BotTemplate | null>(null);
   const [templates, setTemplates] = useState<ReadonlyArray<BotTemplate> | null>(null);
   const [templatesError, setTemplatesError] = useState<string | null>(null);
@@ -78,6 +114,11 @@ export function NewBotDialog({
   const [name, setName] = useState("");
   const [purpose, setPurpose] = useState("");
   const [avatar, setAvatar] = useState<BotAvatarValue>(blankAvatar);
+  /** The starter instructions a drafted bot brings; null leaves the daemon's default. */
+  const [soul, setSoul] = useState<string | null>(null);
+  const [draftedSchedule, setDraftedSchedule] = useState<DraftedSchedule | null>(null);
+  const [quickSchedule, setQuickSchedule] = useState<QuickScheduleChoice>("none");
+  const [sentence, setSentence] = useState("");
   const [model, setModel] = useState<ModelSelection | null>(null);
   const [backup, setBackup] = useState<ModelSelection | null>(null);
   const [runtimeMode, setRuntimeMode] = useState<RuntimeMode>(defaultRuntimeMode);
@@ -94,7 +135,10 @@ export function NewBotDialog({
     setName(picked?.name ?? "");
     setPurpose(picked?.summary ?? "");
     setAvatar(picked?.avatar ?? blankAvatar());
-    // Everything a template brings starts on: the owner sees each one in the last step.
+    setSoul(null);
+    setDraftedSchedule(null);
+    setQuickSchedule("none");
+    // Everything a template brings starts on so the bot works right away.
     setEnabledTriggers(
       new Set([
         ...(picked?.schedules.map((schedule) => schedule.title) ?? []),
@@ -128,13 +172,49 @@ export function NewBotDialog({
     };
   }, [open, templatesAttempt, initialTemplateId, pick]);
 
+  /** Moves on from the gallery with a bot prefilled from one sentence, including detected timing. */
+  const draft = (description: string) => {
+    const drafted = draftBotFromPrompt(description);
+    if (drafted === null) {
+      setError(gt("Describe what you need help with in a sentence first."));
+      return;
+    }
+    setSentence(description);
+    setTemplate(null);
+    setName(drafted.name);
+    setPurpose(drafted.purpose);
+    setAvatar(drafted.avatar);
+    setSoul(drafted.soul);
+    setDraftedSchedule(drafted.schedule);
+    setQuickSchedule(drafted.schedule === null ? "none" : "drafted");
+    setEnabledTriggers(new Set());
+    setError(null);
+    setStep("profile");
+  };
+
+  const submitSentence = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    draft(sentence);
+  };
+
+  const examples = [
+    gt("Send me a short morning summary every weekday"),
+    gt("Remind me to follow up on open tasks every Friday"),
+    gt("Keep my notes and docs organized and up to date"),
+  ];
+
   const close = (next: boolean) => {
     if (!next) {
       setStep("pick");
+      setGalleryFilter("personal");
       setTemplate(null);
       setName("");
       setPurpose("");
       setAvatar(blankAvatar());
+      setSoul(null);
+      setDraftedSchedule(null);
+      setQuickSchedule("none");
+      setSentence("");
       setModel(null);
       setBackup(null);
       setEnabledTriggers(new Set());
@@ -177,11 +257,13 @@ export function NewBotDialog({
     setSaving(true);
     setError(null);
     try {
+      const trimmedPurpose = purpose.trim();
       const bot = await createBot({
         name: trimmedName,
         avatar,
         runtimeMode,
-        ...(purpose.trim().length === 0 ? {} : { purpose: purpose.trim() }),
+        ...(trimmedPurpose.length === 0 ? {} : { purpose: trimmedPurpose }),
+        ...(soul === null || soul.trim().length === 0 ? {} : { soul }),
         ...(shownModel === null ? {} : { modelSelection: taskModelSelection(shownModel) }),
         ...(backup === null
           ? {}
@@ -190,6 +272,25 @@ export function NewBotDialog({
           ? {}
           : { templateId: template.id, enabledTemplateTriggers: [...enabledTriggers] }),
       });
+      // When the user drafted or chose a quick schedule for a custom bot, wire it up right away
+      // so "every weekday" actually runs on weekdays instead of landing unscheduled.
+      const customSchedule =
+        template === null ? quickSchedulePayload(quickSchedule, draftedSchedule) : null;
+      if (customSchedule !== null) {
+        const taskPrompt =
+          trimmedPurpose.length > 0
+            ? `${trimmedPurpose}\n\nIf there is nothing worth telling the owner, reply with [[kingscode:quiet]].`
+            : "Do your regular check-in and share a short update. If there is nothing worth telling the owner, reply with [[kingscode:quiet]].";
+        await upsertBotSchedule({
+          botId: bot.id,
+          title: customSchedule.title,
+          prompt: taskPrompt,
+          enabled: true,
+          schedule: customSchedule.schedule,
+          runsIn: "new_chat",
+          resultsTo: "notification",
+        }).catch(() => undefined);
+      }
       close(false);
       void navigate({ to: "/bots", search: { bot: bot.id, tab: "overview" } });
     } catch (cause) {
@@ -206,6 +307,18 @@ export function NewBotDialog({
       return updated;
     });
 
+  const groupedTemplates = templates === null ? [] : groupBotTemplates(templates);
+  const visibleGroups =
+    galleryFilter === "all"
+      ? groupedTemplates
+      : groupedTemplates.filter((group) => group.category === galleryFilter);
+
+  const filterLabel = (filter: GalleryFilter) => {
+    if (filter === "all") return gt("All");
+    if (filter === "personal") return gt("Everyday");
+    return templateCategoryLabel(filter, messages);
+  };
+
   return (
     <Dialog open={open} onOpenChange={close}>
       <DialogPopup className="sm:max-w-xl">
@@ -214,19 +327,19 @@ export function NewBotDialog({
             {step === "pick"
               ? gt("New bot")
               : step === "profile"
-                ? gt("Who is it?")
+                ? gt("Meet your new bot")
                 : step === "model"
-                  ? gt("How does it think?")
+                  ? gt("AI model & permissions")
                   : gt("When should it work?")}
           </DialogTitle>
           <DialogDescription>
             {step === "pick"
-              ? gt("Start from a ready-made bot, or from scratch.")
+              ? gt("Describe what you need in a sentence, or pick a ready-made helper.")
               : step === "profile"
-                ? gt("A name, a face, and what it's for.")
+                ? gt("Give it a look, a name, and a job. You can adjust anything later.")
                 : step === "model"
-                  ? gt("Pick its model, and a backup for when that one hits its limit.")
-                  : gt("These come with the template. Turn off any you don't want.")}
+                  ? gt("Choose which AI model powers it and how much it can do on its own.")
+                  : gt("Choose which automatic schedules start turned on.")}
           </DialogDescription>
           {step === "pick" ? null : (
             <ol className="flex items-center gap-1.5 pt-1" aria-label={gt("Steps")}>
@@ -246,6 +359,42 @@ export function NewBotDialog({
 
         {step === "pick" ? (
           <DialogPanel className="space-y-5">
+            <form
+              className="space-y-2 rounded-xl border border-primary/30 bg-primary/5 p-3"
+              onSubmit={submitSentence}
+            >
+              <label className="grid gap-1.5" htmlFor="new-bot-sentence">
+                <span className="flex items-center gap-1.5 text-sm font-medium">
+                  <SparklesIcon aria-hidden="true" className="size-3.5 text-primary" />
+                  {gt("What would you like help with?")}
+                </span>
+              </label>
+              <div className="flex gap-2">
+                <Input
+                  id="new-bot-sentence"
+                  className="flex-1"
+                  value={sentence}
+                  placeholder={gt("e.g. Send me a short morning recap every weekday at 9am")}
+                  autoComplete="off"
+                  onChange={(event) => setSentence(event.target.value)}
+                />
+                <Button type="submit" disabled={sentence.trim().length === 0}>
+                  {gt("Continue")}
+                </Button>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {examples.map((example) => (
+                  <button
+                    key={example}
+                    type="button"
+                    className="rounded-full border bg-card px-2.5 py-0.5 text-2xs text-muted-foreground transition-colors hover:border-foreground/20 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    onClick={() => draft(example)}
+                  >
+                    {example}
+                  </button>
+                ))}
+              </div>
+            </form>
             <button type="button" className={CARD_CLASS} onClick={() => pick(null)}>
               <span className="flex size-10 shrink-0 items-center justify-center rounded-full border border-dashed">
                 <PlusIcon aria-hidden="true" className="size-4 text-muted-foreground" />
@@ -253,7 +402,7 @@ export function NewBotDialog({
               <span className="min-w-0 flex-1">
                 <span className="block text-sm font-medium">{gt("Start from scratch")}</span>
                 <span className="block text-xs text-muted-foreground">
-                  {gt("Describe the job in your own words.")}
+                  {gt("Pick a look and describe the job in your own words.")}
                 </span>
               </span>
             </button>
@@ -275,39 +424,76 @@ export function NewBotDialog({
             {templates === null ? (
               templatesError === null ? (
                 <p className="text-xs text-muted-foreground" role="status">
-                  {gt("Loading templates…")}
+                  {gt("Loading helpers…")}
                 </p>
               ) : null
             ) : (
-              groupBotTemplates(templates).map((group) => (
-                <section key={group.category} className="space-y-2">
-                  <h3 className="text-xs font-semibold text-muted-foreground">
-                    {templateCategoryLabel(group.category, messages)}
-                  </h3>
-                  <div className="grid gap-2 sm:grid-cols-2">
-                    {group.templates.map((entry) => (
-                      <button
-                        key={entry.id}
-                        type="button"
-                        className={CARD_CLASS}
-                        onClick={() => pick(entry)}
-                      >
-                        <BotAvatar avatar={entry.avatar} size="md" still />
-                        <span className="min-w-0 flex-1">
-                          <span className="block text-sm font-medium">{entry.name}</span>
-                          <span className="line-clamp-2 block text-xs text-muted-foreground">
-                            {entry.summary}
+              <div className="space-y-3">
+                <div
+                  className="flex flex-wrap gap-1.5"
+                  role="tablist"
+                  aria-label={gt("Helper categories")}
+                >
+                  {(["personal", "planning", "coding", "releases", "all"] as const).map(
+                    (filter) => {
+                      const active = galleryFilter === filter;
+                      const exists =
+                        filter === "all" ||
+                        (TEMPLATE_CATEGORY_ORDER.includes(filter) &&
+                          groupedTemplates.some((group) => group.category === filter));
+                      if (!exists) return null;
+                      return (
+                        <button
+                          key={filter}
+                          type="button"
+                          role="tab"
+                          aria-selected={active}
+                          className={cn(
+                            "rounded-full px-3 py-1 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                            active
+                              ? "bg-primary text-primary-foreground"
+                              : "bg-muted text-muted-foreground hover:text-foreground",
+                          )}
+                          onClick={() => setGalleryFilter(filter)}
+                        >
+                          {filterLabel(filter)}
+                        </button>
+                      );
+                    },
+                  )}
+                </div>
+                {visibleGroups.map((group) => (
+                  <section key={group.category} className="space-y-2">
+                    {galleryFilter === "all" ? (
+                      <h3 className="text-xs font-semibold text-muted-foreground">
+                        {filterLabel(group.category)}
+                      </h3>
+                    ) : null}
+                    <div className="grid gap-2 sm:grid-cols-2">
+                      {group.templates.map((entry) => (
+                        <button
+                          key={entry.id}
+                          type="button"
+                          className={CARD_CLASS}
+                          onClick={() => pick(entry)}
+                        >
+                          <BotAvatar avatar={entry.avatar} size="md" still />
+                          <span className="min-w-0 flex-1">
+                            <span className="block text-sm font-medium">{entry.name}</span>
+                            <span className="line-clamp-2 block text-xs text-muted-foreground">
+                              {entry.summary}
+                            </span>
+                            <span className="mt-1 flex items-center gap-1 text-2xs text-muted-foreground">
+                              <CalendarClockIcon aria-hidden="true" className="size-3" />
+                              {entry.wakesOn}
+                            </span>
                           </span>
-                          <span className="mt-1 flex items-center gap-1 text-2xs text-muted-foreground">
-                            <CalendarClockIcon aria-hidden="true" className="size-3" />
-                            {entry.wakesOn}
-                          </span>
-                        </span>
-                      </button>
-                    ))}
-                  </div>
-                </section>
-              ))
+                        </button>
+                      ))}
+                    </div>
+                  </section>
+                ))}
+              </div>
             )}
           </DialogPanel>
         ) : step === "profile" ? (
@@ -318,7 +504,7 @@ export function NewBotDialog({
               <Input
                 id="new-bot-name"
                 value={name}
-                placeholder={gt("e.g. Deploy watcher")}
+                placeholder={gt("e.g. Morning recap")}
                 autoComplete="off"
                 autoFocus
                 onChange={(event) => setName(event.target.value)}
@@ -331,19 +517,91 @@ export function NewBotDialog({
                 rows={3}
                 value={purpose}
                 placeholder={gt(
-                  "e.g. Every morning, check last night's deploys and tell me if anything broke.",
+                  "e.g. Every weekday morning, summarize what happened yesterday and highlight anything I should follow up on.",
                 )}
                 onChange={(event) => setPurpose(event.target.value)}
               />
             </label>
+            {template === null ? (
+              <div className="grid gap-1.5">
+                <span className="text-sm font-medium">{gt("When should it check in?")}</span>
+                <div
+                  className="flex flex-wrap gap-1.5"
+                  role="radiogroup"
+                  aria-label={gt("Starting schedule")}
+                >
+                  {(
+                    [
+                      ...(draftedSchedule === null
+                        ? []
+                        : [{ value: "drafted" as const, label: draftedSchedule.label }]),
+                      { value: "none" as const, label: gt("Only when I ask") },
+                      {
+                        value: "weekday_morning" as const,
+                        label: gt("Weekday mornings (9:00 AM)"),
+                      },
+                      { value: "friday_afternoon" as const, label: gt("Fridays at 4:00 PM") },
+                    ] as const
+                  ).map((option) => {
+                    const active = quickSchedule === option.value;
+                    return (
+                      <button
+                        key={option.value}
+                        type="button"
+                        role="radio"
+                        aria-checked={active}
+                        disabled={saving}
+                        className={cn(
+                          "inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                          active
+                            ? "border-primary bg-primary/10 font-medium text-foreground"
+                            : "bg-card text-muted-foreground hover:border-foreground/20 hover:text-foreground",
+                        )}
+                        onClick={() => setQuickSchedule(option.value)}
+                      >
+                        <CalendarClockIcon aria-hidden="true" className="size-3" />
+                        {option.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            ) : (
+              <p className="flex items-center gap-1.5 rounded-xl bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
+                <CalendarClockIcon aria-hidden="true" className="size-3.5 shrink-0" />
+                {gt("Schedule included: {when}", { when: template.wakesOn })}
+              </p>
+            )}
+            {soul === null ? null : (
+              <details className="rounded-xl border border-border/70 bg-muted/20 px-3 py-2">
+                <summary className="cursor-pointer text-xs font-medium text-muted-foreground hover:text-foreground">
+                  {gt("Customize starting instructions (optional)")}
+                </summary>
+                <div className="mt-2.5 grid gap-1.5">
+                  <span className="text-xs text-muted-foreground">
+                    {gt(
+                      "Drafted automatically from your description. Your bot will also learn as you chat.",
+                    )}
+                  </span>
+                  <Textarea
+                    id="new-bot-soul"
+                    aria-label={gt("Starting instructions")}
+                    rows={6}
+                    className="text-xs"
+                    value={soul}
+                    onChange={(event) => setSoul(event.target.value)}
+                  />
+                </div>
+              </details>
+            )}
           </DialogPanel>
         ) : step === "model" ? (
           <DialogPanel className="space-y-5">
             <div className="grid gap-1.5">
-              <span className="text-sm font-medium">{gt("Model and reasoning")}</span>
+              <span className="text-sm font-medium">{gt("AI model")}</span>
               {shownModel === null ? (
                 <p className="text-xs text-muted-foreground">
-                  {gt("No model is ready yet. The bot uses your default agent.")}
+                  {gt("No model is ready yet. The bot uses your default assistant.")}
                 </p>
               ) : (
                 <BotModelPicker
@@ -356,7 +614,7 @@ export function NewBotDialog({
             <div className="grid gap-1.5">
               <span className="text-sm font-medium">{gt("Backup model")}</span>
               <p className="text-xs text-muted-foreground">
-                {gt("Used when the main model hits its usage limit, so the bot keeps working.")}
+                {gt("Optional — steps in automatically if your main model hits a usage limit.")}
               </p>
               {backup === null ? (
                 <Button
@@ -383,7 +641,7 @@ export function NewBotDialog({
               )}
             </div>
             <div className="grid gap-1.5">
-              <span className="text-sm font-medium">{gt("Permissions")}</span>
+              <span className="text-sm font-medium">{gt("Independence")}</span>
               <Select
                 value={runtimeMode}
                 onValueChange={(value) => {
@@ -426,7 +684,7 @@ export function NewBotDialog({
                 title={schedule.title}
                 when={
                   schedule.schedule.type === "webhook"
-                    ? gt("When its webhook is called")
+                    ? gt("When another app sends an update")
                     : scheduleDescription(
                         schedule.schedule.type === "fixed_time"
                           ? {
@@ -455,7 +713,7 @@ export function NewBotDialog({
               />
             ))}
             <p className="pt-1 text-xs text-muted-foreground">
-              {gt("You can change these any time in the bot's Setup.")}
+              {gt("You can change these any time in Setup.")}
             </p>
           </DialogPanel>
         )}
@@ -475,7 +733,17 @@ export function NewBotDialog({
               {gt("Back")}
             </Button>
           )}
-          {step === "pick" ? null : isLast ? (
+          {step === "profile" && !isLast ? (
+            <>
+              <Button variant="outline" disabled={saving} onClick={next}>
+                {gt("More options")}
+              </Button>
+              <Button disabled={saving} onClick={() => void create()}>
+                <CheckIcon className="size-3.5" />
+                {saving ? gt("Creating…") : gt("Create bot")}
+              </Button>
+            </>
+          ) : step === "pick" ? null : isLast ? (
             <Button disabled={saving} onClick={() => void create()}>
               <CheckIcon className="size-3.5" />
               {saving ? gt("Creating…") : gt("Create bot")}

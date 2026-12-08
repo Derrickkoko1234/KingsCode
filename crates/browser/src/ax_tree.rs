@@ -184,7 +184,10 @@ fn visit_node<'a>(
     {
         match val.as_str() {
             Some(s) if !s.is_empty() => {
-                obj.insert("value".to_string(), json!(truncate_chars(s, MAX_TEXT_CHARS)));
+                obj.insert(
+                    "value".to_string(),
+                    json!(truncate_chars(s, MAX_TEXT_CHARS)),
+                );
             }
             Some(_) => {}
             None => {
@@ -221,7 +224,10 @@ fn visit_node<'a>(
                     if let Some(url) = prop_val.as_str()
                         && !url.is_empty()
                     {
-                        obj.insert("url".to_string(), json!(truncate_chars(url, MAX_TEXT_CHARS)));
+                        obj.insert(
+                            "url".to_string(),
+                            json!(truncate_chars(url, MAX_TEXT_CHARS)),
+                        );
                     }
                 }
                 _ => {}

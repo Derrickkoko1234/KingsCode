@@ -47,6 +47,13 @@ import type {
   BotSchedulesListInput,
   BotSchedulesListResult,
   BotSetPausedInput,
+  BotSkill,
+  BotSkillDeleteInput,
+  BotSkillDeleteResult,
+  BotSkillWriteInput,
+  BotSkillWriteResult,
+  BotSkillsListInput,
+  BotSkillsListResult,
   BotTemplate,
   BotTemplatesResult,
   BotUpdateInput,
@@ -179,6 +186,26 @@ export function writeBotHome(
 ): Promise<BotWriteHomeResult> {
   const input: BotWriteHomeInput = { id, file, content };
   return request<BotWriteHomeResult>("bots.writeHome", input);
+}
+
+/** List every `.md` playbook in a bot's `skills/` folder. */
+export async function listBotSkills(id: string): Promise<ReadonlyArray<BotSkill>> {
+  const input: BotSkillsListInput = { id };
+  const result = await request<BotSkillsListResult>("bots.skills.list", input);
+  return result.skills;
+}
+
+/** Create or replace one `.md` playbook in a bot's `skills/` folder. */
+export async function writeBotSkill(id: string, name: string, content: string): Promise<BotSkill> {
+  const input: BotSkillWriteInput = { id, name, content };
+  const result = await request<BotSkillWriteResult>("bots.skills.write", input);
+  return result.skill;
+}
+
+/** Delete one `.md` playbook from a bot's `skills/` folder. */
+export function deleteBotSkill(id: string, name: string): Promise<BotSkillDeleteResult> {
+  const input: BotSkillDeleteInput = { id, name };
+  return request<BotSkillDeleteResult>("bots.skills.delete", input);
 }
 
 /** A bot's chats and its home chat, which may not exist yet. */

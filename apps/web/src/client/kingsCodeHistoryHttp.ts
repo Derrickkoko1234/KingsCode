@@ -45,6 +45,7 @@ export const layerKingsCodeHistoryHttpClient = Layer.effect(
           loadKingsCodeThreadHistoryPage({
             threadId: decodeURIComponent(encodedThreadId),
             cursor,
+            httpBaseUrl: url.origin,
             ...(throughEntryId === null ? {} : { throughEntryId }),
           }),
         catch: (cause) =>

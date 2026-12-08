@@ -203,20 +203,20 @@ function RootRouteBranch() {
         </>
       ) : null}
       {isElectron ? <RunningThreadKeepAlive /> : null}
-      <RelayClientInstallDialog />
-      <ConnectOnboardingDialog />
-      <SshPasswordPromptDialog />
+      {KINGSCODE_SUPPORTS.cloudRelay ? <RelayClientInstallDialog /> : null}
+      {KINGSCODE_SUPPORTS.cloudRelay ? <ConnectOnboardingDialog /> : null}
+      {KINGSCODE_SUPPORTS.sshEnvironments ? <SshPasswordPromptDialog /> : null}
       <SnapShotCoordinator />
       <ReopenClosedViewShortcut />
       <ConfirmDialogHost />
       <WorktreeLayoutApprovalDialogHost />
       <CustomSnoozeDialogHost />
-      <GuestShareDialogHost />
+      {KINGSCODE_SUPPORTS.guestLinks ? <GuestShareDialogHost /> : null}
       <ProjectCloneToastCoordinator />
-      <ConnectDeviceApprovalCoordinator />
+      {KINGSCODE_SUPPORTS.cloudRelay ? <ConnectDeviceApprovalCoordinator /> : null}
       {KINGSCODE_SUPPORTS.bots ? <NotificationNativeCoordinator /> : null}
       <AddProjectToMachineDialogHost />
-      <UseInAnotherAppDialogHost />
+      {KINGSCODE_SUPPORTS.cloudRelay ? <UseInAnotherAppDialogHost /> : null}
       <OnboardingModalHost />
       {import.meta.env.DEV && primaryEnvironmentAuthenticated ? <DevReplayHost /> : null}
     </>

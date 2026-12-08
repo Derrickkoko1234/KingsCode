@@ -106,7 +106,12 @@ impl CdpClient {
                         debug!("CDP socket closed by Chromium");
                         break;
                     }
-                    Ok(Message::Ping(_) | Message::Pong(_) | Message::Binary(_) | Message::Frame(_)) => {}
+                    Ok(
+                        Message::Ping(_)
+                        | Message::Pong(_)
+                        | Message::Binary(_)
+                        | Message::Frame(_),
+                    ) => {}
                     Err(err) => {
                         warn!(error = %err, "CDP reader error");
                         break;
@@ -240,11 +245,7 @@ fn fail_all_pending(pending: &PendingMap) {
     }
 }
 
-fn handle_incoming_json(
-    raw: &str,
-    pending: &PendingMap,
-    events_tx: &broadcast::Sender<CdpEvent>,
-) {
+fn handle_incoming_json(raw: &str, pending: &PendingMap, events_tx: &broadcast::Sender<CdpEvent>) {
     let parsed: Value = match serde_json::from_str(raw) {
         Ok(val) => val,
         Err(err) => {

@@ -14,9 +14,7 @@ use axum::extract::{Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use futures_util::{SinkExt, StreamExt};
-use kingscode_browser::{
-    BrowserTab, PreviewViewportSetting, TabControlOwner, TabStreamPacket,
-};
+use kingscode_browser::{BrowserTab, PreviewViewportSetting, TabControlOwner, TabStreamPacket};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
@@ -25,7 +23,8 @@ use tracing::debug;
 use uuid::Uuid;
 
 use crate::DaemonState;
-use crate::http::{now_epoch_ms, validate_media_ticket};
+use crate::auth_scope::AuthScope;
+use crate::http::now_epoch_ms;
 
 const CLOSE_CODE_UNAUTHORIZED: u16 = 4401;
 const CLOSE_CODE_GONE: u16 = 4404;
@@ -73,7 +72,7 @@ pub async fn ws_handler(
     ws: WebSocketUpgrade,
 ) -> Response {
     let authorized = match query.ws_ticket.as_deref() {
-        Some(ticket) => validate_media_ticket(&state, ticket, now_epoch_ms()),
+        Some(ticket) => media_ticket_allows_preview(&state, ticket),
         None => false,
     };
     if !authorized {
@@ -108,16 +107,10 @@ pub async fn ws_handler(
     };
     let interactive = query.interactive.as_deref() != Some("false");
 
-    ws.on_upgrade(move |socket| {
-        run_stream_session(tab, socket, max_width, max_height, interactive)
-    })
+    ws.on_upgrade(move |socket| run_stream_session(tab, socket, max_width, max_height, interactive))
 }
 
-fn control_payload(
-    tab: &BrowserTab,
-    viewer_id: &str,
-    can_operate: bool,
-) -> Value {
+fn control_payload(tab: &BrowserTab, viewer_id: &str, can_operate: bool) -> Value {
     let (owner, human_viewer_id, _, generation, dialog) = tab.control_state();
     let controller = match owner {
         TabControlOwner::Agent => "agent",
@@ -542,7 +535,7 @@ pub async fn upload_handler(
     body: Bytes,
 ) -> Response {
     let authorized = match query.ws_ticket.as_deref() {
-        Some(ticket) => validate_media_ticket(&state, ticket, now_epoch_ms()),
+        Some(ticket) => media_ticket_allows_preview(&state, ticket),
         None => false,
     };
     if !authorized {
@@ -612,7 +605,7 @@ pub async fn download_handler(
     Query(query): Query<DownloadQuery>,
 ) -> Response {
     let authorized = match query.ws_ticket.as_deref() {
-        Some(ticket) => validate_media_ticket(&state, ticket, now_epoch_ms()),
+        Some(ticket) => media_ticket_allows_preview(&state, ticket),
         None => false,
     };
     if !authorized {
@@ -772,4 +765,12 @@ fn sanitize_filename(raw: &str, idx: usize) -> String {
     } else {
         cleaned
     }
+}
+
+/// Accepts a live `media` ticket whose caller may operate previews.
+fn media_ticket_allows_preview(state: &DaemonState, ticket: &str) -> bool {
+    state
+        .auth
+        .peek_media_ticket(ticket, now_epoch_ms())
+        .is_some_and(|ctx| ctx.has(AuthScope::PreviewOperate))
 }

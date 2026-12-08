@@ -76,6 +76,7 @@ import {
   endpointShareHint,
 } from "./ConnectionsSettings.logic";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
+import { KINGSCODE_SUPPORTS } from "../../kingsCodeFeatures";
 
 function AccessScopeSummary({
   scopes,
@@ -170,7 +171,7 @@ const PairingLinkListRow = memo(function PairingLinkListRow({
 
   const currentOriginPairingUrl = credential ? resolveCurrentOriginPairingUrl(credential) : null;
   const hostedPairingUrl =
-    credential && endpointUrl != null && endpointUrl !== ""
+    KINGSCODE_SUPPORTS.cloudRelay && credential && endpointUrl != null && endpointUrl !== ""
       ? resolveHostedPairingUrl(endpointUrl, credential)
       : null;
   const endpointPairingUrl = (() => {
@@ -672,10 +673,12 @@ export const AuthorizedClientsHeaderAction = memo(function AuthorizedClientsHead
 
   return (
     <div className="flex flex-wrap items-center justify-end gap-2">
-      <Button size="xs" variant="outline" onClick={() => openUseInAnotherApp(environmentId)}>
-        <PlugIcon className="size-3" />
-        <T>Use in another app (MCP)</T>
-      </Button>
+      {KINGSCODE_SUPPORTS.cloudRelay ? (
+        <Button size="xs" variant="outline" onClick={() => openUseInAnotherApp(environmentId)}>
+          <PlugIcon className="size-3" />
+          <T>Use in another app (MCP)</T>
+        </Button>
+      ) : null}
       <Button
         size="xs"
         variant="destructive-outline"

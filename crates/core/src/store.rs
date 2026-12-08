@@ -18,18 +18,18 @@ use kingscode_protocol::{
     ThreadSearchMessagesResult, ThreadStatus, ThreadSubagentMeta, ThreadSubscribeResult,
     ThreadToolOutputResult, Turn, TurnStatus, UserInputAction, UserInputStatus, WorkspaceMode,
 };
-use sqlx::{Row, sqlite::SqliteRow};
+use sqlx::{Row, Sqlite, Transaction, sqlite::SqliteRow};
 use tokio::process::Command;
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
-use crate::CoreError;
 use crate::bus::{EventBus, GlobalBroadcastItem, ThreadBroadcastItem};
 use crate::db::CoreDb;
 use crate::rules::{
     ApprovalRule, PermissionSubject, RuleDecision, RuleSubject, RuleVerdict, evaluate_rules,
     validate_rule_pattern,
 };
+use crate::{CoreError, PeerThreadOrigin};
 
 /// Columns `row_to_project` reads, in `SELECT` order.
 const PROJECT_COLUMNS: &str = "id, name, root_path, default_branch, setup_script, \
@@ -240,7 +240,7 @@ fn workspace_mode_str(mode: WorkspaceMode) -> &'static str {
     }
 }
 
-fn parse_runtime_mode(raw: &str) -> Result<RuntimeMode, CoreError> {
+pub(crate) fn parse_runtime_mode(raw: &str) -> Result<RuntimeMode, CoreError> {
     match raw {
         "approval-required" => Ok(RuntimeMode::ApprovalRequired),
         "auto-accept-edits" => Ok(RuntimeMode::AutoAcceptEdits),
@@ -252,12 +252,21 @@ fn parse_runtime_mode(raw: &str) -> Result<RuntimeMode, CoreError> {
     }
 }
 
-fn runtime_mode_str(mode: RuntimeMode) -> &'static str {
+pub(crate) fn runtime_mode_str(mode: RuntimeMode) -> &'static str {
     match mode {
         RuntimeMode::ApprovalRequired => "approval-required",
         RuntimeMode::AutoAcceptEdits => "auto-accept-edits",
         RuntimeMode::Auto => "auto",
         RuntimeMode::FullAccess => "full-access",
+    }
+}
+
+fn runtime_mode_rank(mode: RuntimeMode) -> i64 {
+    match mode {
+        RuntimeMode::ApprovalRequired => 1,
+        RuntimeMode::AutoAcceptEdits => 2,
+        RuntimeMode::Auto => 3,
+        RuntimeMode::FullAccess => 4,
     }
 }
 
@@ -2014,6 +2023,28 @@ impl CoreStore {
         default_agent_id: &str,
         subagent: Option<ThreadSubagentMeta>,
     ) -> Result<Thread, CoreError> {
+        self.insert_thread(params, default_agent_id, subagent, None)
+            .await
+    }
+
+    /// Creates a peer-owned thread and persists its immutable approval ceiling in the same insert.
+    pub async fn create_peer_thread(
+        &self,
+        params: ThreadCreateParams,
+        default_agent_id: &str,
+        origin: PeerThreadOrigin,
+    ) -> Result<Thread, CoreError> {
+        self.insert_thread(params, default_agent_id, None, Some(origin))
+            .await
+    }
+
+    async fn insert_thread(
+        &self,
+        params: ThreadCreateParams,
+        default_agent_id: &str,
+        subagent: Option<ThreadSubagentMeta>,
+        origin: Option<PeerThreadOrigin>,
+    ) -> Result<Thread, CoreError> {
         let project = match self.get_project(&params.project_id).await {
             Ok(project) => project,
             Err(err) => return Err(err),
@@ -2047,6 +2078,13 @@ impl CoreStore {
             Some(mode) => mode,
             None => RuntimeMode::ApprovalRequired,
         };
+        if origin.as_ref().is_some_and(|origin| {
+            runtime_mode_rank(runtime_mode) > runtime_mode_rank(origin.runtime_ceiling)
+        }) {
+            return Err(CoreError::InvalidInput(
+                "runtime mode exceeds peer ceiling".to_string(),
+            ));
+        }
         let interaction_mode = match params.interaction_mode {
             Some(mode) => mode,
             None => InteractionMode::Default,
@@ -2055,6 +2093,14 @@ impl CoreStore {
             Some(path) if !path.trim().is_empty() => Some(path.trim().to_string()),
             _ => Some(project.root_path.clone()),
         };
+        if origin.as_ref().is_some_and(|origin| origin.worktree_only)
+            && (workspace_mode != WorkspaceMode::Worktree
+                || worktree_path.as_deref() == Some(project.root_path.as_str()))
+        {
+            return Err(CoreError::InvalidInput(
+                "peer thread requires a worktree".to_string(),
+            ));
+        }
         let branch = match params.branch {
             Some(b) if !b.trim().is_empty() => Some(b.trim().to_string()),
             _ => Some(project.default_branch.clone()),
@@ -2090,8 +2136,8 @@ impl CoreStore {
              workspace_mode, runtime_mode, interaction_mode, branch, base_ref, worktree_path, \
              parent_thread_id, relationship_to_parent, delegated_task_id, delegated_by_turn_id, \
              delegated_prompt, delegated_role, delegated_result_summary, \
-             status, archived, last_seq, created_at_ms, updated_at_ms) \
-             VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)",
+             status, archived, last_seq, created_at_ms, updated_at_ms, peer_client_id, peer_runtime_ceiling, peer_worktree_only) \
+             VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?)",
         )
         .bind(&id)
         .bind(&project.id)
@@ -2115,6 +2161,9 @@ impl CoreStore {
         .bind(thread_status_str(status))
         .bind(now_ms)
         .bind(now_ms)
+        .bind(origin.as_ref().map(|origin| origin.client_id.as_str()))
+        .bind(origin.as_ref().map(|origin| runtime_mode_str(origin.runtime_ceiling)))
+        .bind(origin.is_some_and(|origin| origin.worktree_only))
         .execute(self.db.writer())
         .await
         {
@@ -2494,18 +2543,30 @@ impl CoreStore {
             WorkspaceMode::Local
         };
         let now_ms = now_epoch_ms();
-        if let Err(err) = sqlx::query(
-            "UPDATE threads SET branch = ?, worktree_path = ?, workspace_mode = ?, updated_at_ms = ? WHERE id = ?",
+        let updated = match sqlx::query(
+            "UPDATE threads SET branch = ?, worktree_path = ?, workspace_mode = ?, updated_at_ms = ?
+             WHERE id = ? AND (peer_worktree_only = 0
+                OR ? <> (SELECT root_path FROM projects WHERE id = threads.project_id))",
         )
         .bind(&next_branch)
         .bind(&next_worktree)
         .bind(workspace_mode_str(next_mode))
         .bind(now_ms)
         .bind(thread_id)
+        .bind(&next_worktree)
         .execute(self.db.writer())
         .await
         {
-            return Err(db_err("update_thread_workspace", err));
+            Ok(updated) => updated,
+            Err(err) => return Err(db_err("update_thread_workspace", err)),
+        };
+        if updated.rows_affected() == 0 {
+            return match self.get_thread(thread_id).await {
+                Ok(_) => Err(CoreError::InvalidInput(
+                    "peer thread requires a worktree".to_string(),
+                )),
+                Err(err) => Err(err),
+            };
         }
         let thread = match self.get_thread(thread_id).await {
             Ok(t) => t,
@@ -2638,11 +2699,17 @@ impl CoreStore {
     ) -> Result<Thread, CoreError> {
         let now_ms = now_epoch_ms();
         let res = match sqlx::query(
-            "UPDATE threads SET runtime_mode = ?, updated_at_ms = ? WHERE id = ?",
+            // Guard the write itself so a queued peer turn can never run above its ceiling.
+            "UPDATE threads SET runtime_mode = ?, updated_at_ms = ? WHERE id = ?
+             AND ((peer_client_id IS NULL AND peer_runtime_ceiling IS NULL)
+               OR (peer_client_id IS NOT NULL AND ? <= CASE peer_runtime_ceiling
+                 WHEN 'approval-required' THEN 1 WHEN 'auto-accept-edits' THEN 2
+                 WHEN 'auto' THEN 3 WHEN 'full-access' THEN 4 ELSE 0 END))",
         )
         .bind(runtime_mode_str(runtime_mode))
         .bind(now_ms)
         .bind(thread_id)
+        .bind(runtime_mode_rank(runtime_mode))
         .execute(self.db.writer())
         .await
         {
@@ -2650,7 +2717,12 @@ impl CoreStore {
             Err(err) => return Err(db_err("set_thread_runtime_mode", err)),
         };
         if res.rows_affected() == 0 {
-            return Err(CoreError::NotFound(format!("thread '{thread_id}'")));
+            return match self.get_thread(thread_id).await {
+                Ok(_) => Err(CoreError::InvalidInput(
+                    "runtime mode exceeds peer ceiling".to_string(),
+                )),
+                Err(err) => Err(err),
+            };
         }
 
         let thread = match self.get_thread(thread_id).await {
@@ -3573,7 +3645,6 @@ impl CoreStore {
                 Ok(ev) => ev,
                 Err(err) => return Err(err),
             };
-            let kind = durable_event_kind(&event);
             let payload_json = match serde_json::to_string(&event) {
                 Ok(json) => json,
                 Err(err) => {
@@ -3582,7 +3653,7 @@ impl CoreStore {
                     )));
                 }
             };
-            prepared.push((turn_id, event, kind, payload_json));
+            prepared.push((turn_id, event, payload_json));
         }
 
         let batch_len = match i64::try_from(prepared.len()) {
@@ -3600,30 +3671,17 @@ impl CoreStore {
             Err(err) => return Err(db_err("begin append_durable_events tx", err)),
         };
 
-        let seq_row = match sqlx::query(
-            "UPDATE threads SET last_seq = last_seq + ?, updated_at_ms = ? WHERE id = ? RETURNING last_seq",
-        )
-        .bind(batch_len)
-        .bind(now_ms)
-        .bind(thread_id)
-        .fetch_optional(&mut *tx)
-        .await
-        {
-            Ok(Some(row)) => row,
-            Ok(None) => return Err(CoreError::NotFound(format!("thread '{thread_id}'"))),
-            Err(err) => return Err(db_err("increment thread last_seq", err)),
-        };
-
-        let end_seq = match row_i64(&seq_row, "last_seq") {
-            Ok(seq) => seq,
-            Err(err) => return Err(err),
-        };
+        let end_seq =
+            match Self::allocate_thread_sequences(&mut tx, thread_id, batch_len, now_ms).await {
+                Ok(seq) => seq,
+                Err(err) => return Err(err),
+            };
         let first_seq = end_seq - batch_len + 1;
 
         let mut records = Vec::with_capacity(prepared.len());
         let mut became_limited = false;
 
-        for (index, (turn_id, event, kind, payload_json)) in prepared.into_iter().enumerate() {
+        for (index, (turn_id, event, payload_json)) in prepared.into_iter().enumerate() {
             let offset = match i64::try_from(index) {
                 Ok(offset) => offset,
                 Err(_) => {
@@ -3634,20 +3692,15 @@ impl CoreStore {
             };
             let seq = first_seq + offset;
 
-            if let Err(err) = sqlx::query(
-                "INSERT INTO thread_events (thread_id, seq, turn_id, kind, payload_json, created_at_ms) \
-                 VALUES (?, ?, ?, ?, ?, ?)",
-            )
-            .bind(thread_id)
-            .bind(seq)
-            .bind(turn_id.as_deref())
-            .bind(kind)
-            .bind(&payload_json)
-            .bind(now_ms)
-            .execute(&mut *tx)
-            .await
-            {
-                return Err(db_err("insert thread_event", err));
+            let record = ThreadEventRecord {
+                thread_id: thread_id.to_string(),
+                seq,
+                turn_id,
+                event,
+                created_at_ms: now_ms,
+            };
+            if let Err(err) = Self::insert_thread_event(&mut tx, &record, &payload_json).await {
+                return Err(err);
             }
 
             if let DurableEvent::ContextUsage {
@@ -3656,7 +3709,7 @@ impl CoreStore {
                 size,
                 cost_usd,
                 ..
-            } = event
+            } = record.event
             {
                 let used_i64 = i64::try_from(used).ok();
                 let window_i64 = if size > 0 {
@@ -3682,7 +3735,7 @@ impl CoreStore {
                 }
             }
 
-            match crate::usage_limit::project_turn_end(&mut tx, thread_id, &event).await {
+            match crate::usage_limit::project_turn_end(&mut tx, thread_id, &record.event).await {
                 Ok(limited) => {
                     if limited {
                         became_limited = true;
@@ -3691,30 +3744,115 @@ impl CoreStore {
                 Err(err) => return Err(err),
             }
 
-            records.push(ThreadEventRecord {
-                thread_id: thread_id.to_string(),
-                seq,
-                turn_id,
-                event,
-                created_at_ms: now_ms,
-            });
+            records.push(record);
         }
 
-        if let Err(err) = tx.commit().await {
-            return Err(db_err("commit append_durable_events tx", err));
-        }
-
-        for record in &records {
-            self.bus.publish_committed_thread_event(record.clone());
-            if let DurableEvent::ThreadStatusChanged { .. } = record.event {
-                self.bus.publish_global(record.event.clone());
-            }
+        if let Err(err) = self.commit_thread_events(tx, &records).await {
+            return Err(err);
         }
         if became_limited {
             self.after_usage_limit_recorded(thread_id).await;
         }
 
         Ok(records)
+    }
+
+    async fn allocate_thread_sequences(
+        tx: &mut Transaction<'_, Sqlite>,
+        thread_id: &str,
+        batch_len: i64,
+        now_ms: i64,
+    ) -> Result<i64, CoreError> {
+        let seq_row = match sqlx::query(
+            "UPDATE threads SET last_seq = last_seq + ?, updated_at_ms = ? WHERE id = ? RETURNING last_seq",
+        )
+        .bind(batch_len)
+        .bind(now_ms)
+        .bind(thread_id)
+        .fetch_optional(&mut **tx)
+        .await
+        {
+            Ok(Some(row)) => row,
+            Ok(None) => return Err(CoreError::NotFound(format!("thread '{thread_id}'"))),
+            Err(err) => return Err(db_err("increment thread last_seq", err)),
+        };
+
+        row_i64(&seq_row, "last_seq")
+    }
+
+    async fn insert_thread_event(
+        tx: &mut Transaction<'_, Sqlite>,
+        record: &ThreadEventRecord,
+        payload_json: &str,
+    ) -> Result<(), CoreError> {
+        if let Err(err) = sqlx::query(
+                "INSERT INTO thread_events (thread_id, seq, turn_id, kind, payload_json, created_at_ms) \
+                 VALUES (?, ?, ?, ?, ?, ?)",
+            )
+            .bind(&record.thread_id)
+            .bind(record.seq)
+            .bind(record.turn_id.as_deref())
+            .bind(durable_event_kind(&record.event))
+            .bind(payload_json)
+            .bind(record.created_at_ms)
+            .execute(&mut **tx)
+            .await
+            {
+                return Err(db_err("insert thread_event", err));
+            }
+
+        Ok(())
+    }
+
+    pub(crate) async fn append_peer_request_event(
+        &self,
+        mut tx: Transaction<'_, Sqlite>,
+        thread_id: String,
+        turn_id: Option<String>,
+        event: DurableEvent,
+    ) -> Result<(), CoreError> {
+        let payload_json = match serde_json::to_string(&event) {
+            Ok(json) => json,
+            Err(err) => {
+                return Err(CoreError::Serialization(format!(
+                    "serialize peer request: {err}"
+                )));
+            }
+        };
+        let now_ms = now_epoch_ms();
+        let seq = match Self::allocate_thread_sequences(&mut tx, &thread_id, 1, now_ms).await {
+            Ok(seq) => seq,
+            Err(err) => return Err(err),
+        };
+        let record = ThreadEventRecord {
+            thread_id,
+            turn_id,
+            seq,
+            event,
+            created_at_ms: now_ms,
+        };
+        if let Err(err) = Self::insert_thread_event(&mut tx, &record, &payload_json).await {
+            return Err(err);
+        }
+        self.commit_thread_events(tx, &[record]).await
+    }
+
+    async fn commit_thread_events(
+        &self,
+        tx: Transaction<'_, Sqlite>,
+        records: &[ThreadEventRecord],
+    ) -> Result<(), CoreError> {
+        if let Err(err) = tx.commit().await {
+            return Err(db_err("commit append_durable_events tx", err));
+        }
+
+        for record in records {
+            self.bus.publish_committed_thread_event(record.clone());
+            if let DurableEvent::ThreadStatusChanged { .. } = record.event {
+                self.bus.publish_global(record.event.clone());
+            }
+        }
+        Ok(())
     }
 
     /// Publishes an unsequenced ephemeral streaming delta to live subscribers.
@@ -5275,6 +5413,160 @@ impl CoreStore {
         };
 
         Ok(r1 + r2)
+    }
+
+    /// Appends a durable `ToolCallFinished` event with `status` for every tool call on
+    /// `thread_id` whose latest lifecycle event is still open (skipping superseded turns).
+    ///
+    /// Called when the agent session that started those calls ends (switch, eviction, exit,
+    /// or replacement) and can never report them finished. Preserves any output or images
+    /// already recorded on earlier `ToolCallUpdated` events.
+    pub async fn close_open_tool_calls(
+        &self,
+        thread_id: &str,
+        status: &str,
+    ) -> Result<u64, CoreError> {
+        self.close_open_tool_calls_inner(Some(thread_id), status)
+            .await
+    }
+
+    /// Appends a durable `ToolCallFinished` event with `status` for every still-open tool
+    /// call across all threads (skipping superseded turns). Used during startup crash
+    /// reconciliation before any agent sessions exist.
+    pub(crate) async fn close_all_open_tool_calls(&self, status: &str) -> Result<u64, CoreError> {
+        self.close_open_tool_calls_inner(None, status).await
+    }
+
+    async fn close_open_tool_calls_inner(
+        &self,
+        thread_id: Option<&str>,
+        status: &str,
+    ) -> Result<u64, CoreError> {
+        let rows = match thread_id {
+            Some(tid) => {
+                sqlx::query(
+                    "SELECT
+                         te.thread_id,
+                         te.call_id,
+                         COALESCE(te.turn_id, json_extract(te.payload_json, '$.turn_id')) AS turn_id
+                     FROM thread_events te
+                     JOIN (
+                         SELECT thread_id, call_id, MAX(seq) AS max_seq
+                         FROM thread_events
+                         WHERE thread_id = ?1 AND call_id IS NOT NULL
+                         GROUP BY thread_id, call_id
+                     ) latest
+                       ON te.thread_id = latest.thread_id AND te.seq = latest.max_seq
+                     WHERE (
+                         te.kind = 'tool_call_started'
+                         OR (
+                             te.kind = 'tool_call_updated'
+                             AND lower(COALESCE(json_extract(te.payload_json, '$.status'), ''))
+                                 NOT IN ('completed', 'done', 'success', 'failed', 'error', 'cancelled', 'canceled', 'interrupted')
+                         )
+                     )
+                       AND NOT EXISTS (
+                           SELECT 1 FROM turns t
+                           WHERE t.id = COALESCE(te.turn_id, json_extract(te.payload_json, '$.turn_id'))
+                             AND t.status = 'superseded'
+                       )
+                     ORDER BY te.thread_id ASC, te.seq ASC",
+                )
+                .bind(tid)
+                .fetch_all(self.db.reader())
+                .await
+            }
+            None => {
+                sqlx::query(
+                    "SELECT
+                         te.thread_id,
+                         te.call_id,
+                         COALESCE(te.turn_id, json_extract(te.payload_json, '$.turn_id')) AS turn_id
+                     FROM thread_events te
+                     JOIN (
+                         SELECT thread_id, call_id, MAX(seq) AS max_seq
+                         FROM thread_events
+                         WHERE call_id IS NOT NULL
+                         GROUP BY thread_id, call_id
+                     ) latest
+                       ON te.thread_id = latest.thread_id AND te.seq = latest.max_seq
+                     WHERE (
+                         te.kind = 'tool_call_started'
+                         OR (
+                             te.kind = 'tool_call_updated'
+                             AND lower(COALESCE(json_extract(te.payload_json, '$.status'), ''))
+                                 NOT IN ('completed', 'done', 'success', 'failed', 'error', 'cancelled', 'canceled', 'interrupted')
+                         )
+                     )
+                       AND NOT EXISTS (
+                           SELECT 1 FROM turns t
+                           WHERE t.id = COALESCE(te.turn_id, json_extract(te.payload_json, '$.turn_id'))
+                             AND t.status = 'superseded'
+                       )
+                     ORDER BY te.thread_id ASC, te.seq ASC",
+                )
+                .fetch_all(self.db.reader())
+                .await
+            }
+        };
+        let rows = match rows {
+            Ok(rows) => rows,
+            Err(err) => return Err(db_err("list open tool calls", err)),
+        };
+        if rows.is_empty() {
+            return Ok(0);
+        }
+
+        type PendingDurableEventBatch = Vec<(Option<String>, DurableEvent)>;
+        let mut events_by_thread: Vec<(String, PendingDurableEventBatch)> = Vec::new();
+        let mut thread_index_by_id: HashMap<String, usize> = HashMap::new();
+        let mut closed_count: u64 = 0;
+
+        for row in &rows {
+            let row_thread_id = match row_str(row, "thread_id") {
+                Ok(v) => v,
+                Err(err) => return Err(err),
+            };
+            let call_id = match row_str(row, "call_id") {
+                Ok(v) => v,
+                Err(err) => return Err(err),
+            };
+            let turn_id_opt = match row_opt_str(row, "turn_id") {
+                Ok(v) => v,
+                Err(err) => return Err(err),
+            };
+            let turn_id = match &turn_id_opt {
+                Some(v) => v.clone(),
+                None => String::new(),
+            };
+            let event = DurableEvent::ToolCallFinished {
+                thread_id: row_thread_id.clone(),
+                turn_id,
+                call_id,
+                status: status.to_string(),
+                output: None,
+                raw_output: None,
+                images: Vec::new(),
+            };
+            closed_count += 1;
+            if let Some(&idx) = thread_index_by_id.get(&row_thread_id) {
+                if let Some((_, list)) = events_by_thread.get_mut(idx) {
+                    list.push((turn_id_opt, event));
+                }
+            } else {
+                let idx = events_by_thread.len();
+                thread_index_by_id.insert(row_thread_id.clone(), idx);
+                events_by_thread.push((row_thread_id, vec![(turn_id_opt, event)]));
+            }
+        }
+
+        for (tid, batch) in events_by_thread {
+            if let Err(err) = self.append_durable_events(&tid, batch).await {
+                return Err(err);
+            }
+        }
+
+        Ok(closed_count)
     }
 }
 

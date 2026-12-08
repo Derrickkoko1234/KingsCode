@@ -211,7 +211,9 @@ pub fn normalize_environment_port_url(
             let trimmed = raw.trim();
             if trimmed.is_empty() {
                 String::new()
-            } else if trimmed.starts_with('/') || trimmed.starts_with('?') || trimmed.starts_with('#')
+            } else if trimmed.starts_with('/')
+                || trimmed.starts_with('?')
+                || trimmed.starts_with('#')
             {
                 trimmed.to_string()
             } else {

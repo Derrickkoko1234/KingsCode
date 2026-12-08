@@ -68,6 +68,7 @@ import {
   formatDesktopSshConnectionError,
 } from "./ConnectionsSettings.logic";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
+import { KINGSCODE_SUPPORTS } from "../../kingsCodeFeatures";
 
 const SSH_PROTOCOL_NAME = "SSH";
 const EMPTY_DISCOVERED_SSH_HOSTS: ReadonlyArray<DesktopDiscoveredSshHost> = [];
@@ -135,7 +136,8 @@ export function AddEnvironmentDialog({
   const highlightedSshHostRef = useRef<DesktopDiscoveredSshHost | undefined>(undefined);
   const [isAddingSavedBackend, setIsAddingSavedBackend] = useState(false);
   const savedBackendSessionRef = useRef(0);
-  const isSshDiscoveryActive = desktopBridge !== undefined && open && savedBackendMode === "ssh";
+  const supportsSsh = KINGSCODE_SUPPORTS.sshEnvironments && desktopBridge !== undefined;
+  const isSshDiscoveryActive = supportsSsh && open && savedBackendMode === "ssh";
   const desktopSshHosts = useEnvironmentQuery(
     isSshDiscoveryActive ? desktopSshHostsStateAtom : null,
     useMessages(),
@@ -456,6 +458,7 @@ export function AddEnvironmentDialog({
     </div>
   );
   const relayRouteOffer =
+    KINGSCODE_SUPPORTS.cloudRelay &&
     routeTarget !== null &&
     !routeTarget.relayManaged &&
     relayDiscoveryState.environments.has(routeTarget.environmentId)
@@ -710,24 +713,26 @@ export function AddEnvironmentDialog({
         </DialogHeader>
         <DialogPanel>
           <div className="space-y-4">
-            <div className="grid gap-3 sm:grid-cols-2">
-              {renderConnectionModeCard({
-                mode: "remote",
-                title: gt("Remote link"),
-                description: gt("Enter a backend host and pairing code."),
-                icon: <ChevronsLeftRightEllipsisIcon aria-hidden className="size-4" />,
-              })}
-              {desktopBridge
-                ? renderConnectionModeCard({
-                    mode: "ssh",
-                    title: SSH_PROTOCOL_NAME,
-                    description: gt("Use local SSH config, agent, and tunnels for the backend."),
-                    icon: <TerminalIcon aria-hidden className="size-4" />,
-                  })
-                : null}
-            </div>
+            {supportsSsh ? (
+              <div className="grid gap-3 sm:grid-cols-2">
+                {renderConnectionModeCard({
+                  mode: "remote",
+                  title: gt("Remote link"),
+                  description: gt("Enter a backend host and pairing code."),
+                  icon: <ChevronsLeftRightEllipsisIcon aria-hidden className="size-4" />,
+                })}
+                {renderConnectionModeCard({
+                  mode: "ssh",
+                  title: SSH_PROTOCOL_NAME,
+                  description: gt("Use local SSH config, agent, and tunnels for the backend."),
+                  icon: <TerminalIcon aria-hidden className="size-4" />,
+                })}
+              </div>
+            ) : null}
             <AnimatedHeight>
-              {savedBackendMode === "ssh" ? renderSshFields() : renderRemoteModeBody()}
+              {supportsSsh && savedBackendMode === "ssh"
+                ? renderSshFields()
+                : renderRemoteModeBody()}
             </AnimatedHeight>
           </div>
         </DialogPanel>

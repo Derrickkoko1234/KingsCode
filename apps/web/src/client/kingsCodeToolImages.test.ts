@@ -31,11 +31,7 @@ import type {
 } from "@kingscode/protocol";
 
 import type { KingsCodeDaemonClient } from "./daemonClient";
-import {
-  buildThreadProjection,
-  createKingsCodeRpcSessionLayer,
-  KINGSCODE_ENVIRONMENT_ID,
-} from "./kingsCodeAdapter";
+import { buildThreadProjection, createKingsCodeRpcSessionLayer } from "./kingsCodeAdapter";
 import {
   replaceToolOutputText,
   resolveToolOutputImage,
@@ -401,15 +397,17 @@ describe("tool output image helpers", () => {
   });
 });
 
+const TEST_ENVIRONMENT_ID = EnvironmentId.make("11111111-1111-4111-8111-111111111111");
+
 function preparedConnection(): PreparedConnection {
   return {
-    environmentId: EnvironmentId.make(KINGSCODE_ENVIRONMENT_ID),
+    environmentId: TEST_ENVIRONMENT_ID,
     label: "KingsCode Local",
     httpBaseUrl: "http://127.0.0.1:43123",
     socketUrl: "ws://127.0.0.1:43123/ws",
     httpAuthorization: null,
     target: PrimaryConnectionTarget.make({
-      environmentId: EnvironmentId.make(KINGSCODE_ENVIRONMENT_ID),
+      environmentId: TEST_ENVIRONMENT_ID,
       label: "KingsCode Local",
       httpBaseUrl: "http://127.0.0.1:43123",
       wsBaseUrl: "ws://127.0.0.1:43123/ws",
@@ -431,7 +429,7 @@ function tool(name: string, found = true) {
 
 function mockDaemon(rpcCalls: Array<{ method: string; params: unknown }>) {
   const systemInfo: SystemInfo = {
-    environmentId: "kingscode-local",
+    environmentId: TEST_ENVIRONMENT_ID,
     appName: "KingsCode",
     version: "0.1.0",
     os: "macos",

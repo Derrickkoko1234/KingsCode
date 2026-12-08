@@ -560,9 +560,7 @@ impl BrowserManager {
         {
             return Err(err);
         }
-        if hard_reload
-            && let Err(err) = tab.reload(true).await
-        {
+        if hard_reload && let Err(err) = tab.reload(true).await {
             return Err(err);
         }
         Ok(tab.snapshot())
@@ -729,9 +727,7 @@ async fn spawn_chromium(
     Ok((child, ws_url))
 }
 
-async fn read_devtools_ws_url(
-    stderr: tokio::process::ChildStderr,
-) -> Result<String, BrowserError> {
+async fn read_devtools_ws_url(stderr: tokio::process::ChildStderr) -> Result<String, BrowserError> {
     let mut reader = BufReader::new(stderr).lines();
     let deadline = tokio::time::Instant::now() + CHROMIUM_STARTUP_TIMEOUT;
     let mut recent_lines = Vec::new();

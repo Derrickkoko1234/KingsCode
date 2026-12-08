@@ -32,6 +32,12 @@ pub enum BotAvatarStyle {
     Face,
     /// A small cluster of dots that pulse in turn.
     Dots,
+    /// A retro CRT screen with expressive terminal glyphs.
+    Terminal,
+    /// A sweeping radar sentinel with sonar blips.
+    Radar,
+    /// A rotating geometric prism crystal.
+    Prism,
 }
 
 /// A bot's avatar: a drawn style, its main color, and a seed that varies the details. Avatars
@@ -335,6 +341,10 @@ pub struct BotCreateInput {
     #[serde(default)]
     #[ts(optional)]
     pub purpose: Option<String>,
+    /// Optional initial SOUL.md content; when set, overrides the default seed.
+    #[serde(default)]
+    #[ts(optional)]
+    pub soul: Option<String>,
     #[serde(default)]
     #[ts(optional)]
     pub avatar: Option<BotAvatar>,
@@ -462,6 +472,61 @@ pub struct BotWriteHomeInput {
 #[ts(export)]
 pub struct BotWriteHomeResult {
     pub file: BotHomeFile,
+}
+
+/// One markdown playbook in a bot's `skills/` folder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BotSkill {
+    /// Safe file name ending in `.md`, e.g. `pr-review-checklist.md`.
+    pub name: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BotSkillsListInput {
+    pub id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BotSkillsListResult {
+    pub skills: Vec<BotSkill>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BotSkillWriteInput {
+    pub id: String,
+    pub name: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BotSkillWriteResult {
+    pub skill: BotSkill,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BotSkillDeleteInput {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BotSkillDeleteResult {
+    pub name: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

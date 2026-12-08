@@ -4,6 +4,8 @@
 pub mod agent_sessions;
 pub mod app_icon;
 pub mod auth;
+pub mod auth_http;
+pub mod auth_scope;
 pub mod automation_engine;
 pub mod automation_events;
 pub mod automation_hub;
@@ -15,6 +17,8 @@ pub mod bot_rpc;
 mod bot_runner;
 mod bot_templates;
 pub mod diagnostics;
+pub mod exposure;
+pub mod filesystem_rpc;
 pub mod git_rpc;
 pub mod host_resources;
 pub mod http;
@@ -25,7 +29,12 @@ pub mod mcp;
 pub mod middleware;
 pub mod native_child_work;
 pub mod notifications;
+mod peer_access;
+mod peer_identity;
+mod peer_links;
+mod peer_thread_http;
 pub mod pr_rpc;
+mod preview;
 pub mod preview_rpc;
 pub mod preview_stream;
 pub mod project_folders;
@@ -37,12 +46,14 @@ pub mod subagent_completion;
 pub mod telemetry;
 pub mod turn_wait;
 pub mod usage_limit_resume;
+pub mod web_ui;
 pub mod webhooks;
 pub mod workflows;
 pub mod ws;
 
 /// The stdio front for the MCP server, run by the app binary for ACP agents without HTTP MCP.
 pub use kingscode_agents::mcp_stdio_bridge;
+pub use kingscode_core::MachineKind;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -52,7 +63,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
 use axum::middleware as axum_middleware;
-use axum::routing::{get, post};
+use axum::routing::{any, get, post};
 use kingscode_agents::{
     AgentManager, CheckpointFuture, PostCheckpointOutcome, PreCheckpointOutcome, TurnCheckpointHook,
 };
@@ -75,7 +86,7 @@ use tracing::{info, warn};
 
 use crate::auth::LaunchToken;
 use crate::lock::DaemonLock;
-use crate::middleware::{bearer_auth_guard, default_allowed_origins, host_and_origin_guard};
+use crate::middleware::{default_allowed_origins, host_and_origin_guard};
 
 /// Errors produced by daemon startup, locking, or runtime operations.
 #[derive(Debug, Error)]
@@ -101,6 +112,19 @@ pub struct DaemonConfig {
     /// How ACP agents without HTTP MCP start the MCP stdio bridge. `None` leaves those agents
     /// without KingsCode's tools.
     pub mcp_stdio_bridge: Option<mcp_stdio_bridge::StdioBridgeCommand>,
+    /// Machine classification persisted on first boot (`"desktop"` or `"server"`).
+    pub machine_kind: MachineKind,
+    /// Optional default display label used only when creating `environment_meta` on first boot.
+    pub label: Option<String>,
+    /// Public reverse-proxy hostnames allowed in `remote-reachable` mode (e.g. CLI `--public-host`).
+    pub public_hosts: Vec<String>,
+    /// Exposure mode to apply and persist instead of restoring the saved mode at startup.
+    pub exposure_override: Option<exposure::ExposureMode>,
+    /// LAN port to bind and persist when applying a LAN exposure override.
+    pub lan_port_override: Option<u16>,
+    /// Built web UI (`apps/web/dist`) served by the daemon itself. `None` keeps the daemon
+    /// API-only, which is what the desktop app uses because Tauri serves its own UI.
+    pub web_dir: Option<PathBuf>,
 }
 
 impl DaemonConfig {
@@ -112,6 +136,12 @@ impl DaemonConfig {
             ws_auth_timeout_ms: 5_000,
             active_turns_hook: None,
             mcp_stdio_bridge: None,
+            machine_kind: MachineKind::Desktop,
+            label: None,
+            public_hosts: Vec::new(),
+            exposure_override: None,
+            lan_port_override: None,
+            web_dir: None,
         }
     }
 }
@@ -119,11 +149,19 @@ impl DaemonConfig {
 /// Shared runtime state held by the daemon and Tauri IPC handlers.
 pub struct DaemonState {
     pub port: u16,
+    pub listen_addr: std::net::SocketAddr,
     pub expected_host: String,
     pub allowed_origins: HashSet<String>,
     pub token: LaunchToken,
+    pub auth: auth::AuthRuntime,
+    pub exposure: exposure::ExposureState,
     pub data_dir: PathBuf,
     pub app_version: String,
+    /// Built web UI served by the daemon; mirrors `DaemonConfig::web_dir`.
+    pub web_dir: Option<PathBuf>,
+    pub environment_id: String,
+    pub environment_label: String,
+    pub machine_kind: String,
     pub ws_auth_timeout_ms: u64,
     pub store: CoreStore,
     pub env_resolver: Arc<EnvResolver>,
@@ -140,7 +178,6 @@ pub struct DaemonState {
     pub usage: UsageService,
     pub upload_tokens: Mutex<HashMap<String, http::PendingUploadToken>>,
     pub asset_tokens: Mutex<HashMap<String, http::AssetAccessToken>>,
-    pub media_tickets: Mutex<HashMap<String, http::MediaTicket>>,
     /// Daemon-hosted headless Chromium server browser shared across agents and UI viewers.
     pub browser: Arc<BrowserManager>,
     pub shutting_down: AtomicBool,
@@ -150,6 +187,9 @@ pub struct DaemonState {
     pub background: background::BackgroundState,
     /// KingsCode's own MCP server: per-session tokens and open secret requests.
     pub mcp: mcp::McpHub,
+    /// Identity-checked peer transport and local credential-generation coordination.
+    pub(crate) peer_links: peer_links::PeerLinks,
+    pub(crate) peer_identity: peer_identity::PeerIdentity,
     /// On-demand poller for local dev servers attributed to threads.
     pub local_servers: Arc<local_servers::LocalServerMonitor>,
     /// Anonymous opt-in telemetry service (strictly off until opted in).
@@ -195,17 +235,26 @@ impl DaemonState {
 }
 
 impl DaemonState {
+    /// Supplies a discovery snapshot for integration tests. No daemon route exposes this.
+    #[doc(hidden)]
+    pub fn set_preview_servers_for_tests(
+        &self,
+        servers: Vec<kingscode_protocol::DiscoveredLocalServerInfo>,
+    ) {
+        self.auth.previews.set_discovered_for_tests(servers);
+    }
+
     pub fn bootstrap(&self) -> DaemonBootstrap {
         DaemonBootstrap {
-            ws_url: format!("ws://127.0.0.1:{}/ws", self.port),
-            http_url: format!("http://127.0.0.1:{}", self.port),
+            ws_url: format!("ws://{}/ws", self.listen_addr),
+            http_url: format!("http://{}", self.listen_addr),
             token: self.token.as_str().to_string(),
         }
     }
 
     pub fn system_info(&self) -> SystemInfo {
         SystemInfo {
-            environment_id: "kingscode-local".to_string(),
+            environment_id: self.environment_id.clone(),
             app_name: "KingsCode".to_string(),
             version: self.app_version.clone(),
             os: std::env::consts::OS.to_string(),
@@ -223,48 +272,125 @@ pub(crate) fn new_projects_root() -> std::path::PathBuf {
     kingscode_git::workspace_fs::expand_tilde("~/KingsCode Projects")
 }
 
-/// Builds the full Axum router with Host/Origin/Bearer security middleware.
+/// Builds the full Axum router with Host/Origin/auth/scope security middleware.
 pub fn build_router(state: Arc<DaemonState>) -> Router {
-    let api_router = Router::new()
+    let api_read_router = Router::new()
         .route("/health", get(http::health_handler))
         .route("/system/info", get(http::system_info_handler))
         .route("/system/env-health", get(http::env_health_handler))
         .route("/blobs/{blob_id}", get(http::blob_get_handler))
-        .route(
-            "/attachments",
-            post(http::attachments_upload_bearer_handler)
-                .layer(DefaultBodyLimit::max(http::MAX_FILE_ATTACHMENT_BYTES)),
-        )
-        .route("/auth/websocket-ticket", post(http::websocket_ticket_handler))
-        .route(
-            "/auth/websocket-ticket/{use}",
-            post(http::websocket_ticket_handler),
-        )
         .route_layer(axum_middleware::from_fn_with_state(
-            Arc::clone(&state),
-            bearer_auth_guard,
+            auth_scope::AuthScope::OrchestrationRead,
+            auth::require_scope_middleware,
         ));
 
-    let root_bearer_router = Router::new()
-        .route("/blobs/{blob_id}", get(http::blob_get_handler))
+    let api_operate_router = Router::new()
         .route(
             "/attachments",
             post(http::attachments_upload_bearer_handler)
                 .layer(DefaultBodyLimit::max(http::MAX_FILE_ATTACHMENT_BYTES)),
         )
-        .route("/auth/websocket-ticket", post(http::websocket_ticket_handler))
+        .route_layer(axum_middleware::from_fn_with_state(
+            auth_scope::AuthScope::OrchestrationOperate,
+            auth::require_scope_middleware,
+        ));
+
+    let api_access_read_router = Router::new()
+        .route("/auth/clients", get(auth_http::list_clients_handler))
         .route(
-            "/auth/websocket-ticket/{use}",
-            post(http::websocket_ticket_handler),
+            "/exposure/endpoints",
+            get(auth_http::exposure_endpoints_handler),
         )
         .route_layer(axum_middleware::from_fn_with_state(
-            Arc::clone(&state),
-            bearer_auth_guard,
+            auth_scope::AuthScope::AccessRead,
+            auth::require_scope_middleware,
         ));
+
+    let api_access_write_router = Router::new()
+        .route(
+            "/auth/pairing-token",
+            post(auth_http::create_pairing_token_handler),
+        )
+        .route(
+            "/auth/pairing-links/revoke",
+            post(auth_http::revoke_pairing_link_handler),
+        )
+        .route(
+            "/auth/clients/revoke",
+            post(auth_http::revoke_client_handler),
+        )
+        .route(
+            "/auth/clients/revoke-others",
+            post(auth_http::revoke_other_clients_handler),
+        )
+        .route_layer(axum_middleware::from_fn_with_state(
+            auth_scope::AuthScope::AccessWrite,
+            auth::require_scope_middleware,
+        ));
+
+    let api_authed_router = Router::new()
+        .route(
+            "/auth/websocket-ticket",
+            post(auth_http::websocket_ticket_handler),
+        )
+        .route(
+            "/auth/websocket-ticket/{use}",
+            post(auth_http::websocket_ticket_for_use_handler),
+        )
+        .merge(api_read_router)
+        .merge(api_operate_router)
+        .merge(api_access_read_router)
+        .merge(api_access_write_router)
+        .route_layer(axum_middleware::from_fn_with_state(
+            Arc::clone(&state),
+            auth::require_auth,
+        ));
+
+    let api_public_auth_router = Router::new()
+        .route("/auth/session", get(auth_http::session_handler))
+        .route(
+            "/auth/browser-session",
+            post(auth_http::browser_session_handler),
+        )
+        .route("/auth/logout", post(auth_http::logout_handler));
+
+    let api_router = api_public_auth_router.merge(api_authed_router);
+
+    let root_read_router = Router::new()
+        .route("/blobs/{blob_id}", get(http::blob_get_handler))
+        .route_layer(axum_middleware::from_fn_with_state(
+            auth_scope::AuthScope::OrchestrationRead,
+            auth::require_scope_middleware,
+        ));
+
+    let root_operate_router = Router::new()
+        .route(
+            "/attachments",
+            post(http::attachments_upload_bearer_handler)
+                .layer(DefaultBodyLimit::max(http::MAX_FILE_ATTACHMENT_BYTES)),
+        )
+        .route_layer(axum_middleware::from_fn_with_state(
+            auth_scope::AuthScope::OrchestrationOperate,
+            auth::require_scope_middleware,
+        ));
+
+    let root_bearer_router = root_read_router.merge(root_operate_router).route_layer(
+        axum_middleware::from_fn_with_state(Arc::clone(&state), auth::require_auth),
+    );
 
     #[allow(unused_mut)]
     let mut app = Router::new()
         .route("/ws", get(ws::ws_upgrade_handler))
+        .route(
+            "/api/preview-tunnel/{token}",
+            get(preview::tunnel_handler).layer(axum_middleware::from_fn_with_state(
+                Arc::clone(&state),
+                auth::require_auth,
+            )),
+        )
+        .route(preview::PROXY_ROOT_PATTERN, any(preview::proxy_handler))
+        .route(preview::PROXY_PATH_PATTERN, any(preview::proxy_handler))
+        .route("/oauth/token", post(auth_http::oauth_token_handler))
         .route(
             "/.well-known/t3/environment",
             get(http::environment_descriptor_handler),
@@ -289,6 +415,13 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
             get(preview_stream::download_handler),
         )
         .route("/mcp", mcp::route())
+        .route("/api/links/thread/stream", get(peer_thread_http::stream))
+        .route("/api/links/thread/history", get(peer_thread_http::history))
+        .route("/api/links/thread/item", get(peer_thread_http::item))
+        .route(
+            "/api/peer-link/client-pairing",
+            post(peer_thread_http::client_pairing),
+        )
         // Webhook callers are scripts and services, not the app: the URL token authenticates.
         .route(
             "/hooks/scheduled-tasks/{token}",
@@ -301,6 +434,19 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
     #[cfg(feature = "test-bootstrap")]
     {
         app = app.route("/__test_bootstrap", get(http::test_bootstrap_handler));
+    }
+
+    // Serve the built web UI from the daemon itself when configured. Without `index.html` there
+    // is nothing to fall back to, so stay API-only rather than 500 on every unknown path.
+    if let Some(web_dir) = state.web_dir.clone() {
+        if web_ui::has_index_html(&web_dir) {
+            app = app.fallback_service(web_ui::service(web_dir));
+        } else {
+            warn!(
+                dir = %web_dir.display(),
+                "web UI directory has no index.html; serving the API only"
+            );
+        }
     }
 
     app.layer(axum_middleware::from_fn_with_state(
@@ -346,10 +492,40 @@ impl DaemonHandle {
         };
 
         let store = CoreStore::new(db);
+        let default_label = match config
+            .label
+            .as_deref()
+            .map(str::trim)
+            .filter(|label| !label.is_empty())
+        {
+            Some(label) => label.to_string(),
+            None => default_environment_label(),
+        };
+        let env_meta = match store
+            .load_or_create_environment_meta(&default_label, config.machine_kind)
+            .await
+        {
+            Ok(meta) => meta,
+            Err(err) => {
+                lock.release();
+                return Err(DaemonError::Core(err));
+            }
+        };
+        let peer_identity = match peer_identity::PeerIdentity::load_or_create(&store).await {
+            Ok(identity) => identity,
+            Err(err) => {
+                lock.release();
+                return Err(err);
+            }
+        };
         // Read before reconciliation marks crashed turns interrupted.
         let threads_to_continue = background::threads_to_continue(&store).await;
         if let Err(err) = reconcile_on_startup(&store).await {
             warn!(error = %err, "startup crash reconciliation reported an error");
+        }
+        if let Err(err) = store.recover_interrupted_peer_link_requests().await {
+            lock.release();
+            return Err(DaemonError::Core(err));
         }
         // Runs a crash left "running" become failed, so they neither block the task nor linger.
         match store.reconcile_scheduled_runs().await {
@@ -430,13 +606,45 @@ impl DaemonHandle {
         let workflow_data_dir = config.data_dir.clone();
         let hub = Arc::new(automation_hub::AutomationHub::new());
 
+        let web_ui_enabled = config
+            .web_dir
+            .as_deref()
+            .is_some_and(web_ui::has_index_html);
+        let mut allowed_origins = default_allowed_origins(&config.extra_allowed_origins);
+        // A page served by the daemon is same-origin: its fetch POSTs and WebSocket handshakes
+        // send the daemon's own loopback Origin. Accept those only while the web UI is enabled.
+        if web_ui_enabled {
+            for origin in [
+                format!("http://{local_addr}"),
+                format!("http://127.0.0.1:{port}"),
+                format!("http://localhost:{port}"),
+                format!("http://[::1]:{port}"),
+            ] {
+                allowed_origins.insert(origin);
+            }
+        }
+        let exposure = exposure::ExposureState::from_meta(
+            &env_meta,
+            local_addr,
+            allowed_origins.clone(),
+            &config.public_hosts,
+            Some(default_environment_label()),
+        );
+
         let state = Arc::new(DaemonState {
             port,
-            expected_host: format!("127.0.0.1:{port}"),
-            allowed_origins: default_allowed_origins(&config.extra_allowed_origins),
+            listen_addr: local_addr,
+            expected_host: local_addr.to_string(),
+            allowed_origins,
             token,
+            auth: auth::AuthRuntime::new(),
+            exposure,
             data_dir: config.data_dir,
             app_version: config.app_version,
+            web_dir: config.web_dir.clone(),
+            environment_id: env_meta.environment_id,
+            environment_label: env_meta.label,
+            machine_kind: env_meta.machine_kind,
             ws_auth_timeout_ms: config.ws_auth_timeout_ms,
             store,
             env_resolver,
@@ -451,12 +659,13 @@ impl DaemonHandle {
             usage,
             upload_tokens: Mutex::new(HashMap::new()),
             asset_tokens: Mutex::new(HashMap::new()),
-            media_tickets: Mutex::new(HashMap::new()),
             browser,
             shutting_down: AtomicBool::new(false),
             sleep_inhibitor,
             background: background::BackgroundState::default(),
             mcp,
+            peer_links: peer_links::PeerLinks::new(),
+            peer_identity,
             local_servers: Arc::new(local_servers::LocalServerMonitor::new()),
             telemetry,
             automation_hub: hub,
@@ -478,6 +687,12 @@ impl DaemonHandle {
             ),
         };
         state.services.install(services);
+        if let Err(err) =
+            exposure::start_exposure(&state, config.exposure_override, config.lan_port_override)
+                .await
+        {
+            return Err(DaemonError::Internal(err));
+        }
         scheduler::spawn_scheduler_loop(Arc::clone(&state));
         workflows::spawn_workflow_loop(Arc::clone(&state));
         automation_events::spawn_automation_event_loops(Arc::clone(&state));
@@ -493,12 +708,15 @@ impl DaemonHandle {
         storage_cleanup::spawn_daily_cleanup(Arc::clone(&state));
         background::spawn_restart_continuation(Arc::clone(&state), threads_to_continue);
         usage_limit_resume::spawn_usage_limit_resume_loop(Arc::clone(&state));
-
         let router = build_router(Arc::clone(&state));
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
 
         let server_task = tokio::spawn(async move {
-            let server = axum::serve(listener, router).with_graceful_shutdown(async move {
+            let server = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
                 let _ = shutdown_rx.await;
             });
             if let Err(err) = server.await {
@@ -534,6 +752,7 @@ impl DaemonHandle {
         if self.state.shutting_down.swap(true, Ordering::SeqCst) {
             return;
         }
+        self.state.auth.previews.clear();
 
         background::record_threads_to_continue(&self.state.store).await;
         self.state.pty_manager.shutdown_all().await;
@@ -546,6 +765,7 @@ impl DaemonHandle {
         self.state.git_status_hub.shutdown_all();
         self.state.workspace_watcher.shutdown_all();
         self.state.telemetry.flush_and_shutdown().await;
+        self.state.exposure.shutdown().await;
 
         let tx_opt = self.shutdown_tx.lock().take();
         if let Some(tx) = tx_opt {
@@ -735,5 +955,63 @@ pub(crate) fn now_ms() -> i64 {
             Err(_) => i64::MAX,
         },
         Err(_) => 0,
+    }
+}
+
+/// Normalizes a candidate hostname into a display label, stripping macOS's `.local` suffix.
+fn normalize_hostname(raw: &str, strip_macos_local_suffix: bool) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let cleaned = if strip_macos_local_suffix {
+        match trimmed.strip_suffix(".local") {
+            Some(prefix) if !prefix.is_empty() => prefix,
+            _ => trimmed,
+        }
+    } else {
+        trimmed
+    };
+    Some(cleaned.to_string())
+}
+
+/// Resolves the default environment label from the OS hostname, falling back to
+/// `HOSTNAME`/`COMPUTERNAME` and finally `"KingsCode"`.
+fn default_environment_label() -> String {
+    let strip_local = cfg!(target_os = "macos");
+    if let Some(host) =
+        sysinfo::System::host_name().and_then(|raw| normalize_hostname(&raw, strip_local))
+    {
+        return host;
+    }
+    for key in ["HOSTNAME", "COMPUTERNAME"] {
+        if let Ok(val) = std::env::var(key)
+            && let Some(host) = normalize_hostname(&val, strip_local)
+        {
+            return host;
+        }
+    }
+    "KingsCode".to_string()
+}
+
+#[cfg(test)]
+mod environment_label_tests {
+    use super::normalize_hostname;
+
+    #[test]
+    fn normalize_hostname_trims_and_strips_macos_local_suffix() {
+        assert_eq!(
+            normalize_hostname("MacBook-Pro.local\n", true),
+            Some("MacBook-Pro".to_string())
+        );
+        assert_eq!(
+            normalize_hostname("MacBook-Pro.local", false),
+            Some("MacBook-Pro.local".to_string())
+        );
+        assert_eq!(
+            normalize_hostname(".local", true),
+            Some(".local".to_string())
+        );
+        assert_eq!(normalize_hostname("   ", true), None);
     }
 }

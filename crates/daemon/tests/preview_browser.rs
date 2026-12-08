@@ -210,7 +210,10 @@ async fn mcp_preview_tools_and_live_stream_control_handoff() {
 
     // 1. Verify preview tools appear in tools/list.
     let listed = h.mcp_rpc(&mcp_token, "tools/list", json!({})).await;
-    let tools = some_or_panic(listed.pointer("/result/tools").and_then(Value::as_array), "tools");
+    let tools = some_or_panic(
+        listed.pointer("/result/tools").and_then(Value::as_array),
+        "tools",
+    );
     let names: Vec<&str> = tools
         .iter()
         .filter_map(|t| t.get("name").and_then(Value::as_str))
@@ -241,12 +244,17 @@ async fn mcp_preview_tools_and_live_stream_control_handoff() {
         .await;
     assert_eq!(opened.pointer("/result/isError"), Some(&json!(false)));
     let open_text = some_or_panic(
-        opened.pointer("/result/content/0/text").and_then(Value::as_str),
+        opened
+            .pointer("/result/content/0/text")
+            .and_then(Value::as_str),
         "open text",
     );
     let open_payload: Value = ok_or_panic(serde_json::from_str(open_text), "open json");
     let tab_id = some_or_panic(
-        open_payload.get("tabId").and_then(Value::as_str).map(String::from),
+        open_payload
+            .get("tabId")
+            .and_then(Value::as_str)
+            .map(String::from),
         "tabId",
     );
 
@@ -322,7 +330,8 @@ async fn mcp_preview_tools_and_live_stream_control_handoff() {
         .await;
     assert_eq!(eval.pointer("/result/isError"), Some(&json!(false)));
     let eval_text = some_or_panic(
-        eval.pointer("/result/content/0/text").and_then(Value::as_str),
+        eval.pointer("/result/content/0/text")
+            .and_then(Value::as_str),
         "eval text",
     );
     let eval_payload: Value = ok_or_panic(serde_json::from_str(eval_text), "eval json");
@@ -461,7 +470,14 @@ async fn mcp_preview_tools_and_live_stream_control_handoff() {
         )
         .await;
     assert_eq!(closed.pointer("/result/isError"), Some(&json!(false)));
-    assert!(h.handle.state().browser.list_tabs(&thread_id).sessions.is_empty());
+    assert!(
+        h.handle
+            .state()
+            .browser
+            .list_tabs(&thread_id)
+            .sessions
+            .is_empty()
+    );
 
     let _ = ws_stream.close(None).await;
     page_server.abort();

@@ -62,7 +62,10 @@ function Owner() {
 
 function setup() {
   mocks.connectSshEnvironment.mockClear();
-  return stubGlobal("desktopBridge", {});
+  const globals = new DisposableStack();
+  globals.use(stubGlobal("__TAURI_INTERNALS__", {}));
+  globals.use(stubGlobal("desktopBridge", { getClientPlatform: () => "linux" }));
+  return globals;
 }
 
 const remoteCard = () => page.getByRole("button", { name: /Remote link/ });

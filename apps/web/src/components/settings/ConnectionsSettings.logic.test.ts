@@ -1,10 +1,13 @@
-import { type DesktopWslState, EnvironmentId } from "@t3tools/contracts";
+import { type AdvertisedEndpoint, type DesktopWslState, EnvironmentId } from "@t3tools/contracts";
+import { buildPairingAppLink, resolveRemotePairingTarget } from "@t3tools/shared/remote";
 import { describe, expect, it, vi } from "vite-plus/test";
 import {
   applyWslEnableSelection,
   isServerNetworkAccessible,
   parseManualDesktopSshTarget,
+  parsePairingUrlFields,
   resolveAccessEnvironmentId,
+  resolveAdvertisedEndpointPairingUrl,
   resolveCurrentOriginPairingUrl,
   resolveTailscaleServeBaseUrl,
   selectQrEndpointOption,
@@ -235,5 +238,84 @@ describe("isServerNetworkAccessible", () => {
     { authPolicy: null, directEndpoints: served, expected: false },
   ] as const)("$authPolicy with $directEndpoints.length endpoints", (row) => {
     expect(isServerNetworkAccessible(row)).toBe(row.expected);
+  });
+});
+
+describe("direct advertised endpoint pairing URLs", () => {
+  const lanEndpoint: AdvertisedEndpoint = {
+    id: "desktop-lan:http://192.168.1.44:43123",
+    label: "LAN",
+    httpBaseUrl: "http://192.168.1.44:43123",
+    wsBaseUrl: "ws://192.168.1.44:43123",
+    reachability: "lan",
+    source: "desktop-core",
+    status: "available",
+    isDefault: true,
+    provider: { id: "desktop-core", label: "Local network", kind: "core", isAddon: false },
+    compatibility: { hostedHttpsApp: "mixed-content-blocked", desktopApp: "compatible" },
+  };
+  const tailscaleHttpsEndpoint: AdvertisedEndpoint = {
+    id: "tailscale-magicdns:https://mac.tailnet.ts.net:8443",
+    label: "Tailscale HTTPS",
+    httpBaseUrl: "https://mac.tailnet.ts.net:8443",
+    wsBaseUrl: "wss://mac.tailnet.ts.net:8443",
+    reachability: "private-network",
+    source: "desktop-core",
+    status: "available",
+    isDefault: false,
+    provider: { id: "tailscale", label: "Tailscale", kind: "private-network", isAddon: false },
+    compatibility: { hostedHttpsApp: "compatible", desktopApp: "compatible" },
+  };
+
+  it("points directly at the advertised endpoint for both LAN HTTP and Tailscale HTTPS and round-trips via @t3tools/shared/remote", () => {
+    vi.stubGlobal("window", { location: { origin: "tauri://localhost" } });
+    try {
+      const lanUrl = resolveAdvertisedEndpointPairingUrl(lanEndpoint, "PAIR-LAN-123");
+      expect(lanUrl).toBe("http://192.168.1.44:43123/pair#token=PAIR-LAN-123");
+      expect(parsePairingUrlFields(lanUrl)).toEqual({
+        host: "http://192.168.1.44:43123",
+        pairingCode: "PAIR-LAN-123",
+      });
+      expect(resolveRemotePairingTarget({ pairingUrl: lanUrl })).toEqual({
+        credential: "PAIR-LAN-123",
+        httpBaseUrl: "http://192.168.1.44:43123/",
+        wsBaseUrl: "ws://192.168.1.44:43123/",
+      });
+
+      // Even when hostedHttpsApp is "compatible", cloudRelay is off so the link targets the
+      // machine's own Tailscale HTTPS endpoint rather than an external hosted app.
+      const tailscaleUrl = resolveAdvertisedEndpointPairingUrl(
+        tailscaleHttpsEndpoint,
+        "PAIR-TS-456",
+      );
+      expect(tailscaleUrl).toBe("https://mac.tailnet.ts.net:8443/pair#token=PAIR-TS-456");
+      expect(parsePairingUrlFields(tailscaleUrl)).toEqual({
+        host: "https://mac.tailnet.ts.net:8443",
+        pairingCode: "PAIR-TS-456",
+      });
+      expect(resolveRemotePairingTarget({ pairingUrl: tailscaleUrl })).toEqual({
+        credential: "PAIR-TS-456",
+        httpBaseUrl: "https://mac.tailnet.ts.net:8443/",
+        wsBaseUrl: "wss://mac.tailnet.ts.net:8443/",
+      });
+
+      // Query-parameter and kingscode://pair app-link forms parse back identically.
+      const queryUrl = "https://mac.tailnet.ts.net:8443/pair?token=PAIR-QUERY-789";
+      expect(parsePairingUrlFields(queryUrl)).toEqual({
+        host: "https://mac.tailnet.ts.net:8443",
+        pairingCode: "PAIR-QUERY-789",
+      });
+      expect(resolveRemotePairingTarget({ pairingUrl: queryUrl })).toEqual({
+        credential: "PAIR-QUERY-789",
+        httpBaseUrl: "https://mac.tailnet.ts.net:8443/",
+        wsBaseUrl: "wss://mac.tailnet.ts.net:8443/",
+      });
+      expect(parsePairingUrlFields(buildPairingAppLink(tailscaleUrl))).toEqual({
+        host: "https://mac.tailnet.ts.net:8443",
+        pairingCode: "PAIR-TS-456",
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

@@ -309,7 +309,7 @@ fn default_title_for_task(role: Option<&str>, task: &str) -> String {
 }
 
 /// Orders runtime modes from least to most permissive.
-fn runtime_mode_rank(mode: RuntimeMode) -> u8 {
+pub(super) fn runtime_mode_rank(mode: RuntimeMode) -> u8 {
     match mode {
         RuntimeMode::ApprovalRequired => 0,
         RuntimeMode::AutoAcceptEdits => 1,

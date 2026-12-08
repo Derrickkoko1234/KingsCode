@@ -44,7 +44,7 @@ export function V2EventTimelineRow({ row }: { row: Extract<TimelineRow, { kind: 
       />
     );
   }
-  if (item.type === "link_request" && hasRequestCards) {
+  if (item.type === "link_request" && KINGSCODE_SUPPORTS.peerLinks) {
     return (
       <LinkRequestCard
         environmentId={ctx.activeThreadEnvironmentId}

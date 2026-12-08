@@ -103,13 +103,75 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y \
             build-essential libxdo-dev libssl-dev libayatana-appindicator3-dev \
-            librsvg2-dev libwebkit2gtk-4.1-dev
+            librsvg2-dev libwebkit2gtk-4.1-dev openssh-server
 
       - name: Cargo clippy workspace
         run: cargo clippy --workspace --all-targets --keep-going -- -D warnings
 
+      - name: Set up password SSH fixture
+        shell: bash
+        run: |
+          username=kcpass
+          port=42222
+          password=$(openssl rand -hex 24)
+          echo "::add-mask::$password"
+          sudo useradd --create-home --shell /bin/sh "$username"
+          printf '%s:%s\n' "$username" "$password" | sudo chpasswd
+
+          fixture=$(mktemp -d "$RUNNER_TEMP/kc-password-sshd.XXXXXX")
+          ssh-keygen -q -t ed25519 -N '' -f "$fixture/host_key"
+          printf '[127.0.0.1]:%s %s\n' "$port" "$(cat "$fixture/host_key.pub")" > "$fixture/known_hosts"
+          cat > "$fixture/sshd_config" <<EOF
+          ListenAddress 127.0.0.1
+          Port $port
+          HostKey $fixture/host_key
+          PidFile $fixture/sshd.pid
+          PasswordAuthentication yes
+          AuthenticationMethods password
+          KbdInteractiveAuthentication no
+          PubkeyAuthentication no
+          AllowUsers $username
+          PermitRootLogin no
+          UsePAM no
+          LogLevel VERBOSE
+          EOF
+          sudo install -d -m 0755 /run/sshd
+          sudo /usr/sbin/sshd -f "$fixture/sshd_config" -E "$RUNNER_TEMP/kc-password-sshd.log"
+
+          {
+            printf 'KC_SSH_PASSWORD_USER=%s\n' "$username"
+            printf 'KC_SSH_PASSWORD=%s\n' "$password"
+            printf 'KC_SSH_PASSWORD_PORT=%s\n' "$port"
+            printf 'KC_SSH_PASSWORD_KNOWN_HOSTS=%s\n' "$fixture/known_hosts"
+          } >> "$GITHUB_ENV"
+
       - name: Cargo test workspace
         run: cargo test --workspace --no-fail-fast
+
+      - name: Show password SSH fixture log
+        if: failure()
+        run: |
+          if sudo test -f "$RUNNER_TEMP/kc-password-sshd.log"; then
+            sudo cat "$RUNNER_TEMP/kc-password-sshd.log"
+          fi
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+
+      - name: Install JS dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Install Playwright Chromium
+        run: pnpm --filter @kingscode/web exec playwright install --with-deps chromium
+
+      - name: Verify live remote Vite preview over a Linux PTY
+        run: node apps/web/e2e/browserMode.mjs
 
   rust-windows:
     name: Rust (Windows)

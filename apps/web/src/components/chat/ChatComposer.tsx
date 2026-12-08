@@ -3244,7 +3244,6 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       // The agent reads a linked machine's thread itself, like the `@` picker's; any other
       // machine's comes in as its transcript.
       if (ref.environmentId !== environmentId && !linkedEnvironments.has(ref.environmentId)) {
-        // KingsCode has one environment; another machine's thread cannot be read.
         if (!KINGSCODE_SUPPORTS.remoteAccess) return [];
         void importDroppedThread(
           ref,

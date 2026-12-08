@@ -20,6 +20,7 @@ use crate::store::CoreStore;
 pub struct ReconcileReport {
     pub reaped_processes: usize,
     pub interrupted_turns: u64,
+    pub interrupted_tool_calls: u64,
     pub expired_approvals: u64,
     pub expired_user_inputs: u64,
     pub reset_threads: u64,
@@ -97,6 +98,12 @@ pub async fn reconcile_on_startup(store: &CoreStore) -> Result<ReconcileReport, 
     }
 
     report.interrupted_turns = match store.mark_running_turns_interrupted(now_ms).await {
+        Ok(count) => count,
+        Err(err) => return Err(err),
+    };
+    // No agent sessions are alive at startup, so any unfinished tool call belongs to a dead
+    // session and can never report itself finished.
+    report.interrupted_tool_calls = match store.close_all_open_tool_calls("interrupted").await {
         Ok(count) => count,
         Err(err) => return Err(err),
     };

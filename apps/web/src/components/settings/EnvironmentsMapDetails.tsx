@@ -13,6 +13,7 @@ import { LegendList } from "@legendapp/list/react";
 import { type ReactNode, useRef, useState } from "react";
 
 import { environmentCatalog } from "~/connection/catalog";
+import { KINGSCODE_SUPPORTS } from "../../kingsCodeFeatures";
 import { cn } from "~/lib/utils";
 import type { EnvironmentPresentation } from "~/state/environments";
 import { peerLinkEnvironment } from "~/state/peerLinks";
@@ -730,8 +731,14 @@ function NodeDetails({
   }
   const environment = environments.find((entry) => entry.environmentId === node.environmentId);
   const saved = environment ? renderSavedEnvironment(environment) : null;
-  const note = linksNote(node, gt);
-  const loaded = node.outgoing === "loaded";
+  const note = KINGSCODE_SUPPORTS.peerLinks ? linksNote(node, gt) : null;
+  const loaded = KINGSCODE_SUPPORTS.peerLinks && node.outgoing === "loaded";
+  const showReconnect =
+    environment !== undefined &&
+    saved !== null &&
+    environment.entry.enabled &&
+    environment.connection.phase !== "connected" &&
+    environment.connection.phase !== "unsupported";
   return (
     <>
       {saved ??
@@ -751,25 +758,31 @@ function NodeDetails({
             }
           />
         ) : null)}
-      <div className={cn(SECTION, "space-y-3 border-t border-border/60")}>
-        {environment && saved !== null ? <Reconnect environment={environment} /> : null}
-        {note ? <p className="max-w-2xl text-muted-foreground">{note}</p> : null}
-        <LinkList
-          title={
-            loaded
-              ? gt(
-                  "{count, plural, =0 {Links to no one} one {Links to # machine} other {Links to # machines}}",
-                  { count: out.length },
-                )
-              : null
-          }
-          action={<LinkAnother node={node} onLinkFrom={onLinkFrom} />}
-          edges={out}
-          labelOf={(edge) => labelOf(edge.to)}
-          onSelect={onSelect}
-        />
-        {linkedFrom}
-      </div>
+      {showReconnect || KINGSCODE_SUPPORTS.peerLinks ? (
+        <div className={cn(SECTION, "space-y-3 border-t border-border/60")}>
+          {environment && saved !== null ? <Reconnect environment={environment} /> : null}
+          {KINGSCODE_SUPPORTS.peerLinks ? (
+            <>
+              {note ? <p className="max-w-2xl text-muted-foreground">{note}</p> : null}
+              <LinkList
+                title={
+                  loaded
+                    ? gt(
+                        "{count, plural, =0 {Links to no one} one {Links to # machine} other {Links to # machines}}",
+                        { count: out.length },
+                      )
+                    : null
+                }
+                action={<LinkAnother node={node} onLinkFrom={onLinkFrom} />}
+                edges={out}
+                labelOf={(edge) => labelOf(edge.to)}
+                onSelect={onSelect}
+              />
+              {linkedFrom}
+            </>
+          ) : null}
+        </div>
+      ) : null}
     </>
   );
 }

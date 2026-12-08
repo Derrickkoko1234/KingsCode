@@ -1,9 +1,14 @@
+import { randomUUID } from "../lib/utils";
 /**
  * Protocol adapter translating between the KingsCode Rust daemon's domain/RPC
  * types (`@kingscode/protocol`) and `@t3tools/client-runtime`'s Effect RPC
  * session interface (`RpcSessionFactory` / `@t3tools/contracts`).
  */
 import type {
+  PreviewCloseTunnelParams,
+  PreviewCloseTunnelResult,
+  PreviewOpenTunnelParams,
+  PreviewOpenTunnelResult,
   AcpAgentConfig,
   AcpAgentEnvVar,
   AgentInstallLatest,
@@ -140,6 +145,24 @@ import {
   type ServerProviderUsageLimits,
   type UsagePricing,
   type UsageSummaryInput,
+  AuthAccessReadScope,
+  AuthAccessWriteScope,
+  AuthEnvironmentScope,
+  AuthMcpClientAccess,
+  AuthOrchestrationReadScope,
+  authScopeRequiredResponse,
+  EnvironmentAuthorizationError,
+  OrchestrationV2LinkRequestStatus,
+  PeerLink,
+  PeerLinkClientPairingResult,
+  PeerLinkError,
+  PeerLinkRequestError,
+  PeerLinkSummary,
+  PeerLinkThreadReadError,
+  type PeerLinkThreadInput,
+  type PeerLinkThreadItemInput,
+  AuthAccessStreamError,
+  AuthAccessStreamEvent,
   AuthStandardClientScopes,
   CheckpointId,
   CheckpointRef,
@@ -398,9 +421,15 @@ import {
   type WorktreeSetupSubscribeInput,
 } from "@t3tools/contracts";
 import {
+  ConnectionBlockedError,
   ConnectionTransientError,
+  type ConnectionAttemptError,
   type PreparedConnection,
 } from "@t3tools/client-runtime/connection";
+import {
+  applyAuthAccessStreamEvent,
+  EMPTY_AUTH_ACCESS_SNAPSHOT,
+} from "@t3tools/client-runtime/state/auth";
 import {
   RpcSessionFactory,
   type RpcSession,
@@ -465,8 +494,10 @@ import {
   readNativeSubagentCall,
   type NativeSubagentCallInfo,
 } from "./kingsCodeSubagents";
-import { createKingsCodePreviewRegistry } from "./kingsCodePreview";
-import { listAvailableEditorsNative } from "../bridge/tauriNative";
+import { createKingsCodePreviewRegistry, type PreviewLoopbackTarget } from "./kingsCodePreview";
+import { isTauriRuntime, listAvailableEditorsNative } from "../bridge/tauriNative";
+import { isDesktopLocalConnectionTarget } from "../connection/desktopLocal";
+import { appAtomRegistry } from "../rpc/atomRegistry";
 import { pendingBackgroundTasksFromAgent } from "./kingsCodeBackgroundTasks";
 import {
   KINGSCODE_PULL_REQUEST_METHODS,
@@ -501,9 +532,17 @@ import * as Stream from "effect/Stream";
 import { invoke } from "@tauri-apps/api/core";
 
 import {
+  getKingsCodeBrowserDaemonMode,
+  getKingsCodeDaemonBootstrap,
+  getKingsCodeLocalEnvironmentId,
+} from "./daemonBootstrap";
+import { notifyBrowserSessionLost } from "../environments/primary/auth";
+import {
+  DaemonAuthError,
   DaemonRpcError,
+  KingsCodeDaemonClient,
   getKingsCodeDaemonClient,
-  type KingsCodeDaemonClient,
+  registerKingsCodeDaemonClient,
 } from "./daemonClient";
 import {
   answersFromElicitationContent,
@@ -523,22 +562,44 @@ import {
 import { deltaCoalesceKey, mergeDeltaPair } from "./deltaBatcher";
 import { truncateToolOutput } from "./toolOutputTruncate";
 
-/** Stable local environment identifier reported by the embedded KingsCode daemon. */
-export const KINGSCODE_ENVIRONMENT_ID = EnvironmentId.make("kingscode-local");
-
-let cachedKingsCodeEnvHealth: EnvHealth | null = null;
+const cachedKingsCodeEnvHealthByEnvironment = new Map<EnvironmentId, EnvHealth>();
+let latestKingsCodeEnvHealthEnvironmentId: EnvironmentId | null = null;
 const kingsCodeEnvHealthListeners = new Set<() => void>();
 
-function setCachedKingsCodeEnvHealth(next: EnvHealth | null): void {
-  cachedKingsCodeEnvHealth = next;
+function setCachedKingsCodeEnvHealth(environmentId: EnvironmentId, next: EnvHealth | null): void {
+  if (next === null) {
+    if (!cachedKingsCodeEnvHealthByEnvironment.delete(environmentId)) {
+      return;
+    }
+    if (latestKingsCodeEnvHealthEnvironmentId === environmentId) {
+      latestKingsCodeEnvHealthEnvironmentId =
+        cachedKingsCodeEnvHealthByEnvironment.keys().next().value ?? null;
+    }
+  } else {
+    cachedKingsCodeEnvHealthByEnvironment.set(environmentId, next);
+    latestKingsCodeEnvHealthEnvironmentId = environmentId;
+  }
   for (const listener of kingsCodeEnvHealthListeners) {
     listener();
   }
 }
 
-/** Latest `EnvHealth` snapshot observed by the active KingsCode daemon session. */
-export function getCachedKingsCodeEnvHealth(): EnvHealth | null {
-  return cachedKingsCodeEnvHealth;
+/** Latest `EnvHealth` snapshot observed by a KingsCode daemon session, scoped by environment. */
+export function getCachedKingsCodeEnvHealth(
+  environmentId?: EnvironmentId | null,
+): EnvHealth | null {
+  if (environmentId !== undefined && environmentId !== null) {
+    return cachedKingsCodeEnvHealthByEnvironment.get(environmentId) ?? null;
+  }
+  const localEnvironmentId = getKingsCodeLocalEnvironmentId();
+  if (localEnvironmentId !== null) {
+    const localHealth = cachedKingsCodeEnvHealthByEnvironment.get(localEnvironmentId);
+    if (localHealth !== undefined) return localHealth;
+  }
+  if (latestKingsCodeEnvHealthEnvironmentId !== null) {
+    return cachedKingsCodeEnvHealthByEnvironment.get(latestKingsCodeEnvHealthEnvironmentId) ?? null;
+  }
+  return null;
 }
 
 /** Subscribes to updates to `getCachedKingsCodeEnvHealth()` for `useSyncExternalStore`. */
@@ -856,19 +917,41 @@ type ThreadHistoryLoader = (
   loadAll: boolean,
 ) => Promise<OrchestrationV2ThreadHistoryPage>;
 
-/** History page loaders of the open thread streams, for `loadKingsCodeThreadHistoryPage`. */
-const threadHistoryLoaders = new Map<string, Set<ThreadHistoryLoader>>();
+interface RegisteredThreadHistoryLoader {
+  readonly httpOrigin: string | null;
+  readonly loader: ThreadHistoryLoader;
+}
 
-function registerThreadHistoryLoader(threadId: string, loader: ThreadHistoryLoader): () => void {
+function normalizeHttpOrigin(httpBaseUrl: string | undefined): string | null {
+  if (!httpBaseUrl) return null;
+  try {
+    return new URL(httpBaseUrl).origin;
+  } catch {
+    return httpBaseUrl.replace(/\/+$/, "");
+  }
+}
+
+/** History page loaders of the open thread streams, scoped by daemon origin + thread id. */
+const threadHistoryLoaders = new Map<string, Set<RegisteredThreadHistoryLoader>>();
+
+function registerThreadHistoryLoader(
+  threadId: string,
+  loader: ThreadHistoryLoader,
+  httpBaseUrl?: string,
+): () => void {
+  const entry: RegisteredThreadHistoryLoader = {
+    httpOrigin: normalizeHttpOrigin(httpBaseUrl),
+    loader,
+  };
   let loaders = threadHistoryLoaders.get(threadId);
   if (!loaders) {
     loaders = new Set();
     threadHistoryLoaders.set(threadId, loaders);
   }
-  loaders.add(loader);
+  loaders.add(entry);
   return () => {
     const current = threadHistoryLoaders.get(threadId);
-    current?.delete(loader);
+    current?.delete(entry);
     if (current?.size === 0) threadHistoryLoaders.delete(threadId);
   };
 }
@@ -882,11 +965,19 @@ export async function loadKingsCodeThreadHistoryPage(input: {
   readonly threadId: string;
   readonly cursor: string;
   readonly throughEntryId?: string | undefined;
+  readonly httpBaseUrl?: string | undefined;
 }): Promise<OrchestrationV2ThreadHistoryPage | null> {
-  const loaders = [...(threadHistoryLoaders.get(input.threadId) ?? [])];
-  if (loaders.length === 0) return null;
+  const targetOrigin = normalizeHttpOrigin(input.httpBaseUrl);
+  const allEntries = [...(threadHistoryLoaders.get(input.threadId) ?? [])];
+  const entries =
+    targetOrigin === null
+      ? allEntries
+      : allEntries.filter(
+          (entry) => entry.httpOrigin === null || entry.httpOrigin === targetOrigin,
+        );
+  if (entries.length === 0) return null;
   const pages = await Promise.all(
-    loaders.map((loader) => loader(input.cursor, input.throughEntryId !== undefined)),
+    entries.map((entry) => entry.loader(input.cursor, input.throughEntryId !== undefined)),
   );
   return pages.find((page) => page.items.length > 0) ?? pages[0] ?? null;
 }
@@ -2383,8 +2474,18 @@ export function mapSystemToServerConfig(
   latestVersionsByAgentId: ReadonlyMap<string, string> = new Map(),
   skills: KingsCodeSkillCatalog = EMPTY_SKILL_CATALOG,
   availableEditors: ReadonlyArray<EditorId> = [],
+  environmentOverride?: {
+    readonly environmentId?: EnvironmentId;
+    readonly label?: string;
+    readonly machine?: ExecutionEnvironmentDescriptor["platform"]["machine"];
+    readonly capabilities?: ExecutionEnvironmentDescriptor["capabilities"];
+  },
 ): ServerConfig {
-  const environmentId = EnvironmentId.make(info.environmentId || KINGSCODE_ENVIRONMENT_ID);
+  const rawEnvironmentId = environmentOverride?.environmentId ?? info.environmentId.trim();
+  if (rawEnvironmentId.length === 0) {
+    throw new Error("KingsCode daemon did not report an environmentId.");
+  }
+  const environmentId = EnvironmentId.make(rawEnvironmentId);
   const dataDir = info.dataDir.trim() || "/";
   const checkedAt = isoFromMs(envHealth.refreshedAtMs ?? Date.now());
   const configuredAgents = selectConfiguredAgents(appSettings, envHealth);
@@ -2483,15 +2584,24 @@ export function mapSystemToServerConfig(
 
   const descriptor: ExecutionEnvironmentDescriptor = {
     environmentId,
-    label: "KingsCode Local",
+    label: environmentOverride?.label?.trim() || "KingsCode Local",
     platform: {
       os: mapPlatformOs(info.os),
       arch: mapPlatformArch(info.arch),
-      machine: "desktop",
+      machine: environmentOverride?.machine ?? "desktop",
     },
     serverVersion: info.version || "0.1.0",
     orchestrationProtocolVersion: ORCHESTRATION_PROTOCOL_VERSION,
     capabilities: {
+      ...(environmentOverride?.capabilities?.kingsCodePeerLinkProtocol === 1
+        ? {
+            kingsCodePeerLinkProtocol: 1,
+            peerLinks: true,
+            ...(environmentOverride.capabilities.peerLinkPairingCodes === true
+              ? { peerLinkPairingCodes: true }
+              : {}),
+          }
+        : {}),
       repositoryIdentity: true,
       storageCleanup: true,
       storageCleanupRun: true,
@@ -4494,6 +4604,40 @@ export class IncrementalThreadProjection {
       }
 
       case "user_input_requested": {
+        const request = asConfigRecord(evt.requested_schema);
+        if (request.kind === "kingscode.peer-link") {
+          const idx = this.rawItems.length;
+          this.userInputItemIndexById.set(evt.request_id, idx);
+          this.rawItems.push({
+            id: TurnItemId.make(`item-peer-link-${evt.request_id}`),
+            threadId,
+            runId: toRunId(evt.turn_id),
+            nodeId: NodeId.make(`node-peer-link-${evt.request_id}`),
+            providerThreadId: ctx.activeProviderThreadId,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: idx,
+            status: "running",
+            title: null,
+            startedAt: evtTimestamp,
+            completedAt: null,
+            updatedAt: evtTimestamp,
+            type: "link_request",
+            reason: typeof request.reason === "string" ? request.reason : evt.message,
+            ...(typeof request.url === "string" && request.url.trim() ? { url: request.url } : {}),
+            ...(typeof request.environmentId === "string" && request.environmentId.trim()
+              ? { environmentId: EnvironmentId.make(request.environmentId) }
+              : {}),
+            ...(typeof request.label === "string" ? { label: request.label } : {}),
+            ...(typeof request.hint === "string" ? { hint: request.hint } : {}),
+            ...(Schema.is(AuthMcpClientAccess)(request.requestedAccess)
+              ? { requestedAccess: request.requestedAccess }
+              : {}),
+            linkStatus: "pending",
+          });
+          break;
+        }
         // A secret card (from the `request_secret` tool) is a `secret_request` item, not a question.
         const secretCard = readSecretCard(evt.requested_schema);
         if (secretCard !== null) {
@@ -4567,7 +4711,41 @@ export class IncrementalThreadProjection {
       }
 
       case "user_input_resolved": {
-        const secretIdx = this.userInputItemIndexById.get(evt.request_id);
+        const requestIndex = this.userInputItemIndexById.get(evt.request_id);
+        const linkItem = requestIndex === undefined ? undefined : this.rawItems[requestIndex];
+        if (requestIndex !== undefined && linkItem?.type === "link_request") {
+          const outcome = asConfigRecord(evt.content);
+          const linkStatus =
+            Schema.is(OrchestrationV2LinkRequestStatus)(outcome.linkStatus) &&
+            outcome.linkStatus !== "pending"
+              ? outcome.linkStatus
+              : "cancelled";
+          this.rawItems[requestIndex] = {
+            ...linkItem,
+            linkStatus,
+            status:
+              linkStatus === "failed"
+                ? "failed"
+                : linkStatus === "cancelled"
+                  ? "cancelled"
+                  : "completed",
+            completedAt: evtTimestamp,
+            updatedAt: evtTimestamp,
+            ...(typeof outcome.linkedEnvironmentId === "string" &&
+            outcome.linkedEnvironmentId.trim()
+              ? { linkedEnvironmentId: EnvironmentId.make(outcome.linkedEnvironmentId) }
+              : {}),
+            ...(typeof outcome.linkedLabel === "string"
+              ? { linkedLabel: outcome.linkedLabel }
+              : {}),
+            ...(Schema.is(AuthMcpClientAccess)(outcome.linkedAccess)
+              ? { linkedAccess: outcome.linkedAccess }
+              : {}),
+            ...(typeof outcome.failure === "string" ? { failure: outcome.failure } : {}),
+          };
+          break;
+        }
+        const secretIdx = requestIndex;
         const secretItem = secretIdx === undefined ? undefined : this.rawItems[secretIdx];
         if (secretIdx !== undefined && secretItem?.type === "secret_request") {
           this.rawItems[secretIdx] = resolveSecretRequestItem(secretItem, evt.status, evtTimestamp);
@@ -6705,6 +6883,144 @@ function createProviderInstallController({
   };
 }
 
+const isAuthAccessStreamEvent = Schema.is(AuthAccessStreamEvent);
+const decodeAuthAccessStreamEventOption = Schema.decodeUnknownOption(
+  Schema.toCodecJson(AuthAccessStreamEvent),
+);
+
+function decodeAuthAccessStreamEvent(raw: unknown): AuthAccessStreamEvent | null {
+  const decoded = decodeAuthAccessStreamEventOption(raw);
+  if (Option.isSome(decoded)) {
+    return decoded.value;
+  }
+  return isAuthAccessStreamEvent(raw) ? raw : null;
+}
+
+function mapAuthAccessSubscribeError(error: unknown): AuthAccessStreamError {
+  if (error instanceof DaemonRpcError && error.code === "forbidden") {
+    return new AuthAccessStreamError({
+      message: error.message || "Permission denied for auth access stream.",
+    });
+  }
+  return new AuthAccessStreamError({
+    message: error instanceof Error ? error.message : String(error),
+  });
+}
+
+// The peer envelopes are daemon-specific. The embedded thread types already have generated types.
+type PeerThreadHistoryReply = ThreadHistoryPageResult & {
+  thread: DaemonThread;
+  turns: DaemonTurn[];
+  snapshotSequence: number;
+};
+type PeerThreadItemReply = {
+  snapshot: ThreadSubscribeResult;
+  toolOutput: ThreadToolOutputResult | null;
+};
+type PeerThreadTopicEvent =
+  | { kind: "durable"; record: ThreadEventRecord }
+  | { kind: "delta"; delta: EphemeralDelta }
+  | { kind: "snapshot"; snapshot: ThreadSubscribeResult }
+  | { kind: "error"; error: unknown };
+
+const decodePeerLinks = Schema.decodeUnknownSync(
+  Schema.toCodecJson(Schema.Struct({ links: Schema.Array(PeerLinkSummary) })),
+);
+const decodePeerLink = Schema.decodeUnknownSync(Schema.toCodecJson(PeerLink));
+const decodePeerPairing = Schema.decodeUnknownSync(Schema.toCodecJson(PeerLinkClientPairingResult));
+const decodePeerLinkError = Schema.decodeUnknownOption(PeerLinkError);
+const decodePeerThreadError = Schema.decodeUnknownOption(PeerLinkThreadReadError);
+const decodePeerRequestError = Schema.decodeUnknownOption(PeerLinkRequestError);
+
+const peerThreadUnavailable = () =>
+  new PeerLinkThreadReadError({
+    reason: "unreachable",
+    label: null,
+    message: "Could not reach the linked thread.",
+  });
+
+function mapPeerRpcError(method: string, error: unknown): Error {
+  if (error instanceof DaemonRpcError) {
+    if (error.code === "forbidden") {
+      const reportedScope = /^This client lacks the (\S+) permission$/.exec(error.message)?.[1];
+      const requiredScope = Schema.is(AuthEnvironmentScope)(reportedScope)
+        ? reportedScope
+        : method === WS_METHODS.peerLinksList
+          ? AuthAccessReadScope
+          : method === WS_METHODS.peerLinksNames ||
+              method.startsWith("peerLinks.thread") ||
+              method === WS_METHODS.peerLinksSubscribeThread
+            ? AuthOrchestrationReadScope
+            : AuthAccessWriteScope;
+      return new EnvironmentAuthorizationError({
+        ...authScopeRequiredResponse(requiredScope),
+        message: "This session lacks the permissions for this peer link operation.",
+      });
+    }
+    const [family, reason] = error.code.split(":");
+    try {
+      const fields = asConfigRecord(JSON.parse(error.message));
+      if (family === "peer_link") {
+        const decoded = decodePeerLinkError({
+          _tag: "PeerLinkError",
+          reason,
+          message: fields.message,
+          answeredAs: fields.answeredAs,
+        });
+        if (Option.isSome(decoded)) return decoded.value;
+      }
+      if (family === "peer_thread") {
+        const decoded = decodePeerThreadError({
+          _tag: "PeerLinkThreadReadError",
+          reason,
+          message: fields.message,
+          label: fields.label,
+        });
+        if (Option.isSome(decoded)) return decoded.value;
+      }
+      if (family === "peer_request") {
+        const decoded = decodePeerRequestError({ _tag: "PeerLinkRequestError", reason });
+        if (Option.isSome(decoded)) return decoded.value;
+      }
+    } catch {
+      // A malformed daemon reply may contain sensitive input. Only surface decoded errors.
+    }
+  }
+  if (method === WS_METHODS.peerLinksSubscribeThread || method.startsWith("peerLinks.thread")) {
+    return peerThreadUnavailable();
+  }
+  if (method === WS_METHODS.peerLinksAnswerRequest) {
+    return new PeerLinkRequestError({ reason: "record_failed" });
+  }
+  return new PeerLinkError({
+    reason: "unreachable",
+    message: "Could not complete the peer link operation.",
+  });
+}
+
+function normalizeComparableUrl(rawUrl: string, defaultPath = ""): string | null {
+  try {
+    const parsed = new URL(rawUrl);
+    const trimmedPath = parsed.pathname.replace(/\/+$/, "");
+    const pathname = trimmedPath.length === 0 ? defaultPath : trimmedPath;
+    return `${parsed.protocol}//${parsed.host}${pathname}`;
+  } catch {
+    return null;
+  }
+}
+
+function matchesLocalDaemonBootstrap(
+  connection: PreparedConnection,
+  bootstrap: { readonly httpUrl: string; readonly wsUrl: string } | null,
+): boolean {
+  if (bootstrap === null) return false;
+  const connHttp = normalizeComparableUrl(connection.httpBaseUrl);
+  const bootHttp = normalizeComparableUrl(bootstrap.httpUrl);
+  const connWs = normalizeComparableUrl(connection.socketUrl, "/ws");
+  const bootWs = normalizeComparableUrl(bootstrap.wsUrl, "/ws");
+  return connHttp !== null && connHttp === bootHttp && connWs !== null && connWs === bootWs;
+}
+
 /**
  * Creates an Effect `Layer` providing `RpcSessionFactory` backed by the
  * `KingsCodeDaemonClient` WebSocket transport.
@@ -6716,7 +7032,54 @@ export function createKingsCodeRpcSessionLayer(
     RpcSessionFactory,
     RpcSessionFactory.of({
       connect: Effect.fn("kingsCodeAdapter.connect")(function* (connection: PreparedConnection) {
-        const daemonClient = clientOverride ?? getKingsCodeDaemonClient();
+        const localBootstrap = getKingsCodeDaemonBootstrap();
+        const browserDaemon = getKingsCodeBrowserDaemonMode();
+        const matchesLocalBootstrap = matchesLocalDaemonBootstrap(connection, localBootstrap);
+        const matchesBrowserDaemon =
+          !matchesLocalBootstrap &&
+          connection.target._tag === "PrimaryConnectionTarget" &&
+          matchesLocalDaemonBootstrap(connection, browserDaemon);
+        // Browser mode connects to a daemon served over HTTP(S), never a Tauri local desktop.
+        const isLocalConnection =
+          !matchesBrowserDaemon &&
+          (clientOverride !== undefined
+            ? localBootstrap !== null
+              ? matchesLocalBootstrap
+              : connection.target._tag === "PrimaryConnectionTarget"
+            : matchesLocalBootstrap);
+
+        let daemonClient: KingsCodeDaemonClient;
+        let ownsDaemonClient = false;
+        if (clientOverride !== undefined) {
+          daemonClient = clientOverride;
+        } else if (matchesLocalBootstrap || matchesBrowserDaemon) {
+          daemonClient = getKingsCodeDaemonClient();
+        } else {
+          const auth = connection.httpAuthorization;
+          if (auth?._tag === "Dpop") {
+            return yield* new ConnectionBlockedError({
+              reason: "authentication",
+              detail: "DPoP authentication is not yet supported for KingsCode daemon connections.",
+              hop: "server",
+              via: "direct",
+            });
+          }
+          if (auth === null || auth.token.trim().length === 0) {
+            return yield* new ConnectionBlockedError({
+              reason: "authentication",
+              detail: "Bearer authentication is required to connect to a remote KingsCode daemon.",
+              hop: "server",
+              via: "direct",
+            });
+          }
+          const remoteBootstrap = {
+            httpUrl: connection.httpBaseUrl,
+            wsUrl: connection.socketUrl,
+            token: auth.token,
+          };
+          daemonClient = new KingsCodeDaemonClient(() => remoteBootstrap);
+          ownsDaemonClient = true;
+        }
 
         const runDaemonRpc = <T>(method: string, params: unknown = {}): Effect.Effect<T, Error> =>
           Effect.tryPromise({
@@ -6724,10 +7087,40 @@ export function createKingsCodeRpcSessionLayer(
             catch: (cause) => (cause instanceof Error ? cause : new Error(String(cause))),
           });
 
+        const closedDeferred = yield* Deferred.make<never, ConnectionAttemptError>();
+        let sessionActive = true;
+        let unlistenConnectionState: () => void = () => undefined;
+        let unlistenAuthError: () => void = () => undefined;
+        // Registered before connect, bootstrap, and subscription finalizers so LIFO teardown
+        // disposes owned per-connection clients (or resets the local singleton) even if connect fails.
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => {
+            sessionActive = false;
+            unlistenAuthError();
+            unlistenConnectionState();
+            if (ownsDaemonClient) {
+              daemonClient.dispose();
+            } else if (typeof daemonClient.resetConnection === "function") {
+              daemonClient.resetConnection("KingsCode session closed");
+            }
+          }),
+        );
+
         yield* Effect.tryPromise({
           try: () => daemonClient.ensureConnected(),
-          catch: (cause) =>
-            new ConnectionTransientError({
+          catch: (cause) => {
+            if (cause instanceof DaemonAuthError) {
+              if (matchesBrowserDaemon) {
+                notifyBrowserSessionLost();
+              }
+              return new ConnectionBlockedError({
+                reason: "authentication",
+                detail: cause.message,
+                hop: "server",
+                via: "direct",
+              });
+            }
+            return new ConnectionTransientError({
               reason: "transport",
               detail:
                 cause instanceof Error
@@ -6735,12 +7128,41 @@ export function createKingsCodeRpcSessionLayer(
                   : `Could not connect to KingsCode daemon for ${connection.label}.`,
               hop: "server",
               via: "direct",
-            }),
+            });
+          },
         });
 
-        const closedDeferred = yield* Deferred.make<never, ConnectionTransientError>();
-        let sessionActive = true;
-        const unlistenConnectionState =
+        const unregisterDaemonClient = registerKingsCodeDaemonClient(
+          connection.environmentId,
+          daemonClient,
+        );
+        yield* Effect.addFinalizer(() => Effect.sync(unregisterDaemonClient));
+
+        // Listen for mid-session revocation (`auth_err`) before socket disconnect so the
+        // supervisor enters the blocked auth-error state instead of retrying forever.
+        unlistenAuthError =
+          typeof daemonClient.onAuthError === "function"
+            ? daemonClient.onAuthError((authError) => {
+                if (matchesBrowserDaemon) {
+                  notifyBrowserSessionLost();
+                }
+                if (sessionActive) {
+                  Deferred.doneUnsafe(
+                    closedDeferred,
+                    Exit.fail(
+                      new ConnectionBlockedError({
+                        reason: "authentication",
+                        detail: authError.message,
+                        hop: "server",
+                        via: "direct",
+                      }),
+                    ),
+                  );
+                }
+              })
+            : () => undefined;
+
+        unlistenConnectionState =
           typeof daemonClient.onConnectionStateChange === "function"
             ? daemonClient.onConnectionStateChange((nextState) => {
                 if (sessionActive && nextState === "disconnected") {
@@ -6758,17 +7180,6 @@ export function createKingsCodeRpcSessionLayer(
                 }
               })
             : () => undefined;
-        // Registered before bootstrap and subscription finalizers so LIFO teardown resets
-        // any wedged WebSocket after subscriptions clean up, and also resets on bootstrap failure.
-        yield* Effect.addFinalizer(() =>
-          Effect.sync(() => {
-            sessionActive = false;
-            unlistenConnectionState();
-            if (typeof daemonClient.resetConnection === "function") {
-              daemonClient.resetConnection("KingsCode session closed");
-            }
-          }),
-        );
 
         let cachedInfo: SystemInfo;
         let cachedEnvHealth: EnvHealth;
@@ -7139,7 +7550,9 @@ export function createKingsCodeRpcSessionLayer(
             runDaemonRpc<SystemKeybindingsGetResult>("system.keybindings_get").pipe(
               Effect.catch(() => Effect.succeed<SystemKeybindingsGetResult>({ rules: [] })),
             ),
-            Effect.promise(() => listAvailableEditorsNative()),
+            isLocalConnection
+              ? Effect.promise(() => listAvailableEditorsNative())
+              : Effect.succeed<ReadonlyArray<EditorId>>([]),
           ]).pipe(
             Effect.mapError(
               (cause) =>
@@ -7154,7 +7567,7 @@ export function createKingsCodeRpcSessionLayer(
 
         cachedInfo = info;
         cachedEnvHealth = envHealth;
-        setCachedKingsCodeEnvHealth(envHealth);
+        setCachedKingsCodeEnvHealth(connection.environmentId, envHealth);
         cachedAppSettings = settingsRes.settings;
         cachedServerSettings = yield* decodeStoredUiServerSettings(uiSettingsRes.settings);
         const compiledInitialKeybindings = compileKeybindingsWithIssues(keybindingsRes.rules);
@@ -7230,6 +7643,16 @@ export function createKingsCodeRpcSessionLayer(
             latestVersionsByAgentId,
             skillCatalog,
             cachedAvailableEditors,
+            {
+              environmentId: connection.environmentId,
+              label: connection.descriptor?.label || connection.label,
+              ...(connection.descriptor
+                ? { capabilities: connection.descriptor.capabilities }
+                : {}),
+              ...(connection.descriptor?.platform.machine
+                ? { machine: connection.descriptor.platform.machine }
+                : {}),
+            },
           );
         let latestServerConfig = buildServerConfig();
         // Every open server-config stream, so settings and provider changes reach the UI live.
@@ -7280,6 +7703,7 @@ export function createKingsCodeRpcSessionLayer(
           }
         };
         const refreshAvailableEditors = () => {
+          if (!isLocalConnection) return;
           void listAvailableEditorsNative()
             .then(updateAvailableEditors)
             .catch(() => {});
@@ -7288,10 +7712,13 @@ export function createKingsCodeRpcSessionLayer(
           refresh: true,
         }).pipe(
           Effect.andThen((refreshedHealth) =>
-            Effect.promise(() => listAvailableEditorsNative()).pipe(
+            (isLocalConnection
+              ? Effect.promise(() => listAvailableEditorsNative())
+              : Effect.succeed<ReadonlyArray<EditorId>>([])
+            ).pipe(
               Effect.map((nextEditors) => {
                 cachedEnvHealth = refreshedHealth;
-                setCachedKingsCodeEnvHealth(refreshedHealth);
+                setCachedKingsCodeEnvHealth(connection.environmentId, refreshedHealth);
                 updateAvailableEditors(nextEditors);
               }),
             ),
@@ -7523,9 +7950,102 @@ export function createKingsCodeRpcSessionLayer(
             }
           },
         });
-        setActiveKingsCodePullRequests(pullRequests);
-        yield* Effect.addFinalizer(() => Effect.sync(() => setActiveKingsCodePullRequests(null)));
-        const previewRegistry = createKingsCodePreviewRegistry();
+        setActiveKingsCodePullRequests(pullRequests, connection.environmentId);
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() =>
+            setActiveKingsCodePullRequests(null, connection.environmentId, pullRequests),
+          ),
+        );
+        const openPreviewForward = Effect.fn("kingsCodeAdapter.openPreviewForward")(function* ({
+          port,
+          host,
+        }: PreviewLoopbackTarget) {
+          const desktopBridge = isTauriRuntime() ? window.desktopBridge : undefined;
+          const target = connection.target;
+          if (desktopBridge && target._tag === "SshConnectionTarget") {
+            // The catalog depends on this adapter's runtime, and is ready by the first preview.
+            const { environmentCatalog } = yield* Effect.tryPromise(
+              () => import("../connection/catalog"),
+            );
+            const entry = appAtomRegistry
+              .get(environmentCatalog.catalogValueAtom)
+              .entries.get(connection.environmentId);
+            const route =
+              entry &&
+              [entry, ...(entry.alternateRoutes ?? [])].find(
+                ({ target: candidate }) =>
+                  candidate._tag === "SshConnectionTarget" &&
+                  candidate.connectionId === target.connectionId,
+              );
+            const profile = route && Option.getOrUndefined(route.profile);
+            if (profile?._tag !== "SshConnectionProfile") {
+              return yield* Effect.fail(new Error("The SSH preview target is unavailable."));
+            }
+            const sshTarget = profile.target;
+            const { localPort } = yield* Effect.tryPromise(() =>
+              desktopBridge.openSshPreviewForward(sshTarget, port, host),
+            );
+            return {
+              baseUrl: `http://127.0.0.1:${localPort}/`,
+              close: Effect.ignore(
+                Effect.tryPromise(() => desktopBridge.closeSshPreviewForward(sshTarget, localPort)),
+              ),
+            };
+          }
+
+          const auth = connection.httpAuthorization;
+          if (!browserDaemon && (!desktopBridge || auth?._tag !== "Bearer")) {
+            return yield* Effect.fail(
+              new Error("Preview forwarding is unavailable on this connection."),
+            );
+          }
+
+          const request: PreviewOpenTunnelParams = {
+            port,
+            ...(host === undefined ? {} : { host }),
+          };
+          const { token, proxyPath, tunnelPath } = yield* runDaemonRpc<PreviewOpenTunnelResult>(
+            "preview.open_tunnel",
+            request,
+          );
+          const closeRequest: PreviewCloseTunnelParams = { token };
+          const closeTunnel = Effect.ignore(
+            runDaemonRpc<PreviewCloseTunnelResult>("preview.close_tunnel", closeRequest),
+          );
+          if (desktopBridge && auth?._tag === "Bearer") {
+            const { localPort } = yield* Effect.tryPromise(() =>
+              desktopBridge.openPreviewTunnelProxy({
+                httpBaseUrl: connection.httpBaseUrl,
+                bearerToken: auth.token,
+                tunnelPath,
+              }),
+            ).pipe(Effect.onError(() => closeTunnel));
+            return {
+              baseUrl: `http://127.0.0.1:${localPort}/`,
+              close: Effect.ignore(
+                Effect.tryPromise(() => desktopBridge.closePreviewTunnelProxy(localPort)),
+              ).pipe(Effect.andThen(closeTunnel)),
+            };
+          }
+          return {
+            baseUrl: `${new URL(connection.httpBaseUrl).origin}${proxyPath}`,
+            close: closeTunnel,
+          };
+        });
+        const localPreview = isLocalConnection || isDesktopLocalConnectionTarget(connection.target);
+        const previewRegistry = createKingsCodePreviewRegistry(
+          localPreview
+            ? {}
+            : {
+                openForward: openPreviewForward,
+                defaultForwardHost:
+                  isTauriRuntime() && connection.target._tag === "SshConnectionTarget"
+                    ? "127.0.0.1"
+                    : undefined,
+              },
+        );
+        // Revoke tunnel leases while the daemon client is still available.
+        yield* Effect.addFinalizer(() => previewRegistry.dispose);
         const previewEventSubscribers = new Set<(event: PreviewEvent) => void>();
         let previewTopicUnlisten: (() => void) | null = null;
         const isBrowserUnavailableError = (cause: unknown): boolean => {
@@ -7543,6 +8063,12 @@ export function createKingsCodeRpcSessionLayer(
         const localServerSubscribers = new Set<(list: DiscoveredLocalServerList) => void>();
         let latestLocalServers: DiscoveredLocalServerList | null = null;
         let localServerTopicUnlisten: (() => void) | null = null;
+        const authAccessSubscribers = new Set<{
+          readonly onEvent: (event: AuthAccessStreamEvent) => void;
+          readonly onError: (error: AuthAccessStreamError) => void;
+        }>();
+        let latestAuthAccessSnapshotEvent: AuthAccessStreamEvent | null = null;
+        let authAccessTopicUnlisten: (() => void) | null = null;
         const mapDaemonLocalServers = (
           result: LocalServersListResult,
         ): DiscoveredLocalServerList => ({
@@ -7571,6 +8097,12 @@ export function createKingsCodeRpcSessionLayer(
             if (localServerTopicUnlisten) {
               localServerTopicUnlisten();
               localServerTopicUnlisten = null;
+            }
+            authAccessSubscribers.clear();
+            latestAuthAccessSnapshotEvent = null;
+            if (authAccessTopicUnlisten) {
+              authAccessTopicUnlisten();
+              authAccessTopicUnlisten = null;
             }
           }),
         );
@@ -8512,7 +9044,7 @@ export function createKingsCodeRpcSessionLayer(
               await daemonClient.request("thread.delete", {
                 threadId: cmd.threadId,
               });
-              previewRegistry.closeThread(cmd.threadId);
+              await Effect.runPromise(previewRegistry.close({ threadId: cmd.threadId }));
               return { sequence: 0 };
             }
             case "message.dispatch": {
@@ -9625,7 +10157,11 @@ export function createKingsCodeRpcSessionLayer(
                   };
                 };
                 const unregisterHistoryLoader = acceptBoundedSnapshot
-                  ? registerThreadHistoryLoader(threadId, loadEarlierHistory)
+                  ? registerThreadHistoryLoader(
+                      threadId,
+                      loadEarlierHistory,
+                      connection.httpBaseUrl,
+                    )
                   : () => undefined;
 
                 // Refresh this parent stream whenever one of its `app_owned` subagent children updates.
@@ -9863,6 +10399,172 @@ export function createKingsCodeRpcSessionLayer(
           }
           return { item };
         };
+
+        const supportsPeerLinks =
+          connection.descriptor?.capabilities.kingsCodePeerLinkProtocol === 1;
+        const runPeerRpc = <A>(
+          method: string,
+          payload: unknown,
+          convert: (reply: A) => unknown = (reply) => reply,
+        ) =>
+          Effect.tryPromise({
+            try: async () => convert(await daemonClient.request<A>(method, payload)),
+            catch: (error) => mapPeerRpcError(method, error),
+          });
+
+        const subscribePeerThread = (input: PeerLinkThreadInput) =>
+          Stream.callback<OrchestrationV2ThreadStreamItem, Error>((queue) =>
+            Effect.acquireRelease(
+              Effect.sync(() => {
+                const method = WS_METHODS.peerLinksSubscribeThread;
+                const subscriptionId = randomUUID();
+                const params = { subscriptionId };
+                const fold = createIncrementalThreadProjection();
+                let live: Parameters<typeof applyDurableEventToLiveMetadata>[1] | null = null;
+                let historyStartTurnIndex: number | null = null;
+                let snapshotSequence = 0;
+                let lastSeenSequence = 0;
+                const deltaIndex = new Map<string, number>();
+                let timer: ReturnType<typeof setTimeout> | undefined;
+                let closed = false;
+                let disconnected = false;
+                const emit = () => {
+                  clearTimeout(timer);
+                  timer = undefined;
+                  if (closed || !live?.currentThread) return;
+                  Queue.offerUnsafe(queue, {
+                    kind: "snapshot",
+                    // A bounded window keeps the same revision while its live contents change.
+                    // This lets the linked-thread reducer retain older pages it already loaded.
+                    snapshotSequence,
+                    historyCursor: threadHistoryCursor(historyStartTurnIndex),
+                    hasMoreHistory: historyStartTurnIndex !== null,
+                    projection: fold.build({
+                      thread: live.currentThread,
+                      turns: live.currentTurns,
+                      inFlight: live.currentInFlight,
+                      liveDeltas: live.currentLiveDeltas,
+                      historyStartTurnIndex,
+                    }),
+                  });
+                };
+                const seed = (snapshot: ThreadSubscribeResult) => {
+                  const isInitial = live === null;
+                  const nextBoundary = snapshot.historyStartTurnIndex ?? null;
+                  if (isInitial || nextBoundary !== historyStartTurnIndex) {
+                    snapshotSequence = snapshot.lastReplayedSeq;
+                  }
+                  historyStartTurnIndex = nextBoundary;
+                  lastSeenSequence = snapshot.lastReplayedSeq;
+                  fold.reset(snapshot.events);
+                  live = {
+                    currentThread: snapshot.thread,
+                    currentTurns: [...snapshot.turns],
+                    currentInFlight: snapshot.inFlight,
+                    currentLiveDeltas: [],
+                    setLiveDeltas(next) {
+                      this.currentLiveDeltas = next;
+                      indexCoalescedLiveDeltas(deltaIndex, next);
+                    },
+                  };
+                  deltaIndex.clear();
+                  emit();
+                  if (isInitial) Queue.offerUnsafe(queue, { kind: "synchronized" });
+                };
+                const fail = (error: Error) => {
+                  if (closed) return;
+                  closed = true;
+                  clearTimeout(timer);
+                  Queue.failCauseUnsafe(queue, Cause.fail(error));
+                };
+                const apply = (event: PeerThreadTopicEvent) => {
+                  if (closed) return;
+                  if (event.kind === "error") {
+                    const { reason, label, message } = asConfigRecord(event.error);
+                    const decoded = decodePeerThreadError({
+                      _tag: "PeerLinkThreadReadError",
+                      reason,
+                      label,
+                      message,
+                    });
+                    fail(Option.getOrElse(decoded, peerThreadUnavailable));
+                    return;
+                  }
+                  if (event.kind === "snapshot") {
+                    seed(event.snapshot);
+                    return;
+                  }
+                  if (!live) return;
+                  if (event.kind === "durable") {
+                    if (event.record.seq <= lastSeenSequence) return;
+                    lastSeenSequence = event.record.seq;
+                    fold.appendEvent(event.record);
+                    applyDurableEventToLiveMetadata(event.record.event, live);
+                  } else if (event.kind === "delta") {
+                    if (event.delta.kind === "background_tasks_changed") {
+                      live.currentInFlight = {
+                        ...live.currentInFlight,
+                        backgroundTasks: event.delta.tasks,
+                      };
+                    } else {
+                      appendCoalescedLiveDelta(live.currentLiveDeltas, deltaIndex, event.delta);
+                    }
+                  }
+                  timer ??= setTimeout(emit, 0);
+                };
+                // Topic pushes can land in the same socket tick as the response.
+                const buffered: PeerThreadTopicEvent[] = [];
+                const unlisten = daemonClient.subscribeTopic(
+                  `peer-thread:${subscriptionId}`,
+                  (raw) => {
+                    if (closed || disconnected) return;
+                    const event = raw as PeerThreadTopicEvent;
+                    if (live === null) buffered.push(event);
+                    else apply(event);
+                  },
+                );
+                let wasConnected = false;
+                const unlistenState = daemonClient.onConnectionStateChange?.((state) => {
+                  if (state === "connected") wasConnected = true;
+                  else if (wasConnected) {
+                    disconnected = true;
+                    fail(peerThreadUnavailable());
+                  }
+                });
+                const opening = daemonClient.request<{ snapshot: ThreadSubscribeResult }>(method, {
+                  ...input,
+                  ...params,
+                });
+                void opening
+                  .then(({ snapshot }) => {
+                    if (closed || disconnected) return;
+                    seed(snapshot);
+                    for (const event of buffered.splice(0)) apply(event);
+                  })
+                  .catch((error) => {
+                    if (!closed) fail(mapPeerRpcError(method, error));
+                  });
+                return () => {
+                  closed = true;
+                  clearTimeout(timer);
+                  buffered.length = 0;
+                  unlisten();
+                  unlistenState?.();
+                  const unsubscribe = () =>
+                    disconnected
+                      ? undefined
+                      : daemonClient.request("peerLinks.unsubscribeThread", params);
+                  // A connected daemon can cancel an opening topic immediately. If the socket
+                  // was still opening, wait for the reply so cancel cannot overtake subscribe.
+                  const cleanup = wasConnected
+                    ? unsubscribe()
+                    : opening.then(unsubscribe, () => undefined);
+                  void cleanup?.catch(() => undefined);
+                };
+              }),
+              (cleanup) => Effect.sync(cleanup),
+            ),
+          );
 
         const createCommandOutputStream = (
           input: OrchestrationV2SubscribeCommandOutputInput,
@@ -10543,6 +11245,95 @@ export function createKingsCodeRpcSessionLayer(
           }
 
           switch (method) {
+            case WS_METHODS.peerLinksList:
+              return supportsPeerLinks
+                ? runPeerRpc(method, payload ?? {}, decodePeerLinks)
+                : Effect.succeed({ links: [] });
+            case WS_METHODS.peerLinksNames:
+              return supportsPeerLinks
+                ? runPeerRpc(method, payload ?? {})
+                : Effect.succeed({ links: [] });
+            case WS_METHODS.peerLinksLink:
+              return supportsPeerLinks
+                ? runPeerRpc(method, payload, decodePeerLink)
+                : answerUnsupportedRpc(method);
+            case WS_METHODS.peerLinksUnlink:
+              return supportsPeerLinks ? runPeerRpc(method, payload) : answerUnsupportedRpc(method);
+            case WS_METHODS.peerLinksPairClient:
+            case WS_METHODS.peerLinksPairLink:
+              return supportsPeerLinks
+                ? runPeerRpc(method, payload, decodePeerPairing)
+                : answerUnsupportedRpc(method);
+            case WS_METHODS.peerLinksAnswerRequest:
+              return supportsPeerLinks
+                ? runPeerRpc(method, payload, () => undefined)
+                : answerUnsupportedRpc(method);
+            case WS_METHODS.peerLinksSubscribeThread:
+              return supportsPeerLinks
+                ? subscribePeerThread(payload as PeerLinkThreadInput)
+                : Stream.fail(
+                    new PeerLinkThreadReadError({
+                      reason: "disabled",
+                      label: null,
+                      message: "Linked threads are unavailable on this daemon.",
+                    }),
+                  );
+            case WS_METHODS.peerLinksThreadHistoryPage:
+              return supportsPeerLinks
+                ? runPeerRpc(
+                    method,
+                    payload,
+                    (page: PeerThreadHistoryReply): OrchestrationV2ThreadHistoryPage => {
+                      const projection = buildThreadProjection(page);
+                      const nextCursor = threadHistoryCursor(page.historyStartTurnIndex ?? null);
+                      return {
+                        snapshotSequence: page.snapshotSequence,
+                        items: projection.visibleTurnItems,
+                        nextCursor,
+                        hasMoreHistory: nextCursor !== null,
+                        ...(projection.subagents.length > 0
+                          ? { subagents: projection.subagents }
+                          : {}),
+                      };
+                    },
+                  )
+                : answerUnsupportedRpc(method);
+            case WS_METHODS.peerLinksThreadItem:
+              return supportsPeerLinks
+                ? runPeerRpc(
+                    method,
+                    payload,
+                    ({
+                      snapshot,
+                      toolOutput,
+                    }: PeerThreadItemReply): OrchestrationV2GetTurnItemResult => {
+                      const { itemId } = payload as PeerLinkThreadItemInput;
+                      const projection = buildThreadProjectionWithClipping(snapshot, false);
+                      const item =
+                        projection.turnItems.find((entry) => entry.id === itemId) ?? null;
+                      if (
+                        toolOutput?.found &&
+                        item &&
+                        (item.type === "command_execution" || item.type === "dynamic_tool")
+                      ) {
+                        const fullText = extractRawOutputText(
+                          toolOutput.output,
+                          toolOutput.rawOutput,
+                        );
+                        if (fullText.length > 0) {
+                          const text = capFullTurnItemOutput(fullText);
+                          return {
+                            item:
+                              item.type === "dynamic_tool"
+                                ? { ...item, output: replaceToolOutputText(item.output, text) }
+                                : { ...item, output: text },
+                          };
+                        }
+                      }
+                      return { item };
+                    },
+                  )
+                : answerUnsupportedRpc(method);
             case WS_METHODS.serverGetConfig:
               return Effect.succeed(latestServerConfig);
             case WS_METHODS.serverProbe:
@@ -11076,6 +11867,11 @@ export function createKingsCodeRpcSessionLayer(
                 }),
               );
             case WS_METHODS.shellOpenInEditor: {
+              if (!isLocalConnection) {
+                return Effect.fail(
+                  new Error("Open in editor is only available for this computer."),
+                );
+              }
               const { cwd, editor } = (payload ?? {}) as {
                 readonly cwd: string;
                 readonly editor: string;
@@ -11571,20 +12367,16 @@ export function createKingsCodeRpcSessionLayer(
                 })),
               );
             }
-            case WS_METHODS.filesystemBrowse:
-              return Effect.tryPromise({
-                try: () => {
-                  const input = payload as {
-                    readonly partialPath: string;
-                    readonly cwd?: string;
-                  };
-                  return invoke<FilesystemBrowseResult>("filesystem_browse", {
-                    partialPath: input.partialPath,
-                    cwd: input.cwd ?? null,
-                  });
-                },
-                catch: (cause) => (cause instanceof Error ? cause : new Error(String(cause))),
+            case WS_METHODS.filesystemBrowse: {
+              const input = payload as {
+                readonly partialPath: string;
+                readonly cwd?: string;
+              };
+              return runDaemonRpc<FilesystemBrowseResult>("filesystem.browse", {
+                partialPath: input.partialPath,
+                ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
               });
+            }
             case WS_METHODS.filesystemGetMetadata: {
               const input = payload as FilesystemGetMetadataInput;
               return runDaemonRpc<DaemonWorkspaceGetMetadataResult>("workspace.get_metadata", {
@@ -12702,6 +13494,87 @@ export function createKingsCodeRpcSessionLayer(
                 ),
               );
             }
+            case WS_METHODS.subscribeAuthAccess: {
+              return Stream.callback<AuthAccessStreamEvent, AuthAccessStreamError>((queue) =>
+                Effect.acquireRelease(
+                  Effect.sync(() => {
+                    let active = true;
+                    const subscriber = {
+                      onEvent: (event: AuthAccessStreamEvent) => {
+                        if (!active) return;
+                        Queue.offerUnsafe(queue, event);
+                      },
+                      onError: (error: AuthAccessStreamError) => {
+                        if (!active) return;
+                        Queue.failCauseUnsafe(queue, Cause.fail(error));
+                      },
+                    };
+                    const wasEmpty = authAccessSubscribers.size === 0;
+                    authAccessSubscribers.add(subscriber);
+                    if (latestAuthAccessSnapshotEvent !== null) {
+                      Queue.offerUnsafe(queue, latestAuthAccessSnapshotEvent);
+                    }
+                    if (wasEmpty) {
+                      // Register topic listener before sending the subscribe RPC so the initial
+                      // snapshot frame cannot race ahead of listener attachment.
+                      authAccessTopicUnlisten = daemonClient.subscribeTopic(
+                        "auth.access",
+                        (raw) => {
+                          const decoded = decodeAuthAccessStreamEvent(raw);
+                          if (decoded === null) {
+                            console.warn("[KingsCode] Ignored malformed auth.access event:", raw);
+                            return;
+                          }
+                          const previousSnapshot =
+                            latestAuthAccessSnapshotEvent?.type === "snapshot"
+                              ? latestAuthAccessSnapshotEvent.payload
+                              : EMPTY_AUTH_ACCESS_SNAPSHOT;
+                          latestAuthAccessSnapshotEvent = {
+                            version: 1,
+                            revision: decoded.revision,
+                            type: "snapshot",
+                            payload: applyAuthAccessStreamEvent(previousSnapshot, decoded),
+                          };
+                          for (const sub of authAccessSubscribers) {
+                            sub.onEvent(decoded);
+                          }
+                        },
+                      );
+                      void daemonClient
+                        .request<{ readonly subscribed?: boolean }>("auth.access_subscribe", {})
+                        .catch((err) => {
+                          const mapped = mapAuthAccessSubscribeError(err);
+                          latestAuthAccessSnapshotEvent = null;
+                          if (authAccessTopicUnlisten) {
+                            authAccessTopicUnlisten();
+                            authAccessTopicUnlisten = null;
+                          }
+                          const pending = [...authAccessSubscribers];
+                          authAccessSubscribers.clear();
+                          for (const sub of pending) {
+                            sub.onError(mapped);
+                          }
+                        });
+                    }
+                    return () => {
+                      active = false;
+                      const hadSubscriber = authAccessSubscribers.delete(subscriber);
+                      if (hadSubscriber && authAccessSubscribers.size === 0) {
+                        latestAuthAccessSnapshotEvent = null;
+                        if (authAccessTopicUnlisten) {
+                          authAccessTopicUnlisten();
+                          authAccessTopicUnlisten = null;
+                        }
+                        void daemonClient
+                          .request("auth.access_unsubscribe", {})
+                          .catch(() => undefined);
+                      }
+                    };
+                  }),
+                  (cleanup) => Effect.sync(cleanup),
+                ),
+              );
+            }
             default:
               return answerUnsupportedRpc(method);
           }
@@ -12722,12 +13595,19 @@ export function createKingsCodeRpcSessionLayer(
         const probe = Effect.tryPromise({
           try: () => daemonClient.request<SystemInfo>("system.info"),
           catch: (cause) =>
-            new ConnectionTransientError({
-              reason: "transport",
-              detail: cause instanceof Error ? cause.message : String(cause),
-              hop: "server",
-              via: "direct",
-            }),
+            cause instanceof DaemonAuthError
+              ? new ConnectionBlockedError({
+                  reason: "authentication",
+                  detail: cause.message,
+                  hop: "server",
+                  via: "direct",
+                })
+              : new ConnectionTransientError({
+                  reason: "transport",
+                  detail: cause instanceof Error ? cause.message : String(cause),
+                  hop: "server",
+                  via: "direct",
+                }),
         }).pipe(Effect.asVoid);
 
         return {

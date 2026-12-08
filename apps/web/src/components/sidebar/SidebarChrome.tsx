@@ -1,10 +1,4 @@
-import {
-  ArrowLeftIcon,
-  ArrowRightIcon,
-  BotIcon,
-  ChartNoAxesColumnIcon,
-  SettingsIcon,
-} from "lucide-react";
+import { ArrowLeftIcon, ArrowRightIcon, ChartNoAxesColumnIcon, SettingsIcon } from "lucide-react";
 import type { ReactNode } from "react";
 import { T, useGT } from "gt-react";
 import { memo } from "react";
@@ -51,6 +45,7 @@ import { PullRequestGlyph } from "~/components/pullRequest/pullRequestIcons";
 import { observeResize } from "~/lib/observeResize";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import { KINGSCODE_SUPPORTS } from "../../kingsCodeFeatures";
+import { SidebarBotDock } from "../bots/SidebarBotDock";
 
 export const SidebarChromeHeader = memo(function SidebarChromeHeader({
   isElectron,
@@ -260,9 +255,9 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
     closeMobileSidebar();
     void navigate({ to: "/issues", search: readIssueListPreferences() });
   };
-  const handleBotsClick = () => {
+  const handleBotsClick = (botId?: string) => {
     closeMobileSidebar();
-    void navigate({ to: "/bots" });
+    void navigate({ to: "/bots", search: botId === undefined ? {} : { bot: botId } });
   };
   const handleSettingsClick = () => {
     closeMobileSidebar();
@@ -300,9 +295,7 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
             onClick={handleSettingsClick}
           />
           {KINGSCODE_SUPPORTS.bots ? <NotificationsInbox /> : null}
-          {KINGSCODE_SUPPORTS.bots ? (
-            <SidebarUtilityItem icon={<BotIcon />} label={gt("Bots")} onClick={handleBotsClick} />
-          ) : null}
+          {KINGSCODE_SUPPORTS.bots ? <SidebarBotDock onOpenBots={handleBotsClick} /> : null}
           {pullRequestsSupported ? (
             <SidebarUtilityItem
               icon={<PullRequestGlyph.pullRequest />}

@@ -11,12 +11,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::Json;
 use axum::body::{Body, Bytes};
-use axum::extract::{Path as AxumPath, State};
+use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use futures_util::{StreamExt, stream};
 use kingscode_core::{BlobRecord, CoreError};
 use kingscode_protocol::{AttachmentRef, EnvHealth, SystemInfo};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use uuid::Uuid;
@@ -53,18 +54,6 @@ impl CapabilityToken for AssetAccessToken {
     }
 }
 
-/// Short-lived reusable ticket for media / preview-stream WebSocket and HTTP routes.
-#[derive(Debug, Clone)]
-pub struct MediaTicket {
-    pub expires_at_ms: i64,
-}
-
-impl CapabilityToken for MediaTicket {
-    fn expires_at_ms(&self) -> i64 {
-        self.expires_at_ms
-    }
-}
-
 /// Drops every token that expired before `now_ms`, and reclaims excess map capacity once the
 /// map is mostly empty.
 pub fn prune_expired_tokens<T: CapabilityToken>(map: &mut HashMap<String, T>, now_ms: i64) {
@@ -96,11 +85,11 @@ pub fn insert_capability_token<T: CapabilityToken>(
     map.insert(token, value);
 }
 
-/// Prunes expired tokens from all capability maps.
+/// Prunes expired tokens from both capability maps and the remote-auth runtime.
 pub fn sweep_capability_tokens(state: &DaemonState, now_ms: i64) {
     prune_expired_tokens(&mut state.upload_tokens.lock(), now_ms);
     prune_expired_tokens(&mut state.asset_tokens.lock(), now_ms);
-    prune_expired_tokens(&mut state.media_tickets.lock(), now_ms);
+    state.auth.sweep(now_ms);
 }
 
 /// Sweeps expired capability tokens every `CAPABILITY_TOKEN_SWEEP_INTERVAL` until shutdown, so
@@ -344,8 +333,39 @@ fn map_platform_arch(arch: &str) -> &'static str {
     }
 }
 
-/// Returns the T3-compatible environment descriptor for `GET /.well-known/t3/environment`.
-pub async fn environment_descriptor_handler(State(state): State<Arc<DaemonState>>) -> Json<Value> {
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct EnvironmentDescriptorQuery {
+    peer_challenge: Option<String>,
+}
+
+/// Returns the public T3 descriptor, signing an optional peer challenge for the incoming Host.
+pub(crate) async fn environment_descriptor_handler(
+    State(state): State<Arc<DaemonState>>,
+    Query(query): Query<EnvironmentDescriptorQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let proof = if let Some(challenge) = query.peer_challenge {
+        let (Some(challenge), Some(host)) = (
+            crate::peer_identity::decode_challenge(&challenge),
+            headers.get(header::HOST),
+        ) else {
+            return (StatusCode::BAD_REQUEST, "Invalid peer challenge").into_response();
+        };
+        if !host
+            .to_str()
+            .is_ok_and(|value| state.exposure.policy().can_sign_peer_host(value))
+        {
+            return (StatusCode::FORBIDDEN, "Unadvertised peer authority").into_response();
+        }
+        Some(
+            state
+                .peer_identity
+                .sign(&state.environment_id, host.as_bytes(), &challenge),
+        )
+    } else {
+        None
+    };
     let info = state.system_info();
     let trimmed_version = info.version.trim();
     let server_version = if trimmed_version.is_empty() {
@@ -354,22 +374,36 @@ pub async fn environment_descriptor_handler(State(state): State<Arc<DaemonState>
         trimmed_version
     };
 
-    Json(json!({
+    let mut descriptor = json!({
         "environmentId": info.environment_id,
-        "label": "KingsCode Local",
+        "label": state.environment_label,
         "platform": {
             "os": map_platform_os(&info.os),
             "arch": map_platform_arch(&info.arch),
-            "machine": "desktop",
+            "machine": state.machine_kind,
         },
         "serverVersion": server_version,
         "orchestrationProtocolVersion": 2,
         "capabilities": {
             "repositoryIdentity": false,
             "connectionProbe": true,
+            "peerLinks": true,
+            "peerLinkPairingCodes": true,
+            "mcpModeLimitHeader": true,
+            "linkFence": true,
+            "linkThreadStream": true,
+            "linkClientPairing": true,
+            "linkPairingForLink": true,
+            "kingsCodePeerLinkProtocol": 1,
+            "peerPublicKey": state.peer_identity.public_key(),
             "threadStop": true,
         },
-    }))
+    });
+    if let (Some(proof), Some(fields)) = (proof, descriptor.as_object_mut()) {
+        fields.insert("peerIdentityProof".to_string(), Value::String(proof));
+        return ([(header::CACHE_CONTROL, "no-store")], Json(descriptor)).into_response();
+    }
+    Json(descriptor).into_response()
 }
 
 pub async fn health_handler() -> Json<Value> {
@@ -1017,40 +1051,6 @@ fn build_asset_response(
         h.insert(header::CONTENT_DISPOSITION, cd);
     }
     resp
-}
-
-/// Validates a short-lived media / preview-stream ticket without consuming it so a single ticket
-/// can cover WebSocket stream reconnects, uploads, and downloads until expiry.
-pub fn validate_media_ticket(state: &DaemonState, ticket: &str, now_ms: i64) -> bool {
-    let mut guard = state.media_tickets.lock();
-    prune_expired_tokens(&mut guard, now_ms);
-    match guard.get(ticket) {
-        Some(entry) => entry.expires_at_ms >= now_ms,
-        None => false,
-    }
-}
-
-/// `POST /api/auth/websocket-ticket` and `POST /api/auth/websocket-ticket/{use}`.
-///
-/// Mints a short-lived reusable ticket matching `AuthWebSocketTicketResult` in `@t3tools/contracts`.
-pub async fn websocket_ticket_handler(State(state): State<Arc<DaemonState>>) -> impl IntoResponse {
-    let now_ms = now_epoch_ms();
-    let expires_at_ms = now_ms.saturating_add(CAPABILITY_TOKEN_TTL_MS);
-    let ticket = Uuid::new_v4().to_string();
-    insert_capability_token(
-        &mut state.media_tickets.lock(),
-        ticket.clone(),
-        MediaTicket { expires_at_ms },
-        now_ms,
-    );
-    let expires_at = match jiff::Timestamp::from_millisecond(expires_at_ms) {
-        Ok(ts) => ts.to_string(),
-        Err(_) => jiff::Timestamp::now().to_string(),
-    };
-    Json(json!({
-        "ticket": ticket,
-        "expiresAt": expires_at,
-    }))
 }
 
 #[cfg(test)]

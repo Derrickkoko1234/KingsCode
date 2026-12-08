@@ -205,6 +205,45 @@ impl CoreDb {
         self.writer.close().await;
     }
 
+    /// Seeds a new desktop development instance with project data. Its identity, remote
+    /// credentials and exposure settings must be independent of the installed instance.
+    pub async fn seed_development_database(
+        src_db: &Path,
+        dest_dir: &Path,
+    ) -> Result<(), CoreError> {
+        if let Err(error) = ensure_dir_0700(dest_dir) {
+            return Err(error);
+        }
+        // Keep the unfiltered copy private and outside the daemon's startup path.
+        let staging = match tempfile::tempdir_in(dest_dir) {
+            Ok(directory) => directory,
+            Err(error) => return Err(CoreError::Io(format!("create seed directory: {error}"))),
+        };
+        let staged_path = staging.path().join(DB_FILENAME);
+        if let Err(error) = Self::snapshot_into(src_db, &staged_path).await {
+            return Err(error);
+        }
+        // Migrate older release databases before referencing the remote-control tables.
+        let staged = match Self::open(staging.path()).await {
+            Ok(database) => database,
+            Err(error) => return Err(error),
+        };
+        let reset = sqlx::raw_sql(
+            "DELETE FROM peer_link_requests; DELETE FROM peer_links; DELETE FROM auth_clients;
+             DELETE FROM auth_pairing_tokens; DELETE FROM environment_meta;",
+        )
+        .execute(staged.writer())
+        .await;
+        staged.close().await;
+        if let Err(error) = reset {
+            return Err(CoreError::Database(format!(
+                "clear remote access in development seed: {error}"
+            )));
+        }
+        // VACUUM INTO also discards free pages that held deleted credentials.
+        Self::snapshot_into(&staged_path, &dest_dir.join(DB_FILENAME)).await
+    }
+
     /// Writes a consistent copy of the database at `src_db` to `dest_db` with `VACUUM INTO`.
     ///
     /// The source is opened read-only, so this is safe while another KingsCode instance is

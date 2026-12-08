@@ -25,7 +25,7 @@ function stubPromptBridge() {
           requestId,
           destination,
           username: "julius",
-          prompt: `julius@${destination}'s password:`,
+          prompt: "Password:",
           expiresAt: "2999-01-01T00:00:00.000Z",
         });
       }
@@ -64,8 +64,9 @@ it("shows a prompt that arrived before the dialog mounted", async () => {
   using _queue = { [Symbol.dispose]: stopQueue };
 
   // The desktop asks while the app is still on a page without the dialog (pairing, sign-in).
-  bridge.prompt("ssh-1", "devbox");
+  bridge.prompt("ssh-1", "julius@devbox");
 
   await using screen = await render(<SshPasswordPromptDialog />);
-  await expect.element(screen.getByText("SSH verification required")).toBeVisible();
+  await expect.element(screen.getByText("julius@devbox", { exact: true })).toBeVisible();
+  bridge.settle("ssh-1");
 });

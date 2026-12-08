@@ -9,6 +9,8 @@ import { isLocalLoopbackHost, isPrivateNetworkHost } from "@t3tools/shared/hostC
 import type { ConnectionTarget } from "@t3tools/client-runtime/connection";
 
 import { isDesktopLocalConnectionTarget } from "~/connection/desktopLocal";
+import { isKingsCodeBrowserMode } from "~/client/daemonBootstrap";
+import { previewLoopbackTarget } from "~/client/kingsCodePreview";
 import { isElectron } from "~/env";
 import { readPreparedConnection } from "~/state/session";
 
@@ -70,12 +72,18 @@ export const tunnelsEnvironmentLoopback = (target: ConnectionTarget | undefined)
 const resolveLoopbackUrl = (
   environmentId: EnvironmentId,
   rawUrl: string,
-  tunnelled: boolean,
+  inPreview: boolean,
 ): string => {
   try {
     const normalizedUrl = normalizePreviewUrl(rawUrl);
     const parsed = new URL(normalizedUrl);
-    if (tunnelled || !isLoopbackHost(parsed.hostname)) return normalizedUrl;
+    if (
+      !isLoopbackHost(parsed.hostname) ||
+      (inPreview &&
+        (isElectron || (isKingsCodeBrowserMode() && previewLoopbackTarget(parsed) !== undefined)))
+    ) {
+      return normalizedUrl;
+    }
     const target = readPreparedConnection(environmentId)?.target;
     if (target && reachesEnvironmentLoopback(target)) return normalizedUrl;
     return resolveEnvironmentPortTarget(
@@ -95,9 +103,9 @@ const resolveLoopbackUrl = (
   }
 };
 
-/** The URL an in-app tab loads. A desktop webview keeps localhost; its partition reaches the environment. */
+/** Keeps discovered HTTP loopback URLs intact so the preview open path can forward them. */
 export const resolveDiscoveredServerUrl = (environmentId: EnvironmentId, rawUrl: string): string =>
-  resolveLoopbackUrl(environmentId, rawUrl, isElectron);
+  resolveLoopbackUrl(environmentId, rawUrl, true);
 
 /** The URL for the system browser, which has no tunnel and needs an address it can reach itself. */
 export const resolveExternalServerUrl = (environmentId: EnvironmentId, rawUrl: string): string =>

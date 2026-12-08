@@ -1601,6 +1601,29 @@ pub struct WorkspaceGetMetadataResult {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
+pub struct FilesystemBrowseParams {
+    pub partial_path: String,
+    #[serde(default)]
+    #[ts(optional)]
+    pub cwd: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct FilesystemBrowseEntry {
+    pub name: String,
+    pub full_path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct FilesystemBrowseResult {
+    pub parent_path: String,
+    pub entries: Vec<FilesystemBrowseEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
 pub struct GitCwdParams {
     pub cwd: String,
 }
@@ -2920,6 +2943,77 @@ pub struct LocalServersListResult {
     #[ts(type = "number")]
     pub scanned_at_ms: i64,
 }
+
+/// Parameters for opening a preview tunnel to a local server.
+/// Omit the loopback host to prefer IPv4 and fall back to IPv6.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewOpenTunnelParams {
+    /// Local TCP port to forward through the tunnel.
+    pub port: u16,
+    #[ts(optional)]
+    pub host: Option<String>,
+}
+
+/// Connection details returned when a preview tunnel is opened.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewOpenTunnelResult {
+    /// Token identifying the newly opened tunnel.
+    pub token: String,
+    /// Local TCP port forwarded by the tunnel.
+    pub port: u16,
+    /// Path used to connect to the tunnel.
+    pub tunnel_path: String,
+    /// Path used to access the preview through the proxy.
+    pub proxy_path: String,
+}
+
+impl std::fmt::Debug for PreviewOpenTunnelResult {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Both paths embed independently usable credentials.
+        formatter
+            .debug_struct("PreviewOpenTunnelResult")
+            .field("port", &self.port)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Parameters for closing an existing preview tunnel.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewCloseTunnelParams {
+    /// Token returned when the tunnel was opened.
+    pub token: String,
+}
+
+impl std::fmt::Debug for PreviewCloseTunnelParams {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PreviewCloseTunnelParams")
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn preview_debug_omits_credentials_and_paths() {
+    let opened = PreviewOpenTunnelResult {
+        token: String::from("secret-tunnel"),
+        port: 3000,
+        tunnel_path: String::from("/api/preview-tunnel/secret-tunnel"),
+        proxy_path: String::from("/api/preview-proxy/secret-proxy"),
+    };
+    assert!(!format!("{opened:?}").contains("secret"));
+    let closed = PreviewCloseTunnelParams {
+        token: opened.token,
+    };
+    assert!(!format!("{closed:?}").contains("secret"));
+}
+
+/// Empty response returned when a preview tunnel is closed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct PreviewCloseTunnelResult {}
 
 /// User consent preference for anonymous product telemetry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]

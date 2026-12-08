@@ -4,13 +4,14 @@
  * worktree setup scripts, and agent sessions.
  */
 
+import type { EnvironmentId } from "@t3tools/contracts";
 import type { ProjectListResult, ProjectUpdateResult } from "@kingscode/protocol";
 import { ClipboardPasteIcon, PlusIcon, Trash2Icon } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { T, useGT } from "gt-react";
 
 import { isKingsCodeDaemonActive } from "../../client/daemonBootstrap";
-import { getKingsCodeDaemonClient } from "../../client/daemonClient";
+import { requestKingsCodeEnvironment } from "../../client/daemonClient";
 import type { SidebarProjectGroupMember } from "../../sidebarProjectGrouping";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
@@ -33,9 +34,11 @@ function createRowId(): string {
 
 export function ProjectEnvVarsSection({
   projectId,
+  environmentId,
   members,
 }: {
   projectId: string;
+  readonly environmentId: EnvironmentId;
   members: ReadonlyArray<SidebarProjectGroupMember>;
 }) {
   const gt = useGT();
@@ -50,22 +53,15 @@ export function ProjectEnvVarsSection({
   const keyInputRefs = useRef(new Map<string, HTMLInputElement | null>());
   const valueInputRefs = useRef(new Map<string, HTMLInputElement | null>());
 
-  const memberIdsKey = members.map((m) => m.id).join(",");
-
   useEffect(() => {
     if (!daemonActive) return;
     let cancelled = false;
     setLoading(true);
     setError(null);
-    const client = getKingsCodeDaemonClient();
-    client
-      .request<ProjectListResult>("project.list", {})
+    requestKingsCodeEnvironment<ProjectListResult>(environmentId, "project.list", {})
       .then((res) => {
         if (cancelled) return;
-        const memberIdSet = new Set(members.map((m) => m.id));
-        const matched =
-          res.projects.find((p) => p.id === projectId) ??
-          res.projects.find((p) => memberIdSet.has(p.id));
+        const matched = res.projects.find((project) => project.id === projectId);
         const loaded = matched?.envVars ?? {};
         setSavedEnv(loaded);
         setRows(envMapToRows(loaded, () => createRowId()));
@@ -80,7 +76,7 @@ export function ProjectEnvVarsSection({
     return () => {
       cancelled = true;
     };
-  }, [daemonActive, memberIdsKey, projectId]);
+  }, [daemonActive, environmentId, projectId]);
 
   if (!daemonActive) {
     return null;
@@ -98,14 +94,11 @@ export function ProjectEnvVarsSection({
     }
     setSaving(true);
     setError(null);
-    const targetIds =
-      members.length > 0 ? Array.from(new Set(members.map((m) => m.id))) : [projectId];
     try {
-      const client = getKingsCodeDaemonClient();
       await Promise.all(
-        targetIds.map((id) =>
-          client.request<ProjectUpdateResult>("project.update", {
-            projectId: id,
+        members.map((member) =>
+          requestKingsCodeEnvironment<ProjectUpdateResult>(member.environmentId, "project.update", {
+            projectId: member.id,
             envVars: result.envVars,
           }),
         ),

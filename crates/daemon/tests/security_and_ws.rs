@@ -1,11 +1,14 @@
 //! Security, locking, and end-to-end WebSocket RPC integration tests for `kingscode-daemon`.
 
 use std::fmt::Debug;
+use std::time::Duration;
 
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
 use futures_util::{SinkExt, StreamExt};
-use kingscode_daemon::{DaemonConfig, DaemonError, DaemonHandle, build_router};
+use kingscode_core::NewAuthClient;
+use kingscode_daemon::auth::{generate_random_hex_256, sha256_hex};
+use kingscode_daemon::{DaemonConfig, DaemonError, DaemonHandle, MachineKind, build_router};
 use kingscode_protocol::{
     ApprovalDecision, ClientFrame, DurableEvent, ServerFrame, ThreadSubscribeResult,
 };
@@ -188,13 +191,23 @@ async fn environment_descriptor_and_cors_preflight() {
         let body_bytes = ok_or_panic(to_bytes(res.into_body(), 64 * 1024).await, "read body");
         let descriptor: Value =
             ok_or_panic(serde_json::from_slice(&body_bytes), "parse descriptor");
+        let sys_info = state.system_info();
+        assert!(
+            !sys_info.environment_id.is_empty(),
+            "system_info environment_id must not be empty"
+        );
+        assert_ne!(sys_info.environment_id, "kingscode-local");
         assert_eq!(
             descriptor.get("environmentId").and_then(Value::as_str),
-            Some("kingscode-local")
+            Some(sys_info.environment_id.as_str())
+        );
+        assert!(
+            !state.environment_label.is_empty(),
+            "environment_label must not be empty"
         );
         assert_eq!(
             descriptor.get("label").and_then(Value::as_str),
-            Some("KingsCode Local")
+            Some(state.environment_label.as_str())
         );
         assert_eq!(
             descriptor
@@ -291,7 +304,6 @@ async fn environment_descriptor_and_cors_preflight() {
     let rejected_cases = [
         (expected_host.as_str(), Some("https://evil.example")),
         (expected_host.as_str(), Some("null")),
-        (expected_host.as_str(), None),
         ("evil.com", Some("tauri://localhost")),
     ];
     for (host, origin) in rejected_cases {
@@ -314,6 +326,29 @@ async fn environment_descriptor_and_cors_preflight() {
             );
         }
     }
+
+    // Missing Origin on a protected endpoint reaches the auth layer (401 without credentials)
+    // and never receives CORS headers.
+    let missing_origin_health = ok_or_panic(
+        Request::builder()
+            .method(Method::GET)
+            .uri("/api/health")
+            .header(header::HOST, &expected_host)
+            .body(Body::empty()),
+        "build missing origin health req",
+    );
+    let missing_origin_res = ok_or_panic(
+        app.clone().oneshot(missing_origin_health).await,
+        "missing origin health oneshot",
+    );
+    assert_eq!(missing_origin_res.status(), StatusCode::UNAUTHORIZED);
+    assert!(
+        missing_origin_res
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .is_none(),
+        "missing-Origin response must not set Access-Control-Allow-Origin"
+    );
 
     handle.shutdown().await;
 }
@@ -357,6 +392,43 @@ async fn connect_ws_authenticated(
         }
     ));
     ws
+}
+
+#[tokio::test]
+async fn authenticated_websocket_closes_when_client_session_expires() {
+    let (_data_dir, _proj_dir, handle) = start_test_daemon(5_000).await;
+    let token = ok_or_panic(generate_random_hex_256(), "generate client token");
+    let now_ms = jiff::Timestamp::now().as_millisecond();
+    let expires_at_ms = now_ms + 1_000;
+    ok_or_panic(
+        handle
+            .state()
+            .store
+            .insert_auth_client(NewAuthClient {
+                id: "expiring-client".to_string(),
+                label: "Expiring test client".to_string(),
+                client_surface: "remote-desktop".to_string(),
+                token_hash: sha256_hex(&token),
+                scopes_json: r#"["orchestration:read"]"#.to_string(),
+                peer_environment_id: None,
+                mcp_access_json: None,
+                created_at_ms: now_ms,
+                expires_at_ms: Some(expires_at_ms),
+            })
+            .await,
+        "insert expiring client",
+    );
+
+    let mut ws = connect_ws_authenticated(&handle.bootstrap().ws_url, &token).await;
+    let frame = ok_or_panic(
+        tokio::time::timeout(Duration::from_secs(2), ws.next()).await,
+        "wait for session expiry",
+    );
+    assert!(matches!(frame, Some(Ok(WsMessage::Close(_)))));
+    assert!(jiff::Timestamp::now().as_millisecond() >= expires_at_ms);
+
+    drop(ws);
+    handle.shutdown().await;
 }
 
 async fn ws_rpc(
@@ -1360,4 +1432,97 @@ async fn ws_slow_rpc_does_not_block_concurrent_rpcs() {
     assert_eq!(slow_ref_name.as_deref(), Some("feat/concurrent-check"));
 
     handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn filesystem_browse_rpc_returns_host_directories() {
+    let (_data_dir, proj_dir, handle) = start_test_daemon(5_000).await;
+    let child_dir = proj_dir.path().join("nested");
+    ok_or_panic(std::fs::create_dir(&child_dir), "create nested folder");
+    ok_or_panic(
+        std::fs::write(proj_dir.path().join("notes.txt"), "not a folder"),
+        "create notes file",
+    );
+    let parent_path = ok_or_panic(
+        std::fs::canonicalize(proj_dir.path()),
+        "canonicalize browse parent",
+    )
+    .to_string_lossy()
+    .into_owned();
+    let full_path = ok_or_panic(
+        std::fs::canonicalize(&child_dir),
+        "canonicalize browse child",
+    )
+    .to_string_lossy()
+    .into_owned();
+    let bootstrap = handle.state().bootstrap();
+    let mut ws = connect_ws_authenticated(&bootstrap.ws_url, &bootstrap.token).await;
+    let mut events = Vec::new();
+
+    let result = ws_rpc(
+        &mut ws,
+        "filesystem-browse-1",
+        "filesystem.browse",
+        json!({ "partialPath": parent_path }),
+        &mut events,
+    )
+    .await;
+
+    assert_eq!(
+        result.get("parentPath").and_then(Value::as_str),
+        Some(parent_path.as_str())
+    );
+    let entries = some_or_panic(
+        result.get("entries").and_then(Value::as_array),
+        "browse entries",
+    );
+    assert_eq!(entries.len(), 1);
+    let entry = some_or_panic(entries.first(), "browse entry");
+    assert_eq!(entry.get("name").and_then(Value::as_str), Some("nested"));
+    assert_eq!(
+        entry.get("fullPath").and_then(Value::as_str),
+        Some(full_path.as_str())
+    );
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn environment_id_persists_across_restarts_and_differs_per_data_dir() {
+    let data_dir_a = ok_or_panic(tempfile::tempdir(), "data tempdir a");
+    let data_dir_b = ok_or_panic(tempfile::tempdir(), "data tempdir b");
+
+    // First boot on data_dir_a creates a persisted identity with the initial defaults.
+    let listener1 = ok_or_panic(TcpListener::bind("127.0.0.1:0").await, "bind 1");
+    let mut cfg1 = DaemonConfig::new(data_dir_a.path().to_path_buf(), "0.1.0-test");
+    cfg1.machine_kind = MachineKind::Server;
+    cfg1.label = Some("Build Box".to_string());
+    let handle1 = ok_or_panic(DaemonHandle::start(listener1, cfg1).await, "start daemon 1");
+    let id_a1 = handle1.state().environment_id.clone();
+    assert!(!id_a1.is_empty());
+    assert_eq!(handle1.state().system_info().environment_id, id_a1);
+    assert_eq!(handle1.state().environment_label, "Build Box");
+    assert_eq!(handle1.state().machine_kind, "server");
+    handle1.shutdown().await;
+
+    // Second boot on data_dir_a keeps the exact same identity and does not overwrite label/kind.
+    let listener2 = ok_or_panic(TcpListener::bind("127.0.0.1:0").await, "bind 2");
+    let mut cfg2 = DaemonConfig::new(data_dir_a.path().to_path_buf(), "0.1.0-test");
+    cfg2.machine_kind = MachineKind::Desktop;
+    cfg2.label = Some("Should Not Overwrite".to_string());
+    let handle2 = ok_or_panic(DaemonHandle::start(listener2, cfg2).await, "start daemon 2");
+    assert_eq!(handle2.state().environment_id, id_a1);
+    assert_eq!(handle2.state().system_info().environment_id, id_a1);
+    assert_eq!(handle2.state().environment_label, "Build Box");
+    assert_eq!(handle2.state().machine_kind, "server");
+    handle2.shutdown().await;
+
+    // A separate data dir gets a distinct environment id.
+    let listener3 = ok_or_panic(TcpListener::bind("127.0.0.1:0").await, "bind 3");
+    let cfg3 = DaemonConfig::new(data_dir_b.path().to_path_buf(), "0.1.0-test");
+    let handle3 = ok_or_panic(DaemonHandle::start(listener3, cfg3).await, "start daemon 3");
+    assert!(!handle3.state().environment_id.is_empty());
+    assert_ne!(handle3.state().environment_id, id_a1);
+    assert_eq!(handle3.state().machine_kind, "desktop");
+    handle3.shutdown().await;
 }

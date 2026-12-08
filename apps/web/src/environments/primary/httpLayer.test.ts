@@ -2,9 +2,12 @@ import type { DesktopBridge } from "@t3tools/contracts";
 import { afterEach, describe, expect, it, vi } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as Option from "effect/Option";
 import { HttpClient } from "effect/http";
 
-import { __resetDesktopPrimaryAuthForTests } from "./desktopAuth";
+import { setKingsCodeDaemonBootstrap } from "../../client/daemonBootstrap";
+import { parsePrimaryBearerTokenOption } from "../../connection/platform";
+import { __resetDesktopPrimaryAuthForTests, readDesktopPrimaryBearerToken } from "./desktopAuth";
 import * as PrimaryEnvironmentHttpLayer from "./httpLayer";
 
 function createSignal<A>() {
@@ -17,6 +20,7 @@ function createSignal<A>() {
 
 describe("primary environment HTTP layer", { concurrent: false }, () => {
   afterEach(() => {
+    setKingsCodeDaemonBootstrap(null);
     __resetDesktopPrimaryAuthForTests();
     Reflect.deleteProperty(globalThis, "window");
     vi.unstubAllGlobals();
@@ -82,4 +86,41 @@ describe("primary environment HTTP layer", { concurrent: false }, () => {
       expect(request.headers.get("authorization")).toBe("Bearer desktop-bearer-token");
     }).pipe(Effect.provide(PrimaryEnvironmentHttpLayer.layerForCurrentOrigin()));
   });
+
+  it.effect(
+    "uses the KingsCode daemon launch token as Bearer auth without cookies even when Tauri desktopBridge returns an empty bearer token",
+    () => {
+      const fetchMock = vi.fn().mockResolvedValue(new Response(null, { status: 200 }));
+      vi.stubGlobal("fetch", fetchMock);
+      setKingsCodeDaemonBootstrap({
+        httpUrl: "http://127.0.0.1:43123",
+        wsUrl: "ws://127.0.0.1:43123/ws",
+        token: "kingscode-launch-token",
+      });
+      Object.defineProperty(globalThis, "window", {
+        configurable: true,
+        value: {
+          location: {
+            href: "http://127.0.0.1:43123/settings/access",
+            origin: "http://127.0.0.1:43123",
+          },
+          desktopBridge: {
+            getLocalEnvironmentBearerToken: () => Promise.resolve(""),
+          } as unknown as DesktopBridge,
+        },
+      });
+
+      return Effect.gen(function* () {
+        const token = yield* Effect.promise(() => readDesktopPrimaryBearerToken());
+        expect(token).toBe("kingscode-launch-token");
+        expect(parsePrimaryBearerTokenOption(token)).toEqual(Option.some("kingscode-launch-token"));
+
+        yield* HttpClient.get("http://127.0.0.1:43123/api/auth/session");
+
+        const request = new Request(fetchMock.mock.calls[0]?.[0], fetchMock.mock.calls[0]?.[1]);
+        expect(request.credentials).toBe("omit");
+        expect(request.headers.get("authorization")).toBe("Bearer kingscode-launch-token");
+      }).pipe(Effect.provide(PrimaryEnvironmentHttpLayer.layerForCurrentOrigin()));
+    },
+  );
 });

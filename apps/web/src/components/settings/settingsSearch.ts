@@ -244,7 +244,15 @@ const FEATURE_SETTING_IDS: Readonly<
     "keep-threads-with-pull-requests",
     "pull-request-links-open-in-app",
   ],
-  remoteAccess: ["guest-links", "linked-environments-beta", "mobile-app"],
+  cloudRelay: [
+    "t3-connect",
+    "connect-device-approval",
+    "hold-webhooks-while-offline",
+    "publish-agent-activity",
+  ],
+  guestLinks: ["guest-links"],
+  peerLinks: ["linked-environments", "linked-environments-beta"],
+  mobileApp: ["mobile-app"],
   workflows: ["workflows-beta", "workflow-skipped-runs"],
   usageLimitExtras: ["usage-providers"],
   usageLimitRecovery: ["snooze-limited-threads", "auto-resume-limited-threads"],
@@ -1805,7 +1813,7 @@ export function filterAvailableSettingsSearchItems(
   const items: ReadonlyArray<SettingsSearchItem> = SETTINGS_SEARCH_ITEMS;
   return items.filter(
     (item) =>
-      (!item.cloudOnly || availability.hasCloudPublicConfig) &&
+      (!item.cloudOnly || (KINGSCODE_SUPPORTS.cloudRelay && availability.hasCloudPublicConfig)) &&
       (!item.environmentOnly || availability.hasEnvironment) &&
       (!item.providerSettingsOnly || availability.hasProviderSettingsEnvironment) &&
       (!item.localBackendManagementOnly || availability.canManageLocalBackend) &&
@@ -1814,7 +1822,8 @@ export function filterAvailableSettingsSearchItems(
       (!item.wslAvailableOnly || availability.isWslSettingsRowVisible) &&
       (!item.requiresThreadAutoSettlement || availability.hasThreadAutoSettlement) &&
       (!item.managedTunnelOnly || availability.managedTunnelActive === true) &&
-      (!item.peerLinksOnly || availability.hasPeerLinkHost === true) &&
+      (!item.peerLinksOnly ||
+        (KINGSCODE_SUPPORTS.peerLinks && availability.hasPeerLinkHost === true)) &&
       (!item.fastWorktreeCheckoutOnly ||
         availability.hasFastWorktreeCheckoutEnvironment === true) &&
       (!item.agentFeedbackOnly || availability.hasAgentFeedbackEnvironment === true) &&

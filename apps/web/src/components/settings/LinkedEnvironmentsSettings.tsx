@@ -6,6 +6,7 @@ import {
 } from "@t3tools/client-runtime/link-batch";
 import { ANOTHER_ADDRESS, linkRequestFailureMessage } from "@t3tools/client-runtime/link-request";
 import {
+  AuthAccessReadScope,
   AuthAccessWriteScope,
   type AuthMcpClientAccess,
   type EnvironmentId,
@@ -25,7 +26,7 @@ import { type ReactNode, useId, useRef, useState } from "react";
 
 import { requestConfirmDialog } from "~/confirmDialog";
 import { useEnvironment } from "~/state/environments";
-import { mintPairingCodeOn } from "~/state/peerPairingCode";
+import { mintPairingCodeOn, peerOrigins, usePeerLinkEndpoints } from "~/state/peerPairingCode";
 import {
   peerLinkEnvironment,
   useLinkableMachines,
@@ -279,6 +280,7 @@ export function LinkEnvironmentDialog({
   const [choice, setChoice] = useState<string | null>(prefill?.choice ?? null);
   const [address, setAddress] = useState(prefill?.address ?? "");
   const [pairingCode, setPairingCode] = useState("");
+  const [useProvidedCode, setUseProvidedCode] = useState(false);
   const [access, setAccess] = useState<AuthMcpClientAccess>("approval-required");
   const [busy, setBusy] = useState(false);
   // Machines whose minting already failed, so the dialog asks for a code instead.
@@ -286,7 +288,11 @@ export function LinkEnvironmentDialog({
   // Enter then a click can both run before a re-render; this guard is synchronous.
   const inFlight = useRef(false);
   const formId = useId();
-  const link = useAtomCommand(peerLinkEnvironment.link, { label: LINK_COMMAND_LABEL });
+  const link = useAtomCommand(peerLinkEnvironment.link, {
+    label: LINK_COMMAND_LABEL,
+    reportFailure: false,
+    reportDefect: false,
+  });
   const linkOnTarget = useAtomCommand(peerLinkEnvironment.link, {
     label: "link environment back",
     // The failure cause holds the request, and with it the code; keep it out of the console.
@@ -312,19 +318,23 @@ export function LinkEnvironmentDialog({
       : null;
   const machine = machines.find((candidate) => candidate.environmentId === selected) ?? null;
   const targetId = machine?.environmentId ?? null;
-  const connected = usePreparedConnection(targetId);
+  const connected = Option.getOrNull(usePreparedConnection(targetId));
   const mayMint = useEnvironmentScope(targetId, AuthAccessWriteScope);
-  // A picked machine that left the list has no address here either.
-  const needsAddress = selected !== null && (machine === null || machine.urls.length === 0);
+  const mayReadEndpoints = useEnvironmentScope(targetId, AuthAccessReadScope);
+  const inventory = usePeerLinkEndpoints(connected, open && mayReadEndpoints);
+  const knownUrls = peerOrigins([...inventory.urls, ...(machine?.urls ?? [])], false);
+  const needsAddress = selected !== null && knownUrls.length === 0;
+  const manualUrls = peerOrigins([address], true);
   // This client mints a code there when it is connected with a session that may
   // create pairing links, and only for its own addresses: anything can answer
   // as that machine at one typed in, so that one gets a code the user fetched.
   const canMint =
     targetId !== null &&
     !needsAddress &&
-    Option.isSome(connected) &&
+    connected?.descriptor?.capabilities.peerLinkPairingCodes === true &&
     mayMint &&
     !mintFailed.has(targetId);
+  const autoMint = canMint && !useProvidedCode;
   // Minting with this client's own session there comes first: it needs no third machine.
   const throughCandidate =
     prefilledThrough ?? (targetId === null || canMint ? null : (routes.get(targetId) ?? null));
@@ -347,17 +357,20 @@ export function LinkEnvironmentDialog({
       : null;
   const linkBack = useLinkBackOffers(environmentId, targetId === null ? [] : [targetId], open);
   const backOffer = linkBack.offerFor(targetId);
+  const backUrls = peerOrigins(linkBack.source?.urls ?? [], false);
   const ready =
     through !== null ||
     (selected !== null &&
-      (!needsAddress || address.trim().length > 0) &&
-      (canMint || pairingCode.trim().length > 0));
+      !inventory.pending &&
+      (!needsAddress || manualUrls.length > 0) &&
+      (autoMint || pairingCode.trim().length > 0));
   const handleOpenChange = (next: boolean) => {
     setOpen(next);
     if (!next) {
       setChoice(prefill?.choice ?? null);
       setAddress(prefill?.address ?? "");
       setPairingCode("");
+      setUseProvidedCode(false);
       setAccess("approval-required");
       setMintFailed(new Set());
       setThroughFailed(new Set());
@@ -371,7 +384,8 @@ export function LinkEnvironmentDialog({
       input: { environmentId: target.environmentId, access },
     });
     if (asked._tag === "Success" && asked.value.type === "credential") {
-      const [url, ...alternateUrls] = asked.value.urls;
+      // A loopback address on the intermediary does not identify a forward on this host.
+      const [url, ...alternateUrls] = peerOrigins(asked.value.urls, false);
       if (url !== undefined) {
         return {
           url,
@@ -395,7 +409,7 @@ export function LinkEnvironmentDialog({
   };
   // Settles to the code to link with, or null after reporting why there is none.
   const resolvePairingCode = async () => {
-    if (!canMint || targetId === null) return pairingCode.trim();
+    if (!autoMint || targetId === null) return pairingCode.trim();
     const minted = await mintPairingCodeOn(targetId, access);
     if (Result.isSuccess(minted)) return minted.success;
     setMintFailed((failed) => new Set(failed).add(targetId));
@@ -406,9 +420,8 @@ export function LinkEnvironmentDialog({
     return null;
   };
   const submit = async () => {
-    const [url, ...alternateUrls] =
-      machine === null || needsAddress ? [address.trim()] : machine.urls;
-    if (inFlight.current || !ready || url === undefined) return;
+    const [url, ...alternateUrls] = needsAddress ? manualUrls : knownUrls;
+    if (inFlight.current || !ready || (through === null && url === undefined)) return;
     inFlight.current = true;
     setBusy(true);
     const throughInput = through === null ? null : await resolveThrough(through);
@@ -418,15 +431,14 @@ export function LinkEnvironmentDialog({
         ? throughInput === null
           ? null
           : await link({ environmentId, input: { ...throughInput, access } })
-        : code === null
+        : code === null || url === undefined
           ? null
           : await link({
               environmentId,
               input: {
                 url,
                 ...(alternateUrls.length > 0 ? { alternateUrls } : {}),
-                // A typed address links alone: only this app's own addresses name a machine.
-                ...(machine === null || needsAddress
+                ...(machine === null
                   ? {}
                   : { expectedEnvironmentId: machine.environmentId, expectedLabel: machine.label }),
                 pairingCode: code,
@@ -438,12 +450,13 @@ export function LinkEnvironmentDialog({
       result?._tag === "Success" &&
       alsoLinkBack &&
       backOffer.kind === "offered" &&
+      backUrls.length > 0 &&
       linkBack.source !== null &&
       targetId !== null &&
       // A typed address can answer as another machine: the picked one links back only if it did.
       result.value.environmentId === targetId
         ? await linkWithMintedCode({
-            machine: linkBack.source,
+            machine: { ...linkBack.source, urls: backUrls },
             access,
             mint: mintPairingCodeOn,
             link: async (input) => {
@@ -523,7 +536,11 @@ export function LinkEnvironmentDialog({
                 disabled={busy}
                 onChange={(next) => {
                   // The opt-in names one machine: it does not carry over to another.
-                  if (next !== selected) setAlsoLinkBack(false);
+                  if (next !== selected) {
+                    setAlsoLinkBack(false);
+                    setPairingCode("");
+                    setUseProvidedCode(false);
+                  }
                   setChoice(next);
                 }}
               />
@@ -548,6 +565,7 @@ export function LinkEnvironmentDialog({
                 </span>
                 <Input
                   value={address}
+                  aria-invalid={address.trim().length > 0 && manualUrls.length === 0}
                   onChange={(event) => {
                     setAddress(event.target.value);
                     // Machines found after typing began must not hide the address being typed.
@@ -569,10 +587,18 @@ export function LinkEnvironmentDialog({
                 ) : null}
               </label>
             ) : null}
-            {needsAddress && through === null && address.trim() ? (
-              <LinkAddressWarning address={address} />
+            {needsAddress && through === null ? <LinkAddressWarning address={address} /> : null}
+            {canMint && through === null ? (
+              <label className="flex items-center gap-2 text-sm">
+                <Checkbox
+                  checked={useProvidedCode}
+                  disabled={busy}
+                  onCheckedChange={setUseProvidedCode}
+                />
+                <T>Use a pairing code I already have</T>
+              </label>
             ) : null}
-            {selected === null || canMint || through !== null ? null : (
+            {selected === null || autoMint || through !== null ? null : (
               <label className="block space-y-1.5">
                 <span className="block text-xs font-medium text-foreground">
                   <T>Pairing code</T>
@@ -582,7 +608,7 @@ export function LinkEnvironmentDialog({
                   onChange={(event) => setPairingCode(event.target.value)}
                   placeholder={
                     machine === null
-                      ? gt("From Sharing & access there, or t3 pair")
+                      ? gt("From Pair peer there, or kingscode pair --peer")
                       : gt("Paste the code")
                   }
                   disabled={busy}
@@ -593,15 +619,28 @@ export function LinkEnvironmentDialog({
                 {machine !== null ? (
                   <span className="block text-xs text-muted-foreground">
                     <T>
-                      Create a link on <Var>{machine.label}</Var>: Settings → Sharing & access →
-                      Authorized clients → Create link, then paste its code here.
+                      On <Var>{machine.label}</Var>, go to Settings → Sharing & access → Authorized
+                      clients → Pair peer, then paste its code here.
                     </T>
                   </span>
                 ) : null}
               </label>
             )}
             <LinkAccessPicker value={access} onChange={setAccess} disabled={busy} />
-            {machine === null || source === null ? null : backOffer.kind === "offered" ? (
+            {through === null && !autoMint && selected !== null ? (
+              <p className="text-xs text-muted-foreground">
+                <T>Choose the access level used to create the pairing code.</T>
+              </p>
+            ) : null}
+            {autoMint ? (
+              <p className="text-xs text-muted-foreground">
+                <T>
+                  The code grants access to all registered projects. Execution is worktree-only.
+                </T>
+              </p>
+            ) : null}
+            {machine === null || source === null ? null : backOffer.kind === "offered" &&
+              backUrls.length > 0 ? (
               <label className="flex cursor-pointer items-start gap-2.5 text-sm has-data-disabled:cursor-default">
                 <Checkbox
                   checked={alsoLinkBack}

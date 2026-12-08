@@ -3,7 +3,12 @@ import * as DateTime from "effect/DateTime";
 import { msg } from "gt-react";
 
 import { resolveDesktopPairingUrl, resolveHostedPairingUrl } from "./pairingUrls";
-import { getPairingTokenFromUrl, setPairingTokenOnUrl } from "@t3tools/shared/remote";
+import {
+  getPairingTokenFromUrl,
+  readPairingAppLink,
+  setPairingTokenOnUrl,
+} from "@t3tools/shared/remote";
+import { KINGSCODE_SUPPORTS } from "../../kingsCodeFeatures";
 import { readHostedPairingRequest } from "../../hostedPairing";
 import { m, type MessageResolver } from "../../i18n/messages";
 import {
@@ -251,12 +256,13 @@ export function parsePairingUrlFields(
 ): { readonly host: string; readonly pairingCode: string } | null {
   const trimmed = input.trim();
   if (!trimmed) return null;
+  const candidate = readPairingAppLink(trimmed) ?? trimmed;
 
   try {
     const urlLikeInput =
-      /^[a-zA-Z][a-zA-Z\d+.-]*:\/\//u.test(trimmed) || trimmed.startsWith("//")
-        ? trimmed
-        : `https://${trimmed}`;
+      /^[a-zA-Z][a-zA-Z\d+.-]*:\/\//u.test(candidate) || candidate.startsWith("//")
+        ? candidate
+        : `https://${candidate}`;
     const url = new URL(urlLikeInput, window.location.origin);
     const hostedPairingRequest = readHostedPairingRequest(url);
     if (hostedPairingRequest) {
@@ -440,7 +446,9 @@ export function resolveAdvertisedEndpointPairingUrl(
   endpoint: AdvertisedEndpoint,
   credential: string,
 ): string {
-  if (endpoint.compatibility.hostedHttpsApp === "compatible") {
+  // Without a hosted web relay app, pairing URLs always point directly at the machine's
+  // advertised endpoint so another KingsCode client or browser can connect directly.
+  if (KINGSCODE_SUPPORTS.cloudRelay && endpoint.compatibility.hostedHttpsApp === "compatible") {
     return (
       resolveHostedPairingUrl(endpoint.httpBaseUrl, credential) ??
       resolveDesktopPairingUrl(endpoint.httpBaseUrl, credential)

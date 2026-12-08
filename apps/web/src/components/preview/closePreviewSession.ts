@@ -7,6 +7,7 @@ import type {
 } from "@t3tools/contracts";
 
 import { rendersServerTabNatively } from "~/browser/previewRuntime";
+import { originalPreviewUrl } from "~/client/kingsCodePreview";
 import { useClosedViewStore } from "~/closedViewStore";
 import { beginPreviewSessionClose, cancelPreviewSessionClose } from "~/previewStateStore";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
@@ -43,10 +44,21 @@ export async function closePreviewSession<E>(
   }
   if (keepMounted) beginPreviewSessionClose(input.threadRef, input.tabId);
   if (input.snapshot) {
+    const { snapshot } = input;
+    const navStatus = snapshot.navStatus;
+    const originalUrl =
+      navStatus._tag === "Idle" ? undefined : originalPreviewUrl(snapshot, navStatus.url);
     useClosedViewStore.getState().remember({
       kind: "browser",
       threadRef: input.threadRef,
-      snapshot: input.snapshot,
+      // A reopened tab needs a fresh forward because closing this tab releases its listener.
+      snapshot:
+        navStatus._tag !== "Idle" && originalUrl !== undefined && originalUrl !== navStatus.url
+          ? {
+              ...snapshot,
+              navStatus: { ...navStatus, url: originalUrl },
+            }
+          : snapshot,
     });
   }
   return result;

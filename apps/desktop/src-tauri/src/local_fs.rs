@@ -16,13 +16,6 @@ const MAX_LOCAL_GIT_OUTPUT_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct FilesystemBrowseEntry {
-    name: String,
-    full_path: String,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
 struct ProjectEntry {
     path: String,
     kind: &'static str,
@@ -93,52 +86,6 @@ fn canonical_directory(path: &Path) -> Result<PathBuf, String> {
 
 fn normalized_path(path: &Path) -> String {
     path.to_string_lossy().into_owned()
-}
-
-/// Returns the child folders of a host path for the add-project picker.
-pub fn browse(partial_path: &str, cwd: Option<&str>) -> Result<Value, String> {
-    let requested = match expand_path(partial_path, cwd) {
-        Ok(path) => path,
-        Err(error) => return Err(error),
-    };
-    let directory = match canonical_directory(&requested) {
-        Ok(path) => path,
-        Err(error) => return Err(error),
-    };
-    let mut entries = Vec::new();
-    let directory_entries = match fs::read_dir(&directory) {
-        Ok(entries) => entries,
-        Err(error) => {
-            return Err(format!(
-                "Could not list folder '{}': {error}",
-                directory.display()
-            ));
-        }
-    };
-    for entry in directory_entries {
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(_) => continue,
-        };
-        let is_directory = match entry.file_type() {
-            Ok(file_type) if file_type.is_symlink() => entry.path().is_dir(),
-            Ok(file_type) => file_type.is_dir(),
-            Err(_) => false,
-        };
-        if !is_directory {
-            continue;
-        }
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.is_empty() {
-            continue;
-        }
-        entries.push(FilesystemBrowseEntry {
-            name,
-            full_path: normalized_path(&entry.path()),
-        });
-    }
-    entries.sort_by_key(|entry| entry.name.to_lowercase());
-    Ok(json!({ "parentPath": normalized_path(&directory), "entries": entries }))
 }
 
 /// Returns one project-relative folder listing, constrained to the project root.
@@ -529,7 +476,7 @@ fn ref_name(value: &Value) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use super::{browse, list_git_refs, list_project_entries};
+    use super::{list_git_refs, list_project_entries};
     use serde_json::Value;
     use std::fs;
     use std::path::Path;
@@ -579,33 +526,15 @@ mod tests {
     }
 
     #[test]
-    fn browses_directories_and_returns_contract_shaped_refs_for_non_repositories() {
+    fn returns_contract_shaped_refs_for_non_repositories() {
         let root = match tempfile::tempdir() {
             Ok(root) => root,
             Err(error) => panic!("could not create test directory: {error}"),
         };
-        if let Err(error) = fs::create_dir(root.path().join("folder")) {
-            panic!("could not create test folder: {error}");
-        }
         let root_path = match fs::canonicalize(root.path()) {
             Ok(path) => path.to_string_lossy().into_owned(),
             Err(error) => panic!("could not resolve test directory: {error}"),
         };
-        let listing = match browse(&root_path, None) {
-            Ok(listing) => listing,
-            Err(error) => panic!("browse failed: {error}"),
-        };
-        assert_eq!(
-            listing
-                .get("entries")
-                .and_then(Value::as_array)
-                .map(Vec::len),
-            Some(1)
-        );
-        assert_eq!(
-            listing.get("parentPath").and_then(Value::as_str),
-            Some(root_path.as_str())
-        );
         let refs = match list_git_refs(
             &root_path,
             "",

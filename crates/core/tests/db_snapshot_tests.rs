@@ -34,7 +34,12 @@ async fn snapshot_copies_live_database_without_touching_source() {
     );
 
     ok(
-        CoreDb::snapshot_into(&src_dir.join(DB_FILENAME), &dest_dir.join(DB_FILENAME)).await,
+        sqlx::query("INSERT INTO environment_meta (id, environment_id, label, machine_kind, exposure_mode, created_at_ms, updated_at_ms) VALUES (1, 'release-id', 'release', 'desktop', 'lan', 0, 0)")
+            .execute(src_store.db().writer()).await,
+        "seed release identity",
+    );
+    ok(
+        CoreDb::seed_development_database(&src_dir.join(DB_FILENAME), &dest_dir).await,
         "snapshot",
     );
 
@@ -42,6 +47,18 @@ async fn snapshot_copies_live_database_without_touching_source() {
     let projects = ok(dest_store.list_projects().await, "list projects");
     assert_eq!(projects.len(), 1);
     assert_eq!(projects.first().map(|p| p.name.as_str()), Some("Repo"));
+
+    for (store, expected) in [(&src_store, 1_i64), (&dest_store, 0)] {
+        assert_eq!(
+            ok(
+                sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM environment_meta")
+                    .fetch_one(store.db().reader())
+                    .await,
+                "count identities"
+            ),
+            expected
+        );
+    }
 
     // Source stays usable and unchanged.
     let src_projects = ok(src_store.list_projects().await, "list source projects");

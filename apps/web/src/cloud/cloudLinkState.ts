@@ -14,6 +14,7 @@ import { usePrimaryEnvironmentId } from "../state/environments";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { readEnvironmentScope, useEnvironmentScope } from "../state/session";
 import { readCloudLinkState, type CloudLinkTarget } from "./linkEnvironment";
+import { KINGSCODE_SUPPORTS } from "../kingsCodeFeatures";
 import { hasCloudPublicConfig } from "./publicConfig";
 
 const cloudLinkStateAtom = Atom.family((environmentId: EnvironmentId) =>
@@ -48,7 +49,10 @@ export function useCloudLinkState(environmentId: EnvironmentId | null) {
   const canReadRelay = useEnvironmentScope(environmentId, AuthRelayReadScope);
   const target: CloudLinkTarget | null = environmentId === null ? null : { environmentId };
   const atom =
-    environmentId !== null && hasCloudPublicConfig() && canReadRelay
+    environmentId !== null &&
+    KINGSCODE_SUPPORTS.cloudRelay &&
+    hasCloudPublicConfig() &&
+    canReadRelay
       ? cloudLinkStateAtom(environmentId)
       : EMPTY_CLOUD_LINK_STATE_ATOM;
   const result = useAtomValue(atom);

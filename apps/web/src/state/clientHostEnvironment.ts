@@ -1,6 +1,7 @@
 import type { ConnectionTarget } from "@t3tools/client-runtime/connection";
 import type { EnvironmentId } from "@t3tools/contracts";
 import { Atom } from "effect/reactivity";
+import { isKingsCodeBrowserMode } from "../client/daemonBootstrap";
 import { isLoopbackHostname } from "../environments/primary/target";
 import { environmentPresentations } from "./presentation";
 import { hostEnvironmentIdAtom } from "./primaryEnvironment";
@@ -10,7 +11,10 @@ export function isClientHostEnvironment(
   hostEnvironmentId: string | null,
   target: ConnectionTarget | null,
   isDesktopRenderer: boolean,
+  isBrowserDaemonMode = false,
 ): boolean {
+  // Daemon-served browser sessions are remote to the browser even when opened on loopback.
+  if (isBrowserDaemonMode) return false;
   if (isDesktopRenderer && environmentId === hostEnvironmentId) return true;
   if (target?._tag !== "PrimaryConnectionTarget") return false;
   if (isDesktopRenderer) return true;
@@ -29,6 +33,7 @@ export const clientHostEnvironmentAtom = Atom.family((environmentId: Environment
       get(hostEnvironmentIdAtom),
       get(environmentPresentations.presentationAtom(environmentId))?.entry.target ?? null,
       window.desktopBridge !== undefined,
+      isKingsCodeBrowserMode(),
     );
   }),
 );

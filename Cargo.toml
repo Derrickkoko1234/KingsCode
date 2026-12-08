@@ -10,6 +10,7 @@ members = [
   "crates/usage",
   "crates/agents",
   "crates/daemon",
+  "crates/ssh",
   "apps/desktop/src-tauri",
 ]
 
@@ -34,14 +35,17 @@ dunce = "1"
 fs4 = "0.13"
 futures-util = "0.3"
 getrandom = "0.3"
+glob = "0.3"
 globset = "0.4"
 ignore = "0.4"
 jiff = "0.2"
 notify = "8"
 parking_lot = "0.12"
 portable-pty = "0.9"
+qrcode = { version = "0.14", default-features = false }
 regex = "1"
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
+ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

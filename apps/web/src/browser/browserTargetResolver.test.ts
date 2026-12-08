@@ -1,6 +1,7 @@
 import { EnvironmentId } from "@t3tools/contracts";
 import { isPrivateNetworkHost, isPublicFaviconHost } from "@t3tools/shared/hostClassification";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import { setKingsCodeBrowserDaemonMode } from "~/client/daemonBootstrap";
 
 const readPreparedConnection = vi.fn();
 const env = vi.hoisted(() => ({ isElectron: false }));
@@ -36,6 +37,25 @@ describe("browser target resolver", () => {
     expect(
       resolveDiscoveredServerUrl(EnvironmentId.make("environment-1"), "localhost:3000/app"),
     ).toBe("http://192.168.1.25:3000/app");
+  });
+
+  it("passes the discovered loopback URL into the preview open path in browser-daemon mode", async () => {
+    const environmentId = EnvironmentId.make("environment-1");
+    readPreparedConnection.mockReturnValue({ httpBaseUrl: "http://192.168.1.25:3773" });
+    setKingsCodeBrowserDaemonMode({
+      environmentId,
+      label: "Remote daemon",
+      httpUrl: "http://192.168.1.25:3773",
+      wsUrl: "ws://192.168.1.25:3773/ws",
+    });
+    try {
+      const { resolveDiscoveredServerUrl } = await import("./browserTargetResolver");
+      expect(resolveDiscoveredServerUrl(environmentId, "localhost:3000/app")).toBe(
+        "http://localhost:3000/app",
+      );
+    } finally {
+      setKingsCodeBrowserDaemonMode(null);
+    }
   });
 
   it("keeps localhost for servers on the desktop's own WSL or primary backend", async () => {

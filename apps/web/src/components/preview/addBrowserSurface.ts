@@ -5,6 +5,7 @@ import {
 import type { PreviewSessionSnapshot, ScopedThreadRef } from "@t3tools/contracts";
 
 import type { BrowserSettingsReadError, OpenPreviewMutation } from "~/browser/openFileInPreview";
+import { originalPreviewUrl } from "~/client/kingsCodePreview";
 import { selectThreadRightPanelState, useRightPanelStore } from "~/rightPanelStore";
 
 import { openPreviewSession } from "./openPreviewSession";
@@ -23,7 +24,9 @@ export async function addBrowserSurface<E>(input: {
     ...(source === undefined
       ? {}
       : {
-          ...(source.navStatus._tag === "Idle" ? {} : { url: source.navStatus.url }),
+          ...(source.navStatus._tag === "Idle"
+            ? {}
+            : { url: originalPreviewUrl(source, source.navStatus.url) }),
           ...(source.profileId === undefined ? {} : { profileId: source.profileId }),
           ...(source.viewport === undefined ? {} : { viewport: source.viewport }),
           runtime: source.runtime ?? "desktop",

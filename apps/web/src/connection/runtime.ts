@@ -1,5 +1,5 @@
+import { layerRemoteHttpClient } from "@t3tools/client-runtime/rpc";
 import { Connection } from "@t3tools/client-runtime/connection";
-import { SessionStateLoader } from "@t3tools/client-runtime/state/session";
 import { ShellSnapshotLoader } from "@t3tools/client-runtime/state/shell";
 import {
   BoundedThreadSnapshotLoader,
@@ -13,12 +13,10 @@ import * as Option from "effect/Option";
 import { Atom } from "effect/reactivity";
 
 import { isKingsCodeDaemonActive } from "../client/daemonBootstrap";
-import {
-  createKingsCodeRpcSessionLayer,
-  kingsCodeAuthenticatedSessionState,
-} from "../client/kingsCodeAdapter";
+import { createKingsCodeRpcSessionLayer } from "../client/kingsCodeAdapter";
 import { layerKingsCodeHistoryHttpClient } from "../client/kingsCodeHistoryHttp";
 import { layerKingsCodePullRequestDiffLoader } from "../client/kingsCodePullRequests";
+import { createBrowserAuthAwareFetch } from "../environments/primary/auth";
 import { isGuestPage } from "../guestPage";
 
 import * as Runtime from "../lib/runtime";
@@ -40,9 +38,6 @@ const layerKingsCodeSnapshotLoader = Layer.mergeAll(
   }),
   Layer.succeed(ShellSnapshotLoader.ShellSnapshotLoader, {
     load: () => Effect.succeed(Option.none()),
-  }),
-  Layer.succeed(SessionStateLoader, {
-    load: () => Effect.succeed(kingsCodeAuthenticatedSessionState()),
   }),
   ThreadHistoryController.layer,
   layerKingsCodePullRequestDiffLoader,
@@ -77,8 +72,14 @@ const layerConnection = BackgroundActivityReporter.layer.pipe(
   Layer.provideMerge(layerProvidedClientConnection),
 );
 
-/** The runtime, with "load earlier" thread history served by the KingsCode adapter. */
+const layerKingsCodeBrowserAwareHttpClient = layerRemoteHttpClient(createBrowserAuthAwareFetch());
+
+/**
+ * The runtime, with "load earlier" thread history served by the KingsCode adapter and
+ * same-origin 401 `auth_invalid` responses handled in daemon-served browser mode.
+ */
 const layerKingsCodeRuntime = layerKingsCodeHistoryHttpClient.pipe(
+  Layer.provideMerge(layerKingsCodeBrowserAwareHttpClient),
   Layer.provideMerge(Runtime.layer),
 );
 

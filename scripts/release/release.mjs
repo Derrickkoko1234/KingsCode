@@ -6,23 +6,29 @@
 //   set-version <version>                             write the version into every manifest
 //   updater-config --out <file>                       Tauri config override for release builds
 //   collect --label <target> --version <v> --out <dir> --fragments <dir> --base-url <url>
+//   package-headless --binary <path> --web-dir <dir> --version <v> --label <target> --out <dir>
+//   fragment --label <target> --file <tarball> --fragments <dir>
 //   finalize --version <v> --fragments <dir> --notes-file <file> --out <dir>
 //   is-newer --version <v> --feed <latest.json>       prints true when <v> is newer than the feed
 
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 
 import {
   BUILD_TARGETS,
+  HEADLESS_TARGETS,
   assetFileName,
   buildUpdaterManifest,
   compareVersions,
   formatChecksums,
   parseVersion,
+  planFinalize,
+  planHeadlessArchive,
   planRelease,
 } from "./lib.mjs";
 
@@ -200,6 +206,105 @@ function collect(args) {
   writeJson(path.join(fragments, `${label}.json`), { label, platforms, checksums });
 }
 
+const HEADLESS_README = `KingsCode headless daemon
+=========================
+
+This archive contains the \`kingscode\` command-line daemon, the web app it serves
+(\`share/kingscode/web\`), and the KingsCode license.
+
+Install it with the one-line installer:
+
+  curl -fsSL https://kingscode.dev/install.sh | sh
+
+Or unpack it anywhere and run the binary directly:
+
+  ./bin/kingscode service install   # run the daemon in the background
+  ./bin/kingscode pair              # pair this machine with the KingsCode app
+
+\`./bin/kingscode serve --help\` lists the server options.
+`;
+
+/** Builds the headless release tarball: `bin/kingscode`, the built web app, LICENSE and a README. */
+function packageHeadless(args) {
+  const { values } = parseArgs({
+    args,
+    options: {
+      binary: { type: "string" },
+      "web-dir": { type: "string" },
+      version: { type: "string" },
+      label: { type: "string" },
+      out: { type: "string" },
+    },
+  });
+  const binary = values.binary;
+  const webDir = values["web-dir"];
+  const { version, label, out } = values;
+  if (!binary || !webDir || !version || !label || !out) {
+    fail("--binary, --web-dir, --version, --label and --out are required.");
+  }
+  const license = path.join(repoRoot, "LICENSE");
+  let plan;
+  try {
+    plan = planHeadlessArchive({ version, label, hasLicense: fs.existsSync(license) });
+  } catch (error) {
+    fail(error instanceof Error ? error.message : String(error));
+  }
+  if (!fs.existsSync(binary)) fail(`Binary not found: ${binary}`);
+  if (!fs.existsSync(path.join(webDir, "index.html"))) {
+    fail(`Web directory has no index.html: ${webDir}`);
+  }
+
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), "kingscode-headless-"));
+  try {
+    const root = path.join(work, plan.root);
+    fs.mkdirSync(path.join(root, "bin"), { recursive: true });
+    fs.copyFileSync(binary, path.join(root, "bin", "kingscode"));
+    fs.chmodSync(path.join(root, "bin", "kingscode"), 0o755);
+    const webTarget = path.join(root, "share", "kingscode", "web");
+    fs.mkdirSync(path.dirname(webTarget), { recursive: true });
+    fs.cpSync(webDir, webTarget, { recursive: true });
+    if (fs.existsSync(license)) fs.copyFileSync(license, path.join(root, "LICENSE"));
+    fs.writeFileSync(path.join(root, "README.txt"), HEADLESS_README);
+    fs.mkdirSync(out, { recursive: true });
+    const tarball = path.resolve(out, plan.name);
+    // System tar works with both GNU and BSD tar; keep its stdout off the result line.
+    execFileSync("tar", ["-czf", tarball, "-C", work, plan.root], {
+      stdio: ["ignore", "ignore", "inherit"],
+    });
+    console.log(tarball);
+  } finally {
+    fs.rmSync(work, { recursive: true, force: true });
+  }
+}
+
+/** Records a headless tarball's checksum as a build fragment (`kind: "headless"`). */
+function fragment(args) {
+  const { values } = parseArgs({
+    args,
+    options: {
+      label: { type: "string" },
+      file: { type: "string" },
+      fragments: { type: "string" },
+    },
+  });
+  const { label, file, fragments } = values;
+  if (!label || !file || !fragments) fail("--label, --file and --fragments are required.");
+  if (!(label in HEADLESS_TARGETS)) {
+    fail(
+      `Unknown headless label "${label}"; expected one of ${Object.keys(HEADLESS_TARGETS).join(", ")}.`,
+    );
+  }
+  if (!fs.existsSync(file)) fail(`File not found: ${file}`);
+  fs.mkdirSync(fragments, { recursive: true });
+  const checksum = { name: path.basename(file), sha256: sha256Of(file) };
+  writeJson(path.join(fragments, `headless-${label}.json`), {
+    label,
+    kind: "headless",
+    checksums: [checksum],
+  });
+  console.log(`${checksum.name} sha256=${checksum.sha256}`);
+}
+
 /** Merges the build fragments into `latest.json` (when any target was signed) and
  * `SHA256SUMS.txt`. */
 function finalize(args) {
@@ -219,17 +324,15 @@ function finalize(args) {
     .map(String)
     .filter((file) => file.endsWith(".json"));
   const parsed = fragmentFiles.map((file) => readJson(path.join(fragments, file)));
-  const expected = Object.keys(BUILD_TARGETS).sort();
-  const got = parsed.map((fragment) => fragment.label).sort();
-  if (JSON.stringify(expected) !== JSON.stringify(got)) {
-    fail(`Expected build fragments for ${expected.join(", ")}, got ${got.join(", ")}.`);
+  let plan;
+  try {
+    plan = planFinalize({ fragments: parsed });
+  } catch (error) {
+    fail(error instanceof Error ? error.message : String(error));
   }
 
   fs.mkdirSync(out, { recursive: true });
-  fs.writeFileSync(
-    path.join(out, "SHA256SUMS.txt"),
-    formatChecksums(parsed.flatMap((fragment) => fragment.checksums)),
-  );
+  fs.writeFileSync(path.join(out, "SHA256SUMS.txt"), formatChecksums(plan.checksums));
   const notesFile = values["notes-file"];
   const notes =
     notesFile && fs.existsSync(notesFile) ? fs.readFileSync(notesFile, "utf8").trim() : "";
@@ -237,7 +340,7 @@ function finalize(args) {
     version,
     notes,
     pubDate: new Date().toISOString(),
-    fragments: parsed,
+    fragments: plan.updaterFragments,
   });
   if (Object.keys(manifest.platforms).length === 0) {
     console.log("::warning::No signed updater artifacts; skipping latest.json.");
@@ -270,6 +373,8 @@ const commands = {
   "set-version": setVersion,
   "updater-config": updaterConfig,
   collect,
+  "package-headless": packageHeadless,
+  fragment,
   finalize,
   "is-newer": isNewer,
 };

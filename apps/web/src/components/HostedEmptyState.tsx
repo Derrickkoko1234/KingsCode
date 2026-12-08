@@ -7,6 +7,7 @@ import { type ReactNode, useState } from "react";
 
 import { APP_DISPLAY_NAME, DESKTOP_DOWNLOAD_URL } from "~/branding";
 import { hasCloudPublicConfig } from "~/cloud/publicConfig";
+import { KINGSCODE_SUPPORTS } from "../kingsCodeFeatures";
 import { isElectron } from "../env";
 import { isLocalEnvironmentDisabled } from "../localEnvironment";
 import { useRelayEnvironmentDiscovery } from "../state/environments";
@@ -21,7 +22,7 @@ import { WorkspacePageHeader } from "./WorkspacePageHeader";
 
 /** Home screen for the hosted app before any computer is added. */
 export function HostedEmptyState() {
-  const cloudEnabled = hasCloudPublicConfig();
+  const cloudEnabled = KINGSCODE_SUPPORTS.cloudRelay && hasCloudPublicConfig();
   const localEnvironmentOff = isLocalEnvironmentDisabled();
 
   return (

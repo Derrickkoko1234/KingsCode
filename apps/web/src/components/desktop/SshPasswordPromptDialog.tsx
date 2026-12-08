@@ -24,7 +24,10 @@ import {
 import { Input } from "../ui/input";
 
 function describeSshTarget(request: DesktopSshPasswordPromptRequest): string {
-  return request.username ? `${request.username}@${request.destination}` : request.destination;
+  if (!request.username || request.destination.startsWith(`${request.username}@`)) {
+    return request.destination;
+  }
+  return `${request.username}@${request.destination}`;
 }
 
 function formatRemainingSeconds(seconds: number): string {
@@ -177,8 +180,7 @@ function ActiveSshPasswordPrompt({
               <code>
                 <Var>{target}</Var>
               </code>
-              . KingsCode passes your response to the local SSH process and keeps it in memory to
-              reuse for this host. KingsCode does not write it to disk.
+              . KingsCode passes your response to the local SSH process.
             </T>
           </DialogDescription>
         </DialogHeader>

@@ -19,6 +19,7 @@ import {
 } from "~/cloud/connectOnboarding";
 import { useManagedTunnelUsage } from "~/cloud/managedRelayState";
 import { hasCloudPublicConfig } from "~/cloud/publicConfig";
+import { KINGSCODE_SUPPORTS } from "../../kingsCodeFeatures";
 import { useCloudLinkController } from "~/cloud/useCloudLinkController";
 import { useLocalStorage } from "~/hooks/useLocalStorage";
 import { useUpdatePrimarySettings } from "~/hooks/useSettings";
@@ -50,7 +51,7 @@ import { toastManager } from "../ui/toast";
 import { WizardSteps, WizardPopup, WizardHeader, WizardPanel, WizardFooter } from "../ui/wizard";
 
 export function ConnectOnboardingDialog() {
-  if (!hasCloudPublicConfig()) return null;
+  if (!KINGSCODE_SUPPORTS.cloudRelay || !hasCloudPublicConfig()) return null;
 
   return <ConfiguredConnectOnboardingDialog />;
 }

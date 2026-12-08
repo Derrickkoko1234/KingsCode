@@ -6,12 +6,13 @@ import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
+import { fileURLToPath } from "node:url";
 
 const require = createRequire(new URL("../package.json", import.meta.url));
-const { chromium } = require("playwright");
+export const { chromium } = require("playwright");
 
-const REPO_ROOT = path.resolve(import.meta.dirname, "../../..");
-const WEB_DIST_DIR = path.join(REPO_ROOT, "apps/web/dist");
+export const REPO_ROOT = path.resolve(import.meta.dirname, "../../..");
+export const WEB_DIST_DIR = path.join(REPO_ROOT, "apps/web/dist");
 // What each fake answers once its permission request is approved: fake-acp-agent, fake-claude-cli.
 const APPROVED_REPLY = /^(Approved and executed\.|permission_allowed)$/;
 
@@ -32,7 +33,7 @@ const MIME_TYPES = {
   ".webmanifest": "application/manifest+json; charset=utf-8",
 };
 
-function resolveChromiumExecutable() {
+export function resolveChromiumExecutable() {
   try {
     const defaultPath = chromium.executablePath();
     if (defaultPath && fs.existsSync(defaultPath)) {
@@ -75,7 +76,7 @@ function resolveChromiumExecutable() {
   );
 }
 
-function runCommand(cmd, args, opts = {}) {
+export function runCommand(cmd, args, opts = {}) {
   console.log(`[e2e] $ ${cmd} ${args.join(" ")}`);
   execFileSync(cmd, args, {
     cwd: REPO_ROOT,
@@ -195,7 +196,7 @@ async function spawnTestDaemon(binPath, envVars) {
   return { child, ready };
 }
 
-async function stopDaemon(child) {
+export async function stopDaemon(child) {
   if (!child || child.exitCode !== null || child.signalCode !== null) {
     return;
   }
@@ -265,6 +266,35 @@ async function daemonWsRpcFromBrowser(page, ready, method, params = {}) {
   );
 }
 
+/** Reads the daemon's environment descriptor from the page, the way the app does. */
+async function fetchEnvironmentDescriptor(page, ready) {
+  const { status, descriptor } = await page.evaluate(
+    async (url) => {
+      const res = await fetch(url, { credentials: "omit" });
+      return { status: res.status, descriptor: res.ok ? await res.json() : null };
+    },
+    `${ready.httpUrl.replace(/\/+$/, "")}/.well-known/t3/environment`,
+  );
+  if (descriptor === null) {
+    throw new Error(`Environment descriptor request failed with HTTP ${status}`);
+  }
+  if (typeof descriptor.environmentId !== "string" || descriptor.environmentId.length === 0) {
+    throw new Error(`Environment descriptor has no environmentId: ${JSON.stringify(descriptor)}`);
+  }
+  if (descriptor.environmentId === "kingscode-local") {
+    throw new Error("Environment descriptor still reports the legacy kingscode-local id");
+  }
+  return descriptor;
+}
+
+/** Thread ids of the daemon's project, read over a fresh authenticated socket. */
+async function listThreadIds(page, ready) {
+  const res = await daemonWsRpcFromBrowser(page, ready, "thread.list", {
+    projectId: ready.projectId,
+  });
+  return new Set((res.threads ?? []).map((thread) => thread.id));
+}
+
 async function main() {
   const skipBuild = process.env.KINGSCODE_E2E_SKIP_BUILD === "1";
   if (!skipBuild) {
@@ -307,6 +337,7 @@ async function main() {
 
   let staticSrv = null;
   let daemonProc = null;
+  let daemonProcB = null;
   let browser = null;
 
   try {
@@ -395,6 +426,16 @@ async function main() {
 
     await page.getByText(APPROVED_REPLY).first().waitFor({ timeout: 20_000 });
     console.log("[e2e] Observed the fake agent's reply after approval");
+
+    // The local daemon is addressed by its persisted UUID, never the old `kingscode-local` id.
+    const descriptorA = await fetchEnvironmentDescriptor(page, ready);
+    const threadPath = new URL(page.url()).pathname;
+    if (!threadPath.startsWith(`/${descriptorA.environmentId}/`)) {
+      throw new Error(
+        `Expected the thread route to start with /${descriptorA.environmentId}/, got ${threadPath}`,
+      );
+    }
+    console.log(`[e2e] Thread route uses the daemon's environment id ${descriptorA.environmentId}`);
 
     // 3. Reload page and verify persisted prompt + reply reload from SQLite.
     await page.reload({ waitUntil: "domcontentloaded", timeout: 30_000 });
@@ -498,6 +539,68 @@ async function main() {
     }
     console.log("[e2e] Verified live PTY terminal drawer binary WS round-trip");
 
+    // 6. Folder browsing runs on the daemon host via `filesystem.browse`.
+    const browseRes = await daemonWsRpcFromBrowser(page, ready, "filesystem.browse", {
+      partialPath: tempRoot,
+    });
+    if (!browseRes.entries?.some((entry) => entry.name === path.basename(seedRepo))) {
+      throw new Error(
+        `Expected filesystem.browse to list ${path.basename(seedRepo)}, got: ${JSON.stringify(browseRes)}`,
+      );
+    }
+    console.log("[e2e] Verified daemon-side filesystem.browse");
+
+    // 7. A second daemon on its own data dir has its own identity and shares no threads.
+    const dataDirB = path.join(tempRoot, "daemon-data-b");
+    fs.mkdirSync(dataDirB, { recursive: true, mode: 0o700 });
+    const seedRepoB = createSeedRepo(path.join(tempRoot, "b"));
+    const daemonB = await spawnTestDaemon(daemonBin, {
+      PATH: `${fakeBinDir}${path.delimiter}${process.env.PATH ?? ""}`,
+      KINGSCODE_TEST_DATA_DIR: dataDirB,
+      KINGSCODE_TEST_ORIGINS: staticSrv.origin,
+      KINGSCODE_FAKE_ACP_AGENT_BIN: fakeAgentBin,
+      KINGSCODE_FAKE_CLAUDE_CLI_BIN: fakeClaudeBin,
+      KINGSCODE_TEST_SEED_PROJECT: seedRepoB,
+    });
+    daemonProcB = daemonB.child;
+    const readyB = daemonB.ready;
+    console.log(`[e2e] Second test daemon listening on ${readyB.httpUrl}`);
+
+    const descriptorB = await fetchEnvironmentDescriptor(page, readyB);
+    if (descriptorB.environmentId === descriptorA.environmentId) {
+      throw new Error(`Both daemons report environment id ${descriptorA.environmentId}`);
+    }
+
+    const threadIdsABefore = await listThreadIds(page, ready);
+    const [createdA, createdB] = await Promise.all([
+      daemonWsRpcFromBrowser(page, ready, "thread.create", {
+        projectId: ready.projectId,
+        title: "Daemon A thread",
+      }),
+      daemonWsRpcFromBrowser(page, readyB, "thread.create", {
+        projectId: readyB.projectId,
+        title: "Daemon B thread",
+      }),
+    ]);
+    const threadIdA = createdA.thread.id;
+    const threadIdB = createdB.thread.id;
+    const [threadIdsA, threadIdsB] = await Promise.all([
+      listThreadIds(page, ready),
+      listThreadIds(page, readyB),
+    ]);
+    if (!threadIdsA.has(threadIdA) || threadIdsA.has(threadIdB)) {
+      throw new Error(`Daemon A thread list leaked or lost threads: ${[...threadIdsA].join(", ")}`);
+    }
+    if (!threadIdsB.has(threadIdB) || threadIdsB.has(threadIdA)) {
+      throw new Error(`Daemon B thread list leaked or lost threads: ${[...threadIdsB].join(", ")}`);
+    }
+    for (const id of threadIdsABefore) {
+      if (threadIdsB.has(id)) {
+        throw new Error(`Daemon B lists daemon A's earlier thread ${id}`);
+      }
+    }
+    console.log("[e2e] Verified two daemons keep separate identities and threads");
+
     if (pageErrors.length > 0) {
       throw new Error(
         `Uncaught pageerror(s) detected: ${pageErrors.map((e) => e.message).join("; ")}`,
@@ -524,6 +627,7 @@ async function main() {
       await browser.close().catch(() => undefined);
     }
     await stopDaemon(daemonProc);
+    await stopDaemon(daemonProcB);
     if (staticSrv?.server) {
       await new Promise((resolve) => staticSrv.server.close(() => resolve()));
     }
@@ -531,7 +635,15 @@ async function main() {
   }
 }
 
-main().catch((err) => {
-  console.error("[e2e] FAILED:", err);
-  process.exit(1);
-});
+// Compare real paths so a symlinked checkout can't make the suite silently skip itself.
+const isDirectExecution =
+  typeof process.argv[1] === "string" &&
+  fs.realpathSync(path.resolve(process.argv[1])) ===
+    fs.realpathSync(fileURLToPath(import.meta.url));
+
+if (isDirectExecution) {
+  main().catch((err) => {
+    console.error("[e2e] FAILED:", err);
+    process.exit(1);
+  });
+}

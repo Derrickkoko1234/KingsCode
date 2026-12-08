@@ -250,6 +250,20 @@ describe("remote editor links", () => {
     expect(menuItems()[0]!.getAttribute("aria-disabled")).toBe("true");
     expect(state.openUrl).not.toHaveBeenCalled();
   });
+
+  it("disables open in editor for remote environments without remote-open links", async () => {
+    await using fixture = await setup();
+    const { renderPicker, byLabel, primaryButton, click, pressOpenFavorite } = fixture;
+    state.remote = { mode: "remote-unavailable" };
+    await renderPicker();
+
+    expect(primaryButton().disabled).toBe(true);
+    expect(byLabel("Choose editor").disabled).toBe(true);
+    await click(primaryButton());
+    expect((await pressOpenFavorite()).defaultPrevented).toBe(false);
+    expect(state.run).not.toHaveBeenCalled();
+    expect(state.openUrl).not.toHaveBeenCalled();
+  });
 });
 
 describe("open in editor announcement", () => {

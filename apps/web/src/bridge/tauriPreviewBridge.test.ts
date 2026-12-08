@@ -168,8 +168,9 @@ describe("createTauriPreviewBridge", () => {
     await bridge.stopLoading("tab-1");
     await bridge.setColorScheme("tab-1", "light");
     await bridge.openDevTools("tab-1");
-    await bridge.clearCookies(EnvironmentId.make("kingscode-local"), "work");
-    await bridge.clearCache(EnvironmentId.make("kingscode-local"), "work");
+    const fixtureEnvironmentId = EnvironmentId.make("11111111-1111-4111-8111-111111111111");
+    await bridge.clearCookies(fixtureEnvironmentId, "work");
+    await bridge.clearCache(fixtureEnvironmentId, "work");
 
     expect(invoke).toHaveBeenCalledWith("preview_navigate", {
       tabId: "tab-1",

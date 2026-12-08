@@ -7,7 +7,9 @@ mod native_io;
 mod navigation;
 mod notifications;
 mod preview;
+mod preview_tunnel;
 mod runtime_watchdog;
+mod ssh;
 mod update_channel;
 mod window_bounds;
 
@@ -25,6 +27,13 @@ use tauri::webview::NewWindowResponse;
 use tauri::{Emitter, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_opener::OpenerExt;
 use tauri_plugin_updater::UpdaterExt;
+
+/// Loopback port returned when opening a desktop preview connection.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LocalPreviewPort {
+    local_port: u16,
+}
 
 #[cfg(target_os = "macos")]
 use tauri::{
@@ -64,6 +73,100 @@ impl QuitPresses {
         presses.retain(|at| now.duration_since(*at) <= QUIT_FALLBACK_WINDOW);
         presses.push(now);
         presses.len() >= QUIT_FALLBACK_PRESSES
+    }
+}
+
+/// Event delivering `kingscode://` deep links to the main webview's `webLinks.onOpen`.
+const WEB_LINK_EVENT: &str = "kingscode://web-link";
+
+#[derive(Default)]
+struct WebLinkQueueInner {
+    ready: bool,
+    pending: Vec<String>,
+}
+
+/// Queues `kingscode://` deep links arriving before the webview marks `webLinks` ready.
+#[derive(Default)]
+struct WebLinkQueue {
+    inner: parking_lot::Mutex<WebLinkQueueInner>,
+}
+
+fn parse_kingscode_deep_link(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = match url::Url::parse(trimmed) {
+        Ok(url) => url,
+        Err(_) => return None,
+    };
+    if parsed.scheme().eq_ignore_ascii_case("kingscode") {
+        Some(parsed.to_string())
+    } else {
+        None
+    }
+}
+
+impl WebLinkQueue {
+    /// Returns the URL to emit immediately when the webview is ready, otherwise queues it.
+    fn enqueue_or_take_ready(&self, raw_url: &str) -> Option<String> {
+        let Some(normalized) = parse_kingscode_deep_link(raw_url) else {
+            return None;
+        };
+        let mut guard = self.inner.lock();
+        if guard.ready {
+            Some(normalized)
+        } else {
+            guard.pending.push(normalized);
+            None
+        }
+    }
+
+    /// Updates readiness and drains any queued URLs when transitioning to ready.
+    fn set_ready(&self, ready: bool) -> Vec<String> {
+        let mut guard = self.inner.lock();
+        guard.ready = ready;
+        if ready {
+            std::mem::take(&mut guard.pending)
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+fn deliver_web_link(app: &tauri::AppHandle, raw_url: &str) {
+    let Some(queue) = app.try_state::<WebLinkQueue>() else {
+        return;
+    };
+    if let Some(url) = queue.enqueue_or_take_ready(raw_url) {
+        let _ = app.emit_to(
+            tauri::EventTarget::webview(preview::MAIN_WEBVIEW_LABEL),
+            WEB_LINK_EVENT,
+            url,
+        );
+    }
+    if parse_kingscode_deep_link(raw_url).is_some()
+        && let Some(win) = app.get_window("main")
+    {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+}
+
+/// Marks the main webview ready to receive `kingscode://` deep links and flushes queued ones.
+#[tauri::command]
+fn set_web_links_ready(app: tauri::AppHandle, ready: bool) {
+    let Some(queue) = app.try_state::<WebLinkQueue>() else {
+        return;
+    };
+    let queued = queue.set_ready(ready);
+    for url in queued {
+        let _ = app.emit_to(
+            tauri::EventTarget::webview(preview::MAIN_WEBVIEW_LABEL),
+            WEB_LINK_EVENT,
+            url,
+        );
     }
 }
 
@@ -345,11 +448,6 @@ async fn registered_workspace_roots(state: &DesktopDaemonState) -> Result<Vec<St
         }
     }
     Ok(roots)
-}
-
-#[tauri::command]
-fn filesystem_browse(partial_path: String, cwd: Option<String>) -> Result<Value, String> {
-    local_fs::browse(&partial_path, cwd.as_deref())
 }
 
 #[tauri::command]
@@ -1262,13 +1360,20 @@ fn base_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Se
         get_app_info,
         quit_app,
         open_external_url,
+        set_web_links_ready,
+        ssh::discover_ssh_hosts,
+        ssh::resolve_ssh_host,
+        ssh::ensure_ssh_environment,
+        ssh::disconnect_ssh_environment,
+        ssh::open_ssh_preview_forward,
+        ssh::close_ssh_preview_forward,
+        ssh::resolve_ssh_password_prompt,
         pick_theme_files,
         save_text_file,
         get_drag_pasteboard_paths,
         get_daemon_bootstrap,
         list_available_editors,
         open_in_editor,
-        filesystem_browse,
         projects_list_entries,
         vcs_list_refs,
         get_desktop_update_state,
@@ -1295,6 +1400,8 @@ fn base_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Se
         preview::preview_pick_element,
         preview::preview_cancel_pick_element,
         preview::preview_set_annotation_send_enabled,
+        preview_tunnel::open_preview_tunnel_proxy,
+        preview_tunnel::close_preview_tunnel_proxy,
     ]
 }
 
@@ -1345,7 +1452,12 @@ pub fn run() {
     let base_handler = base_invoke_handler();
     let setup_runtime = runtime_handle.clone();
     let builder = tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            // On Windows and Linux, OS-level `kingscode://` launches invoke a secondary instance
+            // whose argv carries the deep link URL.
+            for arg in args.iter().skip(1) {
+                deliver_web_link(app, arg);
+            }
             if let Some(win) = app.get_window("main") {
                 let _ = win.unminimize();
                 let _ = win.show();
@@ -1510,6 +1622,14 @@ pub fn run() {
             }
 
             app.manage(preview::PreviewManager::default());
+            app.manage(preview_tunnel::PreviewTunnelProxies::default());
+            app.manage(ssh::SshState::new(app.handle()));
+            app.manage(WebLinkQueue::default());
+            for arg in std::env::args_os().skip(1) {
+                if let Some(url) = arg.to_str() {
+                    deliver_web_link(app.handle(), url);
+                }
+            }
             notifications::install(app.handle());
 
             #[cfg(target_os = "macos")]
@@ -1614,30 +1734,42 @@ pub fn run() {
         }
     };
 
-    app.run(move |app_handle, event| {
-        if let RunEvent::ExitRequested { api, .. } = event
-            && let Some(state) = app_handle.try_state::<DesktopDaemonState>()
-        {
-            if state.shutdown_done.load(Ordering::SeqCst) {
-                return;
-            }
-            api.prevent_exit();
-
-            if !state.shutdown_started.swap(true, Ordering::SeqCst) {
-                preview::close_all_preview_tabs(app_handle);
-                let daemon = Arc::clone(&state.daemon);
-                let app_nap = Arc::clone(&state.app_nap);
-                let handle_clone = app_handle.clone();
-                state.runtime_handle.spawn(async move {
-                    let _ = tokio::time::timeout(Duration::from_secs(5), daemon.shutdown()).await;
-                    app_nap.set_active_turns(0);
-                    if let Some(desktop_state) = handle_clone.try_state::<DesktopDaemonState>() {
-                        desktop_state.shutdown_done.store(true, Ordering::SeqCst);
-                    }
-                    handle_clone.exit(0);
-                });
+    app.run(move |app_handle, event| match event {
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
+        RunEvent::Opened { urls } => {
+            for url in urls {
+                deliver_web_link(app_handle, url.as_str());
             }
         }
+        RunEvent::ExitRequested { api, .. } => {
+            if let Some(state) = app_handle.try_state::<DesktopDaemonState>() {
+                if state.shutdown_done.load(Ordering::SeqCst) {
+                    return;
+                }
+                api.prevent_exit();
+
+                if !state.shutdown_started.swap(true, Ordering::SeqCst) {
+                    preview::close_all_preview_tabs(app_handle);
+                    let daemon = Arc::clone(&state.daemon);
+                    let app_nap = Arc::clone(&state.app_nap);
+                    let handle_clone = app_handle.clone();
+                    state.runtime_handle.spawn(async move {
+                        let _ = tokio::join!(
+                            tokio::time::timeout(Duration::from_secs(5), daemon.shutdown()),
+                            ssh::shutdown(&handle_clone),
+                            preview_tunnel::shutdown(&handle_clone),
+                        );
+                        app_nap.set_active_turns(0);
+                        if let Some(desktop_state) = handle_clone.try_state::<DesktopDaemonState>()
+                        {
+                            desktop_state.shutdown_done.store(true, Ordering::SeqCst);
+                        }
+                        handle_clone.exit(0);
+                    });
+                }
+            }
+        }
+        _ => {}
     });
 
     drop(runtime);
@@ -1708,6 +1840,28 @@ mod tests {
                 items: vec!["**Faster startup.** Opens in half the time.".to_string()],
                 total_items: 1,
             }]
+        );
+    }
+
+    #[test]
+    fn web_link_queue_filters_non_kingscode_urls_and_flushes_on_ready() {
+        let queue = WebLinkQueue::default();
+        assert_eq!(
+            queue.enqueue_or_take_ready("https://example.com/pair"),
+            None
+        );
+        assert_eq!(
+            queue.enqueue_or_take_ready("kingscode://pair?pairingUrl=https%3A%2F%2Fbox.ts.net"),
+            None
+        );
+        let flushed = queue.set_ready(true);
+        assert_eq!(
+            flushed,
+            vec!["kingscode://pair?pairingUrl=https%3A%2F%2Fbox.ts.net".to_string()]
+        );
+        assert_eq!(
+            queue.enqueue_or_take_ready("kingscode://pair?pairingUrl=https%3A%2F%2Fbox2.ts.net"),
+            Some("kingscode://pair?pairingUrl=https%3A%2F%2Fbox2.ts.net".to_string())
         );
     }
 }

@@ -31,6 +31,7 @@ import {
   ThreadPullRequestLink,
   WS_METHODS,
   threadIssueKeyOf,
+  type EnvironmentId,
   type IssueCandidates,
   type IssueCapabilities,
   type IssueComment,
@@ -2854,11 +2855,34 @@ export function createKingsCodePullRequests(deps: KingsCodePullRequestDeps) {
 
 // ── Diff loader bridge ─────────────────────────────────────────────────────────────────────────
 
-let activePullRequests: KingsCodePullRequests | null = null;
+const activePullRequestsByEnvironment = new Map<EnvironmentId, KingsCodePullRequests>();
+let fallbackActivePullRequests: KingsCodePullRequests | null = null;
 
-/** Makes `controller` the one `loadKingsCodePullRequestDiff` reads through (null on teardown). */
-export function setActiveKingsCodePullRequests(controller: KingsCodePullRequests | null): void {
-  activePullRequests = controller;
+/**
+ * Registers `controller` for `environmentId` (or clears it when `null`).
+ * Passing `expected` on removal avoids clearing a newer session's controller during reconnects.
+ */
+export function setActiveKingsCodePullRequests(
+  controller: KingsCodePullRequests | null,
+  environmentId?: EnvironmentId,
+  expected?: KingsCodePullRequests,
+): void {
+  if (environmentId === undefined) {
+    if (controller === null) {
+      fallbackActivePullRequests = null;
+      activePullRequestsByEnvironment.clear();
+    } else {
+      fallbackActivePullRequests = controller;
+    }
+    return;
+  }
+  if (controller === null) {
+    if (expected === undefined || activePullRequestsByEnvironment.get(environmentId) === expected) {
+      activePullRequestsByEnvironment.delete(environmentId);
+    }
+    return;
+  }
+  activePullRequestsByEnvironment.set(environmentId, controller);
 }
 
 /**
@@ -2867,8 +2891,13 @@ export function setActiveKingsCodePullRequests(controller: KingsCodePullRequests
  */
 export async function loadKingsCodePullRequestDiff(
   input: PullRequestDiffInput,
+  environmentId?: EnvironmentId,
 ): Promise<PullRequestDiffResult> {
-  if (activePullRequests === null) {
+  const controller =
+    (environmentId !== undefined
+      ? activePullRequestsByEnvironment.get(environmentId)
+      : undefined) ?? fallbackActivePullRequests;
+  if (controller === null || controller === undefined) {
     throw new EnvironmentInternalError({
       code: "internal_error",
       reason: "internal_error",
@@ -2877,7 +2906,7 @@ export async function loadKingsCodePullRequestDiff(
     });
   }
   try {
-    return await activePullRequests.loadDiff(input);
+    return await controller.loadDiff(input);
   } catch (error) {
     throw new EnvironmentInternalError({
       code: "internal_error",
@@ -2895,9 +2924,9 @@ export async function loadKingsCodePullRequestDiff(
 export const layerKingsCodePullRequestDiffLoader = Layer.succeed(
   PullRequestDiffLoader.PullRequestDiffLoader,
   PullRequestDiffLoader.PullRequestDiffLoader.of({
-    load: (_prepared, input) =>
+    load: (prepared, input) =>
       Effect.tryPromise({
-        try: () => loadKingsCodePullRequestDiff(input),
+        try: () => loadKingsCodePullRequestDiff(input, prepared.environmentId),
         catch: (error) =>
           error instanceof EnvironmentInternalError
             ? error

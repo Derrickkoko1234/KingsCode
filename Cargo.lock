@@ -2585,6 +2585,8 @@ dependencies = [
  "fs4",
  "futures-util",
  "getrandom 0.3.4",
+ "hyper",
+ "hyper-util",
  "jiff 0.2.46",
  "kingscode-agents",
  "kingscode-core",
@@ -2595,11 +2597,14 @@ dependencies = [
  "kingscode-test-fixtures",
  "kingscode-usage",
  "parking_lot",
+ "qrcode",
  "reqwest",
+ "ring",
  "rustls",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "sqlx",
  "subtle",
  "sysinfo",
  "tempfile",
@@ -2618,11 +2623,15 @@ name = "kingscode-desktop"
 version = "0.1.0"
 dependencies = [
  "block2",
+ "futures-util",
  "getrandom 0.3.4",
+ "jiff 0.2.46",
  "kingscode-core",
  "kingscode-daemon",
  "kingscode-env",
  "kingscode-protocol",
+ "kingscode-ssh",
+ "nix 0.29.0",
  "objc2",
  "objc2-app-kit",
  "objc2-foundation",
@@ -2631,6 +2640,7 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
+ "sysinfo",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",
@@ -2641,6 +2651,7 @@ dependencies = [
  "tauri-plugin-window-state",
  "tempfile",
  "tokio",
+ "tokio-tungstenite 0.29.0",
  "tracing",
  "tracing-subscriber",
  "url",
@@ -2709,6 +2720,28 @@ dependencies = [
  "tracing",
  "uuid",
  "win32job",
+]
+
+[[package]]
+name = "kingscode-ssh"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "glob",
+ "jiff 0.2.46",
+ "nix 0.29.0",
+ "parking_lot",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "shlex",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "url",
+ "uuid",
 ]
 
 [[package]]
@@ -3819,6 +3852,12 @@ checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
 dependencies = [
  "unicode-ident",
 ]
+
+[[package]]
+name = "qrcode"
+version = "0.14.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d68782463e408eb1e668cf6152704bd856c78c5b6417adaee3203d8f4c1fc9ec"
 
 [[package]]
 name = "quick-xml"
@@ -5752,7 +5791,11 @@ checksum = "8f72a05e828585856dacd553fba484c242c46e391fb0e58917c942ee9202915c"
 dependencies = [
  "futures-util",
  "log",
+ "rustls",
+ "rustls-native-certs",
+ "rustls-pki-types",
  "tokio",
+ "tokio-rustls",
  "tungstenite 0.29.0",
 ]
 
@@ -6055,6 +6098,8 @@ dependencies = [
  "httparse",
  "log",
  "rand 0.9.5",
+ "rustls",
+ "rustls-pki-types",
  "sha1 0.10.7",
  "thiserror 2.0.21",
 ]

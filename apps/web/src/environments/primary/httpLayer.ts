@@ -3,11 +3,15 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { FetchHttpClient, HttpClient, HttpClientError, HttpClientRequest } from "effect/http";
 
+import { getKingsCodeDaemonBootstrap } from "../../client/daemonBootstrap";
 import { readDesktopPrimaryBearerToken } from "./desktopAuth";
 import { resolvePrimaryEnvironmentHttpUrl } from "./target";
 
 function isSameOriginBrowserPrimary(): boolean {
+  // Launch-token daemon sessions (Tauri desktop / test-bootstrap) are cross-origin and authorize
+  // with Bearer auth without cookies. Daemon-served browser mode is same-origin and uses cookies.
   if (
+    getKingsCodeDaemonBootstrap() !== null ||
     typeof window === "undefined" ||
     window.desktopBridge !== undefined ||
     !window.location.origin.startsWith("http")

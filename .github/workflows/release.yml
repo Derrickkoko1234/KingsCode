@@ -253,9 +253,105 @@ jobs:
           name: fragment-${{ matrix.label }}
           path: release-out/fragments/${{ matrix.label }}.json
 
+  build-headless:
+    name: Build headless ${{ matrix.label }}
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux-x64
+            runner: ubuntu-22.04
+            rust_target: x86_64-unknown-linux-gnu
+          - label: linux-arm64
+            runner: ubuntu-22.04-arm
+            rust_target: aarch64-unknown-linux-gnu
+          - label: macos-arm64
+            runner: macos-latest
+            rust_target: aarch64-apple-darwin
+          - label: macos-x64
+            runner: macos-latest
+            rust_target: x86_64-apple-darwin
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout release commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: headless-${{ matrix.rust_target }}
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential curl wget file
+
+      - name: Install JS dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Set release version
+        run: node scripts/release/release.mjs set-version "${{ needs.prepare.outputs.version }}"
+
+      - name: Build web app
+        run: pnpm build:web
+
+      - name: Build headless binary
+        env:
+          KINGSCODE_TELEMETRY_ENDPOINT: ${{ secrets.KINGSCODE_TELEMETRY_ENDPOINT }}
+          KINGSCODE_POSTHOG_HOST: ${{ secrets.KINGSCODE_POSTHOG_HOST }}
+          KINGSCODE_POSTHOG_API_KEY: ${{ secrets.KINGSCODE_POSTHOG_API_KEY }}
+        run: cargo build --release --locked -p kingscode-daemon --bin kingscode --target "${{ matrix.rust_target }}"
+
+      - name: Package headless tarball
+        run: |
+          node scripts/release/release.mjs package-headless \
+            --binary "target/${{ matrix.rust_target }}/release/kingscode" \
+            --web-dir apps/web/dist \
+            --version "${{ needs.prepare.outputs.version }}" \
+            --label "${{ matrix.label }}" \
+            --out release-out/headless
+
+      - name: Record checksum fragment
+        run: |
+          node scripts/release/release.mjs fragment \
+            --label "${{ matrix.label }}" \
+            --file "release-out/headless/kingscode-daemon-${{ needs.prepare.outputs.version }}-${{ matrix.label }}.tar.gz" \
+            --fragments release-out/fragments
+
+      - name: Upload tarball to the draft release
+        run: gh release upload "${{ needs.prepare.outputs.tag }}" release-out/headless/*.tar.gz --clobber
+
+      - name: Keep build fragment for publishing
+        uses: actions/upload-artifact@v4
+        with:
+          name: fragment-headless-${{ matrix.label }}
+          path: release-out/fragments/headless-${{ matrix.label }}.json
+
   publish:
     name: Publish release
-    needs: [prepare, build]
+    needs: [prepare, build, build-headless]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:

@@ -1292,7 +1292,15 @@ describe("kingsCodeAdapter", () => {
 
   it("shows the PATH error instead of in-app install guidance when managed install is unavailable", () => {
     const windowsInfo = { ...sampleSystemInfo(), os: "windows", arch: "x86_64" };
-    const envHealth = sampleEnvHealth();
+    const baseHealth = sampleEnvHealth();
+    const envHealth: EnvHealth = {
+      ...baseHealth,
+      acpAgents: baseHealth.acpAgents.map((agent) =>
+        agent.command === "codex-acp"
+          ? { ...agent, error: "'codex-acp' was not found on PATH" }
+          : agent,
+      ),
+    };
     const config = mapSystemToServerConfig(windowsInfo, envHealth, sampleAppSettings());
 
     const codex = config.providers.find((p) => p.instanceId === "codex");

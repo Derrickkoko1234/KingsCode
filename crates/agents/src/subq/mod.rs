@@ -230,7 +230,7 @@ impl SubqActor {
                 Next::Command(cmd) => cmd,
             };
             let Some(cmd) = next else {
-                self.stop_running_turn("shutdown").await;
+                self.shutdown_session().await;
                 return;
             };
             if let Some(reply) = self.handle_command(cmd).await {
@@ -292,7 +292,7 @@ impl SubqActor {
                 None
             }
             SessionCommand::Shutdown { reply } => {
-                self.stop_running_turn("shutdown").await;
+                self.shutdown_session().await;
                 Some(reply)
             }
             SessionCommand::ReportIdleState { reply } => {
@@ -304,6 +304,22 @@ impl SubqActor {
                 });
                 None
             }
+        }
+    }
+
+    async fn shutdown_session(&mut self) {
+        self.stop_running_turn("shutdown").await;
+        if let Err(err) = self
+            .shared
+            .store
+            .close_open_tool_calls(self.shared.thread_id(), "interrupted")
+            .await
+        {
+            warn!(
+                thread_id = %self.shared.thread_id(),
+                error = %err,
+                "failed to close open tool calls on SubQ session shutdown"
+            );
         }
     }
 

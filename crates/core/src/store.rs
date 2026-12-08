@@ -5276,6 +5276,160 @@ impl CoreStore {
 
         Ok(r1 + r2)
     }
+
+    /// Appends a durable `ToolCallFinished` event with `status` for every tool call on
+    /// `thread_id` whose latest lifecycle event is still open (skipping superseded turns).
+    ///
+    /// Called when the agent session that started those calls ends (switch, eviction, exit,
+    /// or replacement) and can never report them finished. Preserves any output or images
+    /// already recorded on earlier `ToolCallUpdated` events.
+    pub async fn close_open_tool_calls(
+        &self,
+        thread_id: &str,
+        status: &str,
+    ) -> Result<u64, CoreError> {
+        self.close_open_tool_calls_inner(Some(thread_id), status)
+            .await
+    }
+
+    /// Appends a durable `ToolCallFinished` event with `status` for every still-open tool
+    /// call across all threads (skipping superseded turns). Used during startup crash
+    /// reconciliation before any agent sessions exist.
+    pub(crate) async fn close_all_open_tool_calls(&self, status: &str) -> Result<u64, CoreError> {
+        self.close_open_tool_calls_inner(None, status).await
+    }
+
+    async fn close_open_tool_calls_inner(
+        &self,
+        thread_id: Option<&str>,
+        status: &str,
+    ) -> Result<u64, CoreError> {
+        let rows = match thread_id {
+            Some(tid) => {
+                sqlx::query(
+                    "SELECT
+                         te.thread_id,
+                         te.call_id,
+                         COALESCE(te.turn_id, json_extract(te.payload_json, '$.turn_id')) AS turn_id
+                     FROM thread_events te
+                     JOIN (
+                         SELECT thread_id, call_id, MAX(seq) AS max_seq
+                         FROM thread_events
+                         WHERE thread_id = ?1 AND call_id IS NOT NULL
+                         GROUP BY thread_id, call_id
+                     ) latest
+                       ON te.thread_id = latest.thread_id AND te.seq = latest.max_seq
+                     WHERE (
+                         te.kind = 'tool_call_started'
+                         OR (
+                             te.kind = 'tool_call_updated'
+                             AND lower(COALESCE(json_extract(te.payload_json, '$.status'), ''))
+                                 NOT IN ('completed', 'done', 'success', 'failed', 'error', 'cancelled', 'canceled', 'interrupted')
+                         )
+                     )
+                       AND NOT EXISTS (
+                           SELECT 1 FROM turns t
+                           WHERE t.id = COALESCE(te.turn_id, json_extract(te.payload_json, '$.turn_id'))
+                             AND t.status = 'superseded'
+                       )
+                     ORDER BY te.thread_id ASC, te.seq ASC",
+                )
+                .bind(tid)
+                .fetch_all(self.db.reader())
+                .await
+            }
+            None => {
+                sqlx::query(
+                    "SELECT
+                         te.thread_id,
+                         te.call_id,
+                         COALESCE(te.turn_id, json_extract(te.payload_json, '$.turn_id')) AS turn_id
+                     FROM thread_events te
+                     JOIN (
+                         SELECT thread_id, call_id, MAX(seq) AS max_seq
+                         FROM thread_events
+                         WHERE call_id IS NOT NULL
+                         GROUP BY thread_id, call_id
+                     ) latest
+                       ON te.thread_id = latest.thread_id AND te.seq = latest.max_seq
+                     WHERE (
+                         te.kind = 'tool_call_started'
+                         OR (
+                             te.kind = 'tool_call_updated'
+                             AND lower(COALESCE(json_extract(te.payload_json, '$.status'), ''))
+                                 NOT IN ('completed', 'done', 'success', 'failed', 'error', 'cancelled', 'canceled', 'interrupted')
+                         )
+                     )
+                       AND NOT EXISTS (
+                           SELECT 1 FROM turns t
+                           WHERE t.id = COALESCE(te.turn_id, json_extract(te.payload_json, '$.turn_id'))
+                             AND t.status = 'superseded'
+                       )
+                     ORDER BY te.thread_id ASC, te.seq ASC",
+                )
+                .fetch_all(self.db.reader())
+                .await
+            }
+        };
+        let rows = match rows {
+            Ok(rows) => rows,
+            Err(err) => return Err(db_err("list open tool calls", err)),
+        };
+        if rows.is_empty() {
+            return Ok(0);
+        }
+
+        type PendingDurableEventBatch = Vec<(Option<String>, DurableEvent)>;
+        let mut events_by_thread: Vec<(String, PendingDurableEventBatch)> = Vec::new();
+        let mut thread_index_by_id: HashMap<String, usize> = HashMap::new();
+        let mut closed_count: u64 = 0;
+
+        for row in &rows {
+            let row_thread_id = match row_str(row, "thread_id") {
+                Ok(v) => v,
+                Err(err) => return Err(err),
+            };
+            let call_id = match row_str(row, "call_id") {
+                Ok(v) => v,
+                Err(err) => return Err(err),
+            };
+            let turn_id_opt = match row_opt_str(row, "turn_id") {
+                Ok(v) => v,
+                Err(err) => return Err(err),
+            };
+            let turn_id = match &turn_id_opt {
+                Some(v) => v.clone(),
+                None => String::new(),
+            };
+            let event = DurableEvent::ToolCallFinished {
+                thread_id: row_thread_id.clone(),
+                turn_id,
+                call_id,
+                status: status.to_string(),
+                output: None,
+                raw_output: None,
+                images: Vec::new(),
+            };
+            closed_count += 1;
+            if let Some(&idx) = thread_index_by_id.get(&row_thread_id) {
+                if let Some((_, list)) = events_by_thread.get_mut(idx) {
+                    list.push((turn_id_opt, event));
+                }
+            } else {
+                let idx = events_by_thread.len();
+                thread_index_by_id.insert(row_thread_id.clone(), idx);
+                events_by_thread.push((row_thread_id, vec![(turn_id_opt, event)]));
+            }
+        }
+
+        for (tid, batch) in events_by_thread {
+            if let Err(err) = self.append_durable_events(&tid, batch).await {
+                return Err(err);
+            }
+        }
+
+        Ok(closed_count)
+    }
 }
 
 const MAX_TOOL_OUTPUT_READ_BYTES: usize = 4 * 1024 * 1024;

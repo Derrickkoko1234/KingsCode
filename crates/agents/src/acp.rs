@@ -3371,6 +3371,20 @@ impl AcpActor {
         }
     }
 
+    async fn close_open_tool_calls(&self) {
+        if let Err(err) = self
+            .store
+            .close_open_tool_calls(&self.config.thread_id, "interrupted")
+            .await
+        {
+            warn!(
+                thread_id = %self.config.thread_id,
+                error = %err,
+                "failed to close open tool calls on ACP session shutdown"
+            );
+        }
+    }
+
     async fn shutdown_process(&mut self, cancel_running: bool) {
         if cancel_running {
             self.pending_retry = None;
@@ -3391,6 +3405,7 @@ impl AcpActor {
             if cancel_running && self.active_turn.is_some() {
                 self.interrupt_active_turn("shutdown").await;
             }
+            self.close_open_tool_calls().await;
             return;
         };
 
@@ -3405,6 +3420,8 @@ impl AcpActor {
         if cancel_running && self.active_turn.is_some() {
             self.interrupt_active_turn("shutdown").await;
         }
+        // Any tool calls this process left running can never finish once it exits.
+        self.close_open_tool_calls().await;
         self.append_event(
             None,
             DurableEvent::SessionExited {

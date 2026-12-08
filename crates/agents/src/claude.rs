@@ -1248,10 +1248,25 @@ impl ClaudeActor {
         .await
     }
 
+    async fn close_open_tool_calls(&self) {
+        if let Err(err) = self
+            .store
+            .close_open_tool_calls(&self.config.thread_id, "interrupted")
+            .await
+        {
+            warn!(
+                thread_id = %self.config.thread_id,
+                error = %err,
+                "failed to close open tool calls on Claude session shutdown"
+            );
+        }
+    }
+
     /// Stops the process (stdin EOF, then signal escalation). The session id is kept so the
     /// next spawn resumes it.
     async fn stop_process(&mut self, emit_exit_event: bool, force: bool) {
         let Some(mut proc_state) = self.process.take() else {
+            self.close_open_tool_calls().await;
             return;
         };
         let exit_code = if force {
@@ -1267,6 +1282,8 @@ impl ClaudeActor {
         self.background_task_calls.clear();
         self.set_background_tasks(Vec::new());
         self.wake_pending = false;
+        // Close any tool calls still open in the log (e.g. if the process died before end_turn).
+        self.close_open_tool_calls().await;
         if emit_exit_event {
             let stderr_tail = proc_state.stderr_tail.lock().clone();
             self.append_event(

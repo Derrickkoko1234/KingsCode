@@ -2849,3 +2849,170 @@ async fn a_thread_handed_from_claude_code_launches_the_new_agent_over_acp() {
 
     manager.shutdown_all().await;
 }
+
+#[tokio::test]
+async fn agent_handoff_and_session_eviction_settle_open_background_tool_calls() {
+    let (_data_dir, proj_dir, store, manager) = setup_manager().await;
+    let fake_bin = ok_or_panic(fake_acp_agent_bin_path(), "build fake-acp-agent");
+    manager.set_agent_override("codex", fake_bin.to_string_lossy().into_owned(), Vec::new());
+    manager.set_agent_override(
+        "opencode",
+        fake_bin.to_string_lossy().into_owned(),
+        Vec::new(),
+    );
+    let project = ok_or_panic(
+        store
+            .add_project(ProjectAddParams {
+                id: None,
+                root_path: proj_dir.path().to_string_lossy().into_owned(),
+                name: Some("BgHandoffRepo".to_string()),
+                setup_script: None,
+            })
+            .await,
+        "add_project",
+    );
+    let thread = ok_or_panic(
+        store
+            .create_thread(
+                ThreadCreateParams {
+                    id: None,
+                    project_id: project.id.clone(),
+                    title: Some("Background handoff".to_string()),
+                    provider: None,
+                    provider_agent_id: None,
+                    model: None,
+                    workspace_mode: None,
+                    runtime_mode: None,
+                    interaction_mode: None,
+                    branch: None,
+                    base_ref: None,
+                    worktree_path: None,
+                    start_from_origin: None,
+                    initial_message: None,
+                    worktree_submodules: None,
+                },
+                "codex",
+            )
+            .await,
+        "create_thread",
+    );
+    let mut sub = ok_or_panic(store.subscribe_thread(&thread.id, 0).await, "subscribe");
+
+    // 1. Codex starts a backgrounded command that outlives turn 1.
+    let first_turn = ok_or_panic(
+        manager
+            .send_turn(
+                &thread.id,
+                "trigger_background_tool_call".to_string(),
+                Vec::new(),
+                None,
+                Vec::new(),
+                None,
+                None,
+                None,
+            )
+            .await,
+        "first turn",
+    );
+    wait_for_event(&mut sub.live_rx, |ev| {
+        matches!(ev, DurableEvent::ToolCallStarted { call_id, .. } if call_id == "call-bg-watch")
+    })
+    .await;
+    wait_for_event(&mut sub.live_rx, |ev| {
+        matches!(ev, DurableEvent::TurnCompleted { .. })
+    })
+    .await;
+
+    // While the owning Codex session is still alive, the background call stays open.
+    let live_snapshot = ok_or_panic(store.subscribe_thread(&thread.id, 0).await, "snapshot live");
+    assert!(
+        !live_snapshot.initial.events.iter().any(|rec| matches!(
+            &rec.event,
+            DurableEvent::ToolCallFinished { call_id, .. } if call_id == "call-bg-watch"
+        )),
+        "live session's background tool call must remain open across turn end"
+    );
+
+    // 2. Handing the thread to another agent ends the Codex session and settles the call.
+    ok_or_panic(
+        manager
+            .send_turn_on_agent(
+                &thread.id,
+                "hello from new agent".to_string(),
+                Vec::new(),
+                None,
+                Vec::new(),
+                None,
+                None,
+                None,
+                Some("opencode".to_string()),
+            )
+            .await,
+        "handoff turn",
+    );
+    let settled = wait_for_event(&mut sub.live_rx, |ev| {
+        matches!(
+            ev,
+            DurableEvent::ToolCallFinished { call_id, .. } if call_id == "call-bg-watch"
+        )
+    })
+    .await;
+    if let DurableEvent::ToolCallFinished {
+        turn_id, status, ..
+    } = settled
+    {
+        assert_eq!(turn_id, first_turn.id);
+        assert_eq!(status, "interrupted");
+    }
+    wait_for_event(&mut sub.live_rx, |ev| {
+        matches!(ev, DurableEvent::AgentHandedOff { to_agent_id, .. } if to_agent_id == "opencode")
+    })
+    .await;
+    wait_for_event(&mut sub.live_rx, |ev| {
+        matches!(ev, DurableEvent::TurnCompleted { .. })
+    })
+    .await;
+
+    // 3. Evicting a session directly (without switching agent) also settles its open call.
+    let second_bg_turn = ok_or_panic(
+        manager
+            .send_turn(
+                &thread.id,
+                "trigger_background_tool_call".to_string(),
+                Vec::new(),
+                None,
+                Vec::new(),
+                None,
+                None,
+                None,
+            )
+            .await,
+        "second bg turn",
+    );
+    wait_for_event(&mut sub.live_rx, |ev| {
+        matches!(ev, DurableEvent::TurnCompleted { turn_id, .. } if turn_id == &second_bg_turn.id)
+    })
+    .await;
+    manager.evict_session(&thread.id).await;
+    let evicted_finish = wait_for_event(&mut sub.live_rx, |ev| {
+        matches!(
+            ev,
+            DurableEvent::ToolCallFinished { call_id, turn_id, .. }
+                if call_id == "call-bg-watch" && turn_id == &second_bg_turn.id
+        )
+    })
+    .await;
+    if let DurableEvent::ToolCallFinished { status, .. } = evicted_finish {
+        assert_eq!(status, "interrupted");
+    }
+
+    assert_eq!(
+        ok_or_panic(
+            store.close_open_tool_calls(&thread.id, "interrupted").await,
+            "no remaining open calls"
+        ),
+        0
+    );
+
+    manager.shutdown_all().await;
+}

@@ -7,10 +7,9 @@ use std::time::Duration;
 use serde_json::Value;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
-use tracing::{info, warn};
+use tracing::info;
 
-const CHROME_FOR_TESTING_URL: &str =
-    "https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json";
+const CHROME_FOR_TESTING_URL: &str = "https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json";
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(180);
 const METADATA_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -236,7 +235,10 @@ pub async fn ensure_browser_binary(data_dir: &Path) -> Result<ResolvedBrowserBin
         }
     };
 
-    info!(platform = slug, "downloading chrome-headless-shell for server browser");
+    info!(
+        platform = slug,
+        "downloading chrome-headless-shell for server browser"
+    );
 
     let metadata_resp = match client.get(CHROME_FOR_TESTING_URL).send().await {
         Ok(resp) => resp,
@@ -363,7 +365,7 @@ pub async fn ensure_browser_binary(data_dir: &Path) -> Result<ResolvedBrowserBin
             let mut perms = meta.permissions();
             perms.set_mode(perms.mode() | 0o755);
             if let Err(err) = tokio::fs::set_permissions(&executable, perms).await {
-                warn!(error = %err, "failed to chmod managed chrome-headless-shell");
+                tracing::warn!(error = %err, "failed to chmod managed chrome-headless-shell");
             }
         }
     }

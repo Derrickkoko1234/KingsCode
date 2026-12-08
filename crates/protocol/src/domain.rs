@@ -748,8 +748,8 @@ impl Default for AppSettings {
                 },
                 AcpAgentConfig {
                     id: "codex-acp".to_string(),
-                    display_name: "Codex (ACP)".to_string(),
-                    command: "codex-acp".to_string(),
+                    display_name: "Codex".to_string(),
+                    command: "codex".to_string(),
                     args: Vec::new(),
                     default_model: None,
                     enabled: true,

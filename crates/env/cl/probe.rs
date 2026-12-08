@@ -12,7 +12,9 @@ use kingscode_protocol::{
 };
 use serde_json::Value;
 
-use crate::shell::{resolve_command_in_env, tokio_command_for_program};
+use crate::shell::{
+    resolve_agent_command_in_env, resolve_command_in_env, tokio_command_for_program,
+};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -448,15 +450,18 @@ async fn probe_environment_with_timeout(
         let command = agent.command.clone();
         let env_cloned = env_map.clone();
         join_set.spawn(async move {
-            let status = probe_tool_with_timeout(
+            let effective_command =
+                resolve_agent_command_in_env(&command, &env_cloned).into_owned();
+            let mut status = probe_tool_with_timeout(
                 &display_name,
-                &command,
+                &effective_command,
                 &["--version"],
                 &env_cloned,
                 false,
                 timeout,
             )
             .await;
+            status.command = command;
             (idx, status)
         });
     }
@@ -551,22 +556,18 @@ async fn probe_environment_with_timeout(
 
 #[cfg(test)]
 mod tests {
-    #[cfg(unix)]
     use std::collections::BTreeMap;
     use std::fs;
-    #[cfg(unix)]
     use std::time::Duration;
 
-    use kingscode_protocol::ClaudeSettingsSource;
-    #[cfg(unix)]
-    use kingscode_protocol::{AcpAgentConfig, ProviderKind};
+    use kingscode_protocol::{AcpAgentConfig, ClaudeSettingsSource, ProviderKind};
 
     use super::{
         MIN_CLAUDE_VERSION, inspect_claude_settings_sources, meets_claude_minimum,
-        meets_git_minimum, parse_git_version,
+        meets_git_minimum, parse_git_version, probe_environment_with_timeout,
     };
     #[cfg(unix)]
-    use super::{probe_environment, probe_environment_with_timeout, probe_tool_with_timeout};
+    use super::{probe_environment, probe_tool_with_timeout};
 
     #[test]
     fn parses_and_validates_git_versions() {
@@ -972,5 +973,81 @@ mod tests {
         assert!(subq.found);
         assert!(subq.meets_minimum);
         assert_eq!(subq.error, None);
+    }
+
+    #[tokio::test]
+    async fn codex_acp_probe_falls_back_to_codex_cli_on_path() {
+        let temp = match tempfile::tempdir() {
+            Ok(dir) => dir,
+            Err(err) => panic!("failed to create tempdir: {err}"),
+        };
+        let bin_dir = temp.path();
+
+        #[cfg(windows)]
+        let codex_path = {
+            let path = bin_dir.join("codex.cmd");
+            if let Err(err) = fs::write(&path, "@echo off\r\necho codex-cli 0.174.0\r\n") {
+                panic!("failed to write codex.cmd: {err}");
+            }
+            path
+        };
+
+        #[cfg(unix)]
+        let codex_path = {
+            use std::os::unix::fs::PermissionsExt;
+            let path = bin_dir.join("codex");
+            if let Err(err) = fs::write(&path, "#!/bin/sh\necho 'codex-cli 0.174.0'\n") {
+                panic!("failed to write codex script: {err}");
+            }
+            if let Err(err) = fs::set_permissions(&path, fs::Permissions::from_mode(0o755)) {
+                panic!("failed to chmod codex script: {err}");
+            }
+            path
+        };
+
+        let mut env_map = BTreeMap::new();
+        env_map.insert("PATH".to_string(), bin_dir.to_string_lossy().into_owned());
+        #[cfg(windows)]
+        {
+            if let Ok(comspec) = std::env::var("COMSPEC") {
+                env_map.insert("COMSPEC".to_string(), comspec);
+            }
+            if let Ok(system_root) = std::env::var("SystemRoot") {
+                env_map.insert("SystemRoot".to_string(), system_root);
+            }
+        }
+
+        let agents = vec![AcpAgentConfig {
+            id: "codex-acp".to_string(),
+            display_name: "Codex (ACP)".to_string(),
+            command: "codex-acp".to_string(),
+            args: Vec::new(),
+            default_model: None,
+            enabled: true,
+            provider: ProviderKind::Acp,
+            env: Vec::new(),
+        }];
+
+        let health = probe_environment_with_timeout(
+            "shell",
+            &env_map,
+            &agents,
+            false,
+            None,
+            Duration::from_secs(5),
+        )
+        .await;
+
+        let Some(codex) = health.acp_agents.first() else {
+            panic!("expected Codex probe status");
+        };
+        assert_eq!(codex.command, "codex-acp");
+        assert!(codex.found, "expected fallback to find codex: {:?}", codex.error);
+        assert_eq!(
+            codex.path.as_deref(),
+            Some(codex_path.to_string_lossy().as_ref())
+        );
+        assert_eq!(codex.version.as_deref(), Some("codex-cli 0.174.0"));
+        assert_eq!(codex.error, None);
     }
 }

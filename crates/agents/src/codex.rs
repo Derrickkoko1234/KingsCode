@@ -60,7 +60,10 @@ pub fn is_codex_cli_command(command: &str) -> bool {
         Some(base) => base,
         None => program,
     };
-    base.eq_ignore_ascii_case("codex") || base.eq_ignore_ascii_case("codex.exe")
+    base.eq_ignore_ascii_case("codex")
+        || base.eq_ignore_ascii_case("codex.exe")
+        || base.eq_ignore_ascii_case("codex.cmd")
+        || base.eq_ignore_ascii_case("codex.bat")
 }
 
 /// Arguments for `codex app-server`: the subcommand, then the agent's own launch arguments
@@ -3191,6 +3194,8 @@ mod tests {
         assert!(is_codex_cli_command("codex"));
         assert!(is_codex_cli_command("/opt/homebrew/bin/codex"));
         assert!(is_codex_cli_command("C:\\tools\\codex.exe"));
+        assert!(is_codex_cli_command("C:\\Users\\me\\AppData\\Roaming\\npm\\codex.cmd"));
+        assert!(is_codex_cli_command("C:\\tools\\CODEX.BAT"));
         assert!(!is_codex_cli_command("codex-acp"));
         assert!(!is_codex_cli_command("/usr/local/bin/codex-acp"));
         assert!(!is_codex_cli_command("claude"));

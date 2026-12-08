@@ -750,10 +750,13 @@ pub(crate) async fn codex_usage_limits(
     agent: &AcpAgentConfig,
     env: &BTreeMap<String, String>,
 ) -> Option<AgentUsageLimits> {
-    let command_name = Path::new(&agent.command)
+    let is_codex = Path::new(&agent.command)
         .file_stem()
-        .and_then(|name| name.to_str());
-    if !matches!(command_name, Some("codex-acp") | Some("codex")) {
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            name.eq_ignore_ascii_case("codex-acp") || name.eq_ignore_ascii_case("codex")
+        });
+    if !is_codex {
         return None;
     }
     let sessions_dir = codex_sessions_dir(env);

@@ -1279,11 +1279,12 @@ const DRIVER_ACP_AGENTS: ReadonlyArray<{
     isDaemonDefault: true,
   },
   {
+    // Native Codex CLI over `codex app-server`; falls back to `codex-acp` when only the ACP adapter is installed.
     driver: ProviderDriverKind.make("codex"),
     defaults: {
       id: "codex-acp",
-      displayName: "Codex (ACP)",
-      command: "codex-acp",
+      displayName: "Codex",
+      command: "codex",
       args: [],
       defaultModel: null,
       enabled: true,
@@ -1412,6 +1413,7 @@ const DRIVER_ACP_AGENTS: ReadonlyArray<{
 
 const ACP_REGISTRY_DRIVER = ProviderDriverKind.make("acpRegistry");
 const CLAUDE_AGENT_DRIVER = ProviderDriverKind.make("claudeAgent");
+const CODEX_DRIVER = ProviderDriverKind.make("codex");
 
 /** The provider instance id the UI uses for a daemon ACP agent id. */
 export function instanceIdForAgentId(agentId: string): ProviderInstanceId {
@@ -1442,13 +1444,21 @@ export function isUntouchedDaemonDefaultInstance(
       candidate.isDaemonDefault && defaultInstanceIdForDriver(candidate.driver) === instanceId,
   );
   if (!entry || instance.driver !== entry.driver) return false;
-  if (instance.displayName !== undefined && instance.displayName !== entry.defaults.displayName) {
+  const isLegacyCodexName = entry.driver === CODEX_DRIVER && instance.displayName === "Codex (ACP)";
+  if (
+    instance.displayName !== undefined &&
+    instance.displayName !== entry.defaults.displayName &&
+    !isLegacyCodexName
+  ) {
     return false;
   }
   if (instance.accentColor || (instance.environment?.length ?? 0) > 0) return false;
   // The projection always fills `binaryPath`; any other non-empty field is a user change.
   return Object.entries(asConfigRecord(instance.config)).every(([key, value]) =>
-    key === "binaryPath" ? value === entry.defaults.command : value === undefined || value === "",
+    key === "binaryPath"
+      ? value === entry.defaults.command ||
+        (entry.driver === CODEX_DRIVER && value === "codex-acp")
+      : value === undefined || value === "",
   );
 }
 
@@ -1569,6 +1579,9 @@ function driverForAgent(agent: AcpAgentConfig): ProviderDriverKind {
   );
   if (byId) return byId.driver;
   const baseName = commandBaseName(agent.command);
+  if (baseName === "codex" || baseName === "codex-acp") {
+    return CODEX_DRIVER;
+  }
   const bundled = DRIVER_ACP_AGENTS.find(
     (entry) => commandBaseName(entry.defaults.command) === baseName,
   );
@@ -1582,9 +1595,9 @@ function driverForAgent(agent: AcpAgentConfig): ProviderDriverKind {
  */
 function customDisplayName(agent: AcpAgentConfig, driver: ProviderDriverKind): string | undefined {
   const name = agent.displayName.trim();
-  const isBundledName = DRIVER_ACP_AGENTS.some(
-    (entry) => entry.driver === driver && entry.defaults.displayName === name,
-  );
+  const isBundledName =
+    (driver === CODEX_DRIVER && name === "Codex (ACP)") ||
+    DRIVER_ACP_AGENTS.some((entry) => entry.driver === driver && entry.defaults.displayName === name);
   return name && !isBundledName ? name : undefined;
 }
 
@@ -2214,6 +2227,7 @@ function providerAuthFromProbe(probe: AgentProbe | undefined): ServerProviderAut
 const MISSING_AGENT_INSTALL_GUIDANCE: Record<string, string> = {
   "claude-agent-acp": "Claude Code isn't installed yet. Install it from Settings → Providers.",
   opencode: "OpenCode isn't installed yet. Install it from Settings → Providers.",
+  codex: "Codex isn't installed yet. Install it from Settings → Providers.",
   "codex-acp": "Codex isn't installed yet. Install it from Settings → Providers.",
   agy: "Antigravity isn't installed yet. Install it from Settings → Providers.",
   "cursor-agent": "Cursor isn't installed yet. Install it from Settings → Providers.",
@@ -2228,6 +2242,7 @@ const MISSING_AGENT_INSTALL_GUIDANCE: Record<string, string> = {
 /** Launch commands the daemon can install (`BUILTIN_INSTALLS` in crates/agents/src/install.rs). */
 const MANAGED_INSTALL_COMMANDS = new Set([
   "claude-agent-acp",
+  "codex",
   "codex-acp",
   "opencode",
   "agy",
@@ -2509,10 +2524,15 @@ export function mapSystemToServerConfig(
     const meetsMinimum = toolStatus?.meetsMinimum ?? true;
     const version = probe?.agentVersion?.trim() || toolStatus?.version?.trim() || null;
     const toolError = found && !meetsMinimum ? toolStatus?.error?.trim() : undefined;
-    // Surfaced only when `found` is false (see the `installed` branch below).
+    // Surfaced only when `found` is false (see the `installed` branch below). Only point to
+    // Settings → Providers install when managed install is actually supported on this platform.
+    const installGuidance =
+      canInstall || !MANAGED_INSTALL_COMMANDS.has(agent.command.trim())
+        ? MISSING_AGENT_INSTALL_GUIDANCE[agent.command]
+        : undefined;
     const unavailableReason =
       (isNativeClaude ? toolStatus?.error : undefined) ??
-      MISSING_AGENT_INSTALL_GUIDANCE[agent.command] ??
+      installGuidance ??
       toolStatus?.error ??
       `${agent.command} not found on PATH`;
     const probeError = probe?.error?.trim() || toolError;

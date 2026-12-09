@@ -159,6 +159,21 @@ async fn drive_run(state: Arc<DaemonState>, bot: Bot, request: BotRunRequest, ru
         }
     }
 
+    // Journal first, so anyone who sees the run as finished also finds its journal line.
+    let now = jiff::Zoned::now();
+    let date = now.strftime("%Y-%m-%d").to_string();
+    let time = now.strftime("%H:%M").to_string();
+    let what = match run.subject.as_deref() {
+        Some(subject) => first_chars(subject, 80),
+        None => first_chars(&one_line(&request.prompt), 80),
+    };
+    let line = format!("{time} {}: {what}", status_word(status));
+    if let Err(err) =
+        crate::bot_home::append_journal(std::path::Path::new(&bot.home_path), &date, &line).await
+    {
+        tracing::warn!(error = %err, bot_id = %bot.id, "could not append to a bot's journal");
+    }
+
     if let Err(err) = state
         .store
         .finish_bot_run(&run.id, status, summary.as_deref(), error.as_deref())
@@ -191,20 +206,6 @@ async fn drive_run(state: Arc<DaemonState>, bot: Bot, request: BotRunRequest, ru
         Err(err) => {
             tracing::warn!(error = %err, bot_id = %bot.id, "could not record a bot run result");
         }
-    }
-
-    let now = jiff::Zoned::now();
-    let date = now.strftime("%Y-%m-%d").to_string();
-    let time = now.strftime("%H:%M").to_string();
-    let what = match run.subject.as_deref() {
-        Some(subject) => first_chars(subject, 80),
-        None => first_chars(&one_line(&request.prompt), 80),
-    };
-    let line = format!("{time} {}: {what}", status_word(status));
-    if let Err(err) =
-        crate::bot_home::append_journal(std::path::Path::new(&bot.home_path), &date, &line).await
-    {
-        tracing::warn!(error = %err, bot_id = %bot.id, "could not append to a bot's journal");
     }
 
     state.automation_hub.publish(HubEvent::BotsChanged);

@@ -3,7 +3,7 @@ import { DaemonAuthError, KingsCodeDaemonClient } from "@kingscode/client/daemon
 import type { ProjectListResult } from "@kingscode/protocol";
 import { bootstrapRemoteBearerSession } from "@t3tools/client-runtime/authorization";
 import { fetchRemoteEnvironmentDescriptor } from "@t3tools/client-runtime/environment";
-import { AuthOrchestrationReadScope } from "@t3tools/contracts";
+import { AuthStandardClientScopes } from "@t3tools/contracts";
 import { FetchHttpClient } from "effect/http";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -47,7 +47,8 @@ export async function pairWithDaemon(input: PairingInput) {
         bootstrapRemoteBearerSession({
           httpBaseUrl: url.origin,
           credential,
-          scopes: [AuthOrchestrationReadScope],
+          // Same grant as a remotely paired browser, so later phases don't need a re-pair.
+          scopes: AuthStandardClientScopes,
           clientMetadata: { deviceType, surface: "mobile-app" },
           timeoutMs: HTTP_TIMEOUT_MS,
         }).pipe(Effect.provide(httpClient)),

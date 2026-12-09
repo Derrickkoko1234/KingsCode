@@ -4,5 +4,5 @@
     "allowImportingTsExtensions": true,
     "strict": true
   },
-  "include": ["app/**/*.tsx"]
+  "include": ["app/**/*.tsx", "src/**/*.ts", "src/**/*.tsx"]
 }

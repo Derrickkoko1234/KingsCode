@@ -48,6 +48,9 @@ jobs:
       - name: Type-check mobile app
         run: pnpm --filter @kingscode/mobile typecheck
 
+      - name: Run mobile unit tests
+        run: pnpm --filter @kingscode/mobile test
+
       - name: Verify protocol TypeScript bindings drift
         run: pnpm protocol:check
 

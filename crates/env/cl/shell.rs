@@ -1011,11 +1011,7 @@ mod tests {
             "C:\\custom\\codex-acp.exe"
         );
         assert_eq!(
-            resolve_agent_command_in_env_for_platform(
-                "/custom/bin/codex",
-                &only_acp_env,
-                true
-            ),
+            resolve_agent_command_in_env_for_platform("/custom/bin/codex", &only_acp_env, true),
             "/custom/bin/codex"
         );
     }

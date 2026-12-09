@@ -30,7 +30,7 @@ import type {
   Turn,
 } from "@kingscode/protocol";
 
-import type { KingsCodeDaemonClient } from "./daemonClient";
+import type { KingsCodeDaemonClient } from "@kingscode/client/daemonClient";
 import { buildThreadProjection, createKingsCodeRpcSessionLayer } from "./kingsCodeAdapter";
 import {
   replaceToolOutputText,

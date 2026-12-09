@@ -481,7 +481,7 @@ import {
   secretRequestErrorFrom,
   secretRequestItemId,
   type SecretAnswerPayload,
-} from "./kingsCodeAgentTools";
+} from "@kingscode/client/kingsCodeAgentTools";
 import {
   buildAppOwnedSubagentProjection,
   buildNativeSubagentChildShell,
@@ -535,15 +535,15 @@ import {
   getKingsCodeBrowserDaemonMode,
   getKingsCodeDaemonBootstrap,
   getKingsCodeLocalEnvironmentId,
-} from "./daemonBootstrap";
+} from "@kingscode/client/daemonBootstrap";
 import { notifyBrowserSessionLost } from "../environments/primary/auth";
 import {
   DaemonAuthError,
   DaemonRpcError,
-  KingsCodeDaemonClient,
-  getKingsCodeDaemonClient,
+  type KingsCodeDaemonClient,
   registerKingsCodeDaemonClient,
-} from "./daemonClient";
+} from "@kingscode/client/daemonClient";
+import { createWebDaemonClient, getKingsCodeDaemonClient } from "./webDaemonClient";
 import {
   answersFromElicitationContent,
   parseElicitationForm,
@@ -7098,7 +7098,7 @@ export function createKingsCodeRpcSessionLayer(
             wsUrl: connection.socketUrl,
             token: auth.token,
           };
-          daemonClient = new KingsCodeDaemonClient(() => remoteBootstrap);
+          daemonClient = createWebDaemonClient(() => remoteBootstrap);
           ownsDaemonClient = true;
         }
 

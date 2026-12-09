@@ -20,8 +20,8 @@ import { lazy, Suspense, useEffect, useRef, useState, type ReactNode } from "rea
 import { T, useGT, useMessages } from "gt-react";
 import type { ProjectListResult, ProjectUpdateResult } from "@kingscode/protocol";
 
-import { isKingsCodeDaemonActive } from "../../client/daemonBootstrap";
-import { requestKingsCodeEnvironment } from "../../client/daemonClient";
+import { isKingsCodeDaemonActive } from "@kingscode/client/daemonBootstrap";
+import { requestKingsCodeEnvironment } from "@kingscode/client/daemonClient";
 
 import { useComposerDraftStore } from "../../composerDraftStore";
 import { releaseProjectDraftUploads } from "../../lib/composerDraftUploads";

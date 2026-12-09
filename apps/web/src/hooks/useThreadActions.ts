@@ -65,8 +65,8 @@ import { useAtomCommand } from "../state/use-atom-command";
 import { threadTriagePermitted, useOrchestrationCommand } from "../state/use-orchestration-command";
 import { useAtomQueryRunner } from "../state/use-atom-query-runner";
 import { requestConfirmDialogWithCheckbox } from "../confirmDialog";
-import { isKingsCodeDaemonActive } from "../client/daemonBootstrap";
-import { requestKingsCodeEnvironment } from "../client/daemonClient";
+import { isKingsCodeDaemonActive } from "@kingscode/client/daemonBootstrap";
+import { requestKingsCodeEnvironment } from "@kingscode/client/daemonClient";
 
 export class ThreadArchiveBlockedError extends Schema.TaggedError<ThreadArchiveBlockedError>()(
   "ThreadArchiveBlockedError",

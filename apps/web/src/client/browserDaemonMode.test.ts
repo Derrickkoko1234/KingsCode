@@ -37,14 +37,13 @@ import {
   isKingsCodeDaemonActive,
   setKingsCodeBrowserDaemonMode,
   setKingsCodeDaemonBootstrap,
-} from "./daemonBootstrap";
+} from "@kingscode/client/daemonBootstrap";
+import { DaemonAuthError } from "@kingscode/client/daemonClient";
 import {
-  DaemonAuthError,
-  KingsCodeDaemonClient,
+  createWebDaemonClient,
   fetchBrowserWebSocketTicket,
   getKingsCodeDaemonClient,
-  resolveDefaultDaemonBootstrap,
-} from "./daemonClient";
+} from "./webDaemonClient";
 import { createKingsCodeRpcSessionLayer } from "./kingsCodeAdapter";
 import { detectKingsCodeBrowserDaemonMode } from "./localEnvironmentIdentity";
 
@@ -456,7 +455,7 @@ describe("daemon-served browser mode", () => {
         }),
       );
 
-      const client = new KingsCodeDaemonClient(resolveDefaultDaemonBootstrap);
+      const client = createWebDaemonClient();
 
       // First connect mints ticket #1.
       const firstConnect = client.ensureConnected();
@@ -545,7 +544,7 @@ describe("daemon-served browser mode", () => {
 
       // Reconnect attempt hitting 401 notifies auth error listeners and stops the reconnect timer.
       ticketCalls = 0;
-      const client = new KingsCodeDaemonClient(resolveDefaultDaemonBootstrap);
+      const client = createWebDaemonClient();
       const authErrors: Array<DaemonAuthError> = [];
       client.onAuthError((err) => authErrors.push(err));
 
@@ -679,7 +678,7 @@ describe("daemon-served browser mode", () => {
       const invalidated = vi.fn();
       onBrowserSessionInvalidated(invalidated);
 
-      const client = new KingsCodeDaemonClient(async () => ({
+      const client = createWebDaemonClient(async () => ({
         httpUrl: "https://box.tailnet.ts.net",
         wsUrl: "wss://box.tailnet.ts.net/ws",
         token: "ws-ticket-live",

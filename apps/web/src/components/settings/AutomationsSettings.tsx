@@ -16,8 +16,8 @@ import { PlayIcon, PencilIcon, PlusIcon, Trash2Icon, XIcon, ZapIcon } from "luci
 import { useCallback, useEffect, useState } from "react";
 import { useGT } from "gt-react";
 
-import { isKingsCodeDaemonActive } from "../../client/daemonBootstrap";
-import { getKingsCodeDaemonClient } from "../../client/daemonClient";
+import { isKingsCodeDaemonActive } from "@kingscode/client/daemonBootstrap";
+import { getKingsCodeDaemonClient } from "../../client/webDaemonClient";
 import { formatRelativeTime } from "../../timestampFormat";
 import { cn } from "../../lib/utils";
 import { Button } from "../ui/button";

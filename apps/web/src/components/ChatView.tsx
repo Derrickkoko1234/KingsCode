@@ -192,7 +192,7 @@ import {
   selectThreadRightPanelState,
   useRightPanelStore,
 } from "../rightPanelStore";
-import { isKingsCodeBrowserMode } from "../client/daemonBootstrap";
+import { isKingsCodeBrowserMode } from "@kingscode/client/daemonBootstrap";
 import { isPreviewSupportedInRuntime, useThreadPreviewState } from "../previewStateStore";
 import { previewRuntimeTabId } from "../browser/previewRuntimeTabId";
 import {

@@ -40,7 +40,7 @@ import { Checkbox } from "../ui/checkbox";
 import { DialogTrigger } from "../ui/dialog";
 import { accessConfig } from "../auth/ConnectAgentSurface";
 
-import { isKingsCodeBrowserMode } from "../../client/daemonBootstrap";
+import { isKingsCodeBrowserMode } from "@kingscode/client/daemonBootstrap";
 import { logoutBrowserSession } from "../../environments/primary";
 import { isLocalEnvironmentDisabled } from "../../localEnvironment";
 import {

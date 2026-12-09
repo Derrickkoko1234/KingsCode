@@ -8,7 +8,7 @@ import {
 import { Atom } from "effect/reactivity";
 
 import { environmentCatalog } from "~/connection/catalog";
-import { isKingsCodeBrowserMode } from "~/client/daemonBootstrap";
+import { isKingsCodeBrowserMode } from "@kingscode/client/daemonBootstrap";
 import { isElectron } from "~/env";
 import { isPreviewSupportedInRuntime } from "~/previewStateStore";
 import { appAtomRegistry } from "~/rpc/atomRegistry";

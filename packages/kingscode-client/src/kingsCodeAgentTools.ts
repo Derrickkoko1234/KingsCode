@@ -12,7 +12,7 @@ import { SecretRequestError } from "@t3tools/contracts";
 import type { OrchestrationV2TurnItem, SecretRequestAnswerInput } from "@t3tools/contracts";
 import { resolveT3McpToolId } from "@t3tools/shared/t3McpToolPresentation";
 
-import { DaemonRpcError } from "./daemonClient";
+import { DaemonRpcError } from "./daemonClient.ts";
 
 /** Key the daemon stores a secret card under in a user-input request's schema. */
 export const SECRET_SCHEMA_MARKER = "x-kingscode-secret";

@@ -14,7 +14,7 @@ import * as Schema from "effect/Schema";
 import { Atom } from "effect/reactivity";
 import { useAtomValue } from "@effect/atom-react";
 
-import { isKingsCodeBrowserMode } from "~/client/daemonBootstrap";
+import { isKingsCodeBrowserMode } from "@kingscode/client/daemonBootstrap";
 import { browserClientOs, type BrowserIdentity } from "~/connection/clientMetadata";
 import { isDesktopLocalConnectionTarget } from "~/connection/desktopLocal";
 import { isLoopbackHostname } from "~/environments/primary/target";

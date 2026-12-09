@@ -31,8 +31,9 @@ import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
-import { setKingsCodeDaemonBootstrap } from "./daemonBootstrap";
-import { getKingsCodeDaemonClient, requestKingsCodeEnvironment } from "./daemonClient";
+import { setKingsCodeDaemonBootstrap } from "@kingscode/client/daemonBootstrap";
+import { requestKingsCodeEnvironment } from "@kingscode/client/daemonClient";
+import { getKingsCodeDaemonClient } from "./webDaemonClient";
 import { createKingsCodeRpcSessionLayer, getCachedKingsCodeEnvHealth } from "./kingsCodeAdapter";
 
 type WsListener = (event: unknown) => void;

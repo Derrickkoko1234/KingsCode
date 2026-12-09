@@ -5,7 +5,7 @@ import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
 import { HttpClient } from "effect/http";
 
-import { setKingsCodeDaemonBootstrap } from "../../client/daemonBootstrap";
+import { setKingsCodeDaemonBootstrap } from "@kingscode/client/daemonBootstrap";
 import { parsePrimaryBearerTokenOption } from "../../connection/platform";
 import { __resetDesktopPrimaryAuthForTests, readDesktopPrimaryBearerToken } from "./desktopAuth";
 import * as PrimaryEnvironmentHttpLayer from "./httpLayer";

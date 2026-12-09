@@ -10,8 +10,8 @@ import { ClipboardPasteIcon, PlusIcon, Trash2Icon } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { T, useGT } from "gt-react";
 
-import { isKingsCodeDaemonActive } from "../../client/daemonBootstrap";
-import { requestKingsCodeEnvironment } from "../../client/daemonClient";
+import { isKingsCodeDaemonActive } from "@kingscode/client/daemonBootstrap";
+import { requestKingsCodeEnvironment } from "@kingscode/client/daemonClient";
 import type { SidebarProjectGroupMember } from "../../sidebarProjectGrouping";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";

@@ -62,6 +62,18 @@
     "./kingsCodeUnsupported": {
       "types": "./src/kingsCodeUnsupported.ts",
       "import": "./src/kingsCodeUnsupported.ts"
+    },
+    "./daemonBootstrap": {
+      "types": "./src/daemonBootstrap.ts",
+      "import": "./src/daemonBootstrap.ts"
+    },
+    "./daemonClient": {
+      "types": "./src/daemonClient.ts",
+      "import": "./src/daemonClient.ts"
+    },
+    "./kingsCodeAgentTools": {
+      "types": "./src/kingsCodeAgentTools.ts",
+      "import": "./src/kingsCodeAgentTools.ts"
     }
   },
   "scripts": {

@@ -10,11 +10,11 @@ const mockState = vi.hoisted(() => ({
   approvalsAtom: null as unknown,
 }));
 
-vi.mock("../../client/daemonBootstrap", () => ({
+vi.mock("@kingscode/client/daemonBootstrap", () => ({
   isKingsCodeDaemonActive: () => mockState.daemonActive,
 }));
 
-vi.mock("../../client/daemonClient", () => ({
+vi.mock("../../client/webDaemonClient", () => ({
   getKingsCodeDaemonClient: () => ({
     request: mockState.request,
   }),

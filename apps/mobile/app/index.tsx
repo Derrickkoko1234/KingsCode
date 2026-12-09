@@ -1,22 +1,51 @@
-import { stripClaudeAgentReportMarkup } from "@kingscode/client/kingsCodeToolPresentation";
-import type { TrimmedNonEmptyString } from "@t3tools/contracts";
-import { StyleSheet, Text, View } from "react-native";
+import { useRouter } from "expo-router";
+import { ActivityIndicator, Button, ScrollView, StyleSheet, Text, View } from "react-native";
 
-// Exercise the shared runtime and type exports until this route has real content.
-const appName: typeof TrimmedNonEmptyString.Type = stripClaudeAgentReportMarkup("KingsCode");
+import { useMobileEnvironments } from "../src/mobileEnvironments";
 
 export default function HomeScreen() {
+  const router = useRouter();
+  const { environments, connections, isLoading, storageError } = useMobileEnvironments();
+
   return (
-    <View style={styles.container}>
-      <Text accessibilityRole="header">{appName}</Text>
-    </View>
+    <ScrollView contentContainerStyle={styles.content}>
+      <Button title="Pair a machine" onPress={() => router.navigate("/pair")} />
+      <Text accessibilityRole="header" style={styles.heading}>
+        Machines
+      </Text>
+      {storageError && <Text accessibilityRole="alert">Could not load saved machines.</Text>}
+      {isLoading && <ActivityIndicator accessibilityLabel="Loading saved machines" />}
+      {!isLoading && !storageError && environments.length === 0 && (
+        <Text>No machines paired yet.</Text>
+      )}
+      {environments.map((environment) => {
+        const connection = connections[environment.id];
+        const status = connection?.status ?? (isLoading ? "loading" : "waiting");
+        const projectCount = connection?.projectCount;
+
+        return (
+          <View key={environment.id} style={styles.machine}>
+            <Text accessibilityRole="header" style={styles.heading}>
+              {environment.label}
+            </Text>
+            <Text accessibilityLiveRegion="polite">Status: {status}</Text>
+            {projectCount !== undefined && <Text>Projects: {projectCount}</Text>}
+            <Button
+              title="Diagnostics"
+              accessibilityLabel={`Diagnostics for ${environment.label}`}
+              onPress={() =>
+                router.navigate({ pathname: "/diagnostics/[id]", params: { id: environment.id } })
+              }
+            />
+          </View>
+        );
+      })}
+    </ScrollView>
   );
 }
 
 const styles = StyleSheet.create({
-  container: {
-    flex: 1,
-    alignItems: "center",
-    justifyContent: "center",
-  },
+  content: { padding: 16, gap: 16 },
+  heading: { fontSize: 18, fontWeight: "600" },
+  machine: { gap: 8 },
 });

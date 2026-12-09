@@ -19,7 +19,24 @@
     },
     "plugins": [
       "expo-router",
-      ["expo-build-properties", { "android": { "usesCleartextTraffic": true } }]
+      [
+        "expo-build-properties",
+        {
+          "android": {
+            "usesCleartextTraffic": true
+          }
+        }
+      ],
+      "expo-secure-store",
+      "./plugins/withDaemonWebSocket",
+      [
+        "expo-camera",
+        {
+          "cameraPermission": "Allow KingsCode to scan pairing QR codes.",
+          "microphonePermission": false,
+          "recordAudioAndroid": false
+        }
+      ]
     ]
   }
 }

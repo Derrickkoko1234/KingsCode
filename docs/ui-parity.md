@@ -308,22 +308,22 @@ This table is per method, so it doesn't show these:
 
 ## Linked environments, remote access and cloud
 
-| Method                        | Kind     | Status          | UI use                                                                                   |
-| ----------------------------- | -------- | --------------- | ---------------------------------------------------------------------------------------- |
-| `subscribeAuthAccess`         | stream   | **empty**       | Connections settings: pairing links and clients                                          |
-| `peerLinks.list`              | query    | **wired** | Lists directional links with health and expiry in Connections |
-| `peerLinks.names`             | query    | **wired** | Supplies unexpired link names to thread readers |
-| `peerLinks.link`              | mutation | **wired** | Links a peer with its one-use code, pins its public key, and verifies candidate addresses |
-| `peerLinks.unlink`            | mutation | **wired** | Removes the link and reports whether the session ended on the peer |
-| `peerLinks.answerRequest`     | mutation | **wired** | Answers an agent’s link request and records its outcome in the timeline |
-| `peerLinks.subscribeThread`   | stream   | **wired** | Projects the initial linked thread snapshot and subsequent live updates |
-| `peerLinks.threadHistoryPage` | query    | **wired** | Projects older turns and merges them into the linked view |
-| `peerLinks.threadItem`        | query    | **wired** | Projects one item and hydrates spilled text output |
-| `peerLinks.pairClient`        | mutation | **wired** | Requests a direct client pairing credential through an eligible link |
-| `peerLinks.pairLink`          | mutation | **wired** | Requests a peer-link pairing credential through an eligible link |
-| `guestShare.create`           | mutation | **unavailable** | Guest share link. Fails as "Guest sharing"                                               |
-| `cloud.getRelayClientStatus`  | query    | **unavailable** | Relay check while linking to the cloud. Fails as "Remote access through the cloud relay" |
-| `cloud.installRelayClient`    | stream   | **unavailable** | Relay install. Fails as "Installing the cloud relay client"                              |
+| Method                        | Kind     | Status          | UI use                                                                                    |
+| ----------------------------- | -------- | --------------- | ----------------------------------------------------------------------------------------- |
+| `subscribeAuthAccess`         | stream   | **empty**       | Connections settings: pairing links and clients                                           |
+| `peerLinks.list`              | query    | **wired**       | Lists directional links with health and expiry in Connections                             |
+| `peerLinks.names`             | query    | **wired**       | Supplies unexpired link names to thread readers                                           |
+| `peerLinks.link`              | mutation | **wired**       | Links a peer with its one-use code, pins its public key, and verifies candidate addresses |
+| `peerLinks.unlink`            | mutation | **wired**       | Removes the link and reports whether the session ended on the peer                        |
+| `peerLinks.answerRequest`     | mutation | **wired**       | Answers an agent’s link request and records its outcome in the timeline                   |
+| `peerLinks.subscribeThread`   | stream   | **wired**       | Projects the initial linked thread snapshot and subsequent live updates                   |
+| `peerLinks.threadHistoryPage` | query    | **wired**       | Projects older turns and merges them into the linked view                                 |
+| `peerLinks.threadItem`        | query    | **wired**       | Projects one item and hydrates spilled text output                                        |
+| `peerLinks.pairClient`        | mutation | **wired**       | Requests a direct client pairing credential through an eligible link                      |
+| `peerLinks.pairLink`          | mutation | **wired**       | Requests a peer-link pairing credential through an eligible link                          |
+| `guestShare.create`           | mutation | **unavailable** | Guest share link. Fails as "Guest sharing"                                                |
+| `cloud.getRelayClientStatus`  | query    | **unavailable** | Relay check while linking to the cloud. Fails as "Remote access through the cloud relay"  |
+| `cloud.installRelayClient`    | stream   | **unavailable** | Relay install. Fails as "Installing the cloud relay client"                               |
 
 Linked environments use the KingsCode peer-link protocol version 1 and appear when enabled in Labs. On the issuing environment, open **Sharing & access → Authorized clients → Pair peer** and choose the access level, project scope, and workspace policy. Paste its code into **Link environment** on the consuming environment. The automatic mint grants access to all registered projects with worktree-only execution and delegated pairing disabled. Delegated pairing requires explicit permission on a full-access, all-project link with local and worktree execution allowed.
 

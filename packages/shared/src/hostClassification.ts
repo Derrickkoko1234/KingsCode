@@ -53,14 +53,17 @@ const ipv6PrefixMatches = (
   return (address[fullHextets]! & mask) === (prefix[fullHextets]! & mask);
 };
 
-const isPrivateIpv4Address = (parts: readonly number[]): boolean =>
-  parts[0] === 0 ||
+const isLocalIpv4Address = (parts: readonly number[]): boolean =>
   parts[0] === 10 ||
   parts[0] === 127 ||
   (parts[0] === 100 && parts[1]! >= 64 && parts[1]! <= 127) ||
   (parts[0] === 172 && parts[1]! >= 16 && parts[1]! <= 31) ||
   (parts[0] === 192 && parts[1] === 168) ||
-  (parts[0] === 169 && parts[1] === 254) ||
+  (parts[0] === 169 && parts[1] === 254);
+
+const isPrivateIpv4Address = (parts: readonly number[]): boolean =>
+  isLocalIpv4Address(parts) ||
+  parts[0] === 0 ||
   (parts[0] === 198 && parts[1]! >= 18 && parts[1]! <= 19);
 
 const isSpecialPurposeIpv4Address = (parts: readonly number[]): boolean =>
@@ -78,6 +81,24 @@ export const isLocalLoopbackHost = (host: string): boolean => {
   if (normalized === "localhost" || normalized === "::1") return true;
   return parseIpv4Address(normalized)?.[0] === 127;
 };
+
+/** Checks a URL hostname for the local address ranges permitted for plain-HTTP pairing. */
+export function isPlainHttpPairingHost(hostname: string): boolean {
+  const host = normalizeHostname(hostname);
+  if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local")) {
+    return true;
+  }
+  const ipv4 = parseIpv4Address(host) ?? parseIpv4MappedIpv6Address(host);
+  if (ipv4) return isLocalIpv4Address(ipv4);
+
+  const ipv6 = parseIpv6Address(host);
+  if (!ipv6) return false;
+  return (
+    ipv6PrefixMatches(ipv6, [0, 0, 0, 0, 0, 0, 0, 1], 128) ||
+    ipv6PrefixMatches(ipv6, [0xfc00], 7) ||
+    ipv6PrefixMatches(ipv6, [0xfe80], 10)
+  );
+}
 
 /** MagicDNS or fd7a:115c:a1e0::/48 identifies Tailscale; shared 100.64.0.0/10 addresses alone do not. */
 export const isTailnetHost = (host: string): boolean => {

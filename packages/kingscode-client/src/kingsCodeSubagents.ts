@@ -12,6 +12,7 @@
  */
 import type { NativeChildWork, Thread as DaemonThread } from "@kingscode/protocol";
 import {
+  MessageId,
   NodeId,
   ProviderThreadId,
   RunId,
@@ -251,6 +252,8 @@ export function subagentStatusFromItemStatus(
   status: OrchestrationV2TurnItemStatus,
 ): OrchestrationV2Subagent["status"] {
   switch (status) {
+    case "idle":
+      return "idle";
     case "pending":
       return "pending";
     case "running":
@@ -333,7 +336,7 @@ export function buildProviderNativeSubagentRecord(input: {
     id: item.subagentId,
     threadId: item.threadId,
     runId: item.runId,
-    parentNodeId: item.nodeId,
+    parentNodeId: item.nodeId ?? item.subagentId,
     origin: "provider_native",
     createdBy: "agent",
     driver: item.driver,
@@ -346,8 +349,7 @@ export function buildProviderNativeSubagentRecord(input: {
     nativeTaskRef:
       nativeConversationId !== null
         ? {
-            provider: item.driver,
-            kind: "task",
+            driver: item.driver,
             nativeId: nativeConversationId,
             strength: "weak",
           }
@@ -471,6 +473,7 @@ export function buildNativeSubagentChildShell(input: {
     subagent.status === "pending" || subagent.status === "running" || subagent.status === "waiting";
   const runId = RunId.make(`run-native-${subagent.id}`);
   const createdAt = subagent.startedAt ?? subagent.updatedAt;
+  const callId = parseNativeSubagentThreadId(childThreadId)?.callId ?? subagent.id;
   const shellStatus: OrchestrationV2ThreadShell["status"] =
     subagent.status === "running"
       ? "running"
@@ -514,7 +517,15 @@ export function buildNativeSubagentChildShell(input: {
     activityRunStatus: isActive ? (subagent.status === "waiting" ? "waiting" : "running") : null,
     status: shellStatus,
     pendingRuntimeRequest: null,
-    latestVisibleMessage: subagent.result,
+    latestVisibleMessage:
+      subagent.result === null
+        ? null
+        : {
+            id: MessageId.make(`assistant-native-${callId}`),
+            role: "assistant",
+            text: subagent.result,
+            updatedAt: subagent.completedAt ?? subagent.updatedAt,
+          },
     latestUserMessageAt: createdAt,
     hasActionableProposedPlan: false,
     itemCount: 0,

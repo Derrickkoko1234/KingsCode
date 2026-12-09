@@ -50,7 +50,7 @@ describe("gh pull request mapping", () => {
   it("maps a gh row to a list entry the contract decodes", () => {
     const entry = mapGhPullRequestListEntry(ghPullRequest, context, "reviewer");
     expect(entry).not.toBeNull();
-    const decoded = Schema.decodeUnknownSync(PullRequestListEntry)(
+    const decoded = Schema.decodeSync(PullRequestListEntry)(
       Schema.encodeSync(PullRequestListEntry)(entry!),
     );
     expect(decoded).toMatchObject({
@@ -69,7 +69,7 @@ describe("gh pull request mapping", () => {
     const summary = mapGhPullRequestSummary(ghPullRequest, context);
     expect(summary).not.toBeNull();
     expect(() =>
-      Schema.decodeUnknownSync(PullRequestSummary)(Schema.encodeSync(PullRequestSummary)(summary!)),
+      Schema.decodeSync(PullRequestSummary)(Schema.encodeSync(PullRequestSummary)(summary!)),
     ).not.toThrow();
   });
 
@@ -90,7 +90,7 @@ describe("gh pull request mapping", () => {
     ]);
     expect(checks).toHaveLength(2);
     for (const check of checks) {
-      expect(() => Schema.decodeUnknownSync(PullRequestCheck)(check)).not.toThrow();
+      expect(() => Schema.decodeSync(PullRequestCheck)(check)).not.toThrow();
     }
     expect(checksStateOf(checks)).toBe("failing");
     expect(checksStateOf([])).toBeUndefined();
@@ -111,10 +111,11 @@ describe("gh failures and search", () => {
   it("builds search qualifiers for filters gh has no flag for", () => {
     expect(
       pullRequestSearchQualifiers({
+        state: "open",
         involvement: "reviewing",
         filters: { draft: "hide", review: "approved", checks: "failing", labels: [["bug", 'a"b']] },
         query: "sort:updated-desc",
-      } as Parameters<typeof pullRequestSearchQualifiers>[0]),
+      }),
     ).toEqual([
       "review-requested:@me",
       "draft:false",
@@ -127,8 +128,8 @@ describe("gh failures and search", () => {
 });
 
 describe("threadLinkShellFields", () => {
-  it("returns empty fields when links is null or undefined", () => {
+  it("returns empty fields when links is null or omitted", () => {
     expect(threadLinkShellFields({ links: null })).toEqual({});
-    expect(threadLinkShellFields({ links: undefined })).toEqual({});
+    expect(threadLinkShellFields({})).toEqual({});
   });
 });

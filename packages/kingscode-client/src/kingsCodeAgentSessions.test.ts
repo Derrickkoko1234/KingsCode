@@ -1,4 +1,5 @@
 import { AgentSessionImportProjectChangedError, ProjectId } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
@@ -11,7 +12,7 @@ import {
 
 describe("mapAgentSessionScanResult", () => {
   it("maps daemon candidates to the contract shape", () => {
-    const scannedAt = new Date("2026-01-02T03:04:05.000Z");
+    const scannedAt = DateTime.toDateUtc(DateTime.makeUnsafe("2026-01-02T03:04:05.000Z"));
     const result = mapAgentSessionScanResult(
       {
         candidates: [

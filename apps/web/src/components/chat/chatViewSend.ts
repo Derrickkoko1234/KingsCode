@@ -54,7 +54,7 @@ import {
   unwrapRollbackConfirmationError,
   type RollbackConfirmationDetails,
   type RollbackConfirmationOverrides,
-} from "../../client/rollbackConfirmation";
+} from "@kingscode/client/rollbackConfirmation";
 import { recallComposerMessage } from "./composerPromptHistory";
 
 // Kept per route so a send in flight, and the multiple-model selections, survive

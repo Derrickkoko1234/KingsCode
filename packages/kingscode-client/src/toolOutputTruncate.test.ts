@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { truncateToolOutput } from "./toolOutputTruncate";
+import { truncateToolOutput } from "./toolOutputTruncate.ts";
 
 describe("truncateToolOutput", () => {
   it("passes short outputs through unmodified", () => {

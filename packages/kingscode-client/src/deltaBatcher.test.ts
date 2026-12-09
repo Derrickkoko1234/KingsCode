@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import type { EphemeralDelta } from "@kingscode/protocol";
 
-import { DeltaBatcher, utf8ByteLength } from "./deltaBatcher";
+import { DeltaBatcher, utf8ByteLength } from "./deltaBatcher.ts";
 
 const textEncoder = new TextEncoder();
 

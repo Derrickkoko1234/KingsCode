@@ -8,7 +8,7 @@ import {
   settleActionsForProject,
   settleActionTerminalId,
   setupScriptForProject,
-} from "./kingsCodeProjectSetup";
+} from "./kingsCodeProjectSetup.ts";
 
 const script = (id: string, command: string, runOnWorktreeCreate: boolean): ProjectScript => ({
   id,

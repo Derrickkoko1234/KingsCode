@@ -38,7 +38,7 @@ import {
   toolCallIdFromItemId,
   toolOutputWithImages,
   viewedImagePathFromRead,
-} from "./kingsCodeToolImages";
+} from "@kingscode/client/kingsCodeToolImages";
 
 const WORKSPACE = "/Users/test/repo";
 

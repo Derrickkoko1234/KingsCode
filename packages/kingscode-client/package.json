@@ -1,0 +1,82 @@
+{
+  "name": "@kingscode/client",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./deltaBatcher": {
+      "types": "./src/deltaBatcher.ts",
+      "import": "./src/deltaBatcher.ts"
+    },
+    "./elicitationForm": {
+      "types": "./src/elicitationForm.ts",
+      "import": "./src/elicitationForm.ts"
+    },
+    "./rollbackConfirmation": {
+      "types": "./src/rollbackConfirmation.ts",
+      "import": "./src/rollbackConfirmation.ts"
+    },
+    "./toolOutputTruncate": {
+      "types": "./src/toolOutputTruncate.ts",
+      "import": "./src/toolOutputTruncate.ts"
+    },
+    "./kingsCodeAgentSessions": {
+      "types": "./src/kingsCodeAgentSessions.ts",
+      "import": "./src/kingsCodeAgentSessions.ts"
+    },
+    "./kingsCodeAutoSettle": {
+      "types": "./src/kingsCodeAutoSettle.ts",
+      "import": "./src/kingsCodeAutoSettle.ts"
+    },
+    "./kingsCodeAutomation": {
+      "types": "./src/kingsCodeAutomation.ts",
+      "import": "./src/kingsCodeAutomation.ts"
+    },
+    "./kingsCodeBackgroundTasks": {
+      "types": "./src/kingsCodeBackgroundTasks.ts",
+      "import": "./src/kingsCodeBackgroundTasks.ts"
+    },
+    "./kingsCodeContextInline": {
+      "types": "./src/kingsCodeContextInline.ts",
+      "import": "./src/kingsCodeContextInline.ts"
+    },
+    "./kingsCodeProjectSetup": {
+      "types": "./src/kingsCodeProjectSetup.ts",
+      "import": "./src/kingsCodeProjectSetup.ts"
+    },
+    "./kingsCodePullRequests": {
+      "types": "./src/kingsCodePullRequests.ts",
+      "import": "./src/kingsCodePullRequests.ts"
+    },
+    "./kingsCodeSubagents": {
+      "types": "./src/kingsCodeSubagents.ts",
+      "import": "./src/kingsCodeSubagents.ts"
+    },
+    "./kingsCodeToolImages": {
+      "types": "./src/kingsCodeToolImages.ts",
+      "import": "./src/kingsCodeToolImages.ts"
+    },
+    "./kingsCodeToolPresentation": {
+      "types": "./src/kingsCodeToolPresentation.ts",
+      "import": "./src/kingsCodeToolPresentation.ts"
+    },
+    "./kingsCodeUnsupported": {
+      "types": "./src/kingsCodeUnsupported.ts",
+      "import": "./src/kingsCodeUnsupported.ts"
+    }
+  },
+  "scripts": {
+    "typecheck": "effect-tsgo tsrs --noEmit",
+    "test": "vp test run --config ../../vite.config.ts --dir ."
+  },
+  "dependencies": {
+    "@kingscode/protocol": "workspace:*",
+    "@t3tools/client-runtime": "workspace:*",
+    "@t3tools/contracts": "workspace:*",
+    "@t3tools/shared": "workspace:*",
+    "effect": "catalog:"
+  },
+  "devDependencies": {
+    "@types/node": "catalog:",
+    "vite-plus": "catalog:"
+  }
+}

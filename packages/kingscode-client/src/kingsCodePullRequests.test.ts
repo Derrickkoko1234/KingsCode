@@ -11,7 +11,7 @@ import {
   mapGhPullRequestSummary,
   pullRequestSearchQualifiers,
   threadLinkShellFields,
-} from "./kingsCodePullRequests";
+} from "./kingsCodePullRequests.ts";
 
 const context = {
   projectId: "project-1",

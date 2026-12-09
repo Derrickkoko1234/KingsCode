@@ -1,5 +1,5 @@
 import { AgentSessionImportProjectChangedError, ProjectId } from "@t3tools/contracts";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it } from "vite-plus/test";
 
 import {
   AGENT_SESSIONS_PROJECT_CHANGED_CODE,
@@ -7,7 +7,7 @@ import {
   mapAgentSessionImportError,
   mapAgentSessionImportResult,
   mapAgentSessionScanResult,
-} from "./kingsCodeAgentSessions";
+} from "./kingsCodeAgentSessions.ts";
 
 describe("mapAgentSessionScanResult", () => {
   it("maps daemon candidates to the contract shape", () => {

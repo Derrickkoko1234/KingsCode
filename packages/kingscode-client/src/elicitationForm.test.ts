@@ -4,7 +4,7 @@ import {
   answersFromElicitationContent,
   parseElicitationForm,
   withOptionalChoices,
-} from "./elicitationForm";
+} from "./elicitationForm.ts";
 
 describe("parseElicitationForm", () => {
   it("parses single-select enum and oneOf schemas and serializes valid choices", () => {

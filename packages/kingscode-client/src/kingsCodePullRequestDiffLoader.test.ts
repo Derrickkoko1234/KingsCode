@@ -8,7 +8,7 @@ import {
   type KingsCodePullRequests,
   layerKingsCodePullRequestDiffLoader,
   setActiveKingsCodePullRequests,
-} from "./kingsCodePullRequests";
+} from "./kingsCodePullRequests.ts";
 
 const input = {
   projectId: "project-1",

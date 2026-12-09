@@ -5,7 +5,7 @@ import {
   resolveComposerContextInline,
   THREAD_TRANSCRIPT_MAX_CHARS,
   THREAD_TRANSCRIPT_MAX_MESSAGES,
-} from "./kingsCodeContextInline";
+} from "./kingsCodeContextInline.ts";
 
 const message = (id: string, role: "user" | "assistant" | "system", text: string) => ({
   id,

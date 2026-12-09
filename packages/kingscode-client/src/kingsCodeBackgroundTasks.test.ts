@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { pendingBackgroundTasksFromAgent } from "./kingsCodeBackgroundTasks";
+import { pendingBackgroundTasksFromAgent } from "./kingsCodeBackgroundTasks.ts";
 
 describe("pendingBackgroundTasksFromAgent", () => {
   it("maps Claude Code task types to pending work kinds and links the starting tool call", () => {

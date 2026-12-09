@@ -12,7 +12,7 @@ import {
   stripClaudeAgentReportMarkup,
   webFetchAgentToolCall,
   type AcpToolCall,
-} from "./kingsCodeToolPresentation";
+} from "./kingsCodeToolPresentation.ts";
 
 const WORKSPACE = "/Users/me/project";
 const now = DateTime.makeUnsafe(0);

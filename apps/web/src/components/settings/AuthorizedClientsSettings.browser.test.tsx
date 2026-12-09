@@ -1,13 +1,16 @@
 import {
+  AuthClientSession,
   EnvironmentId,
   managedCapabilityDenial,
   type ManagedPolicySummary,
 } from "@t3tools/contracts";
+import * as Schema from "effect/Schema";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import "~/index.css";
 import { render } from "../../../test/render";
-import { AuthorizedClientsHeaderAction } from "./AuthorizedClientsSettings";
+import { AuthorizedClientsHeaderAction, PairingClientsList } from "./AuthorizedClientsSettings";
+import { toDesktopClientSessionRecord } from "./ConnectionsSettings.logic";
 
 const localId = EnvironmentId.make("local");
 const serviceId = EnvironmentId.make("service");
@@ -77,4 +80,50 @@ describe("AuthorizedClientsHeaderAction", () => {
     await expect.element(screen.getByRole("button", { name: "Create link" })).toBeEnabled();
     expect(screen.getByRole("group", { name: denial }).query()).toBeNull();
   });
+});
+
+describe("PairingClientsList", () => {
+  it.each([
+    ["mobile-app", "Mobile app"],
+    ["mobile-web", "Mobile"],
+    [undefined, "Mobile"],
+  ] as const)(
+    "renders the %s session with the label %s and a phone icon",
+    async (surface, label) => {
+      const session = Schema.decodeUnknownSync(Schema.toCodecJson(AuthClientSession))({
+        sessionId: "paired-phone",
+        subject: "client",
+        scopes: [],
+        method: "bearer-access-token",
+        client: { deviceType: "mobile", ...(surface === undefined ? {} : { surface }) },
+        issuedAt: "2026-01-01T00:00:00.000Z",
+        expiresAt: "2026-01-02T00:00:00.000Z",
+        lastConnectedAt: null,
+        connected: false,
+        current: false,
+      });
+
+      await using screen = await render(
+        <PairingClientsList
+          servedByEnvironment={false}
+          endpointUrl={null}
+          endpoints={[]}
+          defaultEndpointKey={null}
+          isLoading={false}
+          pairingLinks={[]}
+          createdPairingCredentials={new Map()}
+          sharedPairingLinkId={null}
+          clientSessions={[toDesktopClientSessionRecord(session)]}
+          revokingPairingLinkId={null}
+          revokingClientSessionId={null}
+          onRevokePairingLink={() => {}}
+          onRevokeClientSession={() => {}}
+          canRevoke={false}
+        />,
+      );
+
+      await expect.element(screen.getByText(label, { exact: true })).toBeVisible();
+      expect(screen.container.querySelector("svg.lucide-smartphone")).not.toBeNull();
+    },
+  );
 });

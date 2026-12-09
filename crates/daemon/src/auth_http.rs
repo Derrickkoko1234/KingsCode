@@ -156,6 +156,7 @@ fn server_auth_descriptor(state: &DaemonState) -> Value {
 fn map_client_surface(client_device_type: Option<&str>) -> &'static str {
     match client_device_type {
         Some("desktop") => "desktop",
+        Some("ios" | "android") => "mobile-app",
         Some("mobile" | "tablet") => "mobile-web",
         Some("bot") => "cli",
         _ => "web",
@@ -1336,4 +1337,25 @@ pub async fn revoke_other_clients_handler(
         Json(json!({ "revokedCount": revoked_ids.len() })),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::map_client_surface;
+
+    #[test]
+    fn maps_native_mobile_device_types_without_changing_existing_surfaces() {
+        for (device_type, surface) in [
+            (Some("ios"), "mobile-app"),
+            (Some("android"), "mobile-app"),
+            (Some("desktop"), "desktop"),
+            (Some("mobile"), "mobile-web"),
+            (Some("tablet"), "mobile-web"),
+            (Some("bot"), "cli"),
+            (Some("unknown"), "web"),
+            (None, "web"),
+        ] {
+            assert_eq!(map_client_surface(device_type), surface, "{device_type:?}");
+        }
+    }
 }

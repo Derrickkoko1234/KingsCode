@@ -210,6 +210,8 @@ export const AuthClientMetadataDeviceType = Schema.Literals([
   "desktop",
   "mobile",
   "tablet",
+  "ios",
+  "android",
   "bot",
   "unknown",
 ]);
@@ -354,6 +356,7 @@ export const AuthClientMetadata = Schema.Struct({
   ipAddress: Schema.optionalKey(TrimmedNonEmptyString),
   userAgent: Schema.optionalKey(TrimmedNonEmptyString),
   deviceType: AuthClientMetadataDeviceType,
+  surface: Schema.optionalKey(ClientSurface),
   os: Schema.optionalKey(TrimmedNonEmptyString),
   browser: Schema.optionalKey(TrimmedNonEmptyString),
 });

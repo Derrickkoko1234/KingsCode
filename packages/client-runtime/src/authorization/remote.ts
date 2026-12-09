@@ -74,19 +74,17 @@ export const appendClientConnectionParams = (
   if (clientMetadata?.appVersion) {
     url.searchParams.set("clientAppVersion", clientMetadata.appVersion);
   }
-  if (clientMetadata?.deviceType) {
-    const deviceType =
-      clientMetadata.deviceType === "mobile"
-        ? "phone"
-        : clientMetadata.deviceType === "desktop" || clientMetadata.deviceType === "tablet"
-          ? clientMetadata.deviceType
-          : "unknown";
-    url.searchParams.set("clientDeviceType", deviceType);
+  const deviceType = clientMetadata?.deviceType;
+  if (deviceType) {
+    url.searchParams.set(
+      "clientDeviceType",
+      deviceType === "mobile" ? "phone" : deviceType === "bot" ? "unknown" : deviceType,
+    );
   }
   if (clientMetadata?.os) {
     url.searchParams.set("clientOs", clientMetadata.os);
   }
-  if (clientMetadata?.surface === "web") {
+  if (clientMetadata?.surface === "web" || clientMetadata?.surface === "mobile-web") {
     if (clientMetadata.webDeployment) {
       url.searchParams.set("clientWebDeployment", clientMetadata.webDeployment);
     }
@@ -94,7 +92,7 @@ export const appendClientConnectionParams = (
       url.searchParams.set("clientBrowser", clientMetadata.browser);
     }
   }
-  if (clientMetadata?.surface === "mobile") {
+  if (clientMetadata?.surface === "mobile" || clientMetadata?.surface === "mobile-app") {
     if (clientMetadata.osMajorVersion !== undefined) {
       url.searchParams.set("clientOsMajorVersion", String(clientMetadata.osMajorVersion));
     }

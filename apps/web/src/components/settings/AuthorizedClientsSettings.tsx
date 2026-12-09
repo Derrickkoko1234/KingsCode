@@ -2,7 +2,7 @@ import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { m as resolveMessage } from "~/i18n/messages";
 import { managedCapabilityDenial } from "@t3tools/client-runtime/contract-labels";
 import { AUTH_SCOPE_OPTIONS as PAIRING_SCOPE_OPTIONS } from "@t3tools/shared/authScopeOptions";
-import { PlugIcon, PlusIcon, QrCodeIcon } from "lucide-react";
+import { PlugIcon, PlusIcon, QrCodeIcon, SmartphoneIcon } from "lucide-react";
 import { type ReactNode, memo, useId, useRef, useState } from "react";
 import { T, useGT, useMessages } from "gt-react";
 import {
@@ -525,14 +525,16 @@ const ConnectedClientListRow = memo(function ConnectedClientListRow({
     : lastConnectedAt
       ? gt("Last connected at {time}", { time: formatAccessTimestamp(lastConnectedAt) })
       : gt("Not connected yet.");
-  const deviceInfoBits = [
-    clientSession.client.deviceType !== "unknown"
-      ? clientSession.client.deviceType[0]?.toUpperCase() + clientSession.client.deviceType.slice(1)
-      : null,
-    clientSession.client.os ?? null,
-    clientSession.client.browser ?? null,
-    clientSession.client.ipAddress ?? null,
-  ].filter((value): value is string => value !== null);
+  const { deviceType, surface, os, browser, ipAddress } = clientSession.client;
+  const deviceLabel =
+    surface === "mobile-app"
+      ? gt("Mobile app")
+      : deviceType === "unknown"
+        ? null
+        : deviceType[0]?.toUpperCase() + deviceType.slice(1);
+  const deviceInfoBits = [deviceLabel, os, browser, ipAddress].filter(
+    (value): value is string => value != null,
+  );
   const primaryLabel =
     clientSession.client.label ??
     ([clientSession.client.os, clientSession.client.browser].filter(Boolean).join(" · ") ||
@@ -558,7 +560,10 @@ const ConnectedClientListRow = memo(function ConnectedClientListRow({
           <p className="text-xs text-muted-foreground">
             {deviceInfoBits.length > 0 ? (
               <>
-                {deviceInfoBits.join(" · ")}
+                {deviceType === "mobile" ? (
+                  <SmartphoneIcon aria-hidden className="mr-1 inline size-3 align-text-bottom" />
+                ) : null}
+                <span>{deviceInfoBits.join(" · ")}</span>
                 <span aria-hidden> · </span>
               </>
             ) : null}

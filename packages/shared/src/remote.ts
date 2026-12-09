@@ -1,8 +1,12 @@
 import * as Schema from "effect/Schema";
 
+import { isPlainHttpPairingHost } from "./hostClassification.ts";
 import { parseUrl } from "./url.ts";
 
 const PAIRING_TOKEN_PARAM = "token";
+const PAIRING_ROUTE_PARAM = "route";
+// Keep in sync with the CLI in crates/daemon/src/bin/kingscode/pair.rs.
+const MAX_PAIRING_ALTERNATES = 8;
 const HOSTED_PAIRING_HOST_PARAM = "host";
 const HOSTED_PAIRING_LABEL_PARAM = "label";
 const PAIRING_APP_LINK_PARAM = "pairingUrl";
@@ -133,10 +137,52 @@ const toWsBaseUrl = (url: URL): string => {
   return next.toString();
 };
 
+function readPairingOrigin(value: string): string | null {
+  // Routes are origins. Reject even empty userinfo, query, or fragment before URL normalization.
+  const origin = value.trim();
+  if (!/^https?:\/\/[^/@?#\\\s]+\/?$/iu.test(origin)) return null;
+  const url = parseUrl(origin);
+  return url && (url.protocol === "https:" || isPlainHttpPairingHost(url.hostname))
+    ? url.origin
+    : null;
+}
+
+function collectPairingAlternates(primaryOrigin: string, candidates: readonly string[]): string[] {
+  const alternates = new Set<string>();
+  for (const candidate of candidates) {
+    const origin = readPairingOrigin(candidate);
+    if (origin === null || origin === primaryOrigin) continue;
+    alternates.add(origin);
+    if (alternates.size === MAX_PAIRING_ALTERNATES) break;
+  }
+  return [...alternates];
+}
+
+function resolvePairingTarget(
+  backendUrl: URL,
+  credential: string,
+  alternateRoutes: readonly string[] = [],
+): ResolvedRemotePairingTarget {
+  const httpBaseUrl = toHttpBaseUrl(backendUrl);
+  const primaryOrigin = readPairingOrigin(httpBaseUrl);
+  return {
+    credential,
+    httpBaseUrl,
+    wsBaseUrl: toWsBaseUrl(backendUrl),
+    // Legacy pairing fields retain their behavior even if their address fails the route policy.
+    routes:
+      primaryOrigin === null
+        ? []
+        : [primaryOrigin, ...collectPairingAlternates(primaryOrigin, alternateRoutes)],
+  };
+}
+
 export interface ResolvedRemotePairingTarget {
   readonly credential: string;
   readonly httpBaseUrl: string;
   readonly wsBaseUrl: string;
+  /** Validated HTTP(S) origins, with the primary first when it meets the route policy. */
+  readonly routes: readonly string[];
 }
 
 export interface HostedPairingRequest {
@@ -166,10 +212,23 @@ export const stripPairingTokenFromUrl = (url: URL): URL => {
   return next;
 };
 
-export const setPairingTokenOnUrl = (url: URL, credential: string): URL => {
+/** Writes the token and any validated alternate origins to the pairing URL fragment. */
+export const setPairingTokenOnUrl = (
+  url: URL,
+  credential: string,
+  alternateRoutes: readonly string[] = [],
+  primaryOrigin: string = url.origin,
+): URL => {
   const next = new URL(url.toString());
   next.searchParams.delete(PAIRING_TOKEN_PARAM);
-  next.hash = new URLSearchParams([[PAIRING_TOKEN_PARAM, credential]]).toString();
+  const fragment = new URLSearchParams([[PAIRING_TOKEN_PARAM, credential]]);
+  const normalizedPrimaryOrigin = readPairingOrigin(primaryOrigin);
+  if (normalizedPrimaryOrigin !== null) {
+    for (const route of collectPairingAlternates(normalizedPrimaryOrigin, alternateRoutes)) {
+      fragment.append(PAIRING_ROUTE_PARAM, route);
+    }
+  }
+  next.hash = fragment.toString();
   return next;
 };
 
@@ -220,28 +279,24 @@ export const resolveRemotePairingTarget = (input: {
         protocol: url.protocol,
       });
     }
+    const fragment = readHashParams(url);
+    const alternateRoutes = fragment.get(PAIRING_TOKEN_PARAM)?.trim()
+      ? fragment.getAll(PAIRING_ROUTE_PARAM)
+      : [];
     const hostedPairingRequest = readHostedPairingRequest(url);
     if (hostedPairingRequest) {
       const hostedBackendUrl = normalizeRemoteBaseUrl(
         hostedPairingRequest.host,
         "hosted-pairing-host",
       );
-      return {
-        credential: hostedPairingRequest.token,
-        httpBaseUrl: toHttpBaseUrl(hostedBackendUrl),
-        wsBaseUrl: toWsBaseUrl(hostedBackendUrl),
-      };
+      return resolvePairingTarget(hostedBackendUrl, hostedPairingRequest.token, alternateRoutes);
     }
 
     const credential = getPairingTokenFromUrl(url) ?? "";
     if (!credential) {
       throw new RemotePairingTokenMissingError({ host: url.host });
     }
-    return {
-      credential,
-      httpBaseUrl: toHttpBaseUrl(url),
-      wsBaseUrl: toWsBaseUrl(url),
-    };
+    return resolvePairingTarget(url, credential, alternateRoutes);
   }
 
   const host = input.host?.trim() ?? "";
@@ -254,9 +309,5 @@ export const resolveRemotePairingTarget = (input: {
     throw new RemotePairingCodeMissingError({ host: normalizedHost.host });
   }
 
-  return {
-    credential: pairingCode,
-    httpBaseUrl: toHttpBaseUrl(normalizedHost),
-    wsBaseUrl: toWsBaseUrl(normalizedHost),
-  };
+  return resolvePairingTarget(normalizedHost, pairingCode);
 };

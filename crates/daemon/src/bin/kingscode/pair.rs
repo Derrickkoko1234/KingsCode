@@ -1,5 +1,5 @@
 //! Implementation of `kingscode pair`: mints a one-time pairing code against
-//! the running daemon, resolves the preferred advertised URL, formats `<base>/pair#token=<code>`,
+//! the running daemon, resolves the preferred advertised URL, adds alternate routes to the link,
 //! prints URL, code, expiry, and scopes, and renders a Unicode half-block terminal QR code.
 //! With `--peer`, mints a peer-link code with an explicit grant and prints the ordered origins
 //! that Link Environment should try (verified HTTPS first, then an explicit A-side loopback).
@@ -15,8 +15,15 @@ use url::{Host, Url};
 use crate::args::{PairArgs, QrMode};
 use crate::runtime_files::DaemonHttpClient;
 
-/// Builds `<base>/pair#token=<code>` matching `setPairingTokenOnUrl` in `packages/shared/src/remote.ts`.
-pub fn build_pairing_url(base_url: &str, code: &str) -> Result<String, String> {
+// Keep in sync with packages/shared/src/remote.ts.
+const MAX_PAIRING_ALTERNATES: usize = 8;
+
+/// Builds `<base>/pair#token=<code>&route=<encoded-origin>...` from available advertised endpoints.
+pub fn build_pairing_url(
+    base_url: &str,
+    code: &str,
+    endpoints: &[Value],
+) -> Result<String, String> {
     let trimmed = base_url.trim();
     if trimmed.is_empty() {
         return Err("Base URL cannot be empty.".to_string());
@@ -45,6 +52,40 @@ pub fn build_pairing_url(base_url: &str, code: &str) -> Result<String, String> {
 
     let mut fragment = url::form_urlencoded::Serializer::new(String::new());
     fragment.append_pair("token", code.trim());
+    if url.username().is_empty()
+        && url.password().is_none()
+        && is_allowed_pairing_origin(&url, true)
+    {
+        let primary = url.origin().ascii_serialization();
+        let mut alternates = Vec::new();
+        for endpoint in endpoints {
+            if endpoint.get("status").and_then(Value::as_str) != Some("available")
+                || endpoint.get("reachability").and_then(Value::as_str) == Some("loopback")
+            {
+                continue;
+            }
+            let Some(route) = endpoint
+                .get("httpBaseUrl")
+                .and_then(Value::as_str)
+                .and_then(parse_peer_origin)
+            else {
+                continue;
+            };
+            if !is_allowed_pairing_origin(&route, false) {
+                continue;
+            }
+            let origin = route.origin().ascii_serialization();
+            if origin != primary {
+                push_unique_origin(&mut alternates, origin);
+            }
+            if alternates.len() == MAX_PAIRING_ALTERNATES {
+                break;
+            }
+        }
+        for origin in alternates {
+            fragment.append_pair("route", &origin);
+        }
+    }
     let encoded_fragment = fragment.finish();
     url.set_fragment(Some(&encoded_fragment));
 
@@ -136,6 +177,44 @@ fn is_loopback_host(url: &Url) -> bool {
         Some(Host::Ipv4(ip)) => ip.is_loopback(),
         Some(Host::Ipv6(ip)) => ip.is_loopback(),
         None => false,
+    }
+}
+
+/// Mirrors the shared client's plain-HTTP hostname policy for pairing origins.
+fn is_allowed_pairing_origin(url: &Url, allow_loopback: bool) -> bool {
+    let allow_https = url.scheme() == "https";
+    let host = match url.host() {
+        Some(Host::Ipv6(ip)) => match ip.to_ipv4_mapped() {
+            Some(ipv4) => Host::Ipv4(ipv4),
+            None => Host::Ipv6(ip),
+        },
+        Some(host) => host,
+        None => return false,
+    };
+    match host {
+        Host::Domain(domain) => {
+            let domain = domain.trim_end_matches('.');
+            if domain == "localhost" || domain.ends_with(".localhost") {
+                return allow_loopback;
+            }
+            allow_https || domain.ends_with(".local")
+        }
+        Host::Ipv4(ip) => {
+            if ip.is_loopback() {
+                return allow_loopback;
+            }
+            let [first, second, ..] = ip.octets();
+            allow_https
+                || ip.is_private()
+                || ip.is_link_local()
+                || (first == 100 && (64..=127).contains(&second))
+        }
+        Host::Ipv6(ip) => {
+            if ip.is_loopback() {
+                return allow_loopback;
+            }
+            allow_https || ip.is_unique_local() || ip.is_unicast_link_local()
+        }
     }
 }
 
@@ -344,7 +423,7 @@ pub async fn run(args: PairArgs) -> i32 {
     }
 
     if let Some(ref explicit_url) = args.url
-        && let Err(msg) = build_pairing_url(explicit_url, "TESTCODE")
+        && let Err(msg) = build_pairing_url(explicit_url, "TESTCODE", &[])
     {
         eprintln!("Error: {msg}");
         return 2;
@@ -394,21 +473,25 @@ pub async fn run(args: PairArgs) -> i32 {
         None => String::new(),
     };
 
+    let inventory = match client.get_json("/api/exposure/endpoints").await {
+        Ok(payload) => payload,
+        // An explicit URL can still pair if the daemon cannot provide an endpoint inventory.
+        Err(_) if args.url.is_some() => Value::Null,
+        Err(err) => {
+            eprintln!("{}", err.message());
+            return 1;
+        }
+    };
+    let endpoints = match inventory.get("endpoints").and_then(Value::as_array) {
+        Some(endpoints) => endpoints.as_slice(),
+        None => &[],
+    };
     let base_url = match args.url {
         Some(explicit) => explicit,
-        None => match client.get_json("/api/exposure/endpoints").await {
-            Ok(payload) => match payload.get("endpoints").and_then(Value::as_array) {
-                Some(list) => select_preferred_base_url(list, &client.info().http_url),
-                None => client.info().http_url.clone(),
-            },
-            Err(err) => {
-                eprintln!("{}", err.message());
-                return 1;
-            }
-        },
+        None => select_preferred_base_url(endpoints, &client.info().http_url),
     };
 
-    let pairing_url = match build_pairing_url(&base_url, &code) {
+    let pairing_url = match build_pairing_url(&base_url, &code, endpoints) {
         Ok(url) => url,
         Err(msg) => {
             eprintln!("Error: {msg}");
@@ -515,23 +598,69 @@ mod tests {
     #[test]
     fn builds_pairing_url_matching_remote_ts() {
         assert_eq!(
-            build_pairing_url("http://127.0.0.1:3773", "Q8RZ3NWD5KTC"),
+            build_pairing_url("http://127.0.0.1:3773", "Q8RZ3NWD5KTC", &[]),
             Ok("http://127.0.0.1:3773/pair#token=Q8RZ3NWD5KTC".to_string())
         );
         assert_eq!(
-            build_pairing_url("https://box.tailnet.ts.net/", "ABCD1234EFGH"),
+            build_pairing_url("https://box.tailnet.ts.net/", "ABCD1234EFGH", &[]),
             Ok("https://box.tailnet.ts.net/pair#token=ABCD1234EFGH".to_string())
         );
         assert_eq!(
-            build_pairing_url("https://example.com/app", "XYZ999"),
+            build_pairing_url("https://example.com/app", "XYZ999", &[]),
             Ok("https://example.com/app/pair#token=XYZ999".to_string())
         );
         assert_eq!(
-            build_pairing_url("https://example.com/pair", "XYZ999"),
+            build_pairing_url("https://example.com/pair", "XYZ999", &[]),
             Ok("https://example.com/pair#token=XYZ999".to_string())
         );
-        assert!(build_pairing_url("not-a-url", "ABC").is_err());
-        assert!(build_pairing_url("ftp://example.com", "ABC").is_err());
+        assert!(build_pairing_url("not-a-url", "ABC", &[]).is_err());
+        assert!(build_pairing_url("ftp://example.com", "ABC", &[]).is_err());
+    }
+
+    #[test]
+    fn adds_available_safe_alternates_to_the_preferred_pairing_url() {
+        let endpoints = vec![
+            json!({"reachability":"loopback","status":"available","httpBaseUrl":"http://127.0.0.1:3773"}),
+            json!({"reachability":"lan","status":"available","httpBaseUrl":"http://192.168.1.10:3773"}),
+            json!({"reachability":"private-network","status":"available","httpBaseUrl":"https://box.tailnet.ts.net"}),
+            json!({"reachability":"private-network","status":"available","httpBaseUrl":"https://BOX.tailnet.ts.net:443/"}),
+            json!({"reachability":"public","status":"available","httpBaseUrl":"https://code.example.com/"}),
+            json!({"reachability":"public","status":"available","httpBaseUrl":"https://code.example.com:443"}),
+            json!({"reachability":"lan","status":"available","httpBaseUrl":"https://[::ffff:127.0.0.1]"}),
+            json!({"reachability":"public","status":"unavailable","httpBaseUrl":"https://offline.example.com"}),
+            json!({"reachability":"public","status":"available","httpBaseUrl":"http://public.example.com"}),
+            json!({"reachability":"lan","status":"available","httpBaseUrl":"http://100.128.0.1"}),
+            json!({"reachability":"public","status":"available","httpBaseUrl":"https://user:secret@proxy.example.com"}),
+            json!({"reachability":"public","status":"available","httpBaseUrl":"https://proxy.example.com?token=CODE%2B123"}),
+            json!({"reachability":"public","status":"available","httpBaseUrl":"https://proxy.example.com#token=CODE%2B123"}),
+        ];
+        let primary = select_preferred_base_url(&endpoints, "http://127.0.0.1:3773");
+        assert_eq!(
+            build_pairing_url(&primary, "CODE+123", &endpoints),
+            Ok("https://box.tailnet.ts.net/pair#token=CODE%2B123&route=http%3A%2F%2F192.168.1.10%3A3773&route=https%3A%2F%2Fcode.example.com".to_string())
+        );
+    }
+
+    #[test]
+    fn keeps_explicit_origin_and_caps_unique_alternates() {
+        let mut endpoints = vec![
+            json!({"reachability":"private-network","status":"available","httpBaseUrl":"http://100.64.0.1"}),
+            json!({"reachability":"lan","status":"available","httpBaseUrl":"http://[fe80::1]"}),
+            json!({"reachability":"lan","status":"available","httpBaseUrl":"http://machine.local"}),
+        ];
+        for index in 0..8 {
+            endpoints.push(json!({"reachability":"public","status":"available","httpBaseUrl":format!("https://route{index}.example.com")}));
+        }
+        let link = match build_pairing_url("https://manual.example.com", "code", &endpoints) {
+            Ok(link) => link,
+            Err(error) => panic!("{error}"),
+        };
+        assert!(link.starts_with("https://manual.example.com/pair#token=code"));
+        assert_eq!(link.matches("&route=").count(), 8);
+        assert!(link.contains("&route=http%3A%2F%2F100.64.0.1"));
+        assert!(link.contains("&route=http%3A%2F%2F%5Bfe80%3A%3A1%5D"));
+        assert!(link.contains("&route=http%3A%2F%2Fmachine.local"));
+        assert!(link.ends_with("&route=https%3A%2F%2Froute4.example.com"));
     }
 
     #[test]

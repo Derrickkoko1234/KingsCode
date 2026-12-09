@@ -72,6 +72,9 @@ jobs:
       - name: Run kingscode-client unit tests
         run: pnpm --filter @kingscode/client exec vp test run
 
+      - name: Run kingscode-client typecheck
+        run: pnpm --filter @kingscode/client typecheck
+
       - name: Run client-runtime unit tests
         run: pnpm --filter @t3tools/client-runtime exec vp test run
 

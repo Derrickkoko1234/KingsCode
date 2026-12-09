@@ -596,7 +596,8 @@ async function main() {
     if (typeof ptyId !== "string" || ptyId.length === 0) {
       throw new Error(`pty.open did not return a ptyId: ${JSON.stringify(ptySnap)}`);
     }
-    const rpc = (method, params) => daemonWsRpcFromBrowserSession(page, ready.httpUrl, method, params);
+    const rpc = (method, params) =>
+      daemonWsRpcFromBrowserSession(page, ready.httpUrl, method, params);
     const writePty = (command) =>
       rpc("pty.write", {
         ptyId,

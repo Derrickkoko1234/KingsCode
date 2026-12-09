@@ -190,6 +190,7 @@ The subagent will send you a message when it has completed its task.`;
         createdAtMs: 1_700_000_002_000,
         event: {
           kind: "tool_call_started",
+          thread_id: thread.id,
           turn_id: "turn-1",
           call_id: "call-agy-1",
           title: "Run invoke_subagent",
@@ -210,6 +211,7 @@ The subagent will send you a message when it has completed its task.`;
         createdAtMs: 1_700_000_005_000,
         event: {
           kind: "tool_call_finished",
+          thread_id: thread.id,
           turn_id: "turn-1",
           call_id: "call-agy-1",
           status: "completed",
@@ -323,7 +325,7 @@ The subagent will send you a message when it has completed its task.`;
 
     const childShell = mapThreadToShell(child, 0);
     expect(childShell.createdBy).toBe("agent");
-    expect(childShell.creationSource).toBe("agent");
+    expect(childShell.creationSource).toBe("mcp");
     expect(childShell.lineage).toEqual({
       parentThreadId: ThreadId.make(parent.id),
       relationshipToParent: "subagent",

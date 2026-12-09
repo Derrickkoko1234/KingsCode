@@ -70,6 +70,7 @@ const thread: Thread = {
   latestTurnStatus: null,
   latestTurnStartedAtMs: null,
   latestTurnFinishedAtMs: null,
+  sideChat: false,
 };
 
 const turns: Turn[] = [

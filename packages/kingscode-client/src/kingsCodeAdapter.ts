@@ -88,6 +88,7 @@ import type {
   SystemBackgroundStatus,
   AgentSkill,
   AgentListSkillsResult,
+  CheckpointFileSummary as DaemonCheckpointFileSummary,
   SystemInfo,
   SystemHostResourcesResult as DaemonSystemHostResourcesResult,
   SystemKeybindingsGetResult,
@@ -494,7 +495,6 @@ import {
   KINGSCODE_PULL_REQUEST_METHODS,
   PULL_REQUEST_SYNC_INTERVAL_MS,
   createKingsCodePullRequests,
-  hasOpenPullRequestLink,
   setActiveKingsCodePullRequests,
   threadLinkShellFields,
 } from "./kingsCodePullRequests.ts";
@@ -1626,7 +1626,7 @@ function decodeStoredUiServerSettings(stored: unknown): Effect.Effect<ServerSett
     const decoded = decodeProviderInstanceOverlay(overlay);
     if (decoded._tag === "Some") overlays[instanceId] = decoded.value;
   }
-  return Schema.decodeUnknownEffect(ServerSettings)(uiSettings).pipe(
+  return Schema.decodeEffect(ServerSettings)(uiSettings).pipe(
     Effect.map((settings): ServerSettings => ({
       ...settings,
       providerInstances: overlays as ServerSettings["providerInstances"],
@@ -2364,7 +2364,7 @@ export function decodeUsageSummary(
 ): Effect.Effect<UsageSummary, Error> {
   const present = <K extends string, V>(key: K, value: V | null) =>
     (value === null ? {} : { [key]: value }) as { [P in K]?: V };
-  return Schema.decodeUnknownEffect(UsageSummary)({
+  return Schema.decodeEffect(UsageSummary)({
     contractVersion: summary.contractVersion,
     readAt: summary.readAt,
     timeZone: summary.timeZone,
@@ -2804,7 +2804,7 @@ export function mapThreadToShell(
   const isDelegatedSubagent = Boolean(thread.subagent);
   return {
     createdBy: isDelegatedSubagent ? "agent" : "user",
-    creationSource: isDelegatedSubagent ? "agent" : "web",
+    creationSource: isDelegatedSubagent ? "mcp" : "web",
     id: threadId,
     projectId: ProjectId.make(thread.projectId),
     title: thread.title.trim() || "New Thread",
@@ -3181,7 +3181,7 @@ export interface BuildThreadProjectionInput {
   readonly events: ReadonlyArray<ThreadEventRecord>;
   readonly inFlight?: InFlightSnapshot;
   readonly liveDeltas?: ReadonlyArray<EphemeralDelta>;
-  readonly projectRootPath?: string | null;
+  readonly projectRootPath?: string | null | undefined;
   readonly subagentChildren?: ReadonlyArray<DaemonThread>;
   /** First `turnIndex` whose content events are loaded; turns before it are outside the window. */
   readonly historyStartTurnIndex?: number | null;
@@ -3572,7 +3572,10 @@ function splitCloneDestination(destinationPath: string): {
 }
 
 /** What `git.clone` clones: the remote URL, else the `owner/repo` reference. */
-function resolveCloneSource(input: { remoteUrl?: string; repository?: string }): string {
+function resolveCloneSource(input: {
+  remoteUrl?: string | undefined;
+  repository?: string | undefined;
+}): string {
   const source = input.remoteUrl?.trim() || input.repository?.trim();
   if (!source) throw new Error("Enter a repository or URL to clone.");
   return source;
@@ -3617,7 +3620,7 @@ function presentSubagentWork(
   for (const [callId, info] of nativeSubagentInfoByCallId) {
     const index = items.findIndex((item) => item.id === toolItemId(callId));
     const call = items[index];
-    if (call === undefined || call.type !== "command_execution") continue;
+    if (call === undefined || call.type !== "command_execution" || call.nodeId === null) continue;
     const latestStep = latestStepByParent.get(callId);
     const isRunning = call.status === "running" || call.status === "waiting";
     const nativeConversationId =
@@ -4981,6 +4984,8 @@ export class IncrementalThreadProjection {
       case "turn_started":
       case "mode_changed":
       case "session_exited":
+        this.setupFailure = null;
+        break;
       case "thread_status_changed":
         this.setupFailure =
           evt.status === "setup_failed"
@@ -5042,7 +5047,7 @@ export class IncrementalThreadProjection {
     const isDelegatedSubagent = Boolean(thread.subagent);
     const appThread: OrchestrationV2AppThread = {
       createdBy: isDelegatedSubagent ? "agent" : "user",
-      creationSource: isDelegatedSubagent ? "agent" : "web",
+      creationSource: isDelegatedSubagent ? "mcp" : "web",
       id: threadId,
       projectId: ProjectId.make(thread.projectId),
       title: thread.title.trim() || "New Thread",
@@ -6453,27 +6458,26 @@ function createProviderSignInController({
     });
   };
 
-  const verifySignIn = (instanceId: InstanceId) =>
-    Effect.gen(function* () {
-      const verifyingState = idleState(instanceId, "verifying");
-      setState(verifyingState);
-      const { probe } = yield* runDaemonRpc<AgentProbeResult>("agent.probe", {
-        agentId: agentIdForInstanceId(instanceId),
-        refresh: true,
-      });
-      applyProbe(probe);
-      // A sign-out while the probe ran replaces this state and wins.
-      if (statesByInstanceId.get(instanceId) !== verifyingState) return;
-      setState(
-        probe.authState === "unauthenticated"
-          ? idleState(
-              instanceId,
-              "failed",
-              probe.error?.trim() || "Sign-in finished, but the agent is still signed out.",
-            )
-          : idleState(instanceId, "succeeded"),
-      );
+  const verifySignIn = Effect.fn("KingsCode.verifySignIn")(function* (instanceId: InstanceId) {
+    const verifyingState = idleState(instanceId, "verifying");
+    setState(verifyingState);
+    const { probe } = yield* runDaemonRpc<AgentProbeResult>("agent.probe", {
+      agentId: agentIdForInstanceId(instanceId),
+      refresh: true,
     });
+    applyProbe(probe);
+    // A sign-out while the probe ran replaces this state and wins.
+    if (statesByInstanceId.get(instanceId) !== verifyingState) return;
+    setState(
+      probe.authState === "unauthenticated"
+        ? idleState(
+            instanceId,
+            "failed",
+            probe.error?.trim() || "Sign-in finished, but the agent is still signed out.",
+          )
+        : idleState(instanceId, "succeeded"),
+    );
+  });
 
   /** Polls a sign-in command until it finishes, mirroring its output into the state. */
   const followSignIn = (instanceId: InstanceId, startedLogin: AgentLogin) =>
@@ -6677,7 +6681,7 @@ interface ProviderInstallDependencies {
   readonly findToolStatusForAgent: (
     agentId: string,
   ) => { readonly found: boolean; readonly path: string | null } | undefined;
-  readonly onInstallChanged: (agentId: string, removed: boolean) => Effect.Effect<void>;
+  readonly onInstallChanged: (agentId: string, removed: boolean) => Effect.Effect<void, Error>;
 }
 
 /**
@@ -7093,6 +7097,9 @@ export function createKingsCodeRpcSessionLayer(
             try: () => daemonClient.request<T>(method, params),
             catch: (cause) => (cause instanceof Error ? cause : new Error(String(cause))),
           });
+        const sessionContext = yield* Effect.context();
+        const runSessionFork = Effect.runForkWith(sessionContext);
+        const runSessionPromise = Effect.runPromiseWith(sessionContext);
 
         const closedDeferred = yield* Deferred.make<never, ConnectionAttemptError>();
         let sessionActive = true;
@@ -7515,7 +7522,7 @@ export function createKingsCodeRpcSessionLayer(
           // The daemon renames only if the title is unchanged when generation finishes.
           const currentTitle = cachedThreadsById.get(threadId)?.title;
           void requestThreadTitleGeneration(threadId, projectId, currentTitle).catch((err) => {
-            console.warn("Background thread title generation failed:", err);
+            runSessionFork(Effect.logWarning("Background thread title generation failed:", err));
           });
         };
 
@@ -7544,7 +7551,7 @@ export function createKingsCodeRpcSessionLayer(
               : {}),
           };
           void daemonClient.request("thread.generate_branch_name", params).catch((err) => {
-            console.warn("Background branch naming failed:", err);
+            runSessionFork(Effect.logWarning("Background branch naming failed:", err));
           });
         };
 
@@ -7559,7 +7566,7 @@ export function createKingsCodeRpcSessionLayer(
             runDaemonRpc<SystemSettingsGetResult>("system.settings_get"),
             runDaemonRpc<SystemUiSettingsGetResult>("system.ui_settings_get"),
             runDaemonRpc<SystemKeybindingsGetResult>("system.keybindings_get").pipe(
-              Effect.catch(() => Effect.succeed<SystemKeybindingsGetResult>({ rules: [] })),
+              Effect.orElseSucceed((): SystemKeybindingsGetResult => ({ rules: [] })),
             ),
             listLocalEditors,
           ]).pipe(
@@ -7825,7 +7832,7 @@ export function createKingsCodeRpcSessionLayer(
         const reprobeErroredAgentsOnOnline = () => {
           for (const agentId of enabledAgentIds()) {
             if (probesByAgentId.get(agentId)?.error?.trim()) {
-              void Effect.runPromise(probeAgentInBackground(agentId, true)).catch(() => {});
+              runSessionFork(probeAgentInBackground(agentId, true));
             }
           }
         };
@@ -7877,7 +7884,7 @@ export function createKingsCodeRpcSessionLayer(
               if (intervalMs <= 0) continue;
               const status = yield* runDaemonRpc<SystemBackgroundStatus>(
                 "system.background_status",
-              ).pipe(Effect.catch(() => Effect.succeed(null)));
+              ).pipe(Effect.orElseSucceed(() => null));
               if (status?.paused) continue;
               const stored = yield* Effect.forEach(enabledAgentIds(), (agentId) =>
                 probeAgent(agentId, true),
@@ -8034,7 +8041,11 @@ export function createKingsCodeRpcSessionLayer(
           Effect.sleep(AUTO_SETTLE_FIRST_SWEEP_DELAY).pipe(
             Effect.andThen(
               Effect.forever(
-                Effect.tryPromise(() => pullRequests.syncLinkedPullRequests()).pipe(
+                Effect.tryPromise({
+                  try: () => pullRequests.syncLinkedPullRequests(),
+                  catch: (cause) =>
+                    new Cause.UnknownError(cause, "An error occurred in Effect.tryPromise"),
+                }).pipe(
                   Effect.catch((error) =>
                     Effect.logWarning(`Could not sync linked pull requests: ${String(error)}`),
                   ),
@@ -8049,29 +8060,31 @@ export function createKingsCodeRpcSessionLayer(
         // T3's server settles idle threads on its own timer; the daemon only applies
         // `auto_settle` (re-checking that no turn started after the snapshot), so the
         // "Auto-settle inactive threads" sweep runs here.
-        const sweepAutoSettle = Effect.tryPromise(async () => {
-          const { threads } = await daemonClient.request<ThreadListResult>("thread.list", {});
-          const nowMs = Date.now();
-          const due = threadsDueForAutoSettle(
-            threads,
-            (projectId) =>
-              resolveProjectSettings(cachedServerSettings, ProjectId.make(projectId)).settings
-                .sidebarAutoSettleAfterDays ?? null,
-            nowMs,
-            (thread) =>
-              resolveProjectSettings(cachedServerSettings, ProjectId.make(thread.projectId))
-                .settings.sidebarAutoSettleKeepPullRequests === true &&
-              hasOpenPullRequestLink(thread),
-          );
-          for (const thread of due) {
-            const organized = await daemonClient.request<ThreadOrganizeResult>("thread.organize", {
-              threadId: thread.id,
-              action: { action: "auto_settle", snapshot_at_ms: nowMs },
-            });
-            if (organized.thread.organization?.settledAtMs != null) {
-              await runSettleActions(thread.id).catch(() => undefined);
+        const sweepAutoSettle = Effect.tryPromise({
+          try: async () => {
+            const { threads } = await daemonClient.request<ThreadListResult>("thread.list", {});
+            const nowMs = Date.now();
+            const due = threadsDueForAutoSettle(
+              threads,
+              (projectId) =>
+                resolveProjectSettings(cachedServerSettings, ProjectId.make(projectId)).settings
+                  .sidebarAutoSettleAfterDays ?? null,
+              nowMs,
+            );
+            for (const thread of due) {
+              const organized = await daemonClient.request<ThreadOrganizeResult>(
+                "thread.organize",
+                {
+                  threadId: thread.id,
+                  action: { action: "auto_settle", snapshot_at_ms: nowMs },
+                },
+              );
+              if (organized.thread.organization?.settledAtMs != null) {
+                await runSettleActions(thread.id).catch(() => undefined);
+              }
             }
-          }
+          },
+          catch: (cause) => new Cause.UnknownError(cause, "An error occurred in Effect.tryPromise"),
         }).pipe(
           Effect.catch((error) =>
             Effect.logWarning(`Could not auto-settle inactive threads: ${String(error)}`),
@@ -8214,6 +8227,8 @@ export function createKingsCodeRpcSessionLayer(
                             if (ev.snapshot) {
                               Queue.offerUnsafe(queue, {
                                 type: "restarted",
+                                threadId: ev.threadId,
+                                terminalId: ev.terminalId,
                                 snapshot: mapDaemonPtySnapshot(ev.snapshot),
                               });
                             }
@@ -8349,7 +8364,9 @@ export function createKingsCodeRpcSessionLayer(
                 } satisfies ProjectUpdateParams);
                 cachedProjectsById.set(res.project.id, res.project);
               } catch (error) {
-                console.warn("Could not sync the project's worktree setup script.", error);
+                await runSessionPromise(
+                  Effect.logWarning("Could not sync the project's worktree setup script.", error),
+                );
               }
             }),
           );
@@ -8402,7 +8419,9 @@ export function createKingsCodeRpcSessionLayer(
                 });
               }
             } catch (error) {
-              console.warn(`Could not run the settle action "${script.name}".`, error);
+              await runSessionPromise(
+                Effect.logWarning(`Could not run the settle action "${script.name}".`, error),
+              );
             }
           }
         };
@@ -8969,7 +8988,7 @@ export function createKingsCodeRpcSessionLayer(
                 threadId: cmd.threadId,
               });
               if (previewRegistry) {
-                await Effect.runPromise(previewRegistry.close({ threadId: cmd.threadId }));
+                await runSessionPromise(previewRegistry.close({ threadId: cmd.threadId }));
               }
               return { sequence: 0 };
             }
@@ -9172,8 +9191,10 @@ export function createKingsCodeRpcSessionLayer(
                 });
               }
               if (result.headDrifted && result.warning) {
-                console.warn(
-                  `[kingsCodeAdapter] Rollback completed with HEAD drift warning: ${result.warning}`,
+                await runSessionPromise(
+                  Effect.logWarning(
+                    `[kingsCodeAdapter] Rollback completed with HEAD drift warning: ${result.warning}`,
+                  ),
                 );
               }
               return { sequence: 0 };
@@ -11075,8 +11096,8 @@ export function createKingsCodeRpcSessionLayer(
           };
         };
 
-        const subscribeServerConfig = (): Stream.Stream<ServerConfigStreamEvent, Error> =>
-          Stream.callback<ServerConfigStreamEvent, Error>((queue) =>
+        const subscribeServerConfig = (): Stream.Stream<ServerConfigStreamEvent> =>
+          Stream.callback<ServerConfigStreamEvent>((queue) =>
             Effect.acquireRelease(
               Effect.sync(() => {
                 Queue.offerUnsafe(queue, {
@@ -12101,7 +12122,7 @@ export function createKingsCodeRpcSessionLayer(
                 worktreePath: input.worktreePath,
               }).pipe(
                 Effect.map((res): OrchestrationV2WorktreeThreadIds => ({
-                  threadIds: res.threadIds.map(ThreadId.make),
+                  threadIds: res.threadIds.map((threadId) => ThreadId.make(threadId)),
                 })),
               );
             }
@@ -12771,9 +12792,7 @@ export function createKingsCodeRpcSessionLayer(
                     ...(s.commitSubject ? { commitSubject: s.commitSubject } : {}),
                     baseRef: s.baseRef,
                     headRef: s.headRef,
-                    ...(s.mergeBase
-                      ? { mergeBase: s.mergeBase as ReviewDiffPreviewSource["mergeBase"] }
-                      : {}),
+                    ...(s.mergeBase ? { mergeBase: s.mergeBase } : {}),
                     diff: s.diff,
                     diffHash: s.diffHash,
                     truncated: s.truncated,
@@ -13185,7 +13204,7 @@ export function createKingsCodeRpcSessionLayer(
                       cwd: resource.cwd,
                     }).pipe(
                       Effect.map((res) => res.path),
-                      Effect.catch(() => Effect.succeed(null)),
+                      Effect.orElseSucceed(() => null),
                     ));
                   const missing: AssetCreateUrlResult = {
                     relativeUrl:
@@ -13198,7 +13217,7 @@ export function createKingsCodeRpcSessionLayer(
                     { cwd: resource.cwd, path },
                   ).pipe(
                     Effect.map(mapAssetUrlResult),
-                    Effect.catch(() => Effect.succeed(missing)),
+                    Effect.orElseSucceed(() => missing),
                   );
                 });
               }
@@ -13237,10 +13256,9 @@ export function createKingsCodeRpcSessionLayer(
                 return localPreview.registry.open(input);
               }
               return runDaemonRpc<PreviewSessionSnapshot>("preview.open", input).pipe(
-                Effect.catch((err) =>
-                  isBrowserUnavailableError(err) && localPreview.canFallbackToDesktop()
-                    ? localPreview.registry.open({ ...input, runtime: "desktop" })
-                    : Effect.fail(err),
+                Effect.catchIf(
+                  (err) => isBrowserUnavailableError(err) && localPreview.canFallbackToDesktop(),
+                  () => localPreview.registry.open({ ...input, runtime: "desktop" }),
                 ),
               );
             }
@@ -13295,11 +13313,9 @@ export function createKingsCodeRpcSessionLayer(
             case WS_METHODS.previewClearProfile: {
               const input = payload as PreviewClearProfileInput;
               return runDaemonRpc("preview.clear_profile", input).pipe(
-                Effect.catch(() => Effect.void),
+                Effect.ignore,
                 Effect.flatMap(
-                  () =>
-                    previewRegistry?.clearProfile(input).pipe(Effect.catch(() => Effect.void)) ??
-                    Effect.void,
+                  () => previewRegistry?.clearProfile(input).pipe(Effect.ignore) ?? Effect.void,
                 ),
               );
             }
@@ -13457,7 +13473,12 @@ export function createKingsCodeRpcSessionLayer(
                         (raw) => {
                           const decoded = decodeAuthAccessStreamEvent(raw);
                           if (decoded === null) {
-                            console.warn("[KingsCode] Ignored malformed auth.access event:", raw);
+                            runSessionFork(
+                              Effect.logWarning(
+                                "[KingsCode] Ignored malformed auth.access event:",
+                                raw,
+                              ),
+                            );
                             return;
                           }
                           const previousSnapshot =

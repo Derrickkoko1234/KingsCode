@@ -31,6 +31,7 @@ const baseThread: Thread = {
   latestTurnStatus: null,
   latestTurnStartedAtMs: null,
   latestTurnFinishedAtMs: null,
+  sideChat: false,
 };
 
 describe("KingsCode provider sessions", () => {

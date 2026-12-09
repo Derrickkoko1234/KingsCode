@@ -18,11 +18,11 @@ import {
   EnvironmentId,
   ORCHESTRATION_V2_WS_METHODS,
   WS_METHODS,
-  type AuthAccessStreamEvent,
   type FilesystemBrowseResult,
   type OrchestrationV2ShellStreamItem,
   type ServerLifecycleStreamEvent,
 } from "@t3tools/contracts";
+import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -486,7 +486,7 @@ describe("multi-environment KingsCode sessions", () => {
               httpAuthorization: {
                 _tag: "Dpop",
                 accessToken: "dpop-token",
-                expiresAtEpochMs: Date.now() + 60_000,
+                expiresAtEpochMs: (yield* Clock.currentTimeMillis) + 60_000,
               },
             })
             .pipe(Effect.flip);
@@ -705,18 +705,13 @@ describe("multi-environment KingsCode sessions", () => {
           const localSession = yield* factory.connect(localConn);
           const remoteSession = yield* factory.connect(remoteConn);
 
-          const events = yield* (
-            localSession.client[WS_METHODS.subscribeAuthAccess]({}) as Stream.Stream<
-              AuthAccessStreamEvent,
-              AuthAccessStreamError
-            >
-          ).pipe(Stream.take(2), Stream.runCollect);
+          const events = yield* localSession.client[WS_METHODS.subscribeAuthAccess]({}).pipe(
+            Stream.take(2),
+            Stream.runCollect,
+          );
 
-          const forbiddenError = yield* (
-            remoteSession.client[WS_METHODS.subscribeAuthAccess]({}) as Stream.Stream<
-              AuthAccessStreamEvent,
-              AuthAccessStreamError
-            >
+          const forbiddenError = yield* remoteSession.client[WS_METHODS.subscribeAuthAccess](
+            {},
           ).pipe(Stream.runCollect, Effect.flip);
 
           return { events: [...events], forbiddenError };

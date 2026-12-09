@@ -1,0 +1,25 @@
+{
+  "expo": {
+    "name": "KingsCode",
+    "slug": "kingscode",
+    "version": "0.1.0",
+    "platforms": ["ios", "android"],
+    "scheme": "kingscode",
+    "ios": {
+      "bundleIdentifier": "com.kingscode.mobile",
+      "infoPlist": {
+        "NSAppTransportSecurity": {
+          "NSAllowsLocalNetworking": true
+        },
+        "NSLocalNetworkUsageDescription": "KingsCode connects to your daemon on your local network."
+      }
+    },
+    "android": {
+      "package": "com.kingscode.mobile"
+    },
+    "plugins": [
+      "expo-router",
+      ["expo-build-properties", { "android": { "usesCleartextTraffic": true } }]
+    ]
+  }
+}

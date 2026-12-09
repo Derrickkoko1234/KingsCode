@@ -983,6 +983,15 @@ export function threadLinkShellFields(thread: Pick<DaemonThread, "links">): {
   };
 }
 
+function archivedAtOf(thread: Pick<DaemonThread, "archived" | "updatedAtMs">): string | null {
+  if (!thread.archived) return null;
+  const archivedAt = Option.getOrThrowWith(
+    DateTime.make(thread.updatedAtMs),
+    () => new RangeError("Invalid time value"),
+  );
+  return DateTime.formatIso(archivedAt);
+}
+
 function samePullRequest(
   link: Pick<ThreadPullRequestLink, "host" | "repository" | "number">,
   key: { readonly host?: string | undefined; readonly repository: string; readonly number: number },
@@ -1032,6 +1041,18 @@ export function snapshotOfSummary(
 
 type GhFailureKind = "missing" | "unauthenticated" | "not-found" | "failed";
 
+// Instance schemas preserve the constructor checks for errors forwarded by the adapter.
+const isPullRequestError = Schema.is(
+  Schema.Union([
+    Schema.instanceOf(PullRequestUnavailableError),
+    Schema.instanceOf(PullRequestOperationError),
+  ]),
+);
+const isIssueError = Schema.is(
+  Schema.Union([Schema.instanceOf(IssueUnavailableError), Schema.instanceOf(IssueOperationError)]),
+);
+const isEnvironmentInternalError = Schema.is(Schema.instanceOf(EnvironmentInternalError));
+
 /** Why a `gh` command failed, judged from its error text. */
 export function classifyGhFailure(stderr: string): GhFailureKind {
   if (
@@ -1060,9 +1081,7 @@ class GhCommandError extends Error {
 }
 
 function pullRequestError(operation: string, error: unknown): Error {
-  if (error instanceof PullRequestUnavailableError || error instanceof PullRequestOperationError) {
-    return error;
-  }
+  if (isPullRequestError(error)) return error;
   if (error instanceof GhCommandError) {
     if (error.kind === "missing") {
       return new PullRequestUnavailableError({
@@ -1089,7 +1108,7 @@ function pullRequestError(operation: string, error: unknown): Error {
 }
 
 function issueError(operation: string, error: unknown): Error {
-  if (error instanceof IssueUnavailableError || error instanceof IssueOperationError) return error;
+  if (isIssueError(error)) return error;
   if (error instanceof GhCommandError) {
     if (error.kind === "missing") {
       return new IssueUnavailableError({ reason: "tool-missing", tracker: GITHUB_TRACKER });
@@ -2365,7 +2384,7 @@ export function createKingsCodePullRequests(deps: KingsCodePullRequestDeps) {
           id: ThreadId.make(thread.id),
           projectId: ProjectId.make(thread.projectId),
           title: thread.title,
-          archivedAt: thread.archived ? new Date(thread.updatedAtMs).toISOString() : null,
+          archivedAt: archivedAtOf(thread),
           settled: thread.organization?.settledAtMs != null,
         })),
     };
@@ -2741,7 +2760,7 @@ export function createKingsCodePullRequests(deps: KingsCodePullRequestDeps) {
           id: ThreadId.make(thread.id),
           projectId: ProjectId.make(thread.projectId),
           title: thread.title,
-          archivedAt: thread.archived ? new Date(thread.updatedAtMs).toISOString() : null,
+          archivedAt: archivedAtOf(thread),
           settled: thread.organization?.settledAtMs != null,
         })),
     };
@@ -2926,11 +2945,11 @@ export async function loadKingsCodePullRequestDiff(
 export const layerKingsCodePullRequestDiffLoader = Layer.succeed(
   PullRequestDiffLoader.PullRequestDiffLoader,
   PullRequestDiffLoader.PullRequestDiffLoader.of({
-    load: (prepared, input) =>
+    load: Effect.fn("PullRequestDiffLoader.PullRequestDiffLoader.load")((prepared, input) =>
       Effect.tryPromise({
         try: () => loadKingsCodePullRequestDiff(input, prepared.environmentId),
         catch: (error) =>
-          error instanceof EnvironmentInternalError
+          isEnvironmentInternalError(error)
             ? error
             : new EnvironmentInternalError({
                 code: "internal_error",
@@ -2939,5 +2958,6 @@ export const layerKingsCodePullRequestDiffLoader = Layer.succeed(
                 traceId: "kingscode",
               }),
       }),
+    ),
   }),
 );

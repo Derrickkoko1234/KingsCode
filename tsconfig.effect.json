@@ -103,6 +103,21 @@
           "schemaNumber": "off"
         },
         "overrides": [
+          // @kingscode/client keeps its daemon transport in plain TypeScript for React Native.
+          // apps/web checks the client's error classes with instanceof across the package boundary.
+          {
+            "include": ["packages/kingscode-client/src/**/*"],
+            "options": {
+              "diagnosticSeverity": {
+                "globalTimers": "off",
+                "globalDate": "off",
+                "globalRandom": "off",
+                "cryptoRandomUUID": "off",
+                "globalFetch": "off",
+                "extendsNativeError": "off"
+              }
+            }
+          },
           {
             "include": ["**/*.test.ts", "**/*.test.tsx"],
             "options": {

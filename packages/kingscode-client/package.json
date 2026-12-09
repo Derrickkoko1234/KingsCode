@@ -63,6 +63,10 @@
       "types": "./src/kingsCodeUnsupported.ts",
       "import": "./src/kingsCodeUnsupported.ts"
     },
+    "./kingsCodePlatformHooks": {
+      "types": "./src/kingsCodePlatformHooks.ts",
+      "import": "./src/kingsCodePlatformHooks.ts"
+    },
     "./daemonBootstrap": {
       "types": "./src/daemonBootstrap.ts",
       "import": "./src/daemonBootstrap.ts"

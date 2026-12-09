@@ -1,4 +1,3 @@
-import { randomUUID } from "../lib/utils";
 /**
  * Protocol adapter translating between the KingsCode Rust daemon's domain/RPC
  * types (`@kingscode/protocol`) and `@t3tools/client-runtime`'s Effect RPC
@@ -490,8 +489,6 @@ import {
   readNativeSubagentCall,
   type NativeSubagentCallInfo,
 } from "@kingscode/client/kingsCodeSubagents";
-import { createWebPreviewRegistry } from "./webKingsCodePreview";
-import { listAvailableEditorsNative } from "../bridge/tauriNative";
 import { pendingBackgroundTasksFromAgent } from "@kingscode/client/kingsCodeBackgroundTasks";
 import {
   KINGSCODE_PULL_REQUEST_METHODS,
@@ -523,21 +520,19 @@ import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
-import { invoke } from "@tauri-apps/api/core";
 
 import {
   getKingsCodeBrowserDaemonMode,
   getKingsCodeDaemonBootstrap,
   getKingsCodeLocalEnvironmentId,
 } from "@kingscode/client/daemonBootstrap";
-import { notifyBrowserSessionLost } from "../environments/primary/auth";
+import type { KingsCodePlatformHooks } from "@kingscode/client/kingsCodePlatformHooks";
 import {
   DaemonAuthError,
   DaemonRpcError,
   type KingsCodeDaemonClient,
   registerKingsCodeDaemonClient,
 } from "@kingscode/client/daemonClient";
-import { createWebDaemonClient, getKingsCodeDaemonClient } from "./webDaemonClient";
 import {
   answersFromElicitationContent,
   parseElicitationForm,
@@ -1213,10 +1208,6 @@ function extractUnredactedRawInput(payload: unknown): string | undefined {
   } catch {
     return String(rawInput);
   }
-}
-
-function isTauriEnvironment(): boolean {
-  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
 /**
@@ -7041,6 +7032,7 @@ function matchesLocalDaemonBootstrap(
  * `KingsCodeDaemonClient` WebSocket transport.
  */
 export function createKingsCodeRpcSessionLayer(
+  platform: KingsCodePlatformHooks,
   clientOverride?: KingsCodeDaemonClient,
 ): Layer.Layer<RpcSessionFactory> {
   return Layer.succeed(
@@ -7068,7 +7060,7 @@ export function createKingsCodeRpcSessionLayer(
         if (clientOverride !== undefined) {
           daemonClient = clientOverride;
         } else if (matchesLocalBootstrap || matchesBrowserDaemon) {
-          daemonClient = getKingsCodeDaemonClient();
+          daemonClient = platform.getDaemonClient();
         } else {
           const auth = connection.httpAuthorization;
           if (auth?._tag === "Dpop") {
@@ -7092,7 +7084,7 @@ export function createKingsCodeRpcSessionLayer(
             wsUrl: connection.socketUrl,
             token: auth.token,
           };
-          daemonClient = createWebDaemonClient(() => remoteBootstrap);
+          daemonClient = platform.getDaemonClient(() => remoteBootstrap);
           ownsDaemonClient = true;
         }
 
@@ -7126,7 +7118,7 @@ export function createKingsCodeRpcSessionLayer(
           catch: (cause) => {
             if (cause instanceof DaemonAuthError) {
               if (matchesBrowserDaemon) {
-                notifyBrowserSessionLost();
+                platform.onBrowserSessionLost?.();
               }
               return new ConnectionBlockedError({
                 reason: "authentication",
@@ -7159,7 +7151,7 @@ export function createKingsCodeRpcSessionLayer(
           typeof daemonClient.onAuthError === "function"
             ? daemonClient.onAuthError((authError) => {
                 if (matchesBrowserDaemon) {
-                  notifyBrowserSessionLost();
+                  platform.onBrowserSessionLost?.();
                 }
                 if (sessionActive) {
                   Deferred.doneUnsafe(
@@ -7556,6 +7548,10 @@ export function createKingsCodeRpcSessionLayer(
           });
         };
 
+        const listLocalEditors = Effect.promise(
+          () =>
+            (isLocalConnection ? platform.listLocalEditors?.() : undefined) ?? Promise.resolve([]),
+        );
         const [info, envHealth, settingsRes, uiSettingsRes, keybindingsRes, detectedEditors] =
           yield* Effect.all([
             runDaemonRpc<SystemInfo>("system.info"),
@@ -7565,9 +7561,7 @@ export function createKingsCodeRpcSessionLayer(
             runDaemonRpc<SystemKeybindingsGetResult>("system.keybindings_get").pipe(
               Effect.catch(() => Effect.succeed<SystemKeybindingsGetResult>({ rules: [] })),
             ),
-            isLocalConnection
-              ? Effect.promise(() => listAvailableEditorsNative())
-              : Effect.succeed<ReadonlyArray<EditorId>>([]),
+            listLocalEditors,
           ]).pipe(
             Effect.mapError(
               (cause) =>
@@ -7719,7 +7713,8 @@ export function createKingsCodeRpcSessionLayer(
         };
         const refreshAvailableEditors = () => {
           if (!isLocalConnection) return;
-          void listAvailableEditorsNative()
+          void platform
+            .listLocalEditors?.()
             .then(updateAvailableEditors)
             .catch(() => {});
         };
@@ -7727,10 +7722,7 @@ export function createKingsCodeRpcSessionLayer(
           refresh: true,
         }).pipe(
           Effect.andThen((refreshedHealth) =>
-            (isLocalConnection
-              ? Effect.promise(() => listAvailableEditorsNative())
-              : Effect.succeed<ReadonlyArray<EditorId>>([])
-            ).pipe(
+            listLocalEditors.pipe(
               Effect.map((nextEditors) => {
                 cachedEnvHealth = refreshedHealth;
                 setCachedKingsCodeEnvHealth(connection.environmentId, refreshedHealth);
@@ -7743,8 +7735,8 @@ export function createKingsCodeRpcSessionLayer(
         const sessionScope = yield* Effect.scope;
 
         // "Open keybindings.json" edits the daemon's file in an editor; reading the keybindings
-        // when the window regains focus imports those edits (`system.keybindings_get` syncs them).
-        const refreshOnWindowFocus = () => {
+        // when the app returns to the foreground imports those edits.
+        const refreshOnForeground = () => {
           refreshAvailableEditors();
           void daemonClient
             .request<SystemKeybindingsGetResult>("system.keybindings_get", {})
@@ -7758,12 +7750,10 @@ export function createKingsCodeRpcSessionLayer(
             })
             .catch(() => {});
         };
-        if (typeof window !== "undefined") {
-          window.addEventListener("focus", refreshOnWindowFocus);
-          yield* Effect.addFinalizer(() =>
-            Effect.sync(() => window.removeEventListener("focus", refreshOnWindowFocus)),
-          );
-        }
+        yield* Effect.acquireRelease(
+          Effect.sync(() => platform.subscribeLifecycle("foreground", refreshOnForeground)),
+          (unsubscribe) => Effect.sync(unsubscribe),
+        );
 
         /** Saves a probe unless a newer one already arrived; returns whether it was saved. */
         const storeProbe = (probe: AgentProbe): boolean => {
@@ -7832,19 +7822,17 @@ export function createKingsCodeRpcSessionLayer(
           selectConfiguredAgents(cachedAppSettings, cachedEnvHealth)
             .filter((agent) => agent.enabled)
             .map((agent) => agent.id);
-        if (typeof window !== "undefined") {
-          const reprobeErroredAgentsOnOnline = () => {
-            for (const agentId of enabledAgentIds()) {
-              if (probesByAgentId.get(agentId)?.error?.trim()) {
-                void Effect.runPromise(probeAgentInBackground(agentId, true)).catch(() => {});
-              }
+        const reprobeErroredAgentsOnOnline = () => {
+          for (const agentId of enabledAgentIds()) {
+            if (probesByAgentId.get(agentId)?.error?.trim()) {
+              void Effect.runPromise(probeAgentInBackground(agentId, true)).catch(() => {});
             }
-          };
-          window.addEventListener("online", reprobeErroredAgentsOnOnline);
-          yield* Effect.addFinalizer(() =>
-            Effect.sync(() => window.removeEventListener("online", reprobeErroredAgentsOnOnline)),
-          );
-        }
+          }
+        };
+        yield* Effect.acquireRelease(
+          Effect.sync(() => platform.subscribeLifecycle("online", reprobeErroredAgentsOnOnline)),
+          (unsubscribe) => Effect.sync(unsubscribe),
+        );
         const installs = createProviderInstallController({
           runDaemonRpc,
           sessionScope,
@@ -7971,14 +7959,17 @@ export function createKingsCodeRpcSessionLayer(
             setActiveKingsCodePullRequests(null, connection.environmentId, pullRequests),
           ),
         );
-        const previewRegistry = createWebPreviewRegistry({
+        const localPreview = platform.createLocalPreview?.({
           connection,
           isLocalConnection,
           isBrowserDaemonActive: browserDaemon !== null,
           runDaemonRpc,
         });
-        // Revoke tunnel leases while the daemon client is still available.
-        yield* Effect.addFinalizer(() => previewRegistry.dispose);
+        const previewRegistry = localPreview?.registry;
+        if (previewRegistry) {
+          // Revoke tunnel leases while the daemon client is still available.
+          yield* Effect.addFinalizer(() => previewRegistry.dispose);
+        }
         const previewEventSubscribers = new Set<(event: PreviewEvent) => void>();
         let previewTopicUnlisten: (() => void) | null = null;
         const isBrowserUnavailableError = (cause: unknown): boolean => {
@@ -8977,7 +8968,9 @@ export function createKingsCodeRpcSessionLayer(
               await daemonClient.request("thread.delete", {
                 threadId: cmd.threadId,
               });
-              await Effect.runPromise(previewRegistry.close({ threadId: cmd.threadId }));
+              if (previewRegistry) {
+                await Effect.runPromise(previewRegistry.close({ threadId: cmd.threadId }));
+              }
               return { sequence: 0 };
             }
             case "message.dispatch": {
@@ -10350,7 +10343,7 @@ export function createKingsCodeRpcSessionLayer(
             Effect.acquireRelease(
               Effect.sync(() => {
                 const method = WS_METHODS.peerLinksSubscribeThread;
-                const subscriptionId = randomUUID();
+                const subscriptionId = platform.createSubscriptionId();
                 const params = { subscriptionId };
                 const fold = createIncrementalThreadProjection();
                 let live: Parameters<typeof applyDurableEventToLiveMetadata>[1] | null = null;
@@ -11809,11 +11802,10 @@ export function createKingsCodeRpcSessionLayer(
                 readonly cwd: string;
                 readonly editor: string;
               };
-              if (!isTauriEnvironment()) {
-                return Effect.void;
-              }
               return Effect.tryPromise({
-                try: () => invoke<void>("open_in_editor", { editorId: editor, path: cwd }),
+                try: async () => {
+                  await platform.openLocalEditor?.({ cwd, editor });
+                },
                 catch: (cause) => (cause instanceof Error ? cause : new Error(String(cause))),
               });
             }
@@ -13235,52 +13227,55 @@ export function createKingsCodeRpcSessionLayer(
             }
             case WS_METHODS.previewOpen: {
               const input = payload as PreviewOpenInput;
+              if (!localPreview) {
+                return runDaemonRpc<PreviewSessionSnapshot>("preview.open", input);
+              }
               // Only an explicit `server` request uses the daemon's Chromium; others keep the
               // desktop registry's forwarding. Browser mode authenticates with a session cookie,
               // which the Chromium stream does not accept, so it keeps the preview-proxy flow.
               if (input.runtime !== "server" || getKingsCodeBrowserDaemonMode() !== null) {
-                return previewRegistry.open(input);
+                return localPreview.registry.open(input);
               }
               return runDaemonRpc<PreviewSessionSnapshot>("preview.open", input).pipe(
                 Effect.catch((err) =>
-                  isBrowserUnavailableError(err) &&
-                  typeof window !== "undefined" &&
-                  "__TAURI_INTERNALS__" in window
-                    ? previewRegistry.open({ ...input, runtime: "desktop" })
+                  isBrowserUnavailableError(err) && localPreview.canFallbackToDesktop()
+                    ? localPreview.registry.open({ ...input, runtime: "desktop" })
                     : Effect.fail(err),
                 ),
               );
             }
             case WS_METHODS.previewResize: {
               const input = payload as PreviewResizeInput;
-              if (previewRegistry.hasTab(input.threadId, input.tabId)) {
+              if (previewRegistry?.hasTab(input.threadId, input.tabId)) {
                 return previewRegistry.resize(input);
               }
               return runDaemonRpc<PreviewSessionSnapshot>("preview.resize", input);
             }
             case WS_METHODS.previewAdjust: {
               const input = payload as PreviewAdjustInput;
-              if (previewRegistry.hasTab(input.threadId, input.tabId)) {
+              if (previewRegistry?.hasTab(input.threadId, input.tabId)) {
                 return previewRegistry.adjust(input);
               }
               return runDaemonRpc<PreviewSessionSnapshot>("preview.adjust", input);
             }
             case WS_METHODS.previewClose: {
               const input = payload as PreviewCloseInput;
-              if (input.tabId && previewRegistry.hasTab(input.threadId, input.tabId)) {
+              if (input.tabId && previewRegistry?.hasTab(input.threadId, input.tabId)) {
                 return previewRegistry.close(input);
               }
               return runDaemonRpc("preview.close", input).pipe(
-                Effect.tap(() => (input.tabId ? Effect.void : previewRegistry.close(input))),
+                Effect.tap(() =>
+                  !input.tabId && previewRegistry ? previewRegistry.close(input) : Effect.void,
+                ),
                 Effect.asVoid,
               );
             }
             case WS_METHODS.previewList: {
               const input = payload as PreviewListInput;
+              const serverList = runDaemonRpc<PreviewListResult>("preview.list", input);
+              if (!previewRegistry) return serverList;
               return Effect.all([
-                runDaemonRpc<PreviewListResult>("preview.list", input).pipe(
-                  Effect.catch(() => previewRegistry.list(input)),
-                ),
+                serverList.pipe(Effect.catch(() => previewRegistry.list(input))),
                 previewRegistry.list(input),
               ]).pipe(
                 Effect.map(([serverList, desktopList]) => {
@@ -13301,8 +13296,10 @@ export function createKingsCodeRpcSessionLayer(
               const input = payload as PreviewClearProfileInput;
               return runDaemonRpc("preview.clear_profile", input).pipe(
                 Effect.catch(() => Effect.void),
-                Effect.flatMap(() =>
-                  previewRegistry.clearProfile(input).pipe(Effect.catch(() => Effect.void)),
+                Effect.flatMap(
+                  () =>
+                    previewRegistry?.clearProfile(input).pipe(Effect.catch(() => Effect.void)) ??
+                    Effect.void,
                 ),
               );
             }
@@ -13310,12 +13307,12 @@ export function createKingsCodeRpcSessionLayer(
               const input = payload as PreviewReportProfilesInput;
               return runDaemonRpc("preview.report_profiles", input).pipe(
                 Effect.catch(() => Effect.void),
-                Effect.flatMap(() => previewRegistry.reportProfiles(input)),
+                Effect.flatMap(() => previewRegistry?.reportProfiles(input) ?? Effect.void),
               );
             }
             case WS_METHODS.previewReportStatus: {
               const input = payload as PreviewReportStatusInput;
-              if (previewRegistry.hasTab(input.threadId, input.tabId)) {
+              if (previewRegistry?.hasTab(input.threadId, input.tabId)) {
                 return previewRegistry.reportStatus(input);
               }
               return Effect.void;
@@ -13365,7 +13362,9 @@ export function createKingsCodeRpcSessionLayer(
                   (cleanup) => Effect.sync(cleanup),
                 ),
               );
-              return Stream.merge(daemonStream, previewRegistry.subscribeEvents());
+              return previewRegistry
+                ? Stream.merge(daemonStream, previewRegistry.subscribeEvents())
+                : daemonStream;
             }
             case WS_METHODS.subscribeDiscoveredLocalServers: {
               return Stream.callback<DiscoveredLocalServerList, Error>((queue) =>

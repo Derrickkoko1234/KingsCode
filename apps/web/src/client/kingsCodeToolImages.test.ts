@@ -31,7 +31,8 @@ import type {
 } from "@kingscode/protocol";
 
 import type { KingsCodeDaemonClient } from "@kingscode/client/daemonClient";
-import { buildThreadProjection, createKingsCodeRpcSessionLayer } from "./kingsCodeAdapter";
+import { buildThreadProjection } from "./kingsCodeAdapter";
+import { createWebKingsCodeRpcSessionLayer } from "./webKingsCodeAdapter";
 import {
   replaceToolOutputText,
   resolveToolOutputImage,
@@ -511,7 +512,7 @@ describe("assets.createUrl for tool-output-image", () => {
             },
           });
         }),
-      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockDaemon(rpcCalls)))),
+      ).pipe(Effect.provide(createWebKingsCodeRpcSessionLayer(mockDaemon(rpcCalls)))),
     );
 
   it("resolves the index to the call's blob through the authenticated asset URL", async () => {
@@ -599,7 +600,7 @@ describe("getTurnItem for an image call whose text spilled", () => {
             itemId: TurnItemId.make("item-tool-spilled-shot"),
           });
         }),
-      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(client))),
+      ).pipe(Effect.provide(createWebKingsCodeRpcSessionLayer(client))),
     );
     expect(result.item?.type).toBe("dynamic_tool");
     if (result.item?.type !== "dynamic_tool") return;

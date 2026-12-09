@@ -13,7 +13,7 @@ import * as Option from "effect/Option";
 import { Atom } from "effect/reactivity";
 
 import { isKingsCodeDaemonActive } from "@kingscode/client/daemonBootstrap";
-import { createKingsCodeRpcSessionLayer } from "../client/kingsCodeAdapter";
+import { createWebKingsCodeRpcSessionLayer } from "../client/webKingsCodeAdapter";
 import { layerKingsCodeHistoryHttpClient } from "../client/kingsCodeHistoryHttp";
 import { layerKingsCodePullRequestDiffLoader } from "@kingscode/client/kingsCodePullRequests";
 import { createBrowserAuthAwareFetch } from "../environments/primary/auth";
@@ -87,7 +87,7 @@ const layerKingsCodeConnection = BackgroundActivityReporter.layer.pipe(
   Layer.provideMerge(
     layerKingsCodeSnapshotLoader.pipe(
       Layer.provideMerge(
-        Connection.layerWithOptions(sharedConnectionOptions, createKingsCodeRpcSessionLayer()),
+        Connection.layerWithOptions(sharedConnectionOptions, createWebKingsCodeRpcSessionLayer()),
       ),
       Layer.provideMerge(
         Layer.mergeAll(

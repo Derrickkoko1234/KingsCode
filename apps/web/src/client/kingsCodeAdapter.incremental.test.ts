@@ -25,11 +25,8 @@ import type {
   KingsCodeDaemonClient,
   ThreadSubscriptionCallbacks,
 } from "@kingscode/client/daemonClient";
-import {
-  buildThreadProjection,
-  createIncrementalThreadProjection,
-  createKingsCodeRpcSessionLayer,
-} from "./kingsCodeAdapter";
+import { buildThreadProjection, createIncrementalThreadProjection } from "./kingsCodeAdapter";
+import { createWebKingsCodeRpcSessionLayer } from "./webKingsCodeAdapter";
 import { makeNativeSubagentThreadId } from "@kingscode/client/kingsCodeSubagents";
 
 const TEST_ENVIRONMENT_ID = EnvironmentId.make("11111111-1111-4111-8111-111111111111");
@@ -725,7 +722,7 @@ describe("native subagent push subscription", () => {
 
           yield* Fiber.interrupt(fiber);
         }),
-      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+      ).pipe(Effect.provide(createWebKingsCodeRpcSessionLayer(mockClient))),
     );
 
     const snapshots = received.filter(
@@ -851,7 +848,7 @@ describe("native subagent push subscription", () => {
 
           yield* Fiber.interrupt(fiber);
         }),
-      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+      ).pipe(Effect.provide(createWebKingsCodeRpcSessionLayer(mockClient))),
     );
   });
 
@@ -1014,7 +1011,7 @@ describe("native subagent push subscription", () => {
 
           yield* Fiber.interrupt(fiber);
         }),
-      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+      ).pipe(Effect.provide(createWebKingsCodeRpcSessionLayer(mockClient))),
     );
 
     const snapshots = received.filter(

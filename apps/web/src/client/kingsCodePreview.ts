@@ -5,6 +5,7 @@
  * Each thread owns an independent set of desktop preview tabs with monotonic
  * revision numbers and a stable `serverEpoch` matching `previewStateStore.ts`.
  */
+import type { KingsCodePreviewRegistry } from "@kingscode/client/kingsCodePlatformHooks";
 import {
   FILL_PREVIEW_VIEWPORT,
   PreviewClearProfileError,
@@ -23,7 +24,6 @@ import * as Stream from "effect/Stream";
 
 import { clearTauriPreviewProfileData } from "~/bridge/tauriPreviewBridge";
 import { randomUUID } from "~/lib/utils";
-import type { KingsCodePreviewRegistry } from "./kingsCodePreviewRegistry";
 import { trackTelemetryEvent } from "./telemetryClient";
 
 interface PreviewForward {

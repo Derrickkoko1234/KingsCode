@@ -317,7 +317,14 @@ export type AuthSessionId = typeof AuthSessionId.Type;
 export const RpcClientId = NonNegativeInt.pipe(Schema.brand("RpcClientId"));
 export type RpcClientId = typeof RpcClientId.Type;
 
-export const ClientSurface = Schema.Literals(["web", "desktop", "mobile", "cli"]);
+export const ClientSurface = Schema.Literals([
+  "web",
+  "desktop",
+  "mobile",
+  "mobile-web",
+  "mobile-app",
+  "cli",
+]);
 export type ClientSurface = typeof ClientSurface.Type;
 
 export const ClientOs = Schema.Literals([
@@ -332,7 +339,14 @@ export const ClientOs = Schema.Literals([
 ]);
 export type ClientOs = typeof ClientOs.Type;
 
-export const ClientDeviceType = Schema.Literals(["desktop", "phone", "tablet", "unknown"]);
+export const ClientDeviceType = Schema.Literals([
+  "desktop",
+  "phone",
+  "tablet",
+  "ios",
+  "android",
+  "unknown",
+]);
 export type ClientDeviceType = typeof ClientDeviceType.Type;
 
 export const ClientWebDeployment = Schema.Literals(["hosted", "server"]);

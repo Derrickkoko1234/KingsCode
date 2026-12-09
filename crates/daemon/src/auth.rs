@@ -1052,7 +1052,7 @@ pub async fn require_scope_middleware(
 fn device_type_for_surface(client_surface: &str) -> &'static str {
     match client_surface {
         "desktop" | "cli" => "desktop",
-        "mobile-web" | "mobile" => "mobile",
+        "mobile-web" | "mobile-app" | "mobile" => "mobile",
         "tablet" => "tablet",
         "bot" => "bot",
         _ => "unknown",
@@ -1106,6 +1106,9 @@ pub fn format_client_session_json(
         "deviceType".to_string(),
         json!(device_type_for_surface(&record.client_surface)),
     );
+    if matches!(record.client_surface.as_str(), "mobile-web" | "mobile-app") {
+        client_meta.insert("surface".to_string(), json!(record.client_surface));
+    }
 
     let expires_at_ms = match record.expires_at_ms {
         Some(ms) => ms,

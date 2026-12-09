@@ -3194,7 +3194,9 @@ mod tests {
         assert!(is_codex_cli_command("codex"));
         assert!(is_codex_cli_command("/opt/homebrew/bin/codex"));
         assert!(is_codex_cli_command("C:\\tools\\codex.exe"));
-        assert!(is_codex_cli_command("C:\\Users\\me\\AppData\\Roaming\\npm\\codex.cmd"));
+        assert!(is_codex_cli_command(
+            "C:\\Users\\me\\AppData\\Roaming\\npm\\codex.cmd"
+        ));
         assert!(is_codex_cli_command("C:\\tools\\CODEX.BAT"));
         assert!(!is_codex_cli_command("codex-acp"));
         assert!(!is_codex_cli_command("/usr/local/bin/codex-acp"));

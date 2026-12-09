@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import {
+  CommandId,
   DEFAULT_SERVER_SETTINGS,
   EditorId,
   EnvironmentId,
@@ -881,7 +882,9 @@ describe("KingsCode adapter preview forwarding", () => {
         if (method === "system.settings_get") return { settings: sampleAppSettings() };
         if (method === "system.ui_settings_get") return { settings: null };
         if (method === "system.keybindings_get") return { rules: [] };
-        if (method.startsWith("preview.")) return onPreviewRpc(method, params);
+        if (method.startsWith("preview.") || method === "thread.delete") {
+          return onPreviewRpc(method, params);
+        }
         throw new Error(`Unexpected mock RPC method: ${method}`);
       },
     } as unknown as KingsCodeDaemonClient;
@@ -907,7 +910,7 @@ describe("KingsCode adapter preview forwarding", () => {
     expect(rpc).not.toHaveBeenCalled();
   });
 
-  it("uses the existing SSH target and closes its forward with the tab", async () => {
+  it("looks up the matching alternate SSH route on open and closes its forward with the tab", async () => {
     const sshTarget = { alias: "devbox", hostname: "devbox.test", username: "dev", port: 22 };
     const target = SshConnectionTarget.make({
       environmentId: TEST_ENVIRONMENT_ID,
@@ -915,7 +918,7 @@ describe("KingsCode adapter preview forwarding", () => {
       connectionId: "ssh-devbox",
     });
     const getAtom = appAtomRegistry.get.bind(appAtomRegistry);
-    vi.spyOn(appAtomRegistry, "get").mockImplementation((atom) =>
+    const get = vi.spyOn(appAtomRegistry, "get").mockImplementation((atom) =>
       atom === environmentCatalog.catalogValueAtom
         ? {
             isReady: true,
@@ -923,16 +926,23 @@ describe("KingsCode adapter preview forwarding", () => {
               [
                 TEST_ENVIRONMENT_ID,
                 {
-                  target,
-                  profile: Option.some(
-                    SshConnectionProfile.make({
-                      environmentId: target.environmentId,
-                      label: target.label,
-                      connectionId: target.connectionId,
-                      target: sshTarget,
-                    }),
-                  ),
+                  target: remoteConnection.target,
+                  profile: Option.none(),
                   enabled: true,
+                  alternateRoutes: [
+                    {
+                      target,
+                      profile: Option.some(
+                        SshConnectionProfile.make({
+                          environmentId: target.environmentId,
+                          label: target.label,
+                          connectionId: target.connectionId,
+                          target: sshTarget,
+                        }),
+                      ),
+                      enabled: true,
+                    },
+                  ],
                 },
               ],
             ]),
@@ -953,6 +963,7 @@ describe("KingsCode adapter preview forwarding", () => {
       { ...remote, target },
       (client) =>
         Effect.gen(function* () {
+          expect(get).not.toHaveBeenCalledWith(environmentCatalog.catalogValueAtom);
           const preview = yield* client[WS_METHODS.previewOpen]({
             threadId,
             url: "http://[::1]:3000/app?mode=dev#top",
@@ -1016,6 +1027,9 @@ describe("KingsCode adapter preview forwarding", () => {
       rpc,
     );
     expect(closePreviewTunnelProxy).toHaveBeenCalledExactlyOnceWith(41002);
+    expect(closePreviewTunnelProxy.mock.invocationCallOrder[0]).toBeLessThan(
+      rpc.mock.invocationCallOrder[2]!,
+    );
     expect(rpc.mock.calls).toEqual([
       ["preview.open_tunnel", { port: 3000, host: "127.0.0.1" }],
       ["preview.close", { threadId }],
@@ -1023,7 +1037,7 @@ describe("KingsCode adapter preview forwarding", () => {
     ]);
   });
 
-  it("opens IPv6 loopback on the browser daemon proxy and closes it with the thread", async () => {
+  it("opens IPv6 loopback on the browser daemon proxy and closes it when the thread is deleted", async () => {
     setKingsCodeBrowserDaemonMode({
       httpUrl: remoteConnection.httpBaseUrl,
       wsUrl: remoteConnection.socketUrl,
@@ -1052,10 +1066,14 @@ describe("KingsCode adapter preview forwarding", () => {
           expect(preview.navStatus).toMatchObject({
             url: "https://daemon.test/api/preview-proxy/test-tunnel/a?b=c#d",
           });
-          yield* client[WS_METHODS.previewClose]({ threadId });
+          yield* client[ORCHESTRATION_V2_WS_METHODS.dispatchCommand]({
+            type: "thread.delete",
+            commandId: CommandId.make("delete-preview-thread"),
+            threadId,
+          });
           expect(rpc.mock.calls).toEqual([
             ["preview.open_tunnel", { port: 80, host: "[::1]" }],
-            ["preview.close", { threadId }],
+            ["thread.delete", { threadId }],
             ["preview.close_tunnel", { token: tunnel.token }],
           ]);
         }),

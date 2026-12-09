@@ -4,7 +4,7 @@ import {
   decodeProjectIcon,
   mapProjectToShell,
   repositoryIdentityFromGit,
-} from "./kingsCodeAdapter";
+} from "./kingsCodeAdapter.ts";
 
 describe("repositoryIdentityFromGit", () => {
   it("keys SSH and HTTPS remotes of one repository alike", () => {

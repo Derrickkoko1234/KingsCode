@@ -31,11 +31,11 @@ import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
-import { setKingsCodeDaemonBootstrap } from "@kingscode/client/daemonBootstrap";
-import { requestKingsCodeEnvironment } from "@kingscode/client/daemonClient";
-import { getKingsCodeDaemonClient } from "./webDaemonClient";
-import { getCachedKingsCodeEnvHealth } from "./kingsCodeAdapter";
-import { createWebKingsCodeRpcSessionLayer } from "./webKingsCodeAdapter";
+import { setKingsCodeDaemonBootstrap } from "./daemonBootstrap.ts";
+import { KingsCodeDaemonClient, requestKingsCodeEnvironment } from "./daemonClient.ts";
+import { createKingsCodeRpcSessionLayer, getCachedKingsCodeEnvHealth } from "./kingsCodeAdapter.ts";
+import { testKingsCodePlatform } from "./kingsCodeAdapter.testkit.ts";
+import type { KingsCodePlatformHooks } from "./kingsCodePlatformHooks.ts";
 
 type WsListener = (event: unknown) => void;
 
@@ -258,9 +258,16 @@ const ENV_A = EnvironmentId.make("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
 const ENV_B = EnvironmentId.make("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb");
 
 describe("multi-environment KingsCode sessions", () => {
+  const defaultDaemonClient = new KingsCodeDaemonClient();
+  const platform: KingsCodePlatformHooks = {
+    ...testKingsCodePlatform,
+    getDaemonClient: (getBootstrap) =>
+      getBootstrap === undefined ? defaultDaemonClient : new KingsCodeDaemonClient(getBootstrap),
+  };
+
   afterEach(() => {
     setKingsCodeDaemonBootstrap(null);
-    getKingsCodeDaemonClient().resetConnection("test cleanup");
+    defaultDaemonClient.resetConnection("test cleanup");
     MultiDaemonWebSocket.instances = [];
     MultiDaemonWebSocket.handlersByWsPrefix.clear();
     vi.unstubAllGlobals();
@@ -394,7 +401,7 @@ describe("multi-environment KingsCode sessions", () => {
           envHealthADuring,
           envHealthBDuring,
         };
-      }).pipe(Effect.provide(createWebKingsCodeRpcSessionLayer())),
+      }).pipe(Effect.provide(createKingsCodeRpcSessionLayer(platform))),
     );
 
     // Two distinct WebSocket connections were opened to their respective URLs with their own tokens.
@@ -464,7 +471,7 @@ describe("multi-environment KingsCode sessions", () => {
             .connect({ ...baseRemote, httpAuthorization: null })
             .pipe(Effect.flip);
         }),
-      ).pipe(Effect.provide(createWebKingsCodeRpcSessionLayer())),
+      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(platform))),
     );
     expect(nullAuthError).toBeInstanceOf(ConnectionBlockedError);
     expect(nullAuthError.detail).toContain("Bearer authentication is required");
@@ -484,7 +491,7 @@ describe("multi-environment KingsCode sessions", () => {
             })
             .pipe(Effect.flip);
         }),
-      ).pipe(Effect.provide(createWebKingsCodeRpcSessionLayer())),
+      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(platform))),
     );
     expect(dpopAuthError).toBeInstanceOf(ConnectionBlockedError);
     expect(dpopAuthError.detail).toContain("DPoP authentication is not yet supported");
@@ -555,7 +562,7 @@ describe("multi-environment KingsCode sessions", () => {
 
           return { browsed, openEditorError };
         }),
-      ).pipe(Effect.provide(createWebKingsCodeRpcSessionLayer())),
+      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(platform))),
     );
 
     expect(outcome.browsed).toEqual(browseResult);
@@ -714,7 +721,7 @@ describe("multi-environment KingsCode sessions", () => {
 
           return { events: [...events], forbiddenError };
         }),
-      ).pipe(Effect.provide(createWebKingsCodeRpcSessionLayer())),
+      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(platform))),
     );
 
     expect(outcome.events).toHaveLength(2);
@@ -784,7 +791,7 @@ describe("multi-environment KingsCode sessions", () => {
             .connect({ ...baseRemote, httpAuthorization: { _tag: "Bearer", token: "revoked" } })
             .pipe(Effect.flip);
         }),
-      ).pipe(Effect.provide(createWebKingsCodeRpcSessionLayer())),
+      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(platform))),
     );
     expect(handshakeError).toBeInstanceOf(ConnectionBlockedError);
     expect(handshakeError.reason).toBe("authentication");
@@ -802,7 +809,7 @@ describe("multi-environment KingsCode sessions", () => {
           liveSocket.emitServerFrame({ type: "auth_err", message: "Session revoked" });
           return yield* Fiber.join(closedFiber);
         }),
-      ).pipe(Effect.provide(createWebKingsCodeRpcSessionLayer())),
+      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(platform))),
     );
     expect(liveRevocationError).toBeInstanceOf(ConnectionBlockedError);
     expect(liveRevocationError.reason).toBe("authentication");

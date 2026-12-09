@@ -20,20 +20,21 @@ import { RpcSessionFactory } from "@t3tools/client-runtime/rpc";
 import * as Effect from "effect/Effect";
 
 import {
+  createKingsCodeRpcSessionLayer,
   buildNativeSubagentChildProjection,
   buildThreadProjection,
   KINGSCODE_SESSION_CAPABILITIES,
   mapThreadToShell,
-} from "./kingsCodeAdapter";
-import { createWebKingsCodeRpcSessionLayer } from "./webKingsCodeAdapter";
+} from "./kingsCodeAdapter.ts";
+import { testKingsCodePlatform } from "./kingsCodeAdapter.testkit.ts";
 import {
   cleanNativeSubagentResult,
   extractNativeConversationId,
   makeNativeSubagentThreadId,
   parseNativeSubagentThreadId,
   readNativeSubagentCall,
-} from "@kingscode/client/kingsCodeSubagents";
-import type { KingsCodeDaemonClient } from "@kingscode/client/daemonClient";
+} from "./kingsCodeSubagents.ts";
+import type { KingsCodeDaemonClient } from "./daemonClient.ts";
 
 const TEST_ENVIRONMENT_ID = EnvironmentId.make("11111111-1111-4111-8111-111111111111");
 
@@ -707,7 +708,7 @@ The subagent will send you a message when it has completed its task.`;
             threadId: ThreadId.make("thread-parent"),
           });
         }),
-      ).pipe(Effect.provide(createWebKingsCodeRpcSessionLayer(mockClient))),
+      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(testKingsCodePlatform, mockClient))),
     );
 
     expect(result.children).toHaveLength(1);

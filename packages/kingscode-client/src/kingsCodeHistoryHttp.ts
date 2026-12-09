@@ -10,7 +10,7 @@ import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import { HttpClient, HttpClientError, HttpClientResponse } from "effect/http";
 
-import { loadKingsCodeThreadHistoryPage } from "./kingsCodeAdapter";
+import { loadKingsCodeThreadHistoryPage } from "./kingsCodeAdapter.ts";
 
 const THREAD_HISTORY_PATH = /^\/api\/orchestration\/threads\/([^/]+)\/history$/;
 

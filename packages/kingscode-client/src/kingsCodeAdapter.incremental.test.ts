@@ -21,13 +21,14 @@ import * as Fiber from "effect/Fiber";
 import * as Stream from "effect/Stream";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
-import type {
-  KingsCodeDaemonClient,
-  ThreadSubscriptionCallbacks,
-} from "@kingscode/client/daemonClient";
-import { buildThreadProjection, createIncrementalThreadProjection } from "./kingsCodeAdapter";
-import { createWebKingsCodeRpcSessionLayer } from "./webKingsCodeAdapter";
-import { makeNativeSubagentThreadId } from "@kingscode/client/kingsCodeSubagents";
+import type { KingsCodeDaemonClient, ThreadSubscriptionCallbacks } from "./daemonClient.ts";
+import {
+  createKingsCodeRpcSessionLayer,
+  buildThreadProjection,
+  createIncrementalThreadProjection,
+} from "./kingsCodeAdapter.ts";
+import { testKingsCodePlatform } from "./kingsCodeAdapter.testkit.ts";
+import { makeNativeSubagentThreadId } from "./kingsCodeSubagents.ts";
 
 const TEST_ENVIRONMENT_ID = EnvironmentId.make("11111111-1111-4111-8111-111111111111");
 
@@ -722,7 +723,7 @@ describe("native subagent push subscription", () => {
 
           yield* Fiber.interrupt(fiber);
         }),
-      ).pipe(Effect.provide(createWebKingsCodeRpcSessionLayer(mockClient))),
+      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(testKingsCodePlatform, mockClient))),
     );
 
     const snapshots = received.filter(
@@ -848,7 +849,7 @@ describe("native subagent push subscription", () => {
 
           yield* Fiber.interrupt(fiber);
         }),
-      ).pipe(Effect.provide(createWebKingsCodeRpcSessionLayer(mockClient))),
+      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(testKingsCodePlatform, mockClient))),
     );
   });
 
@@ -1011,7 +1012,7 @@ describe("native subagent push subscription", () => {
 
           yield* Fiber.interrupt(fiber);
         }),
-      ).pipe(Effect.provide(createWebKingsCodeRpcSessionLayer(mockClient))),
+      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(testKingsCodePlatform, mockClient))),
     );
 
     const snapshots = received.filter(

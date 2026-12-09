@@ -436,21 +436,21 @@ import {
   type ComposerContextThreadReadTool,
   projectComposerContextForProvider,
 } from "@t3tools/shared/composerContextReferences";
-import { resolveComposerContextInline } from "@kingscode/client/kingsCodeContextInline";
+import { resolveComposerContextInline } from "./kingsCodeContextInline.ts";
 import {
   patchTouchesProjectScripts,
   projectSetupScriptUpdates,
   projectWaitsForSetup,
   settleActionsForProject,
   settleActionTerminalId,
-} from "@kingscode/client/kingsCodeProjectSetup";
-import { threadsDueForAutoSettle } from "@kingscode/client/kingsCodeAutoSettle";
+} from "./kingsCodeProjectSetup.ts";
+import { threadsDueForAutoSettle } from "./kingsCodeAutoSettle.ts";
 import {
   replaceToolOutputText,
   resolveToolOutputImage,
   toDynamicToolItemWithImages,
   toolCallIdFromItemId,
-} from "@kingscode/client/kingsCodeToolImages";
+} from "./kingsCodeToolImages.ts";
 import {
   acpToolCallInputSummary,
   extractPlanStepsFromToolCall,
@@ -458,7 +458,7 @@ import {
   presentAcpToolItem,
   stripClaudeAgentReportMarkup,
   webFetchAgentToolCall,
-} from "@kingscode/client/kingsCodeToolPresentation";
+} from "./kingsCodeToolPresentation.ts";
 import {
   agentSessionImportParams,
   type DaemonAgentSessionImportResult,
@@ -466,7 +466,7 @@ import {
   mapAgentSessionImportError,
   mapAgentSessionImportResult,
   mapAgentSessionScanResult,
-} from "@kingscode/client/kingsCodeAgentSessions";
+} from "./kingsCodeAgentSessions.ts";
 import {
   buildSecretRequestItem,
   presentKingsCodeToolItem,
@@ -476,7 +476,7 @@ import {
   secretRequestErrorFrom,
   secretRequestItemId,
   type SecretAnswerPayload,
-} from "@kingscode/client/kingsCodeAgentTools";
+} from "./kingsCodeAgentTools.ts";
 import {
   buildAppOwnedSubagentProjection,
   buildNativeSubagentChildShell,
@@ -488,8 +488,8 @@ import {
   parseNativeSubagentThreadId,
   readNativeSubagentCall,
   type NativeSubagentCallInfo,
-} from "@kingscode/client/kingsCodeSubagents";
-import { pendingBackgroundTasksFromAgent } from "@kingscode/client/kingsCodeBackgroundTasks";
+} from "./kingsCodeSubagents.ts";
+import { pendingBackgroundTasksFromAgent } from "./kingsCodeBackgroundTasks.ts";
 import {
   KINGSCODE_PULL_REQUEST_METHODS,
   PULL_REQUEST_SYNC_INTERVAL_MS,
@@ -497,7 +497,7 @@ import {
   hasOpenPullRequestLink,
   setActiveKingsCodePullRequests,
   threadLinkShellFields,
-} from "@kingscode/client/kingsCodePullRequests";
+} from "./kingsCodePullRequests.ts";
 import { tokenizeCliArgs } from "@t3tools/shared/cliArgs";
 import { projectScriptTerminalInput } from "@t3tools/shared/projectScripts";
 import { parseGitRemoteRepository } from "@t3tools/shared/git";
@@ -525,31 +525,31 @@ import {
   getKingsCodeBrowserDaemonMode,
   getKingsCodeDaemonBootstrap,
   getKingsCodeLocalEnvironmentId,
-} from "@kingscode/client/daemonBootstrap";
-import type { KingsCodePlatformHooks } from "@kingscode/client/kingsCodePlatformHooks";
+} from "./daemonBootstrap.ts";
+import type { KingsCodePlatformHooks } from "./kingsCodePlatformHooks.ts";
 import {
   DaemonAuthError,
   DaemonRpcError,
   type KingsCodeDaemonClient,
   registerKingsCodeDaemonClient,
-} from "@kingscode/client/daemonClient";
+} from "./daemonClient.ts";
 import {
   answersFromElicitationContent,
   parseElicitationForm,
   type ElicitationForm,
-} from "@kingscode/client/elicitationForm";
-import { answerUnsupportedRpc } from "@kingscode/client/kingsCodeUnsupported";
+} from "./elicitationForm.ts";
+import { answerUnsupportedRpc } from "./kingsCodeUnsupported.ts";
 import {
   AUTOMATION_RPC_METHODS,
   invokeAutomationRpc,
   type AutomationDaemonClient,
-} from "@kingscode/client/kingsCodeAutomation";
+} from "./kingsCodeAutomation.ts";
 import {
   RollbackConfirmationRequiredError,
   consumeRollbackConfirmationOverride,
-} from "@kingscode/client/rollbackConfirmation";
-import { deltaCoalesceKey, mergeDeltaPair } from "@kingscode/client/deltaBatcher";
-import { truncateToolOutput } from "@kingscode/client/toolOutputTruncate";
+} from "./rollbackConfirmation.ts";
+import { deltaCoalesceKey, mergeDeltaPair } from "./deltaBatcher.ts";
+import { truncateToolOutput } from "./toolOutputTruncate.ts";
 
 const cachedKingsCodeEnvHealthByEnvironment = new Map<EnvironmentId, EnvHealth>();
 let latestKingsCodeEnvHealthEnvironmentId: EnvironmentId | null = null;

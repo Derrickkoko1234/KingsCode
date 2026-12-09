@@ -6,7 +6,7 @@ import {
   threadCanSteer,
   threadSupportsProviderHandoff,
 } from "@t3tools/client-runtime/state/thread-workflows";
-import { buildThreadProjection, KINGSCODE_SESSION_CAPABILITIES } from "./kingsCodeAdapter";
+import { buildThreadProjection, KINGSCODE_SESSION_CAPABILITIES } from "./kingsCodeAdapter.ts";
 
 const baseThread: Thread = {
   id: "thread-s",

@@ -5,7 +5,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { isTauriRuntime, listAvailableEditorsNative } from "../bridge/tauriNative";
 import { notifyBrowserSessionLost } from "../environments/primary/auth";
 import { randomUUID } from "../lib/utils";
-import { createKingsCodeRpcSessionLayer } from "./kingsCodeAdapter";
+import { createKingsCodeRpcSessionLayer } from "@kingscode/client/kingsCodeAdapter";
 import { createWebDaemonClient, getKingsCodeDaemonClient } from "./webDaemonClient";
 import { createWebPreviewRegistry } from "./webKingsCodePreview";
 

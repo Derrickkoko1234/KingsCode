@@ -6,6 +6,8 @@ import {
   type AgentSessionSource,
   ProjectId,
 } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
+import * as Option from "effect/Option";
 
 /** Daemon `agent_sessions.scan` candidate: a workspace where a CLI recorded sessions. */
 export interface DaemonAgentSessionCandidate {
@@ -38,13 +40,12 @@ function isAgentSessionSource(source: string): source is AgentSessionSource {
 
 function isoFromMs(ms: number | null): string | null {
   if (ms === null || !Number.isFinite(ms)) return null;
-  const date = new Date(ms);
-  return Number.isNaN(date.getTime()) ? null : date.toISOString();
+  return Option.getOrNull(Option.map(DateTime.make(ms), DateTime.formatIso));
 }
 
 export function mapAgentSessionScanResult(
   result: DaemonAgentSessionScanResult,
-  scannedAt: Date = new Date(),
+  scannedAt: Date = DateTime.toDateUtc(DateTime.nowUnsafe()),
 ): AgentSessionScanResult {
   return {
     candidates: result.candidates

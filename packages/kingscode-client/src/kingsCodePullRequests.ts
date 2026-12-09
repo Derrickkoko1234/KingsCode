@@ -111,6 +111,7 @@ import {
   type ThreadPullRequestSnapshot,
 } from "@t3tools/contracts";
 import { PullRequestDiffLoader } from "@t3tools/client-runtime/state/pull-requests";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -123,6 +124,7 @@ const GITHUB_KIND = SourceControlProviderKind.make("github");
 const GITHUB_TRACKER = IssueTrackerKind.make("github");
 const DEFAULT_LIST_LIMIT = 50;
 const PROJECT_CONCURRENCY = 4;
+const EPOCH_ISO = "1970-01-01T00:00:00.000Z";
 /** Linked open pull requests are re-read this often by `syncLinkedPullRequests`. */
 export const PULL_REQUEST_SYNC_INTERVAL_MS = 5 * 60 * 1000;
 const GH_MISSING_REQUIREMENT =
@@ -490,7 +492,7 @@ export function mapGhPullRequestListEntry(
   const headBranch = nonEmpty(record.headRefName);
   const baseBranch = nonEmpty(record.baseRefName);
   if (number === null || url === null || headBranch === null || baseBranch === null) return null;
-  const createdAt = nonEmpty(record.createdAt) ?? new Date(0).toISOString();
+  const createdAt = nonEmpty(record.createdAt) ?? EPOCH_ISO;
   const reviewDecision = mapGhReviewDecision(record.reviewDecision);
   const checksState = checksStateOf(mapGhChecks(record.statusCheckRollup));
   const requested = asArray(record.reviewRequests).some(
@@ -547,7 +549,7 @@ export function mapGhPullRequestSummary(
     closedAt: str(record.closedAt),
     mergedAt: str(record.mergedAt),
     updatedAt: entry.updatedAt,
-    observedAt: Date.now(),
+    observedAt: DateTime.nowUnsafe().epochMilliseconds,
     author: entry.author,
     additions: entry.additions,
     deletions: entry.deletions,
@@ -663,7 +665,7 @@ export function mapGhPullRequestDetail(
     baseBranch: summary.baseBranch,
     createdAt: nonEmpty(record.createdAt) ?? summary.updatedAt,
     updatedAt: summary.updatedAt,
-    observedAt: Date.now(),
+    observedAt: DateTime.nowUnsafe().epochMilliseconds,
     mergedAt: nonEmpty(record.mergedAt),
     ...(mergeCommitSha !== null ? { mergeCommitSha } : {}),
     ...(mergedBy !== null ? { mergedBy } : {}),
@@ -889,7 +891,7 @@ export function mapGhIssueListEntry(
   const number = numberOf(record);
   const url = nonEmpty(record.url);
   if (number === null || url === null) return null;
-  const createdAt = nonEmpty(record.createdAt) ?? new Date(0).toISOString();
+  const createdAt = nonEmpty(record.createdAt) ?? EPOCH_ISO;
   const comments = record.comments;
   return {
     tracker: GITHUB_TRACKER,
@@ -981,6 +983,15 @@ export function threadLinkShellFields(thread: Pick<DaemonThread, "links">): {
   };
 }
 
+function archivedAtOf(thread: Pick<DaemonThread, "archived" | "updatedAtMs">): string | null {
+  if (!thread.archived) return null;
+  const archivedAt = Option.getOrThrowWith(
+    DateTime.make(thread.updatedAtMs),
+    () => new RangeError("Invalid time value"),
+  );
+  return DateTime.formatIso(archivedAt);
+}
+
 function samePullRequest(
   link: Pick<ThreadPullRequestLink, "host" | "repository" | "number">,
   key: { readonly host?: string | undefined; readonly repository: string; readonly number: number },
@@ -1030,6 +1041,18 @@ export function snapshotOfSummary(
 
 type GhFailureKind = "missing" | "unauthenticated" | "not-found" | "failed";
 
+// Instance schemas preserve the constructor checks for errors forwarded by the adapter.
+const isPullRequestError = Schema.is(
+  Schema.Union([
+    Schema.instanceOf(PullRequestUnavailableError),
+    Schema.instanceOf(PullRequestOperationError),
+  ]),
+);
+const isIssueError = Schema.is(
+  Schema.Union([Schema.instanceOf(IssueUnavailableError), Schema.instanceOf(IssueOperationError)]),
+);
+const isEnvironmentInternalError = Schema.is(Schema.instanceOf(EnvironmentInternalError));
+
 /** Why a `gh` command failed, judged from its error text. */
 export function classifyGhFailure(stderr: string): GhFailureKind {
   if (
@@ -1048,19 +1071,17 @@ export function classifyGhFailure(stderr: string): GhFailureKind {
 }
 
 class GhCommandError extends Error {
-  constructor(
-    readonly kind: GhFailureKind,
-    message: string,
-  ) {
+  readonly kind: GhFailureKind;
+
+  constructor(kind: GhFailureKind, message: string) {
     super(message);
+    this.kind = kind;
     this.name = "GhCommandError";
   }
 }
 
 function pullRequestError(operation: string, error: unknown): Error {
-  if (error instanceof PullRequestUnavailableError || error instanceof PullRequestOperationError) {
-    return error;
-  }
+  if (isPullRequestError(error)) return error;
   if (error instanceof GhCommandError) {
     if (error.kind === "missing") {
       return new PullRequestUnavailableError({
@@ -1087,7 +1108,7 @@ function pullRequestError(operation: string, error: unknown): Error {
 }
 
 function issueError(operation: string, error: unknown): Error {
-  if (error instanceof IssueUnavailableError || error instanceof IssueOperationError) return error;
+  if (isIssueError(error)) return error;
   if (error instanceof GhCommandError) {
     if (error.kind === "missing") {
       return new IssueUnavailableError({ reason: "tool-missing", tracker: GITHUB_TRACKER });
@@ -1511,7 +1532,7 @@ export function createKingsCodePullRequests(deps: KingsCodePullRequestDeps) {
     host: string | undefined,
     threads?: ReadonlyArray<DaemonThread>,
   ): Promise<void> => {
-    const syncedAt = new Date().toISOString();
+    const syncedAt = DateTime.formatIso(DateTime.nowUnsafe());
     for (const thread of threads ?? (await listThreads())) {
       const linked = threadLinksOf(thread).pullRequests.find((link) =>
         samePullRequest(link, { host, repository: summary.repository, number: summary.number }),
@@ -1587,7 +1608,7 @@ export function createKingsCodePullRequests(deps: KingsCodePullRequestDeps) {
   const dispatchThreadCommand = async (cmd: ThreadLinkCommand): Promise<void> => {
     switch (cmd.type) {
       case "thread.pull-request.link": {
-        const now = new Date().toISOString();
+        const now = DateTime.formatIso(DateTime.nowUnsafe());
         const thread = await updateThreadLinks(cmd.threadId, (links) => {
           if (links.pullRequests.some((link) => samePullRequest(link, cmd))) {
             return {
@@ -1658,7 +1679,7 @@ export function createKingsCodePullRequests(deps: KingsCodePullRequestDeps) {
       case "thread.pull-request.sync":
         throw new Error("Pull request branch sync isn't available in KingsCode yet.");
       case "thread.issue.link": {
-        const now = new Date().toISOString();
+        const now = DateTime.formatIso(DateTime.nowUnsafe());
         await updateThreadLinks(cmd.threadId, (links) => {
           const key = threadIssueKeyOf(cmd);
           if (links.issues.some((link) => threadIssueKeyOf(link) === key)) return null;
@@ -1938,7 +1959,7 @@ export function createKingsCodePullRequests(deps: KingsCodePullRequestDeps) {
     const context = requireContext(ref.projectId, ref.repository, ref.host);
     const raw = asRecord(await viewPullRequest(context, ref.number, "state,statusCheckRollup"));
     return {
-      observedAt: Date.now(),
+      observedAt: DateTime.nowUnsafe().epochMilliseconds,
       state: mapGhPullRequestState(raw?.state),
       checks: mapGhChecks(raw?.statusCheckRollup),
     };
@@ -2363,7 +2384,7 @@ export function createKingsCodePullRequests(deps: KingsCodePullRequestDeps) {
           id: ThreadId.make(thread.id),
           projectId: ProjectId.make(thread.projectId),
           title: thread.title,
-          archivedAt: thread.archived ? new Date(thread.updatedAtMs).toISOString() : null,
+          archivedAt: archivedAtOf(thread),
           settled: thread.organization?.settledAtMs != null,
         })),
     };
@@ -2423,7 +2444,7 @@ export function createKingsCodePullRequests(deps: KingsCodePullRequestDeps) {
       isDraft: summary.isDraft === true,
       createdAt: summary.updatedAt,
       updatedAt: summary.updatedAt,
-      observedAt: Date.now(),
+      observedAt: DateTime.nowUnsafe().epochMilliseconds,
     };
   };
 
@@ -2739,7 +2760,7 @@ export function createKingsCodePullRequests(deps: KingsCodePullRequestDeps) {
           id: ThreadId.make(thread.id),
           projectId: ProjectId.make(thread.projectId),
           title: thread.title,
-          archivedAt: thread.archived ? new Date(thread.updatedAtMs).toISOString() : null,
+          archivedAt: archivedAtOf(thread),
           settled: thread.organization?.settledAtMs != null,
         })),
     };
@@ -2924,11 +2945,11 @@ export async function loadKingsCodePullRequestDiff(
 export const layerKingsCodePullRequestDiffLoader = Layer.succeed(
   PullRequestDiffLoader.PullRequestDiffLoader,
   PullRequestDiffLoader.PullRequestDiffLoader.of({
-    load: (prepared, input) =>
+    load: Effect.fn("PullRequestDiffLoader.PullRequestDiffLoader.load")((prepared, input) =>
       Effect.tryPromise({
         try: () => loadKingsCodePullRequestDiff(input, prepared.environmentId),
         catch: (error) =>
-          error instanceof EnvironmentInternalError
+          isEnvironmentInternalError(error)
             ? error
             : new EnvironmentInternalError({
                 code: "internal_error",
@@ -2937,5 +2958,6 @@ export const layerKingsCodePullRequestDiffLoader = Layer.succeed(
                 traceId: "kingscode",
               }),
       }),
+    ),
   }),
 );

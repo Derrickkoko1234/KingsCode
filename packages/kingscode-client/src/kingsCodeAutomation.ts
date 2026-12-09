@@ -10,6 +10,7 @@ import type { ScheduledTaskListResult, ScheduledTask } from "@t3tools/contracts"
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Queue from "effect/Queue";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
 /** The daemon client surface this module needs, so it stays testable without a socket. */
@@ -334,6 +335,11 @@ function toError(cause: unknown): Error {
   return cause instanceof Error ? cause : new Error(String(cause));
 }
 
+class AutomationRequestError extends Schema.TaggedError<
+  AutomationRequestError,
+  { readonly brand: unique symbol }
+>()("AutomationRequestError", { cause: Schema.Unknown }) {}
+
 /**
  * Answers one of {@link AUTOMATION_RPC_METHODS}: a stream for the subscription methods, an
  * Effect for the rest, with payloads and results mapped between the UI's contracts and the
@@ -365,8 +371,10 @@ export function invokeAutomationRpc(
       : payload;
   return Effect.tryPromise({
     try: () => client.request<unknown>(method, params),
-    catch: toError,
+    catch: (cause) => new AutomationRequestError({ cause }),
   }).pipe(
+    // Preserve the original daemon error at the adapter boundary.
+    Effect.mapError((error) => toError(error.cause)),
     Effect.map((result) =>
       TASK_RESULT_METHODS.has(method)
         ? { task: mapDaemonScheduledTask((result as { readonly task: DaemonScheduledTask }).task) }

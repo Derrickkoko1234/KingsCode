@@ -11,6 +11,7 @@
 import { SecretRequestError } from "@t3tools/contracts";
 import type { OrchestrationV2TurnItem, SecretRequestAnswerInput } from "@t3tools/contracts";
 import { resolveT3McpToolId } from "@t3tools/shared/t3McpToolPresentation";
+import * as Schema from "effect/Schema";
 
 import { DaemonRpcError } from "./daemonClient.ts";
 
@@ -18,6 +19,7 @@ import { DaemonRpcError } from "./daemonClient.ts";
 export const SECRET_SCHEMA_MARKER = "x-kingscode-secret";
 
 const SECRET_ITEM_PREFIX = "item-secret-";
+const isSecretRequestError = Schema.is(Schema.instanceOf(SecretRequestError));
 
 type SecretRequestItem = Extract<OrchestrationV2TurnItem, { readonly type: "secret_request" }>;
 type CommandExecutionItem = Extract<
@@ -174,7 +176,7 @@ export function secretAnswerToDaemonParams(input: SecretRequestAnswerInput): Sec
 
 /** The card's failure reason for a daemon error; the message never includes the value. */
 export function secretRequestErrorFrom(error: unknown): SecretRequestError {
-  if (error instanceof SecretRequestError) return error;
+  if (isSecretRequestError(error)) return error;
   if (error instanceof DaemonRpcError) {
     switch (error.code) {
       case "not_found":

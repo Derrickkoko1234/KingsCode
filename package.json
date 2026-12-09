@@ -19,6 +19,7 @@
     "check": "pnpm protocol:check && pnpm build:web && pnpm check:rust && pnpm test:rust"
   },
   "devDependencies": {
+    "@effect/tsgo": "catalog:",
     "@tauri-apps/cli": "^2.12.6",
     "@types/node": "catalog:",
     "vite-plus": "catalog:"

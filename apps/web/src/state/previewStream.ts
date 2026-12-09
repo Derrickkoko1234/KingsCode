@@ -14,7 +14,7 @@ import {
   getKingsCodeDaemonBootstrap,
   getKingsCodeLocalEnvironmentId,
   isKingsCodeDaemonActive,
-} from "../client/daemonBootstrap";
+} from "@kingscode/client/daemonBootstrap";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { environmentSession } from "./session";
 

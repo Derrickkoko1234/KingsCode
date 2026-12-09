@@ -13,8 +13,8 @@ import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { ThreadId } from "@t3tools/contracts";
 import { useCallback, useEffect, useState } from "react";
 
-import { isKingsCodeDaemonActive } from "../../client/daemonBootstrap";
-import { getKingsCodeDaemonClient } from "../../client/daemonClient";
+import { isKingsCodeDaemonActive } from "@kingscode/client/daemonBootstrap";
+import { getKingsCodeDaemonClient } from "../../client/webDaemonClient";
 import { KINGSCODE_SUPPORTS } from "../../kingsCodeFeatures";
 import { usePrimaryEnvironmentId } from "../../state/environments";
 import { buildThreadRouteParams } from "../../threadRoutes";

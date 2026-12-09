@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import type { DaemonBootstrap, DurableEvent, ThreadSubscribeResult } from "@kingscode/protocol";
 
-import { KingsCodeDaemonClient } from "./daemonClient";
+import { KingsCodeDaemonClient } from "./daemonClient.ts";
 
 type EventListener = (event: unknown) => void;
 
@@ -76,12 +76,11 @@ const SAMPLE_BOOTSTRAP: DaemonBootstrap = {
   httpUrl: "http://127.0.0.1:43123",
   wsUrl: "ws://127.0.0.1:43123/ws",
   token: "test-token",
-  protocolVersion: 1,
 };
 
 function authenticateSocket(ws: FakeWebSocket): void {
   ws.emitOpen();
-  ws.emitMessage(JSON.stringify({ type: "auth_ok", protocolVersion: 1 }));
+  ws.emitMessage(JSON.stringify({ type: "auth_ok", protocol_version: 1 }));
 }
 
 describe("KingsCodeDaemonClient", () => {
@@ -93,6 +92,36 @@ describe("KingsCodeDaemonClient", () => {
   afterEach(() => {
     vi.useRealTimers();
     vi.unstubAllGlobals();
+  });
+
+  it("uses the supplied auth token and reports the request lifecycle", async () => {
+    const latencyReporter = { trackRpcRequestSent: vi.fn(), acknowledgeRpcRequest: vi.fn() };
+    const client = new KingsCodeDaemonClient(() => SAMPLE_BOOTSTRAP, { latencyReporter });
+    try {
+      const connecting = client.ensureConnected();
+      const ws = FakeWebSocket.instances[0]!;
+      authenticateSocket(ws);
+      await connecting;
+      expect(JSON.parse(String(ws.sent[0]))).toEqual({
+        type: "auth",
+        token: SAMPLE_BOOTSTRAP.token,
+      });
+
+      const request = client.request("system.info", {});
+      await Promise.resolve();
+      const { id } = JSON.parse(String(ws.sent[1])) as { id: string };
+      expect(latencyReporter.trackRpcRequestSent).toHaveBeenCalledExactlyOnceWith(
+        id,
+        "system.info",
+      );
+      expect(latencyReporter.acknowledgeRpcRequest).not.toHaveBeenCalled();
+
+      ws.emitMessage(JSON.stringify({ type: "res", id, ok: true, result: null }));
+      await expect(request).resolves.toBeNull();
+      expect(latencyReporter.acknowledgeRpcRequest).toHaveBeenCalledExactlyOnceWith(id);
+    } finally {
+      client.dispose();
+    }
   });
 
   it("counts inbound text and binary frames", async () => {

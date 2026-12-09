@@ -73,7 +73,7 @@ import { primaryServerKeybindingsAtom } from "~/state/server";
 import { PreviewAnnotationSpeech } from "./PreviewAnnotationSpeech";
 import { KINGSCODE_SUPPORTS } from "~/kingsCodeFeatures";
 import { isTauriRuntime } from "~/bridge/tauriNative";
-import { isKingsCodeBrowserMode, isKingsCodeDaemonActive } from "~/client/daemonBootstrap";
+import { isKingsCodeBrowserMode, isKingsCodeDaemonActive } from "@kingscode/client/daemonBootstrap";
 import {
   existingForwardedPreviewUrl,
   originalPreviewUrl,

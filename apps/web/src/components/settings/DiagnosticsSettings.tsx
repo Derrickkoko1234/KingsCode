@@ -56,7 +56,7 @@ import { useAtomCommand } from "../../state/use-atom-command";
 import { useSettingsScope } from "./SettingsScopeContext";
 import { TelemetryExportSettings } from "./TelemetryExportSettings";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
-import { isKingsCodeDaemonActive } from "../../client/daemonBootstrap";
+import { isKingsCodeDaemonActive } from "@kingscode/client/daemonBootstrap";
 import { KINGSCODE_SUPPORTS } from "../../kingsCodeFeatures";
 
 const NUMBER_FORMAT = new Intl.NumberFormat();

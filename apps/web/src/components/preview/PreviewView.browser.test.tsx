@@ -193,7 +193,10 @@ vi.mock(import("~/browser/ServerBrowserSurface"), async (original) => ({
 }));
 
 import { useComposerDraftStore } from "~/composerDraftStore";
-import { getKingsCodeDaemonBootstrap, setKingsCodeDaemonBootstrap } from "~/client/daemonBootstrap";
+import {
+  getKingsCodeDaemonBootstrap,
+  setKingsCodeDaemonBootstrap,
+} from "@kingscode/client/daemonBootstrap";
 import { commitBrowserViewportChange } from "~/browser/browserViewportActions";
 import { resolveResponsiveBrowserViewportSize } from "~/browser/browserViewportLayout";
 import { useBrowserPointerStore } from "~/browser/browserPointerStore";

@@ -3,7 +3,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { FetchHttpClient, HttpClient, HttpClientError, HttpClientRequest } from "effect/http";
 
-import { getKingsCodeDaemonBootstrap } from "../../client/daemonBootstrap";
+import { getKingsCodeDaemonBootstrap } from "@kingscode/client/daemonBootstrap";
 import { readDesktopPrimaryBearerToken } from "./desktopAuth";
 import { resolvePrimaryEnvironmentHttpUrl } from "./target";
 

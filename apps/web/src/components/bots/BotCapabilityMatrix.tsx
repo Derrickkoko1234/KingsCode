@@ -3,7 +3,7 @@ import { msg, useGT, useMessages } from "gt-react";
 import { CheckIcon, ChevronDownIcon, PlusIcon, XIcon } from "lucide-react";
 import { useEffect, useState } from "react";
 
-import { getKingsCodeDaemonClient } from "../../client/daemonClient";
+import { getKingsCodeDaemonClient } from "../../client/webDaemonClient";
 import { cn } from "../../lib/utils";
 import { runtimeModeConfig, runtimeModeOptions } from "../chat/runtimeModeConfig";
 import { SettingsSection } from "../settings/settingsLayout";

@@ -1,4 +1,4 @@
-import { getKingsCodeDaemonBootstrap } from "../../client/daemonBootstrap";
+import { getKingsCodeDaemonBootstrap } from "@kingscode/client/daemonBootstrap";
 
 let desktopBearerTokenPromise: Promise<string> | null = null;
 

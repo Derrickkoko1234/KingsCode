@@ -4,7 +4,7 @@ import { resolveT3McpToolPresentation } from "@t3tools/shared/t3McpToolPresentat
 import { htmlRenderFromToolItem, sentMessageFromToolItem } from "@t3tools/shared/toolOutput";
 import { describe, expect, it } from "vite-plus/test";
 
-import { DaemonRpcError } from "./daemonClient";
+import { DaemonRpcError } from "./daemonClient.ts";
 import {
   SECRET_SCHEMA_MARKER,
   buildSecretRequestItem,
@@ -16,7 +16,7 @@ import {
   secretAnswerToDaemonParams,
   secretRequestErrorFrom,
   secretRequestItemId,
-} from "./kingsCodeAgentTools";
+} from "./kingsCodeAgentTools.ts";
 
 const at = "2026-01-01T00:00:00.000Z";
 

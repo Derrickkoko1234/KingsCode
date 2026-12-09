@@ -16,7 +16,7 @@ import {
 } from "lucide-react";
 import { type FormEvent, useState } from "react";
 
-import { isKingsCodeDaemonActive } from "../../client/daemonBootstrap";
+import { isKingsCodeDaemonActive } from "@kingscode/client/daemonBootstrap";
 import { isElectron } from "~/env";
 import { useNowMinute } from "../../hooks/useNowMinute";
 import { cn } from "../../lib/utils";

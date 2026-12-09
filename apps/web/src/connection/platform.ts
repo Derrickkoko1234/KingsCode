@@ -28,7 +28,7 @@ import {
   getKingsCodeBrowserDaemonMode,
   getKingsCodeDaemonBootstrap,
   isKingsCodeDaemonActive,
-} from "../client/daemonBootstrap";
+} from "@kingscode/client/daemonBootstrap";
 import { resolveKingsCodeLocalEnvironment } from "../client/localEnvironmentIdentity";
 import {
   AuthStandardClientScopes,

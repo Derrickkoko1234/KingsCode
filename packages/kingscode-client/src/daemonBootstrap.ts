@@ -1,6 +1,6 @@
 /**
  * In-memory bootstrap holder for the KingsCode embedded daemon.
- * Never persists the per-launch token to `localStorage` or URL query parameters.
+ * Keeps the per-launch token in memory.
  */
 import type { DaemonBootstrap } from "@kingscode/protocol";
 import type { EnvironmentId } from "@t3tools/contracts";
@@ -11,9 +11,7 @@ export interface KingsCodeLocalEnvironmentIdentity {
 }
 
 /**
- * Primary daemon target when `apps/web` is served directly by a KingsCode daemon in a regular
- * browser (no Tauri runtime, no test bootstrap). Authenticates via same-origin session cookie
- * and single-use WebSocket tickets instead of an in-memory launch token.
+ * Daemon-served browser target supplied by the host app for session cookie and ticket auth.
  */
 export interface KingsCodeBrowserDaemonMode {
   readonly httpUrl: string;
@@ -26,7 +24,7 @@ let activeBootstrap: DaemonBootstrap | null = null;
 let localEnvironmentIdentity: KingsCodeLocalEnvironmentIdentity | null = null;
 let browserDaemonMode: KingsCodeBrowserDaemonMode | null = null;
 
-/** Stores the in-memory `DaemonBootstrap` resolved from Tauri IPC or test harness. */
+/** Stores the caller's in-memory `DaemonBootstrap`. */
 export function setKingsCodeDaemonBootstrap(bootstrap: DaemonBootstrap | null): void {
   if (bootstrap === null || bootstrap.httpUrl !== activeBootstrap?.httpUrl) {
     localEnvironmentIdentity = null;
@@ -42,7 +40,7 @@ export function getKingsCodeDaemonBootstrap(): DaemonBootstrap | null {
   return activeBootstrap;
 }
 
-/** Records or clears daemon-served browser mode discovered from `window.location.origin`. */
+/** Records or clears the daemon-served browser target supplied by the host app. */
 export function setKingsCodeBrowserDaemonMode(mode: KingsCodeBrowserDaemonMode | null): void {
   browserDaemonMode = mode;
 }
@@ -52,7 +50,7 @@ export function getKingsCodeBrowserDaemonMode(): KingsCodeBrowserDaemonMode | nu
   return activeBootstrap === null ? browserDaemonMode : null;
 }
 
-/** True when `apps/web` is running in a normal browser served directly by a KingsCode daemon. */
+/** True when a daemon-served browser target is active. */
 export function isKingsCodeBrowserMode(): boolean {
   return activeBootstrap === null && browserDaemonMode !== null;
 }
@@ -80,23 +78,12 @@ export function isKingsCodeDaemonActive(): boolean {
 }
 
 /**
- * Loads daemon bootstrap from `VITE_KINGSCODE_TEST_BOOTSTRAP_URL` or a loopback-only
- * `window.__KINGSCODE_TEST_BOOTSTRAP_URL__` override configured for Playwright E2E tests
- * against a daemon compiled with `test-bootstrap`.
+ * Fetches and stores the test daemon bootstrap when the caller supplies a URL.
+ * Returns `null` when no URL is configured and throws if the fetch fails.
  */
-export async function loadTestBootstrapIfConfigured(): Promise<DaemonBootstrap | null> {
-  let testBootstrapUrl = import.meta.env.VITE_KINGSCODE_TEST_BOOTSTRAP_URL?.trim();
-  if (
-    !testBootstrapUrl &&
-    typeof window !== "undefined" &&
-    (window.location.hostname === "127.0.0.1" || window.location.hostname === "localhost")
-  ) {
-    const winOverride = (window as { readonly __KINGSCODE_TEST_BOOTSTRAP_URL__?: unknown })
-      .__KINGSCODE_TEST_BOOTSTRAP_URL__;
-    if (typeof winOverride === "string" && winOverride.trim().length > 0) {
-      testBootstrapUrl = winOverride.trim();
-    }
-  }
+export async function loadTestBootstrapIfConfigured(
+  testBootstrapUrl: string | undefined,
+): Promise<DaemonBootstrap | null> {
   if (!testBootstrapUrl) {
     return null;
   }

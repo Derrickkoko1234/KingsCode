@@ -83,14 +83,14 @@ import { environmentCatalog } from "../connection/catalog";
 import { parsePrimaryBearerTokenOption } from "../connection/platform";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { providerErrorPresentation } from "../session-logic";
-import { setKingsCodeBrowserDaemonMode } from "./daemonBootstrap";
-import { DaemonRpcError } from "./daemonClient";
+import { setKingsCodeBrowserDaemonMode } from "@kingscode/client/daemonBootstrap";
+import { DaemonRpcError } from "@kingscode/client/daemonClient";
 import type {
   DaemonConnectionState,
   GlobalThreadsCallbacks,
   KingsCodeDaemonClient,
   ThreadSubscriptionCallbacks,
-} from "./daemonClient";
+} from "@kingscode/client/daemonClient";
 import {
   agentIdForInstanceId,
   applyProviderInstanceMutationToAgents,

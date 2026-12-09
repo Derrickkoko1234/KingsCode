@@ -12,7 +12,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import { Atom } from "effect/reactivity";
 
-import { isKingsCodeDaemonActive } from "../client/daemonBootstrap";
+import { isKingsCodeDaemonActive } from "@kingscode/client/daemonBootstrap";
 import { createKingsCodeRpcSessionLayer } from "../client/kingsCodeAdapter";
 import { layerKingsCodeHistoryHttpClient } from "../client/kingsCodeHistoryHttp";
 import { layerKingsCodePullRequestDiffLoader } from "@kingscode/client/kingsCodePullRequests";

@@ -16,8 +16,8 @@ import type {
 } from "@kingscode/protocol";
 import { useCallback, useEffect, useSyncExternalStore } from "react";
 
-import { isKingsCodeDaemonActive } from "./daemonBootstrap";
-import { getKingsCodeDaemonClient } from "./daemonClient";
+import { isKingsCodeDaemonActive } from "@kingscode/client/daemonBootstrap";
+import { getKingsCodeDaemonClient } from "./webDaemonClient";
 
 export interface TelemetryClientState {
   readonly status: TelemetryStatusResult | null;

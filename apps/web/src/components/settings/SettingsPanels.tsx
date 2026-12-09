@@ -134,7 +134,7 @@ import { downloadLocalUpdate } from "../sidebar/SidebarUpdatePill";
 import { useUpdateEverythingRun } from "../sidebar/updateEverythingRun";
 import { awaitsTrackSwitch, channelSwitchLabel } from "../sidebar/updateEverything.logic";
 import { isHostedByThisApp } from "../sidebar/useUpdateEverything";
-import { isKingsCodeDaemonActive } from "../../client/daemonBootstrap";
+import { isKingsCodeDaemonActive } from "@kingscode/client/daemonBootstrap";
 import { useTelemetryStatus } from "../../client/telemetryClient";
 import { KINGSCODE_SUPPORTS } from "../../kingsCodeFeatures";
 import { openOnboardingModal } from "../../onboarding/onboardingModalStore";

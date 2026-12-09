@@ -33,7 +33,7 @@ import {
   parseNativeSubagentThreadId,
   readNativeSubagentCall,
 } from "@kingscode/client/kingsCodeSubagents";
-import type { KingsCodeDaemonClient } from "./daemonClient";
+import type { KingsCodeDaemonClient } from "@kingscode/client/daemonClient";
 
 const TEST_ENVIRONMENT_ID = EnvironmentId.make("11111111-1111-4111-8111-111111111111");
 

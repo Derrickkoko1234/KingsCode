@@ -22,17 +22,16 @@ import type {
 
 import type { EnvironmentId } from "@t3tools/contracts";
 
-import { acknowledgeRpcRequest, trackRpcRequestSent } from "../rpc/requestLatencyState";
-import { getKingsCodeBrowserDaemonMode, getKingsCodeDaemonBootstrap } from "./daemonBootstrap";
-import { DeltaBatcher } from "@kingscode/client/deltaBatcher";
+import { getKingsCodeBrowserDaemonMode, getKingsCodeDaemonBootstrap } from "./daemonBootstrap.ts";
+import { DeltaBatcher } from "./deltaBatcher.ts";
 
 const INITIAL_RECONNECT_MS = 250;
 const MAX_RECONNECT_MS = 5_000;
 const AUTH_TIMEOUT_MS = 5_000;
 /**
  * Requests never time out on their own: a daemon busy enough to make one slow is usually still
- * working on it, and failing it only loses the work. Slow requests surface through the shared
- * "taking longer than usual" notice instead (see `requestLatencyState`).
+ * working on it, and failing it only loses the work. The latency reporter lets callers surface
+ * slow requests while they are still pending.
  *
  * A request fails only when the connection is gone. Browsers cannot send WebSocket ping frames,
  * so the client sends a cheap `system.ping` RPC and treats 15s without any inbound frame as a
@@ -117,32 +116,27 @@ interface GlobalSubscriptionEntry {
   readonly callbacks: GlobalThreadsCallbacks;
 }
 
+/** Supplies the daemon URLs and the token sent in the first `auth` frame on each connection. */
 export type DaemonBootstrapProvider = () =>
   | DaemonBootstrap
   | null
   | Promise<DaemonBootstrap | null>;
 
-/**
- * Mints a fresh single-use 30s WebSocket ticket for the RPC audience using the same-origin
- * HttpOnly browser session cookie (never cached or reused across connects/reconnects).
- */
-export async function fetchBrowserWebSocketTicket(httpBaseUrl: string): Promise<string> {
-  const url = `${httpBaseUrl.replace(/\/+$/, "")}/api/auth/websocket-ticket/rpc`;
-  const response = await fetch(url, {
-    method: "POST",
-    credentials: "include",
-  });
-  if (response.status === 401) {
-    throw new DaemonAuthError("WebSocket ticket request was rejected (HTTP 401)");
-  }
-  if (!response.ok) {
-    throw new Error(`Failed to mint WebSocket ticket (HTTP ${response.status})`);
-  }
-  const raw = (await response.json()) as { readonly ticket?: unknown };
-  if (typeof raw.ticket !== "string" || raw.ticket.trim().length === 0) {
-    throw new Error("WebSocket ticket response was missing a ticket");
-  }
-  return raw.ticket;
+/** Observes when RPCs enter and leave the pending queue. Callbacks must not throw. */
+export interface DaemonRequestLatencyReporter {
+  readonly trackRpcRequestSent: (requestId: string, method: string) => void;
+  readonly acknowledgeRpcRequest: (requestId: string) => void;
+}
+
+/** Optional host integrations for the daemon connection. */
+export interface DaemonClientOptions {
+  /** Receives the existing request lifecycle notifications when supplied. */
+  readonly latencyReporter?: DaemonRequestLatencyReporter;
+  /**
+   * Mints a fresh RPC ticket per connection for the default daemon-served browser target.
+   * Reject with `DaemonAuthError` when the session is unauthorized to stop reconnecting.
+   */
+  readonly getWebSocketTicket?: (httpBaseUrl: string) => Promise<string>;
 }
 
 /**
@@ -150,19 +144,18 @@ export async function fetchBrowserWebSocketTicket(httpBaseUrl: string): Promise<
  * for desktop/test-bootstrap sessions, or mints a fresh single-use WebSocket ticket per connect
  * in daemon-served browser mode.
  */
-export function resolveDefaultDaemonBootstrap():
-  | DaemonBootstrap
-  | null
-  | Promise<DaemonBootstrap | null> {
+function resolveDefaultDaemonBootstrap(
+  getWebSocketTicket: DaemonClientOptions["getWebSocketTicket"],
+): DaemonBootstrap | null | Promise<DaemonBootstrap> {
   const localBootstrap = getKingsCodeDaemonBootstrap();
   if (localBootstrap !== null) {
     return localBootstrap;
   }
   const browserMode = getKingsCodeBrowserDaemonMode();
-  if (browserMode === null) {
+  if (browserMode === null || getWebSocketTicket === undefined) {
     return null;
   }
-  return fetchBrowserWebSocketTicket(browserMode.httpUrl).then((ticket) => ({
+  return getWebSocketTicket(browserMode.httpUrl).then((ticket) => ({
     httpUrl: browserMode.httpUrl,
     wsUrl: browserMode.wsUrl,
     token: ticket,
@@ -180,6 +173,7 @@ function isPromiseLike<T>(value: T | Promise<T>): value is Promise<T> {
 
 export class KingsCodeDaemonClient {
   private readonly getBootstrap: DaemonBootstrapProvider;
+  private readonly latencyReporter: DaemonRequestLatencyReporter | undefined;
   private socket: WebSocket | null = null;
   private connectingSocket: WebSocket | null = null;
   private connectPromise: Promise<void> | null = null;
@@ -202,8 +196,10 @@ export class KingsCodeDaemonClient {
   private pingCounter = 0;
   private disposed = false;
 
-  constructor(getBootstrap: DaemonBootstrapProvider = resolveDefaultDaemonBootstrap) {
-    this.getBootstrap = getBootstrap;
+  constructor(getBootstrap?: DaemonBootstrapProvider, options: DaemonClientOptions = {}) {
+    const { getWebSocketTicket, latencyReporter } = options;
+    this.getBootstrap = getBootstrap ?? (() => resolveDefaultDaemonBootstrap(getWebSocketTicket));
+    this.latencyReporter = latencyReporter;
   }
 
   getState(): DaemonConnectionState {
@@ -732,7 +728,7 @@ export class KingsCodeDaemonClient {
         ? globalThis.crypto.randomUUID()
         : `req-${Date.now()}-${Math.random().toString(16).slice(2)}`;
 
-    trackRpcRequestSent(id, method);
+    this.latencyReporter?.trackRpcRequestSent(id, method);
 
     return new Promise<TResult>((resolve, reject) => {
       this.pendingRpcs.set(id, {
@@ -750,7 +746,7 @@ export class KingsCodeDaemonClient {
         ws.send(JSON.stringify(frame));
       } catch (error) {
         this.pendingRpcs.delete(id);
-        acknowledgeRpcRequest(id);
+        this.latencyReporter?.acknowledgeRpcRequest(id);
         reject(error instanceof Error ? error : new Error(String(error)));
       }
     });
@@ -764,7 +760,7 @@ export class KingsCodeDaemonClient {
           return;
         }
         this.pendingRpcs.delete(frame.id);
-        acknowledgeRpcRequest(frame.id);
+        this.latencyReporter?.acknowledgeRpcRequest(frame.id);
         if (frame.ok) {
           pending.resolve(frame.result ?? null);
         } else {
@@ -1027,7 +1023,7 @@ export class KingsCodeDaemonClient {
 
   private rejectAllPending(error: Error): void {
     for (const [id, pending] of this.pendingRpcs) {
-      acknowledgeRpcRequest(id);
+      this.latencyReporter?.acknowledgeRpcRequest(id);
       pending.reject(error);
     }
     this.pendingRpcs.clear();
@@ -1142,16 +1138,6 @@ export async function requestKingsCodeEnvironment<TResult>(
   const client = environmentClients.get(environmentId);
   if (!client) throw new Error("The selected KingsCode environment is disconnected.");
   return client.request<TResult>(method, params);
-}
-
-let singletonClient: KingsCodeDaemonClient | null = null;
-
-/** Returns the process-wide `KingsCodeDaemonClient` singleton. */
-export function getKingsCodeDaemonClient(): KingsCodeDaemonClient {
-  if (!singletonClient) {
-    singletonClient = new KingsCodeDaemonClient();
-  }
-  return singletonClient;
 }
 
 export type DaemonTypesCheck = {

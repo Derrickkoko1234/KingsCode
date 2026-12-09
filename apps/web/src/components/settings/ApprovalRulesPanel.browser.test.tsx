@@ -8,11 +8,11 @@ const mockState = vi.hoisted(() => ({
   request: vi.fn(),
 }));
 
-vi.mock("../../client/daemonBootstrap", () => ({
+vi.mock("@kingscode/client/daemonBootstrap", () => ({
   isKingsCodeDaemonActive: () => mockState.daemonActive,
 }));
 
-vi.mock("../../client/daemonClient", () => ({
+vi.mock("../../client/webDaemonClient", () => ({
   getKingsCodeDaemonClient: () => ({
     request: mockState.request,
   }),

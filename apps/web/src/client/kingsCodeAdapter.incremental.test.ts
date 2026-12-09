@@ -21,7 +21,10 @@ import * as Fiber from "effect/Fiber";
 import * as Stream from "effect/Stream";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
-import type { KingsCodeDaemonClient, ThreadSubscriptionCallbacks } from "./daemonClient";
+import type {
+  KingsCodeDaemonClient,
+  ThreadSubscriptionCallbacks,
+} from "@kingscode/client/daemonClient";
 import {
   buildThreadProjection,
   createIncrementalThreadProjection,
@@ -248,7 +251,7 @@ function makeRichEventTimeline(): ThreadEventRecord[] {
         parent_call_id: "call-sub-1",
         title: "Read daemonClient.ts",
         tool_kind: "read",
-        raw_input: { path: "apps/web/src/client/daemonClient.ts" },
+        raw_input: { path: "packages/kingscode-client/src/daemonClient.ts" },
       },
     },
     {

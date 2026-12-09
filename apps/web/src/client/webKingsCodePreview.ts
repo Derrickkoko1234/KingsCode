@@ -1,10 +1,13 @@
 import type {
+  KingsCodeLocalPreviewInput,
+  KingsCodePreviewRegistry,
+} from "@kingscode/client/kingsCodePlatformHooks";
+import type {
   PreviewCloseTunnelParams,
   PreviewCloseTunnelResult,
   PreviewOpenTunnelParams,
   PreviewOpenTunnelResult,
 } from "@kingscode/protocol";
-import type { PreparedConnection } from "@t3tools/client-runtime/connection";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 
@@ -12,19 +15,13 @@ import { isTauriRuntime } from "../bridge/tauriNative";
 import { isDesktopLocalConnectionTarget } from "../connection/desktopLocal";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { createKingsCodePreviewRegistry, type PreviewLoopbackTarget } from "./kingsCodePreview";
-import type { KingsCodePreviewRegistry } from "./kingsCodePreviewRegistry";
 
 export function createWebPreviewRegistry({
   connection,
   isLocalConnection,
   isBrowserDaemonActive,
   runDaemonRpc,
-}: {
-  readonly connection: PreparedConnection;
-  readonly isLocalConnection: boolean;
-  readonly isBrowserDaemonActive: boolean;
-  readonly runDaemonRpc: <T>(method: string, params: unknown) => Effect.Effect<T, Error>;
-}): KingsCodePreviewRegistry {
+}: KingsCodeLocalPreviewInput): KingsCodePreviewRegistry {
   const openPreviewForward = Effect.fn("kingsCodeAdapter.openPreviewForward")(function* ({
     port,
     host,

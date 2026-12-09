@@ -22,10 +22,10 @@ import * as Effect from "effect/Effect";
 import {
   buildNativeSubagentChildProjection,
   buildThreadProjection,
-  createKingsCodeRpcSessionLayer,
   KINGSCODE_SESSION_CAPABILITIES,
   mapThreadToShell,
 } from "./kingsCodeAdapter";
+import { createWebKingsCodeRpcSessionLayer } from "./webKingsCodeAdapter";
 import {
   cleanNativeSubagentResult,
   extractNativeConversationId,
@@ -707,7 +707,7 @@ The subagent will send you a message when it has completed its task.`;
             threadId: ThreadId.make("thread-parent"),
           });
         }),
-      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+      ).pipe(Effect.provide(createWebKingsCodeRpcSessionLayer(mockClient))),
     );
 
     expect(result.children).toHaveLength(1);

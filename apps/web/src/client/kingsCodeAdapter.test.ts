@@ -16,6 +16,7 @@ import {
   ProviderDriverKind,
   ProviderInstallState,
   PreviewInvalidUrlError,
+  PreviewTabId,
   ProviderInstanceId,
   ProjectId,
   ServerProvider,
@@ -26,6 +27,7 @@ import {
   type OrchestrationMessageContext,
   type OrchestrationV2Command,
   type OrchestrationV2ThreadStreamItem,
+  type PreviewSessionSnapshot,
   type ProviderInstanceConfig,
   type ProviderInstanceEnvironmentVariable,
   type ServerSettings,
@@ -121,6 +123,7 @@ import {
   usageLimitsFromProbe,
   idleCompactionFieldOf,
 } from "./kingsCodeAdapter";
+import { createWebKingsCodeRpcSessionLayer } from "./webKingsCodeAdapter";
 import {
   registerRollbackConfirmationOverride,
   RollbackConfirmationRequiredError,
@@ -598,7 +601,7 @@ describe("KingsCode peer link RPCs", () => {
           });
           expect(yield* client[WS_METHODS.peerLinksAnswerRequest](answer)).toBeUndefined();
         }),
-      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(peer.client))),
+      ).pipe(Effect.provide(createWebKingsCodeRpcSessionLayer(peer.client))),
     );
 
     expect(peer.call.mock.calls).toEqual([
@@ -698,7 +701,7 @@ describe("KingsCode peer link RPCs", () => {
           });
         }),
       ).pipe(
-        Effect.provide(createKingsCodeRpcSessionLayer(peer.client)),
+        Effect.provide(createWebKingsCodeRpcSessionLayer(peer.client)),
         Effect.timeout("2 seconds"),
       ),
     );
@@ -739,7 +742,7 @@ describe("KingsCode peer link RPCs", () => {
           opening.resolve({ snapshot });
         }),
       ).pipe(
-        Effect.provide(createKingsCodeRpcSessionLayer(peer.client)),
+        Effect.provide(createWebKingsCodeRpcSessionLayer(peer.client)),
         Effect.timeout("2 seconds"),
       ),
     );
@@ -814,7 +817,7 @@ describe("KingsCode peer link RPCs", () => {
             requiredScope: "access:read",
           });
         }),
-      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(peer.client))),
+      ).pipe(Effect.provide(createWebKingsCodeRpcSessionLayer(peer.client))),
     );
   });
 
@@ -834,7 +837,7 @@ describe("KingsCode peer link RPCs", () => {
           expect(yield* session.client[WS_METHODS.peerLinksNames]({})).toEqual({ links: [] });
           yield* Effect.flip(session.client[WS_METHODS.peerLinksUnlink]({ environmentId }));
         }),
-      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(peer.client))),
+      ).pipe(Effect.provide(createWebKingsCodeRpcSessionLayer(peer.client))),
     );
     expect(peer.call).not.toHaveBeenCalled();
   });
@@ -873,6 +876,9 @@ describe("KingsCode adapter preview forwarding", () => {
     connection: PreparedConnection,
     useClient: (client: WsRpcProtocolClient) => Effect.Effect<A, E>,
     onPreviewRpc: (method: string, params: unknown) => unknown,
+    createSessionLayer: (
+      client: KingsCodeDaemonClient,
+    ) => ReturnType<typeof createWebKingsCodeRpcSessionLayer> = createWebKingsCodeRpcSessionLayer,
   ) {
     const mockClient = {
       ensureConnected: async () => undefined,
@@ -895,7 +901,7 @@ describe("KingsCode adapter preview forwarding", () => {
           const session = yield* factory.connect(connection);
           return yield* useClient(session.client);
         }),
-      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+      ).pipe(Effect.provide(createSessionLayer(mockClient))),
     );
   }
 
@@ -1062,6 +1068,7 @@ describe("KingsCode adapter preview forwarding", () => {
           const preview = yield* client[WS_METHODS.previewOpen]({
             threadId,
             url: "http://[::1]/a?b=c#d",
+            runtime: "server",
           });
           expect(preview.navStatus).toMatchObject({
             url: "https://daemon.test/api/preview-proxy/test-tunnel/a?b=c#d",
@@ -1094,6 +1101,50 @@ describe("KingsCode adapter preview forwarding", () => {
       expect(rpc).not.toHaveBeenCalled();
     },
   );
+
+  it("uses daemon preview RPCs when the host omits local preview", async () => {
+    const input = { threadId, url: remoteUrl, runtime: "server" } as const;
+    const snapshot: PreviewSessionSnapshot = {
+      threadId,
+      tabId: PreviewTabId.make("server-tab"),
+      navStatus: { _tag: "Loading", url: remoteUrl, title: "Server preview" },
+      canGoBack: false,
+      canGoForward: false,
+      runtime: "server",
+      updatedAt: "2026-12-09T00:00:00.000Z",
+    };
+    const list = { sessions: [snapshot], serverEpoch: "daemon", revision: 1 };
+    const rpc = vi.fn((method: string) => {
+      if (method === "preview.open") return snapshot;
+      if (method === "preview.list") return list;
+      if (method === "preview.close") return {};
+      throw new Error(`Unexpected mock RPC method: ${method}`);
+    });
+    await runPreview(
+      remoteConnection,
+      (client) =>
+        Effect.gen(function* () {
+          expect(yield* client[WS_METHODS.previewOpen](input)).toEqual(snapshot);
+          expect(yield* client[WS_METHODS.previewList]({ threadId })).toEqual(list);
+          yield* client[WS_METHODS.previewClose]({ threadId });
+        }),
+      rpc,
+      (client) =>
+        createKingsCodeRpcSessionLayer(
+          {
+            getDaemonClient: () => client,
+            subscribeLifecycle: () => () => {},
+            createSubscriptionId: () => "test-subscription",
+          },
+          client,
+        ),
+    );
+    expect(rpc.mock.calls).toEqual([
+      ["preview.open", input],
+      ["preview.list", { threadId }],
+      ["preview.close", { threadId }],
+    ]);
+  });
 
   it.each(["daemon", "desktop"])(
     "shows a preview error when the %s rejects the forward",
@@ -1448,6 +1499,76 @@ describe("resolveTextGenerationAgent", () => {
 });
 
 describe("kingsCodeAdapter", () => {
+  it("refreshes local editors on focus and removes both lifecycle listeners when the session closes", async () => {
+    const invoke = vi.fn(async (command: string) =>
+      command === "list_available_editors" ? ["vscode", "unknown-editor"] : undefined,
+    );
+    const target = Object.assign(new EventTarget(), { __TAURI_INTERNALS__: { invoke } });
+    const addListener = vi.spyOn(target, "addEventListener");
+    const removeListener = vi.spyOn(target, "removeEventListener");
+    vi.stubGlobal("window", target);
+
+    const request = vi.fn(async (method: string) => {
+      switch (method) {
+        case "system.info":
+          return sampleSystemInfo();
+        case "system.env_health":
+          return sampleEnvHealth();
+        case "system.settings_get":
+          return { settings: sampleAppSettings() };
+        case "system.ui_settings_get":
+          return { settings: null };
+        case "system.keybindings_get":
+          return { rules: [] };
+        default:
+          throw new Error(`Unexpected mock RPC method: ${method}`);
+      }
+    });
+    const client = {
+      ensureConnected: async () => undefined,
+      request,
+    } as unknown as KingsCodeDaemonClient;
+
+    try {
+      await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const session = yield* (yield* RpcSessionFactory).connect(
+              preparedKingsCodeConnection(),
+            );
+            expect((yield* session.initialConfig).availableEditors).toEqual(["vscode"]);
+            yield* session.client[WS_METHODS.shellOpenInEditor]({
+              cwd: "/workspace",
+              editor: "vscode",
+            });
+            expect(invoke).toHaveBeenCalledWith(
+              "open_in_editor",
+              { editorId: "vscode", path: "/workspace" },
+              undefined,
+            );
+
+            invoke.mockClear();
+            request.mockClear();
+            target.dispatchEvent(new Event("focus"));
+            expect(invoke).toHaveBeenCalledWith("list_available_editors", {}, undefined);
+            expect(request).toHaveBeenCalledWith("system.keybindings_get", {});
+          }),
+        ).pipe(Effect.provide(createWebKingsCodeRpcSessionLayer(client))),
+      );
+
+      for (const event of ["focus", "online"]) {
+        const registered = addListener.mock.calls.find(([name]) => name === event);
+        expect(registered?.[1]).toBeTypeOf("function");
+        expect(removeListener).toHaveBeenCalledWith(event, registered?.[1]);
+      }
+      request.mockClear();
+      target.dispatchEvent(new Event("focus"));
+      expect(request).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("maps an agent probe to models, option controls, and the signed-in account", () => {
     const provider = mapClaudeProvider(sampleClaudeProbe());
 
@@ -1622,7 +1743,7 @@ describe("kingsCodeAdapter", () => {
             refreshProbes: probeCalls() - probesAfterFolderCheck,
           };
         }),
-      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+      ).pipe(Effect.provide(createWebKingsCodeRpcSessionLayer(mockClient))),
     );
 
     for (const state of result.states) {
@@ -1720,7 +1841,7 @@ describe("kingsCodeAdapter", () => {
               session.client as unknown as Record<string, (input: never) => unknown>,
             );
           }),
-        ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+        ).pipe(Effect.provide(createWebKingsCodeRpcSessionLayer(mockClient))),
       );
 
     const events = await run((client) =>
@@ -1855,7 +1976,7 @@ describe("kingsCodeAdapter", () => {
             const session = yield* factory.connect(preparedKingsCodeConnection());
             return yield* session.client[ORCHESTRATION_V2_WS_METHODS.launchThread](input as never);
           }),
-        ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+        ).pipe(Effect.provide(createWebKingsCodeRpcSessionLayer(mockClient))),
       );
 
     const result = await launch(launchInput);
@@ -1960,7 +2081,7 @@ describe("kingsCodeAdapter", () => {
             dispatchMode: { type: "start_immediately" },
           } as unknown as OrchestrationV2Command);
         }),
-      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+      ).pipe(Effect.provide(createWebKingsCodeRpcSessionLayer(mockClient))),
     );
 
     expect(sentTurns).toEqual([
@@ -2037,7 +2158,7 @@ describe("kingsCodeAdapter", () => {
           yield* dispatch(command({ type: "queued-run.cancel", runId: "q-1" }));
           yield* dispatch(command({ type: "queued-run.edit", runId: "q-2", text: "edited" }));
         }),
-      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+      ).pipe(Effect.provide(createWebKingsCodeRpcSessionLayer(mockClient))),
     );
 
     expect(requests.map(([method]) => method)).toEqual([
@@ -3009,7 +3130,7 @@ describe("kingsCodeAdapter", () => {
           } as never);
           return yield* Fiber.join(fiber);
         }),
-      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+      ).pipe(Effect.provide(createWebKingsCodeRpcSessionLayer(mockClient))),
     );
 
     expect(shellEvents.map((event) => event.kind)).toEqual([
@@ -3077,7 +3198,7 @@ describe("kingsCodeAdapter", () => {
             shellEvents,
           };
         }),
-      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+      ).pipe(Effect.provide(createWebKingsCodeRpcSessionLayer(mockClient))),
     );
 
     expect(lifecycleEvents).toHaveLength(2);
@@ -3146,7 +3267,7 @@ describe("kingsCodeAdapter", () => {
           );
           return collected;
         }),
-      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+      ).pipe(Effect.provide(createWebKingsCodeRpcSessionLayer(mockClient))),
     );
 
     expect(savedSettings.at(-1)?.acpAgents.map((agent) => agent.id)).toContain("claudeAgent_2");
@@ -3241,7 +3362,7 @@ describe("kingsCodeAdapter", () => {
           const session = yield* factory.connect(preparedKingsCodeConnection());
           return yield* session.client[WS_METHODS.serverGetSettings]({});
         }),
-      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+      ).pipe(Effect.provide(createWebKingsCodeRpcSessionLayer(mockClient))),
     );
 
     expect(settings.fastWorktreeCheckout).toBe(true);
@@ -3310,7 +3431,7 @@ describe("kingsCodeAdapter", () => {
             environment: [{ name: "OPENAI_API_KEY", value: "sk-test", sensitive: true }],
           });
         }),
-      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+      ).pipe(Effect.provide(createWebKingsCodeRpcSessionLayer(mockClient))),
     );
 
     expect(savedBlobs).toHaveLength(2);
@@ -3391,7 +3512,7 @@ describe("kingsCodeAdapter", () => {
           });
           expect(favorited.favorites).toEqual([{ provider: "codex", model: "gpt-x" }]);
         }),
-      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+      ).pipe(Effect.provide(createWebKingsCodeRpcSessionLayer(mockClient))),
     );
 
     expect(savedBlobs).toHaveLength(5);
@@ -3451,7 +3572,7 @@ describe("kingsCodeAdapter", () => {
             yield* Effect.sleep("60 millis");
             return yield* session.client[WS_METHODS.serverGetConfig]({});
           }),
-        ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+        ).pipe(Effect.provide(createWebKingsCodeRpcSessionLayer(mockClient))),
       );
       return { latestCalls, config };
     };
@@ -3495,7 +3616,7 @@ describe("kingsCodeAdapter", () => {
             patch: { fastWorktreeCheckout: true },
           }).pipe(Effect.flip);
         }),
-      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+      ).pipe(Effect.provide(createWebKingsCodeRpcSessionLayer(mockClient))),
     );
 
     expect(error).toMatchObject({ message: "database is locked" });
@@ -3630,7 +3751,7 @@ describe("kingsCodeAdapter", () => {
           );
           return collected;
         }),
-      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+      ).pipe(Effect.provide(createWebKingsCodeRpcSessionLayer(mockClient))),
     );
 
     for (const state of states) {
@@ -3790,7 +3911,7 @@ describe("kingsCodeAdapter", () => {
           );
           return { browserStates, deviceStates };
         }),
-      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+      ).pipe(Effect.provide(createWebKingsCodeRpcSessionLayer(mockClient))),
     );
 
     const browserWaiting = result.browserStates.find((s) => s.phase === "waiting");
@@ -3938,7 +4059,7 @@ describe("kingsCodeAdapter", () => {
           const afterRemove = yield* session.client[WS_METHODS.serverGetConfig]({});
           return { states, afterInstall, removed, afterRemove };
         }),
-      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+      ).pipe(Effect.provide(createWebKingsCodeRpcSessionLayer(mockClient))),
     );
 
     for (const state of result.states) {
@@ -4067,7 +4188,7 @@ describe("kingsCodeAdapter", () => {
           const session = yield* factory.connect(preparedKingsCodeConnection());
           return yield* session.client[ORCHESTRATION_V2_WS_METHODS.getArchivedShellSnapshot]();
         }),
-      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+      ).pipe(Effect.provide(createWebKingsCodeRpcSessionLayer(mockClient))),
     );
 
     expect(calls).toContainEqual({ method: "thread.list", params: { includeArchived: true } });
@@ -4135,7 +4256,7 @@ describe("kingsCodeAdapter", () => {
           );
           expect(metadataExit._tag).toBe("Failure");
         }),
-      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+      ).pipe(Effect.provide(createWebKingsCodeRpcSessionLayer(mockClient))),
     );
 
     expect(modelUpdates).toEqual([
@@ -4244,7 +4365,7 @@ describe("kingsCodeAdapter", () => {
           } as unknown as OrchestrationV2Command);
           return { uploadUrl, persisted, assetUrl };
         }),
-      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+      ).pipe(Effect.provide(createWebKingsCodeRpcSessionLayer(mockClient))),
     );
 
     expect(results.uploadUrl).toEqual({
@@ -4544,7 +4665,7 @@ describe("kingsCodeAdapter", () => {
             path: "logo.png",
           });
         }),
-      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+      ).pipe(Effect.provide(createWebKingsCodeRpcSessionLayer(mockClient))),
     );
   });
 
@@ -4695,7 +4816,7 @@ describe("kingsCodeAdapter", () => {
           yield* Effect.sync(() => undefined);
           void fiber;
         }),
-      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+      ).pipe(Effect.provide(createWebKingsCodeRpcSessionLayer(mockClient))),
     );
   });
 
@@ -5015,7 +5136,7 @@ describe("kingsCodeAdapter", () => {
           );
           return { turnDiff, fullDiff, rollbackFailure };
         }),
-      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+      ).pipe(Effect.provide(createWebKingsCodeRpcSessionLayer(mockClient))),
     );
 
     expect(turnDiff).toEqual({
@@ -5145,7 +5266,7 @@ describe("kingsCodeAdapter", () => {
             dispatchMode: { type: "start_immediately" },
           } as unknown as OrchestrationV2Command);
         }),
-      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+      ).pipe(Effect.provide(createWebKingsCodeRpcSessionLayer(mockClient))),
     );
 
     expect(sentPayloads).toHaveLength(2);
@@ -5263,7 +5384,7 @@ describe("kingsCodeAdapter", () => {
           void fiber;
           return collected;
         }),
-      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+      ).pipe(Effect.provide(createWebKingsCodeRpcSessionLayer(mockClient))),
     );
 
     expect(events).toHaveLength(2);
@@ -5361,7 +5482,7 @@ describe("kingsCodeAdapter", () => {
           const factory = yield* RpcSessionFactory;
           yield* factory.connect(preparedKingsCodeConnection());
         }),
-      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+      ).pipe(Effect.provide(createWebKingsCodeRpcSessionLayer(mockClient))),
     );
     unsub();
 
@@ -5440,7 +5561,7 @@ describe("kingsCodeAdapter", () => {
           } as unknown as OrchestrationV2Command);
           return { failure };
         }),
-      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+      ).pipe(Effect.provide(createWebKingsCodeRpcSessionLayer(mockClient))),
     );
 
     const unwrapped = unwrapRollbackConfirmationError(failure);
@@ -5535,7 +5656,7 @@ describe("kingsCodeAdapter", () => {
             titlesOnly: false,
           });
         }),
-      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+      ).pipe(Effect.provide(createWebKingsCodeRpcSessionLayer(mockClient))),
     );
 
     expect(searchCalls).toEqual([
@@ -5673,7 +5794,7 @@ describe("kingsCodeAdapter", () => {
           }).pipe(Stream.runCollect);
           return { first, stepped, wrapped, streamed };
         }),
-      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+      ).pipe(Effect.provide(createWebKingsCodeRpcSessionLayer(mockClient))),
     );
 
     expect(first).toEqual({
@@ -5751,7 +5872,7 @@ describe("kingsCodeAdapter", () => {
           );
           return { initial, upserted: mutations.upserted, removed: mutations.removed, events };
         }),
-      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+      ).pipe(Effect.provide(createWebKingsCodeRpcSessionLayer(mockClient))),
     );
 
     expect(initial.threadFind).toBe(true);
@@ -5830,7 +5951,7 @@ describe("kingsCodeAdapter", () => {
           );
           return { shellItems, ensureResult };
         }),
-      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+      ).pipe(Effect.provide(createWebKingsCodeRpcSessionLayer(mockClient))),
     );
 
     expect(ensureResult).toEqual({ projectId: ProjectId.make("proj-scratch") });
@@ -6417,7 +6538,7 @@ describe("usage mapping", () => {
           );
           return { discovery, created, started, firstClones };
         }),
-      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+      ).pipe(Effect.provide(createWebKingsCodeRpcSessionLayer(mockClient))),
     );
 
     const github = results.discovery.sourceControlProviders[0];
@@ -6542,7 +6663,7 @@ describe("usage mapping", () => {
           });
           yield* dispatch({ type: "thread.unsnooze", commandId: "c4", threadId, reason: "user" });
         }),
-      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+      ).pipe(Effect.provide(createWebKingsCodeRpcSessionLayer(mockClient))),
     );
 
     expect(
@@ -6590,7 +6711,7 @@ describe("usage mapping", () => {
             runId: "turn-7",
           } as never);
         }),
-      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+      ).pipe(Effect.provide(createWebKingsCodeRpcSessionLayer(mockClient))),
     );
     expect(result).toEqual({ outcome: "killed", sharedWithThreadIds: [] });
     expect(calls.filter(([method]) => method === "turn.force_stop")).toEqual([
@@ -6686,7 +6807,7 @@ describe("usage mapping", () => {
             sourcePoint: { type: "checkpoint", checkpointId: "cp:thread-source:1" },
           } as unknown as OrchestrationV2Command);
         }),
-      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+      ).pipe(Effect.provide(createWebKingsCodeRpcSessionLayer(mockClient))),
     );
 
     expect(calls.filter(([method]) => method === "thread.fork")).toEqual([
@@ -6860,7 +6981,7 @@ describe("usage mapping", () => {
             initialMessage: { messageId: MessageId.make("msg-1"), text: "hi", attachments: [] },
           } as never);
         }),
-      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+      ).pipe(Effect.provide(createWebKingsCodeRpcSessionLayer(mockClient))),
     );
 
     expect(calls[0]).toEqual([
@@ -7081,7 +7202,7 @@ describe("usage mapping", () => {
             initialMessage: { messageId: MessageId.make("msg-1"), text: "hi", attachments: [] },
           } as never);
         }),
-      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+      ).pipe(Effect.provide(createWebKingsCodeRpcSessionLayer(mockClient))),
     );
 
     expect(calls[0]).toEqual([
@@ -7419,7 +7540,7 @@ describe("usage mapping", () => {
           );
           expect(missingErr.message).toContain("required");
         }),
-      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+      ).pipe(Effect.provide(createWebKingsCodeRpcSessionLayer(mockClient))),
     );
 
     expect(calls).toEqual([
@@ -7676,7 +7797,7 @@ describe("usage mapping", () => {
           });
           yield* Fiber.await(fiber);
         }),
-      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+      ).pipe(Effect.provide(createWebKingsCodeRpcSessionLayer(mockClient))),
     );
     expect(projections).toEqual([undefined, 3333]);
   });
@@ -8022,7 +8143,7 @@ describe("usage mapping", () => {
             { kind: "append", text: "done\n", truncated: false, running: false },
           ]);
         }),
-      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+      ).pipe(Effect.provide(createWebKingsCodeRpcSessionLayer(mockClient))),
     );
     expect(unsubscribedCount).toBe(1);
   });
@@ -8098,7 +8219,7 @@ describe("usage mapping", () => {
           );
           expect(failure.message).toContain("Title generation backend failed");
         }),
-      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+      ).pipe(Effect.provide(createWebKingsCodeRpcSessionLayer(mockClient))),
     );
 
     expect(renameCalls).toEqual([{ threadId: "thread-1", title: "Manual Title" }]);
@@ -8161,7 +8282,7 @@ describe("usage mapping", () => {
             worktreePath: null,
           } as unknown as OrchestrationV2Command);
         }),
-      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+      ).pipe(Effect.provide(createWebKingsCodeRpcSessionLayer(mockClient))),
     );
 
     expect(workspaceCalls).toEqual([
@@ -8355,7 +8476,7 @@ describe("usage mapping", () => {
               dispatchMode: { type: "start_immediately" },
             } as unknown as OrchestrationV2Command);
           }),
-        ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+        ).pipe(Effect.provide(createWebKingsCodeRpcSessionLayer(mockClient))),
       );
       return generateCalls;
     };
@@ -8663,7 +8784,7 @@ describe("usage limits", () => {
             dispatchMode: { type: "start_immediately" },
           });
         }),
-      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+      ).pipe(Effect.provide(createWebKingsCodeRpcSessionLayer(mockClient))),
     );
 
     const base = { threadId: "thread-limited", turnId: "turn-1", resetAtMs: RESET_AT_MS };
@@ -8745,7 +8866,7 @@ describe("usage limits", () => {
           }
           return yield* Fiber.join(closedFiber);
         }),
-      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+      ).pipe(Effect.provide(createWebKingsCodeRpcSessionLayer(mockClient))),
     );
 
     expect(Exit.isFailure(closedExit)).toBe(true);
@@ -8782,7 +8903,7 @@ describe("usage limits", () => {
             const factory = yield* RpcSessionFactory;
             return yield* factory.connect(preparedKingsCodeConnection());
           }),
-        ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+        ).pipe(Effect.provide(createWebKingsCodeRpcSessionLayer(mockClient))),
       ),
     );
 
@@ -8984,7 +9105,7 @@ describe("thread history paging", () => {
           });
           yield* Fiber.await(fiber);
         }),
-      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+      ).pipe(Effect.provide(createWebKingsCodeRpcSessionLayer(mockClient))),
     );
 
     expect(subscribeOptions).toEqual([{ tailTurns: 20 }]);
@@ -9250,7 +9371,7 @@ describe("thread history paging", () => {
           });
           yield* Fiber.await(fiber);
         }),
-      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+      ).pipe(Effect.provide(createWebKingsCodeRpcSessionLayer(mockClient))),
     );
 
     // Before loading earlier history: Lineage still has the subagent, but Turn 2's timeline is clean.

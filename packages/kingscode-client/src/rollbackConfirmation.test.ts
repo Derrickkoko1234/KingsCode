@@ -6,7 +6,7 @@ import {
   registerRollbackConfirmationOverride,
   RollbackConfirmationRequiredError,
   unwrapRollbackConfirmationError,
-} from "./rollbackConfirmation";
+} from "./rollbackConfirmation.ts";
 
 describe("rollbackConfirmation", () => {
   it("detects direct and wrapped RollbackConfirmationRequiredError instances", () => {

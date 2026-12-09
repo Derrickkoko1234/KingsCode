@@ -19,8 +19,8 @@ import * as Effect from "effect/Effect";
 import * as RpcSchema from "effect/rpc/RpcSchema";
 import * as Stream from "effect/Stream";
 
-import { KINGSCODE_PULL_REQUEST_METHODS } from "./kingsCodePullRequests";
-import { AUTOMATION_RPC_METHODS } from "./kingsCodeAutomation";
+import { KINGSCODE_PULL_REQUEST_METHODS } from "./kingsCodePullRequests.ts";
+import { AUTOMATION_RPC_METHODS } from "./kingsCodeAutomation.ts";
 
 /**
  * Methods `invokeRpcMethod` in `kingsCodeAdapter.ts` answers itself. The contract test compares

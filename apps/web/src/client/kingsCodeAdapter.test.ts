@@ -124,7 +124,7 @@ import {
   registerRollbackConfirmationOverride,
   RollbackConfirmationRequiredError,
   unwrapRollbackConfirmationError,
-} from "./rollbackConfirmation";
+} from "@kingscode/client/rollbackConfirmation";
 
 const TEST_ENVIRONMENT_ID = EnvironmentId.make("11111111-1111-4111-8111-111111111111");
 

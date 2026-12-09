@@ -1,7 +1,7 @@
 import type { Thread as DaemonThread, ThreadOrganization } from "@kingscode/protocol";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it } from "vite-plus/test";
 
-import { threadsDueForAutoSettle } from "./kingsCodeAutoSettle";
+import { threadsDueForAutoSettle } from "./kingsCodeAutoSettle.ts";
 
 const DAY = 24 * 60 * 60 * 1000;
 const NOW = Date.parse("2026-11-30T12:00:00.000Z");

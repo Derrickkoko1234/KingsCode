@@ -27,7 +27,7 @@ import {
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 
-import { isWebFetchAgentCall, stripClaudeAgentReportMarkup } from "./kingsCodeToolPresentation";
+import { isWebFetchAgentCall, stripClaudeAgentReportMarkup } from "./kingsCodeToolPresentation.ts";
 
 const NATIVE_SUBAGENT_PREFIX = "native-subagent--";
 const NATIVE_SUBAGENT_CALL_MARKER = "--call--";

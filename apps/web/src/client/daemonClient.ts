@@ -24,7 +24,7 @@ import type { EnvironmentId } from "@t3tools/contracts";
 
 import { acknowledgeRpcRequest, trackRpcRequestSent } from "../rpc/requestLatencyState";
 import { getKingsCodeBrowserDaemonMode, getKingsCodeDaemonBootstrap } from "./daemonBootstrap";
-import { DeltaBatcher } from "./deltaBatcher";
+import { DeltaBatcher } from "@kingscode/client/deltaBatcher";
 
 const INITIAL_RECONNECT_MS = 250;
 const MAX_RECONNECT_MS = 5_000;

@@ -12,9 +12,9 @@ import {
   IDLE_STREAM_RPC_METHODS,
   UNAVAILABLE_RPC_FEATURES,
   WIRED_RPC_METHODS,
-} from "./kingsCodeUnsupported";
-import { KINGSCODE_PULL_REQUEST_METHODS } from "./kingsCodePullRequests";
-import { AUTOMATION_RPC_METHODS } from "./kingsCodeAutomation";
+} from "@kingscode/client/kingsCodeUnsupported";
+import { KINGSCODE_PULL_REQUEST_METHODS } from "@kingscode/client/kingsCodePullRequests";
+import { AUTOMATION_RPC_METHODS } from "@kingscode/client/kingsCodeAutomation";
 
 const METHOD_NAMESPACES = { WS_METHODS, ORCHESTRATION_V2_WS_METHODS };
 const ALL_METHODS: ReadonlyArray<string> = Object.values(METHOD_NAMESPACES).flatMap((methods) =>

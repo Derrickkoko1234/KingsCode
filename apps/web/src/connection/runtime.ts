@@ -15,7 +15,7 @@ import { Atom } from "effect/reactivity";
 import { isKingsCodeDaemonActive } from "../client/daemonBootstrap";
 import { createKingsCodeRpcSessionLayer } from "../client/kingsCodeAdapter";
 import { layerKingsCodeHistoryHttpClient } from "../client/kingsCodeHistoryHttp";
-import { layerKingsCodePullRequestDiffLoader } from "../client/kingsCodePullRequests";
+import { layerKingsCodePullRequestDiffLoader } from "@kingscode/client/kingsCodePullRequests";
 import { createBrowserAuthAwareFetch } from "../environments/primary/auth";
 import { isGuestPage } from "../guestPage";
 

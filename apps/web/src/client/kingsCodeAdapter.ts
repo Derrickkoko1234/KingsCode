@@ -441,21 +441,21 @@ import {
   type ComposerContextThreadReadTool,
   projectComposerContextForProvider,
 } from "@t3tools/shared/composerContextReferences";
-import { resolveComposerContextInline } from "./kingsCodeContextInline";
+import { resolveComposerContextInline } from "@kingscode/client/kingsCodeContextInline";
 import {
   patchTouchesProjectScripts,
   projectSetupScriptUpdates,
   projectWaitsForSetup,
   settleActionsForProject,
   settleActionTerminalId,
-} from "./kingsCodeProjectSetup";
-import { threadsDueForAutoSettle } from "./kingsCodeAutoSettle";
+} from "@kingscode/client/kingsCodeProjectSetup";
+import { threadsDueForAutoSettle } from "@kingscode/client/kingsCodeAutoSettle";
 import {
   replaceToolOutputText,
   resolveToolOutputImage,
   toDynamicToolItemWithImages,
   toolCallIdFromItemId,
-} from "./kingsCodeToolImages";
+} from "@kingscode/client/kingsCodeToolImages";
 import {
   acpToolCallInputSummary,
   extractPlanStepsFromToolCall,
@@ -463,7 +463,7 @@ import {
   presentAcpToolItem,
   stripClaudeAgentReportMarkup,
   webFetchAgentToolCall,
-} from "./kingsCodeToolPresentation";
+} from "@kingscode/client/kingsCodeToolPresentation";
 import {
   agentSessionImportParams,
   type DaemonAgentSessionImportResult,
@@ -471,7 +471,7 @@ import {
   mapAgentSessionImportError,
   mapAgentSessionImportResult,
   mapAgentSessionScanResult,
-} from "./kingsCodeAgentSessions";
+} from "@kingscode/client/kingsCodeAgentSessions";
 import {
   buildSecretRequestItem,
   presentKingsCodeToolItem,
@@ -493,12 +493,12 @@ import {
   parseNativeSubagentThreadId,
   readNativeSubagentCall,
   type NativeSubagentCallInfo,
-} from "./kingsCodeSubagents";
+} from "@kingscode/client/kingsCodeSubagents";
 import { createKingsCodePreviewRegistry, type PreviewLoopbackTarget } from "./kingsCodePreview";
 import { isTauriRuntime, listAvailableEditorsNative } from "../bridge/tauriNative";
 import { isDesktopLocalConnectionTarget } from "../connection/desktopLocal";
 import { appAtomRegistry } from "../rpc/atomRegistry";
-import { pendingBackgroundTasksFromAgent } from "./kingsCodeBackgroundTasks";
+import { pendingBackgroundTasksFromAgent } from "@kingscode/client/kingsCodeBackgroundTasks";
 import {
   KINGSCODE_PULL_REQUEST_METHODS,
   PULL_REQUEST_SYNC_INTERVAL_MS,
@@ -506,7 +506,7 @@ import {
   hasOpenPullRequestLink,
   setActiveKingsCodePullRequests,
   threadLinkShellFields,
-} from "./kingsCodePullRequests";
+} from "@kingscode/client/kingsCodePullRequests";
 import { tokenizeCliArgs } from "@t3tools/shared/cliArgs";
 import { projectScriptTerminalInput } from "@t3tools/shared/projectScripts";
 import { parseGitRemoteRepository } from "@t3tools/shared/git";
@@ -548,19 +548,19 @@ import {
   answersFromElicitationContent,
   parseElicitationForm,
   type ElicitationForm,
-} from "./elicitationForm";
-import { answerUnsupportedRpc } from "./kingsCodeUnsupported";
+} from "@kingscode/client/elicitationForm";
+import { answerUnsupportedRpc } from "@kingscode/client/kingsCodeUnsupported";
 import {
   AUTOMATION_RPC_METHODS,
   invokeAutomationRpc,
   type AutomationDaemonClient,
-} from "./kingsCodeAutomation";
+} from "@kingscode/client/kingsCodeAutomation";
 import {
   RollbackConfirmationRequiredError,
   consumeRollbackConfirmationOverride,
-} from "./rollbackConfirmation";
-import { deltaCoalesceKey, mergeDeltaPair } from "./deltaBatcher";
-import { truncateToolOutput } from "./toolOutputTruncate";
+} from "@kingscode/client/rollbackConfirmation";
+import { deltaCoalesceKey, mergeDeltaPair } from "@kingscode/client/deltaBatcher";
+import { truncateToolOutput } from "@kingscode/client/toolOutputTruncate";
 
 const cachedKingsCodeEnvHealthByEnvironment = new Map<EnvironmentId, EnvHealth>();
 let latestKingsCodeEnvHealthEnvironmentId: EnvironmentId | null = null;
@@ -1459,8 +1459,7 @@ export function isUntouchedDaemonDefaultInstance(
   // The projection always fills `binaryPath`; any other non-empty field is a user change.
   return Object.entries(asConfigRecord(instance.config)).every(([key, value]) =>
     key === "binaryPath"
-      ? value === entry.defaults.command ||
-        (entry.driver === CODEX_DRIVER && value === "codex-acp")
+      ? value === entry.defaults.command || (entry.driver === CODEX_DRIVER && value === "codex-acp")
       : value === undefined || value === "",
   );
 }
@@ -1600,7 +1599,9 @@ function customDisplayName(agent: AcpAgentConfig, driver: ProviderDriverKind): s
   const name = agent.displayName.trim();
   const isBundledName =
     (driver === CODEX_DRIVER && name === "Codex (ACP)") ||
-    DRIVER_ACP_AGENTS.some((entry) => entry.driver === driver && entry.defaults.displayName === name);
+    DRIVER_ACP_AGENTS.some(
+      (entry) => entry.driver === driver && entry.defaults.displayName === name,
+    );
   return name && !isBundledName ? name : undefined;
 }
 

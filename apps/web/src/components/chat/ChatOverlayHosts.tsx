@@ -33,7 +33,7 @@ import { useEnvironmentQuery } from "../../state/query";
 import {
   type RollbackConfirmationDetails,
   type RollbackConfirmationOverrides,
-} from "../../client/rollbackConfirmation";
+} from "@kingscode/client/rollbackConfirmation";
 import { registerThreadOverlay } from "./threadOverlayRetention";
 
 /**

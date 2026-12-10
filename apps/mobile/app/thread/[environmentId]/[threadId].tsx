@@ -1,5 +1,5 @@
-import { ThreadId } from "@t3tools/contracts";
-import { useLocalSearchParams } from "expo-router";
+import { ThreadId, type RunId } from "@t3tools/contracts";
+import { useLocalSearchParams, useRouter } from "expo-router";
 import { useHeaderHeight } from "expo-router/react-navigation";
 import { useEffect, useRef, useState } from "react";
 import {
@@ -58,6 +58,7 @@ export default function ThreadScreen() {
   return (
     <ThreadDetail
       key={JSON.stringify([environmentId, threadId])}
+      environmentId={environmentId}
       threadId={ThreadId.make(threadId)}
       connection={connections[environmentId]}
     />
@@ -65,13 +66,16 @@ export default function ThreadScreen() {
 }
 
 function ThreadDetail({
+  environmentId,
   threadId,
   connection,
 }: {
+  readonly environmentId: string;
   readonly threadId: ThreadId;
   readonly connection: ConnectionSnapshot | undefined;
 }) {
   const colors = useBrowserColors();
+  const router = useRouter();
   const headerHeight = useHeaderHeight();
   const [{ view, viewedSession }, setDetail] = useState<{
     readonly view: ThreadView;
@@ -111,6 +115,13 @@ function ThreadDetail({
   const actionSession = view.status === "live" && session === viewedSession ? session : undefined;
   const isReconnecting = connection?.status === "waiting" || connection?.status === "connecting";
   const screenStyle = [browserStyles.screen, { backgroundColor: colors.background }];
+  function openChanges(runId?: RunId) {
+    router.push({
+      pathname: "/thread/[environmentId]/[threadId]/changes",
+      params: { environmentId, threadId, ...(runId === undefined ? {} : { runId }) },
+    });
+  }
+
   if (view.status === "missing") {
     return (
       <View style={[screenStyle, browserStyles.content]}>
@@ -129,9 +140,21 @@ function ThreadDetail({
         style={browserStyles.screen}
       >
         <View style={[styles.header, { borderColor: colors.line }]}>
-          <Text accessibilityRole="header" style={[styles.title, { color: colors.text }]}>
-            {metadata?.title ?? "Thread"}
-          </Text>
+          <View style={styles.titleRow}>
+            <Text accessibilityRole="header" style={[styles.title, { color: colors.text }]}>
+              {metadata?.title ?? "Thread"}
+            </Text>
+            {metadata && (
+              <Pressable
+                accessibilityRole="link"
+                accessibilityLabel="Thread changes"
+                onPress={() => openChanges()}
+                style={styles.retry}
+              >
+                <Text style={{ color: colors.accent }}>Changes ›</Text>
+              </Pressable>
+            )}
+          </View>
           {metadata && (
             <View style={styles.metadata}>
               <View style={styles.metadataText}>
@@ -170,6 +193,7 @@ function ThreadDetail({
               threadId={threadId}
               session={actionSession}
               loadEarlier={() => void watcher.current?.loadEarlier()}
+              openChanges={openChanges}
             />
           ) : view.status === "loading" && (session || isReconnecting || !connection) ? (
             <ActivityIndicator style={browserStyles.empty} accessibilityLabel="Loading thread" />
@@ -207,7 +231,8 @@ const styles = StyleSheet.create({
     borderBottomWidth: StyleSheet.hairlineWidth,
     gap: 7,
   },
-  title: { fontSize: 22, fontWeight: "700" },
+  titleRow: { flexDirection: "row", alignItems: "center", gap: 8 },
+  title: { flex: 1, fontSize: 22, fontWeight: "700" },
   metadata: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 10 },
   metadataText: { flexShrink: 1, gap: 2 },
   error: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 12 },

@@ -1,10 +1,13 @@
 // Builds stable, printable timeline rows from the daemon's projected items.
 import { acpToolCallInputSummary } from "@kingscode/client/kingsCodeToolPresentation";
+import { deriveThreadCheckpointSummaries } from "@t3tools/client-runtime/state/thread-checkpoints";
+import { turnChanges } from "@t3tools/client-runtime/state/thread-repositories";
 import type {
   OrchestrationV2ThreadProjection,
   OrchestrationV2TurnItem,
   OrchestrationV2UserInputQuestion,
   ProviderApprovalOption,
+  RunId,
   RuntimeRequestId,
 } from "@t3tools/contracts";
 import { deriveToolActivityPresentation, dynamicToolTitle } from "@t3tools/shared/toolActivity";
@@ -57,6 +60,12 @@ export type ResponseRow = {
 
 export type TimelineRow =
   | { readonly kind: "message"; readonly key: string; readonly item: MessageItem }
+  | {
+      readonly kind: "changes";
+      readonly key: string;
+      readonly runId: RunId;
+      readonly count: number;
+    }
   | ToolRow
   | ToolGroup
   | ResponseRow;
@@ -173,14 +182,29 @@ function responseRows(
   return rows;
 }
 
-/** Preserves projected order, grouping consecutive tools from the same thread and run. */
-export function buildTimelineRows(
-  projection: Pick<
-    OrchestrationV2ThreadProjection,
-    "visibleTurnItems" | "turnItems" | "runtimeRequests"
-  >,
-): TimelineRow[] {
+/** Preserves projected order, grouping tools and showing changes at the end of visible turns. */
+export function buildTimelineRows(projection: OrchestrationV2ThreadProjection): TimelineRow[] {
   const rows: TimelineRow[] = [];
+  const completedRuns = new Set(
+    projection.runs.filter(({ status }) => status === "completed").map(({ id }) => id),
+  );
+  const fileCounts = new Map<RunId, number>();
+  for (const checkpoint of deriveThreadCheckpointSummaries(projection)) {
+    if (completedRuns.has(checkpoint.runId)) {
+      const { count } = turnChanges(checkpoint).totals;
+      if (count > 0) fileCounts.set(checkpoint.runId, count);
+    }
+  }
+  const lastItemByRun = new Map<RunId, string>();
+  for (const { item, sourceThreadId, sourceItemId } of projection.visibleTurnItems) {
+    if (
+      sourceThreadId === projection.thread.id &&
+      item.runId !== null &&
+      fileCounts.has(item.runId)
+    ) {
+      lastItemByRun.set(item.runId, sourceItemId);
+    }
+  }
   let group: ToolGroup | undefined;
   let groupThreadId: string | undefined;
   let groupRunId: string | null | undefined;
@@ -205,6 +229,18 @@ export function buildTimelineRows(
         if (item.type === "user_message" || item.type === "assistant_message") {
           rows.push({ kind: "message", key, item });
         }
+    }
+    const runId = item.runId;
+    if (
+      sourceThreadId === projection.thread.id &&
+      runId !== null &&
+      lastItemByRun.get(runId) === sourceItemId
+    ) {
+      const count = fileCounts.get(runId) ?? 0;
+      if (count > 0) {
+        rows.push({ kind: "changes", key: `changes:${runId}`, runId, count });
+        group = undefined;
+      }
     }
   }
   return rows.concat(responseRows(projection));

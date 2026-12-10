@@ -10,6 +10,10 @@ export default function RootLayout() {
         <Stack.Screen name="pair" options={{ title: "Pair a machine" }} />
         <Stack.Screen name="diagnostics/[id]" options={{ title: "Connection Diagnostics" }} />
         <Stack.Screen name="thread/[environmentId]/[threadId]" options={{ title: "Thread" }} />
+        <Stack.Screen
+          name="thread/[environmentId]/[threadId]/changes"
+          options={{ title: "Changes" }}
+        />
       </Stack>
     </MobileEnvironmentsProvider>
   );

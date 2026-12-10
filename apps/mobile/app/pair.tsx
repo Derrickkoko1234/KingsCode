@@ -102,7 +102,7 @@ export default function PairScreen() {
       setPairingCode("");
       if (!receivedLinkDuringPairing.current) {
         setPairingUrl("");
-        router.dismissTo("/");
+        router.dismissTo("/settings");
       }
     } catch (error) {
       if (!receivedLinkDuringPairing.current) {
@@ -206,7 +206,7 @@ export default function PairScreen() {
         }
         onPress={submitPairing}
       />
-      <Button title="Cancel" disabled={isPairing} onPress={() => router.dismissTo("/")} />
+      <Button title="Cancel" disabled={isPairing} onPress={() => router.dismissTo("/settings")} />
     </ScrollView>
   );
 }

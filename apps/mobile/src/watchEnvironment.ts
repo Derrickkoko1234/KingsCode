@@ -1,9 +1,11 @@
 // Runs one foreground connection per saved machine and owns its route retries.
+import type { OrchestrationV2ShellSnapshot } from "@t3tools/contracts";
 import * as Network from "expo-network";
 import { AppState } from "react-native";
 
 import { connectDaemonRoute } from "./daemon.ts";
 import { readCredential } from "./environmentStorage.ts";
+import { subscribeAppActive, subscribeNetwork } from "./mobileKingsCodePlatform.ts";
 import {
   getConnectionAvailability,
   getRetryDelayMs,
@@ -20,7 +22,7 @@ import type { SavedEnvironment } from "./savedEnvironments.ts";
 
 export interface ConnectionSnapshot {
   readonly status: ConnectionStatus;
-  readonly projectCount?: number;
+  readonly shell?: OrchestrationV2ShellSnapshot;
   readonly diagnostics: readonly RouteDiagnostic[];
 }
 
@@ -28,7 +30,7 @@ export interface ConnectionSnapshot {
 export function watchEnvironment(
   environment: SavedEnvironment,
   publish: (snapshot: ConnectionSnapshot) => void,
-): () => void {
+) {
   const diagnostics = new Map<string, RouteDiagnostic>();
   for (const route of environment.routes) {
     try {
@@ -46,9 +48,11 @@ export function watchEnvironment(
   let failedCycles = 0;
   let activeCycle: AbortController | undefined;
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
+  // Hold the last good shell while the connection retries or the phone is offline.
+  let shell: OrchestrationV2ShellSnapshot | undefined;
 
-  function publishSnapshot(status: ConnectionStatus, projectCount?: number) {
-    publish({ status, projectCount, diagnostics: [...diagnostics.values()] });
+  function publishSnapshot(status: ConnectionStatus) {
+    publish({ status, shell, diagnostics: [...diagnostics.values()] });
   }
 
   function scheduleRetry(
@@ -58,7 +62,7 @@ export function watchEnvironment(
   ) {
     const delayMs = getRetryDelayMs(failedCycles, hasRetryableFailure);
     if (delayMs === null) {
-      publishSnapshot(isAuthRejected ? "auth rejected" : "waiting");
+      publishSnapshot(isAuthRejected ? "auth rejected" : "offline");
       return;
     }
     failedCycles += 1;
@@ -72,6 +76,9 @@ export function watchEnvironment(
     activeCycle = cycle;
     publishSnapshot("connecting");
     const failures: RouteDiagnostic[] = [];
+    let latestShell: OrchestrationV2ShellSnapshot | undefined;
+    let isConnected = false;
+    let hasDisconnected = false;
     try {
       const token = await readCredential(environment.id);
       if (cycle.signal.aborted) return;
@@ -90,32 +97,51 @@ export function watchEnvironment(
       const result = await tryRoutes(
         routes,
         (url) =>
-          connectDaemonRoute(url, environment.id, token, cycle.signal, (error) => {
-            if (cycle.signal.aborted) return;
-            const diagnostic = classifyRouteError(
-              url.origin,
-              error,
-              diagnostics.get(url.origin)?.latencyMs,
-            );
-            diagnostics.set(url.origin, diagnostic);
-            // A disconnect should check the other routes even if this one rejected the token.
-            scheduleRetry(
-              true,
-              diagnostic.result === "auth rejected",
-              getRoutesAfterDisconnect(environment.routes, url.origin),
-            );
-          }),
+          connectDaemonRoute(
+            url,
+            environment,
+            token,
+            cycle.signal,
+            (snapshot) => {
+              if (cycle.signal.aborted) return;
+              latestShell = snapshot;
+              if (isConnected) {
+                shell = snapshot;
+                publishSnapshot("connected");
+              }
+            },
+            (error) => {
+              if (cycle.signal.aborted) return;
+              hasDisconnected = true;
+              isConnected = false;
+              const diagnostic = classifyRouteError(
+                url.origin,
+                error,
+                diagnostics.get(url.origin)?.latencyMs,
+              );
+              diagnostics.set(url.origin, diagnostic);
+              // A disconnect should check the other routes even if this one rejected the token.
+              scheduleRetry(
+                true,
+                diagnostic.result === "auth rejected",
+                getRoutesAfterDisconnect(environment.routes, url.origin),
+              );
+            },
+          ),
         (diagnostic) => {
+          if (hasDisconnected) return;
           diagnostics.set(diagnostic.route, diagnostic);
           if (diagnostic.result !== "connected") failures.push(diagnostic);
           publishSnapshot("connecting");
         },
         cycle.signal,
       );
-      if (cycle.signal.aborted) return;
+      if (cycle.signal.aborted || hasDisconnected) return;
       if (result) {
         failedCycles = 0;
-        publishSnapshot("connected", result.projectCount);
+        isConnected = true;
+        shell = latestShell ?? result;
+        publishSnapshot("connected");
       } else {
         scheduleRetry(
           failures.some(({ result }) => result === "unreachable" || result === "timeout"),
@@ -141,39 +167,40 @@ export function watchEnvironment(
     activeCycle?.abort();
   }
 
-  function restart() {
+  async function restart() {
     if (isStopped) return;
     stopCycle();
     failedCycles = 0;
     const availability = getConnectionAvailability(isActive, isNetworkConnected);
-    if (availability === "ready") void connect();
+    if (availability === "ready") await connect();
     else publishSnapshot(availability);
   }
 
-  const appSubscription = AppState.addEventListener("change", (state) => {
-    const nextActive = state === "active";
-    if (isActive === nextActive) return;
-    isActive = nextActive;
-    restart();
+  const unsubscribeApp = subscribeAppActive((active) => {
+    isActive = active;
+    void restart();
   });
-  const networkSubscription = Network.addNetworkStateListener((state) => {
+  const unsubscribeNetwork = subscribeNetwork((isConnected) => {
     hasNetworkEvent = true;
-    isNetworkConnected = state.isConnected;
-    restart();
+    isNetworkConnected = isConnected;
+    void restart();
   });
   void Network.getNetworkStateAsync()
     .then((state) => {
       if (isStopped || hasNetworkEvent) return;
       isNetworkConnected = state.isConnected;
-      if (isNetworkConnected === false && isActive) restart();
+      if (isNetworkConnected === false && isActive) void restart();
     })
     .catch(() => {});
-  restart();
+  void restart();
 
-  return () => {
-    isStopped = true;
-    appSubscription.remove();
-    networkSubscription.remove();
-    stopCycle();
+  return {
+    refresh: restart,
+    stop() {
+      isStopped = true;
+      unsubscribeApp();
+      unsubscribeNetwork();
+      stopCycle();
+    },
   };
 }

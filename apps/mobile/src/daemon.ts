@@ -1,21 +1,32 @@
 // Uses the shared daemon descriptor, bearer exchange and first-frame WebSocket auth.
-import { DaemonAuthError, KingsCodeDaemonClient } from "@kingscode/client/daemonClient";
-import type { ProjectListResult } from "@kingscode/protocol";
+import { DaemonAuthError } from "@kingscode/client/daemonClient";
+import { createKingsCodeRpcSessionLayer } from "@kingscode/client/kingsCodeAdapter";
 import { bootstrapRemoteBearerSession } from "@t3tools/client-runtime/authorization";
+import { BearerConnectionTarget, ConnectionBlockedError } from "@t3tools/client-runtime/connection";
 import { fetchRemoteEnvironmentDescriptor } from "@t3tools/client-runtime/environment";
-import { AuthStandardClientScopes } from "@t3tools/contracts";
+import { RpcSessionFactory } from "@t3tools/client-runtime/rpc";
+import { applyShellStreamEvent } from "@t3tools/client-runtime/state/shell";
+import {
+  AuthStandardClientScopes,
+  ORCHESTRATION_V2_WS_METHODS,
+  type OrchestrationV2ShellSnapshot,
+} from "@t3tools/contracts";
 import { FetchHttpClient } from "effect/http";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Stream from "effect/Stream";
 import { isRunningInExpoGo } from "expo";
 import { fetch } from "expo/fetch";
 import { Platform } from "react-native";
 
+import { mobileKingsCodePlatform } from "./mobileKingsCodePlatform.ts";
 import { resolveMobilePairingTarget, RouteUnavailableError, tryRoutes } from "./routes.ts";
 import type { PairingInput, RouteDiagnostic } from "./routes.ts";
+import type { SavedEnvironment } from "./savedEnvironments.ts";
 
 const HTTP_TIMEOUT_MS = 5_000;
-const PROJECT_LIST_TIMEOUT_MS = 8_000;
+const SHELL_TIMEOUT_MS = 15_000;
+const mobileSessionLayer = createKingsCodeRpcSessionLayer(mobileKingsCodePlatform);
 
 const httpClient = FetchHttpClient.layer.pipe(
   Layer.provide(
@@ -76,73 +87,88 @@ function readDescriptor(url: URL, signal?: AbortSignal) {
   );
 }
 
-/** Opens an authenticated socket and verifies it with the same project RPC as the web adapter. */
+/** Opens a bearer RPC session and returns its first shell while forwarding subsequent changes. */
 export async function connectDaemonRoute(
   url: URL,
-  environmentId: string,
+  environment: SavedEnvironment,
   token: string,
   signal: AbortSignal,
+  onShell: (snapshot: OrchestrationV2ShellSnapshot) => void,
   onDisconnect: (error: Error) => void,
-) {
+): Promise<OrchestrationV2ShellSnapshot> {
   if (Platform.OS === "android" && isRunningInExpoGo()) {
     throw new RouteUnavailableError(ANDROID_BUILD_REQUIRED);
   }
 
   const descriptor = await readDescriptor(url, signal);
-  if (descriptor.environmentId !== environmentId) {
+  if (descriptor.environmentId !== environment.id) {
     throw new RouteUnavailableError("This address belongs to a different KingsCode machine.");
   }
   if (signal.aborted) throw new Error("The connection attempt was cancelled.");
 
   const wsUrl = new URL("/ws", url);
   wsUrl.protocol = url.protocol === "https:" ? "wss:" : "ws:";
-  const client = new KingsCodeDaemonClient(() => ({
-    httpUrl: url.origin,
-    wsUrl: wsUrl.href,
-    token,
-  }));
-  let isClosed = false;
-  let wasAuthenticated = false;
-  let hasProjectCount = false;
-  let authError: DaemonAuthError | undefined;
-  const disconnected = new RouteUnavailableError("The daemon socket disconnected.");
-  const close = () => {
-    if (isClosed) return;
-    isClosed = true;
-    signal.removeEventListener("abort", close);
-    client.dispose();
-  };
-  signal.addEventListener("abort", close, { once: true });
-  client.onAuthError((error) => {
-    authError = error;
-  });
-  client.onConnectionStateChange((state) => {
-    if (state === "connected") wasAuthenticated = true;
-    if (state === "disconnected" && wasAuthenticated && !isClosed) {
-      // The app owns failover and backoff across routes, so stop the client's same-route retry.
-      close();
-      if (hasProjectCount) onDisconnect(authError ?? disconnected);
-    }
-  });
 
-  let timeout: ReturnType<typeof setTimeout> | undefined;
-  try {
-    const { projects } = await Promise.race([
-      client.request<ProjectListResult>("project.list"),
-      new Promise<never>((_, reject) => {
-        timeout = setTimeout(
-          () => reject(new Error("Timed out listing daemon projects.")),
-          PROJECT_LIST_TIMEOUT_MS,
-        );
-      }),
-    ]);
-    if (isClosed) throw disconnected;
-    hasProjectCount = true;
-    return { projectCount: projects.length };
-  } catch (error) {
-    close();
-    throw authError ?? error;
-  } finally {
-    clearTimeout(timeout);
-  }
+  return new Promise((resolve, reject) => {
+    const sessionController = new AbortController();
+    const close = () => sessionController.abort();
+    signal.addEventListener("abort", close, { once: true });
+    const timeout = setTimeout(() => {
+      reject(new Error("Timed out synchronizing the daemon thread list."));
+      close();
+    }, SHELL_TIMEOUT_MS);
+    let snapshot: OrchestrationV2ShellSnapshot | undefined;
+
+    const runSession = Effect.gen(function* () {
+      const factory = yield* RpcSessionFactory;
+      const session = yield* factory.connect({
+        environmentId: descriptor.environmentId,
+        label: environment.label,
+        httpBaseUrl: url.origin,
+        socketUrl: wsUrl.href,
+        httpAuthorization: { _tag: "Bearer", token },
+        descriptor,
+        target: new BearerConnectionTarget({
+          environmentId: descriptor.environmentId,
+          connectionId: environment.id,
+          label: environment.label,
+        }),
+      });
+      const followShell = session.client[ORCHESTRATION_V2_WS_METHODS.subscribeShell]({}).pipe(
+        Stream.runForEachArray((items) =>
+          Effect.sync(() => {
+            const previous = snapshot;
+            for (const item of items) {
+              if (item.kind === "snapshot") snapshot = item.snapshot;
+              else if (snapshot && "sequence" in item)
+                snapshot = applyShellStreamEvent(snapshot, item);
+            }
+            if (!snapshot || snapshot === previous) return;
+            if (previous) onShell(snapshot);
+            else {
+              clearTimeout(timeout);
+              resolve(snapshot);
+            }
+          }),
+        ),
+        Effect.andThen(Effect.fail(new RouteUnavailableError("The daemon thread stream closed."))),
+      );
+      return yield* Effect.raceFirst(session.closed, followShell);
+    }).pipe(Effect.provide(mobileSessionLayer), Effect.scoped);
+
+    void Effect.runPromise(runSession, { signal: sessionController.signal }).catch(
+      (error: unknown) => {
+        clearTimeout(timeout);
+        signal.removeEventListener("abort", close);
+        const failure =
+          error instanceof ConnectionBlockedError && error.reason === "authentication"
+            ? new DaemonAuthError(error.message)
+            : error instanceof Error
+              ? error
+              : new Error("Could not synchronize the daemon thread list.");
+        if (!snapshot) reject(failure);
+        else if (!signal.aborted) onDisconnect(failure);
+      },
+    );
+  });
 }

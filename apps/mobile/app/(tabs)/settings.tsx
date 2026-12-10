@@ -1,9 +1,9 @@
 import { useRouter } from "expo-router";
 import { ActivityIndicator, Button, ScrollView, StyleSheet, Text, View } from "react-native";
 
-import { useMobileEnvironments } from "../src/mobileEnvironments";
+import { useMobileEnvironments } from "../../src/mobileEnvironments";
 
-export default function HomeScreen() {
+export default function SettingsScreen() {
   const router = useRouter();
   const { environments, connections, isLoading, storageError } = useMobileEnvironments();
 
@@ -21,7 +21,8 @@ export default function HomeScreen() {
       {environments.map((environment) => {
         const connection = connections[environment.id];
         const status = connection?.status ?? (isLoading ? "loading" : "waiting");
-        const projectCount = connection?.projectCount;
+        const projectCount =
+          connection?.status === "connected" ? connection.shell?.projects.length : undefined;
 
         return (
           <View key={environment.id} style={styles.machine}>

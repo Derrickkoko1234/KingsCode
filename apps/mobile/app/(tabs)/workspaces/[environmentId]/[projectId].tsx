@@ -1,5 +1,5 @@
 import { Stack, useLocalSearchParams } from "expo-router";
-import { ActivityIndicator, FlatList, Text, View } from "react-native";
+import { ActivityIndicator, FlatList, Text } from "react-native";
 
 import {
   BrowserRow,
@@ -36,7 +36,7 @@ export default function ProjectThreadsScreen() {
         keyExtractor={(thread) => thread.id}
         renderItem={({ item }) => <ThreadRow thread={item} nowMs={nowMs} />}
         ListHeaderComponent={
-          <View>
+          <>
             {environment && connection?.status !== "connected" && (
               <ConnectionIndicator status={connection?.status} />
             )}
@@ -50,7 +50,17 @@ export default function ProjectThreadsScreen() {
                 disabled={!connection?.threadSession}
               />
             )}
-          </View>
+            {project && (
+              <BrowserRow
+                href={{
+                  pathname: "/pull-requests/[environmentId]/[projectId]",
+                  params: { environmentId, projectId },
+                }}
+                title="Pull requests"
+                disabled={!connection?.threadSession}
+              />
+            )}
+          </>
         }
         ListEmptyComponent={
           isLoading || (!shell && connection?.status === "connecting") ? (

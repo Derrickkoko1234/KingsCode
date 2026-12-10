@@ -20,6 +20,7 @@ import { Alert, StyleSheet, Text, TextInput, View } from "react-native";
 import { useBrowserColors } from "./browserRows.tsx";
 import { ThreadActionButton } from "./threadActionButton.tsx";
 import { ThreadBranchSheet } from "./threadBranchSheet.tsx";
+import { ThreadPullRequestCard, type ThreadPullRequestMetadata } from "./threadPullRequestCard.tsx";
 import {
   actionIncludesCommit,
   availableGitActions,
@@ -91,19 +92,23 @@ async function updateThreadCheckout(
 
 /** Shows live checkout status and runs Git actions through the thread's connected machine. */
 export function ThreadGitActions({
+  environmentId,
   cwd,
   projectCwd,
   session,
   projection,
   branch,
+  pullRequestMetadata,
   resolveThreadTitle,
   onOpenThread,
 }: {
+  readonly environmentId: string;
   readonly cwd: string | undefined;
   readonly projectCwd: string | undefined;
   readonly session: ThreadSession | undefined;
   readonly projection: OrchestrationV2ThreadProjection | undefined;
   readonly branch: string | null | undefined;
+  readonly pullRequestMetadata: ThreadPullRequestMetadata | undefined;
   readonly resolveThreadTitle: (id: ThreadId) => string | undefined;
   readonly onOpenThread: (id: ThreadId) => void;
 }) {
@@ -394,6 +399,15 @@ export function ThreadGitActions({
             ? (status.refName ?? "Detached HEAD")
             : (branch ?? "Branch unavailable")}
       </Text>
+      {pullRequestMetadata && (
+        <ThreadPullRequestCard
+          environmentId={environmentId}
+          thread={pullRequestMetadata}
+          status={status ?? null}
+          session={session}
+          busy={busy}
+        />
+      )}
       {status?.isRepo && (
         <>
           <Text style={{ color: colors.muted }}>

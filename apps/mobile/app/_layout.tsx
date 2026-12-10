@@ -29,6 +29,14 @@ export default function RootLayout() {
           options={{ title: "Changes" }}
         />
         <Stack.Screen
+          name="pull-requests/[environmentId]/[projectId]/index"
+          options={{ title: "Pull requests" }}
+        />
+        <Stack.Screen
+          name="pull-requests/[environmentId]/[projectId]/[number]"
+          options={{ title: "Pull request" }}
+        />
+        <Stack.Screen
           name="thread/[environmentId]/[threadId]/terminal"
           options={{ title: "Terminal" }}
         />

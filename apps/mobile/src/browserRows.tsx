@@ -119,7 +119,8 @@ export function ThreadStatusPill({ activity }: { readonly activity: ThreadRowDat
   return <Text style={[styles.pill, { color, borderColor: color }]}>{label}</Text>;
 }
 
-function formatRelativeTime(updatedAtMs: number, nowMs: number) {
+/** Formats an update timestamp relative to the time the list was rendered. */
+export function formatRelativeTime(updatedAtMs: number, nowMs: number) {
   const minutes = Math.floor((nowMs - updatedAtMs) / 60_000);
   if (minutes < 1) return "Just now";
   if (minutes < 60) return `${minutes}m ago`;

@@ -16,7 +16,7 @@ export function ThreadActionButton({
   readonly accessibilityLabel?: string;
   readonly detail?: string;
   readonly disabled?: boolean;
-  readonly role?: "button" | "radio" | "checkbox";
+  readonly role?: "button" | "radio" | "checkbox" | "link";
   readonly checked?: boolean;
   readonly onPress: () => void;
 }) {

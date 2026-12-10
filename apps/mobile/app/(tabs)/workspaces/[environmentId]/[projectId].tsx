@@ -2,6 +2,7 @@ import { Stack, useLocalSearchParams } from "expo-router";
 import { ActivityIndicator, FlatList, Text } from "react-native";
 
 import {
+  BrowserRow,
   browserStyles,
   ConnectionIndicator,
   ThreadRow,
@@ -35,8 +36,18 @@ export default function ProjectThreadsScreen() {
         keyExtractor={(thread) => thread.id}
         renderItem={({ item }) => <ThreadRow thread={item} nowMs={nowMs} />}
         ListHeaderComponent={
-          environment && connection?.status !== "connected" ? (
-            <ConnectionIndicator status={connection?.status} />
+          environment ? (
+            <>
+              {connection?.status !== "connected" && (
+                <ConnectionIndicator status={connection?.status} />
+              )}
+              {(project || !shell) && (
+                <BrowserRow
+                  href={{ pathname: "/preview/[environmentId]", params: { environmentId } }}
+                  title="Dev servers"
+                />
+              )}
+            </>
           ) : undefined
         }
         ListEmptyComponent={

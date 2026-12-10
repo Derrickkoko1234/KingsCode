@@ -19,6 +19,8 @@ export default function RootLayout() {
           name="thread/[environmentId]/[threadId]/terminal"
           options={{ title: "Terminal" }}
         />
+        <Stack.Screen name="preview/[environmentId]/index" options={{ title: "Dev servers" }} />
+        <Stack.Screen name="preview/[environmentId]/[port]" options={{ title: "Preview" }} />
       </Stack>
       <ThreadAlertBanner />
     </MobileEnvironmentsProvider>

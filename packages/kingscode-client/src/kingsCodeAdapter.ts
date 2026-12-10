@@ -13603,6 +13603,10 @@ export function createKingsCodeRpcSessionLayer(
                 }),
         }).pipe(Effect.asVoid);
 
+        platform.onPreviewTunnelAvailable?.({
+          open: (input) => daemonClient.request("preview.open_tunnel", input),
+          close: (input) => daemonClient.request("preview.close_tunnel", input),
+        });
         return {
           client: protocolClient,
           // Read lazily: background probes replace the config after `connect` returns.

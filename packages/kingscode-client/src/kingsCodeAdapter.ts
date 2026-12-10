@@ -7849,17 +7849,19 @@ export function createKingsCodeRpcSessionLayer(
           selectConfiguredAgents(cachedAppSettings, cachedEnvHealth)
             .filter((agent) => agent.enabled)
             .map((agent) => agent.id);
-        const reprobeErroredAgentsOnOnline = () => {
-          for (const agentId of enabledAgentIds()) {
-            if (probesByAgentId.get(agentId)?.error?.trim()) {
-              runSessionFork(probeAgentInBackground(agentId, true));
+        if (!platform.skipHostMaintenance) {
+          const reprobeErroredAgentsOnOnline = () => {
+            for (const agentId of enabledAgentIds()) {
+              if (probesByAgentId.get(agentId)?.error?.trim()) {
+                runSessionFork(probeAgentInBackground(agentId, true));
+              }
             }
-          }
-        };
-        yield* Effect.acquireRelease(
-          Effect.sync(() => platform.subscribeLifecycle("online", reprobeErroredAgentsOnOnline)),
-          (unsubscribe) => Effect.sync(unsubscribe),
-        );
+          };
+          yield* Effect.acquireRelease(
+            Effect.sync(() => platform.subscribeLifecycle("online", reprobeErroredAgentsOnOnline)),
+            (unsubscribe) => Effect.sync(unsubscribe),
+          );
+        }
         const installs = createProviderInstallController({
           runDaemonRpc,
           sessionScope,
@@ -7883,7 +7885,8 @@ export function createKingsCodeRpcSessionLayer(
             ),
         });
 
-        // Probes start agent processes, so connecting does not wait for them.
+        // Each client needs provider data. Prefer the daemon's cached probes and let connecting
+        // proceed in case a cache miss has to start an agent process.
         yield* Effect.forEach(enabledAgentIds(), (agentId) =>
           probeAgentInBackground(agentId, false),
         );
@@ -7894,26 +7897,28 @@ export function createKingsCodeRpcSessionLayer(
           sessionScope,
         );
 
-        // Provider health checks (Settings → Maintenance → Background activity): re-probe the
-        // enabled agents every interval, unless the daemon reports a power policy pause.
-        yield* Effect.forkIn(
-          Effect.gen(function* () {
-            while (true) {
-              const intervalMs = providerHealthIntervalMs(cachedServerSettings);
-              yield* Effect.sleep(Duration.millis(Math.max(intervalMs, 60_000)));
-              if (intervalMs <= 0) continue;
-              const status = yield* runDaemonRpc<SystemBackgroundStatus>(
-                "system.background_status",
-              ).pipe(Effect.orElseSucceed(() => null));
-              if (status?.paused) continue;
-              const stored = yield* Effect.forEach(enabledAgentIds(), (agentId) =>
-                probeAgent(agentId, true),
-              );
-              if (stored.some(Boolean)) publishServerConfig();
-            }
-          }),
-          sessionScope,
-        );
+        if (!platform.skipHostMaintenance) {
+          // Provider health checks (Settings → Maintenance → Background activity): re-probe the
+          // enabled agents every interval, unless the daemon reports a power policy pause.
+          yield* Effect.forkIn(
+            Effect.gen(function* () {
+              while (true) {
+                const intervalMs = providerHealthIntervalMs(cachedServerSettings);
+                yield* Effect.sleep(Duration.millis(Math.max(intervalMs, 60_000)));
+                if (intervalMs <= 0) continue;
+                const status = yield* runDaemonRpc<SystemBackgroundStatus>(
+                  "system.background_status",
+                ).pipe(Effect.orElseSucceed(() => null));
+                if (status?.paused) continue;
+                const stored = yield* Effect.forEach(enabledAgentIds(), (agentId) =>
+                  probeAgent(agentId, true),
+                );
+                if (stored.some(Boolean)) publishServerConfig();
+              }
+            }),
+            sessionScope,
+          );
+        }
 
         /**
          * Reads each managed install and, for installed ones, the registry's newest release, so
@@ -8057,25 +8062,27 @@ export function createKingsCodeRpcSessionLayer(
             }
           }),
         );
-        yield* Effect.forkIn(
-          Effect.sleep(AUTO_SETTLE_FIRST_SWEEP_DELAY).pipe(
-            Effect.andThen(
-              Effect.forever(
-                Effect.tryPromise({
-                  try: () => pullRequests.syncLinkedPullRequests(),
-                  catch: (cause) =>
-                    new Cause.UnknownError(cause, "An error occurred in Effect.tryPromise"),
-                }).pipe(
-                  Effect.catch((error) =>
-                    Effect.logWarning(`Could not sync linked pull requests: ${String(error)}`),
+        if (!platform.skipHostMaintenance) {
+          yield* Effect.forkIn(
+            Effect.sleep(AUTO_SETTLE_FIRST_SWEEP_DELAY).pipe(
+              Effect.andThen(
+                Effect.forever(
+                  Effect.tryPromise({
+                    try: () => pullRequests.syncLinkedPullRequests(),
+                    catch: (cause) =>
+                      new Cause.UnknownError(cause, "An error occurred in Effect.tryPromise"),
+                  }).pipe(
+                    Effect.catch((error) =>
+                      Effect.logWarning(`Could not sync linked pull requests: ${String(error)}`),
+                    ),
+                    Effect.andThen(Effect.sleep(PULL_REQUEST_SYNC_INTERVAL_MS)),
                   ),
-                  Effect.andThen(Effect.sleep(PULL_REQUEST_SYNC_INTERVAL_MS)),
                 ),
               ),
             ),
-          ),
-          sessionScope,
-        );
+            sessionScope,
+          );
+        }
 
         // T3's server settles idle threads on its own timer; the daemon only applies
         // `auto_settle` (re-checking that no turn started after the snapshot), so the
@@ -8114,17 +8121,19 @@ export function createKingsCodeRpcSessionLayer(
             Effect.logWarning(`Could not auto-settle inactive threads: ${String(error)}`),
           ),
         );
-        // The first sweep waits a little so it stays out of the way of connecting.
-        yield* Effect.forkIn(
-          Effect.sleep(AUTO_SETTLE_FIRST_SWEEP_DELAY).pipe(
-            Effect.andThen(
-              Effect.forever(
-                sweepAutoSettle.pipe(Effect.andThen(Effect.sleep(AUTO_SETTLE_SWEEP_INTERVAL))),
+        if (!platform.skipHostMaintenance) {
+          // The first sweep waits a little so it stays out of the way of connecting.
+          yield* Effect.forkIn(
+            Effect.sleep(AUTO_SETTLE_FIRST_SWEEP_DELAY).pipe(
+              Effect.andThen(
+                Effect.forever(
+                  sweepAutoSettle.pipe(Effect.andThen(Effect.sleep(AUTO_SETTLE_SWEEP_INTERVAL))),
+                ),
               ),
             ),
-          ),
-          sessionScope,
-        );
+            sessionScope,
+          );
+        }
 
         // Ref-counts active git watcher subscriptions per workspace directory so
         // `subscribeVcsStatus` and `subscribeVcsBranch` can share one daemon watcher.

@@ -3,6 +3,7 @@ import { ActivityIndicator, FlatList, Text } from "react-native";
 
 import {
   browserStyles,
+  BrowserRow,
   ConnectionIndicator,
   ThreadRow,
   useBrowserColors,
@@ -35,9 +36,21 @@ export default function ProjectThreadsScreen() {
         keyExtractor={(thread) => thread.id}
         renderItem={({ item }) => <ThreadRow thread={item} nowMs={nowMs} />}
         ListHeaderComponent={
-          environment && connection?.status !== "connected" ? (
-            <ConnectionIndicator status={connection?.status} />
-          ) : undefined
+          <>
+            {environment && connection?.status !== "connected" && (
+              <ConnectionIndicator status={connection?.status} />
+            )}
+            {project && (
+              <BrowserRow
+                href={{
+                  pathname: "/pull-requests/[environmentId]/[projectId]",
+                  params: { environmentId, projectId },
+                }}
+                title="Pull requests"
+                disabled={!connection?.threadSession}
+              />
+            )}
+          </>
         }
         ListEmptyComponent={
           isLoading || (!shell && connection?.status === "connecting") ? (

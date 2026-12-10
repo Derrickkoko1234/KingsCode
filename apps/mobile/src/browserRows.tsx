@@ -41,19 +41,23 @@ export function BrowserRow({
   href,
   title,
   children,
+  disabled = false,
 }: {
   readonly href: Href;
   readonly title: string;
   readonly children?: ReactNode;
+  readonly disabled?: boolean;
 }) {
   const colors = useBrowserColors();
   return (
     <Link href={href} asChild>
       <Pressable
         accessibilityRole="link"
+        accessibilityState={{ disabled }}
+        disabled={disabled}
         style={({ pressed }) => [
           styles.row,
-          { borderColor: colors.line, opacity: pressed ? 0.6 : 1 },
+          { borderColor: colors.line, opacity: pressed || disabled ? 0.6 : 1 },
         ]}
       >
         <View style={styles.rowBody}>
@@ -110,7 +114,8 @@ export function ThreadStatusPill({ activity }: { readonly activity: ThreadRowDat
   return <Text style={[styles.pill, { color, borderColor: color }]}>{label}</Text>;
 }
 
-function formatRelativeTime(updatedAtMs: number, nowMs: number) {
+/** Formats an update timestamp relative to the time the list was rendered. */
+export function formatRelativeTime(updatedAtMs: number, nowMs: number) {
   const minutes = Math.floor((nowMs - updatedAtMs) / 60_000);
   if (minutes < 1) return "Just now";
   if (minutes < 60) return `${minutes}m ago`;

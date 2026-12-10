@@ -13,6 +13,7 @@ import {
   AuthStandardClientScopes,
   ORCHESTRATION_V2_WS_METHODS,
   WS_METHODS,
+  type GitRunStackedActionResult,
   type OrchestrationV2ShellSnapshot,
   type ThreadId,
   type VcsStatusResult,
@@ -151,7 +152,7 @@ export async function connectDaemonRoute(
         const disconnected = () => new Error("The machine is disconnected.");
         if (commandSignal.aborted) throw disconnected();
         try {
-          await Effect.runPromise(command(), { signal: commandSignal });
+          return await Effect.runPromise(command(), { signal: commandSignal });
         } catch (error) {
           if (commandSignal.aborted) throw disconnected();
           throw error;
@@ -200,9 +201,15 @@ export async function connectDaemonRoute(
           // This is the loader behind web's history HTTP layer. It pages on this socket.
           loadKingsCodeThreadHistoryPage({ threadId, cursor, httpBaseUrl: url.origin }),
         dispatch: (command) =>
-          runCommand(() => session.client[ORCHESTRATION_V2_WS_METHODS.dispatchCommand](command)),
+          runCommand(() =>
+            session.client[ORCHESTRATION_V2_WS_METHODS.dispatchCommand](command).pipe(
+              Effect.asVoid,
+            ),
+          ),
         answerSecret: (input) =>
-          runCommand(() => session.client[WS_METHODS.secretsAnswerRequest](input)),
+          runCommand(() =>
+            session.client[WS_METHODS.secretsAnswerRequest](input).pipe(Effect.asVoid),
+          ),
         getFullThreadDiff: (input, signal) =>
           Effect.runPromise(session.client[ORCHESTRATION_V2_WS_METHODS.getFullThreadDiff](input), {
             signal,
@@ -220,7 +227,6 @@ export async function connectDaemonRoute(
           let status: VcsStatusResult | null = null;
           const followStatus = session.client[WS_METHODS.subscribeVcsStatus]({
             cwd,
-            includeRemote: false,
           }).pipe(
             Stream.runForEach((event) =>
               Effect.sync(() => {
@@ -236,6 +242,35 @@ export async function connectDaemonRoute(
           void Effect.runPromise(followStatus, { signal: subscription.signal }).then(end, end);
           return unsubscribe;
         },
+        runGitAction(input, onProgress) {
+          let result: GitRunStackedActionResult | undefined;
+          return runCommand(() =>
+            session.client[WS_METHODS.gitRunStackedAction](input).pipe(
+              Stream.runForEach((event) =>
+                Effect.sync(() => onProgress(event)).pipe(
+                  Effect.andThen(() => {
+                    if (event.kind === "action_finished") result = event.result;
+                    if (event.kind !== "action_failed") return Effect.void;
+                    const detail =
+                      event.reason === "timeout"
+                        ? `${event.message} The action may still finish on the machine.`
+                        : event.message;
+                    return Effect.fail(new Error(detail));
+                  }),
+                ),
+              ),
+              Effect.flatMap(() =>
+                result
+                  ? Effect.succeed(result)
+                  : Effect.fail(new Error("Git action ended without a result.")),
+              ),
+            ),
+          );
+        },
+        pull: (cwd) => runCommand(() => session.client[WS_METHODS.vcsPull]({ cwd })),
+        listRefs: (input) => runCommand(() => session.client[WS_METHODS.vcsListRefs](input)),
+        switchRef: (input) => runCommand(() => session.client[WS_METHODS.vcsSwitchRef](input)),
+        createRef: (input) => runCommand(() => session.client[WS_METHODS.vcsCreateRef](input)),
       };
       const followShell = session.client[ORCHESTRATION_V2_WS_METHODS.subscribeShell]({}).pipe(
         Stream.runForEachArray((items) =>

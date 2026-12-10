@@ -30,6 +30,8 @@ export function ThreadChangesList({
       style={browserStyles.screen}
       contentContainerStyle={browserStyles.content}
       data={files}
+      automaticallyAdjustKeyboardInsets
+      keyboardShouldPersistTaps="handled"
       ListHeaderComponent={header}
       keyExtractor={(file) => file.key}
       renderItem={({ item }) => {

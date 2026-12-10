@@ -1,0 +1,204 @@
+import type { VcsRef } from "@t3tools/contracts";
+import { sanitizeNewRefName } from "@t3tools/shared/git";
+import { useEffect, useState } from "react";
+import {
+  ActivityIndicator,
+  FlatList,
+  KeyboardAvoidingView,
+  Modal,
+  Platform,
+  StyleSheet,
+  Text,
+  TextInput,
+  View,
+} from "react-native";
+import { SafeAreaView } from "react-native-safe-area-context";
+
+import { useBrowserColors } from "./browserRows.tsx";
+import { ThreadActionButton } from "./threadActionButton.tsx";
+import { newBranchName } from "./threadGitActions.ts";
+import type { ThreadSession } from "./watchThread.ts";
+
+interface BranchSheetProps {
+  readonly session: ThreadSession;
+  readonly cwd: string;
+  readonly branch: string | null;
+  readonly disabled: boolean;
+  readonly onClose: () => void;
+  readonly onSwitch: (ref: VcsRef) => void;
+  readonly onCreate: (name: string) => void;
+  readonly switchBlockedReason: (ref: VcsRef) => string | undefined;
+}
+
+/** Searches refs on the connected machine and keeps the branch results in a native sheet. */
+export function ThreadBranchSheet(props: BranchSheetProps) {
+  const { branch, disabled, onClose } = props;
+  const colors = useBrowserColors();
+  const [query, setQuery] = useState("");
+  const search = sanitizeNewRefName(query);
+  return (
+    <Modal animationType="slide" presentationStyle="pageSheet" onRequestClose={onClose}>
+      <SafeAreaView style={[styles.screen, { backgroundColor: colors.background }]}>
+        <KeyboardAvoidingView
+          style={styles.screen}
+          behavior={Platform.OS === "ios" ? "padding" : undefined}
+        >
+          <View style={styles.heading}>
+            <Text accessibilityRole="header" style={[styles.title, { color: colors.text }]}>
+              Branches
+            </Text>
+            <ThreadActionButton label="Close" onPress={onClose} />
+          </View>
+          <Text style={{ color: colors.muted }}>Current branch · {branch ?? "Detached HEAD"}</Text>
+          <TextInput
+            accessibilityLabel="Search branches or enter a new branch name"
+            autoCapitalize="none"
+            autoCorrect={false}
+            editable={!disabled}
+            maxLength={256}
+            onChangeText={setQuery}
+            placeholder="Search or enter a new branch name"
+            placeholderTextColor={colors.muted}
+            style={[styles.input, { color: colors.text, borderColor: colors.line }]}
+            value={query}
+          />
+          <BranchResults key={search} {...props} search={search} />
+        </KeyboardAvoidingView>
+      </SafeAreaView>
+    </Modal>
+  );
+}
+
+function BranchResults({
+  session,
+  cwd,
+  branch,
+  disabled,
+  onSwitch,
+  onCreate,
+  switchBlockedReason,
+  search,
+}: BranchSheetProps & { readonly search: string }) {
+  const colors = useBrowserColors();
+  const [cursor, setCursor] = useState<number>();
+  const [retryCount, setRetryCount] = useState(0);
+  const [result, setResult] = useState<{
+    readonly cursor: number | undefined;
+    readonly retryCount: number;
+    readonly refs: readonly VcsRef[];
+    readonly nextCursor: number | null;
+    readonly error?: string;
+  }>();
+  useEffect(() => {
+    let active = true;
+    const timer = setTimeout(
+      () => {
+        void session.listRefs({ cwd, limit: 50, ...(search && { query: search }), cursor }).then(
+          (page) => {
+            if (!active) return;
+            setResult((previous) => {
+              const refs = new Map((previous?.refs ?? []).map((ref) => [ref.name, ref]));
+              for (const ref of page.refs) refs.set(ref.name, ref);
+              return { cursor, retryCount, refs: [...refs.values()], nextCursor: page.nextCursor };
+            });
+          },
+          (error: unknown) => {
+            if (!active) return;
+            setResult((previous) => ({
+              cursor,
+              retryCount,
+              refs: previous?.refs ?? [],
+              nextCursor: null,
+              error: error instanceof Error ? error.message : "Could not load branches.",
+            }));
+          },
+        );
+      },
+      search && cursor === undefined ? 250 : 0,
+    );
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
+  }, [session, cwd, search, cursor, retryCount]);
+
+  const pending = !result || result.cursor !== cursor || result.retryCount !== retryCount;
+  const createName =
+    result && !pending && !result.error ? newBranchName(search, result.refs) : null;
+  const nextCursor = result?.nextCursor ?? null;
+  return (
+    <FlatList
+      data={result?.refs}
+      keyExtractor={(ref) => ref.name}
+      keyboardShouldPersistTaps="handled"
+      renderItem={({ item }) => {
+        const current = !item.isRemote && item.name === branch;
+        const blocked = switchBlockedReason(item);
+        return (
+          <View style={styles.row}>
+            <ThreadActionButton
+              label={item.name}
+              detail={
+                current ? "Current branch" : (blocked ?? (item.isRemote ? "Remote ref" : undefined))
+              }
+              disabled={disabled || current || blocked !== undefined}
+              onPress={() => onSwitch(item)}
+            />
+          </View>
+        );
+      }}
+      ListFooterComponent={
+        <View style={styles.row}>
+          {pending ? (
+            <ActivityIndicator accessibilityLabel="Loading branches" />
+          ) : result?.error ? (
+            <>
+              <Text accessibilityRole="alert" style={{ color: colors.action }}>
+                {result.error}
+              </Text>
+              <ThreadActionButton
+                label="Retry branches"
+                disabled={disabled}
+                onPress={() => setRetryCount((count) => count + 1)}
+              />
+            </>
+          ) : (
+            <>
+              {result?.refs.length === 0 && (
+                <Text style={{ color: colors.muted }}>No matching branches.</Text>
+              )}
+              {nextCursor !== null && nextCursor !== cursor && (
+                <ThreadActionButton
+                  label="Load more branches"
+                  disabled={disabled}
+                  onPress={() => setCursor(nextCursor)}
+                />
+              )}
+              {createName && (
+                <ThreadActionButton
+                  label={`Create and switch to ${createName}`}
+                  disabled={disabled}
+                  onPress={() => onCreate(createName)}
+                />
+              )}
+            </>
+          )}
+        </View>
+      }
+    />
+  );
+}
+
+const styles = StyleSheet.create({
+  screen: { flex: 1, paddingHorizontal: 16, gap: 10 },
+  heading: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "center",
+    paddingTop: 12,
+    gap: 8,
+  },
+  title: { fontSize: 21, fontWeight: "700" },
+  input: { minHeight: 44, borderWidth: 1, borderRadius: 8, padding: 10 },
+  row: { paddingVertical: 4, gap: 8 },
+});

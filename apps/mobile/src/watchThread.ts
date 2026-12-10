@@ -6,6 +6,9 @@ import {
   type ThreadStreamState,
 } from "@t3tools/client-runtime/state/thread-stream";
 import type {
+  GitActionProgressEvent,
+  GitRunStackedActionInput,
+  GitRunStackedActionResult,
   OrchestrationGetFullThreadDiffInput,
   OrchestrationGetFullThreadDiffResult,
   OrchestrationGetTurnDiffInput,
@@ -15,7 +18,14 @@ import type {
   OrchestrationV2ThreadStreamItem,
   SecretRequestAnswerInput,
   ThreadId,
+  VcsCreateRefInput,
+  VcsCreateRefResult,
+  VcsListRefsInput,
+  VcsListRefsResult,
+  VcsPullResult,
   VcsStatusResult,
+  VcsSwitchRefInput,
+  VcsSwitchRefResult,
 } from "@t3tools/contracts";
 
 export interface ThreadSession {
@@ -43,6 +53,14 @@ export interface ThreadSession {
     onStatus: (status: VcsStatusResult) => void,
     onError: () => void,
   ) => () => void;
+  readonly runGitAction: (
+    input: GitRunStackedActionInput,
+    onProgress: (event: GitActionProgressEvent) => void,
+  ) => Promise<GitRunStackedActionResult>;
+  readonly pull: (cwd: string) => Promise<VcsPullResult>;
+  readonly listRefs: (input: VcsListRefsInput) => Promise<VcsListRefsResult>;
+  readonly switchRef: (input: VcsSwitchRefInput) => Promise<VcsSwitchRefResult>;
+  readonly createRef: (input: VcsCreateRefInput) => Promise<VcsCreateRefResult>;
 }
 
 export interface ThreadView {

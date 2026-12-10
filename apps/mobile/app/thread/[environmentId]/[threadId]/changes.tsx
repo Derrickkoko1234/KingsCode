@@ -1,5 +1,5 @@
-import { ThreadId, type VcsStatusResult } from "@t3tools/contracts";
-import { useLocalSearchParams } from "expo-router";
+import { ThreadId } from "@t3tools/contracts";
+import { useLocalSearchParams, useRouter } from "expo-router";
 import { useEffect, useMemo, useState } from "react";
 import { ActivityIndicator, StyleSheet, Text, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
@@ -13,6 +13,7 @@ import { useMobileEnvironments } from "../../../../src/mobileEnvironments.tsx";
 import { ThreadActionButton } from "../../../../src/threadActionButton.tsx";
 import { indexThreadChanges, selectCheckpointDiffRange } from "../../../../src/threadChanges.ts";
 import { ThreadChangesList } from "../../../../src/threadChangesView.tsx";
+import { ThreadGitActions } from "../../../../src/threadGitActionsView.tsx";
 import type { ConnectionSnapshot } from "../../../../src/watchEnvironment.ts";
 import {
   initialThreadView,
@@ -56,6 +57,7 @@ export default function ChangesScreen() {
     <SafeAreaView edges={["bottom", "left", "right"]} style={screenStyle}>
       <ChangesDetail
         key={JSON.stringify([environmentId, threadId, runId])}
+        environmentId={environmentId}
         threadId={ThreadId.make(threadId)}
         runId={runId}
         connection={connections[environmentId]}
@@ -65,14 +67,17 @@ export default function ChangesScreen() {
 }
 
 function ChangesDetail({
+  environmentId,
   threadId,
   runId,
   connection,
 }: {
+  readonly environmentId: string;
   readonly threadId: ThreadId;
   readonly runId: string | undefined;
   readonly connection: ConnectionSnapshot | undefined;
 }) {
+  const router = useRouter();
   const colors = useBrowserColors();
   const [retryCount, setRetryCount] = useState(0);
   const session = connection?.threadSession;
@@ -134,10 +139,10 @@ function ChangesDetail({
   }, [session, threadId, fromTurnCount, turnCount, retryCount]);
 
   const shell = connection?.shell;
-  const metadata =
-    projection?.thread ??
+  const threadShell =
     shell?.threads.find(({ id }) => id === threadId) ??
     shell?.archivedThreads.find(({ id }) => id === threadId);
+  const metadata = projection?.thread ?? threadShell;
   const project = shell?.projects.find(({ id }) => id === metadata?.projectId);
   const cwd = metadata?.worktreePath ?? project?.workspaceRoot;
   const currentDiff =
@@ -175,7 +180,23 @@ function ChangesDetail({
               </Text>
             )}
           </View>
-          <WorkspaceStatus key={cwd} cwd={cwd} session={session} branch={metadata?.branch} />
+          <ThreadGitActions
+            cwd={cwd}
+            projectCwd={project?.workspaceRoot}
+            session={session}
+            projection={view?.status === "live" ? (projection ?? undefined) : undefined}
+            branch={metadata?.branch}
+            resolveThreadTitle={(id) =>
+              shell?.threads.find((thread) => thread.id === id)?.title ??
+              shell?.archivedThreads.find((thread) => thread.id === id)?.title
+            }
+            onOpenThread={(id) =>
+              router.navigate({
+                pathname: "/thread/[environmentId]/[threadId]",
+                params: { environmentId, threadId: id },
+              })
+            }
+          />
           {changes && (
             <Text style={{ color: colors.text }}>
               {changes.files.length} {changes.files.length === 1 ? "file" : "files"} changed · +
@@ -223,71 +244,6 @@ function ChangesDetail({
         </View>
       }
     />
-  );
-}
-
-function WorkspaceStatus({
-  cwd,
-  session,
-  branch,
-}: {
-  readonly cwd: string | undefined;
-  readonly session: ThreadSession | undefined;
-  readonly branch: string | null | undefined;
-}) {
-  const colors = useBrowserColors();
-  const [retryCount, setRetryCount] = useState(0);
-  const [result, setResult] = useState<{
-    readonly session: ThreadSession;
-    readonly retryCount: number;
-    readonly status: VcsStatusResult | null;
-  }>();
-  useEffect(() => {
-    if (!cwd || !session) return;
-    return session.subscribeGitStatus(
-      cwd,
-      (status) => setResult({ session, retryCount, status }),
-      () => setResult({ session, retryCount, status: null }),
-    );
-  }, [cwd, session, retryCount]);
-  const status =
-    result?.session === session && result?.retryCount === retryCount ? result.status : undefined;
-  const branchName = status ? status.refName : branch;
-  return (
-    <>
-      <Text style={{ color: colors.muted }}>
-        {status?.isRepo === false
-          ? "No Git repository"
-          : (branchName ?? (status ? "Detached HEAD" : "Branch unavailable"))}
-      </Text>
-      {status?.isRepo && (
-        <>
-          <Text style={{ color: colors.muted }}>
-            {status.hasUpstream
-              ? `${status.aheadCount} ahead · ${status.behindCount} behind`
-              : "No upstream branch"}
-          </Text>
-          <Text style={{ color: colors.muted }}>
-            Working tree · {status.workingTree.files.length} changed · +
-            {status.workingTree.insertions} −{status.workingTree.deletions}
-          </Text>
-        </>
-      )}
-      {session && cwd && status === undefined && (
-        <Text style={{ color: colors.muted }}>Loading Git status…</Text>
-      )}
-      {status === null && (
-        <View style={styles.error}>
-          <Text accessibilityRole="alert" style={{ color: colors.text }}>
-            Git status unavailable.
-          </Text>
-          <ThreadActionButton
-            label="Retry Git status"
-            onPress={() => setRetryCount((count) => count + 1)}
-          />
-        </View>
-      )}
-    </>
   );
 }
 

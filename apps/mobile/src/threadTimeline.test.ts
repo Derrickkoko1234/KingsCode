@@ -351,6 +351,21 @@ function makeSession(loadHistory: ThreadSession["loadHistory"]) {
     subscribeGitStatus() {
       throw new Error("Unexpected Git status subscription.");
     },
+    async runGitAction() {
+      throw new Error("Unexpected Git action.");
+    },
+    async pull() {
+      throw new Error("Unexpected Git pull.");
+    },
+    async listRefs() {
+      throw new Error("Unexpected Git ref listing.");
+    },
+    async switchRef() {
+      throw new Error("Unexpected Git ref switch.");
+    },
+    async createRef() {
+      throw new Error("Unexpected Git ref creation.");
+    },
   };
   return {
     session,

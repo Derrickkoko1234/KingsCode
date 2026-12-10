@@ -15,6 +15,7 @@ import {
   DEFAULT_MAX_TERMINAL_BUFFER_BYTES,
   ORCHESTRATION_V2_WS_METHODS,
   WS_METHODS,
+  type GitRunStackedActionResult,
   type OrchestrationV2ShellSnapshot,
   type TerminalSummary,
   type ThreadId,
@@ -222,10 +223,14 @@ export async function connectDaemonRoute(
           loadKingsCodeThreadHistoryPage({ threadId, cursor, httpBaseUrl: url.origin }),
         dispatch: (command) =>
           runCommand(() =>
-            Effect.asVoid(session.client[ORCHESTRATION_V2_WS_METHODS.dispatchCommand](command)),
+            session.client[ORCHESTRATION_V2_WS_METHODS.dispatchCommand](command).pipe(
+              Effect.asVoid,
+            ),
           ),
         answerSecret: (input) =>
-          runCommand(() => session.client[WS_METHODS.secretsAnswerRequest](input)),
+          runCommand(() =>
+            session.client[WS_METHODS.secretsAnswerRequest](input).pipe(Effect.asVoid),
+          ),
         getFullThreadDiff: (input, signal) =>
           Effect.runPromise(session.client[ORCHESTRATION_V2_WS_METHODS.getFullThreadDiff](input), {
             signal,
@@ -237,7 +242,7 @@ export async function connectDaemonRoute(
         subscribeGitStatus(cwd, onStatus, onError) {
           let status: VcsStatusResult | null = null;
           return runSubscription(
-            session.client[WS_METHODS.subscribeVcsStatus]({ cwd, includeRemote: false }),
+            session.client[WS_METHODS.subscribeVcsStatus]({ cwd }),
             (event) => {
               status = applyGitStatusStreamEvent(status, event);
               onStatus(status);
@@ -245,6 +250,35 @@ export async function connectDaemonRoute(
             onError,
           );
         },
+        runGitAction(input, onProgress) {
+          let result: GitRunStackedActionResult | undefined;
+          return runCommand(() =>
+            session.client[WS_METHODS.gitRunStackedAction](input).pipe(
+              Stream.runForEach((event) =>
+                Effect.sync(() => onProgress(event)).pipe(
+                  Effect.andThen(() => {
+                    if (event.kind === "action_finished") result = event.result;
+                    if (event.kind !== "action_failed") return Effect.void;
+                    const detail =
+                      event.reason === "timeout"
+                        ? `${event.message} The action may still finish on the machine.`
+                        : event.message;
+                    return Effect.fail(new Error(detail));
+                  }),
+                ),
+              ),
+              Effect.flatMap(() =>
+                result
+                  ? Effect.succeed(result)
+                  : Effect.fail(new Error("Git action ended without a result.")),
+              ),
+            ),
+          );
+        },
+        pull: (cwd) => runCommand(() => session.client[WS_METHODS.vcsPull]({ cwd })),
+        listRefs: (input) => runCommand(() => session.client[WS_METHODS.vcsListRefs](input)),
+        switchRef: (input) => runCommand(() => session.client[WS_METHODS.vcsSwitchRef](input)),
+        createRef: (input) => runCommand(() => session.client[WS_METHODS.vcsCreateRef](input)),
         listTerminals(threadId, onList, onError) {
           let terminals: readonly TerminalSummary[] = [];
           let hasSnapshot = false;

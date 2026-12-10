@@ -1087,6 +1087,109 @@ describe("kingsCodeAdapter", () => {
     expect(installedButFailing).toMatchObject({ status: "warning", message: "Timed out" });
   });
 
+  it.each([
+    { mode: "companion", companion: true },
+    { mode: "default", companion: false },
+  ])("starts the expected session jobs in $mode mode", async ({ companion }) => {
+    const probe = sampleClaudeProbe({ agentId: "opencode", configOptions: [], error: "Timed out" });
+    const appSettings = sampleAppSettings();
+    const inactiveThread = baseRetryThread({ status: "idle" });
+    const request = vi.fn(async (method: string, _params: unknown) => {
+      switch (method) {
+        case "system.info":
+          return sampleSystemInfo();
+        case "system.env_health":
+          return sampleEnvHealth();
+        case "system.settings_get":
+          return {
+            settings: {
+              ...appSettings,
+              acpAgents: appSettings.acpAgents.filter((agent) => agent.id === probe.agentId),
+            },
+          } satisfies SystemSettingsGetResult;
+        case "system.ui_settings_get":
+          return { settings: { enableProviderUpdateChecks: false } };
+        case "system.keybindings_get":
+          return { rules: [] };
+        case "agent.probe":
+          return { probe };
+        case "agent.list_skills":
+          return { agents: [] };
+        case "system.background_status":
+          return { paused: false };
+        case "thread.list":
+          return { threads: [inactiveThread] };
+        case "thread.organize":
+          return { thread: inactiveThread };
+        default:
+          throw new Error(`Unexpected mock RPC method: ${method}`);
+      }
+    });
+    const mockClient = {
+      ensureConnected: async () => undefined,
+      request,
+    } as unknown as KingsCodeDaemonClient;
+    const onlineListeners = new Set<() => void>();
+    const layer = createKingsCodeRpcSessionLayer(
+      {
+        ...testKingsCodePlatform,
+        ...(companion ? { skipHostMaintenance: true } : {}),
+        subscribeLifecycle(event, listener) {
+          if (event === "online") onlineListeners.add(listener);
+          return () => onlineListeners.delete(listener);
+        },
+      },
+      mockClient,
+    );
+    const probeCalls = () => request.mock.calls.filter(([method]) => method === "agent.probe");
+    const refreshProbe = ["agent.probe", { agentId: probe.agentId, refresh: true }];
+
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    vi.setSystemTime(new Date("2026-12-01T00:00:00Z"));
+    try {
+      await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const factory = yield* RpcSessionFactory;
+            const session = yield* factory.connect(preparedKingsCodeConnection());
+            yield* Effect.promise(() => vi.advanceTimersByTimeAsync(0));
+            expect(probeCalls()).toEqual([
+              ["agent.probe", { agentId: probe.agentId, refresh: false }],
+            ]);
+            const config = yield* session.initialConfig;
+            expect(
+              config.providers.find((provider) => provider.instanceId === probe.agentId),
+            ).toMatchObject({ version: probe.agentVersion, message: probe.error });
+            expect(request).toHaveBeenCalledWith("agent.list_skills", {
+              agentIds: [probe.agentId],
+            });
+
+            expect(onlineListeners.size).toBe(companion ? 0 : 1);
+            for (const listener of onlineListeners) listener();
+            yield* Effect.promise(() => vi.advanceTimersByTimeAsync(0));
+            expect(probeCalls().slice(1)).toEqual(companion ? [] : [refreshProbe]);
+
+            yield* Effect.promise(() => vi.advanceTimersByTimeAsync(6 * 60_000));
+            expect(probeCalls().slice(1)).toEqual(companion ? [] : [refreshProbe, refreshProbe]);
+            if (companion) {
+              expect(request).not.toHaveBeenCalledWith("system.background_status", {});
+              expect(request).not.toHaveBeenCalledWith("thread.list", expect.anything());
+              expect(request).not.toHaveBeenCalledWith("thread.organize", expect.anything());
+            } else {
+              expect(request).toHaveBeenCalledWith("thread.list", { includeArchived: true });
+              expect(request).toHaveBeenCalledWith("thread.organize", {
+                threadId: inactiveThread.id,
+                action: { action: "auto_settle", snapshot_at_ms: expect.any(Number) },
+              });
+            }
+          }),
+        ).pipe(Effect.provide(layer)),
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("signs in through the daemon's login command and verifies with a fresh probe", async () => {
     const calls: Array<{ readonly method: string; readonly params: unknown }> = [];
     const login = (overrides: Partial<AgentLogin>): AgentLogin => ({

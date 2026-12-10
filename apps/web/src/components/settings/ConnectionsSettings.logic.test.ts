@@ -67,6 +67,13 @@ describe("resolveCurrentOriginPairingUrl", () => {
   ])("from %s", (href, expected) => {
     expect(resolveCurrentOriginPairingUrl("abc", href)).toBe(expected);
   });
+
+  it("includes available alternates on a current-origin link", () => {
+    const alternate = "http://192.168.1.20:3773";
+    expect(
+      resolveCurrentOriginPairingUrl("abc", "https://proxy.example.com/settings", [alternate]),
+    ).toBe("https://proxy.example.com/pair#token=abc&route=http%3A%2F%2F192.168.1.20%3A3773");
+  });
 });
 
 describe("resolveTailscaleServeBaseUrl", () => {
@@ -280,6 +287,7 @@ describe("direct advertised endpoint pairing URLs", () => {
         credential: "PAIR-LAN-123",
         httpBaseUrl: "http://192.168.1.44:43123/",
         wsBaseUrl: "ws://192.168.1.44:43123/",
+        routes: ["http://192.168.1.44:43123"],
       });
 
       // Even when hostedHttpsApp is "compatible", cloudRelay is off so the link targets the
@@ -287,8 +295,11 @@ describe("direct advertised endpoint pairing URLs", () => {
       const tailscaleUrl = resolveAdvertisedEndpointPairingUrl(
         tailscaleHttpsEndpoint,
         "PAIR-TS-456",
+        [lanEndpoint.httpBaseUrl, tailscaleHttpsEndpoint.httpBaseUrl],
       );
-      expect(tailscaleUrl).toBe("https://mac.tailnet.ts.net:8443/pair#token=PAIR-TS-456");
+      expect(tailscaleUrl).toBe(
+        "https://mac.tailnet.ts.net:8443/pair#token=PAIR-TS-456&route=http%3A%2F%2F192.168.1.44%3A43123",
+      );
       expect(parsePairingUrlFields(tailscaleUrl)).toEqual({
         host: "https://mac.tailnet.ts.net:8443",
         pairingCode: "PAIR-TS-456",
@@ -297,6 +308,7 @@ describe("direct advertised endpoint pairing URLs", () => {
         credential: "PAIR-TS-456",
         httpBaseUrl: "https://mac.tailnet.ts.net:8443/",
         wsBaseUrl: "wss://mac.tailnet.ts.net:8443/",
+        routes: ["https://mac.tailnet.ts.net:8443", "http://192.168.1.44:43123"],
       });
 
       // Query-parameter and kingscode://pair app-link forms parse back identically.
@@ -309,6 +321,7 @@ describe("direct advertised endpoint pairing URLs", () => {
         credential: "PAIR-QUERY-789",
         httpBaseUrl: "https://mac.tailnet.ts.net:8443/",
         wsBaseUrl: "wss://mac.tailnet.ts.net:8443/",
+        routes: ["https://mac.tailnet.ts.net:8443"],
       });
       expect(parsePairingUrlFields(buildPairingAppLink(tailscaleUrl))).toEqual({
         host: "https://mac.tailnet.ts.net:8443",

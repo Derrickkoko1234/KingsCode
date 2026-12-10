@@ -169,15 +169,20 @@ const PairingLinkListRow = memo(function PairingLinkListRow({
   const [qrEndpointId, setQrEndpointId] = useState<string | null>(null);
   const qrPanelId = useId();
 
-  const currentOriginPairingUrl = credential ? resolveCurrentOriginPairingUrl(credential) : null;
+  const alternateRoutes = endpoints
+    .filter((endpoint) => endpoint.status === "available" && endpoint.reachability !== "loopback")
+    .map((endpoint) => endpoint.httpBaseUrl);
+  const currentOriginPairingUrl = credential
+    ? resolveCurrentOriginPairingUrl(credential, undefined, alternateRoutes)
+    : null;
   const hostedPairingUrl =
     KINGSCODE_SUPPORTS.cloudRelay && credential && endpointUrl != null && endpointUrl !== ""
-      ? resolveHostedPairingUrl(endpointUrl, credential)
+      ? resolveHostedPairingUrl(endpointUrl, credential, alternateRoutes)
       : null;
   const endpointPairingUrl = (() => {
     const endpoint = selectPairingEndpoint(endpoints, defaultEndpointKey);
     return endpoint && credential
-      ? resolveAdvertisedEndpointPairingUrl(endpoint, credential)
+      ? resolveAdvertisedEndpointPairingUrl(endpoint, credential, alternateRoutes)
       : null;
   })();
   const endpointCopyOptions = (() => {
@@ -194,7 +199,7 @@ const PairingLinkListRow = memo(function PairingLinkListRow({
       if (endpoint.status === "unavailable") {
         continue;
       }
-      const url = resolveAdvertisedEndpointPairingUrl(endpoint, credential);
+      const url = resolveAdvertisedEndpointPairingUrl(endpoint, credential, alternateRoutes);
       options.push({
         id: endpoint.id,
         preferenceKey: endpointDefaultPreferenceKey(endpoint),
@@ -209,7 +214,7 @@ const PairingLinkListRow = memo(function PairingLinkListRow({
   const shareablePairingUrl =
     endpointPairingUrl ??
     (credential && endpointUrl != null && endpointUrl !== ""
-      ? (hostedPairingUrl ?? resolveDesktopPairingUrl(endpointUrl, credential))
+      ? (hostedPairingUrl ?? resolveDesktopPairingUrl(endpointUrl, credential, alternateRoutes))
       : servedByEnvironment
         ? currentOriginPairingUrl
         : null);

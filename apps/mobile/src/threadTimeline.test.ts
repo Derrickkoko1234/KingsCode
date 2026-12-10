@@ -330,7 +330,7 @@ function makeSession(loadHistory: ThreadSession["loadHistory"]) {
   let onItems: Parameters<ThreadSession["subscribe"]>[1] | undefined;
   let onEnd: Parameters<ThreadSession["subscribe"]>[2] | undefined;
   let unsubscribed = false;
-  const session: ThreadSession = {
+  const session: Parameters<typeof watchThread>[0] = {
     subscribe(id, receive, end) {
       assert.equal(id, threadId);
       onItems = receive;
@@ -340,17 +340,6 @@ function makeSession(loadHistory: ThreadSession["loadHistory"]) {
       };
     },
     loadHistory,
-    async dispatch() {},
-    async answerSecret() {},
-    async getFullThreadDiff() {
-      throw new Error("Unexpected diff request.");
-    },
-    async getTurnDiff() {
-      throw new Error("Unexpected diff request.");
-    },
-    subscribeGitStatus() {
-      throw new Error("Unexpected Git status subscription.");
-    },
   };
   return {
     session,

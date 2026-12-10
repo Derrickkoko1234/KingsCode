@@ -3153,9 +3153,13 @@ function mapDaemonPtySummary(s: PtySummary): TerminalSummary {
   };
 }
 
-function mapDaemonPtySnapshot(s: PtySessionSnapshot): TerminalSessionSnapshot {
-  const historyBytes = decodeBase64Bytes(s.historyBase64);
-  const history = new TextDecoder("utf-8", { ignoreBOM: true }).decode(historyBytes);
+function mapDaemonPtySnapshot(
+  s: PtySessionSnapshot,
+  binaryOutput = false,
+): TerminalSessionSnapshot {
+  const history = binaryOutput
+    ? ""
+    : new TextDecoder("utf-8", { ignoreBOM: true }).decode(decodeBase64Bytes(s.historyBase64));
   return {
     threadId: ThreadId.make(s.threadId),
     terminalId: s.terminalId,
@@ -3165,6 +3169,7 @@ function mapDaemonPtySnapshot(s: PtySessionSnapshot): TerminalSessionSnapshot {
     pid: s.pid,
     supportsConditionalWrites: false,
     history,
+    ...(binaryOutput ? { historyBase64: s.historyBase64 } : {}),
     exitCode: s.exitCode,
     exitSignal: s.exitSignal,
     label: s.label,
@@ -8176,10 +8181,14 @@ export function createKingsCodeRpcSessionLayer(
                 let unlistenBinary: (() => void) | null = null;
                 let unlistenTopic: (() => void) | null = null;
                 let creditAccum = 0;
-                const utf8Decoder = new TextDecoder("utf-8", { ignoreBOM: true });
+                const attachInput = input as TerminalAttachInput;
+                const binaryOutput = mode === "attach" && attachInput.binaryOutput === true;
+                const utf8Decoder = binaryOutput
+                  ? null
+                  : new TextDecoder("utf-8", { ignoreBOM: true });
 
                 const flushDecoderTail = () => {
-                  const tail = utf8Decoder.decode();
+                  const tail = utf8Decoder?.decode() ?? "";
                   if (tail.length > 0) {
                     Queue.offerUnsafe(queue, {
                       type: "output",
@@ -8191,7 +8200,6 @@ export function createKingsCodeRpcSessionLayer(
                 };
 
                 const rpcMethod = mode === "attach" ? "pty.attach" : "pty.observe";
-                const attachInput = input as TerminalAttachInput;
                 const rpcParams =
                   mode === "attach"
                     ? {
@@ -8248,7 +8256,7 @@ export function createKingsCodeRpcSessionLayer(
                                 type: "restarted",
                                 threadId: ev.threadId,
                                 terminalId: ev.terminalId,
-                                snapshot: mapDaemonPtySnapshot(ev.snapshot),
+                                snapshot: mapDaemonPtySnapshot(ev.snapshot, binaryOutput),
                               });
                             }
                             return;
@@ -8307,13 +8315,14 @@ export function createKingsCodeRpcSessionLayer(
 
                     unlistenBinary = daemonClient.subscribePtyBinary(activePtyId, (chunk) => {
                       if (!active) return;
-                      const decoded = utf8Decoder.decode(chunk, { stream: true });
-                      if (decoded.length > 0) {
+                      const decoded = utf8Decoder?.decode(chunk, { stream: true }) ?? "";
+                      if (binaryOutput || decoded.length > 0) {
                         Queue.offerUnsafe(queue, {
                           type: "output",
                           threadId: input.threadId,
                           terminalId: input.terminalId,
                           data: decoded,
+                          ...(binaryOutput ? { dataBase64: encodeBytesToBase64(chunk) } : {}),
                         });
                       }
                       if (mode === "attach") {
@@ -8333,7 +8342,7 @@ export function createKingsCodeRpcSessionLayer(
 
                     Queue.offerUnsafe(queue, {
                       type: "snapshot",
-                      snapshot: mapDaemonPtySnapshot(res.snapshot),
+                      snapshot: mapDaemonPtySnapshot(res.snapshot, binaryOutput),
                     });
                   })
                   .catch((err) => {

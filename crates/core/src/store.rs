@@ -1212,6 +1212,26 @@ impl CoreStore {
         Ok(projects)
     }
 
+    /// Every registered workspace folder as stored: project roots, then the worktree of every
+    /// thread that has one, archived threads included. Reads only the paths, for access checks
+    /// that would otherwise load every project and thread row.
+    pub async fn list_workspace_roots(&self) -> Result<Vec<String>, CoreError> {
+        match sqlx::query_scalar::<_, String>(
+            "SELECT root_path FROM (\
+               SELECT root_path, 0 AS source FROM projects \
+               UNION ALL \
+               SELECT worktree_path AS root_path, 1 AS source FROM threads \
+               WHERE worktree_path IS NOT NULL\
+             ) ORDER BY source",
+        )
+        .fetch_all(self.db.reader())
+        .await
+        {
+            Ok(roots) => Ok(roots),
+            Err(err) => Err(db_err("list_workspace_roots", err)),
+        }
+    }
+
     pub async fn get_project(&self, project_id: &str) -> Result<Project, CoreError> {
         let row_opt = match sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {PROJECT_COLUMNS} FROM projects WHERE id = ?"
@@ -4650,6 +4670,22 @@ impl CoreStore {
             }
         }
         Ok(list)
+    }
+
+    /// Counts approvals still waiting on the user, across all threads, without loading them.
+    pub async fn count_pending_approvals(&self) -> Result<u32, CoreError> {
+        match sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM pending_approvals WHERE status = 'pending'",
+        )
+        .fetch_one(self.db.reader())
+        .await
+        {
+            Ok(count) => match u32::try_from(count) {
+                Ok(count) => Ok(count),
+                Err(_) => Ok(u32::MAX),
+            },
+            Err(err) => Err(db_err("count_pending_approvals", err)),
+        }
     }
 
     pub async fn get_approval(&self, approval_id: &str) -> Result<PendingApproval, CoreError> {

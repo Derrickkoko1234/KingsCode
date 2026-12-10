@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { makeUnsafe } from "effect/DateTime";
 
 import {
+  countNeedsActionThreads,
   getThreadStatus,
   groupInboxThreads,
   listEnvironmentThreads,
@@ -103,5 +104,18 @@ test("lists only live threads in the selected project, newest first", () => {
       ["newer", "Project"],
       ["older", "Project"],
     ],
+  );
+  const needsAction = { ...newer, lastErrorClass: "usage_limit" } as const;
+  assert.equal(countNeedsActionThreads(), 0);
+  assert.equal(
+    countNeedsActionThreads({
+      threads: [
+        older,
+        needsAction,
+        { ...needsAction, archivedAt: newer.updatedAt },
+        { ...needsAction, deletedAt: newer.updatedAt },
+      ],
+    }),
+    1,
   );
 });

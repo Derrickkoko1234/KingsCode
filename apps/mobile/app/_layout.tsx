@@ -1,6 +1,7 @@
 import { Stack } from "expo-router";
 
 import { MobileEnvironmentsProvider } from "../src/mobileEnvironments.tsx";
+import { ThreadAlertBanner } from "../src/ThreadAlertBanner.tsx";
 
 export default function RootLayout() {
   return (
@@ -11,6 +12,7 @@ export default function RootLayout() {
         <Stack.Screen name="diagnostics/[id]" options={{ title: "Connection Diagnostics" }} />
         <Stack.Screen name="thread/[environmentId]/[threadId]" options={{ title: "Thread" }} />
       </Stack>
+      <ThreadAlertBanner />
     </MobileEnvironmentsProvider>
   );
 }

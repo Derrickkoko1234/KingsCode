@@ -140,53 +140,68 @@ function ThreadDetail({
         style={browserStyles.screen}
       >
         <View style={[styles.header, { borderColor: colors.line }]}>
-          <View style={styles.titleRow}>
-            <Text accessibilityRole="header" style={[styles.title, { color: colors.text }]}>
-              {metadata?.title ?? "Thread"}
-            </Text>
-            {project && (
-              <Pressable
-                accessibilityRole="link"
-                accessibilityLabel="Thread files"
-                accessibilityState={{ disabled: !session }}
-                disabled={!session}
-                onPress={() =>
-                  router.push({
-                    pathname: "/files/[environmentId]",
-                    params: { environmentId, threadId },
-                  })
-                }
-                style={styles.retry}
-              >
-                <Text style={{ color: session ? colors.accent : colors.muted }}>Files ›</Text>
-              </Pressable>
-            )}
-            {metadata && (
-              <>
+          <Text accessibilityRole="header" style={[styles.title, { color: colors.text }]}>
+            {metadata?.title ?? "Thread"}
+          </Text>
+          {(project || metadata) && (
+            <View style={styles.headerActions}>
+              {project && (
                 <Pressable
                   accessibilityRole="link"
-                  accessibilityLabel="Thread terminal"
+                  accessibilityLabel="Thread files"
+                  accessibilityState={{ disabled: !session }}
+                  disabled={!session}
                   onPress={() =>
                     router.push({
-                      pathname: "/thread/[environmentId]/[threadId]/terminal",
+                      pathname: "/files/[environmentId]",
                       params: { environmentId, threadId },
                     })
                   }
                   style={styles.retry}
                 >
-                  <Text style={{ color: colors.accent }}>Terminal ›</Text>
+                  <Text style={{ color: session ? colors.accent : colors.muted }}>Files ›</Text>
                 </Pressable>
-                <Pressable
-                  accessibilityRole="link"
-                  accessibilityLabel="Thread changes"
-                  onPress={() => openChanges()}
-                  style={styles.retry}
-                >
-                  <Text style={{ color: colors.accent }}>Changes ›</Text>
-                </Pressable>
-              </>
-            )}
-          </View>
+              )}
+              {metadata && (
+                <>
+                  <Pressable
+                    accessibilityRole="link"
+                    accessibilityLabel="Thread terminal"
+                    onPress={() =>
+                      router.push({
+                        pathname: "/thread/[environmentId]/[threadId]/terminal",
+                        params: { environmentId, threadId },
+                      })
+                    }
+                    style={styles.retry}
+                  >
+                    <Text style={{ color: colors.accent }}>Terminal ›</Text>
+                  </Pressable>
+                  <Pressable
+                    accessibilityRole="link"
+                    accessibilityLabel="Thread changes"
+                    onPress={() => openChanges()}
+                    style={styles.retry}
+                  >
+                    <Text style={{ color: colors.accent }}>Changes ›</Text>
+                  </Pressable>
+                  <Pressable
+                    accessibilityRole="link"
+                    accessibilityLabel="Preview dev servers"
+                    onPress={() =>
+                      router.push({
+                        pathname: "/preview/[environmentId]",
+                        params: { environmentId },
+                      })
+                    }
+                    style={styles.retry}
+                  >
+                    <Text style={{ color: colors.accent }}>Preview ›</Text>
+                  </Pressable>
+                </>
+              )}
+            </View>
+          )}
           {metadata && (
             <View style={styles.metadata}>
               <View style={styles.metadataText}>
@@ -263,8 +278,8 @@ const styles = StyleSheet.create({
     borderBottomWidth: StyleSheet.hairlineWidth,
     gap: 7,
   },
-  titleRow: { flexDirection: "row", alignItems: "center", gap: 8 },
-  title: { flex: 1, fontSize: 22, fontWeight: "700" },
+  headerActions: { flexDirection: "row", flexWrap: "wrap", gap: 8 },
+  title: { fontSize: 22, fontWeight: "700" },
   metadata: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 10 },
   metadataText: { flexShrink: 1, gap: 2 },
   error: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 12 },

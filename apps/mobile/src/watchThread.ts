@@ -1,4 +1,5 @@
 // Follows a thread projection for one session and restores its loaded window after reconnecting.
+import type { PreviewOpenTunnelParams } from "@kingscode/protocol";
 import {
   applyThreadHistoryPage,
   applyThreadStreamItem,
@@ -6,6 +7,7 @@ import {
   type ThreadStreamState,
 } from "@t3tools/client-runtime/state/thread-stream";
 import type {
+  DiscoveredLocalServer,
   GitActionProgressEvent,
   GitRunStackedActionInput,
   GitRunStackedActionResult,
@@ -42,6 +44,8 @@ import type {
   VcsSwitchRefResult,
 } from "@t3tools/contracts";
 import type { PullRequestSession } from "./pullRequests.ts";
+
+import type { PreviewTunnel } from "./devServerPreview.ts";
 
 export interface ThreadSession {
   readonly pullRequests: PullRequestSession;
@@ -103,6 +107,11 @@ export interface ThreadSession {
   readonly writeTerminal: (input: TerminalWriteInput) => Promise<void>;
   readonly resizeTerminal: (input: TerminalResizeInput) => Promise<void>;
   readonly closeTerminal: (input: TerminalCloseInput) => Promise<void>;
+  readonly subscribeDevServers: (
+    onServers: (servers: readonly DiscoveredLocalServer[]) => void,
+    onError: () => void,
+  ) => () => void;
+  readonly openPreviewTunnel: (input: PreviewOpenTunnelParams) => Promise<PreviewTunnel>;
 }
 
 export interface ThreadView {

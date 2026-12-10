@@ -60,6 +60,12 @@ export default function ProjectThreadsScreen() {
                 disabled={!connection?.threadSession}
               />
             )}
+            {environment && (project || !shell) && (
+              <BrowserRow
+                href={{ pathname: "/preview/[environmentId]", params: { environmentId } }}
+                title="Dev servers"
+              />
+            )}
           </>
         }
         ListEmptyComponent={

@@ -15,6 +15,10 @@ export default function RootLayout() {
           name="thread/[environmentId]/[threadId]/changes"
           options={{ title: "Changes" }}
         />
+        <Stack.Screen
+          name="thread/[environmentId]/[threadId]/terminal"
+          options={{ title: "Terminal" }}
+        />
       </Stack>
       <ThreadAlertBanner />
     </MobileEnvironmentsProvider>

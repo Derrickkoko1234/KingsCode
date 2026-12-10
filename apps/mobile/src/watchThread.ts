@@ -17,6 +17,14 @@ import type {
   OrchestrationV2ThreadHistoryPage,
   OrchestrationV2ThreadStreamItem,
   SecretRequestAnswerInput,
+  TerminalAttachInput,
+  TerminalAttachStreamEvent,
+  TerminalCloseInput,
+  TerminalOpenInput,
+  TerminalResizeInput,
+  TerminalSessionSnapshot,
+  TerminalSummary,
+  TerminalWriteInput,
   ThreadId,
   VcsCreateRefInput,
   VcsCreateRefResult,
@@ -61,6 +69,20 @@ export interface ThreadSession {
   readonly listRefs: (input: VcsListRefsInput) => Promise<VcsListRefsResult>;
   readonly switchRef: (input: VcsSwitchRefInput) => Promise<VcsSwitchRefResult>;
   readonly createRef: (input: VcsCreateRefInput) => Promise<VcsCreateRefResult>;
+  readonly listTerminals: (
+    threadId: ThreadId,
+    onList: (terminals: readonly TerminalSummary[]) => void,
+    onError: () => void,
+  ) => () => void;
+  readonly openTerminal: (input: TerminalOpenInput) => Promise<TerminalSessionSnapshot>;
+  readonly attachTerminal: (
+    input: TerminalAttachInput,
+    onEvent: (event: TerminalAttachStreamEvent) => void,
+    onError: () => void,
+  ) => () => void;
+  readonly writeTerminal: (input: TerminalWriteInput) => Promise<void>;
+  readonly resizeTerminal: (input: TerminalResizeInput) => Promise<void>;
+  readonly closeTerminal: (input: TerminalCloseInput) => Promise<void>;
 }
 
 export interface ThreadView {
@@ -91,7 +113,7 @@ function needsHistoryRestore(current: ThreadStreamState, previous: ThreadStreamS
 
 /** Uses the new session's snapshot and pages to the previously visible history before replacing it. */
 export function watchThread(
-  session: ThreadSession,
+  session: Pick<ThreadSession, "subscribe" | "loadHistory">,
   threadId: ThreadId,
   previous: ThreadStreamState,
   publish: (view: ThreadView) => void,

@@ -145,14 +145,29 @@ function ThreadDetail({
               {metadata?.title ?? "Thread"}
             </Text>
             {metadata && (
-              <Pressable
-                accessibilityRole="link"
-                accessibilityLabel="Thread changes"
-                onPress={() => openChanges()}
-                style={styles.retry}
-              >
-                <Text style={{ color: colors.accent }}>Changes ›</Text>
-              </Pressable>
+              <>
+                <Pressable
+                  accessibilityRole="link"
+                  accessibilityLabel="Thread terminal"
+                  onPress={() =>
+                    router.push({
+                      pathname: "/thread/[environmentId]/[threadId]/terminal",
+                      params: { environmentId, threadId },
+                    })
+                  }
+                  style={styles.retry}
+                >
+                  <Text style={{ color: colors.accent }}>Terminal ›</Text>
+                </Pressable>
+                <Pressable
+                  accessibilityRole="link"
+                  accessibilityLabel="Thread changes"
+                  onPress={() => openChanges()}
+                  style={styles.retry}
+                >
+                  <Text style={{ color: colors.accent }}>Changes ›</Text>
+                </Pressable>
+              </>
             )}
           </View>
           {metadata && (

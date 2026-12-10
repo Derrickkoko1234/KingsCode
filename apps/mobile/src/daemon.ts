@@ -5,6 +5,7 @@ import {
   createKingsCodeRpcSessionLayer,
   loadKingsCodeThreadHistoryPage,
 } from "@kingscode/client/kingsCodeAdapter";
+import type { KingsCodePreviewTunnel } from "@kingscode/client/kingsCodePlatformHooks";
 import { bootstrapRemoteBearerSession } from "@t3tools/client-runtime/authorization";
 import { BearerConnectionTarget, ConnectionBlockedError } from "@t3tools/client-runtime/connection";
 import { fetchRemoteEnvironmentDescriptor } from "@t3tools/client-runtime/environment";
@@ -31,6 +32,7 @@ import { isRunningInExpoGo } from "expo";
 import { fetch } from "expo/fetch";
 import { Platform } from "react-native";
 
+import { createPreviewProxy } from "./devServerPreview.ts";
 import { mobileKingsCodePlatform } from "./mobileKingsCodePlatform.ts";
 import { resolveMobilePairingTarget, RouteUnavailableError, tryRoutes } from "./routes.ts";
 import type { PairingInput, RouteDiagnostic } from "./routes.ts";
@@ -40,7 +42,6 @@ import type { ThreadSession } from "./watchThread.ts";
 
 const HTTP_TIMEOUT_MS = 5_000;
 const SHELL_TIMEOUT_MS = 15_000;
-const mobileSessionLayer = createKingsCodeRpcSessionLayer(mobileKingsCodePlatform);
 
 const httpClient = FetchHttpClient.layer.pipe(
   Layer.provide(
@@ -135,6 +136,13 @@ export async function connectDaemonRoute(
       close();
     }, SHELL_TIMEOUT_MS);
     let snapshot: OrchestrationV2ShellSnapshot | undefined;
+    let previewTunnel: KingsCodePreviewTunnel | undefined;
+    const mobileSessionLayer = createKingsCodeRpcSessionLayer({
+      ...mobileKingsCodePlatform,
+      onPreviewTunnelAvailable: (tunnel) => {
+        previewTunnel = tunnel;
+      },
+    });
 
     const runSession = Effect.gen(function* () {
       const factory = yield* RpcSessionFactory;
@@ -152,6 +160,27 @@ export async function connectDaemonRoute(
         }),
       });
       const peerLinksSupported = descriptor.capabilities.kingsCodePeerLinkProtocol === 1;
+      const tunnel = previewTunnel;
+      const openPreviews = new Set<Promise<{ readonly token: string }>>();
+      const closePreviews = new Map<string, Promise<unknown>>();
+      function closePreview(token: string) {
+        const pending = closePreviews.get(token);
+        if (pending) return pending;
+        const closing = (tunnel?.close({ token }) ?? Promise.resolve()).finally(() =>
+          closePreviews.delete(token),
+        );
+        closePreviews.set(token, closing);
+        return closing;
+      }
+      // The adapter disposes its socket after this finalizer. Allow pending opens to return
+      // their tokens on a graceful shutdown, with a bound for an unresponsive connection.
+      yield* Effect.addFinalizer(() =>
+        Effect.promise(async () => {
+          await Promise.allSettled(
+            [...openPreviews].map(async (opening) => closePreview((await opening).token)),
+          );
+        }).pipe(Effect.timeoutOption("1 second"), Effect.asVoid),
+      );
       const threadRemovalListeners = new Set<(threadId: ThreadId) => void>();
       async function runCommand<Result, Failure>(
         command: () => Effect.Effect<Result, Failure>,
@@ -329,6 +358,12 @@ export async function connectDaemonRoute(
           runCommand(() =>
             session.client[WS_METHODS.secretsAnswerRequest](input).pipe(Effect.asVoid),
           ),
+        listEntries: (input, signal) =>
+          Effect.runPromise(session.client[WS_METHODS.projectsListEntries](input), { signal }),
+        searchEntries: (input, signal) =>
+          Effect.runPromise(session.client[WS_METHODS.projectsSearchEntries](input), { signal }),
+        readFile: (input, signal) =>
+          Effect.runPromise(session.client[WS_METHODS.projectsReadFile](input), { signal }),
         getFullThreadDiff: (input, signal) =>
           Effect.runPromise(session.client[ORCHESTRATION_V2_WS_METHODS.getFullThreadDiff](input), {
             signal,
@@ -415,6 +450,36 @@ export async function connectDaemonRoute(
         resizeTerminal: (input) =>
           runCommand(() => session.client[WS_METHODS.terminalResize](input)),
         closeTerminal: (input) => runCommand(() => session.client[WS_METHODS.terminalClose](input)),
+        subscribeDevServers: (onServers, onError) =>
+          runSubscription(
+            session.client[WS_METHODS.subscribeDiscoveredLocalServers]({}),
+            ({ servers }) => onServers(servers),
+            onError,
+          ),
+        async openPreviewTunnel(input) {
+          if (!tunnel || sessionController.signal.aborted)
+            throw new Error("The machine is disconnected.");
+          // Keep the open reply observable after screen cleanup so its token can be released.
+          const opening = tunnel.open(input);
+          openPreviews.add(opening);
+          let token: string | undefined;
+          try {
+            const result = await opening;
+            token = result.token;
+            const proxy = createPreviewProxy(url.origin, result.proxyPath);
+            if (!proxy) throw new Error("The preview address is unavailable.");
+            return {
+              proxy,
+              async close() {
+                await closePreview(result.token).then(() => openPreviews.delete(opening));
+              },
+            };
+          } catch (error) {
+            if (token) await closePreview(token).catch(() => undefined);
+            openPreviews.delete(opening);
+            throw error;
+          }
+        },
       };
       const followShell = session.client[ORCHESTRATION_V2_WS_METHODS.subscribeShell]({}).pipe(
         Stream.runForEachArray((items) =>

@@ -1,4 +1,5 @@
 // Follows a thread projection for one session and restores its loaded window after reconnecting.
+import type { PreviewOpenTunnelParams } from "@kingscode/protocol";
 import {
   applyThreadHistoryPage,
   applyThreadStreamItem,
@@ -6,6 +7,7 @@ import {
   type ThreadStreamState,
 } from "@t3tools/client-runtime/state/thread-stream";
 import type {
+  DiscoveredLocalServer,
   GitActionProgressEvent,
   GitRunStackedActionInput,
   GitRunStackedActionResult,
@@ -17,6 +19,12 @@ import type {
   OrchestrationV2ThreadHistoryPage,
   OrchestrationV2ThreadStreamItem,
   OrchestrationV2ThreadTitles,
+  ProjectListEntriesInput,
+  ProjectListEntriesResult,
+  ProjectReadFileInput,
+  ProjectReadFileResult,
+  ProjectSearchEntriesInput,
+  ProjectSearchEntriesResult,
   SecretRequestAnswerInput,
   TerminalAttachInput,
   TerminalAttachStreamEvent,
@@ -39,6 +47,8 @@ import type {
 import type { PullRequestSession } from "./pullRequests.ts";
 import type { PeerLinkSession } from "./watchPeerThread.ts";
 
+import type { PreviewTunnel } from "./devServerPreview.ts";
+
 export interface ThreadSession {
   readonly pullRequests: PullRequestSession;
   readonly peerLinks: PeerLinkSession;
@@ -57,6 +67,18 @@ export interface ThreadSession {
   ) => Promise<OrchestrationV2ThreadHistoryPage | null>;
   readonly dispatch: (command: OrchestrationV2Command) => Promise<void>;
   readonly answerSecret: (input: SecretRequestAnswerInput) => Promise<void>;
+  readonly listEntries: (
+    input: ProjectListEntriesInput,
+    signal: AbortSignal,
+  ) => Promise<ProjectListEntriesResult>;
+  readonly searchEntries: (
+    input: ProjectSearchEntriesInput,
+    signal: AbortSignal,
+  ) => Promise<ProjectSearchEntriesResult>;
+  readonly readFile: (
+    input: ProjectReadFileInput,
+    signal: AbortSignal,
+  ) => Promise<ProjectReadFileResult>;
   readonly getFullThreadDiff: (
     input: OrchestrationGetFullThreadDiffInput,
     signal: AbortSignal,
@@ -92,6 +114,11 @@ export interface ThreadSession {
   readonly writeTerminal: (input: TerminalWriteInput) => Promise<void>;
   readonly resizeTerminal: (input: TerminalResizeInput) => Promise<void>;
   readonly closeTerminal: (input: TerminalCloseInput) => Promise<void>;
+  readonly subscribeDevServers: (
+    onServers: (servers: readonly DiscoveredLocalServer[]) => void,
+    onError: () => void,
+  ) => () => void;
+  readonly openPreviewTunnel: (input: PreviewOpenTunnelParams) => Promise<PreviewTunnel>;
 }
 
 export interface ThreadView {

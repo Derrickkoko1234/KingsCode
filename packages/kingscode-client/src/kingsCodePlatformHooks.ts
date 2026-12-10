@@ -1,3 +1,9 @@
+import type {
+  PreviewCloseTunnelParams,
+  PreviewCloseTunnelResult,
+  PreviewOpenTunnelParams,
+  PreviewOpenTunnelResult,
+} from "@kingscode/protocol";
 import type { PreparedConnection } from "@t3tools/client-runtime/connection";
 import type {
   EditorId,
@@ -53,6 +59,12 @@ export interface KingsCodeLocalPreviewInput {
   readonly runDaemonRpc: <T>(method: string, params: unknown) => Effect.Effect<T, Error>;
 }
 
+/** Tunnel RPCs bound to the adapter's authenticated daemon session. */
+export interface KingsCodePreviewTunnel {
+  open(input: PreviewOpenTunnelParams): Promise<PreviewOpenTunnelResult>;
+  close(input: PreviewCloseTunnelParams): Promise<PreviewCloseTunnelResult>;
+}
+
 export interface KingsCodePlatformHooks {
   /** Skips periodic and network-restored agent re-probes, inactive-thread auto-settle, and linked pull-request sync. */
   readonly skipHostMaintenance?: boolean;
@@ -74,6 +86,9 @@ export interface KingsCodePlatformHooks {
 
   /** Generates a UUID for a peer-thread subscription and its daemon topic. */
   createSubscriptionId(): string;
+
+  /** Opts a native preview host into the daemon's existing tunnel RPCs. */
+  onPreviewTunnelAvailable?(tunnel: KingsCodePreviewTunnel): void;
 
   /** Creates the host preview registry. An absent hook leaves daemon-side preview available. */
   createLocalPreview?(input: KingsCodeLocalPreviewInput): {

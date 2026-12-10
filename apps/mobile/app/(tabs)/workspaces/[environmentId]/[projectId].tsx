@@ -2,8 +2,8 @@ import { Stack, useLocalSearchParams } from "expo-router";
 import { ActivityIndicator, FlatList, Text } from "react-native";
 
 import {
-  browserStyles,
   BrowserRow,
+  browserStyles,
   ConnectionIndicator,
   ThreadRow,
   useBrowserColors,
@@ -40,6 +40,16 @@ export default function ProjectThreadsScreen() {
             {environment && connection?.status !== "connected" && (
               <ConnectionIndicator status={connection?.status} />
             )}
+            {project && environment && (
+              <BrowserRow
+                href={{
+                  pathname: "/files/[environmentId]",
+                  params: { environmentId: environment.id, projectId: project.id },
+                }}
+                title="Files"
+                disabled={!connection?.threadSession}
+              />
+            )}
             {project && (
               <BrowserRow
                 href={{
@@ -48,6 +58,12 @@ export default function ProjectThreadsScreen() {
                 }}
                 title="Pull requests"
                 disabled={!connection?.threadSession}
+              />
+            )}
+            {environment && (project || !shell) && (
+              <BrowserRow
+                href={{ pathname: "/preview/[environmentId]", params: { environmentId } }}
+                title="Dev servers"
               />
             )}
           </>

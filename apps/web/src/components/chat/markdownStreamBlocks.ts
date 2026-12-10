@@ -274,6 +274,47 @@ function scanHtmlLine(line: string, state: HtmlBlockState): void {
   }
 }
 
+// Inline syntax and path/directive colons need the renderer before a heading's slug is known.
+const HEADING_INLINE_SYNTAX_PATTERN = /[`*_~[\]<&\\!$]|:(?!\s|$)/;
+
+/**
+ * The text a heading renders as, when that is knowable without the renderer: plain text plus
+ * inline code spans, whose content is literal (CommonMark trims one space from each side when
+ * both are present). Returns `null` for any other inline syntax or an unmatched backtick run.
+ */
+function headingPlainText(headingText: string): string | null {
+  let text = "";
+  let index = 0;
+  while (index < headingText.length) {
+    const open = headingText.indexOf("`", index);
+    const outside = open === -1 ? headingText.slice(index) : headingText.slice(index, open);
+    if (HEADING_INLINE_SYNTAX_PATTERN.test(outside)) return null;
+    text += outside;
+    if (open === -1) break;
+    let openEnd = open;
+    while (headingText[openEnd] === "`") openEnd += 1;
+    const runLength = openEnd - open;
+    // A span closes at the next backtick run of exactly the same length.
+    let close = -1;
+    let search = openEnd;
+    while (close === -1) {
+      const next = headingText.indexOf("`", search);
+      if (next === -1) return null;
+      let nextEnd = next;
+      while (headingText[nextEnd] === "`") nextEnd += 1;
+      if (nextEnd - next === runLength) close = next;
+      search = nextEnd;
+    }
+    let content = headingText.slice(openEnd, close);
+    if (content.length >= 2 && content.startsWith(" ") && content.endsWith(" ")) {
+      if (!/^ +$/.test(content)) content = content.slice(1, -1);
+    }
+    text += content;
+    index = close + runLength;
+  }
+  return text;
+}
+
 /**
  * Cuts Markdown at blank lines that close every open block, so each piece renders exactly as it
  * would inside the whole text. Closed display math (`$$`) and closed HTML blocks stay self-contained
@@ -303,9 +344,9 @@ export function splitMarkdownBlocks(text: string): string[] | null {
   const headingKeys = new Set<string>();
   const needsWholeHeading = (headingText: string | undefined) => {
     if (headingText === undefined) return false;
-    // Inline syntax and path/directive colons need the renderer before their slug is known.
-    if (/[`*_~[\]<&\\!$]|:(?!\s|$)/.test(headingText)) return true;
-    const key = githubHeadingSlug(headingText);
+    const plainText = headingPlainText(headingText);
+    if (plainText === null) return true;
+    const key = githubHeadingSlug(plainText);
     if (!key) return false;
     if (headingKeys.has(key)) return true;
     headingKeys.add(key);

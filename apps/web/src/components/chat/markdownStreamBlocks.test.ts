@@ -31,6 +31,10 @@ describe("splitMarkdownBlocks", () => {
     "## Done:\n\n## Done",
     "## `Setup`\n\n## Setup",
     "## a ` x ` b\n\n## a x b",
+    "### Fix `ws.rs`\n\nbody\n\n### Fix `ws.rs`\n\n[second](#fix-wsrs-1)",
+    "## ``a`b`` then `c`\n\n## ab then c\n\nend",
+    "## `*not bold*` and ` `\n\n## not bold and\n\nend",
+    "## a `b\n\n## a b",
     "# Setup\n\n# $$ Setup $$\n\n[second](#setup-1)",
     "# Setup\n\n# Setup\n\n[Second setup](#setup-1)",
     "\ufeff# Setup\n\n# Setup\n\n[second](#setup-1)",
@@ -73,6 +77,14 @@ describe("splitMarkdownBlocks", () => {
       `## ${heading}\n\n`,
       "Next paragraph.",
     ]);
+  });
+
+  it("keeps splitting headings whose only inline syntax is code", () => {
+    expect(splitMarkdownBlocks("### Fix `ws.rs`\n\nNext paragraph.")).toEqual([
+      "### Fix `ws.rs`\n\n",
+      "Next paragraph.",
+    ]);
+    expect(splitMarkdownBlocks("## `Setup`\n\n## Setup")).toBeNull();
   });
 
   it("splits only between closed blocks", () => {

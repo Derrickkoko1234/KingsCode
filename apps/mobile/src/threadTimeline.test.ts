@@ -342,6 +342,15 @@ function makeSession(loadHistory: ThreadSession["loadHistory"]) {
     loadHistory,
     async dispatch() {},
     async answerSecret() {},
+    async listEntries() {
+      throw new Error("Unexpected project listing.");
+    },
+    async searchEntries() {
+      throw new Error("Unexpected project search.");
+    },
+    async readFile() {
+      throw new Error("Unexpected project file read.");
+    },
     async getFullThreadDiff() {
       throw new Error("Unexpected diff request.");
     },

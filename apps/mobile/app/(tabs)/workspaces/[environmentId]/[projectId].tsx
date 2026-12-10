@@ -1,7 +1,8 @@
 import { Stack, useLocalSearchParams } from "expo-router";
-import { ActivityIndicator, FlatList, Text } from "react-native";
+import { ActivityIndicator, FlatList, Text, View } from "react-native";
 
 import {
+  BrowserRow,
   browserStyles,
   ConnectionIndicator,
   ThreadRow,
@@ -35,9 +36,21 @@ export default function ProjectThreadsScreen() {
         keyExtractor={(thread) => thread.id}
         renderItem={({ item }) => <ThreadRow thread={item} nowMs={nowMs} />}
         ListHeaderComponent={
-          environment && connection?.status !== "connected" ? (
-            <ConnectionIndicator status={connection?.status} />
-          ) : undefined
+          <View>
+            {environment && connection?.status !== "connected" && (
+              <ConnectionIndicator status={connection?.status} />
+            )}
+            {project && environment && (
+              <BrowserRow
+                href={{
+                  pathname: "/files/[environmentId]",
+                  params: { environmentId: environment.id, projectId: project.id },
+                }}
+                title="Files"
+                disabled={!connection?.threadSession}
+              />
+            )}
+          </View>
         }
         ListEmptyComponent={
           isLoading || (!shell && connection?.status === "connecting") ? (

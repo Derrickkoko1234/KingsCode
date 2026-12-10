@@ -144,6 +144,23 @@ function ThreadDetail({
             <Text accessibilityRole="header" style={[styles.title, { color: colors.text }]}>
               {metadata?.title ?? "Thread"}
             </Text>
+            {project && (
+              <Pressable
+                accessibilityRole="link"
+                accessibilityLabel="Thread files"
+                accessibilityState={{ disabled: !session }}
+                disabled={!session}
+                onPress={() =>
+                  router.push({
+                    pathname: "/files/[environmentId]",
+                    params: { environmentId, threadId },
+                  })
+                }
+                style={styles.retry}
+              >
+                <Text style={{ color: session ? colors.accent : colors.muted }}>Files ›</Text>
+              </Pressable>
+            )}
             {metadata && (
               <Pressable
                 accessibilityRole="link"

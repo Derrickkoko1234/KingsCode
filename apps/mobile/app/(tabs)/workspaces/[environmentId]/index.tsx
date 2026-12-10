@@ -1,4 +1,4 @@
-import { Stack, useLocalSearchParams } from "expo-router";
+import { Stack, useLocalSearchParams, useRouter } from "expo-router";
 import { ActivityIndicator, ScrollView, StyleSheet, Text, View } from "react-native";
 
 import {
@@ -14,6 +14,7 @@ export default function ProjectsScreen() {
   const { environmentId } = useLocalSearchParams<{ environmentId: string }>();
   const { environments, connections, isLoading, storageError } = useMobileEnvironments();
   const colors = useBrowserColors();
+  const router = useRouter();
   const environment = environments.find(({ id }) => id === environmentId);
   const connection = connections[environmentId];
   const projects = connection?.shell?.projects;
@@ -25,6 +26,15 @@ export default function ProjectsScreen() {
       contentContainerStyle={browserStyles.content}
     >
       <Stack.Screen options={{ title: environment?.label ?? "Projects" }} />
+      {!!projects?.length && (
+        <Stack.Toolbar placement="right">
+          <Stack.Toolbar.Button
+            icon="square.and.pencil"
+            accessibilityLabel={`New thread on ${environment?.label ?? "this machine"}`}
+            onPress={() => router.navigate({ pathname: "/new-thread", params: { environmentId } })}
+          />
+        </Stack.Toolbar>
+      )}
       {environment && (
         <View style={styles.status}>
           <ConnectionIndicator status={connection?.status} />

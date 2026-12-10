@@ -1,4 +1,4 @@
-import { Stack, useLocalSearchParams } from "expo-router";
+import { Stack, useLocalSearchParams, useRouter } from "expo-router";
 import { ActivityIndicator, FlatList, StyleSheet, Text, View } from "react-native";
 
 import {
@@ -19,6 +19,7 @@ export default function ProjectThreadsScreen() {
   }>();
   const { environments, connections, isLoading, storageError } = useMobileEnvironments();
   const colors = useBrowserColors();
+  const router = useRouter();
   const environment = environments.find(({ id }) => id === environmentId);
   const connection = connections[environmentId];
   const shell = connection?.shell;
@@ -35,6 +36,17 @@ export default function ProjectThreadsScreen() {
   return (
     <>
       <Stack.Screen options={{ title: project?.title ?? "Threads" }} />
+      {project && (
+        <Stack.Toolbar placement="right">
+          <Stack.Toolbar.Button
+            icon="square.and.pencil"
+            accessibilityLabel={`New thread in ${project.title}`}
+            onPress={() =>
+              router.navigate({ pathname: "/new-thread", params: { environmentId, projectId } })
+            }
+          />
+        </Stack.Toolbar>
+      )}
       <FlatList
         contentInsetAdjustmentBehavior="automatic"
         style={[browserStyles.screen, { backgroundColor: colors.background }]}

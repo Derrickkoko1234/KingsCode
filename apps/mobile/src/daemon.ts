@@ -373,6 +373,8 @@ export async function connectDaemonRoute(
               Effect.asVoid,
             ),
           ),
+        launchThread: (input) =>
+          runCommand(() => session.client[ORCHESTRATION_V2_WS_METHODS.launchThread](input)),
         answerSecret: (input) =>
           runCommand(() =>
             session.client[WS_METHODS.secretsAnswerRequest](input).pipe(Effect.asVoid),

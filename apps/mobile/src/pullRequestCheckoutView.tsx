@@ -1,22 +1,19 @@
 // Resolves a PR before checkout and opens a real thread on its prepared branch or worktree.
 import {
   CommandId,
-  DEFAULT_MODEL_BY_PROVIDER,
   DEFAULT_PROVIDER_INTERACTION_MODE,
-  resolveProjectProviderInstanceEnabled,
   ThreadId,
   type GitPreparePullRequestThreadResult,
   type OrchestrationProjectShell,
   type PullRequestDetail,
   type PullRequestRef,
 } from "@t3tools/contracts";
-import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
-import { resolveNewThreadModelSelection } from "@t3tools/shared/usageLimits";
 import { randomUUID } from "expo-crypto";
 import { useCallback, useLayoutEffect, useRef, useState } from "react";
 import { ActivityIndicator, Alert, StyleSheet, Text, View } from "react-native";
 
 import { useBrowserColors } from "./browserRows.tsx";
+import { resolveThreadDefaults } from "./newThread.ts";
 import { usePullRequestRead } from "./pullRequestReads.ts";
 import {
   matchesPullRequest,
@@ -47,33 +44,7 @@ function confirmLocalCheckout(number: number) {
 }
 
 async function threadDefaults(session: ThreadSession, project: OrchestrationProjectShell) {
-  const { providers, settings } = await session.pullRequests.getServerConfig();
-  const { settings: projectSettings } = resolveProjectSettings(settings, project.id, project);
-  // Follows the default model order in web's providerInstances.ts for an empty mobile thread.
-  const selectable = providers.filter(
-    (provider) =>
-      provider.enabled &&
-      provider.availability !== "unavailable" &&
-      provider.status !== "error" &&
-      resolveProjectProviderInstanceEnabled(settings, project.id, provider.instanceId),
-  );
-  const provider = selectable.find((provider) => provider.status === "ready") ?? selectable[0];
-  const model =
-    provider?.models.find((model) => model.isDefault && !model.isCustom)?.slug ??
-    provider?.models.find((model) => !model.isCustom)?.slug ??
-    provider?.models[0]?.slug ??
-    (provider && DEFAULT_MODEL_BY_PROVIDER[provider.driver]);
-  const { selection } = resolveNewThreadModelSelection({
-    defaultSelection:
-      projectSettings.defaultModelSelection ??
-      (provider && model ? { instanceId: provider.instanceId, model } : null),
-    fallbackSelection: projectSettings.fallbackModelSelection,
-    providers,
-    settings,
-    projectId: project.id,
-    now: Date.now(),
-  });
-  return { selection, runtimeMode: projectSettings.defaultRuntimeMode };
+  return resolveThreadDefaults(await session.pullRequests.getServerConfig(), project, Date.now());
 }
 
 /** Offers the Local and Worktree options from web's PullRequestThreadDialog.tsx. */

@@ -77,9 +77,9 @@ export default function InboxScreen() {
       {hasMachines && (
         <Stack.Toolbar placement="right">
           <Stack.Toolbar.Button
-            icon="plus"
-            accessibilityLabel="Connect a computer"
-            onPress={() => router.navigate("/pair")}
+            icon="square.and.pencil"
+            accessibilityLabel="New thread"
+            onPress={() => router.navigate("/new-thread")}
           />
         </Stack.Toolbar>
       )}

@@ -153,8 +153,8 @@ export function ThreadComposer({
   );
 }
 
-/** Liquid Glass on iOS 26, a solid rounded card elsewhere. */
-function ComposerSurface({ children }: { readonly children: ReactNode }) {
+/** The message field's rounded container: Liquid Glass on iOS 26, a solid card elsewhere. */
+export function ComposerSurface({ children }: { readonly children: ReactNode }) {
   const colors = useBrowserColors();
   const colorScheme = useColorScheme() === "dark" ? "dark" : "light";
   return isLiquidGlassAvailable() ? (
@@ -177,7 +177,8 @@ function ComposerSurface({ children }: { readonly children: ReactNode }) {
   );
 }
 
-function CircleButton({
+/** A round icon button for the message field, such as send (↑) or stop. */
+export function CircleButton({
   icon,
   accessibilityLabel,
   color,

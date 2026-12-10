@@ -5582,6 +5582,31 @@ export class IncrementalThreadProjection {
       const runId = toRunId(pending.turnId);
       const nodeId = NodeId.make(`node-user-input-${pending.id}`);
       const reqTs = utcFromMs(pending.createdAtMs);
+      const itemBase = {
+        threadId,
+        runId,
+        nodeId,
+        providerThreadId: appThread.activeProviderThreadId,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: workingRawItems.length,
+        title: null,
+        startedAt: reqTs,
+        completedAt: null,
+        updatedAt: reqTs,
+      };
+      const secretCard = readSecretCard(pending.requestedSchema);
+      if (secretCard !== null) {
+        // A bounded replay can omit the request event. Keep the answer on the secret RPC path.
+        workingRawItems.push(
+          buildSecretRequestItem(
+            { ...itemBase, id: TurnItemId.make(secretRequestItemId(pending.id)) },
+            secretCard,
+          ),
+        );
+        continue;
+      }
       const spec = buildUserInputPromptSpec(pending.requestedSchema, pending.message);
       runtimeRequests.push({
         id: requestId,
@@ -5600,20 +5625,9 @@ export class IncrementalThreadProjection {
         resolvedAt: null,
       });
       workingRawItems.push({
+        ...itemBase,
         id: TurnItemId.make(`item-user-input-${pending.id}`),
-        threadId,
-        runId,
-        nodeId,
-        providerThreadId: appThread.activeProviderThreadId,
-        providerTurnId: null,
-        nativeItemRef: null,
-        parentItemId: null,
-        ordinal: workingRawItems.length,
         status: "running",
-        title: null,
-        startedAt: reqTs,
-        completedAt: null,
-        updatedAt: reqTs,
         type: "user_input_request",
         requestId,
         questions: [...spec.questions],

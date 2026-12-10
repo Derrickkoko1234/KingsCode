@@ -1,6 +1,12 @@
 // Builds stable, printable timeline rows from the daemon's projected items.
 import { acpToolCallInputSummary } from "@kingscode/client/kingsCodeToolPresentation";
-import type { OrchestrationV2ThreadProjection, OrchestrationV2TurnItem } from "@t3tools/contracts";
+import type {
+  OrchestrationV2ThreadProjection,
+  OrchestrationV2TurnItem,
+  OrchestrationV2UserInputQuestion,
+  ProviderApprovalOption,
+  RuntimeRequestId,
+} from "@t3tools/contracts";
 import { deriveToolActivityPresentation, dynamicToolTitle } from "@t3tools/shared/toolActivity";
 
 type ToolItem = Extract<
@@ -24,12 +30,30 @@ type ToolGroup = {
   readonly tools: ToolRow[];
 };
 
-type ResponseRow = {
+export type ResponseRow = {
   readonly kind: "response";
   readonly key: string;
   readonly title: string;
   readonly prompts: readonly string[];
-};
+} & (
+  | {
+      readonly type: "approval";
+      readonly requestId: RuntimeRequestId;
+      readonly options?: readonly ProviderApprovalOption[];
+      readonly canRespond: boolean;
+    }
+  | {
+      readonly type: "question";
+      readonly requestId: RuntimeRequestId;
+      readonly questions: readonly OrchestrationV2UserInputQuestion[];
+      readonly canRespond: boolean;
+    }
+  | {
+      readonly type: "secret";
+      readonly item: Extract<OrchestrationV2TurnItem, { type: "secret_request" }>;
+    }
+  | { readonly type: "unavailable" }
+);
 
 export type TimelineRow =
   | { readonly kind: "message"; readonly key: string; readonly item: MessageItem }
@@ -91,43 +115,59 @@ function responseRows(
         ({ status, kind }) =>
           status === "pending" && kind !== "dynamic_tool_call" && kind !== "auth_refresh",
       )
-      .map(({ id, kind }) => [id, kind]),
+      .map((request) => [request.id, request]),
   );
   const rows: ResponseRow[] = [];
   // A bounded projection can keep an outstanding request outside the visible window.
   for (const item of projection.turnItems) {
-    if (item.type === "approval_request" && pending.delete(item.requestId)) {
-      rows.push({
+    if (item.type === "approval_request" || item.type === "user_input_request") {
+      const request = pending.get(item.requestId);
+      if (!request) continue;
+      pending.delete(item.requestId);
+      const base = {
         kind: "response",
         key: `response:${item.requestId}`,
-        title: "Approval requested",
-        prompts: [item.prompt || item.reason || item.title || "An action needs approval."],
-      });
-    } else if (item.type === "user_input_request" && pending.delete(item.requestId)) {
+        requestId: item.requestId,
+      } as const;
       rows.push({
-        kind: "response",
-        key: `response:${item.requestId}`,
-        title: "Question from the assistant",
-        prompts: item.questions.map(({ question }) => question),
+        ...base,
+        ...(item.type === "approval_request"
+          ? {
+              type: "approval" as const,
+              title: "Approval requested",
+              prompts: [item.prompt || item.reason || item.title || "An action needs approval."],
+              options: item.options,
+              canRespond: request.responseCapability.type === "live",
+            }
+          : {
+              type: "question" as const,
+              title: "Question from the assistant",
+              prompts: item.questions.map(({ question }) => question),
+              questions: item.questions,
+              canRespond: request.responseCapability.type !== "not_resumable",
+            }),
       });
     } else if (item.type === "secret_request" && item.secretStatus === "pending") {
       rows.push({
         kind: "response",
+        type: "secret",
         key: `secret:${item.id}`,
         title: `Secret requested · ${item.label}`,
         prompts: item.reason ? [item.reason] : [],
+        item,
       });
     }
   }
-  for (const [id, kind] of pending) {
+  for (const { id, kind, responseCapability } of pending.values()) {
+    const isInput = kind === "user_input" || kind === "mcp-elicitation";
     rows.push({
       kind: "response",
       key: `response:${id}`,
-      title:
-        kind === "user_input" || kind === "mcp-elicitation"
-          ? "Input requested"
-          : "Approval requested",
+      title: isInput ? "Input requested" : "Approval requested",
       prompts: [],
+      ...(isInput
+        ? { type: "unavailable" }
+        : { type: "approval", requestId: id, canRespond: responseCapability.type === "live" }),
     });
   }
   return rows;

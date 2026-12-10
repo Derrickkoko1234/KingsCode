@@ -6,8 +6,10 @@ import {
   type ThreadStreamState,
 } from "@t3tools/client-runtime/state/thread-stream";
 import type {
+  OrchestrationV2Command,
   OrchestrationV2ThreadHistoryPage,
   OrchestrationV2ThreadStreamItem,
+  SecretRequestAnswerInput,
   ThreadId,
 } from "@t3tools/contracts";
 
@@ -21,6 +23,8 @@ export interface ThreadSession {
     threadId: ThreadId,
     cursor: string,
   ) => Promise<OrchestrationV2ThreadHistoryPage | null>;
+  readonly dispatch: (command: OrchestrationV2Command) => Promise<void>;
+  readonly answerSecret: (input: SecretRequestAnswerInput) => Promise<void>;
 }
 
 export interface ThreadView {

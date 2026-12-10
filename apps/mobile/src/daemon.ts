@@ -12,6 +12,7 @@ import { applyShellStreamEvent } from "@t3tools/client-runtime/state/shell";
 import {
   AuthStandardClientScopes,
   ORCHESTRATION_V2_WS_METHODS,
+  WS_METHODS,
   type OrchestrationV2ShellSnapshot,
   type ThreadId,
 } from "@t3tools/contracts";
@@ -143,6 +144,17 @@ export async function connectDaemonRoute(
         }),
       });
       const threadRemovalListeners = new Set<(threadId: ThreadId) => void>();
+      async function runCommand<Result, Failure>(command: () => Effect.Effect<Result, Failure>) {
+        const commandSignal = sessionController.signal;
+        const disconnected = () => new Error("The machine is disconnected.");
+        if (commandSignal.aborted) throw disconnected();
+        try {
+          await Effect.runPromise(command(), { signal: commandSignal });
+        } catch (error) {
+          if (commandSignal.aborted) throw disconnected();
+          throw error;
+        }
+      }
       const threadSession: ThreadSession = {
         subscribe(threadId, onItems, onEnd) {
           const subscription = new AbortController();
@@ -185,6 +197,10 @@ export async function connectDaemonRoute(
         loadHistory: (threadId, cursor) =>
           // This is the loader behind web's history HTTP layer. It pages on this socket.
           loadKingsCodeThreadHistoryPage({ threadId, cursor, httpBaseUrl: url.origin }),
+        dispatch: (command) =>
+          runCommand(() => session.client[ORCHESTRATION_V2_WS_METHODS.dispatchCommand](command)),
+        answerSecret: (input) =>
+          runCommand(() => session.client[WS_METHODS.secretsAnswerRequest](input)),
       };
       const followShell = session.client[ORCHESTRATION_V2_WS_METHODS.subscribeShell]({}).pipe(
         Stream.runForEachArray((items) =>

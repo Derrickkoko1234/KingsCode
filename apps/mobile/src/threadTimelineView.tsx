@@ -1,4 +1,5 @@
 // Renders the chronological timeline and keeps scroll position during live updates and paging.
+import type { ThreadId } from "@t3tools/contracts";
 import { useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
@@ -13,6 +14,7 @@ import {
 } from "react-native";
 
 import { browserStyles, useBrowserColors } from "./browserRows.tsx";
+import { ThreadResponseCard } from "./threadResponseCard.tsx";
 import {
   buildTimelineRows,
   expandTimelineRows,
@@ -22,16 +24,18 @@ import {
   type TimelineRow,
   type ToolRow,
 } from "./threadTimeline.ts";
-import type { ThreadView } from "./watchThread.ts";
+import type { ThreadSession, ThreadView } from "./watchThread.ts";
 
 /** Shows a thread's loaded rows and requests an older page as the reader approaches the top. */
 export function ThreadTimeline({
   view,
-  canLoadHistory,
+  threadId,
+  session,
   loadEarlier,
 }: {
   readonly view: ThreadView;
-  readonly canLoadHistory: boolean;
+  readonly threadId: ThreadId;
+  readonly session: ThreadSession | undefined;
   readonly loadEarlier: () => void;
 }) {
   const colors = useBrowserColors();
@@ -41,7 +45,16 @@ export function ThreadTimeline({
   const isScrolling = useRef(false);
   const { projection, historyCursor } = view.stream;
   const groups = useMemo(() => (projection ? buildTimelineRows(projection) : []), [projection]);
-  const rows = useMemo(() => expandTimelineRows(groups, expanded), [groups, expanded]);
+  const responseRows = useMemo(() => groups.filter((row) => row.kind === "response"), [groups]);
+  const rows = useMemo(
+    () =>
+      expandTimelineRows(
+        groups.filter((row) => row.kind !== "response"),
+        expanded,
+      ),
+    [groups, expanded],
+  );
+  const canLoadHistory = session !== undefined;
 
   function toggle(key: string) {
     setExpanded((current) => {
@@ -106,16 +119,7 @@ export function ThreadTimeline({
         );
       }
       case "response":
-        return (
-          <View style={[styles.card, { borderColor: colors.action }]}>
-            <Text accessibilityRole="header" style={[styles.label, { color: colors.action }]}>
-              Needs your response
-            </Text>
-            <Text style={[styles.label, { color: colors.text }]}>{row.title}</Text>
-            {row.prompts.length > 0 && <MessageText text={row.prompts.join("\n\n")} />}
-            <Text style={{ color: colors.muted }}>Open this thread on desktop to respond.</Text>
-          </View>
-        );
+        return null;
       case "tool":
         return (
           <ToolCard
@@ -153,6 +157,7 @@ export function ThreadTimeline({
       renderItem={({ item }) => renderRow(item)}
       contentContainerStyle={[browserStyles.content, styles.listContent]}
       maintainVisibleContentPosition={{ minIndexForVisible: 1 }}
+      keyboardShouldPersistTaps="handled"
       scrollEventThrottle={16}
       onLayout={followOutput}
       onContentSizeChange={followOutput}
@@ -184,10 +189,28 @@ export function ThreadTimeline({
           ) : null}
         </View>
       }
+      ListFooterComponent={
+        responseRows.length > 0 ? (
+          // Keep form drafts and submit locks mounted while other timeline rows are virtualized.
+          <View style={styles.responses}>
+            {responseRows.map((row) => (
+              <ThreadResponseCard
+                key={row.key}
+                row={row}
+                threadId={threadId}
+                session={session}
+                renderPrompt={(prompt) => <MessageText text={prompt} />}
+              />
+            ))}
+          </View>
+        ) : undefined
+      }
       ListEmptyComponent={
-        <Text style={[browserStyles.empty, { color: colors.muted }]}>
-          No messages or activity yet.
-        </Text>
+        responseRows.length === 0 ? (
+          <Text style={[browserStyles.empty, { color: colors.muted }]}>
+            No messages or activity yet.
+          </Text>
+        ) : undefined
       }
     />
   );
@@ -295,7 +318,7 @@ const styles = StyleSheet.create({
     borderRadius: 6,
     padding: 10,
   },
-  card: { borderWidth: 1, borderRadius: 8, gap: 6, padding: 12 },
+  responses: { gap: 12 },
   tool: { borderWidth: StyleSheet.hairlineWidth, borderRadius: 8 },
   nestedTool: { marginLeft: 12 },
   toolButton: { minHeight: 44, justifyContent: "center", padding: 10, gap: 4 },

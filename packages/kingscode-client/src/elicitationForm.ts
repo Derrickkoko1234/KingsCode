@@ -162,6 +162,17 @@ function optionValue(option: Option): string {
   return option.value ?? option.label;
 }
 
+/** Applies ACP's numeric answer conversion to a draft or a submitted value. */
+export function parseElicitationNumber(answer: unknown, integer: boolean): number | undefined {
+  const parsed =
+    typeof answer === "number"
+      ? answer
+      : typeof answer === "string" && answer.trim().length > 0
+        ? Number(answer.trim())
+        : Number.NaN;
+  return Number.isFinite(parsed) && (!integer || Number.isInteger(parsed)) ? parsed : undefined;
+}
+
 function typedAnswer(field: Field, answer: unknown): ElicitationContentValue | undefined {
   switch (field.kind) {
     case "text":
@@ -169,16 +180,8 @@ function typedAnswer(field: Field, answer: unknown): ElicitationContentValue | u
     case "boolean":
       if (typeof answer === "boolean") return answer;
       return answer === "true" ? true : answer === "false" ? false : undefined;
-    case "number": {
-      const parsed =
-        typeof answer === "number"
-          ? answer
-          : typeof answer === "string" && answer.trim().length > 0
-            ? Number(answer.trim())
-            : Number.NaN;
-      if (!Number.isFinite(parsed)) return undefined;
-      return field.integer && !Number.isInteger(parsed) ? undefined : parsed;
-    }
+    case "number":
+      return parseElicitationNumber(answer, field.integer);
     case "choice":
       return typeof answer === "string" && field.values.has(answer) ? answer : undefined;
     case "multiChoice": {
@@ -301,6 +304,8 @@ export function parseElicitationForm(
       header: (description !== undefined ? title : undefined) ?? `Question ${questions.length + 1}`,
       question: description ?? title ?? fallbackMessage,
       options,
+      ...(field?.kind === "number" ? { inputType: field.integer ? "integer" : "number" } : {}),
+      ...(kind === "boolean" ? { inputType: "boolean" } : {}),
       ...(kind === "text" ||
       kind === "number" ||
       companions.has(id) ||

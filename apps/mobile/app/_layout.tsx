@@ -1,6 +1,7 @@
 import { Stack } from "expo-router";
 
 import { MobileEnvironmentsProvider } from "../src/mobileEnvironments.tsx";
+import { ThreadAlertBanner } from "../src/ThreadAlertBanner.tsx";
 
 export default function RootLayout() {
   return (
@@ -22,7 +23,12 @@ export default function RootLayout() {
           name="pull-requests/[environmentId]/[projectId]/[number]"
           options={{ title: "Pull request" }}
         />
+        <Stack.Screen
+          name="thread/[environmentId]/[threadId]/terminal"
+          options={{ title: "Terminal" }}
+        />
       </Stack>
+      <ThreadAlertBanner />
     </MobileEnvironmentsProvider>
   );
 }

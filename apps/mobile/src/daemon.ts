@@ -10,12 +10,15 @@ import { BearerConnectionTarget, ConnectionBlockedError } from "@t3tools/client-
 import { fetchRemoteEnvironmentDescriptor } from "@t3tools/client-runtime/environment";
 import { RpcSessionFactory } from "@t3tools/client-runtime/rpc";
 import { applyShellStreamEvent } from "@t3tools/client-runtime/state/shell";
+import { applyTerminalMetadataStreamEvent } from "@t3tools/client-runtime/state/terminal";
 import {
   AuthStandardClientScopes,
+  DEFAULT_MAX_TERMINAL_BUFFER_BYTES,
   ORCHESTRATION_V2_WS_METHODS,
   WS_METHODS,
   type GitRunStackedActionResult,
   type OrchestrationV2ShellSnapshot,
+  type TerminalSummary,
   type ThreadId,
   type VcsStatusResult,
 } from "@t3tools/contracts";
@@ -172,9 +175,9 @@ export async function connectDaemonRoute(
           sessionSignal.removeEventListener("abort", cancel);
         }
       }
-      function runSubscription<Value, Failure>(
-        stream: Stream.Stream<Value, Failure>,
-        receive: (value: Value) => void,
+      function runSubscription<Event, Failure>(
+        stream: Stream.Stream<Event, Failure>,
+        onEvent: (event: Event) => void,
         onEnd: () => void,
       ) {
         const subscription = new AbortController();
@@ -182,12 +185,12 @@ export async function connectDaemonRoute(
         const unsubscribe = () => subscription.abort();
         if (sessionSignal.aborted) return unsubscribe;
         sessionSignal.addEventListener("abort", unsubscribe, { once: true });
-        const consume = Stream.runForEach(stream, (value) => Effect.sync(() => receive(value)));
+        const follow = stream.pipe(Stream.runForEach((event) => Effect.sync(() => onEvent(event))));
         function end() {
           sessionSignal.removeEventListener("abort", unsubscribe);
           if (!subscription.signal.aborted) onEnd();
         }
-        void Effect.runPromise(consume, { signal: subscription.signal }).then(end, end);
+        void Effect.runPromise(follow, { signal: subscription.signal }).then(end, end);
         return unsubscribe;
       }
       const threadSession: ThreadSession = {
@@ -320,6 +323,44 @@ export async function connectDaemonRoute(
         listRefs: (input) => runCommand(() => session.client[WS_METHODS.vcsListRefs](input)),
         switchRef: (input) => runCommand(() => session.client[WS_METHODS.vcsSwitchRef](input)),
         createRef: (input) => runCommand(() => session.client[WS_METHODS.vcsCreateRef](input)),
+        listTerminals(threadId, onList, onError) {
+          let terminals: readonly TerminalSummary[] = [];
+          let hasSnapshot = false;
+          return runSubscription(
+            session.client[WS_METHODS.subscribeTerminalMetadata]({}),
+            (event) => {
+              if (
+                event.type !== "snapshot" &&
+                (!hasSnapshot ||
+                  (event.type === "remove" ? event.threadId : event.terminal.threadId) !== threadId)
+              )
+                return;
+              terminals = applyTerminalMetadataStreamEvent(terminals, event);
+              if (event.type === "snapshot") {
+                hasSnapshot = true;
+                terminals = terminals.filter((terminal) => terminal.threadId === threadId);
+              }
+              onList(terminals);
+            },
+            onError,
+          );
+        },
+        openTerminal: (input) => runCommand(() => session.client[WS_METHODS.terminalOpen](input)),
+        attachTerminal: (input, onEvent, onError) =>
+          runSubscription(
+            session.client[WS_METHODS.terminalAttach]({
+              ...input,
+              maxHistoryBytes: DEFAULT_MAX_TERMINAL_BUFFER_BYTES,
+              supportsSnapshotSequenceState: true,
+              binaryOutput: true,
+            }),
+            onEvent,
+            onError,
+          ),
+        writeTerminal: (input) => runCommand(() => session.client[WS_METHODS.terminalWrite](input)),
+        resizeTerminal: (input) =>
+          runCommand(() => session.client[WS_METHODS.terminalResize](input)),
+        closeTerminal: (input) => runCommand(() => session.client[WS_METHODS.terminalClose](input)),
       };
       const followShell = session.client[ORCHESTRATION_V2_WS_METHODS.subscribeShell]({}).pipe(
         Stream.runForEachArray((items) =>

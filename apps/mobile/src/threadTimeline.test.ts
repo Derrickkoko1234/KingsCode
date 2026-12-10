@@ -330,7 +330,7 @@ function makeSession(loadHistory: ThreadSession["loadHistory"]) {
   let onItems: Parameters<ThreadSession["subscribe"]>[1] | undefined;
   let onEnd: Parameters<ThreadSession["subscribe"]>[2] | undefined;
   let unsubscribed = false;
-  const session: Pick<ThreadSession, "subscribe" | "loadHistory"> = {
+  const session: Parameters<typeof watchThread>[0] = {
     subscribe(id, receive, end) {
       assert.equal(id, threadId);
       onItems = receive;

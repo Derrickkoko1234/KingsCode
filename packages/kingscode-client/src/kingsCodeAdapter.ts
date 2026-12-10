@@ -3153,9 +3153,13 @@ function mapDaemonPtySummary(s: PtySummary): TerminalSummary {
   };
 }
 
-function mapDaemonPtySnapshot(s: PtySessionSnapshot): TerminalSessionSnapshot {
-  const historyBytes = decodeBase64Bytes(s.historyBase64);
-  const history = new TextDecoder("utf-8", { ignoreBOM: true }).decode(historyBytes);
+function mapDaemonPtySnapshot(
+  s: PtySessionSnapshot,
+  binaryOutput = false,
+): TerminalSessionSnapshot {
+  const history = binaryOutput
+    ? ""
+    : new TextDecoder("utf-8", { ignoreBOM: true }).decode(decodeBase64Bytes(s.historyBase64));
   return {
     threadId: ThreadId.make(s.threadId),
     terminalId: s.terminalId,
@@ -3165,6 +3169,7 @@ function mapDaemonPtySnapshot(s: PtySessionSnapshot): TerminalSessionSnapshot {
     pid: s.pid,
     supportsConditionalWrites: false,
     history,
+    ...(binaryOutput ? { historyBase64: s.historyBase64 } : {}),
     exitCode: s.exitCode,
     exitSignal: s.exitSignal,
     label: s.label,
@@ -7844,17 +7849,19 @@ export function createKingsCodeRpcSessionLayer(
           selectConfiguredAgents(cachedAppSettings, cachedEnvHealth)
             .filter((agent) => agent.enabled)
             .map((agent) => agent.id);
-        const reprobeErroredAgentsOnOnline = () => {
-          for (const agentId of enabledAgentIds()) {
-            if (probesByAgentId.get(agentId)?.error?.trim()) {
-              runSessionFork(probeAgentInBackground(agentId, true));
+        if (!platform.skipHostMaintenance) {
+          const reprobeErroredAgentsOnOnline = () => {
+            for (const agentId of enabledAgentIds()) {
+              if (probesByAgentId.get(agentId)?.error?.trim()) {
+                runSessionFork(probeAgentInBackground(agentId, true));
+              }
             }
-          }
-        };
-        yield* Effect.acquireRelease(
-          Effect.sync(() => platform.subscribeLifecycle("online", reprobeErroredAgentsOnOnline)),
-          (unsubscribe) => Effect.sync(unsubscribe),
-        );
+          };
+          yield* Effect.acquireRelease(
+            Effect.sync(() => platform.subscribeLifecycle("online", reprobeErroredAgentsOnOnline)),
+            (unsubscribe) => Effect.sync(unsubscribe),
+          );
+        }
         const installs = createProviderInstallController({
           runDaemonRpc,
           sessionScope,
@@ -7878,7 +7885,8 @@ export function createKingsCodeRpcSessionLayer(
             ),
         });
 
-        // Probes start agent processes, so connecting does not wait for them.
+        // Each client needs provider data. Prefer the daemon's cached probes and let connecting
+        // proceed in case a cache miss has to start an agent process.
         yield* Effect.forEach(enabledAgentIds(), (agentId) =>
           probeAgentInBackground(agentId, false),
         );
@@ -7889,26 +7897,28 @@ export function createKingsCodeRpcSessionLayer(
           sessionScope,
         );
 
-        // Provider health checks (Settings → Maintenance → Background activity): re-probe the
-        // enabled agents every interval, unless the daemon reports a power policy pause.
-        yield* Effect.forkIn(
-          Effect.gen(function* () {
-            while (true) {
-              const intervalMs = providerHealthIntervalMs(cachedServerSettings);
-              yield* Effect.sleep(Duration.millis(Math.max(intervalMs, 60_000)));
-              if (intervalMs <= 0) continue;
-              const status = yield* runDaemonRpc<SystemBackgroundStatus>(
-                "system.background_status",
-              ).pipe(Effect.orElseSucceed(() => null));
-              if (status?.paused) continue;
-              const stored = yield* Effect.forEach(enabledAgentIds(), (agentId) =>
-                probeAgent(agentId, true),
-              );
-              if (stored.some(Boolean)) publishServerConfig();
-            }
-          }),
-          sessionScope,
-        );
+        if (!platform.skipHostMaintenance) {
+          // Provider health checks (Settings → Maintenance → Background activity): re-probe the
+          // enabled agents every interval, unless the daemon reports a power policy pause.
+          yield* Effect.forkIn(
+            Effect.gen(function* () {
+              while (true) {
+                const intervalMs = providerHealthIntervalMs(cachedServerSettings);
+                yield* Effect.sleep(Duration.millis(Math.max(intervalMs, 60_000)));
+                if (intervalMs <= 0) continue;
+                const status = yield* runDaemonRpc<SystemBackgroundStatus>(
+                  "system.background_status",
+                ).pipe(Effect.orElseSucceed(() => null));
+                if (status?.paused) continue;
+                const stored = yield* Effect.forEach(enabledAgentIds(), (agentId) =>
+                  probeAgent(agentId, true),
+                );
+                if (stored.some(Boolean)) publishServerConfig();
+              }
+            }),
+            sessionScope,
+          );
+        }
 
         /**
          * Reads each managed install and, for installed ones, the registry's newest release, so
@@ -8052,25 +8062,27 @@ export function createKingsCodeRpcSessionLayer(
             }
           }),
         );
-        yield* Effect.forkIn(
-          Effect.sleep(AUTO_SETTLE_FIRST_SWEEP_DELAY).pipe(
-            Effect.andThen(
-              Effect.forever(
-                Effect.tryPromise({
-                  try: () => pullRequests.syncLinkedPullRequests(),
-                  catch: (cause) =>
-                    new Cause.UnknownError(cause, "An error occurred in Effect.tryPromise"),
-                }).pipe(
-                  Effect.catch((error) =>
-                    Effect.logWarning(`Could not sync linked pull requests: ${String(error)}`),
+        if (!platform.skipHostMaintenance) {
+          yield* Effect.forkIn(
+            Effect.sleep(AUTO_SETTLE_FIRST_SWEEP_DELAY).pipe(
+              Effect.andThen(
+                Effect.forever(
+                  Effect.tryPromise({
+                    try: () => pullRequests.syncLinkedPullRequests(),
+                    catch: (cause) =>
+                      new Cause.UnknownError(cause, "An error occurred in Effect.tryPromise"),
+                  }).pipe(
+                    Effect.catch((error) =>
+                      Effect.logWarning(`Could not sync linked pull requests: ${String(error)}`),
+                    ),
+                    Effect.andThen(Effect.sleep(PULL_REQUEST_SYNC_INTERVAL_MS)),
                   ),
-                  Effect.andThen(Effect.sleep(PULL_REQUEST_SYNC_INTERVAL_MS)),
                 ),
               ),
             ),
-          ),
-          sessionScope,
-        );
+            sessionScope,
+          );
+        }
 
         // T3's server settles idle threads on its own timer; the daemon only applies
         // `auto_settle` (re-checking that no turn started after the snapshot), so the
@@ -8109,17 +8121,19 @@ export function createKingsCodeRpcSessionLayer(
             Effect.logWarning(`Could not auto-settle inactive threads: ${String(error)}`),
           ),
         );
-        // The first sweep waits a little so it stays out of the way of connecting.
-        yield* Effect.forkIn(
-          Effect.sleep(AUTO_SETTLE_FIRST_SWEEP_DELAY).pipe(
-            Effect.andThen(
-              Effect.forever(
-                sweepAutoSettle.pipe(Effect.andThen(Effect.sleep(AUTO_SETTLE_SWEEP_INTERVAL))),
+        if (!platform.skipHostMaintenance) {
+          // The first sweep waits a little so it stays out of the way of connecting.
+          yield* Effect.forkIn(
+            Effect.sleep(AUTO_SETTLE_FIRST_SWEEP_DELAY).pipe(
+              Effect.andThen(
+                Effect.forever(
+                  sweepAutoSettle.pipe(Effect.andThen(Effect.sleep(AUTO_SETTLE_SWEEP_INTERVAL))),
+                ),
               ),
             ),
-          ),
-          sessionScope,
-        );
+            sessionScope,
+          );
+        }
 
         // Ref-counts active git watcher subscriptions per workspace directory so
         // `subscribeVcsStatus` and `subscribeVcsBranch` can share one daemon watcher.
@@ -8176,10 +8190,14 @@ export function createKingsCodeRpcSessionLayer(
                 let unlistenBinary: (() => void) | null = null;
                 let unlistenTopic: (() => void) | null = null;
                 let creditAccum = 0;
-                const utf8Decoder = new TextDecoder("utf-8", { ignoreBOM: true });
+                const attachInput = input as TerminalAttachInput;
+                const binaryOutput = mode === "attach" && attachInput.binaryOutput === true;
+                const utf8Decoder = binaryOutput
+                  ? null
+                  : new TextDecoder("utf-8", { ignoreBOM: true });
 
                 const flushDecoderTail = () => {
-                  const tail = utf8Decoder.decode();
+                  const tail = utf8Decoder?.decode() ?? "";
                   if (tail.length > 0) {
                     Queue.offerUnsafe(queue, {
                       type: "output",
@@ -8191,7 +8209,6 @@ export function createKingsCodeRpcSessionLayer(
                 };
 
                 const rpcMethod = mode === "attach" ? "pty.attach" : "pty.observe";
-                const attachInput = input as TerminalAttachInput;
                 const rpcParams =
                   mode === "attach"
                     ? {
@@ -8248,7 +8265,7 @@ export function createKingsCodeRpcSessionLayer(
                                 type: "restarted",
                                 threadId: ev.threadId,
                                 terminalId: ev.terminalId,
-                                snapshot: mapDaemonPtySnapshot(ev.snapshot),
+                                snapshot: mapDaemonPtySnapshot(ev.snapshot, binaryOutput),
                               });
                             }
                             return;
@@ -8307,13 +8324,14 @@ export function createKingsCodeRpcSessionLayer(
 
                     unlistenBinary = daemonClient.subscribePtyBinary(activePtyId, (chunk) => {
                       if (!active) return;
-                      const decoded = utf8Decoder.decode(chunk, { stream: true });
-                      if (decoded.length > 0) {
+                      const decoded = utf8Decoder?.decode(chunk, { stream: true }) ?? "";
+                      if (binaryOutput || decoded.length > 0) {
                         Queue.offerUnsafe(queue, {
                           type: "output",
                           threadId: input.threadId,
                           terminalId: input.terminalId,
                           data: decoded,
+                          ...(binaryOutput ? { dataBase64: encodeBytesToBase64(chunk) } : {}),
                         });
                       }
                       if (mode === "attach") {
@@ -8333,7 +8351,7 @@ export function createKingsCodeRpcSessionLayer(
 
                     Queue.offerUnsafe(queue, {
                       type: "snapshot",
-                      snapshot: mapDaemonPtySnapshot(res.snapshot),
+                      snapshot: mapDaemonPtySnapshot(res.snapshot, binaryOutput),
                     });
                   })
                   .catch((err) => {

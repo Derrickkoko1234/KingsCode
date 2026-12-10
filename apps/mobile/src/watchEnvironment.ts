@@ -19,10 +19,12 @@ import {
   type RouteDiagnostic,
 } from "./routes.ts";
 import type { SavedEnvironment } from "./savedEnvironments.ts";
+import type { ThreadSession } from "./watchThread.ts";
 
 export interface ConnectionSnapshot {
   readonly status: ConnectionStatus;
   readonly shell?: OrchestrationV2ShellSnapshot;
+  readonly threadSession?: ThreadSession;
   readonly diagnostics: readonly RouteDiagnostic[];
 }
 
@@ -50,9 +52,15 @@ export function watchEnvironment(
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
   // Hold the last good shell while the connection retries or the phone is offline.
   let shell: OrchestrationV2ShellSnapshot | undefined;
+  let threadSession: ThreadSession | undefined;
 
   function publishSnapshot(status: ConnectionStatus) {
-    publish({ status, shell, diagnostics: [...diagnostics.values()] });
+    publish({
+      status,
+      shell,
+      threadSession: status === "connected" ? threadSession : undefined,
+      diagnostics: [...diagnostics.values()],
+    });
   }
 
   function scheduleRetry(
@@ -140,7 +148,8 @@ export function watchEnvironment(
       if (result) {
         failedCycles = 0;
         isConnected = true;
-        shell = latestShell ?? result;
+        shell = latestShell ?? result.shell;
+        threadSession = result.threadSession;
         publishSnapshot("connected");
       } else {
         scheduleRetry(

@@ -30,16 +30,16 @@ import type {
   Turn,
 } from "@kingscode/protocol";
 
-import type { KingsCodeDaemonClient } from "@kingscode/client/daemonClient";
-import { buildThreadProjection } from "./kingsCodeAdapter";
-import { createWebKingsCodeRpcSessionLayer } from "./webKingsCodeAdapter";
+import type { KingsCodeDaemonClient } from "./daemonClient.ts";
+import { createKingsCodeRpcSessionLayer, buildThreadProjection } from "./kingsCodeAdapter.ts";
+import { testKingsCodePlatform } from "./kingsCodeAdapter.testkit.ts";
 import {
   replaceToolOutputText,
   resolveToolOutputImage,
   toolCallIdFromItemId,
   toolOutputWithImages,
   viewedImagePathFromRead,
-} from "@kingscode/client/kingsCodeToolImages";
+} from "./kingsCodeToolImages.ts";
 
 const WORKSPACE = "/Users/test/repo";
 
@@ -70,6 +70,7 @@ const thread: Thread = {
   latestTurnStatus: null,
   latestTurnStartedAtMs: null,
   latestTurnFinishedAtMs: null,
+  sideChat: false,
 };
 
 const turns: Turn[] = [
@@ -512,7 +513,9 @@ describe("assets.createUrl for tool-output-image", () => {
             },
           });
         }),
-      ).pipe(Effect.provide(createWebKingsCodeRpcSessionLayer(mockDaemon(rpcCalls)))),
+      ).pipe(
+        Effect.provide(createKingsCodeRpcSessionLayer(testKingsCodePlatform, mockDaemon(rpcCalls))),
+      ),
     );
 
   it("resolves the index to the call's blob through the authenticated asset URL", async () => {
@@ -600,7 +603,7 @@ describe("getTurnItem for an image call whose text spilled", () => {
             itemId: TurnItemId.make("item-tool-spilled-shot"),
           });
         }),
-      ).pipe(Effect.provide(createWebKingsCodeRpcSessionLayer(client))),
+      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(testKingsCodePlatform, client))),
     );
     expect(result.item?.type).toBe("dynamic_tool");
     if (result.item?.type !== "dynamic_tool") return;

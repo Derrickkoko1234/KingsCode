@@ -1,7 +1,11 @@
-import { readFileSync } from "node:fs";
+import * as NodeFileSystem from "@effect/platform-node/NodeFileSystem";
+import * as NodePath from "@effect/platform-node/NodePath";
 import { describe, expect, it } from "vite-plus/test";
 import { ORCHESTRATION_V2_WS_METHODS, WS_METHODS, WsRpcGroup } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
+import * as Result from "effect/Result";
 import * as RpcSchema from "effect/rpc/RpcSchema";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
@@ -12,9 +16,9 @@ import {
   IDLE_STREAM_RPC_METHODS,
   UNAVAILABLE_RPC_FEATURES,
   WIRED_RPC_METHODS,
-} from "@kingscode/client/kingsCodeUnsupported";
-import { KINGSCODE_PULL_REQUEST_METHODS } from "@kingscode/client/kingsCodePullRequests";
-import { AUTOMATION_RPC_METHODS } from "@kingscode/client/kingsCodeAutomation";
+} from "./kingsCodeUnsupported.ts";
+import { KINGSCODE_PULL_REQUEST_METHODS } from "./kingsCodePullRequests.ts";
+import { AUTOMATION_RPC_METHODS } from "./kingsCodeAutomation.ts";
 
 const METHOD_NAMESPACES = { WS_METHODS, ORCHESTRATION_V2_WS_METHODS };
 const ALL_METHODS: ReadonlyArray<string> = Object.values(METHOD_NAMESPACES).flatMap((methods) =>
@@ -48,8 +52,17 @@ describe("KingsCode RPC classification", () => {
     expect(tables.reduce((total, table) => total + table.size, 0)).toBe(ALL_METHODS.length);
   });
 
-  it("lists as wired exactly the methods the adapter handles", () => {
-    const source = readFileSync(new URL("./kingsCodeAdapter.ts", import.meta.url), "utf8");
+  it("lists as wired exactly the methods the adapter handles", async () => {
+    const source = await Effect.runPromise(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const sourcePath = yield* path.fromFileUrl(
+          new URL("./kingsCodeAdapter.ts", import.meta.url),
+        );
+        return yield* fs.readFileString(sourcePath);
+      }).pipe(Effect.provide([NodeFileSystem.layer, NodePath.layer])),
+    );
     const start = source.indexOf("const invokeRpcMethod");
     const body = source.slice(start, source.indexOf("const protocolClient", start));
     const handled = Array.from(
@@ -78,11 +91,12 @@ describe("KingsCode RPC classification", () => {
 });
 
 describe("answerUnsupportedRpc", () => {
-  const failureMessage = (method: string) => {
+  const failureMessage = async (method: string) => {
     const answer = answerUnsupportedRpc(method);
-    return Effect.runPromise(
-      Effect.flip(Effect.isEffect(answer) ? answer : Stream.runDrain(answer)),
-    ).then((error) => error.message);
+    const effect = Stream.isStream(answer) ? Stream.runDrain(answer) : answer;
+    const result = await Effect.runPromise(Effect.result(effect));
+    if (Result.isSuccess(result)) throw new Error(`Expected ${method} to fail`);
+    return result.failure.message;
   };
 
   it("fails actions with the feature's name, as an Effect or a Stream", async () => {

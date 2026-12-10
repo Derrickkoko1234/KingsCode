@@ -119,6 +119,21 @@
             }
           },
           {
+            // The adapter predates the Effect lint gate. Converting its error channels to
+            // tagged errors is a tracked follow-up, along with migrating its wall clock usage.
+            "include": [
+              "packages/kingscode-client/src/kingsCodeAdapter.ts",
+              "packages/kingscode-client/src/kingsCodeHistoryHttp.ts"
+            ],
+            "options": {
+              "diagnosticSeverity": {
+                "globalErrorInEffectFailure": "off",
+                "globalErrorInEffectCatch": "off",
+                "globalDateInEffect": "off"
+              }
+            }
+          },
+          {
             "include": ["**/*.test.ts", "**/*.test.tsx"],
             "options": {
               "diagnosticSeverity": {

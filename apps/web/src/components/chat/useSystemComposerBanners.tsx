@@ -16,7 +16,7 @@ import { isKingsCodeDaemonActive } from "@kingscode/client/daemonBootstrap";
 import {
   getCachedKingsCodeEnvHealth,
   subscribeKingsCodeEnvHealth,
-} from "../../client/kingsCodeAdapter";
+} from "@kingscode/client/kingsCodeAdapter";
 import { useComposerDraftStore } from "../../composerDraftStore";
 import { useThreadShell } from "../../state/entities";
 import { resolveThreadRouteTarget } from "../../threadRoutes";

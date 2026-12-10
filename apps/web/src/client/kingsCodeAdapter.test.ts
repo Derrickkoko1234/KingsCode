@@ -122,7 +122,7 @@ import {
   subscribeKingsCodeEnvHealth,
   usageLimitsFromProbe,
   idleCompactionFieldOf,
-} from "./kingsCodeAdapter";
+} from "@kingscode/client/kingsCodeAdapter";
 import { createWebKingsCodeRpcSessionLayer } from "./webKingsCodeAdapter";
 import {
   registerRollbackConfirmationOverride,

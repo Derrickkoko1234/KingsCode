@@ -4,7 +4,7 @@ import {
   decodeProjectIcon,
   mapProjectToShell,
   repositoryIdentityFromGit,
-} from "./kingsCodeAdapter";
+} from "./kingsCodeAdapter.ts";
 
 describe("repositoryIdentityFromGit", () => {
   it("keys SSH and HTTPS remotes of one repository alike", () => {
@@ -58,6 +58,7 @@ describe("mapProjectToShell extras", () => {
       faviconPath: "public/favicon.svg",
       projectIcon: { kind: "emoji", emoji: "🚀" },
       trackedFolders: [{ path: "/other", name: "other" }],
+      envVars: {},
     });
     expect(shell.faviconPath).toBe("public/favicon.svg");
     expect(shell.projectIcon).toEqual({ kind: "emoji", emoji: "🚀" });

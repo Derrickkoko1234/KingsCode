@@ -19,6 +19,14 @@
       "types": "./src/toolOutputTruncate.ts",
       "import": "./src/toolOutputTruncate.ts"
     },
+    "./kingsCodeAdapter": {
+      "types": "./src/kingsCodeAdapter.ts",
+      "import": "./src/kingsCodeAdapter.ts"
+    },
+    "./kingsCodeHistoryHttp": {
+      "types": "./src/kingsCodeHistoryHttp.ts",
+      "import": "./src/kingsCodeHistoryHttp.ts"
+    },
     "./kingsCodeAgentSessions": {
       "types": "./src/kingsCodeAgentSessions.ts",
       "import": "./src/kingsCodeAgentSessions.ts"
@@ -92,6 +100,7 @@
     "effect": "catalog:"
   },
   "devDependencies": {
+    "@effect/platform-node": "catalog:",
     "@types/node": "catalog:",
     "vite-plus": "catalog:"
   }

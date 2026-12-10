@@ -21,13 +21,14 @@ import * as Fiber from "effect/Fiber";
 import * as Stream from "effect/Stream";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
-import type {
-  KingsCodeDaemonClient,
-  ThreadSubscriptionCallbacks,
-} from "@kingscode/client/daemonClient";
-import { buildThreadProjection, createIncrementalThreadProjection } from "./kingsCodeAdapter";
-import { createWebKingsCodeRpcSessionLayer } from "./webKingsCodeAdapter";
-import { makeNativeSubagentThreadId } from "@kingscode/client/kingsCodeSubagents";
+import type { KingsCodeDaemonClient, ThreadSubscriptionCallbacks } from "./daemonClient.ts";
+import {
+  createKingsCodeRpcSessionLayer,
+  buildThreadProjection,
+  createIncrementalThreadProjection,
+} from "./kingsCodeAdapter.ts";
+import { testKingsCodePlatform } from "./kingsCodeAdapter.testkit.ts";
+import { makeNativeSubagentThreadId } from "./kingsCodeSubagents.ts";
 
 const TEST_ENVIRONMENT_ID = EnvironmentId.make("11111111-1111-4111-8111-111111111111");
 
@@ -36,13 +37,16 @@ function sampleThread(overrides: Partial<DaemonThread> = {}): DaemonThread {
     id: "thread-inc-1",
     projectId: "proj-1",
     title: "Incremental Thread",
+    provider: "claude_code",
     providerAgentId: "claude-code",
     model: "claude-sonnet-4-6",
+    workspaceMode: "worktree",
     runtimeMode: "full-access",
     interactionMode: "default",
     status: "running",
     providerSessionId: "sess-1",
     branch: "main",
+    baseRef: null,
     worktreePath: "/repo",
     forkedFromThreadId: null,
     forkedFromTurnId: null,
@@ -50,6 +54,11 @@ function sampleThread(overrides: Partial<DaemonThread> = {}): DaemonThread {
     archived: false,
     createdAtMs: 1_000,
     updatedAtMs: 2_000,
+    latestTurnId: null,
+    latestTurnStatus: null,
+    latestTurnStartedAtMs: null,
+    latestTurnFinishedAtMs: null,
+    sideChat: false,
     ...overrides,
   };
 }
@@ -89,6 +98,7 @@ function makeRichEventTimeline(): ThreadEventRecord[] {
       createdAtMs: 1_100,
       event: {
         kind: "user_message",
+        thread_id: "thread-inc-1",
         turn_id: "turn-1",
         message_id: "msg-user-1",
         text: "Investigate performance",
@@ -102,6 +112,7 @@ function makeRichEventTimeline(): ThreadEventRecord[] {
       createdAtMs: 1_150,
       event: {
         kind: "thinking_completed",
+        thread_id: "thread-inc-1",
         turn_id: "turn-1",
         message_id: "msg-think-1",
         content_index: 0,
@@ -115,6 +126,7 @@ function makeRichEventTimeline(): ThreadEventRecord[] {
       createdAtMs: 1_200,
       event: {
         kind: "plan_updated",
+        thread_id: "thread-inc-1",
         turn_id: "turn-1",
         entries: [
           { content: "Profile projection", status: "in_progress", priority: "high" },
@@ -129,6 +141,7 @@ function makeRichEventTimeline(): ThreadEventRecord[] {
       createdAtMs: 1_250,
       event: {
         kind: "tool_call_started",
+        thread_id: "thread-inc-1",
         turn_id: "turn-1",
         call_id: "call-cmd-1",
         title: "Run benchmark",
@@ -143,6 +156,8 @@ function makeRichEventTimeline(): ThreadEventRecord[] {
       createdAtMs: 1_300,
       event: {
         kind: "permission_requested",
+        thread_id: "thread-inc-1",
+        rule_candidate: null,
         turn_id: "turn-1",
         approval_id: "appr-1",
         tool_name: "bash",
@@ -157,6 +172,7 @@ function makeRichEventTimeline(): ThreadEventRecord[] {
       createdAtMs: 1_350,
       event: {
         kind: "permission_resolved",
+        thread_id: "thread-inc-1",
         turn_id: "turn-1",
         approval_id: "appr-1",
         status: "approved",
@@ -170,6 +186,9 @@ function makeRichEventTimeline(): ThreadEventRecord[] {
       createdAtMs: 1_400,
       event: {
         kind: "tool_call_updated",
+        thread_id: "thread-inc-1",
+        raw_output: null,
+        title: null,
         turn_id: "turn-1",
         call_id: "call-cmd-1",
         status: "running",
@@ -183,6 +202,8 @@ function makeRichEventTimeline(): ThreadEventRecord[] {
       createdAtMs: 1_450,
       event: {
         kind: "tool_call_finished",
+        thread_id: "thread-inc-1",
+        raw_output: null,
         turn_id: "turn-1",
         call_id: "call-cmd-1",
         status: "completed",
@@ -196,6 +217,7 @@ function makeRichEventTimeline(): ThreadEventRecord[] {
       createdAtMs: 1_500,
       event: {
         kind: "user_input_requested",
+        thread_id: "thread-inc-1",
         turn_id: "turn-1",
         request_id: "req-1",
         message: "Proceed?",
@@ -212,6 +234,7 @@ function makeRichEventTimeline(): ThreadEventRecord[] {
       createdAtMs: 1_550,
       event: {
         kind: "user_input_resolved",
+        thread_id: "thread-inc-1",
         turn_id: "turn-1",
         request_id: "req-1",
         status: "answered",
@@ -225,6 +248,7 @@ function makeRichEventTimeline(): ThreadEventRecord[] {
       createdAtMs: 1_600,
       event: {
         kind: "tool_call_started",
+        thread_id: "thread-inc-1",
         turn_id: "turn-1",
         call_id: "call-sub-1",
         title: "Task",
@@ -243,6 +267,7 @@ function makeRichEventTimeline(): ThreadEventRecord[] {
       createdAtMs: 1_650,
       event: {
         kind: "tool_call_started",
+        thread_id: "thread-inc-1",
         turn_id: "turn-1",
         call_id: "call-sub-child-1",
         parent_call_id: "call-sub-1",
@@ -258,6 +283,8 @@ function makeRichEventTimeline(): ThreadEventRecord[] {
       createdAtMs: 1_700,
       event: {
         kind: "tool_call_finished",
+        thread_id: "thread-inc-1",
+        raw_output: null,
         turn_id: "turn-1",
         call_id: "call-sub-1",
         status: "completed",
@@ -271,6 +298,7 @@ function makeRichEventTimeline(): ThreadEventRecord[] {
       createdAtMs: 1_750,
       event: {
         kind: "context_usage",
+        thread_id: "thread-inc-1",
         turn_id: "turn-1",
         used: 12_000,
         size: 200_000,
@@ -284,6 +312,7 @@ function makeRichEventTimeline(): ThreadEventRecord[] {
       createdAtMs: 1_800,
       event: {
         kind: "proposed_plan",
+        thread_id: "thread-inc-1",
         turn_id: "turn-1",
         plan_id: "plan-1",
         markdown: "# Plan\n\n1. Optimize\n2. Verify",
@@ -296,6 +325,7 @@ function makeRichEventTimeline(): ThreadEventRecord[] {
       createdAtMs: 1_850,
       event: {
         kind: "message_completed",
+        thread_id: "thread-inc-1",
         turn_id: "turn-1",
         message_id: "msg-asst-1",
         content_index: 0,
@@ -309,6 +339,8 @@ function makeRichEventTimeline(): ThreadEventRecord[] {
       createdAtMs: 1_900,
       event: {
         kind: "turn_completed",
+        thread_id: "thread-inc-1",
+        stop_reason: "end_turn",
         turn_id: "turn-1",
         finished_at_ms: 1_900,
       },
@@ -384,6 +416,7 @@ describe("IncrementalThreadProjection", () => {
         createdAtMs: 1_100,
         event: {
           kind: "tool_call_started",
+          thread_id: thread.id,
           turn_id: "turn-1",
           call_id: "call-stream",
           title: "Stream command",
@@ -414,12 +447,16 @@ describe("IncrementalThreadProjection", () => {
           payload: {},
           status: "pending",
           createdAtMs: 1_200,
+          resolvedAtMs: null,
+          ruleCandidate: null,
         },
       ],
     };
     const deltas1: EphemeralDelta[] = [
       {
         kind: "text_delta",
+        thread_id: thread.id,
+        offset: 0,
         turn_id: "turn-1",
         message_id: "msg-live",
         content_index: 0,
@@ -427,6 +464,9 @@ describe("IncrementalThreadProjection", () => {
       },
       {
         kind: "tool_output_delta",
+        thread_id: thread.id,
+        content_index: 0,
+        offset: 0,
         turn_id: "turn-1",
         call_id: "call-stream",
         chunk: "stdout-1\n",
@@ -455,6 +495,9 @@ describe("IncrementalThreadProjection", () => {
     const deltas2: EphemeralDelta[] = [
       {
         kind: "tool_output_delta",
+        thread_id: thread.id,
+        content_index: 0,
+        offset: 0,
         turn_id: "turn-1",
         call_id: "call-stream",
         chunk: "stdout-1\nstdout-2\n",
@@ -686,6 +729,7 @@ describe("native subagent push subscription", () => {
                 createdAtMs: 1_200,
                 event: {
                   kind: "tool_call_started",
+                  thread_id: parentThread.id,
                   turn_id: "turn-1",
                   call_id: "call-agent-1",
                   title: "Task",
@@ -712,6 +756,8 @@ describe("native subagent push subscription", () => {
           // Push a completion event on the parent thread: native child updates immediately.
           parentCallbacks!.onEvent(2, {
             kind: "tool_call_finished",
+            thread_id: parentThread.id,
+            raw_output: null,
             turn_id: "turn-1",
             call_id: "call-agent-1",
             status: "completed",
@@ -722,7 +768,7 @@ describe("native subagent push subscription", () => {
 
           yield* Fiber.interrupt(fiber);
         }),
-      ).pipe(Effect.provide(createWebKingsCodeRpcSessionLayer(mockClient))),
+      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(testKingsCodePlatform, mockClient))),
     );
 
     const snapshots = received.filter(
@@ -796,6 +842,7 @@ describe("native subagent push subscription", () => {
                 createdAtMs: 1_200,
                 event: {
                   kind: "tool_call_started",
+                  thread_id: parentThread.id,
                   turn_id: "turn-1",
                   call_id: "call-agy-1",
                   title: "invoke_subagent",
@@ -810,6 +857,9 @@ describe("native subagent push subscription", () => {
                 createdAtMs: 1_250,
                 event: {
                   kind: "tool_call_updated",
+                  thread_id: parentThread.id,
+                  raw_output: null,
+                  title: null,
                   turn_id: "turn-1",
                   call_id: "call-agy-1",
                   status: "running",
@@ -835,6 +885,8 @@ describe("native subagent push subscription", () => {
           // Once completed via push, polling stops completely.
           parentCallbacks!.onEvent(3, {
             kind: "tool_call_finished",
+            thread_id: parentThread.id,
+            raw_output: null,
             turn_id: "turn-1",
             call_id: "call-agy-1",
             status: "completed",
@@ -848,7 +900,7 @@ describe("native subagent push subscription", () => {
 
           yield* Fiber.interrupt(fiber);
         }),
-      ).pipe(Effect.provide(createWebKingsCodeRpcSessionLayer(mockClient))),
+      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(testKingsCodePlatform, mockClient))),
     );
   });
 
@@ -897,6 +949,7 @@ describe("native subagent push subscription", () => {
                 createdAtMs: 1_200,
                 event: {
                   kind: "tool_call_started",
+                  thread_id: parentThread.id,
                   turn_id: "turn-1",
                   call_id: "call-agent-1",
                   title: "Task",
@@ -911,6 +964,7 @@ describe("native subagent push subscription", () => {
                 createdAtMs: 1_250,
                 event: {
                   kind: "tool_call_started",
+                  thread_id: parentThread.id,
                   turn_id: "turn-1",
                   call_id: "call-child-exec",
                   parent_call_id: "call-agent-1",
@@ -932,6 +986,8 @@ describe("native subagent push subscription", () => {
           parentCallbacks!.onDeltas([
             {
               kind: "text_delta",
+              thread_id: parentThread.id,
+              offset: 0,
               turn_id: "turn-1",
               message_id: "msg-parent",
               content_index: 0,
@@ -945,6 +1001,9 @@ describe("native subagent push subscription", () => {
           parentCallbacks!.onDeltas([
             {
               kind: "tool_output_delta",
+              thread_id: parentThread.id,
+              content_index: 0,
+              offset: 0,
               turn_id: "turn-1",
               call_id: "call-child-exec",
               chunk: "line-1\n",
@@ -953,12 +1012,18 @@ describe("native subagent push subscription", () => {
           parentCallbacks!.onDeltas([
             {
               kind: "tool_output_delta",
+              thread_id: parentThread.id,
+              content_index: 0,
+              offset: 7,
               turn_id: "turn-1",
               call_id: "call-child-exec",
               chunk: "line-2\n",
             },
             {
               kind: "tool_output_delta",
+              thread_id: parentThread.id,
+              content_index: 0,
+              offset: 14,
               turn_id: "turn-1",
               call_id: "call-child-exec",
               chunk: "line-3\n",
@@ -976,6 +1041,8 @@ describe("native subagent push subscription", () => {
           parentCallbacks!.onDeltas([
             {
               kind: "text_delta",
+              thread_id: parentThread.id,
+              offset: 0,
               turn_id: "turn-1",
               message_id: "msg-parent",
               content_index: 0,
@@ -989,6 +1056,9 @@ describe("native subagent push subscription", () => {
           parentCallbacks!.onDeltas([
             {
               kind: "tool_output_delta",
+              thread_id: parentThread.id,
+              content_index: 0,
+              offset: 21,
               turn_id: "turn-1",
               call_id: "call-child-exec",
               chunk: "line-4\n",
@@ -996,6 +1066,8 @@ describe("native subagent push subscription", () => {
           ]);
           parentCallbacks!.onEvent(3, {
             kind: "tool_call_finished",
+            thread_id: parentThread.id,
+            raw_output: null,
             turn_id: "turn-1",
             call_id: "call-child-exec",
             status: "completed",
@@ -1011,7 +1083,7 @@ describe("native subagent push subscription", () => {
 
           yield* Fiber.interrupt(fiber);
         }),
-      ).pipe(Effect.provide(createWebKingsCodeRpcSessionLayer(mockClient))),
+      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(testKingsCodePlatform, mockClient))),
     );
 
     const snapshots = received.filter(

@@ -73,7 +73,7 @@ catalog:
   micromark-extension-directive: 4.0.0
   micromark-util-character: 2.1.1
   micromark-util-decode-string: 2.0.1
-  micromark-util-types: 2.0.2
+  micromark-util-types: 2.0.3
   rehype-raw: 7.0.0
   rehype-sanitize: 6.0.0
   remark-breaks: 4.0.0
@@ -107,6 +107,7 @@ overrides:
   "@opencode/protocol>effect": "catalog:"
   "@opencode/schema>effect": "catalog:"
   "remark-math>micromark-extension-math": npm:micromark-extension-llm-math@3.1.0
+  "micromark-extension-directive>micromark-util-types": "catalog:"
   micromark-extension-gfm-table: 2.1.1
   "@tailwindcss/node": "catalog:"
   "@tailwindcss/oxide": "catalog:"

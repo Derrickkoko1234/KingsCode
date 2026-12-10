@@ -17,14 +17,16 @@ function lastActivityMs(thread: DaemonThread): number {
  * started after the snapshot), so the client decides which threads are due.
  *
  * `daysForProject` returns the project's resolved setting, `null` when auto-settle is off.
+ * `shouldKeepThread` exempts threads the user wants left alone, such as ones with an open PR.
  */
 export function threadsDueForAutoSettle(
   threads: ReadonlyArray<DaemonThread>,
   daysForProject: (projectId: string) => number | null,
   nowMs: number,
+  shouldKeepThread: (thread: DaemonThread) => boolean = () => false,
 ): DaemonThread[] {
   return threads.filter((thread) => {
-    if (thread.archived) return false;
+    if (thread.archived || shouldKeepThread(thread)) return false;
     // Busy or waiting on the user: never settle out from under them.
     if (thread.status !== "idle" || thread.pendingRequestKind != null) return false;
     const organization = thread.organization;

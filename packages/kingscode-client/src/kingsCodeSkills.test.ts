@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 import type { OrchestrationMessageContext } from "@t3tools/contracts";
-import { appendSkillLocations, mapAgentSkill } from "./kingsCodeAdapter";
+import { appendSkillLocations, mapAgentSkill } from "./kingsCodeAdapter.ts";
 
 describe("KingsCode skills", () => {
   it("maps SKILL.md frontmatter to provider skills", () => {

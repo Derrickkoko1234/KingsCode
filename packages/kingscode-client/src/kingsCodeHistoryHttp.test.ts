@@ -5,7 +5,7 @@ import * as Schema from "effect/Schema";
 import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
 import { describe, expect, it } from "vite-plus/test";
 
-import { layerKingsCodeHistoryHttpClient } from "./kingsCodeHistoryHttp";
+import { layerKingsCodeHistoryHttpClient } from "./kingsCodeHistoryHttp.ts";
 
 const networkRequests: string[] = [];
 const layerFakeNetwork = Layer.succeed(

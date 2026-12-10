@@ -1,0 +1,222 @@
+// Builds stable, printable timeline rows from the daemon's projected items.
+import { acpToolCallInputSummary } from "@kingscode/client/kingsCodeToolPresentation";
+import type { OrchestrationV2ThreadProjection, OrchestrationV2TurnItem } from "@t3tools/contracts";
+import { deriveToolActivityPresentation, dynamicToolTitle } from "@t3tools/shared/toolActivity";
+
+type ToolItem = Extract<
+  OrchestrationV2TurnItem,
+  { type: "command_execution" | "dynamic_tool" | "file_change" | "file_search" | "web_search" }
+>;
+type MessageItem = Extract<OrchestrationV2TurnItem, { type: "user_message" | "assistant_message" }>;
+
+export type ToolRow = {
+  readonly kind: "tool";
+  readonly key: string;
+  readonly title: string;
+  readonly summary: string;
+  readonly status: ToolItem["status"];
+  readonly output?: string;
+};
+
+type ToolGroup = {
+  readonly kind: "toolGroup";
+  readonly key: string;
+  readonly tools: ToolRow[];
+};
+
+type ResponseRow = {
+  readonly kind: "response";
+  readonly key: string;
+  readonly title: string;
+  readonly prompts: readonly string[];
+};
+
+export type TimelineRow =
+  | { readonly kind: "message"; readonly key: string; readonly item: MessageItem }
+  | ToolRow
+  | ToolGroup
+  | ResponseRow;
+
+function presentTool(item: ToolItem, key: string): ToolRow {
+  let title: string;
+  let summary: string;
+  let output: string | undefined;
+  switch (item.type) {
+    case "command_execution":
+      title = item.title?.trim() || "Command";
+      summary = item.input.trim();
+      output = item.output;
+      break;
+    case "dynamic_tool": {
+      title =
+        dynamicToolTitle(item.toolName, item.input, item.title) ??
+        (item.title?.trim() || item.toolName || "Tool call");
+      const input = acpToolCallInputSummary({
+        title,
+        toolKind: item.toolNonExecutionKind ?? "",
+        rawInput: item.input,
+      });
+      const presentation = deriveToolActivityPresentation({
+        title,
+        detail: input,
+        data: { input: item.input, toolName: item.toolName },
+      });
+      summary = presentation.detail ?? presentation.summary;
+      output = typeof item.output === "string" ? item.output : undefined;
+      break;
+    }
+    case "file_change":
+      title = item.title?.trim() || "File change";
+      summary = item.fileName;
+      output = item.diffStr;
+      break;
+    case "file_search":
+      title = item.title?.trim() || "File search";
+      summary = item.pattern ?? "";
+      break;
+    case "web_search":
+      title = item.title?.trim() || "Web search";
+      summary = item.patterns?.join(", ") ?? "";
+      break;
+  }
+  return { kind: "tool", key, title, summary, status: item.status, output };
+}
+
+function responseRows(
+  projection: Pick<OrchestrationV2ThreadProjection, "runtimeRequests" | "turnItems">,
+) {
+  const pending = new Map(
+    projection.runtimeRequests
+      .filter(
+        ({ status, kind }) =>
+          status === "pending" && kind !== "dynamic_tool_call" && kind !== "auth_refresh",
+      )
+      .map(({ id, kind }) => [id, kind]),
+  );
+  const rows: ResponseRow[] = [];
+  // A bounded projection can keep an outstanding request outside the visible window.
+  for (const item of projection.turnItems) {
+    if (item.type === "approval_request" && pending.delete(item.requestId)) {
+      rows.push({
+        kind: "response",
+        key: `response:${item.requestId}`,
+        title: "Approval requested",
+        prompts: [item.prompt || item.reason || item.title || "An action needs approval."],
+      });
+    } else if (item.type === "user_input_request" && pending.delete(item.requestId)) {
+      rows.push({
+        kind: "response",
+        key: `response:${item.requestId}`,
+        title: "Question from the assistant",
+        prompts: item.questions.map(({ question }) => question),
+      });
+    } else if (item.type === "secret_request" && item.secretStatus === "pending") {
+      rows.push({
+        kind: "response",
+        key: `secret:${item.id}`,
+        title: `Secret requested · ${item.label}`,
+        prompts: item.reason ? [item.reason] : [],
+      });
+    }
+  }
+  for (const [id, kind] of pending) {
+    rows.push({
+      kind: "response",
+      key: `response:${id}`,
+      title:
+        kind === "user_input" || kind === "mcp-elicitation"
+          ? "Input requested"
+          : "Approval requested",
+      prompts: [],
+    });
+  }
+  return rows;
+}
+
+/** Preserves projected order, grouping consecutive tools from the same thread and run. */
+export function buildTimelineRows(
+  projection: Pick<
+    OrchestrationV2ThreadProjection,
+    "visibleTurnItems" | "turnItems" | "runtimeRequests"
+  >,
+): TimelineRow[] {
+  const rows: TimelineRow[] = [];
+  let group: ToolGroup | undefined;
+  let groupThreadId: string | undefined;
+  let groupRunId: string | null | undefined;
+  for (const { item, sourceThreadId, sourceItemId } of projection.visibleTurnItems) {
+    const key = `${sourceThreadId}:${sourceItemId}`;
+    switch (item.type) {
+      case "command_execution":
+      case "dynamic_tool":
+      case "file_change":
+      case "file_search":
+      case "web_search":
+        if (!group || groupThreadId !== sourceThreadId || groupRunId !== item.runId) {
+          group = { kind: "toolGroup", key: `tools:${key}`, tools: [] };
+          groupThreadId = sourceThreadId;
+          groupRunId = item.runId;
+          rows.push(group);
+        }
+        group.tools.push(presentTool(item, key));
+        break;
+      default:
+        group = undefined;
+        if (item.type === "user_message" || item.type === "assistant_message") {
+          rows.push({ kind: "message", key, item });
+        }
+    }
+  }
+  return rows.concat(responseRows(projection));
+}
+
+/** Emits expanded tools as individual virtualized rows while keeping each group key stable. */
+export function expandTimelineRows(rows: readonly TimelineRow[], expanded: ReadonlySet<string>) {
+  return rows.flatMap((row) =>
+    row.kind === "toolGroup" && row.tools.length > 1 && expanded.has(row.key)
+      ? [row, ...row.tools]
+      : [row],
+  );
+}
+
+/** Shows active work first, then a failure or interruption anywhere in the group. */
+export function getToolGroupStatus(tools: readonly ToolRow[]): ToolRow["status"] {
+  const priority = ["waiting", "running", "pending", "failed", "interrupted", "cancelled"] as const;
+  return (
+    priority.find((status) => tools.some((tool) => tool.status === status)) ??
+    tools.at(-1)?.status ??
+    "idle"
+  );
+}
+
+/** Preserves prose and shows fenced code as code, including a fence still streaming. */
+export function splitMessageText(text: string) {
+  const parts: { readonly kind: "text" | "code"; readonly text: string }[] = [];
+  const fences = /^ {0,3}(?<fence>`{3,}|~{3,})(?<info>[^\r\n]*)(?:\r?\n|$)/gmu;
+  let opening: string | undefined;
+  let start = 0;
+  for (const match of text.matchAll(fences)) {
+    const fence = match.groups?.fence;
+    if (!fence) continue;
+    if (
+      opening &&
+      (fence[0] !== opening[0] || fence.length < opening.length || match.groups?.info.trim())
+    )
+      continue;
+    const content = text.slice(start, match.index);
+    if (content) parts.push({ kind: opening ? "code" : "text", text: content });
+    start = match.index + match[0].length;
+    opening = opening ? undefined : fence;
+  }
+  if (start < text.length) parts.push({ kind: opening ? "code" : "text", text: text.slice(start) });
+  return parts;
+}
+
+/** Follows live output until the reader moves more than 32 points away from the end. */
+export function isNearTimelineBottom(
+  offsetY: number,
+  viewportHeight: number,
+  contentHeight: number,
+) {
+  return contentHeight - (offsetY + viewportHeight) <= 32;
+}

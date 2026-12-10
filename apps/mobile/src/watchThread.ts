@@ -1,0 +1,150 @@
+// Follows a thread projection for one session and restores its loaded window after reconnecting.
+import {
+  applyThreadHistoryPage,
+  applyThreadStreamItem,
+  initialThreadStreamState,
+  type ThreadStreamState,
+} from "@t3tools/client-runtime/state/thread-stream";
+import type {
+  OrchestrationV2ThreadHistoryPage,
+  OrchestrationV2ThreadStreamItem,
+  ThreadId,
+} from "@t3tools/contracts";
+
+export interface ThreadSession {
+  readonly subscribe: (
+    threadId: ThreadId,
+    onItems: (items: readonly OrchestrationV2ThreadStreamItem[]) => void,
+    onEnd: (reason: "missing" | "error") => void,
+  ) => () => void;
+  readonly loadHistory: (
+    threadId: ThreadId,
+    cursor: string,
+  ) => Promise<OrchestrationV2ThreadHistoryPage | null>;
+}
+
+export interface ThreadView {
+  readonly stream: ThreadStreamState;
+  readonly status: "loading" | "live" | "missing" | "error";
+  readonly historyStatus: "idle" | "loading" | "error";
+}
+
+export const initialThreadView: ThreadView = {
+  stream: initialThreadStreamState,
+  status: "loading",
+  historyStatus: "idle",
+};
+
+function needsHistoryRestore(current: ThreadStreamState, previous: ThreadStreamState) {
+  if (current.historyCursor === null || current.historyCursor === previous.historyCursor)
+    return false;
+  if (previous.historyCursor === null) return true;
+  const oldest = previous.projection?.visibleTurnItems[0];
+  return (
+    oldest !== undefined &&
+    !current.projection?.visibleTurnItems.some(
+      (row) =>
+        row.sourceItemId === oldest.sourceItemId && row.sourceThreadId === oldest.sourceThreadId,
+    )
+  );
+}
+
+/** Uses the new session's snapshot and pages to the previously visible history before replacing it. */
+export function watchThread(
+  session: ThreadSession,
+  threadId: ThreadId,
+  previous: ThreadStreamState,
+  publish: (view: ThreadView) => void,
+) {
+  let stream = initialThreadStreamState;
+  let isRestoring = previous.projection !== null;
+  let historyStatus: ThreadView["historyStatus"] = "idle";
+  let hasEnded = false;
+  publish({ ...initialThreadView, stream: previous });
+
+  function end(reason: "missing" | "error") {
+    hasEnded = true;
+    publish({
+      status: reason,
+      stream: reason === "missing" ? initialThreadStreamState : isRestoring ? previous : stream,
+      historyStatus: "idle",
+    });
+  }
+
+  function publishProjection() {
+    publish({ status: "live", stream, historyStatus });
+  }
+
+  async function loadEarlier() {
+    if (hasEnded || historyStatus === "loading" || stream.historyCursor === null) return;
+    historyStatus = "loading";
+    if (isRestoring) publish({ ...initialThreadView, stream: previous });
+    else publishProjection();
+    try {
+      do {
+        const cursor: string | null = stream.historyCursor;
+        if (cursor === null) break;
+        const page = await session.loadHistory(threadId, cursor);
+        if (hasEnded) return;
+        // A newer snapshot can already include the page and its updated cursor.
+        if (cursor !== stream.historyCursor) continue;
+        if (!page || (page.hasMoreHistory && (!page.nextCursor || page.nextCursor === cursor))) {
+          throw new Error("History did not advance.");
+        }
+        stream = applyThreadHistoryPage(stream, cursor, page);
+      } while (isRestoring && needsHistoryRestore(stream, previous));
+      isRestoring = false;
+      historyStatus = "idle";
+      publishProjection();
+    } catch {
+      if (hasEnded) return;
+      historyStatus = "error";
+      if (isRestoring) {
+        publish({ status: "error", stream: previous, historyStatus: "idle" });
+      } else {
+        publishProjection();
+      }
+    }
+  }
+
+  const unsubscribe = session.subscribe(
+    threadId,
+    (items) => {
+      if (hasEnded) return;
+      const before = stream;
+      for (const item of items) {
+        if (
+          (item.kind === "event" &&
+            item.sequence > stream.sequence &&
+            item.event.type === "thread.deleted") ||
+          (item.kind === "snapshot" && item.projection.thread.deletedAt !== null)
+        ) {
+          end("missing");
+          return;
+        }
+        stream = applyThreadStreamItem(stream, item);
+      }
+      if (stream.projection === null || stream === before) return;
+      if (isRestoring) {
+        if (historyStatus === "loading") return;
+        if (needsHistoryRestore(stream, previous)) {
+          if (historyStatus === "idle") void loadEarlier();
+          return;
+        }
+        isRestoring = false;
+      }
+      publishProjection();
+    },
+    (reason) => {
+      if (!hasEnded) end(reason);
+    },
+  );
+
+  return {
+    loadEarlier,
+    stop() {
+      hasEnded = true;
+      unsubscribe();
+    },
+  };
+}

@@ -1,6 +1,9 @@
 // Uses the shared daemon descriptor, bearer exchange and first-frame WebSocket auth.
-import { DaemonAuthError } from "@kingscode/client/daemonClient";
-import { createKingsCodeRpcSessionLayer } from "@kingscode/client/kingsCodeAdapter";
+import { DaemonAuthError, DaemonRpcError } from "@kingscode/client/daemonClient";
+import {
+  createKingsCodeRpcSessionLayer,
+  loadKingsCodeThreadHistoryPage,
+} from "@kingscode/client/kingsCodeAdapter";
 import { bootstrapRemoteBearerSession } from "@t3tools/client-runtime/authorization";
 import { BearerConnectionTarget, ConnectionBlockedError } from "@t3tools/client-runtime/connection";
 import { fetchRemoteEnvironmentDescriptor } from "@t3tools/client-runtime/environment";
@@ -10,6 +13,7 @@ import {
   AuthStandardClientScopes,
   ORCHESTRATION_V2_WS_METHODS,
   type OrchestrationV2ShellSnapshot,
+  type ThreadId,
 } from "@t3tools/contracts";
 import { FetchHttpClient } from "effect/http";
 import * as Effect from "effect/Effect";
@@ -23,6 +27,7 @@ import { mobileKingsCodePlatform } from "./mobileKingsCodePlatform.ts";
 import { resolveMobilePairingTarget, RouteUnavailableError, tryRoutes } from "./routes.ts";
 import type { PairingInput, RouteDiagnostic } from "./routes.ts";
 import type { SavedEnvironment } from "./savedEnvironments.ts";
+import type { ThreadSession } from "./watchThread.ts";
 
 const HTTP_TIMEOUT_MS = 5_000;
 const SHELL_TIMEOUT_MS = 15_000;
@@ -87,7 +92,7 @@ function readDescriptor(url: URL, signal?: AbortSignal) {
   );
 }
 
-/** Opens a bearer RPC session and returns its first shell while forwarding subsequent changes. */
+/** Opens a bearer RPC session and returns its first shell and thread subscriptions. */
 export async function connectDaemonRoute(
   url: URL,
   environment: SavedEnvironment,
@@ -95,7 +100,10 @@ export async function connectDaemonRoute(
   signal: AbortSignal,
   onShell: (snapshot: OrchestrationV2ShellSnapshot) => void,
   onDisconnect: (error: Error) => void,
-): Promise<OrchestrationV2ShellSnapshot> {
+): Promise<{
+  readonly shell: OrchestrationV2ShellSnapshot;
+  readonly threadSession: ThreadSession;
+}> {
   if (Platform.OS === "android" && isRunningInExpoGo()) {
     throw new RouteUnavailableError(ANDROID_BUILD_REQUIRED);
   }
@@ -134,20 +142,69 @@ export async function connectDaemonRoute(
           label: environment.label,
         }),
       });
+      const threadRemovalListeners = new Set<(threadId: ThreadId) => void>();
+      const threadSession: ThreadSession = {
+        subscribe(threadId, onItems, onEnd) {
+          const subscription = new AbortController();
+          const sessionSignal = sessionController.signal;
+          const unsubscribe = () => subscription.abort();
+          if (sessionSignal.aborted) return unsubscribe;
+          const threadRemoved = (removedId: ThreadId) => {
+            if (removedId !== threadId || subscription.signal.aborted) return;
+            unsubscribe();
+            onEnd("missing");
+          };
+          threadRemovalListeners.add(threadRemoved);
+          sessionSignal.addEventListener("abort", unsubscribe, { once: true });
+          const followThread = session.client[ORCHESTRATION_V2_WS_METHODS.subscribeThread]({
+            threadId,
+            acceptBoundedSnapshot: true,
+            requestCompletionMarker: true,
+          }).pipe(Stream.runForEachArray((items) => Effect.sync(() => onItems(items))));
+          void Effect.runPromise(followThread, { signal: subscription.signal })
+            .then(
+              () => {
+                if (!subscription.signal.aborted) onEnd("error");
+              },
+              (error: unknown) => {
+                if (!subscription.signal.aborted) {
+                  onEnd(
+                    error instanceof DaemonRpcError && error.code === "not_found"
+                      ? "missing"
+                      : "error",
+                  );
+                }
+              },
+            )
+            .finally(() => {
+              threadRemovalListeners.delete(threadRemoved);
+              sessionSignal.removeEventListener("abort", unsubscribe);
+            });
+          return unsubscribe;
+        },
+        loadHistory: (threadId, cursor) =>
+          // This is the loader behind web's history HTTP layer. It pages on this socket.
+          loadKingsCodeThreadHistoryPage({ threadId, cursor, httpBaseUrl: url.origin }),
+      };
       const followShell = session.client[ORCHESTRATION_V2_WS_METHODS.subscribeShell]({}).pipe(
         Stream.runForEachArray((items) =>
           Effect.sync(() => {
             const previous = snapshot;
             for (const item of items) {
               if (item.kind === "snapshot") snapshot = item.snapshot;
-              else if (snapshot && "sequence" in item)
+              else if (snapshot && "sequence" in item) {
+                // KingsCode announces deletion on the shell, even with a detail stream open.
+                if (item.kind === "thread.removed" && item.sequence > snapshot.snapshotSequence) {
+                  for (const listener of threadRemovalListeners) listener(item.threadId);
+                }
                 snapshot = applyShellStreamEvent(snapshot, item);
+              }
             }
             if (!snapshot || snapshot === previous) return;
             if (previous) onShell(snapshot);
             else {
               clearTimeout(timeout);
-              resolve(snapshot);
+              resolve({ shell: snapshot, threadSession });
             }
           }),
         ),
@@ -160,6 +217,7 @@ export async function connectDaemonRoute(
       (error: unknown) => {
         clearTimeout(timeout);
         signal.removeEventListener("abort", close);
+        close();
         const failure =
           error instanceof ConnectionBlockedError && error.reason === "authentication"
             ? new DaemonAuthError(error.message)

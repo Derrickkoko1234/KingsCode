@@ -2,7 +2,13 @@
 import { acpToolCallInputSummary } from "@kingscode/client/kingsCodeToolPresentation";
 import { deriveThreadCheckpointSummaries } from "@t3tools/client-runtime/state/thread-checkpoints";
 import { turnChanges } from "@t3tools/client-runtime/state/thread-repositories";
+import {
+  turnItemDetailRevision,
+  turnItemNeedsDetailFetch,
+  turnItemOutputText,
+} from "@t3tools/client-runtime/work-log/item-detail";
 import type {
+  OrchestrationV2GetTurnItemInput,
   OrchestrationV2ThreadProjection,
   OrchestrationV2TurnItem,
   OrchestrationV2UserInputQuestion,
@@ -25,6 +31,8 @@ export type ToolRow = {
   readonly summary: string;
   readonly status: ToolItem["status"];
   readonly output?: string;
+  readonly referenceText?: string;
+  readonly detail?: OrchestrationV2GetTurnItemInput & { readonly type: ToolItem["type"] };
 };
 
 type ToolGroup = {
@@ -112,10 +120,15 @@ function presentTool(item: ToolItem, key: string): ToolRow {
       summary = item.patterns?.join(", ") ?? "";
       break;
   }
-  return { kind: "tool", key, title, summary, status: item.status, output };
+  const referenceText =
+    item.type === "dynamic_tool" && item.toolName?.endsWith("peer_thread_launch")
+      ? (turnItemOutputText(item) ?? undefined)
+      : undefined;
+  return { kind: "tool", key, title, summary, status: item.status, output, referenceText };
 }
 
-function responseRows(
+/** Reads pending cards even when the request items are outside the visible history window. */
+export function buildResponseRows(
   projection: Pick<OrchestrationV2ThreadProjection, "runtimeRequests" | "turnItems">,
 ) {
   const pending = new Map(
@@ -164,6 +177,14 @@ function responseRows(
         title: `Secret requested · ${item.label}`,
         prompts: item.reason ? [item.reason] : [],
         item,
+      });
+    } else if (item.type === "link_request" && item.linkStatus === "pending") {
+      rows.push({
+        kind: "response",
+        type: "unavailable",
+        key: `link:${item.id}`,
+        title: "Machine link requested",
+        prompts: item.reason ? [item.reason] : [],
       });
     }
   }
@@ -222,7 +243,20 @@ export function buildTimelineRows(projection: OrchestrationV2ThreadProjection): 
           groupRunId = item.runId;
           rows.push(group);
         }
-        group.tools.push(presentTool(item, key));
+        const tool = presentTool(item, key);
+        group.tools.push(
+          turnItemNeedsDetailFetch(item)
+            ? {
+                ...tool,
+                detail: {
+                  threadId: sourceThreadId,
+                  itemId: sourceItemId,
+                  revision: turnItemDetailRevision(item),
+                  type: item.type,
+                },
+              }
+            : tool,
+        );
         break;
       default:
         group = undefined;
@@ -243,7 +277,7 @@ export function buildTimelineRows(projection: OrchestrationV2ThreadProjection): 
       }
     }
   }
-  return rows.concat(responseRows(projection));
+  return rows.concat(buildResponseRows(projection));
 }
 
 /** Emits expanded tools as individual virtualized rows while keeping each group key stable. */

@@ -1,6 +1,16 @@
 // Renders the chronological timeline and keeps scroll position during live updates and paging.
-import type { RunId, ThreadId } from "@t3tools/contracts";
-import { useMemo, useRef, useState } from "react";
+import { turnItemOutputText } from "@t3tools/client-runtime/work-log/item-detail";
+import type {
+  OrchestrationV2GetTurnItemInput,
+  OrchestrationV2GetTurnItemResult,
+  RunId,
+  ThreadId,
+  EnvironmentId,
+  PeerLinkName,
+} from "@t3tools/contracts";
+import { threadLinkRefs } from "@t3tools/shared/threadLinks";
+import { Link } from "expo-router";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   ActivityIndicator,
   FlatList,
@@ -26,6 +36,16 @@ import {
 } from "./threadTimeline.ts";
 import type { ThreadSession, ThreadView } from "./watchThread.ts";
 
+type LoadTurnItem = (
+  input: OrchestrationV2GetTurnItemInput,
+  signal: AbortSignal,
+) => Promise<OrchestrationV2GetTurnItemResult>;
+
+type PeerReferences = {
+  readonly viaEnvironmentId: EnvironmentId;
+  readonly links: readonly PeerLinkName[];
+};
+
 /** Shows a thread's loaded rows and requests an older page as the reader approaches the top. */
 export function ThreadTimeline({
   view,
@@ -33,12 +53,20 @@ export function ThreadTimeline({
   session,
   loadEarlier,
   openChanges,
+  readOnly = false,
+  loadTurnItem,
+  childResponses,
+  peerReferences,
 }: {
   readonly view: ThreadView;
   readonly threadId: ThreadId;
   readonly session: ThreadSession | undefined;
-  readonly loadEarlier: () => void;
-  readonly openChanges: (runId: RunId) => void;
+  readonly loadEarlier?: () => void;
+  readonly openChanges?: (runId: RunId) => void;
+  readonly readOnly?: boolean;
+  readonly loadTurnItem?: LoadTurnItem;
+  readonly childResponses?: ReactNode;
+  readonly peerReferences?: PeerReferences;
 }) {
   const colors = useBrowserColors();
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set());
@@ -51,12 +79,11 @@ export function ThreadTimeline({
   const rows = useMemo(
     () =>
       expandTimelineRows(
-        groups.filter((row) => row.kind !== "response"),
+        groups.filter((row) => row.kind !== "response" && (row.kind !== "changes" || openChanges)),
         expanded,
       ),
-    [groups, expanded],
+    [groups, expanded, openChanges],
   );
-  const canLoadHistory = session !== undefined;
 
   function toggle(key: string) {
     setExpanded((current) => {
@@ -83,7 +110,7 @@ export function ThreadTimeline({
     if (
       contentOffset.y <= 48 &&
       !followsBottom.current &&
-      canLoadHistory &&
+      loadEarlier &&
       historyCursor !== null &&
       view.historyStatus === "idle"
     ) {
@@ -112,6 +139,7 @@ export function ThreadTimeline({
               {isUser ? "You" : item.streaming ? "Assistant · Streaming" : "Assistant"}
             </Text>
             <MessageText text={item.text} />
+            {peerReferences && <PeerReferenceLinks text={item.text} peers={peerReferences} />}
             {item.attachments?.map(({ id, name }) => (
               <Text key={id} style={{ color: colors.muted }}>
                 Attachment • {name}
@@ -128,7 +156,7 @@ export function ThreadTimeline({
           <Pressable
             accessibilityRole="link"
             accessibilityHint="Opens the changes for this turn"
-            onPress={() => openChanges(row.runId)}
+            onPress={() => openChanges?.(row.runId)}
             style={styles.changesLink}
           >
             <Text style={[styles.label, { color: colors.accent }]}>{text} ›</Text>
@@ -142,6 +170,8 @@ export function ThreadTimeline({
             nested
             expanded={expanded.has(row.key)}
             toggle={() => toggle(row.key)}
+            loadTurnItem={loadTurnItem}
+            peerReferences={peerReferences}
           />
         );
       case "toolGroup": {
@@ -156,9 +186,17 @@ export function ThreadTimeline({
                 summary: latest.summary || latest.title,
                 status: getToolGroupStatus(row.tools),
                 output: undefined,
+                detail: undefined,
+                referenceText: undefined,
               };
         return (
-          <ToolCard tool={tool} expanded={expanded.has(row.key)} toggle={() => toggle(row.key)} />
+          <ToolCard
+            tool={tool}
+            expanded={expanded.has(row.key)}
+            toggle={() => toggle(row.key)}
+            loadTurnItem={loadTurnItem}
+            peerReferences={peerReferences}
+          />
         );
       }
     }
@@ -187,9 +225,9 @@ export function ThreadTimeline({
       onMomentumScrollEnd={endScroll}
       ListHeaderComponent={
         <View>
-          {canLoadHistory && view.historyStatus === "loading" ? (
+          {loadEarlier && view.historyStatus === "loading" ? (
             <ActivityIndicator accessibilityLabel="Loading earlier activity" />
-          ) : historyCursor !== null && canLoadHistory ? (
+          ) : historyCursor !== null && loadEarlier ? (
             <Pressable
               accessibilityRole="button"
               onPress={loadEarlier}
@@ -205,7 +243,7 @@ export function ThreadTimeline({
         </View>
       }
       ListFooterComponent={
-        responseRows.length > 0 ? (
+        responseRows.length > 0 || childResponses ? (
           // Keep form drafts and submit locks mounted while other timeline rows are virtualized.
           <View style={styles.responses}>
             {responseRows.map((row) => (
@@ -214,9 +252,11 @@ export function ThreadTimeline({
                 row={row}
                 threadId={threadId}
                 session={session}
+                readOnly={readOnly}
                 renderPrompt={(prompt) => <MessageText text={prompt} />}
               />
             ))}
+            {childResponses}
           </View>
         ) : undefined
       }
@@ -231,7 +271,8 @@ export function ThreadTimeline({
   );
 }
 
-function MessageText({ text }: { readonly text: string }) {
+/** Renders selectable prose and fenced code in timeline messages and response prompts. */
+export function MessageText({ text }: { readonly text: string }) {
   const colors = useBrowserColors();
   const parts = useMemo(() => splitMessageText(text), [text]);
   return parts.map((part, index) => (
@@ -254,11 +295,15 @@ function ToolCard({
   nested,
   expanded,
   toggle,
+  loadTurnItem,
+  peerReferences,
 }: {
   readonly tool: ToolRow;
   readonly nested?: boolean;
   readonly expanded: boolean;
   readonly toggle: () => void;
+  readonly loadTurnItem?: LoadTurnItem;
+  readonly peerReferences?: PeerReferences;
 }) {
   const colors = useBrowserColors();
   const summary = tool.summary.trim();
@@ -306,15 +351,111 @@ function ToolCard({
           </Text>
         ) : null}
       </Pressable>
-      {expanded && output ? (
-        <Text
-          selectable
-          style={[styles.code, styles.toolOutput, { color: colors.text, borderColor: colors.line }]}
-        >
-          {output.length > 4_000 ? `${output.slice(0, 4_000)}…` : output}
+      {expanded &&
+        (tool.detail && loadTurnItem ? (
+          <PeerToolOutput detail={tool.detail} loadTurnItem={loadTurnItem} fallback={output} />
+        ) : output ? (
+          <ToolOutput text={output} />
+        ) : null)}
+      {expanded && peerReferences && (
+        <PeerReferenceLinks text={tool.referenceText ?? output ?? ""} peers={peerReferences} />
+      )}
+    </View>
+  );
+}
+
+// KingsCode's peer launch tool returns a thread reference even when it has no lineage record.
+function PeerReferenceLinks({
+  text,
+  peers,
+}: {
+  readonly text: string;
+  readonly peers: PeerReferences;
+}) {
+  const colors = useBrowserColors();
+  if (peers.links.length === 0) return null;
+  return threadLinkRefs(text, peers.viaEnvironmentId).map(({ environmentId, threadId }) => {
+    const label = peers.links.find((link) => link.environmentId === environmentId)?.label;
+    return label ? (
+      <Link
+        key={JSON.stringify([environmentId, threadId])}
+        href={{
+          pathname: "/peer-thread/[viaEnvironmentId]/[peerEnvironmentId]/[threadId]",
+          params: {
+            viaEnvironmentId: peers.viaEnvironmentId,
+            peerEnvironmentId: environmentId,
+            threadId,
+            label,
+          },
+        }}
+        asChild
+      >
+        <Pressable accessibilityRole="link" style={styles.referenceLink}>
+          <Text style={[styles.label, { color: colors.accent }]}>Open thread on {label} ›</Text>
+        </Pressable>
+      </Link>
+    ) : null;
+  });
+}
+
+function PeerToolOutput({
+  detail,
+  loadTurnItem,
+  fallback,
+}: {
+  readonly detail: NonNullable<ToolRow["detail"]>;
+  readonly loadTurnItem: LoadTurnItem;
+  readonly fallback?: string;
+}) {
+  const colors = useBrowserColors();
+  const { threadId, itemId, revision, type } = detail;
+  const [result, setResult] = useState<{
+    readonly output: string | null;
+    readonly revision: string | undefined;
+  }>();
+  useEffect(() => {
+    const controller = new AbortController();
+    void loadTurnItem({ threadId, itemId, revision }, controller.signal).then(
+      ({ item }) => {
+        if (!controller.signal.aborted) {
+          setResult({ revision, output: item?.type === type ? turnItemOutputText(item) : null });
+        }
+      },
+      () => {
+        if (!controller.signal.aborted) setResult({ revision, output: null });
+      },
+    );
+    return () => controller.abort();
+  }, [loadTurnItem, threadId, itemId, revision, type]);
+
+  const current = result?.revision === revision ? result : undefined;
+  return (
+    <>
+      {current?.output ? (
+        <ToolOutput text={current.output} full />
+      ) : fallback ? (
+        <ToolOutput text={fallback} />
+      ) : null}
+      {!current ? (
+        <ActivityIndicator accessibilityLabel="Loading tool output" />
+      ) : current.output === null ? (
+        <Text accessibilityRole="alert" style={[styles.toolOutput, { color: colors.muted }]}>
+          Could not load tool output. Reopen this item to try again.
         </Text>
       ) : null}
-    </View>
+    </>
+  );
+}
+
+function ToolOutput({ text, full = false }: { readonly text: string; readonly full?: boolean }) {
+  const colors = useBrowserColors();
+  return (
+    <Text
+      selectable
+      style={[styles.code, styles.toolOutput, { color: colors.text, borderColor: colors.line }]}
+    >
+      {full || text.length <= 4_000 ? text : `${text.slice(0, 4_000)}…`}
+    </Text>
   );
 }
 
@@ -325,6 +466,7 @@ const styles = StyleSheet.create({
   userMessage: { borderLeftWidth: 2, paddingLeft: 12 },
   label: { fontSize: 14, fontWeight: "600" },
   changesLink: { alignSelf: "flex-start", minHeight: 44, justifyContent: "center" },
+  referenceLink: { minHeight: 44, justifyContent: "center", paddingHorizontal: 10 },
   body: { fontSize: 16, lineHeight: 23 },
   code: {
     fontFamily: Platform.select({ ios: "Menlo", default: "monospace" }),

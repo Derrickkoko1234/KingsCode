@@ -37,6 +37,7 @@ import { mobileKingsCodePlatform } from "./mobileKingsCodePlatform.ts";
 import { resolveMobilePairingTarget, RouteUnavailableError, tryRoutes } from "./routes.ts";
 import type { PairingInput, RouteDiagnostic } from "./routes.ts";
 import type { SavedEnvironment } from "./savedEnvironments.ts";
+import { PeerLinkSessionError, sanitizePeerError } from "./watchPeerThread.ts";
 import type { ThreadSession } from "./watchThread.ts";
 
 const HTTP_TIMEOUT_MS = 5_000;
@@ -158,6 +159,7 @@ export async function connectDaemonRoute(
           label: environment.label,
         }),
       });
+      const peerLinksSupported = descriptor.capabilities.kingsCodePeerLinkProtocol === 1;
       const tunnel = previewTunnel;
       const openPreviews = new Set<Promise<{ readonly token: string }>>();
       const closePreviews = new Map<string, Promise<unknown>>();
@@ -207,7 +209,7 @@ export async function connectDaemonRoute(
       function runSubscription<Event, Failure>(
         stream: Stream.Stream<Event, Failure>,
         onEvent: (event: Event) => void,
-        onEnd: () => void,
+        onEnd: (error?: unknown) => void,
       ) {
         const subscription = new AbortController();
         const sessionSignal = sessionController.signal;
@@ -215,14 +217,66 @@ export async function connectDaemonRoute(
         if (sessionSignal.aborted) return unsubscribe;
         sessionSignal.addEventListener("abort", unsubscribe, { once: true });
         const follow = stream.pipe(Stream.runForEach((event) => Effect.sync(() => onEvent(event))));
-        function end() {
+        function end(error?: unknown) {
           sessionSignal.removeEventListener("abort", unsubscribe);
-          if (!subscription.signal.aborted) onEnd();
+          if (!subscription.signal.aborted) onEnd(error);
         }
         void Effect.runPromise(follow, { signal: subscription.signal }).then(end, end);
         return unsubscribe;
       }
+      async function runPeerCommand<Result, Failure>(
+        command: () => Effect.Effect<Result, Failure>,
+        fallback: PeerLinkSessionError["code"],
+        signal?: AbortSignal,
+      ) {
+        try {
+          return await runCommand(command, signal);
+        } catch (error) {
+          if (sessionController.signal.aborted) throw new PeerLinkSessionError("disconnected");
+          if (signal?.aborted) throw new PeerLinkSessionError("cancelled");
+          if (!peerLinksSupported) throw new PeerLinkSessionError("unsupported");
+          throw sanitizePeerError(error, fallback);
+        }
+      }
       const threadSession: ThreadSession = {
+        getThreadTitles: (threadIds, signal) =>
+          runCommand(
+            () => session.client[ORCHESTRATION_V2_WS_METHODS.getThreadTitles]({ threadIds }),
+            signal,
+          ),
+        peerLinks: {
+          supported: peerLinksSupported,
+          names: (signal) =>
+            runPeerCommand(
+              () => session.client[WS_METHODS.peerLinksNames]({}),
+              "query_failed",
+              signal,
+            ),
+          subscribeThread: (target, onItems, onEnd) =>
+            // Closing the Effect stream makes the adapter unsubscribe on this same socket.
+            runSubscription(
+              session.client[WS_METHODS.peerLinksSubscribeThread](target).pipe(Stream.chunks),
+              onItems,
+              (error) =>
+                onEnd(
+                  peerLinksSupported
+                    ? sanitizePeerError(error, "unreachable")
+                    : new PeerLinkSessionError("unsupported"),
+                ),
+            ),
+          loadHistory: (input, signal) =>
+            runPeerCommand(
+              () => session.client[WS_METHODS.peerLinksThreadHistoryPage](input),
+              "history_failed",
+              signal,
+            ),
+          getThreadItem: (input, signal) =>
+            runPeerCommand(
+              () => session.client[WS_METHODS.peerLinksThreadItem](input),
+              "unreachable",
+              signal,
+            ),
+        },
         pullRequests: {
           list: (input, signal) =>
             runCommand(() => session.client[WS_METHODS.pullRequestsList](input), signal),

@@ -25,6 +25,10 @@ export default function RootLayout() {
         />
         <Stack.Screen name="thread/[environmentId]/[threadId]" options={{ title: "Thread" }} />
         <Stack.Screen
+          name="peer-thread/[viaEnvironmentId]/[peerEnvironmentId]/[threadId]"
+          options={{ title: "Linked thread" }}
+        />
+        <Stack.Screen
           name="thread/[environmentId]/[threadId]/changes"
           options={{ title: "Changes" }}
         />

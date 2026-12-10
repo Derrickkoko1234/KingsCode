@@ -39,18 +39,22 @@ export function ThreadResponseCard({
   session,
   threadId,
   renderPrompt,
+  sourceTitle,
+  readOnly = false,
 }: {
   readonly row: ResponseRow;
   readonly session: ThreadSession | undefined;
   readonly threadId: ThreadId;
   readonly renderPrompt: (text: string) => ReactNode;
+  readonly sourceTitle?: string;
+  readonly readOnly?: boolean;
 }) {
   const colors = useBrowserColors();
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [error, setError] = useState<string>();
   const submitting = useRef(false);
   const unavailable = row.type === "unavailable" || ("canRespond" in row && !row.canRespond);
-  const disabled = isSubmitting || !session || unavailable;
+  const disabled = isSubmitting || !session || unavailable || readOnly;
 
   function submit(action: (liveSession: ThreadSession) => Promise<void>) {
     if (disabled || submitting.current || !session) return;
@@ -67,7 +71,7 @@ export function ThreadResponseCard({
               : secretRequestFailureMessage(failure),
           );
         } else {
-          setError(failure instanceof Error ? failure.message : "Could not submit the response.");
+          setError("Could not submit the response.");
         }
       })
       .finally(() => {
@@ -79,18 +83,20 @@ export function ThreadResponseCard({
   return (
     <View style={[styles.card, { borderColor: colors.action }]}>
       <Text accessibilityRole="header" style={[styles.heading, { color: colors.action }]}>
-        Needs your response
+        {sourceTitle ? `Needs your response from ${sourceTitle}` : "Needs your response"}
       </Text>
       <Text style={[styles.heading, { color: colors.text }]}>{row.title}</Text>
-      {row.type !== "question" && row.prompts.length > 0 && renderPrompt(row.prompts.join("\n\n"))}
-      {unavailable ? (
+      {(row.type !== "question" || readOnly) &&
+        row.prompts.length > 0 &&
+        renderPrompt(row.prompts.join("\n\n"))}
+      {readOnly || unavailable ? (
         <Text style={{ color: colors.muted }}>
           This request cannot be answered from this thread view.
         </Text>
       ) : !session ? (
         <Text style={{ color: colors.muted }}>Waiting for a live thread connection…</Text>
       ) : null}
-      {row.type === "approval" && (
+      {!readOnly && row.type === "approval" && (
         <View style={styles.actions}>
           {approvalOptions(row.options).map(({ decision, label, warning }) => (
             <ThreadActionButton
@@ -111,7 +117,7 @@ export function ThreadResponseCard({
           ))}
         </View>
       )}
-      {row.type === "question" && (
+      {!readOnly && row.type === "question" && (
         <QuestionForm
           questions={row.questions}
           disabled={disabled}
@@ -126,7 +132,7 @@ export function ThreadResponseCard({
           }
         />
       )}
-      {row.type === "secret" && (
+      {!readOnly && row.type === "secret" && (
         <SecretForm
           item={row.item}
           disabled={disabled}

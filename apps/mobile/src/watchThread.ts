@@ -18,6 +18,7 @@ import type {
   OrchestrationV2Command,
   OrchestrationV2ThreadHistoryPage,
   OrchestrationV2ThreadStreamItem,
+  OrchestrationV2ThreadTitles,
   ProjectListEntriesInput,
   ProjectListEntriesResult,
   ProjectReadFileInput,
@@ -44,11 +45,17 @@ import type {
   VcsSwitchRefResult,
 } from "@t3tools/contracts";
 import type { PullRequestSession } from "./pullRequests.ts";
+import type { PeerLinkSession } from "./watchPeerThread.ts";
 
 import type { PreviewTunnel } from "./devServerPreview.ts";
 
 export interface ThreadSession {
   readonly pullRequests: PullRequestSession;
+  readonly peerLinks: PeerLinkSession;
+  readonly getThreadTitles: (
+    threadIds: readonly ThreadId[],
+    signal: AbortSignal,
+  ) => Promise<typeof OrchestrationV2ThreadTitles.Type>;
   readonly subscribe: (
     threadId: ThreadId,
     onItems: (items: readonly OrchestrationV2ThreadStreamItem[]) => void,

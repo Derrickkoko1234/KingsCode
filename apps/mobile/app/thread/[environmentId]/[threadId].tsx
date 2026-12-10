@@ -1,7 +1,7 @@
-import { ThreadId, type RunId } from "@t3tools/contracts";
+import { EnvironmentId, ThreadId, type RunId } from "@t3tools/contracts";
 import { useLocalSearchParams, useRouter } from "expo-router";
 import { useHeaderHeight } from "expo-router/react-navigation";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
   KeyboardAvoidingView,
@@ -20,8 +20,16 @@ import {
   useBrowserColors,
 } from "../../../src/browserRows.tsx";
 import { useMobileEnvironments } from "../../../src/mobileEnvironments.tsx";
+import { usePeerLinkNames } from "../../../src/peerLinkNames.ts";
+import { ThreadChildResponses } from "../../../src/threadChildResponses.tsx";
 import { isActiveRun } from "../../../src/threadComposer.ts";
 import { ThreadComposer } from "../../../src/threadComposerView.tsx";
+import { deriveThreadLineage, findRequestingChildren } from "../../../src/threadLineage.ts";
+import {
+  ProviderSubagentBar,
+  ThreadLineageView,
+  useLineageProviders,
+} from "../../../src/threadLineageView.tsx";
 import { ThreadTimeline } from "../../../src/threadTimelineView.tsx";
 import type { ConnectionSnapshot } from "../../../src/watchEnvironment.ts";
 import {
@@ -105,6 +113,30 @@ function ThreadDetail({
     shell?.archivedThreads.find(({ id }) => id === threadId);
   const projection = view.stream.projection;
   const metadata = projection?.thread ?? thread;
+  const lineage = useMemo(
+    () =>
+      metadata
+        ? deriveThreadLineage({
+            environmentId: EnvironmentId.make(environmentId),
+            thread: metadata,
+            relatedThreads: [...(shell?.threads ?? []), ...(shell?.archivedThreads ?? [])],
+            subagents: projection?.subagents,
+          })
+        : null,
+    [environmentId, metadata, projection?.subagents, shell],
+  );
+  const requestingChildren = useMemo(
+    () => findRequestingChildren(threadId, shell?.threads ?? []),
+    [threadId, shell?.threads],
+  );
+  const providerSubagent = lineage?.currentAgentKind === "provider-native";
+  const peerLinks = usePeerLinkNames(session?.peerLinks, metadata !== undefined);
+  const providers = useLineageProviders(
+    session,
+    providerSubagent ||
+      (lineage !== null &&
+        (lineage.activeChildren.length > 0 || lineage.previousChildren.length > 0)),
+  );
   const project = shell?.projects.find(({ id }) => id === metadata?.projectId);
   const runStatus =
     thread?.activityRunStatus ?? thread?.status ?? projection?.runs.at(-1)?.status ?? "idle";
@@ -115,12 +147,15 @@ function ThreadDetail({
   const actionSession = view.status === "live" && session === viewedSession ? session : undefined;
   const isReconnecting = connection?.status === "waiting" || connection?.status === "connecting";
   const screenStyle = [browserStyles.screen, { backgroundColor: colors.background }];
-  function openChanges(runId?: RunId) {
-    router.push({
-      pathname: "/thread/[environmentId]/[threadId]/changes",
-      params: { environmentId, threadId, ...(runId === undefined ? {} : { runId }) },
-    });
-  }
+  const openChanges = useCallback(
+    (runId?: RunId) => {
+      router.push({
+        pathname: "/thread/[environmentId]/[threadId]/changes",
+        params: { environmentId, threadId, ...(runId === undefined ? {} : { runId }) },
+      });
+    },
+    [router, environmentId, threadId],
+  );
 
   if (view.status === "missing") {
     return (
@@ -143,7 +178,7 @@ function ThreadDetail({
           <Text accessibilityRole="header" style={[styles.title, { color: colors.text }]}>
             {metadata?.title ?? "Thread"}
           </Text>
-          {(project || metadata) && (
+          {!providerSubagent && (project || metadata) && (
             <View style={styles.headerActions}>
               {project && (
                 <Pressable
@@ -208,8 +243,20 @@ function ThreadDetail({
                 <Text style={{ color: colors.muted }}>{project?.title ?? "Unknown project"}</Text>
                 {metadata.branch && <Text style={{ color: colors.muted }}>{metadata.branch}</Text>}
               </View>
-              <ThreadStatusPill activity={{ status: runStatus, pendingRuntimeRequest: null }} />
+              {!providerSubagent && (
+                <ThreadStatusPill activity={{ status: runStatus, pendingRuntimeRequest: null }} />
+              )}
             </View>
+          )}
+          {lineage && (
+            <ThreadLineageView
+              environmentId={EnvironmentId.make(environmentId)}
+              lineage={lineage}
+              peerLinks={peerLinks}
+              session={session}
+              actionSession={actionSession}
+              providers={providers}
+            />
           )}
           {connection && !session && <ConnectionIndicator status={connection.status} />}
           {session && view.status === "loading" && projection && (
@@ -239,8 +286,24 @@ function ThreadDetail({
               view={view}
               threadId={threadId}
               session={actionSession}
-              loadEarlier={() => void watcher.current?.loadEarlier()}
-              openChanges={openChanges}
+              loadEarlier={actionSession ? () => void watcher.current?.loadEarlier() : undefined}
+              openChanges={providerSubagent ? undefined : openChanges}
+              peerReferences={{
+                viaEnvironmentId: EnvironmentId.make(environmentId),
+                links: peerLinks,
+              }}
+              childResponses={
+                requestingChildren.length
+                  ? requestingChildren.map((child) => (
+                      <ThreadChildResponses
+                        key={child.id}
+                        threadId={child.id}
+                        title={child.title}
+                        session={session}
+                      />
+                    ))
+                  : undefined
+              }
             />
           ) : view.status === "loading" && (session || isReconnecting || !connection) ? (
             <ActivityIndicator style={browserStyles.empty} accessibilityLabel="Loading thread" />
@@ -254,18 +317,26 @@ function ThreadDetail({
             </View>
           ) : null}
         </View>
-        {metadata && (
-          <ThreadComposer
-            threadId={threadId}
-            session={actionSession}
-            running={running}
-            unavailableMessage={
-              session
-                ? "Waiting for this thread to sync…"
-                : "Connect to this machine to send a message."
-            }
-          />
-        )}
+        {metadata &&
+          (providerSubagent ? (
+            <ProviderSubagentBar
+              projection={projection}
+              modelSelection={metadata.modelSelection}
+              fallbackStatus={runStatus === "rolled_back" ? "interrupted" : runStatus}
+              providers={providers}
+            />
+          ) : (
+            <ThreadComposer
+              threadId={threadId}
+              session={actionSession}
+              running={running}
+              unavailableMessage={
+                session
+                  ? "Waiting for this thread to sync…"
+                  : "Connect to this machine to send a message."
+              }
+            />
+          ))}
       </KeyboardAvoidingView>
     </SafeAreaView>
   );

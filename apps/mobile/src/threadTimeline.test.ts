@@ -6,6 +6,7 @@ import {
   NodeId,
   ProjectId,
   ProviderInstanceId,
+  ProviderSessionId,
   RunId,
   RuntimeRequestId,
   ThreadId,
@@ -177,6 +178,7 @@ test("shows outstanding approvals, questions and secrets even outside the visibl
       requestId: approval,
       requestKind: "permission",
       prompt: "Allow writes?",
+      options: [{ decision: "acceptAlways", label: "Allow writes to build" }],
     },
     {
       ...makeItem("question", 1),
@@ -211,13 +213,26 @@ test("shows outstanding approvals, questions and secrets even outside the visibl
       resolvedAt: id === resolved ? timestamp : null,
       status: id === resolved ? "resolved" : "pending",
       kind: id === approval ? "permission" : "user_input",
-      responseCapability: { type: "message" },
+      responseCapability:
+        id === approval
+          ? { type: "live", providerSessionId: ProviderSessionId.make("session") }
+          : { type: "message" },
     })),
   });
   assert.deepEqual(
     rows.map((row) => row.kind === "response" && row.prompts),
     [["Allow writes?"], ["Which project?"], ["Connect the service."]],
   );
+  const [approvalCard, questionCard, secretCard] = rows;
+  assert.ok(approvalCard?.kind === "response" && approvalCard.type === "approval");
+  assert.equal(approvalCard.canRespond, true);
+  assert.deepEqual(approvalCard.options, [
+    { decision: "acceptAlways", label: "Allow writes to build" },
+  ]);
+  assert.ok(questionCard?.kind === "response" && questionCard.type === "question");
+  assert.equal(questionCard.questions[0]?.id, "one");
+  assert.ok(secretCard?.kind === "response" && secretCard.type === "secret");
+  assert.equal(secretCard.item.secretStatus, "pending");
 });
 
 test("shows fenced code while the reply is streaming and respects a longer fence", () => {
@@ -251,6 +266,8 @@ function makeSession(loadHistory: ThreadSession["loadHistory"]) {
       };
     },
     loadHistory,
+    async dispatch() {},
+    async answerSecret() {},
   };
   return {
     session,

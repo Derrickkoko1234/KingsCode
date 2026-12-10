@@ -124,6 +124,28 @@ describe("KingsCodeDaemonClient", () => {
     }
   });
 
+  it("fails requests on a closed socket when the host owns reconnects", async () => {
+    const client = new KingsCodeDaemonClient(() => SAMPLE_BOOTSTRAP, {
+      reconnectOnRequest: false,
+    });
+    try {
+      const connected = client.ensureConnected();
+      const socket = FakeWebSocket.instances[0]!;
+      authenticateSocket(socket);
+      await connected;
+      const request = client.request("system.info");
+      const { id } = JSON.parse(String(socket.sent[1])) as { id: string };
+      socket.emitMessage(JSON.stringify({ type: "res", id, ok: true, result: null }));
+      await expect(request).resolves.toBeNull();
+
+      client.resetConnection();
+      await expect(client.request("turn.send")).rejects.toThrow("The machine is disconnected.");
+      expect(FakeWebSocket.instances).toHaveLength(1);
+    } finally {
+      client.dispose();
+    }
+  });
+
   it("counts inbound text and binary frames", async () => {
     const client = new KingsCodeDaemonClient(() => SAMPLE_BOOTSTRAP);
     const connectPromise = client.ensureConnected();

@@ -353,6 +353,42 @@ describe("IncrementalThreadProjection", () => {
     vi.useRealTimers();
   });
 
+  it("keeps secrets on the secret-card path when bounded replay omits their request event", () => {
+    const thread = sampleThread();
+    const turn = sampleTurn();
+    const projection = buildThreadProjection({
+      thread,
+      turns: [turn],
+      events: [],
+      projectRootPath: "/repo",
+      inFlight: {
+        messages: [],
+        pendingApprovals: [],
+        pendingUserInputs: [
+          {
+            id: "secret",
+            threadId: thread.id,
+            turnId: turn.id,
+            message: "Credential requested",
+            requestedSchema: { "x-kingscode-secret": { label: "Credential" } },
+            status: "pending",
+            content: null,
+            createdAtMs: 1_200,
+            resolvedAtMs: null,
+          },
+        ],
+      },
+    });
+    expect(projection.turnItems).toEqual([
+      expect.objectContaining({
+        id: "item-secret-secret",
+        type: "secret_request",
+        secretStatus: "pending",
+      }),
+    ]);
+    expect(projection.runtimeRequests).toEqual([]);
+  });
+
   it("matches full buildThreadProjection identically after every in-order append without full rebuilds", () => {
     const thread = sampleThread();
     const turns = [sampleTurn()];

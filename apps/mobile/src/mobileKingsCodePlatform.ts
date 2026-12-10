@@ -28,7 +28,8 @@ export function subscribeNetwork(listener: (isConnected: boolean) => void): () =
 export const mobileKingsCodePlatform: KingsCodePlatformHooks = {
   getDaemonClient(getBootstrap) {
     if (!getBootstrap) throw new Error("Mobile sessions require a remote bearer connection.");
-    return new KingsCodeDaemonClient(getBootstrap);
+    // The mobile watcher owns reconnects and commands must finish on their current socket.
+    return new KingsCodeDaemonClient(getBootstrap, { reconnectOnRequest: false });
   },
   subscribeLifecycle(event, listener) {
     if (event === "foreground") {

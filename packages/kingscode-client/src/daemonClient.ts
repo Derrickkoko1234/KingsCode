@@ -132,6 +132,8 @@ export interface DaemonRequestLatencyReporter {
 export interface DaemonClientOptions {
   /** Receives the existing request lifecycle notifications when supplied. */
   readonly latencyReporter?: DaemonRequestLatencyReporter;
+  /** Set to false when the host owns reconnection and requests must fail on a closed socket. */
+  readonly reconnectOnRequest?: boolean;
   /**
    * Mints a fresh RPC ticket per connection for the default daemon-served browser target.
    * Reject with `DaemonAuthError` when the session is unauthorized to stop reconnecting.
@@ -195,11 +197,13 @@ export class KingsCodeDaemonClient {
   private lastInboundAtMs = 0;
   private pingCounter = 0;
   private disposed = false;
+  private readonly reconnectOnRequest: boolean;
 
   constructor(getBootstrap?: DaemonBootstrapProvider, options: DaemonClientOptions = {}) {
-    const { getWebSocketTicket, latencyReporter } = options;
+    const { getWebSocketTicket, latencyReporter, reconnectOnRequest = true } = options;
     this.getBootstrap = getBootstrap ?? (() => resolveDefaultDaemonBootstrap(getWebSocketTicket));
     this.latencyReporter = latencyReporter;
+    this.reconnectOnRequest = reconnectOnRequest;
   }
 
   getState(): DaemonConnectionState {
@@ -328,7 +332,10 @@ export class KingsCodeDaemonClient {
   }
 
   async request<TResult>(method: string, params: unknown = {}): Promise<TResult> {
-    await this.ensureConnected();
+    if (this.reconnectOnRequest) await this.ensureConnected();
+    else if (this.connectionState !== "connected" || this.socket?.readyState !== WebSocket.OPEN) {
+      throw new Error("The machine is disconnected.");
+    }
     return this.sendRpcOverOpenSocket<TResult>(method, params);
   }
 

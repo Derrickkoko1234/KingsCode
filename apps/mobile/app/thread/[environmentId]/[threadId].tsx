@@ -1,7 +1,17 @@
 import { ThreadId } from "@t3tools/contracts";
 import { useLocalSearchParams } from "expo-router";
+import { useHeaderHeight } from "expo-router/react-navigation";
 import { useEffect, useRef, useState } from "react";
-import { ActivityIndicator, Pressable, StyleSheet, Text, View } from "react-native";
+import {
+  ActivityIndicator,
+  KeyboardAvoidingView,
+  Platform,
+  Pressable,
+  StyleSheet,
+  Text,
+  View,
+} from "react-native";
+import { SafeAreaView } from "react-native-safe-area-context";
 
 import {
   browserStyles,
@@ -10,9 +20,16 @@ import {
   useBrowserColors,
 } from "../../../src/browserRows.tsx";
 import { useMobileEnvironments } from "../../../src/mobileEnvironments.tsx";
+import { isActiveRun } from "../../../src/threadComposer.ts";
+import { ThreadComposer } from "../../../src/threadComposerView.tsx";
 import { ThreadTimeline } from "../../../src/threadTimelineView.tsx";
 import type { ConnectionSnapshot } from "../../../src/watchEnvironment.ts";
-import { initialThreadView, watchThread } from "../../../src/watchThread.ts";
+import {
+  initialThreadView,
+  watchThread,
+  type ThreadSession,
+  type ThreadView,
+} from "../../../src/watchThread.ts";
 
 export default function ThreadScreen() {
   const { environmentId, threadId } = useLocalSearchParams<{
@@ -55,7 +72,11 @@ function ThreadDetail({
   readonly connection: ConnectionSnapshot | undefined;
 }) {
   const colors = useBrowserColors();
-  const [view, setView] = useState(initialThreadView);
+  const headerHeight = useHeaderHeight();
+  const [{ view, viewedSession }, setDetail] = useState<{
+    readonly view: ThreadView;
+    readonly viewedSession?: ThreadSession;
+  }>({ view: initialThreadView });
   const [retryCount, setRetryCount] = useState(0);
   const previous = useRef(initialThreadView.stream);
   const watcher = useRef<ReturnType<typeof watchThread> | null>(null);
@@ -65,7 +86,7 @@ function ThreadDetail({
     if (!session) return;
     const subscription = watchThread(session, threadId, previous.current, (next) => {
       previous.current = next.stream;
-      setView(next);
+      setDetail({ view: next, viewedSession: session });
     });
     watcher.current = subscription;
     return () => {
@@ -83,6 +104,11 @@ function ThreadDetail({
   const project = shell?.projects.find(({ id }) => id === metadata?.projectId);
   const runStatus =
     thread?.activityRunStatus ?? thread?.status ?? projection?.runs.at(-1)?.status ?? "idle";
+  const running =
+    isActiveRun(runStatus) ||
+    thread?.activeRunId != null ||
+    (thread === undefined && (projection?.runs.some(({ status }) => isActiveRun(status)) ?? false));
+  const actionSession = view.status === "live" && session === viewedSession ? session : undefined;
   const isReconnecting = connection?.status === "waiting" || connection?.status === "connecting";
   const screenStyle = [browserStyles.screen, { backgroundColor: colors.background }];
   if (view.status === "missing") {
@@ -96,59 +122,81 @@ function ThreadDetail({
   }
 
   return (
-    <View style={screenStyle}>
-      <View style={[styles.header, { borderColor: colors.line }]}>
-        <Text accessibilityRole="header" style={[styles.title, { color: colors.text }]}>
-          {metadata?.title ?? "Thread"}
-        </Text>
-        {metadata && (
-          <View style={styles.metadata}>
-            <View style={styles.metadataText}>
-              <Text style={{ color: colors.muted }}>{project?.title ?? "Unknown project"}</Text>
-              {metadata.branch && <Text style={{ color: colors.muted }}>{metadata.branch}</Text>}
+    <SafeAreaView edges={["bottom", "left", "right"]} style={screenStyle}>
+      <KeyboardAvoidingView
+        behavior={Platform.OS === "ios" ? "padding" : undefined}
+        keyboardVerticalOffset={headerHeight}
+        style={browserStyles.screen}
+      >
+        <View style={[styles.header, { borderColor: colors.line }]}>
+          <Text accessibilityRole="header" style={[styles.title, { color: colors.text }]}>
+            {metadata?.title ?? "Thread"}
+          </Text>
+          {metadata && (
+            <View style={styles.metadata}>
+              <View style={styles.metadataText}>
+                <Text style={{ color: colors.muted }}>{project?.title ?? "Unknown project"}</Text>
+                {metadata.branch && <Text style={{ color: colors.muted }}>{metadata.branch}</Text>}
+              </View>
+              <ThreadStatusPill activity={{ status: runStatus, pendingRuntimeRequest: null }} />
             </View>
-            <ThreadStatusPill activity={{ status: runStatus, pendingRuntimeRequest: null }} />
-          </View>
-        )}
-        {connection && !session && <ConnectionIndicator status={connection.status} />}
-        {session && view.status === "loading" && projection && (
-          <Text accessibilityLiveRegion="polite" style={{ color: colors.muted }}>
-            Catching up with this thread…
-          </Text>
-        )}
-        {session && view.status === "error" && (
-          <View style={styles.error}>
-            <Text accessibilityRole="alert" style={{ color: colors.text }}>
-              Could not sync this thread.
+          )}
+          {connection && !session && <ConnectionIndicator status={connection.status} />}
+          {session && view.status === "loading" && projection && (
+            <Text accessibilityLiveRegion="polite" style={{ color: colors.muted }}>
+              Catching up with this thread…
             </Text>
-            <Pressable
-              accessibilityRole="button"
-              onPress={() => setRetryCount((count) => count + 1)}
-              style={styles.retry}
-            >
-              <Text style={{ color: colors.accent }}>Retry</Text>
-            </Pressable>
-          </View>
-        )}
-      </View>
-      {projection ? (
-        <ThreadTimeline
-          view={view}
-          canLoadHistory={session !== undefined && view.status === "live"}
-          loadEarlier={() => void watcher.current?.loadEarlier()}
-        />
-      ) : view.status === "loading" && (session || isReconnecting || !connection) ? (
-        <ActivityIndicator style={browserStyles.empty} accessibilityLabel="Loading thread" />
-      ) : !session ? (
-        <View style={browserStyles.content}>
-          <Text style={[browserStyles.empty, { color: colors.muted }]}>
-            {connection?.status === "auth rejected"
-              ? "Pair this machine again to load the thread."
-              : "This thread will load when its machine connects."}
-          </Text>
+          )}
+          {session && view.status === "error" && (
+            <View style={styles.error}>
+              <Text accessibilityRole="alert" style={{ color: colors.text }}>
+                Could not sync this thread.
+              </Text>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Retry thread sync"
+                onPress={() => setRetryCount((count) => count + 1)}
+                style={styles.retry}
+              >
+                <Text style={{ color: colors.accent }}>Retry</Text>
+              </Pressable>
+            </View>
+          )}
         </View>
-      ) : null}
-    </View>
+        <View style={browserStyles.screen}>
+          {projection ? (
+            <ThreadTimeline
+              view={view}
+              threadId={threadId}
+              session={actionSession}
+              loadEarlier={() => void watcher.current?.loadEarlier()}
+            />
+          ) : view.status === "loading" && (session || isReconnecting || !connection) ? (
+            <ActivityIndicator style={browserStyles.empty} accessibilityLabel="Loading thread" />
+          ) : !session ? (
+            <View style={browserStyles.content}>
+              <Text style={[browserStyles.empty, { color: colors.muted }]}>
+                {connection?.status === "auth rejected"
+                  ? "Pair this machine again to load the thread."
+                  : "This thread will load when its machine connects."}
+              </Text>
+            </View>
+          ) : null}
+        </View>
+        {metadata && (
+          <ThreadComposer
+            threadId={threadId}
+            session={actionSession}
+            running={running}
+            unavailableMessage={
+              session
+                ? "Waiting for this thread to sync…"
+                : "Connect to this machine to send a message."
+            }
+          />
+        )}
+      </KeyboardAvoidingView>
+    </SafeAreaView>
   );
 }
 

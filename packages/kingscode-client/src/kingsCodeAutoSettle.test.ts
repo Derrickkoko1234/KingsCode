@@ -97,4 +97,14 @@ describe("threadsDueForAutoSettle", () => {
     );
     expect(due.map((t) => t.id)).toEqual(["b"]);
   });
+
+  it("skips threads the caller keeps", () => {
+    const due = threadsDueForAutoSettle(
+      [thread("with-open-pr"), thread("plain")],
+      sevenDays,
+      NOW,
+      (candidate) => candidate.id === "with-open-pr",
+    );
+    expect(due.map((t) => t.id)).toEqual(["plain"]);
+  });
 });

@@ -495,6 +495,7 @@ import {
   KINGSCODE_PULL_REQUEST_METHODS,
   PULL_REQUEST_SYNC_INTERVAL_MS,
   createKingsCodePullRequests,
+  hasOpenPullRequestLink,
   setActiveKingsCodePullRequests,
   threadLinkShellFields,
 } from "./kingsCodePullRequests.ts";
@@ -8070,6 +8071,10 @@ export function createKingsCodeRpcSessionLayer(
                 resolveProjectSettings(cachedServerSettings, ProjectId.make(projectId)).settings
                   .sidebarAutoSettleAfterDays ?? null,
               nowMs,
+              (thread) =>
+                resolveProjectSettings(cachedServerSettings, ProjectId.make(thread.projectId))
+                  .settings.sidebarAutoSettleKeepPullRequests === true &&
+                hasOpenPullRequestLink(thread),
             );
             for (const thread of due) {
               const organized = await daemonClient.request<ThreadOrganizeResult>(

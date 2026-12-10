@@ -181,11 +181,13 @@ function ChangesDetail({
             )}
           </View>
           <ThreadGitActions
+            environmentId={environmentId}
             cwd={cwd}
             projectCwd={project?.workspaceRoot}
             session={session}
             projection={view?.status === "live" ? (projection ?? undefined) : undefined}
             branch={metadata?.branch}
+            pullRequestMetadata={threadShell ?? metadata}
             resolveThreadTitle={(id) =>
               shell?.threads.find((thread) => thread.id === id)?.title ??
               shell?.archivedThreads.find((thread) => thread.id === id)?.title

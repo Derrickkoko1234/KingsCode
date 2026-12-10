@@ -330,7 +330,7 @@ function makeSession(loadHistory: ThreadSession["loadHistory"]) {
   let onItems: Parameters<ThreadSession["subscribe"]>[1] | undefined;
   let onEnd: Parameters<ThreadSession["subscribe"]>[2] | undefined;
   let unsubscribed = false;
-  const session: ThreadSession = {
+  const session: Pick<ThreadSession, "subscribe" | "loadHistory"> = {
     subscribe(id, receive, end) {
       assert.equal(id, threadId);
       onItems = receive;
@@ -340,32 +340,6 @@ function makeSession(loadHistory: ThreadSession["loadHistory"]) {
       };
     },
     loadHistory,
-    async dispatch() {},
-    async answerSecret() {},
-    async getFullThreadDiff() {
-      throw new Error("Unexpected diff request.");
-    },
-    async getTurnDiff() {
-      throw new Error("Unexpected diff request.");
-    },
-    subscribeGitStatus() {
-      throw new Error("Unexpected Git status subscription.");
-    },
-    async runGitAction() {
-      throw new Error("Unexpected Git action.");
-    },
-    async pull() {
-      throw new Error("Unexpected Git pull.");
-    },
-    async listRefs() {
-      throw new Error("Unexpected Git ref listing.");
-    },
-    async switchRef() {
-      throw new Error("Unexpected Git ref switch.");
-    },
-    async createRef() {
-      throw new Error("Unexpected Git ref creation.");
-    },
   };
   return {
     session,

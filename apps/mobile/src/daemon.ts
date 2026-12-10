@@ -1,5 +1,6 @@
 // Uses the shared daemon descriptor, bearer exchange and first-frame WebSocket auth.
 import { DaemonAuthError, DaemonRpcError } from "@kingscode/client/daemonClient";
+import { loadKingsCodePullRequestDiff } from "@kingscode/client/kingsCodePullRequests";
 import {
   createKingsCodeRpcSessionLayer,
   loadKingsCodeThreadHistoryPage,
@@ -147,18 +148,79 @@ export async function connectDaemonRoute(
         }),
       });
       const threadRemovalListeners = new Set<(threadId: ThreadId) => void>();
-      async function runCommand<Result, Failure>(command: () => Effect.Effect<Result, Failure>) {
-        const commandSignal = sessionController.signal;
+      async function runCommand<Result, Failure>(
+        command: () => Effect.Effect<Result, Failure>,
+        signal?: AbortSignal,
+      ) {
+        const sessionSignal = sessionController.signal;
         const disconnected = () => new Error("The machine is disconnected.");
-        if (commandSignal.aborted) throw disconnected();
+        if (sessionSignal.aborted) throw disconnected();
+        if (signal?.aborted) throw new Error("The request was cancelled.");
+        const request = signal ? new AbortController() : undefined;
+        const cancel = () => request?.abort();
+        if (signal) {
+          signal.addEventListener("abort", cancel, { once: true });
+          sessionSignal.addEventListener("abort", cancel, { once: true });
+        }
         try {
-          return await Effect.runPromise(command(), { signal: commandSignal });
+          return await Effect.runPromise(command(), { signal: request?.signal ?? sessionSignal });
         } catch (error) {
-          if (commandSignal.aborted) throw disconnected();
+          if (sessionSignal.aborted) throw disconnected();
           throw error;
+        } finally {
+          signal?.removeEventListener("abort", cancel);
+          sessionSignal.removeEventListener("abort", cancel);
         }
       }
+      function runSubscription<Value, Failure>(
+        stream: Stream.Stream<Value, Failure>,
+        receive: (value: Value) => void,
+        onEnd: () => void,
+      ) {
+        const subscription = new AbortController();
+        const sessionSignal = sessionController.signal;
+        const unsubscribe = () => subscription.abort();
+        if (sessionSignal.aborted) return unsubscribe;
+        sessionSignal.addEventListener("abort", unsubscribe, { once: true });
+        const consume = Stream.runForEach(stream, (value) => Effect.sync(() => receive(value)));
+        function end() {
+          sessionSignal.removeEventListener("abort", unsubscribe);
+          if (!subscription.signal.aborted) onEnd();
+        }
+        void Effect.runPromise(consume, { signal: subscription.signal }).then(end, end);
+        return unsubscribe;
+      }
       const threadSession: ThreadSession = {
+        pullRequests: {
+          list: (input, signal) =>
+            runCommand(() => session.client[WS_METHODS.pullRequestsList](input), signal),
+          detail: (input, signal) =>
+            runCommand(() => session.client[WS_METHODS.pullRequestsDetail](input), signal),
+          summary: (input, signal) =>
+            runCommand(() => session.client[WS_METHODS.pullRequestsSummary](input), signal),
+          checks: (input, signal) =>
+            runCommand(() => session.client[WS_METHODS.pullRequestsChecks](input), signal),
+          // Web's diff bridge uses the gh controller registered by this same RPC session.
+          diff: (input, signal) =>
+            runCommand(
+              () =>
+                Effect.tryPromise(() =>
+                  loadKingsCodePullRequestDiff(input, descriptor.environmentId),
+                ),
+              signal,
+            ),
+          subscribeRefreshes: (receive, onEnd) =>
+            runSubscription(
+              session.client[WS_METHODS.pullRequestsSubscribeRefreshes]({}),
+              receive,
+              onEnd,
+            ),
+          resolve: (input, signal) =>
+            runCommand(() => session.client[WS_METHODS.gitResolvePullRequest](input), signal),
+          prepare: (input) =>
+            runCommand(() => session.client[WS_METHODS.gitPreparePullRequestThread](input)),
+          getServerConfig: () => runCommand(() => session.initialConfig),
+        },
         subscribe(threadId, onItems, onEnd) {
           const subscription = new AbortController();
           const sessionSignal = sessionController.signal;
@@ -219,28 +281,15 @@ export async function connectDaemonRoute(
             signal,
           }),
         subscribeGitStatus(cwd, onStatus, onError) {
-          const subscription = new AbortController();
-          const sessionSignal = sessionController.signal;
-          const unsubscribe = () => subscription.abort();
-          if (sessionSignal.aborted) return unsubscribe;
-          sessionSignal.addEventListener("abort", unsubscribe, { once: true });
           let status: VcsStatusResult | null = null;
-          const followStatus = session.client[WS_METHODS.subscribeVcsStatus]({
-            cwd,
-          }).pipe(
-            Stream.runForEach((event) =>
-              Effect.sync(() => {
-                status = applyGitStatusStreamEvent(status, event);
-                onStatus(status);
-              }),
-            ),
+          return runSubscription(
+            session.client[WS_METHODS.subscribeVcsStatus]({ cwd }),
+            (event) => {
+              status = applyGitStatusStreamEvent(status, event);
+              onStatus(status);
+            },
+            onError,
           );
-          function end() {
-            sessionSignal.removeEventListener("abort", unsubscribe);
-            if (!subscription.signal.aborted) onError();
-          }
-          void Effect.runPromise(followStatus, { signal: subscription.signal }).then(end, end);
-          return unsubscribe;
         },
         runGitAction(input, onProgress) {
           let result: GitRunStackedActionResult | undefined;

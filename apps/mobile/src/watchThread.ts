@@ -27,8 +27,10 @@ import type {
   VcsSwitchRefInput,
   VcsSwitchRefResult,
 } from "@t3tools/contracts";
+import type { PullRequestSession } from "./pullRequests.ts";
 
 export interface ThreadSession {
+  readonly pullRequests: PullRequestSession;
   readonly subscribe: (
     threadId: ThreadId,
     onItems: (items: readonly OrchestrationV2ThreadStreamItem[]) => void,
@@ -91,7 +93,7 @@ function needsHistoryRestore(current: ThreadStreamState, previous: ThreadStreamS
 
 /** Uses the new session's snapshot and pages to the previously visible history before replacing it. */
 export function watchThread(
-  session: ThreadSession,
+  session: Pick<ThreadSession, "subscribe" | "loadHistory">,
   threadId: ThreadId,
   previous: ThreadStreamState,
   publish: (view: ThreadView) => void,

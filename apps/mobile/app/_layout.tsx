@@ -14,6 +14,14 @@ export default function RootLayout() {
           name="thread/[environmentId]/[threadId]/changes"
           options={{ title: "Changes" }}
         />
+        <Stack.Screen
+          name="pull-requests/[environmentId]/[projectId]/index"
+          options={{ title: "Pull requests" }}
+        />
+        <Stack.Screen
+          name="pull-requests/[environmentId]/[projectId]/[number]"
+          options={{ title: "Pull request" }}
+        />
       </Stack>
     </MobileEnvironmentsProvider>
   );

@@ -6,7 +6,7 @@ import { Text } from "react-native";
 import { useBrowserColors } from "./browserRows.tsx";
 import { ThreadResponseCard } from "./threadResponseCard.tsx";
 import { buildResponseRows } from "./threadTimeline.ts";
-import { MessageText } from "./threadTimelineView.tsx";
+import { MarkdownText } from "./MarkdownText.tsx";
 import { initialThreadView, watchThread, type ThreadSession } from "./watchThread.ts";
 
 /** Mirrors ChildThreadApprovals using the child's own stream and standard mobile response cards. */
@@ -48,7 +48,7 @@ export function ThreadChildResponses({
       threadId={threadId}
       session={actionSession}
       sourceTitle={title}
-      renderPrompt={(text) => <MessageText text={text} />}
+      renderPrompt={(text) => <MarkdownText text={text} />}
     />
   ));
 }

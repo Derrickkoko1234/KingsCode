@@ -7,6 +7,7 @@ import {
   EventId,
   MessageId,
   NodeId,
+  PlanId,
   ProjectId,
   ProviderInstanceId,
   ProviderSessionId,
@@ -29,7 +30,6 @@ import {
   expandTimelineRows,
   getToolGroupStatus,
   isNearTimelineBottom,
-  splitMessageText,
 } from "./threadTimeline.ts";
 import {
   initialThreadView,
@@ -309,15 +309,39 @@ test("shows outstanding approvals, questions and secrets even outside the visibl
   assert.equal(secretCard.item.secretStatus, "pending");
 });
 
-test("shows fenced code while the reply is streaming and respects a longer fence", () => {
-  assert.deepEqual(splitMessageText("Code follows\n````ts\n```\nconst value = 1;"), [
-    { kind: "text", text: "Code follows\n" },
-    { kind: "code", text: "```\nconst value = 1;" },
-  ]);
-  assert.deepEqual(splitMessageText("~~~sh\nls\n~~~\nDone"), [
-    { kind: "code", text: "ls\n" },
-    { kind: "text", text: "Done" },
-  ]);
+test("shows sent messages, plans, task lists and errors that the desktop shows", () => {
+  const sent = {
+    ...makeItem("sent", 1),
+    type: "dynamic_tool",
+    toolName: "t3-code.send_to_user",
+    input: {},
+    output: JSON.stringify({ sentMessage: "Deployed **v2**", message: "Shown to the user." }),
+  } as const;
+  const plan = {
+    ...makeItem("plan", 2),
+    type: "proposed_plan",
+    planId: PlanId.make("plan"),
+    markdown: "1. Ship",
+    streaming: false,
+  } as const;
+  const todo = {
+    ...makeItem("todo", 3),
+    type: "todo_list",
+    planId: PlanId.make("plan"),
+    steps: [{ id: "a", text: "Ship", status: "running" }],
+  } as const;
+  const failure = {
+    ...makeItem("error", 4),
+    type: "error",
+    failure: { class: "unknown", message: "Provider crashed", code: null, retryable: null },
+  } as const;
+  const rows = buildTimelineRows(makeProjection([sent, plan, todo, failure]));
+  assert.deepEqual(
+    rows.map((row) => row.kind),
+    ["sentMessage", "plan", "todo", "notice"],
+  );
+  assert.ok(rows[0]?.kind === "sentMessage" && rows[0].text === "Deployed **v2**");
+  assert.ok(rows[3]?.kind === "notice" && rows[3].tone === "error");
 });
 
 test("follows a short timeline or a reader near the bottom", () => {

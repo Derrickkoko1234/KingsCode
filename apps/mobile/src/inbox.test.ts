@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { makeUnsafe } from "effect/DateTime";
 
 import {
+  collectLiveThreadKeys,
   countNeedsActionThreads,
   getThreadStatus,
   groupInboxThreads,
@@ -51,7 +52,7 @@ test("pending approvals, questions, secret cards and usage limits take priority 
   assert.equal(getThreadStatus({ ...idle, status: "waiting" }).section, "Recent");
 });
 
-test("merges machines with duplicate thread IDs, placing urgent groups first and sorting by recency", () => {
+test("merges machines with duplicate thread IDs, placing urgent groups first, then projects by recency", () => {
   function row(environmentId: string, updatedAtMs: number, activity = idle): ThreadRowData {
     return {
       id: "shared",
@@ -67,11 +68,15 @@ test("merges machines with duplicate thread IDs, placing urgent groups first and
   const oldest = row("desktop", 50);
   const active = row("laptop", 500, { ...idle, status: "running" });
   const limited = row("desktop", 150, { ...idle, lastErrorClass: "usage_limit" });
-  assert.deepEqual(groupInboxThreads([oldest, active, limited, newest]), [
-    { title: "Needs Action", data: [limited] },
-    { title: "Active Now", data: [active] },
-    { title: "Recent", data: [newest, oldest] },
-  ]);
+  assert.deepEqual(
+    groupInboxThreads([oldest, active, limited, newest]).map(({ title, data }) => [title, data]),
+    [
+      ["Needs your action", [limited]],
+      ["Running now", [active]],
+      ["Project · laptop", [newest]],
+      ["Project · desktop", [oldest]],
+    ],
+  );
   assert.deepEqual(groupInboxThreads([]), []);
 });
 
@@ -85,6 +90,11 @@ test("lists only live threads in the selected project, newest first", () => {
     updatedAt: request.createdAt,
     archivedAt: null,
     deletedAt: null,
+    lineage: {
+      parentThreadId: null,
+      relationshipToParent: null,
+      rootThreadId: "older" as Thread["id"],
+    },
   };
   const newer = { ...older, id: "newer" as Thread["id"], updatedAt: makeUnsafe(100) };
   const shell = {
@@ -118,4 +128,57 @@ test("lists only live threads in the selected project, newest first", () => {
     }),
     1,
   );
+});
+
+test("nests subagents and tasks delegated from a listed thread under their parent, like desktop", () => {
+  const projectId = "project" as Thread["projectId"];
+  const parent: Thread = {
+    ...idle,
+    id: "parent" as Thread["id"],
+    title: "Parent",
+    projectId,
+    updatedAt: makeUnsafe(0),
+    archivedAt: null,
+    deletedAt: null,
+    lineage: {
+      parentThreadId: null,
+      relationshipToParent: null,
+      rootThreadId: "parent" as Thread["id"],
+    },
+  };
+  const subagent: Thread = {
+    ...parent,
+    id: "subagent" as Thread["id"],
+    lineage: { ...parent.lineage, parentThreadId: parent.id, relationshipToParent: "subagent" },
+    pendingRuntimeRequest: { ...request, kind: "permission" },
+  };
+  const delegated: Thread = {
+    ...parent,
+    id: "delegated" as Thread["id"],
+    delegatedFrom: {
+      environmentId: "desktop" as NonNullable<Thread["delegatedFrom"]>["environmentId"],
+      threadId: parent.id,
+      title: "Parent",
+    },
+  };
+  const orphan: Thread = {
+    ...delegated,
+    id: "orphan" as Thread["id"],
+    delegatedFrom: { ...delegated.delegatedFrom!, threadId: "gone" as Thread["id"] },
+  };
+  const shell = {
+    projects: [{ id: projectId, title: "Project" }],
+    threads: [parent, subagent, delegated, orphan],
+  };
+  const liveThreadKeys = collectLiveThreadKeys([{ id: "desktop", shell }]);
+  const rows = listEnvironmentThreads(
+    { id: "desktop", label: "Desktop" },
+    shell,
+    undefined,
+    liveThreadKeys,
+  );
+  assert.deepEqual(rows.map(({ id }) => id).sort(), ["orphan", "parent"]);
+  // The parent surfaces its waiting subagent, and the badge counts it once.
+  assert.equal(rows.find(({ id }) => id === "parent")?.childNeedsAction, true);
+  assert.equal(countNeedsActionThreads(shell, liveThreadKeys), 1);
 });

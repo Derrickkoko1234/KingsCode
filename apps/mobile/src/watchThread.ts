@@ -7,6 +7,7 @@ import {
   type ThreadStreamState,
 } from "@t3tools/client-runtime/state/thread-stream";
 import type {
+  AssetCreateUrlInput,
   DiscoveredLocalServer,
   GitActionProgressEvent,
   GitRunStackedActionInput,
@@ -83,6 +84,8 @@ export interface ThreadSession {
     input: OrchestrationGetFullThreadDiffInput,
     signal: AbortSignal,
   ) => Promise<OrchestrationGetFullThreadDiffResult>;
+  /** Signs a short-lived daemon URL for an attachment, such as an agent's HTML render. */
+  readonly createAssetUrl: (input: AssetCreateUrlInput, signal: AbortSignal) => Promise<string>;
   readonly getTurnDiff: (
     input: OrchestrationGetTurnDiffInput,
     signal: AbortSignal,

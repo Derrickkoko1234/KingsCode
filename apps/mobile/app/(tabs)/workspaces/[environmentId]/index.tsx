@@ -1,10 +1,11 @@
 import { Stack, useLocalSearchParams } from "expo-router";
-import { ActivityIndicator, ScrollView, Text } from "react-native";
+import { ActivityIndicator, ScrollView, StyleSheet, Text, View } from "react-native";
 
 import {
   BrowserRow,
   browserStyles,
   ConnectionIndicator,
+  spacing,
   useBrowserColors,
 } from "../../../../src/browserRows.tsx";
 import { useMobileEnvironments } from "../../../../src/mobileEnvironments.tsx";
@@ -19,16 +20,21 @@ export default function ProjectsScreen() {
 
   return (
     <ScrollView
+      contentInsetAdjustmentBehavior="automatic"
       style={[browserStyles.screen, { backgroundColor: colors.background }]}
       contentContainerStyle={browserStyles.content}
     >
       <Stack.Screen options={{ title: environment?.label ?? "Projects" }} />
       {environment && (
-        <Text accessibilityRole="header" style={[browserStyles.heading, { color: colors.text }]}>
+        <View style={styles.status}>
+          <ConnectionIndicator status={connection?.status} />
+        </View>
+      )}
+      {environment && !!projects?.length && (
+        <Text accessibilityRole="header" style={[browserStyles.heading, { color: colors.muted }]}>
           Projects
         </Text>
       )}
-      {environment && <ConnectionIndicator status={connection?.status} />}
       {isLoading || (!projects && connection?.status === "connecting") ? (
         <ActivityIndicator style={browserStyles.empty} accessibilityLabel="Loading projects" />
       ) : (
@@ -49,6 +55,7 @@ export default function ProjectsScreen() {
       {projects?.map((project) => (
         <BrowserRow
           key={project.id}
+          icon="folder.fill"
           title={project.title}
           href={{
             pathname: "/workspaces/[environmentId]/[projectId]",
@@ -59,3 +66,7 @@ export default function ProjectsScreen() {
     </ScrollView>
   );
 }
+
+const styles = StyleSheet.create({
+  status: { paddingHorizontal: spacing.xs, paddingTop: spacing.sm },
+});

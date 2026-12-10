@@ -1,14 +1,15 @@
 import { Stack, useLocalSearchParams } from "expo-router";
-import { ActivityIndicator, FlatList, Text } from "react-native";
+import { ActivityIndicator, FlatList, StyleSheet, Text, View } from "react-native";
 
 import {
   BrowserRow,
   browserStyles,
   ConnectionIndicator,
+  spacing,
   ThreadRow,
   useBrowserColors,
 } from "../../../../src/browserRows.tsx";
-import { listEnvironmentThreads } from "../../../../src/inbox.ts";
+import { collectLiveThreadKeys, listEnvironmentThreads } from "../../../../src/inbox.ts";
 import { useMobileEnvironments } from "../../../../src/mobileEnvironments.tsx";
 
 export default function ProjectThreadsScreen() {
@@ -22,14 +23,20 @@ export default function ProjectThreadsScreen() {
   const connection = connections[environmentId];
   const shell = connection?.shell;
   const project = shell?.projects.find(({ id }) => id === projectId);
+  const liveThreadKeys = collectLiveThreadKeys(
+    environments.map(({ id }) => ({ id, shell: connections[id]?.shell })),
+  );
   const threads =
-    environment && project ? listEnvironmentThreads(environment, shell, projectId) : [];
+    environment && project
+      ? listEnvironmentThreads(environment, shell, projectId, liveThreadKeys)
+      : [];
   const nowMs = Date.now();
 
   return (
     <>
       <Stack.Screen options={{ title: project?.title ?? "Threads" }} />
       <FlatList
+        contentInsetAdjustmentBehavior="automatic"
         style={[browserStyles.screen, { backgroundColor: colors.background }]}
         contentContainerStyle={browserStyles.content}
         data={threads}
@@ -38,7 +45,17 @@ export default function ProjectThreadsScreen() {
         ListHeaderComponent={
           <>
             {environment && connection?.status !== "connected" && (
-              <ConnectionIndicator status={connection?.status} />
+              <View style={styles.status}>
+                <ConnectionIndicator status={connection?.status} />
+              </View>
+            )}
+            {(project || (environment && !shell)) && (
+              <Text
+                accessibilityRole="header"
+                style={[browserStyles.heading, { color: colors.muted }]}
+              >
+                Tools
+              </Text>
             )}
             {project && environment && (
               <BrowserRow
@@ -46,6 +63,7 @@ export default function ProjectThreadsScreen() {
                   pathname: "/files/[environmentId]",
                   params: { environmentId: environment.id, projectId: project.id },
                 }}
+                icon="doc.text.magnifyingglass"
                 title="Files"
                 disabled={!connection?.threadSession}
               />
@@ -56,6 +74,8 @@ export default function ProjectThreadsScreen() {
                   pathname: "/pull-requests/[environmentId]/[projectId]",
                   params: { environmentId, projectId },
                 }}
+                icon="arrow.triangle.pull"
+                iconColor={colors.online}
                 title="Pull requests"
                 disabled={!connection?.threadSession}
               />
@@ -63,8 +83,18 @@ export default function ProjectThreadsScreen() {
             {environment && (project || !shell) && (
               <BrowserRow
                 href={{ pathname: "/preview/[environmentId]", params: { environmentId } }}
+                icon="globe"
+                iconColor={colors.action}
                 title="Dev servers"
               />
+            )}
+            {threads.length > 0 && (
+              <Text
+                accessibilityRole="header"
+                style={[browserStyles.heading, { color: colors.muted }]}
+              >
+                Threads
+              </Text>
             )}
           </>
         }
@@ -89,3 +119,7 @@ export default function ProjectThreadsScreen() {
     </>
   );
 }
+
+const styles = StyleSheet.create({
+  status: { paddingHorizontal: spacing.xs, paddingTop: spacing.sm },
+});

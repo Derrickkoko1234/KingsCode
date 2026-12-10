@@ -1,53 +1,84 @@
-import { Stack } from "expo-router";
+import { DarkTheme, DefaultTheme, Stack, ThemeProvider } from "expo-router";
+import { useColorScheme } from "react-native";
 
+import { useBrowserColors } from "../src/browserRows.tsx";
 import { MobileEnvironmentsProvider } from "../src/mobileEnvironments.tsx";
+import { glassHeaderOptions, solidHeaderOptions } from "../src/navigationOptions.ts";
 import { ThreadAlertBanner } from "../src/ThreadAlertBanner.tsx";
 
 export default function RootLayout() {
+  const colors = useBrowserColors();
+  // Native headers read their title and button colors from this theme; without it a dark
+  // appearance draws dark titles on a dark bar.
+  const baseTheme = useColorScheme() === "dark" ? DarkTheme : DefaultTheme;
+  const theme = {
+    ...baseTheme,
+    colors: {
+      ...baseTheme.colors,
+      primary: colors.accent,
+      background: colors.background,
+      card: colors.background,
+      text: colors.text,
+      border: colors.line,
+    },
+  };
   return (
-    <MobileEnvironmentsProvider>
-      <Stack>
-        <Stack.Screen name="(tabs)" options={{ headerShown: false }} />
-        <Stack.Screen name="pair" options={{ title: "Pair a machine" }} />
-        <Stack.Screen name="diagnostics/[id]" options={{ title: "Connection Diagnostics" }} />
-        <Stack.Screen
-          name="files/[environmentId]"
-          options={{ title: "Files" }}
-          dangerouslySingular={(_name, params) =>
-            JSON.stringify([
-              params.environmentId,
-              params.projectId,
-              params.threadId,
-              params.path ?? "",
-              params.kind ?? "directory",
-            ])
-          }
-        />
-        <Stack.Screen name="thread/[environmentId]/[threadId]" options={{ title: "Thread" }} />
-        <Stack.Screen
-          name="peer-thread/[viaEnvironmentId]/[peerEnvironmentId]/[threadId]"
-          options={{ title: "Linked thread" }}
-        />
-        <Stack.Screen
-          name="thread/[environmentId]/[threadId]/changes"
-          options={{ title: "Changes" }}
-        />
-        <Stack.Screen
-          name="pull-requests/[environmentId]/[projectId]/index"
-          options={{ title: "Pull requests" }}
-        />
-        <Stack.Screen
-          name="pull-requests/[environmentId]/[projectId]/[number]"
-          options={{ title: "Pull request" }}
-        />
-        <Stack.Screen
-          name="thread/[environmentId]/[threadId]/terminal"
-          options={{ title: "Terminal" }}
-        />
-        <Stack.Screen name="preview/[environmentId]/index" options={{ title: "Dev servers" }} />
-        <Stack.Screen name="preview/[environmentId]/[port]" options={{ title: "Preview" }} />
-      </Stack>
-      <ThreadAlertBanner />
-    </MobileEnvironmentsProvider>
+    <ThemeProvider value={theme}>
+      <MobileEnvironmentsProvider>
+        <Stack
+          screenOptions={{
+            ...solidHeaderOptions(colors.background),
+            contentStyle: { backgroundColor: colors.background },
+          }}
+        >
+          <Stack.Screen name="(tabs)" options={{ title: "Home", headerShown: false }} />
+          <Stack.Screen
+            name="pair"
+            options={{ ...glassHeaderOptions, title: "Connect a computer", presentation: "modal" }}
+          />
+          <Stack.Screen
+            name="diagnostics/[id]"
+            options={{ ...glassHeaderOptions, title: "Connection" }}
+          />
+          <Stack.Screen
+            name="files/[environmentId]"
+            options={{ title: "Files" }}
+            dangerouslySingular={(_name, params) =>
+              JSON.stringify([
+                params.environmentId,
+                params.projectId,
+                params.threadId,
+                params.path ?? "",
+                params.kind ?? "directory",
+              ])
+            }
+          />
+          <Stack.Screen name="thread/[environmentId]/[threadId]" options={{ title: "Thread" }} />
+          <Stack.Screen
+            name="peer-thread/[viaEnvironmentId]/[peerEnvironmentId]/[threadId]"
+            options={{ title: "Linked thread" }}
+          />
+          <Stack.Screen
+            name="thread/[environmentId]/[threadId]/changes"
+            options={{ title: "Changes" }}
+          />
+          <Stack.Screen
+            name="pull-requests/[environmentId]/[projectId]/index"
+            options={{ title: "Pull requests" }}
+          />
+          <Stack.Screen
+            name="pull-requests/[environmentId]/[projectId]/[number]"
+            options={{ title: "Pull request" }}
+          />
+          <Stack.Screen
+            name="thread/[environmentId]/[threadId]/terminal"
+            options={{ title: "Terminal" }}
+          />
+          <Stack.Screen name="preview/[environmentId]/index" options={{ title: "Dev servers" }} />
+          <Stack.Screen name="preview/[environmentId]/[port]" options={{ title: "Preview" }} />
+        </Stack>
+        <ThreadAlertBanner />
+      </MobileEnvironmentsProvider>
+    </ThemeProvider>
   );
 }

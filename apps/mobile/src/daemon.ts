@@ -92,6 +92,25 @@ export async function pairWithDaemon(input: PairingInput) {
   return result;
 }
 
+/**
+ * Reads the machine's name from the first reachable route without spending the one-time code,
+ * so the user can confirm which computer they are pairing with.
+ * Throws with every route's failure when none answers.
+ */
+export async function discoverPairingMachine(input: PairingInput) {
+  const { routes } = resolveMobilePairingTarget(input);
+  const diagnostics: RouteDiagnostic[] = [];
+  const machine = await tryRoutes(
+    routes,
+    async (url) => ({ label: (await readDescriptor(url)).label, address: url.host }),
+    (diagnostic) => diagnostics.push(diagnostic),
+  );
+  if (!machine) {
+    throw new Error(diagnostics.map(({ route, lastError }) => `${route}: ${lastError}`).join("\n"));
+  }
+  return machine;
+}
+
 function readDescriptor(url: URL, signal?: AbortSignal) {
   return Effect.runPromise(
     fetchRemoteEnvironmentDescriptor({
@@ -368,6 +387,13 @@ export async function connectDaemonRoute(
           Effect.runPromise(session.client[ORCHESTRATION_V2_WS_METHODS.getFullThreadDiff](input), {
             signal,
           }),
+        createAssetUrl: async (input, signal) => {
+          const { relativeUrl } = await Effect.runPromise(
+            session.client[WS_METHODS.assetsCreateUrl](input),
+            { signal },
+          );
+          return new URL(relativeUrl, url.origin).toString();
+        },
         getTurnDiff: (input, signal) =>
           Effect.runPromise(session.client[ORCHESTRATION_V2_WS_METHODS.getTurnDiff](input), {
             signal,

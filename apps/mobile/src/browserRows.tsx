@@ -1,83 +1,178 @@
-import { Link, type Href } from "expo-router";
+import { useRouter, type Href } from "expo-router";
+import { SymbolView, type SFSymbol } from "expo-symbols";
 import type { ReactNode } from "react";
-import { Pressable, StyleSheet, Text, useColorScheme, View } from "react-native";
+import { ActivityIndicator, Pressable, StyleSheet, Text, useColorScheme, View } from "react-native";
 
-import { getThreadStatus, type ThreadRowData } from "./inbox.ts";
+import { getRowStatus, type ThreadRowData } from "./inbox.ts";
 import type { ConnectionStatus } from "./reconnect.ts";
 
-/** Colors shared by the Inbox and Workspaces in the current system appearance. */
+/**
+ * The app palette for the current system appearance, matched to iOS system colors.
+ * Every value is a 6-digit hex string so `withAlpha` can derive tints from it.
+ */
 export function useBrowserColors() {
   return useColorScheme() === "dark"
     ? {
-        background: "#14171c",
-        text: "#f0f2f5",
-        muted: "#adb7c5",
-        line: "#363d47",
-        accent: "#9cc4ff",
-        action: "#ffcf82",
-        online: "#83d6a8",
+        background: "#000000",
+        card: "#1c1c1e",
+        raised: "#2c2c2e",
+        text: "#ffffff",
+        muted: "#98989f",
+        line: "#38383a",
+        accent: "#0a84ff",
+        action: "#ff9f0a",
+        online: "#30d158",
+        danger: "#ff453a",
       }
     : {
-        background: "#ffffff",
-        text: "#192535",
-        muted: "#526172",
-        line: "#dce2e9",
-        accent: "#205ba6",
-        action: "#845109",
-        online: "#187849",
+        background: "#f2f2f7",
+        card: "#ffffff",
+        raised: "#e9e9ee",
+        text: "#000000",
+        muted: "#6c6c70",
+        line: "#d1d1d6",
+        accent: "#007aff",
+        action: "#c56a00",
+        online: "#248a3d",
+        danger: "#d70015",
       };
 }
+
+/** Adds an alpha channel (0–1) to a `#rrggbb` palette color. */
+export function withAlpha(hexColor: string, alpha: number) {
+  return `${hexColor}${Math.round(alpha * 255)
+    .toString(16)
+    .padStart(2, "0")}`;
+}
+
+/** Spacing steps shared by every screen so margins line up. */
+export const spacing = { xs: 4, sm: 8, md: 12, lg: 16, xl: 24, xxl: 32 } as const;
 
 /** Shared list padding and text hierarchy for the thread browsers. */
 export const browserStyles = StyleSheet.create({
   screen: { flex: 1 },
-  content: { paddingHorizontal: 16, flexGrow: 1 },
-  empty: { paddingVertical: 24, fontSize: 16 },
-  heading: { paddingTop: 20, paddingBottom: 8, fontSize: 17, fontWeight: "700" },
+  content: {
+    paddingHorizontal: spacing.lg,
+    paddingTop: spacing.sm,
+    paddingBottom: spacing.xxl,
+    flexGrow: 1,
+  },
+  empty: { paddingVertical: spacing.xl, fontSize: 16, textAlign: "center" },
+  heading: {
+    paddingTop: spacing.xl,
+    paddingBottom: spacing.sm,
+    paddingHorizontal: spacing.xs,
+    fontSize: 13,
+    fontWeight: "600",
+    letterSpacing: 0.3,
+    textTransform: "uppercase",
+  },
 });
 
-/** A full-width link with room for supporting text or status. */
+/** A rounded square holding an SF Symbol, used to lead list rows. */
+export function IconTile({ name, color }: { readonly name: SFSymbol; readonly color: string }) {
+  return (
+    <View style={[styles.iconTile, { backgroundColor: withAlpha(color, 0.14) }]}>
+      <SymbolView name={name} size={17} weight="semibold" tintColor={color} />
+    </View>
+  );
+}
+
+/** A full-width capsule button; `prominent` fills it with the accent color. */
+export function CapsuleButton({
+  title,
+  icon,
+  onPress,
+  prominent = true,
+  disabled = false,
+  isLoading = false,
+  accessibilityLabel,
+}: {
+  readonly title: string;
+  readonly icon?: SFSymbol;
+  readonly onPress: () => void;
+  readonly prominent?: boolean;
+  readonly disabled?: boolean;
+  readonly isLoading?: boolean;
+  readonly accessibilityLabel?: string;
+}) {
+  const colors = useBrowserColors();
+  const foreground = prominent ? "#ffffff" : colors.accent;
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={accessibilityLabel}
+      accessibilityState={{ disabled: disabled || isLoading, busy: isLoading }}
+      disabled={disabled || isLoading}
+      onPress={onPress}
+      style={({ pressed }) => [
+        styles.capsule,
+        {
+          backgroundColor: prominent ? colors.accent : withAlpha(colors.accent, 0.12),
+          opacity: disabled ? 0.4 : pressed ? 0.75 : 1,
+        },
+      ]}
+    >
+      {isLoading ? (
+        <ActivityIndicator color={foreground} />
+      ) : (
+        icon && <SymbolView name={icon} size={17} weight="semibold" tintColor={foreground} />
+      )}
+      <Text style={[styles.capsuleLabel, { color: foreground }]}>{title}</Text>
+    </Pressable>
+  );
+}
+
+/** A rounded card row that links somewhere, with room for supporting text or status. */
 export function BrowserRow({
   href,
   title,
+  icon,
+  iconColor,
   children,
   disabled = false,
 }: {
   readonly href: Href;
   readonly title: string;
+  /** Optional SF Symbol shown in a tinted tile before the title. */
+  readonly icon?: SFSymbol;
+  readonly iconColor?: string;
   readonly children?: ReactNode;
   readonly disabled?: boolean;
 }) {
   const colors = useBrowserColors();
-  const row = (
+  const router = useRouter();
+  // Navigates in onPress rather than through `<Link asChild>`: Link's slot drops a function
+  // style, which removed the row's background and layout and pushed the chevron to a new line.
+  return (
     <Pressable
       accessibilityRole="link"
       accessibilityState={{ disabled }}
       disabled={disabled}
+      onPress={() => router.push(href)}
       style={({ pressed }) => [
         styles.row,
-        { borderColor: colors.line, opacity: pressed || disabled ? 0.6 : 1 },
+        {
+          backgroundColor: pressed ? colors.raised : colors.card,
+          opacity: disabled ? 0.5 : 1,
+        },
       ]}
     >
+      {icon && <IconTile name={icon} color={iconColor ?? colors.accent} />}
       <View style={styles.rowBody}>
-        <Text style={[styles.title, { color: colors.text }]}>{title}</Text>
+        <Text numberOfLines={2} style={[styles.title, { color: colors.text }]}>
+          {title}
+        </Text>
         {children}
       </View>
-      <Text
-        importantForAccessibility="no"
-        accessibilityElementsHidden
-        style={[styles.chevron, { color: colors.muted }]}
-      >
-        ›
-      </Text>
+      <SymbolView
+        name="chevron.right"
+        size={13}
+        weight="semibold"
+        tintColor={colors.muted}
+        style={styles.chevron}
+      />
     </Pressable>
-  );
-  return disabled ? (
-    row
-  ) : (
-    <Link href={href} asChild>
-      {row}
-    </Link>
   );
 }
 
@@ -101,22 +196,30 @@ export function ConnectionIndicator({ status }: { readonly status?: ConnectionSt
   return (
     <View style={styles.connection}>
       <View style={[styles.dot, { backgroundColor: color }]} />
-      <Text style={{ color }}>{label}</Text>
+      <Text style={[styles.connectionLabel, { color }]}>{label}</Text>
     </View>
   );
 }
 
 /** Shows a projected thread status consistently in lists and details. */
-export function ThreadStatusPill({ activity }: { readonly activity: ThreadRowData["activity"] }) {
+export function ThreadStatusPill({
+  activity,
+  childNeedsAction,
+}: {
+  readonly activity: ThreadRowData["activity"];
+  readonly childNeedsAction?: boolean;
+}) {
   const colors = useBrowserColors();
-  const { section, label } = getThreadStatus(activity);
+  const { section, label } = getRowStatus({ activity, childNeedsAction });
   const color =
     section === "Needs Action"
       ? colors.action
       : section === "Active Now"
         ? colors.accent
         : colors.muted;
-  return <Text style={[styles.pill, { color, borderColor: color }]}>{label}</Text>;
+  return (
+    <Text style={[styles.pill, { color, backgroundColor: withAlpha(color, 0.14) }]}>{label}</Text>
+  );
 }
 
 /** Formats an update timestamp relative to the time the list was rendered. */
@@ -145,12 +248,14 @@ export function ThreadRow({
       }}
       title={thread.title}
     >
-      <Text style={{ color: colors.muted }}>
-        {thread.projectTitle} / {thread.environmentLabel}
+      <Text numberOfLines={1} style={[styles.subtitle, { color: colors.muted }]}>
+        {thread.projectTitle} · {thread.environmentLabel}
       </Text>
       <View style={styles.threadMetadata}>
-        <ThreadStatusPill activity={thread.activity} />
-        <Text style={{ color: colors.muted }}>{formatRelativeTime(thread.updatedAtMs, nowMs)}</Text>
+        <ThreadStatusPill activity={thread.activity} childNeedsAction={thread.childNeedsAction} />
+        <Text style={[styles.subtitle, { color: colors.muted }]}>
+          {formatRelativeTime(thread.updatedAtMs, nowMs)}
+        </Text>
       </View>
     </BrowserRow>
   );
@@ -158,25 +263,49 @@ export function ThreadRow({
 
 const styles = StyleSheet.create({
   row: {
-    minHeight: 52,
-    borderBottomWidth: StyleSheet.hairlineWidth,
+    minHeight: 56,
+    marginBottom: spacing.sm,
+    borderRadius: 18,
+    borderCurve: "continuous",
     flexDirection: "row",
     alignItems: "center",
-    gap: 12,
-    paddingVertical: 12,
+    gap: spacing.md,
+    paddingVertical: spacing.md,
+    paddingHorizontal: spacing.lg,
   },
-  rowBody: { flex: 1, gap: 5 },
-  title: { fontSize: 16, fontWeight: "600" },
-  chevron: { fontSize: 23, paddingRight: 2 },
+  rowBody: { flex: 1, gap: spacing.xs },
+  title: { fontSize: 17, fontWeight: "600" },
+  subtitle: { fontSize: 14 },
+  chevron: { width: 13, height: 13 },
+  iconTile: {
+    width: 34,
+    height: 34,
+    borderRadius: 10,
+    borderCurve: "continuous",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  capsule: {
+    minHeight: 50,
+    borderRadius: 999,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: spacing.sm,
+    paddingHorizontal: spacing.xl,
+  },
+  capsuleLabel: { fontSize: 17, fontWeight: "600" },
   connection: { flexDirection: "row", alignItems: "center", gap: 6 },
+  connectionLabel: { fontSize: 14, fontWeight: "500" },
   dot: { width: 8, height: 8, borderRadius: 4 },
   pill: {
     alignSelf: "flex-start",
-    borderWidth: StyleSheet.hairlineWidth,
-    borderRadius: 10,
-    paddingHorizontal: 7,
+    overflow: "hidden",
+    borderRadius: 999,
+    paddingHorizontal: spacing.sm,
     paddingVertical: 2,
+    fontSize: 12,
     fontWeight: "600",
   },
-  threadMetadata: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 },
+  threadMetadata: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: spacing.sm },
 });

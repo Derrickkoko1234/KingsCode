@@ -1,4 +1,8 @@
-import type { OrchestrationV2ShellSnapshot, OrchestrationV2ThreadShell } from "@t3tools/contracts";
+import {
+  isListedThreadLineage,
+  type OrchestrationV2ShellSnapshot,
+  type OrchestrationV2ThreadShell,
+} from "@t3tools/contracts";
 
 type ThreadActivity = Pick<
   OrchestrationV2ThreadShell,
@@ -7,8 +11,9 @@ type ThreadActivity = Pick<
 type ThreadSummary = ThreadActivity &
   Pick<
     OrchestrationV2ThreadShell,
-    "id" | "title" | "projectId" | "archivedAt" | "deletedAt" | "updatedAt"
-  >;
+    "id" | "title" | "projectId" | "archivedAt" | "deletedAt" | "updatedAt" | "lineage"
+  > &
+  Partial<Pick<OrchestrationV2ThreadShell, "delegatedFrom">>;
 type ShellRows = {
   readonly projects: ReadonlyArray<
     Pick<OrchestrationV2ShellSnapshot["projects"][number], "id" | "title">
@@ -26,6 +31,8 @@ export interface ThreadRowData {
   readonly environmentLabel: string;
   readonly updatedAtMs: number;
   readonly activity: ThreadActivity;
+  /** A subagent or delegated task shown under this thread is waiting on the user. */
+  readonly childNeedsAction?: boolean;
 }
 
 const statusLabels = {
@@ -68,31 +75,93 @@ export function isLiveThread(thread: Pick<ThreadSummary, "archivedAt" | "deleted
   return thread.archivedAt === null && thread.deletedAt === null;
 }
 
-/** Counts threads in the Needs Action section of a machine's latest shell. */
-export function countNeedsActionThreads(shell?: Pick<ShellRows, "threads">): number {
-  return (
-    shell?.threads.filter(
-      (thread) => isLiveThread(thread) && getThreadStatus(thread).section === "Needs Action",
-    ).length ?? 0
+const NO_THREAD_KEYS: ReadonlySet<string> = new Set();
+
+/** Identifies a thread across machines, since thread ids are only unique per machine. */
+function scopedThreadKey(environmentId: string, threadId: string) {
+  return JSON.stringify([environmentId, threadId]);
+}
+
+/** Collects every live thread on every connected machine, so delegated tasks can nest under them. */
+export function collectLiveThreadKeys(
+  machines: ReadonlyArray<{ readonly id: string; readonly shell?: Pick<ShellRows, "threads"> }>,
+): ReadonlySet<string> {
+  const keys = new Set<string>();
+  for (const { id, shell } of machines) {
+    for (const thread of shell?.threads ?? []) {
+      if (isLiveThread(thread)) keys.add(scopedThreadKey(id, thread.id));
+    }
+  }
+  return keys;
+}
+
+/**
+ * Mirrors the desktop sidebar: subagents, side chats, bot and workflow-step threads, and tasks
+ * delegated from a thread the app can show live under their parent instead of in thread lists.
+ */
+export function isListedThread(
+  thread: Pick<ThreadSummary, "lineage" | "delegatedFrom">,
+  liveThreadKeys: ReadonlySet<string>,
+): boolean {
+  if (!isListedThreadLineage(thread.lineage)) return false;
+  const parent = thread.delegatedFrom;
+  return !parent || !liveThreadKeys.has(scopedThreadKey(parent.environmentId, parent.threadId));
+}
+
+function hasChildNeedingAction(parent: ThreadSummary, threads: readonly ThreadSummary[]) {
+  return threads.some(
+    (child) =>
+      child.id !== parent.id &&
+      isLiveThread(child) &&
+      (child.lineage.parentThreadId === parent.id || child.delegatedFrom?.threadId === parent.id) &&
+      getThreadStatus(child).section === "Needs Action",
   );
+}
+
+/** Places a listed row, promoting it to Needs Action when a nested child is waiting on the user. */
+export function getRowStatus(row: Pick<ThreadRowData, "activity" | "childNeedsAction">) {
+  const status = getThreadStatus(row.activity);
+  return row.childNeedsAction && status.section !== "Needs Action"
+    ? { section: "Needs Action" as const, label: "Subagent needs you" }
+    : status;
+}
+
+/** Counts listed threads in the Needs Action section of a machine's latest shell. */
+export function countNeedsActionThreads(
+  shell?: Pick<ShellRows, "threads">,
+  liveThreadKeys: ReadonlySet<string> = NO_THREAD_KEYS,
+): number {
+  if (!shell) return 0;
+  return shell.threads.filter(
+    (thread) =>
+      isLiveThread(thread) &&
+      isListedThread(thread, liveThreadKeys) &&
+      getRowStatus({
+        activity: thread,
+        childNeedsAction: hasChildNeedingAction(thread, shell.threads),
+      }).section === "Needs Action",
+  ).length;
 }
 
 function compareNewest(left: ThreadRowData, right: ThreadRowData) {
   return right.updatedAtMs - left.updatedAtMs;
 }
 
-/** Builds browsable rows from one shell, optionally limited to a single project. */
+/** Builds the listed rows from one shell, optionally limited to a single project. */
 export function listEnvironmentThreads(
   environment: { readonly id: string; readonly label: string },
   shell?: ShellRows,
   projectId?: string,
+  liveThreadKeys: ReadonlySet<string> = NO_THREAD_KEYS,
 ): ThreadRowData[] {
   if (!shell) return [];
   const projectTitles = new Map(shell.projects.map((project) => [project.id, project.title]));
   return shell.threads
     .filter(
       (thread) =>
-        isLiveThread(thread) && (projectId === undefined || thread.projectId === projectId),
+        isLiveThread(thread) &&
+        isListedThread(thread, liveThreadKeys) &&
+        (projectId === undefined || thread.projectId === projectId),
     )
     .map((thread) => ({
       id: thread.id,
@@ -102,19 +171,53 @@ export function listEnvironmentThreads(
       environmentLabel: environment.label,
       updatedAtMs: thread.updatedAt.epochMilliseconds,
       activity: thread,
+      childNeedsAction: hasChildNeedingAction(thread, shell.threads),
     }))
     .sort(compareNewest);
 }
 
-/** Groups merged rows by urgency, with the newest rows first within each visible section. */
-export function groupInboxThreads(threads: readonly ThreadRowData[]) {
-  const groups: Record<InboxSection, ThreadRowData[]> = {
-    "Needs Action": [],
-    "Active Now": [],
-    Recent: [],
-  };
-  for (const thread of threads) groups[getThreadStatus(thread.activity).section].push(thread);
-  return Object.entries(groups)
-    .filter(([, data]) => data.length > 0)
-    .map(([title, data]) => ({ title, data: data.sort(compareNewest) }));
+export interface InboxGroup {
+  readonly key: string;
+  readonly title: string;
+  readonly tone: "action" | "active" | "project";
+  readonly data: ThreadRowData[];
+}
+
+/**
+ * Puts threads waiting on the user and running threads first, then groups the rest by project
+ * like the desktop sidebar's folders. Projects with the newest work come first.
+ */
+export function groupInboxThreads(threads: readonly ThreadRowData[]): InboxGroup[] {
+  const needsAction: ThreadRowData[] = [];
+  const active: ThreadRowData[] = [];
+  const projects = new Map<string, InboxGroup>();
+  const machineCount = new Set(threads.map(({ environmentId }) => environmentId)).size;
+  for (const thread of [...threads].sort(compareNewest)) {
+    const { section } = getRowStatus(thread);
+    if (section === "Needs Action") needsAction.push(thread);
+    else if (section === "Active Now") active.push(thread);
+    else {
+      const key = JSON.stringify([thread.environmentId, thread.projectTitle]);
+      let group = projects.get(key);
+      if (!group) {
+        group = {
+          key,
+          // Two machines can have a project with the same name.
+          title:
+            machineCount > 1
+              ? `${thread.projectTitle} · ${thread.environmentLabel}`
+              : thread.projectTitle,
+          tone: "project",
+          data: [],
+        };
+        projects.set(key, group);
+      }
+      group.data.push(thread);
+    }
+  }
+  const urgent: InboxGroup[] = [
+    { key: "needs-action", title: "Needs your action", tone: "action", data: needsAction },
+    { key: "active", title: "Running now", tone: "active", data: active },
+  ];
+  return [...urgent.filter(({ data }) => data.length > 0), ...projects.values()];
 }

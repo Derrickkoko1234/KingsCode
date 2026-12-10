@@ -1,0 +1,91 @@
+import Constants from "expo-constants";
+import { ActivityIndicator, ScrollView, StyleSheet, Text, View } from "react-native";
+
+import {
+  BrowserRow,
+  browserStyles,
+  ConnectionIndicator,
+  spacing,
+  useBrowserColors,
+} from "../../../src/browserRows.tsx";
+import { useMobileEnvironments } from "../../../src/mobileEnvironments.tsx";
+
+export default function SettingsScreen() {
+  const colors = useBrowserColors();
+  const { environments, connections, isLoading, storageError } = useMobileEnvironments();
+
+  return (
+    <ScrollView
+      contentInsetAdjustmentBehavior="automatic"
+      style={[browserStyles.screen, { backgroundColor: colors.background }]}
+      contentContainerStyle={browserStyles.content}
+    >
+      <Text accessibilityRole="header" style={[browserStyles.heading, { color: colors.muted }]}>
+        Computers
+      </Text>
+      {storageError && (
+        <Text accessibilityRole="alert" style={[styles.note, { color: colors.danger }]}>
+          Could not load saved machines.
+        </Text>
+      )}
+      {isLoading && <ActivityIndicator accessibilityLabel="Loading saved machines" />}
+      {environments.map((environment) => {
+        const connection = connections[environment.id];
+        const projectCount =
+          connection?.status === "connected" ? connection.shell?.projects.length : undefined;
+        return (
+          <BrowserRow
+            key={environment.id}
+            icon="desktopcomputer"
+            title={environment.label}
+            href={{ pathname: "/diagnostics/[id]", params: { id: environment.id } }}
+          >
+            <View style={styles.status}>
+              <ConnectionIndicator status={connection?.status} />
+              {projectCount !== undefined && (
+                <Text style={[styles.detail, { color: colors.muted }]}>
+                  · {projectCount} {projectCount === 1 ? "project" : "projects"}
+                </Text>
+              )}
+            </View>
+          </BrowserRow>
+        );
+      })}
+      <BrowserRow
+        icon="plus"
+        title="Connect a computer"
+        href="/pair"
+        disabled={isLoading || storageError !== null}
+      />
+      <Text style={[styles.note, { color: colors.muted }]}>
+        Tap a computer to see its connection routes or forget it.
+      </Text>
+
+      <Text accessibilityRole="header" style={[browserStyles.heading, { color: colors.muted }]}>
+        About
+      </Text>
+      <View style={[styles.aboutRow, { backgroundColor: colors.card }]}>
+        <Text style={[styles.aboutLabel, { color: colors.text }]}>Version</Text>
+        <Text style={[styles.detail, { color: colors.muted }]}>
+          {Constants.expoConfig?.version ?? "Unknown"}
+        </Text>
+      </View>
+    </ScrollView>
+  );
+}
+
+const styles = StyleSheet.create({
+  status: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 },
+  detail: { fontSize: 14 },
+  note: { fontSize: 13, paddingHorizontal: spacing.xs, paddingTop: spacing.xs },
+  aboutRow: {
+    minHeight: 52,
+    borderRadius: 18,
+    borderCurve: "continuous",
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    paddingHorizontal: spacing.lg,
+  },
+  aboutLabel: { fontSize: 17 },
+});

@@ -88,7 +88,7 @@ export function ThreadAlertBanner() {
           top: insets.top + 8,
           left: insets.left + 12,
           right: insets.right + 12,
-          backgroundColor: colors.background,
+          backgroundColor: colors.card,
           borderColor: colors.line,
           borderStartColor: highlight,
         },

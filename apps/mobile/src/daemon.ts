@@ -275,6 +275,12 @@ export async function connectDaemonRoute(
           runCommand(() =>
             session.client[WS_METHODS.secretsAnswerRequest](input).pipe(Effect.asVoid),
           ),
+        listEntries: (input, signal) =>
+          Effect.runPromise(session.client[WS_METHODS.projectsListEntries](input), { signal }),
+        searchEntries: (input, signal) =>
+          Effect.runPromise(session.client[WS_METHODS.projectsSearchEntries](input), { signal }),
+        readFile: (input, signal) =>
+          Effect.runPromise(session.client[WS_METHODS.projectsReadFile](input), { signal }),
         getFullThreadDiff: (input, signal) =>
           Effect.runPromise(session.client[ORCHESTRATION_V2_WS_METHODS.getFullThreadDiff](input), {
             signal,

@@ -21,7 +21,7 @@ export default function DiagnosticsScreen() {
     setError("");
     try {
       await forget(id);
-      router.dismissTo("/");
+      router.dismissTo("/settings");
     } catch {
       setError("Could not forget this machine. Try again.");
     } finally {
@@ -79,7 +79,7 @@ export default function DiagnosticsScreen() {
       ) : (
         !storageError && <Text>Machine not found.</Text>
       )}
-      <Button title="Back to machines" onPress={() => router.dismissTo("/")} />
+      <Button title="Back to machines" onPress={() => router.dismissTo("/settings")} />
     </ScrollView>
   );
 }

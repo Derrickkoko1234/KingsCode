@@ -19,6 +19,7 @@ interface MobileEnvironments {
   readonly clearIncomingPairingUrl: () => void;
   readonly pair: (input: PairingInput) => Promise<void>;
   readonly forget: (id: string) => Promise<void>;
+  readonly refresh: () => Promise<void>;
 }
 
 const MobileEnvironmentsContext = createContext<MobileEnvironments | null>(null);
@@ -39,6 +40,7 @@ export function MobileEnvironmentsProvider({ children }: { readonly children: Re
   const [incomingPairingUrl, setIncomingPairingUrl] = useState<string | null>(null);
   const isUpdating = useRef(false);
   const currentEnvironments = useRef<readonly SavedEnvironment[]>([]);
+  const watchers = useRef(new Map<string, ReturnType<typeof watchEnvironment>>()).current;
   const router = useRouter();
   const pathname = usePathname();
   const navigationKey = useRootNavigationState()?.key;
@@ -147,6 +149,10 @@ export function MobileEnvironmentsProvider({ children }: { readonly children: Re
     setConnections((previous) => ({ ...previous, [id]: snapshot }));
   }, []);
 
+  async function refresh() {
+    await Promise.all(Array.from(watchers.values(), (watcher) => watcher.refresh()));
+  }
+
   return (
     <MobileEnvironmentsContext.Provider
       value={{
@@ -158,6 +164,7 @@ export function MobileEnvironmentsProvider({ children }: { readonly children: Re
         clearIncomingPairingUrl,
         pair,
         forget,
+        refresh,
       }}
     >
       {children}
@@ -166,6 +173,7 @@ export function MobileEnvironmentsProvider({ children }: { readonly children: Re
           key={environment.id}
           environment={environment}
           report={reportConnection}
+          watchers={watchers}
         />
       ))}
     </MobileEnvironmentsContext.Provider>
@@ -175,13 +183,19 @@ export function MobileEnvironmentsProvider({ children }: { readonly children: Re
 function EnvironmentConnection({
   environment,
   report,
+  watchers,
 }: {
   readonly environment: SavedEnvironment;
   readonly report: (id: string, snapshot: ConnectionSnapshot) => void;
+  readonly watchers: Map<string, ReturnType<typeof watchEnvironment>>;
 }) {
-  useEffect(
-    () => watchEnvironment(environment, (snapshot) => report(environment.id, snapshot)),
-    [environment, report],
-  );
+  useEffect(() => {
+    const watcher = watchEnvironment(environment, (snapshot) => report(environment.id, snapshot));
+    watchers.set(environment.id, watcher);
+    return () => {
+      watchers.delete(environment.id);
+      watcher.stop();
+    };
+  }, [environment, report, watchers]);
   return null;
 }

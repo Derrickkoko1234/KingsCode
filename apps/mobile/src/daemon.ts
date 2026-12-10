@@ -9,12 +9,15 @@ import { BearerConnectionTarget, ConnectionBlockedError } from "@t3tools/client-
 import { fetchRemoteEnvironmentDescriptor } from "@t3tools/client-runtime/environment";
 import { RpcSessionFactory } from "@t3tools/client-runtime/rpc";
 import { applyShellStreamEvent } from "@t3tools/client-runtime/state/shell";
+import { applyTerminalMetadataStreamEvent } from "@t3tools/client-runtime/state/terminal";
 import {
   AuthStandardClientScopes,
+  DEFAULT_MAX_TERMINAL_BUFFER_BYTES,
   ORCHESTRATION_V2_WS_METHODS,
   WS_METHODS,
   type GitRunStackedActionResult,
   type OrchestrationV2ShellSnapshot,
+  type TerminalSummary,
   type ThreadId,
   type VcsStatusResult,
 } from "@t3tools/contracts";
@@ -158,6 +161,24 @@ export async function connectDaemonRoute(
           throw error;
         }
       }
+      function runSubscription<Event, Failure>(
+        stream: Stream.Stream<Event, Failure>,
+        onEvent: (event: Event) => void,
+        onEnd: () => void,
+      ) {
+        const subscription = new AbortController();
+        const sessionSignal = sessionController.signal;
+        const unsubscribe = () => subscription.abort();
+        if (sessionSignal.aborted) return unsubscribe;
+        sessionSignal.addEventListener("abort", unsubscribe, { once: true });
+        const follow = stream.pipe(Stream.runForEach((event) => Effect.sync(() => onEvent(event))));
+        function end() {
+          sessionSignal.removeEventListener("abort", unsubscribe);
+          if (!subscription.signal.aborted) onEnd();
+        }
+        void Effect.runPromise(follow, { signal: subscription.signal }).then(end, end);
+        return unsubscribe;
+      }
       const threadSession: ThreadSession = {
         subscribe(threadId, onItems, onEnd) {
           const subscription = new AbortController();
@@ -225,28 +246,15 @@ export async function connectDaemonRoute(
             signal,
           }),
         subscribeGitStatus(cwd, onStatus, onError) {
-          const subscription = new AbortController();
-          const sessionSignal = sessionController.signal;
-          const unsubscribe = () => subscription.abort();
-          if (sessionSignal.aborted) return unsubscribe;
-          sessionSignal.addEventListener("abort", unsubscribe, { once: true });
           let status: VcsStatusResult | null = null;
-          const followStatus = session.client[WS_METHODS.subscribeVcsStatus]({
-            cwd,
-          }).pipe(
-            Stream.runForEach((event) =>
-              Effect.sync(() => {
-                status = applyGitStatusStreamEvent(status, event);
-                onStatus(status);
-              }),
-            ),
+          return runSubscription(
+            session.client[WS_METHODS.subscribeVcsStatus]({ cwd }),
+            (event) => {
+              status = applyGitStatusStreamEvent(status, event);
+              onStatus(status);
+            },
+            onError,
           );
-          function end() {
-            sessionSignal.removeEventListener("abort", unsubscribe);
-            if (!subscription.signal.aborted) onError();
-          }
-          void Effect.runPromise(followStatus, { signal: subscription.signal }).then(end, end);
-          return unsubscribe;
         },
         runGitAction(input, onProgress) {
           let result: GitRunStackedActionResult | undefined;
@@ -277,6 +285,44 @@ export async function connectDaemonRoute(
         listRefs: (input) => runCommand(() => session.client[WS_METHODS.vcsListRefs](input)),
         switchRef: (input) => runCommand(() => session.client[WS_METHODS.vcsSwitchRef](input)),
         createRef: (input) => runCommand(() => session.client[WS_METHODS.vcsCreateRef](input)),
+        listTerminals(threadId, onList, onError) {
+          let terminals: readonly TerminalSummary[] = [];
+          let hasSnapshot = false;
+          return runSubscription(
+            session.client[WS_METHODS.subscribeTerminalMetadata]({}),
+            (event) => {
+              if (
+                event.type !== "snapshot" &&
+                (!hasSnapshot ||
+                  (event.type === "remove" ? event.threadId : event.terminal.threadId) !== threadId)
+              )
+                return;
+              terminals = applyTerminalMetadataStreamEvent(terminals, event);
+              if (event.type === "snapshot") {
+                hasSnapshot = true;
+                terminals = terminals.filter((terminal) => terminal.threadId === threadId);
+              }
+              onList(terminals);
+            },
+            onError,
+          );
+        },
+        openTerminal: (input) => runCommand(() => session.client[WS_METHODS.terminalOpen](input)),
+        attachTerminal: (input, onEvent, onError) =>
+          runSubscription(
+            session.client[WS_METHODS.terminalAttach]({
+              ...input,
+              maxHistoryBytes: DEFAULT_MAX_TERMINAL_BUFFER_BYTES,
+              supportsSnapshotSequenceState: true,
+              binaryOutput: true,
+            }),
+            onEvent,
+            onError,
+          ),
+        writeTerminal: (input) => runCommand(() => session.client[WS_METHODS.terminalWrite](input)),
+        resizeTerminal: (input) =>
+          runCommand(() => session.client[WS_METHODS.terminalResize](input)),
+        closeTerminal: (input) => runCommand(() => session.client[WS_METHODS.terminalClose](input)),
       };
       const followShell = session.client[ORCHESTRATION_V2_WS_METHODS.subscribeShell]({}).pipe(
         Stream.runForEachArray((items) =>

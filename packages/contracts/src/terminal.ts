@@ -267,6 +267,8 @@ export const TerminalAttachInput = Schema.Struct({
   resume: Schema.optional(Schema.Boolean),
   // Snapshots carry only the history a client this bounded keeps; older servers ignore it.
   maxHistoryBytes: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))),
+  // Byte-oriented renderers can opt into base64 output and history alongside the text protocol.
+  binaryOutput: Schema.optionalKey(Schema.Boolean),
 });
 export type TerminalAttachInput = typeof TerminalAttachInput.Type;
 
@@ -344,6 +346,8 @@ export const TerminalSessionSnapshot = Schema.Struct({
   pid: Schema.NullOr(Schema.Int.check(Schema.isGreaterThan(0))),
   supportsConditionalWrites: Schema.optional(Schema.Boolean),
   history: Schema.String,
+  // When present, this byte stream replaces the text history for a binary attachment.
+  historyBase64: Schema.optionalKey(Schema.String),
   // Parser state of an unfinished prefix omitted after the replayable history.
   historySequenceState: Schema.optional(
     Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: (0xdbff << 3) | SEQUENCE_OSC })),
@@ -416,6 +420,8 @@ const TerminalOutputEvent = Schema.Struct({
   ...TerminalEventBaseSchema.fields,
   type: Schema.Literal("output"),
   data: Schema.String,
+  // When present, this byte stream replaces the text data for a binary attachment.
+  dataBase64: Schema.optionalKey(Schema.String),
 });
 
 const TerminalExitedEvent = Schema.Struct({

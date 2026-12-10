@@ -19,9 +19,13 @@ import { readDiffPage, type ChangedFile } from "./threadChanges.ts";
 export function ThreadChangesList({
   files,
   header,
+  refreshing,
+  onRefresh,
 }: {
   readonly files: readonly ChangedFile[] | undefined;
   readonly header: ReactElement;
+  readonly refreshing?: boolean;
+  readonly onRefresh?: () => void;
 }) {
   const colors = useBrowserColors();
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
@@ -32,6 +36,8 @@ export function ThreadChangesList({
       data={files}
       automaticallyAdjustKeyboardInsets
       keyboardShouldPersistTaps="handled"
+      refreshing={refreshing}
+      onRefresh={onRefresh}
       ListHeaderComponent={header}
       keyExtractor={(file) => file.key}
       renderItem={({ item }) => {
@@ -83,9 +89,12 @@ function FileDiff({ patch }: { readonly patch: string }) {
     context: { color: colors.text, backgroundColor: colors.background },
     header: { color: colors.muted, backgroundColor: colors.background },
   };
-  const [pages, setPages] = useState<readonly ReturnType<typeof readDiffPage>["next"][]>([
-    undefined,
-  ]);
+  const [pagination, setPagination] = useState<{
+    readonly patch: string;
+    readonly pages: readonly ReturnType<typeof readDiffPage>["next"][];
+  }>({ patch, pages: [undefined] });
+  const pages = pagination.patch === patch ? pagination.pages : [undefined];
+  if (pagination.patch !== patch) setPagination({ patch, pages });
   const cursor = pages.at(-1);
   const { rows, next } = useMemo(() => readDiffPage(patch, cursor), [patch, cursor]);
   if (rows.length === 0) {
@@ -116,13 +125,13 @@ function FileDiff({ patch }: { readonly patch: string }) {
           <ThreadActionButton
             label="Previous lines"
             disabled={pages.length === 1}
-            onPress={() => setPages(pages.slice(0, -1))}
+            onPress={() => setPagination({ patch, pages: pages.slice(0, -1) })}
           />
           <Text style={{ color: colors.muted }}>Page {pages.length}</Text>
           <ThreadActionButton
             label="Next lines"
             disabled={next === undefined}
-            onPress={() => setPages([...pages, next])}
+            onPress={() => setPagination({ patch, pages: [...pages, next] })}
           />
         </View>
       )}

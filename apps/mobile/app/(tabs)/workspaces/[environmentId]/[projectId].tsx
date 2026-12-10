@@ -36,19 +36,27 @@ export default function ProjectThreadsScreen() {
         keyExtractor={(thread) => thread.id}
         renderItem={({ item }) => <ThreadRow thread={item} nowMs={nowMs} />}
         ListHeaderComponent={
-          environment ? (
-            <>
-              {connection?.status !== "connected" && (
-                <ConnectionIndicator status={connection?.status} />
-              )}
-              {(project || !shell) && (
-                <BrowserRow
-                  href={{ pathname: "/preview/[environmentId]", params: { environmentId } }}
-                  title="Dev servers"
-                />
-              )}
-            </>
-          ) : undefined
+          <>
+            {environment && connection?.status !== "connected" && (
+              <ConnectionIndicator status={connection?.status} />
+            )}
+            {project && (
+              <BrowserRow
+                href={{
+                  pathname: "/pull-requests/[environmentId]/[projectId]",
+                  params: { environmentId, projectId },
+                }}
+                title="Pull requests"
+                disabled={!connection?.threadSession}
+              />
+            )}
+            {environment && (project || !shell) && (
+              <BrowserRow
+                href={{ pathname: "/preview/[environmentId]", params: { environmentId } }}
+                title="Dev servers"
+              />
+            )}
+          </>
         }
         ListEmptyComponent={
           isLoading || (!shell && connection?.status === "connecting") ? (

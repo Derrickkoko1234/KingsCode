@@ -37,10 +37,12 @@ import type {
   VcsSwitchRefInput,
   VcsSwitchRefResult,
 } from "@t3tools/contracts";
+import type { PullRequestSession } from "./pullRequests.ts";
 
 import type { PreviewTunnel } from "./devServerPreview.ts";
 
 export interface ThreadSession {
+  readonly pullRequests: PullRequestSession;
   readonly subscribe: (
     threadId: ThreadId,
     onItems: (items: readonly OrchestrationV2ThreadStreamItem[]) => void,

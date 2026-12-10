@@ -49,29 +49,34 @@ export function BrowserRow({
   readonly disabled?: boolean;
 }) {
   const colors = useBrowserColors();
-  return (
-    <Link href={href} asChild>
-      <Pressable
-        accessibilityRole="link"
-        accessibilityState={{ disabled }}
-        disabled={disabled}
-        style={({ pressed }) => [
-          styles.row,
-          { borderColor: colors.line, opacity: pressed || disabled ? 0.6 : 1 },
-        ]}
+  const row = (
+    <Pressable
+      accessibilityRole="link"
+      accessibilityState={{ disabled }}
+      disabled={disabled}
+      style={({ pressed }) => [
+        styles.row,
+        { borderColor: colors.line, opacity: pressed || disabled ? 0.6 : 1 },
+      ]}
+    >
+      <View style={styles.rowBody}>
+        <Text style={[styles.title, { color: colors.text }]}>{title}</Text>
+        {children}
+      </View>
+      <Text
+        importantForAccessibility="no"
+        accessibilityElementsHidden
+        style={[styles.chevron, { color: colors.muted }]}
       >
-        <View style={styles.rowBody}>
-          <Text style={[styles.title, { color: colors.text }]}>{title}</Text>
-          {children}
-        </View>
-        <Text
-          importantForAccessibility="no"
-          accessibilityElementsHidden
-          style={[styles.chevron, { color: colors.muted }]}
-        >
-          ›
-        </Text>
-      </Pressable>
+        ›
+      </Text>
+    </Pressable>
+  );
+  return disabled ? (
+    row
+  ) : (
+    <Link href={href} asChild>
+      {row}
     </Link>
   );
 }

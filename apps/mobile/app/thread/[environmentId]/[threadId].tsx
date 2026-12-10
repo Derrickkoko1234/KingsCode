@@ -143,42 +143,63 @@ function ThreadDetail({
           <Text accessibilityRole="header" style={[styles.title, { color: colors.text }]}>
             {metadata?.title ?? "Thread"}
           </Text>
-          {metadata && (
+          {(project || metadata) && (
             <View style={styles.headerActions}>
-              <Pressable
-                accessibilityRole="link"
-                accessibilityLabel="Thread terminal"
-                onPress={() =>
-                  router.push({
-                    pathname: "/thread/[environmentId]/[threadId]/terminal",
-                    params: { environmentId, threadId },
-                  })
-                }
-                style={styles.retry}
-              >
-                <Text style={{ color: colors.accent }}>Terminal ›</Text>
-              </Pressable>
-              <Pressable
-                accessibilityRole="link"
-                accessibilityLabel="Thread changes"
-                onPress={() => openChanges()}
-                style={styles.retry}
-              >
-                <Text style={{ color: colors.accent }}>Changes ›</Text>
-              </Pressable>
-              <Pressable
-                accessibilityRole="link"
-                accessibilityLabel="Preview dev servers"
-                onPress={() =>
-                  router.push({
-                    pathname: "/preview/[environmentId]",
-                    params: { environmentId },
-                  })
-                }
-                style={styles.retry}
-              >
-                <Text style={{ color: colors.accent }}>Preview ›</Text>
-              </Pressable>
+              {project && (
+                <Pressable
+                  accessibilityRole="link"
+                  accessibilityLabel="Thread files"
+                  accessibilityState={{ disabled: !session }}
+                  disabled={!session}
+                  onPress={() =>
+                    router.push({
+                      pathname: "/files/[environmentId]",
+                      params: { environmentId, threadId },
+                    })
+                  }
+                  style={styles.retry}
+                >
+                  <Text style={{ color: session ? colors.accent : colors.muted }}>Files ›</Text>
+                </Pressable>
+              )}
+              {metadata && (
+                <>
+                  <Pressable
+                    accessibilityRole="link"
+                    accessibilityLabel="Thread terminal"
+                    onPress={() =>
+                      router.push({
+                        pathname: "/thread/[environmentId]/[threadId]/terminal",
+                        params: { environmentId, threadId },
+                      })
+                    }
+                    style={styles.retry}
+                  >
+                    <Text style={{ color: colors.accent }}>Terminal ›</Text>
+                  </Pressable>
+                  <Pressable
+                    accessibilityRole="link"
+                    accessibilityLabel="Thread changes"
+                    onPress={() => openChanges()}
+                    style={styles.retry}
+                  >
+                    <Text style={{ color: colors.accent }}>Changes ›</Text>
+                  </Pressable>
+                  <Pressable
+                    accessibilityRole="link"
+                    accessibilityLabel="Preview dev servers"
+                    onPress={() =>
+                      router.push({
+                        pathname: "/preview/[environmentId]",
+                        params: { environmentId },
+                      })
+                    }
+                    style={styles.retry}
+                  >
+                    <Text style={{ color: colors.accent }}>Preview ›</Text>
+                  </Pressable>
+                </>
+              )}
             </View>
           )}
           {metadata && (

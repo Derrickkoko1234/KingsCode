@@ -18,6 +18,12 @@ import type {
   OrchestrationV2Command,
   OrchestrationV2ThreadHistoryPage,
   OrchestrationV2ThreadStreamItem,
+  ProjectListEntriesInput,
+  ProjectListEntriesResult,
+  ProjectReadFileInput,
+  ProjectReadFileResult,
+  ProjectSearchEntriesInput,
+  ProjectSearchEntriesResult,
   SecretRequestAnswerInput,
   TerminalAttachInput,
   TerminalAttachStreamEvent,
@@ -54,6 +60,18 @@ export interface ThreadSession {
   ) => Promise<OrchestrationV2ThreadHistoryPage | null>;
   readonly dispatch: (command: OrchestrationV2Command) => Promise<void>;
   readonly answerSecret: (input: SecretRequestAnswerInput) => Promise<void>;
+  readonly listEntries: (
+    input: ProjectListEntriesInput,
+    signal: AbortSignal,
+  ) => Promise<ProjectListEntriesResult>;
+  readonly searchEntries: (
+    input: ProjectSearchEntriesInput,
+    signal: AbortSignal,
+  ) => Promise<ProjectSearchEntriesResult>;
+  readonly readFile: (
+    input: ProjectReadFileInput,
+    signal: AbortSignal,
+  ) => Promise<ProjectReadFileResult>;
   readonly getFullThreadDiff: (
     input: OrchestrationGetFullThreadDiffInput,
     signal: AbortSignal,

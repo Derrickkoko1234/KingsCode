@@ -1,0 +1,382 @@
+// Browses one workspace root over the paired machine's session.
+import type { ProjectEntry, ProjectEntryKind } from "@t3tools/contracts";
+import { useIsFocused } from "expo-router";
+import { useEffect, useMemo, useState } from "react";
+import {
+  ActivityIndicator,
+  FlatList,
+  Platform,
+  Pressable,
+  StyleSheet,
+  Text,
+  TextInput,
+  View,
+} from "react-native";
+
+import { browserStyles, ConnectionIndicator, useBrowserColors } from "./browserRows.tsx";
+import {
+  getRemoteFilePreview,
+  isRemoteFilePath,
+  readRemoteFilePage,
+  sortRemoteDirectory,
+} from "./remoteFiles.ts";
+import { ThreadActionButton } from "./threadActionButton.tsx";
+import type { ConnectionSnapshot } from "./watchEnvironment.ts";
+
+// The web project path search waits 120 ms and requests up to 200 entries.
+const SEARCH_DEBOUNCE_MS = 120;
+const SEARCH_RESULT_LIMIT = 200;
+
+type FileResponse =
+  | {
+      readonly kind: "entries";
+      readonly entries: readonly ProjectEntry[];
+      readonly truncated: boolean;
+    }
+  | ReturnType<typeof getRemoteFilePreview>;
+
+/** Shows a path within the selected worktree or project and aborts reads when it loses focus. */
+export function RemoteFilesView({
+  rootTitle,
+  cwd,
+  path,
+  kind,
+  connection,
+  openEntry,
+  goUp,
+}: {
+  readonly rootTitle: string;
+  readonly cwd: string;
+  readonly path: string;
+  readonly kind: ProjectEntryKind;
+  readonly connection: ConnectionSnapshot | undefined;
+  readonly openEntry: (path: string, kind: ProjectEntryKind) => void;
+  readonly goUp: () => void;
+}) {
+  const colors = useBrowserColors();
+  const isFocused = useIsFocused();
+  const session = connection?.threadSession;
+  const isDirectory = kind === "directory";
+  const [searchText, setSearchText] = useState("");
+  const [version, setVersion] = useState(0);
+  const query = isDirectory
+    ? searchText
+        .trim()
+        .slice(0, 256)
+        .replace(/[\uD800-\uDBFF]$/u, "")
+    : "";
+  const request = useMemo(
+    () => ({ session, cwd, path, kind, query }),
+    [session, cwd, path, kind, query],
+  );
+  const [settled, setSettled] = useState<{
+    readonly request: typeof request;
+    readonly version: number;
+    readonly response: FileResponse;
+  }>();
+
+  useEffect(() => {
+    const { session, cwd, path, kind, query } = request;
+    if (!session || !isFocused) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+
+    const load = async () => {
+      let response: FileResponse;
+      try {
+        if (kind === "file") {
+          const data = await session.readFile({ cwd, relativePath: path }, signal);
+          response = getRemoteFilePreview(path, { data });
+        } else {
+          const result = query
+            ? await session.searchEntries({ cwd, query, limit: SEARCH_RESULT_LIMIT }, signal)
+            : await session.listEntries({ cwd, directoryPath: path }, signal);
+          const entries = query
+            ? result.entries.filter(({ path }) => path !== "" && isRemoteFilePath(path))
+            : sortRemoteDirectory(result.entries, path);
+          response = { kind: "entries", entries, truncated: result.truncated };
+        }
+      } catch (error) {
+        response = kind === "file" ? getRemoteFilePreview(path, { error }) : { kind: "error" };
+      }
+      if (!signal.aborted) setSettled({ request, version, response });
+    };
+
+    const timer = query ? setTimeout(() => void load(), SEARCH_DEBOUNCE_MS) : undefined;
+    if (timer === undefined) void load();
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [isFocused, request, version]);
+
+  const current = settled?.request === request ? settled : undefined;
+  const response = current?.response;
+  const listing = response?.kind === "entries" ? response : undefined;
+  const isPending = current?.version !== version;
+  const isOffline = !session;
+  const refresh = () => setVersion((previous) => previous + 1);
+  const errorMessage = query
+    ? "Could not search files."
+    : isDirectory
+      ? "Could not load this folder."
+      : "Could not read this file.";
+
+  function renderStatus() {
+    if (isOffline) {
+      return (
+        <View style={styles.status}>
+          <ConnectionIndicator status={connection?.status} />
+          <Text style={{ color: colors.muted }}>Connect to this machine to browse files.</Text>
+        </View>
+      );
+    }
+    if (isPending && !listing) {
+      return (
+        <ActivityIndicator
+          style={browserStyles.empty}
+          accessibilityLabel={
+            query ? "Searching files" : isDirectory ? "Loading folder" : "Loading file"
+          }
+        />
+      );
+    }
+    if (response?.kind === "error") {
+      return (
+        <View style={styles.status}>
+          <Text accessibilityRole="alert" style={{ color: colors.text }}>
+            {errorMessage}
+          </Text>
+          <ThreadActionButton
+            label="Retry"
+            accessibilityLabel={`Retry ${query ? "search" : isDirectory ? "folder" : "file"} load`}
+            onPress={refresh}
+          />
+        </View>
+      );
+    }
+    const message =
+      response?.kind === "binary"
+        ? "Binary file. Text preview unavailable."
+        : response?.kind === "large"
+          ? "This file is too large to preview."
+          : response?.kind === "missing"
+            ? "This file no longer exists."
+            : query
+              ? "No matching files or folders."
+              : isDirectory
+                ? "This folder is empty."
+                : "This file is empty.";
+    return <Text style={[browserStyles.empty, { color: colors.muted }]}>{message}</Text>;
+  }
+
+  return (
+    <>
+      <View style={[styles.header, { borderColor: colors.line }]}>
+        <View style={styles.pathRow}>
+          {path !== "" && (
+            <ThreadActionButton
+              label="Up"
+              accessibilityLabel="Go to parent folder"
+              disabled={isOffline}
+              onPress={goUp}
+            />
+          )}
+          <View style={styles.pathText}>
+            <Text
+              accessibilityRole="header"
+              numberOfLines={1}
+              style={[styles.title, { color: colors.text }]}
+            >
+              {rootTitle}
+            </Text>
+            {path !== "" && (
+              <Text
+                accessibilityLabel={path}
+                numberOfLines={2}
+                ellipsizeMode="middle"
+                style={[styles.code, { color: colors.muted }]}
+              >
+                {path}
+              </Text>
+            )}
+          </View>
+        </View>
+        {isDirectory && (
+          <TextInput
+            accessibilityRole="search"
+            accessibilityLabel={`Search files in ${rootTitle}`}
+            accessibilityState={{ disabled: isOffline }}
+            autoCapitalize="none"
+            autoCorrect={false}
+            clearButtonMode="while-editing"
+            editable={!isOffline}
+            onChangeText={setSearchText}
+            placeholder="Search files and folders"
+            placeholderTextColor={colors.muted}
+            returnKeyType="search"
+            style={[styles.search, { borderColor: colors.line, color: colors.text }]}
+            value={searchText}
+          />
+        )}
+      </View>
+      {isDirectory ? (
+        <FlatList
+          style={browserStyles.screen}
+          contentContainerStyle={browserStyles.content}
+          automaticallyAdjustKeyboardInsets
+          keyboardDismissMode="on-drag"
+          keyboardShouldPersistTaps="handled"
+          data={isOffline ? undefined : listing?.entries}
+          keyExtractor={(entry) => entry.path}
+          ListEmptyComponent={renderStatus()}
+          ListFooterComponent={
+            listing?.truncated ? (
+              <Text style={[browserStyles.empty, { color: colors.muted }]}>
+                {query
+                  ? "More matches exist. Narrow your search to see them."
+                  : "This folder has more entries than can be shown. Search to find a specific file."}
+              </Text>
+            ) : undefined
+          }
+          onRefresh={isOffline ? undefined : refresh}
+          refreshing={!isOffline && !!current && isPending}
+          renderItem={({ item }) => {
+            const name = item.path.slice(item.path.lastIndexOf("/") + 1);
+            const isFolder = item.kind === "directory";
+            return (
+              <Pressable
+                accessibilityRole="link"
+                accessibilityLabel={`${query ? item.path : name}, ${isFolder ? "folder" : "file"}${item.ignored ? ", ignored" : ""}`}
+                accessibilityState={{ disabled: isOffline }}
+                disabled={isOffline}
+                onPress={() => openEntry(item.path, item.kind)}
+                style={({ pressed }) => [
+                  styles.entry,
+                  { borderColor: colors.line, opacity: pressed ? 0.6 : 1 },
+                ]}
+              >
+                <View style={styles.pathText}>
+                  <Text
+                    numberOfLines={1}
+                    style={[styles.entryName, { color: item.ignored ? colors.muted : colors.text }]}
+                  >
+                    {name}
+                  </Text>
+                  <Text numberOfLines={1} ellipsizeMode="middle" style={{ color: colors.muted }}>
+                    {isFolder ? "Folder" : "File"}
+                    {item.ignored ? " · Ignored" : ""}
+                    {query && item.path !== name
+                      ? ` · ${item.path.slice(0, item.path.lastIndexOf("/"))}`
+                      : ""}
+                  </Text>
+                </View>
+                <Text
+                  accessibilityElementsHidden
+                  importantForAccessibility="no"
+                  style={{ color: colors.muted, fontSize: 23 }}
+                >
+                  ›
+                </Text>
+              </Pressable>
+            );
+          }}
+        />
+      ) : !isOffline && !isPending && response?.kind === "text" && response.contents ? (
+        <FileTextView contents={response.contents} />
+      ) : (
+        <View style={browserStyles.content}>{renderStatus()}</View>
+      )}
+    </>
+  );
+}
+
+function FileTextView({ contents }: { readonly contents: string }) {
+  const colors = useBrowserColors();
+  const [pages, setPages] = useState<readonly ReturnType<typeof readRemoteFilePage>["next"][]>([
+    undefined,
+  ]);
+  const cursor = pages.at(-1);
+  const { rows, next } = useMemo(() => readRemoteFilePage(contents, cursor), [contents, cursor]);
+
+  return (
+    <>
+      <FlatList
+        key={cursor?.offset ?? 0}
+        style={browserStyles.screen}
+        contentContainerStyle={styles.textPage}
+        data={rows}
+        maxToRenderPerBatch={12}
+        windowSize={5}
+        keyExtractor={(row) => String(row.offset)}
+        renderItem={({ item }) => (
+          <View style={styles.codeRow}>
+            <Text style={[styles.code, styles.lineNumber, { color: colors.muted }]}>
+              {item.isContinuation ? "↳" : item.lineNumber}
+            </Text>
+            <Text selectable style={[styles.code, styles.lineText, { color: colors.text }]}>
+              {item.text}
+            </Text>
+          </View>
+        )}
+      />
+      {(pages.length > 1 || next !== undefined) && (
+        <View style={[styles.pageControls, { borderColor: colors.line }]}>
+          <ThreadActionButton
+            label="Previous lines"
+            disabled={pages.length === 1}
+            onPress={() => setPages(pages.slice(0, -1))}
+          />
+          <Text style={{ color: colors.muted }}>Page {pages.length}</Text>
+          <ThreadActionButton
+            label="Next lines"
+            disabled={next === undefined}
+            onPress={() => setPages([...pages, next])}
+          />
+        </View>
+      )}
+    </>
+  );
+}
+
+const styles = StyleSheet.create({
+  header: {
+    paddingHorizontal: 16,
+    paddingVertical: 12,
+    gap: 10,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  pathRow: { flexDirection: "row", alignItems: "center", gap: 12 },
+  pathText: { flex: 1, gap: 3 },
+  title: { fontSize: 17, fontWeight: "700" },
+  search: { borderWidth: 1, borderRadius: 8, paddingHorizontal: 12, minHeight: 44, fontSize: 15 },
+  entry: {
+    minHeight: 52,
+    paddingVertical: 10,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 12,
+  },
+  entryName: { fontSize: 16, fontWeight: "600" },
+  status: { alignItems: "flex-start", gap: 10, paddingVertical: 24 },
+  textPage: { paddingHorizontal: 12, paddingVertical: 8 },
+  codeRow: { flexDirection: "row", gap: 12, minHeight: 19 },
+  code: {
+    fontFamily: Platform.select({ ios: "Menlo", default: "monospace" }),
+    fontSize: 12,
+    lineHeight: 19,
+  },
+  lineNumber: { minWidth: 48, textAlign: "right" },
+  lineText: { flex: 1 },
+  pageControls: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+    paddingHorizontal: 16,
+    paddingVertical: 8,
+    borderTopWidth: StyleSheet.hairlineWidth,
+  },
+});

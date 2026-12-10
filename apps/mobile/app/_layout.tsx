@@ -10,6 +10,19 @@ export default function RootLayout() {
         <Stack.Screen name="(tabs)" options={{ headerShown: false }} />
         <Stack.Screen name="pair" options={{ title: "Pair a machine" }} />
         <Stack.Screen name="diagnostics/[id]" options={{ title: "Connection Diagnostics" }} />
+        <Stack.Screen
+          name="files/[environmentId]"
+          options={{ title: "Files" }}
+          dangerouslySingular={(_name, params) =>
+            JSON.stringify([
+              params.environmentId,
+              params.projectId,
+              params.threadId,
+              params.path ?? "",
+              params.kind ?? "directory",
+            ])
+          }
+        />
         <Stack.Screen name="thread/[environmentId]/[threadId]" options={{ title: "Thread" }} />
         <Stack.Screen
           name="thread/[environmentId]/[threadId]/changes"

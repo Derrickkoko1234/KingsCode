@@ -40,6 +40,16 @@ export default function ProjectThreadsScreen() {
             {environment && connection?.status !== "connected" && (
               <ConnectionIndicator status={connection?.status} />
             )}
+            {project && environment && (
+              <BrowserRow
+                href={{
+                  pathname: "/files/[environmentId]",
+                  params: { environmentId: environment.id, projectId: project.id },
+                }}
+                title="Files"
+                disabled={!connection?.threadSession}
+              />
+            )}
             {project && (
               <BrowserRow
                 href={{

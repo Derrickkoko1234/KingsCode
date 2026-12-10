@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  CheckpointId,
+  CheckpointRef,
+  CheckpointScopeId,
   EventId,
   MessageId,
   NodeId,
@@ -12,12 +15,15 @@ import {
   ThreadId,
   TurnItemId,
   type OrchestrationV2ThreadHistoryPage,
+  type OrchestrationV2Run,
+  type OrchestrationV2Checkpoint,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2ThreadStreamItem,
   type OrchestrationV2TurnItem,
 } from "@t3tools/contracts";
 import { makeUnsafe } from "effect/DateTime";
 
+import { selectCheckpointDiffRange } from "./threadChanges.ts";
 import {
   buildTimelineRows,
   expandTimelineRows,
@@ -167,6 +173,74 @@ test("groups consecutive tools by run, with stable keys and virtualized children
   assert.deepEqual(expandTimelineRows(rows, new Set()), rows);
 });
 
+test("links each visible completed turn to its checkpoint and ignores active and rolled back runs", () => {
+  function makeRun(ordinal: number, status: OrchestrationV2Run["status"]): OrchestrationV2Run {
+    return {
+      id: RunId.make(`run-${ordinal}`),
+      threadId,
+      ordinal,
+      providerInstanceId,
+      modelSelection: { instanceId: providerInstanceId, model: "model" },
+      providerThreadId: null,
+      userMessageId: MessageId.make(`message-${ordinal}`),
+      rootNodeId: null,
+      activeAttemptId: null,
+      status,
+      requestedAt: timestamp,
+      startedAt: timestamp,
+      completedAt: status === "running" ? null : timestamp,
+      checkpointId: CheckpointId.make(`checkpoint-${ordinal}`),
+      contextHandoffId: null,
+    };
+  }
+  const runs = [
+    makeRun(1, "completed"),
+    makeRun(2, "rolled_back"),
+    makeRun(3, "completed"),
+    makeRun(4, "running"),
+  ];
+  const checkpoints = runs.map((run): OrchestrationV2Checkpoint => ({
+    id: CheckpointId.make(`checkpoint-${run.ordinal}`),
+    threadId,
+    scopeId: CheckpointScopeId.make("root-scope"),
+    runId: run.id,
+    nodeId: NodeId.make("root"),
+    parentCheckpointId: null,
+    ordinalWithinScope: run.ordinal,
+    appRunOrdinal: run.ordinal,
+    ref: CheckpointRef.make(`checkpoint-${run.ordinal}`),
+    status: "ready",
+    files: [],
+    filesTotal: { count: run.ordinal === 3 ? 0 : 3, additions: 3, deletions: 0 },
+    capturedAt: timestamp,
+  }));
+  const items = runs.map((run) => ({
+    ...makeAssistant(`answer-${run.ordinal}`, run.ordinal * 2),
+    runId: run.id,
+  }));
+  const projection = {
+    ...makeProjection([{ ...makeAssistant("earlier-answer", 1), runId: runs[0].id }, ...items]),
+    runs,
+    checkpoints,
+  };
+  const rows = buildTimelineRows(projection);
+  assert.deepEqual(rows[2], { kind: "changes", key: "changes:run-1", runId: runs[0].id, count: 3 });
+  assert.equal(rows.filter((row) => row.kind === "changes").length, 1);
+  assert.deepEqual(selectCheckpointDiffRange(projection, undefined), {
+    fromTurnCount: 0,
+    toTurnCount: 3,
+  });
+  assert.deepEqual(selectCheckpointDiffRange(projection, runs[0].id), {
+    fromTurnCount: 0,
+    toTurnCount: 1,
+  });
+  assert.deepEqual(selectCheckpointDiffRange(projection, runs[2].id), {
+    fromTurnCount: 1,
+    toTurnCount: 3,
+  });
+  assert.equal(selectCheckpointDiffRange(projection, runs[1].id), null);
+});
+
 test("shows outstanding approvals, questions and secrets even outside the visible window", () => {
   const approval = RuntimeRequestId.make("approval");
   const question = RuntimeRequestId.make("question");
@@ -268,6 +342,15 @@ function makeSession(loadHistory: ThreadSession["loadHistory"]) {
     loadHistory,
     async dispatch() {},
     async answerSecret() {},
+    async getFullThreadDiff() {
+      throw new Error("Unexpected diff request.");
+    },
+    async getTurnDiff() {
+      throw new Error("Unexpected diff request.");
+    },
+    subscribeGitStatus() {
+      throw new Error("Unexpected Git status subscription.");
+    },
   };
   return {
     session,

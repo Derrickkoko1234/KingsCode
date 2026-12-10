@@ -1,5 +1,5 @@
 // Renders the chronological timeline and keeps scroll position during live updates and paging.
-import type { ThreadId } from "@t3tools/contracts";
+import type { RunId, ThreadId } from "@t3tools/contracts";
 import { useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
@@ -32,11 +32,13 @@ export function ThreadTimeline({
   threadId,
   session,
   loadEarlier,
+  openChanges,
 }: {
   readonly view: ThreadView;
   readonly threadId: ThreadId;
   readonly session: ThreadSession | undefined;
   readonly loadEarlier: () => void;
+  readonly openChanges: (runId: RunId) => void;
 }) {
   const colors = useBrowserColors();
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set());
@@ -120,6 +122,19 @@ export function ThreadTimeline({
       }
       case "response":
         return null;
+      case "changes": {
+        const text = `${row.count} ${row.count === 1 ? "file" : "files"} changed`;
+        return (
+          <Pressable
+            accessibilityRole="link"
+            accessibilityHint="Opens the changes for this turn"
+            onPress={() => openChanges(row.runId)}
+            style={styles.changesLink}
+          >
+            <Text style={[styles.label, { color: colors.accent }]}>{text} ›</Text>
+          </Pressable>
+        );
+      }
       case "tool":
         return (
           <ToolCard
@@ -309,6 +324,7 @@ const styles = StyleSheet.create({
   message: { gap: 4, paddingVertical: 5 },
   userMessage: { borderLeftWidth: 2, paddingLeft: 12 },
   label: { fontSize: 14, fontWeight: "600" },
+  changesLink: { alignSelf: "flex-start", minHeight: 44, justifyContent: "center" },
   body: { fontSize: 16, lineHeight: 23 },
   code: {
     fontFamily: Platform.select({ ios: "Menlo", default: "monospace" }),

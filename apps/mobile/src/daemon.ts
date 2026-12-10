@@ -15,7 +15,9 @@ import {
   WS_METHODS,
   type OrchestrationV2ShellSnapshot,
   type ThreadId,
+  type VcsStatusResult,
 } from "@t3tools/contracts";
+import { applyGitStatusStreamEvent } from "@t3tools/shared/git";
 import { FetchHttpClient } from "effect/http";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -201,6 +203,39 @@ export async function connectDaemonRoute(
           runCommand(() => session.client[ORCHESTRATION_V2_WS_METHODS.dispatchCommand](command)),
         answerSecret: (input) =>
           runCommand(() => session.client[WS_METHODS.secretsAnswerRequest](input)),
+        getFullThreadDiff: (input, signal) =>
+          Effect.runPromise(session.client[ORCHESTRATION_V2_WS_METHODS.getFullThreadDiff](input), {
+            signal,
+          }),
+        getTurnDiff: (input, signal) =>
+          Effect.runPromise(session.client[ORCHESTRATION_V2_WS_METHODS.getTurnDiff](input), {
+            signal,
+          }),
+        subscribeGitStatus(cwd, onStatus, onError) {
+          const subscription = new AbortController();
+          const sessionSignal = sessionController.signal;
+          const unsubscribe = () => subscription.abort();
+          if (sessionSignal.aborted) return unsubscribe;
+          sessionSignal.addEventListener("abort", unsubscribe, { once: true });
+          let status: VcsStatusResult | null = null;
+          const followStatus = session.client[WS_METHODS.subscribeVcsStatus]({
+            cwd,
+            includeRemote: false,
+          }).pipe(
+            Stream.runForEach((event) =>
+              Effect.sync(() => {
+                status = applyGitStatusStreamEvent(status, event);
+                onStatus(status);
+              }),
+            ),
+          );
+          function end() {
+            sessionSignal.removeEventListener("abort", unsubscribe);
+            if (!subscription.signal.aborted) onError();
+          }
+          void Effect.runPromise(followStatus, { signal: subscription.signal }).then(end, end);
+          return unsubscribe;
+        },
       };
       const followShell = session.client[ORCHESTRATION_V2_WS_METHODS.subscribeShell]({}).pipe(
         Stream.runForEachArray((items) =>

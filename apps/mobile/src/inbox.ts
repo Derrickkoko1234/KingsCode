@@ -42,6 +42,11 @@ const statusLabels = {
   rolled_back: "Rolled back",
 } satisfies Record<OrchestrationV2ThreadShell["status"], string>;
 
+/** Prefers the live activity status when the shell also reports an older run status. */
+export function getThreadRunStatus(thread: Pick<ThreadActivity, "status" | "activityRunStatus">) {
+  return thread.activityRunStatus ?? thread.status;
+}
+
 /** Uses the shell's pending request and run status to place a thread and label it. */
 export function getThreadStatus(thread: ThreadActivity): { section: InboxSection; label: string } {
   const request = thread.pendingRuntimeRequest;
@@ -53,9 +58,23 @@ export function getThreadStatus(thread: ThreadActivity): { section: InboxSection
   if (thread.lastErrorClass === "usage_limit")
     return { section: "Needs Action", label: "Usage limit" };
 
-  const status = thread.activityRunStatus ?? thread.status;
+  const status = getThreadRunStatus(thread);
   const isActive = status === "running" || status === "starting" || status === "preparing";
   return { section: isActive ? "Active Now" : "Recent", label: statusLabels[status] };
+}
+
+/** Identifies threads that can appear in the Inbox and open from an alert. */
+export function isLiveThread(thread: Pick<ThreadSummary, "archivedAt" | "deletedAt">): boolean {
+  return thread.archivedAt === null && thread.deletedAt === null;
+}
+
+/** Counts threads in the Needs Action section of a machine's latest shell. */
+export function countNeedsActionThreads(shell?: Pick<ShellRows, "threads">): number {
+  return (
+    shell?.threads.filter(
+      (thread) => isLiveThread(thread) && getThreadStatus(thread).section === "Needs Action",
+    ).length ?? 0
+  );
 }
 
 function compareNewest(left: ThreadRowData, right: ThreadRowData) {
@@ -73,9 +92,7 @@ export function listEnvironmentThreads(
   return shell.threads
     .filter(
       (thread) =>
-        thread.archivedAt === null &&
-        thread.deletedAt === null &&
-        (projectId === undefined || thread.projectId === projectId),
+        isLiveThread(thread) && (projectId === undefined || thread.projectId === projectId),
     )
     .map((thread) => ({
       id: thread.id,

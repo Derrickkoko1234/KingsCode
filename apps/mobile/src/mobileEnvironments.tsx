@@ -1,18 +1,37 @@
 // Shares the saved environments and their live connections across router screens.
 import * as Linking from "expo-linking";
-import { usePathname, useRootNavigationState, useRouter } from "expo-router";
-import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
+import {
+  useGlobalSearchParams,
+  usePathname,
+  useRootNavigationState,
+  useRouter,
+  useSegments,
+} from "expo-router";
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import type { ReactNode } from "react";
+import { AppState } from "react-native";
 
 import { pairWithDaemon } from "./daemon.ts";
 import { loadEnvironments, updateEnvironmentStorage } from "./environmentStorage.ts";
+import { isLiveThread } from "./inbox.ts";
 import { isPairingLink, type PairingInput } from "./routes.ts";
 import type { SavedEnvironment } from "./savedEnvironments.ts";
+import { getThreadAlerts, type ThreadAlert } from "./threadAlerts.ts";
 import { watchEnvironment, type ConnectionSnapshot } from "./watchEnvironment.ts";
 
 interface MobileEnvironments {
   readonly environments: readonly SavedEnvironment[];
   readonly connections: Readonly<Record<string, ConnectionSnapshot | undefined>>;
+  readonly threadAlert: ThreadAlert | undefined;
+  readonly dismissThreadAlert: (alert: ThreadAlert) => void;
   readonly isLoading: boolean;
   readonly storageError: string | null;
   readonly incomingPairingUrl: string | null;
@@ -23,6 +42,7 @@ interface MobileEnvironments {
 }
 
 const MobileEnvironmentsContext = createContext<MobileEnvironments | null>(null);
+const MAX_ALERTS = 3;
 
 /** Exposes the environment list, connection snapshots and pairing actions to screens. */
 export function useMobileEnvironments(): MobileEnvironments {
@@ -34,7 +54,10 @@ export function useMobileEnvironments(): MobileEnvironments {
 /** Loads metadata once and owns connections for the lifetime of the app layout. */
 export function MobileEnvironmentsProvider({ children }: { readonly children: ReactNode }) {
   const [environments, setEnvironments] = useState<readonly SavedEnvironment[]>([]);
-  const [connections, setConnections] = useState<MobileEnvironments["connections"]>({});
+  const [{ connections, alerts }, setConnectionState] = useState<{
+    readonly connections: MobileEnvironments["connections"];
+    readonly alerts: readonly ThreadAlert[];
+  }>({ connections: {}, alerts: [] });
   const [isLoading, setIsLoading] = useState(true);
   const [storageError, setStorageError] = useState<string | null>(null);
   const [incomingPairingUrl, setIncomingPairingUrl] = useState<string | null>(null);
@@ -44,6 +67,27 @@ export function MobileEnvironmentsProvider({ children }: { readonly children: Re
   const router = useRouter();
   const pathname = usePathname();
   const navigationKey = useRootNavigationState()?.key;
+  const isViewingThread = useSegments()[0] === "thread";
+  const { environmentId, threadId } = useGlobalSearchParams<{
+    environmentId?: string;
+    threadId?: string;
+  }>();
+  const viewedEnvironmentId = isViewingThread ? environmentId : undefined;
+  const viewedThreadId = isViewingThread ? threadId : undefined;
+  const viewedThread = useRef({ environmentId: viewedEnvironmentId, threadId: viewedThreadId });
+
+  useLayoutEffect(() => {
+    viewedThread.current = { environmentId: viewedEnvironmentId, threadId: viewedThreadId };
+    if (viewedThreadId === undefined) return;
+    setConnectionState((previous) => {
+      const nextAlerts = previous.alerts.filter(
+        (alert) => alert.environmentId !== viewedEnvironmentId || alert.threadId !== viewedThreadId,
+      );
+      return nextAlerts.length === previous.alerts.length
+        ? previous
+        : { ...previous, alerts: nextAlerts };
+    });
+  }, [viewedEnvironmentId, viewedThreadId]);
 
   useEffect(() => {
     let isMounted = true;
@@ -134,10 +178,13 @@ export function MobileEnvironmentsProvider({ children }: { readonly children: Re
         null,
         currentEnvironments.current.filter((entry) => entry.id !== id),
       );
-      setConnections((previous) => {
-        const next = { ...previous };
-        delete next[id];
-        return next;
+      setConnectionState((previous) => {
+        const nextConnections = { ...previous.connections };
+        delete nextConnections[id];
+        return {
+          connections: nextConnections,
+          alerts: previous.alerts.filter((alert) => alert.environmentId !== id),
+        };
       });
     } finally {
       isUpdating.current = false;
@@ -145,8 +192,38 @@ export function MobileEnvironmentsProvider({ children }: { readonly children: Re
   }
 
   const reportConnection = useCallback((id: string, snapshot: ConnectionSnapshot) => {
-    if (!currentEnvironments.current.some((entry) => entry.id === id)) return;
-    setConnections((previous) => ({ ...previous, [id]: snapshot }));
+    const environment = currentEnvironments.current.find((entry) => entry.id === id);
+    if (!environment) return;
+    const isActive = AppState.currentState === "active";
+    const viewedThreadId =
+      viewedThread.current.environmentId === id ? viewedThread.current.threadId : undefined;
+    setConnectionState((previous) => {
+      const connections = { ...previous.connections, [id]: snapshot };
+      // Pausing the foreground watchers also clears any banners still waiting to show.
+      if (!isActive) return { connections, alerts: [] };
+
+      const remainingAlerts = previous.alerts.filter(
+        (alert) =>
+          alert.environmentId !== id ||
+          snapshot.shell?.threads.some(
+            (thread) => thread.id === alert.threadId && isLiveThread(thread),
+          ),
+      );
+      const newAlerts = getThreadAlerts(
+        environment,
+        previous.connections[id],
+        snapshot,
+        viewedThreadId,
+      );
+      return { connections, alerts: [...remainingAlerts, ...newAlerts].slice(0, MAX_ALERTS) };
+    });
+  }, []);
+
+  const dismissThreadAlert = useCallback((alert: ThreadAlert) => {
+    setConnectionState((previous) => ({
+      ...previous,
+      alerts: previous.alerts.filter((entry) => entry !== alert),
+    }));
   }, []);
 
   async function refresh() {
@@ -158,6 +235,11 @@ export function MobileEnvironmentsProvider({ children }: { readonly children: Re
       value={{
         environments,
         connections,
+        threadAlert: alerts.find(
+          (alert) =>
+            alert.environmentId !== viewedEnvironmentId || alert.threadId !== viewedThreadId,
+        ),
+        dismissThreadAlert,
         isLoading,
         storageError,
         incomingPairingUrl,

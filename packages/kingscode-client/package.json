@@ -23,6 +23,10 @@
       "types": "./src/kingsCodeAdapter.ts",
       "import": "./src/kingsCodeAdapter.ts"
     },
+    "./kingsCodeAdapter.testkit": {
+      "types": "./src/kingsCodeAdapter.testkit.ts",
+      "import": "./src/kingsCodeAdapter.testkit.ts"
+    },
     "./kingsCodeHistoryHttp": {
       "types": "./src/kingsCodeHistoryHttp.ts",
       "import": "./src/kingsCodeHistoryHttp.ts"

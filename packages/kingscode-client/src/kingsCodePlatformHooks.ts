@@ -54,6 +54,9 @@ export interface KingsCodeLocalPreviewInput {
 }
 
 export interface KingsCodePlatformHooks {
+  /** Skips periodic and network-restored agent re-probes, inactive-thread auto-settle, and linked pull-request sync. */
+  readonly skipHostMaintenance?: boolean;
+
   /** Returns the shared default client, or a fresh session-owned client with a bootstrap provider. */
   getDaemonClient(getBootstrap?: DaemonBootstrapProvider): KingsCodeDaemonClient;
 

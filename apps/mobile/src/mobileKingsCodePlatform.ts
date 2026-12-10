@@ -26,6 +26,7 @@ export function subscribeNetwork(listener: (isConnected: boolean) => void): () =
 
 /** Provides the session adapter with native lifecycle events and remote bearer transport. */
 export const mobileKingsCodePlatform: KingsCodePlatformHooks = {
+  skipHostMaintenance: true,
   getDaemonClient(getBootstrap) {
     if (!getBootstrap) throw new Error("Mobile sessions require a remote bearer connection.");
     return new KingsCodeDaemonClient(getBootstrap);

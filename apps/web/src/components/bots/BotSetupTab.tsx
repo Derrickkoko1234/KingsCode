@@ -33,7 +33,7 @@ import { BotCapabilityMatrix } from "./BotCapabilityMatrix";
 import { BotModelPicker, modelSelectionFromTask, taskModelSelection } from "./BotModelPicker";
 import { BotSkillsSection } from "./BotSkillsSection";
 import { BotTriggersTab } from "./BotTriggersTab";
-import { resolveBotAvatar } from "./botAvatar.logic";
+import { type BotAvatarReaction, resolveBotAvatar } from "./botAvatar.logic";
 import {
   addMemoryNote,
   parseMemoryNotes,
@@ -71,10 +71,12 @@ function scrollToSetupSection(section: string) {
 }
 
 export function BotSetupTab({
+  onReaction,
   bot,
   bots,
 }: {
   readonly bot: Bot;
+  readonly onReaction: (reaction: BotAvatarReaction) => void;
   /** The `useBots` snapshot; its identity changes whenever the daemon pushes on the `bots` topic. */
   readonly bots: ReadonlyArray<Bot>;
 }) {
@@ -131,7 +133,7 @@ export function BotSetupTab({
         <BotCapabilityMatrix bot={bot} />
         <BrainSection bot={bot} />
         <LimitsSection bot={bot} />
-        <DangerZoneSection bot={bot} />
+        <DangerZoneSection bot={bot} onReaction={onReaction} />
         <BotHomeFooter path={bot.homePath} />
       </div>
     </div>
@@ -993,7 +995,13 @@ function LimitsSection({ bot }: { readonly bot: Bot }) {
   );
 }
 
-function DangerZoneSection({ bot }: { readonly bot: Bot }) {
+function DangerZoneSection({
+  bot,
+  onReaction,
+}: {
+  readonly bot: Bot;
+  readonly onReaction: (reaction: BotAvatarReaction) => void;
+}) {
   const gt = useGT();
   const navigate = useNavigate();
   const [busy, setBusy] = useState(false);
@@ -1052,6 +1060,10 @@ function DangerZoneSection({ bot }: { readonly bot: Bot }) {
             size="sm"
             variant="destructive-outline"
             disabled={busy}
+            onPointerEnter={() => onReaction("worried")}
+            onPointerLeave={() => onReaction("none")}
+            onFocus={() => onReaction("worried")}
+            onBlur={() => onReaction("none")}
             onClick={() => void remove()}
           >
             {gt("Delete bot")}

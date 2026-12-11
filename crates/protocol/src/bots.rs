@@ -38,6 +38,8 @@ pub enum BotAvatarStyle {
     Radar,
     /// A rotating geometric prism crystal.
     Prism,
+    /// The animated KingsCode robot.
+    Kingsbot,
 }
 
 /// A bot's avatar: a drawn style, its main color, and a seed that varies the details. Avatars

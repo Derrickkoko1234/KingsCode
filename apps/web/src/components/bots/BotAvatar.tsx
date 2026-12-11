@@ -9,6 +9,8 @@
 import type { BotAvatar as BotAvatarValue } from "@kingscode/protocol";
 import { type CSSProperties, type PointerEvent, useId, useState } from "react";
 
+import { KingsBotAvatar } from "./KingsBotAvatar";
+import type { KingsBotActivity } from "./kingsBot.logic";
 import { useMediaQuery } from "../../hooks/useMediaQuery";
 import { cn } from "../../lib/utils";
 import {
@@ -45,6 +47,8 @@ export function BotAvatar({
   size = "sm",
   mood = "idle",
   reaction = "none",
+  activity,
+  welcome = false,
   interactive = false,
   still = false,
   className,
@@ -54,6 +58,9 @@ export function BotAvatar({
   readonly avatarKey?: string;
   readonly size?: BotAvatarSize;
   readonly mood?: BotMood;
+  /** More specific Rive activity for queued runs or a live chat. */
+  readonly activity?: KingsBotActivity | undefined;
+  readonly welcome?: boolean;
   /** Short-lived reaction when the user hovers nearby controls like Run, Pause or Delete. */
   readonly reaction?: BotAvatarReaction;
   /** Enables subtle cursor tracking and hover perk-up on larger cards and previews. */
@@ -70,6 +77,7 @@ export function BotAvatar({
   const phase = ambientPhaseOffsetSeconds(resolved.seed);
   const [look, setLook] = useState<{ readonly x: number; readonly y: number }>({ x: 0, y: 0 });
 
+  const kingsBot = resolved.style === "kingsbot";
   const handlePointerMove = (event: PointerEvent<HTMLSpanElement>) => {
     if (!interactive || !animate) return;
     const rect = event.currentTarget.getBoundingClientRect();
@@ -103,40 +111,80 @@ export function BotAvatar({
       data-interactive={interactive ? "true" : "false"}
       data-animate={animate ? "true" : "false"}
       style={styleVars}
-      onPointerMove={interactive ? handlePointerMove : undefined}
-      onPointerLeave={interactive ? handlePointerLeave : undefined}
+      onPointerMove={interactive && !kingsBot ? handlePointerMove : undefined}
+      onPointerLeave={interactive && !kingsBot ? handlePointerLeave : undefined}
       className={cn("bot-avatar relative inline-flex shrink-0 select-none", SIZES[size], className)}
     >
-      <span className="bot-avatar-ring" style={{ borderColor: ringColor(mood, palette) }} />
-      {mood === "working" || mood === "waking" ? (
-        <span className="bot-avatar-ring-secondary" style={{ borderColor: palette.light }} />
-      ) : null}
-      <svg viewBox="0 0 64 64" className="bot-avatar-art size-full overflow-visible">
-        <g className="bot-avatar-stage">
-          {resolved.style === "orb" ? (
-            <Orb id={id} palette={palette} seed={resolved.seed} mood={mood} />
-          ) : resolved.style === "blob" ? (
-            <Blob id={id} palette={palette} seed={resolved.seed} animate={animate} mood={mood} />
-          ) : resolved.style === "face" ? (
-            <Face id={id} palette={palette} seed={resolved.seed} mood={mood} reaction={reaction} />
-          ) : resolved.style === "dots" ? (
-            <Dots id={id} palette={palette} seed={resolved.seed} mood={mood} />
-          ) : resolved.style === "terminal" ? (
-            <Terminal
-              id={id}
-              palette={palette}
-              seed={resolved.seed}
-              mood={mood}
-              reaction={reaction}
-            />
-          ) : resolved.style === "radar" ? (
-            <Radar id={id} palette={palette} seed={resolved.seed} mood={mood} />
-          ) : (
-            <Prism id={id} palette={palette} seed={resolved.seed} mood={mood} />
-          )}
-        </g>
-        {showDetailOverlays ? <MoodAccents mood={mood} palette={palette} /> : null}
-      </svg>
+      {kingsBot ? (
+        <>
+          <KingsBotAvatar
+            mood={mood}
+            reaction={reaction}
+            animate={animate}
+            interactive={interactive}
+            activity={activity}
+            welcome={welcome}
+          />
+          {showDetailOverlays &&
+            (mood === "needs-you" ||
+              mood === "quiet" ||
+              mood === "failing" ||
+              mood === "paused" ||
+              mood === "backup") && (
+              <svg
+                viewBox="0 0 64 64"
+                className="pointer-events-none absolute inset-0 size-full overflow-visible"
+              >
+                <MoodAccents mood={mood} palette={palette} />
+              </svg>
+            )}
+        </>
+      ) : (
+        <>
+          <span className="bot-avatar-ring" style={{ borderColor: ringColor(mood, palette) }} />
+          {mood === "working" || mood === "waking" ? (
+            <span className="bot-avatar-ring-secondary" style={{ borderColor: palette.light }} />
+          ) : null}
+          <svg viewBox="0 0 64 64" className="bot-avatar-art size-full overflow-visible">
+            <g className="bot-avatar-stage">
+              {resolved.style === "orb" ? (
+                <Orb id={id} palette={palette} seed={resolved.seed} mood={mood} />
+              ) : resolved.style === "blob" ? (
+                <Blob
+                  id={id}
+                  palette={palette}
+                  seed={resolved.seed}
+                  animate={animate}
+                  mood={mood}
+                />
+              ) : resolved.style === "face" ? (
+                <Face
+                  id={id}
+                  palette={palette}
+                  seed={resolved.seed}
+                  mood={mood}
+                  reaction={reaction}
+                />
+              ) : resolved.style === "dots" ? (
+                <Dots id={id} palette={palette} seed={resolved.seed} mood={mood} />
+              ) : resolved.style === "terminal" ? (
+                <Terminal
+                  id={id}
+                  palette={palette}
+                  seed={resolved.seed}
+                  mood={mood}
+                  reaction={reaction}
+                />
+              ) : resolved.style === "radar" ? (
+                <Radar id={id} palette={palette} seed={resolved.seed} mood={mood} />
+              ) : (
+                <Prism id={id} palette={palette} seed={resolved.seed} mood={mood} />
+              )}
+            </g>
+            {showDetailOverlays ? <MoodAccents mood={mood} palette={palette} /> : null}
+          </svg>
+        </>
+      )}
     </span>
   );
 }

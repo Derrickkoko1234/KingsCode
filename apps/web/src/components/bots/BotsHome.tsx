@@ -17,14 +17,14 @@ import {
 } from "lucide-react";
 import { type CSSProperties, type ReactNode, useEffect, useState } from "react";
 
-import { useNowMinute } from "../../hooks/useNowMinute";
+import { useBotDirectory } from "./BotDirectory";
 import { useNowSecond } from "../../hooks/useNowSecond";
 import { cn } from "../../lib/utils";
 import { Button } from "../ui/button";
 import { BotAvatar } from "./BotAvatar";
 import { BotPipelineStrip } from "./BotPipelineStrip";
 import { runSubjectLabel } from "./botActivity.logic";
-import { type BotAvatarReaction, resolveBotAvatar } from "./botAvatar.logic";
+import { type BotAvatarReaction, KINGSBOT, resolveBotAvatar } from "./botAvatar.logic";
 import {
   activeBotRun,
   activeSchedules,
@@ -38,7 +38,6 @@ import {
 } from "./botStatus.logic";
 import { groupBotTemplates, templateCategoryLabel } from "./botTemplates.logic";
 import { nextRunLabel } from "./botTriggers.logic";
-import { useBotSummaries } from "./useBotSummary";
 import { listBotTemplates, runBotNow, setBotPaused } from "./useBots";
 
 /** How many starters the empty home offers before "See all". */
@@ -59,9 +58,7 @@ export function BotsHome({
   /** Opens the New bot dialog, at a template when one is given. */
   readonly onNewBot: (templateId?: string) => void;
 }) {
-  const summaries = useBotSummaries(bots);
-  const nowMinute = useNowMinute();
-  const nowMs = Date.parse(`${nowMinute}:00.000Z`);
+  const { summaries, nowMs, offline } = useBotDirectory();
   if (bots.length === 0) return <BotsIntro onNewBot={onNewBot} />;
   return (
     <div className="min-h-0 flex-1 overflow-y-auto">
@@ -75,6 +72,7 @@ export function BotsHome({
                 bot={bot}
                 summary={summaries.get(bot.id) ?? EMPTY_BOT_SUMMARY}
                 nowMs={nowMs}
+                offline={offline}
               />
             </li>
           ))}
@@ -88,10 +86,12 @@ export function BotsHome({
 }
 
 function BotCard({
+  offline,
   bot,
   summary,
   nowMs,
 }: {
+  readonly offline: boolean;
   readonly bot: Bot;
   readonly summary: BotSummary;
   readonly nowMs: number;
@@ -141,6 +141,13 @@ function BotCard({
             avatar={bot.avatar}
             avatarKey={bot.id}
             size="lg"
+            activity={
+              offline
+                ? "Offline"
+                : run?.status === "queued" && mood === "working"
+                  ? "Thinking"
+                  : undefined
+            }
             mood={mood}
             reaction={reaction}
             interactive
@@ -157,7 +164,7 @@ function BotCard({
                     : "text-muted-foreground",
               )}
             >
-              {botStatusLine(bot, summary, nowMs, messages)}
+              {offline ? gt("Offline") : botStatusLine(bot, summary, nowMs, messages)}
             </p>
           </div>
         </div>
@@ -450,14 +457,7 @@ function BotsIntro({ onNewBot }: { readonly onNewBot: (templateId?: string) => v
     <div className="min-h-0 flex-1 overflow-y-auto">
       <div className="mx-auto flex w-full max-w-3xl flex-col items-center gap-8 px-4 py-10 text-center sm:px-6">
         <div className="flex items-end gap-3" aria-hidden="true">
-          <BotAvatar avatar={{ style: "face", color: "#0ea5e9", seed: 4 }} size="lg" interactive />
-          <BotAvatar
-            avatar={{ style: "orb", color: "#8b5cf6", seed: 12 }}
-            size="xl"
-            mood="celebrating"
-            interactive
-          />
-          <BotAvatar avatar={{ style: "blob", color: "#ec4899", seed: 7 }} size="lg" interactive />
+          <BotAvatar avatar={KINGSBOT} size="xl" className="size-36" welcome interactive />
         </div>
         <div className="space-y-2">
           <h2 className="text-2xl font-semibold tracking-tight">{gt("Meet your bots")}</h2>

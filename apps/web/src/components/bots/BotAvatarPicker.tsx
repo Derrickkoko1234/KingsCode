@@ -1,5 +1,5 @@
 /**
- * Chooses a bot's avatar: one of the seven drawn styles, a color, Shuffle for a new variation,
+ * Chooses a bot's avatar: KingsBot or a drawn style, a color, Shuffle for a new variation,
  * and interactive mood pills so the user can preview how the bot animates in every state.
  */
 import type { BotAvatar as BotAvatarValue } from "@kingscode/protocol";
@@ -35,10 +35,16 @@ export function BotAvatarPicker({
 
   return (
     <div className="space-y-3">
-      <div className="flex flex-wrap items-center gap-4">
-        <div className="flex flex-col items-center gap-2">
-          <div className="flex size-24 items-center justify-center rounded-2xl border bg-muted/30 p-2">
-            <BotAvatar avatar={value} size="xl" mood={previewMood} interactive />
+      <div className="grid gap-4">
+        <div className="flex items-center gap-3">
+          <div className="flex size-28 shrink-0 items-center justify-center rounded-2xl border bg-muted/30 p-2">
+            <BotAvatar
+              avatar={value}
+              size="xl"
+              className="size-24"
+              mood={previewMood}
+              interactive
+            />
           </div>
           <div
             className="flex flex-wrap justify-center gap-1"
@@ -69,7 +75,7 @@ export function BotAvatarPicker({
         </div>
         <div className="grid min-w-0 flex-1 gap-3">
           <div
-            className="grid grid-cols-4 gap-1.5 sm:grid-cols-7"
+            className="grid grid-cols-4 gap-1.5 sm:grid-cols-8"
             role="radiogroup"
             aria-label={gt("Avatar style")}
           >
@@ -83,7 +89,7 @@ export function BotAvatarPicker({
                   aria-checked={selected}
                   disabled={disabled}
                   className={cn(
-                    "flex flex-col items-center gap-1 rounded-xl border px-1.5 py-2 text-2xs text-muted-foreground transition-colors hover:bg-accent/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                    "flex min-w-0 flex-col items-center gap-1 rounded-xl border px-0.5 py-2 text-2xs text-muted-foreground transition-colors hover:bg-accent/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
                     selected && "border-primary bg-accent/40 text-foreground",
                   )}
                   onClick={() => onChange({ ...value, style })}
@@ -92,47 +98,49 @@ export function BotAvatarPicker({
                     avatar={{ ...value, style }}
                     size="sm"
                     mood={selected ? previewMood : "idle"}
-                    still={!selected}
+                    still={!selected || style === "kingsbot"}
                   />
-                  <span className="truncate">{avatarStyleLabel(style, messages)}</span>
+                  <span className="max-w-full truncate">{avatarStyleLabel(style, messages)}</span>
                 </button>
               );
             })}
           </div>
-          <div className="flex flex-wrap items-center gap-1.5">
-            <div
-              className="flex flex-wrap gap-1.5"
-              role="radiogroup"
-              aria-label={gt("Avatar color")}
-            >
-              {BOT_AVATAR_COLORS.map((color) => (
-                <button
-                  key={color}
-                  type="button"
-                  role="radio"
-                  aria-checked={value.color === color}
-                  aria-label={color}
-                  disabled={disabled}
-                  className={cn(
-                    "size-6 rounded-full transition-transform hover:scale-110 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                    value.color === color &&
-                      "ring-2 ring-ring ring-offset-2 ring-offset-background",
-                  )}
-                  style={{ backgroundColor: color }}
-                  onClick={() => onChange({ ...value, color })}
-                />
-              ))}
+          {value.style !== "kingsbot" && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <div
+                className="flex flex-wrap gap-1.5"
+                role="radiogroup"
+                aria-label={gt("Avatar color")}
+              >
+                {BOT_AVATAR_COLORS.map((color) => (
+                  <button
+                    key={color}
+                    type="button"
+                    role="radio"
+                    aria-checked={value.color === color}
+                    aria-label={color}
+                    disabled={disabled}
+                    className={cn(
+                      "size-6 rounded-full transition-transform hover:scale-110 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                      value.color === color &&
+                        "ring-2 ring-ring ring-offset-2 ring-offset-background",
+                    )}
+                    style={{ backgroundColor: color }}
+                    onClick={() => onChange({ ...value, color })}
+                  />
+                ))}
+              </div>
+              <Button
+                size="xs"
+                variant="ghost"
+                disabled={disabled}
+                onClick={() => onChange(shuffledAvatar(value))}
+              >
+                <ShuffleIcon className="size-3.5" />
+                {gt("Shuffle")}
+              </Button>
             </div>
-            <Button
-              size="xs"
-              variant="ghost"
-              disabled={disabled}
-              onClick={() => onChange(shuffledAvatar(value))}
-            >
-              <ShuffleIcon className="size-3.5" />
-              {gt("Shuffle")}
-            </Button>
-          </div>
+          )}
         </div>
       </div>
     </div>

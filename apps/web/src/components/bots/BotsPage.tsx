@@ -4,6 +4,11 @@
  * one tab away.
  */
 import type { Bot } from "@kingscode/protocol";
+import { ThreadId } from "@t3tools/contracts";
+import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { deriveThreadStructureRuntime } from "@t3tools/client-runtime/state/thread-execution";
+import { usePrimaryEnvironmentId } from "../../state/environments";
+import { useQuietThreadProjection } from "../../state/entities";
 import { useNavigate, useSearch } from "@tanstack/react-router";
 import { T, useGT, useMessages } from "gt-react";
 import {
@@ -18,7 +23,7 @@ import { type FormEvent, useState } from "react";
 
 import { isKingsCodeDaemonActive } from "../../client/daemonBootstrap";
 import { isElectron } from "~/env";
-import { useNowMinute } from "../../hooks/useNowMinute";
+import { useBotDirectory } from "./BotDirectory";
 import { cn } from "../../lib/utils";
 import { WorkspaceBreadcrumb, WorkspaceBreadcrumbItem } from "../WorkspaceBreadcrumb";
 import { WorkspacePageHeader } from "../WorkspacePageHeader";
@@ -44,7 +49,7 @@ import {
   needsYouItems,
 } from "./botStatus.logic";
 import { useBotSummary } from "./useBotSummary";
-import { runBotNow, setBotPaused, useBots } from "./useBots";
+import { runBotNow, setBotPaused } from "./useBots";
 
 export type BotTab = "overview" | "chat" | "setup";
 
@@ -74,7 +79,7 @@ export function BotsPage() {
   const search = useSearch({ from: "/_chat/bots" });
   const navigate = useNavigate();
   const gt = useGT();
-  const { bots, loaded, error } = useBots();
+  const { bots, loaded, error } = useBotDirectory();
   const daemonActive = isKingsCodeDaemonActive();
   const [newBot, setNewBot] = useState<{ readonly templateId?: string } | null>(null);
   const selected =
@@ -154,8 +159,7 @@ function BotDetail({ bot, bots }: { readonly bot: Bot; readonly bots: ReadonlyAr
   const messages = useMessages();
   const search = useSearch({ from: "/_chat/bots" });
   const navigate = useNavigate();
-  const nowMinute = useNowMinute();
-  const nowMs = Date.parse(`${nowMinute}:00.000Z`);
+  const { nowMs, offline } = useBotDirectory();
   const { summary, loaded } = useBotSummary(bot.id, bots);
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -173,12 +177,38 @@ function BotDetail({ bot, bots }: { readonly bot: Bot; readonly bots: ReadonlyAr
     nowMs - wake.requestedAtMs < WAKE_TIMEOUT_MS &&
     (wake.runId === null || !summary.runs.some((run) => run.id === wake.runId));
   const effectiveMood: BotMood = waking ? "waking" : mood;
+  const environmentId = usePrimaryEnvironmentId();
+  const chat = tab === "chat" ? (search.chat ?? bot.homeThreadId) : null;
+  const projection = useQuietThreadProjection(
+    chat && environmentId ? scopeThreadRef(environmentId, ThreadId.make(chat)) : null,
+  )?.projection;
+  const runtime = projection && deriveThreadStructureRuntime(projection);
+  const speaking =
+    runtime?.activeRunId &&
+    projection?.turnItems.some(
+      (item) =>
+        item.runId === runtime.activeRunId && item.type === "assistant_message" && item.streaming,
+    );
+  const activity = offline
+    ? "Offline"
+    : bot.paused || waking
+      ? undefined
+      : runtime?.status === "waiting"
+        ? "Listening"
+        : speaking
+          ? "Speaking"
+          : runtime?.activeRunId ||
+              (mood === "working" && activeBotRun(summary)?.status === "queued")
+            ? "Thinking"
+            : undefined;
   const questions = needsYouItems(summary).length;
   const unscheduled = loaded && !bot.paused && !hasActiveTriggers(summary);
   const canRun = !bot.paused && !busy && mood !== "working" && mood !== "backup" && !waking;
 
-  const select = (next: BotTab) =>
+  const select = (next: BotTab) => {
+    setReaction("none");
     void navigate({ to: "/bots", search: { bot: bot.id, tab: next } });
+  };
 
   /** Runs `work`, showing its error under the status line; resolves to whether it worked. */
   const act = async (work: () => Promise<unknown>): Promise<boolean> => {
@@ -222,6 +252,8 @@ function BotDetail({ bot, bots }: { readonly bot: Bot; readonly bots: ReadonlyAr
             avatar={bot.avatar}
             avatarKey={bot.id}
             size="xl"
+            className={bot.avatar?.style === "kingsbot" ? "size-24" : ""}
+            activity={activity}
             mood={effectiveMood}
             reaction={reaction}
             interactive
@@ -238,7 +270,11 @@ function BotDetail({ bot, bots }: { readonly bot: Bot; readonly bots: ReadonlyAr
                     : "text-muted-foreground",
               )}
             >
-              {waking ? gt("Waking up…") : botStatusLine(bot, summary, nowMs, messages)}
+              {offline
+                ? gt("Offline")
+                : waking
+                  ? gt("Waking up…")
+                  : botStatusLine(bot, summary, nowMs, messages)}
             </p>
             {bot.purpose.length === 0 ? null : (
               <p className="line-clamp-2 text-xs text-muted-foreground">{bot.purpose}</p>
@@ -402,7 +438,7 @@ function BotDetail({ bot, bots }: { readonly bot: Bot; readonly bots: ReadonlyAr
       ) : tab === "chat" ? (
         <BotChatTab bot={bot} />
       ) : (
-        <BotSetupTab bot={bot} bots={bots} />
+        <BotSetupTab bot={bot} bots={bots} onReaction={setReaction} />
       )}
     </div>
   );

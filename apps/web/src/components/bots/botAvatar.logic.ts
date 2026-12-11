@@ -22,7 +22,10 @@ export type BotMood =
 /** Short-lived interactive reactions driven by hovering nearby controls (Run, Pause, Delete). */
 export type BotAvatarReaction = "none" | "eager" | "sleepy" | "worried";
 
+export const KINGSBOT = { style: "kingsbot", color: "#0ea5e9", seed: 0 } as const;
+
 export const BOT_AVATAR_STYLES: ReadonlyArray<BotAvatarStyle> = [
+  "kingsbot",
   "orb",
   "blob",
   "face",
@@ -35,14 +38,18 @@ export const BOT_AVATAR_STYLES: ReadonlyArray<BotAvatarStyle> = [
 /** Moods shown in the avatar picker so users can preview every state live. */
 export const BOT_PREVIEW_MOODS: ReadonlyArray<BotMood> = [
   "idle",
+  "waking",
   "working",
+  "backup",
   "needs-you",
   "celebrating",
+  "quiet",
   "paused",
   "failing",
 ];
 
 const STYLE_LABELS = {
+  kingsbot: msg("KingsBot"),
   orb: msg("Orb", { $context: "bot avatar style: a glowing sphere" }),
   blob: msg("Blob", { $context: "bot avatar style: a soft shape that changes form" }),
   face: msg("Face", { $context: "bot avatar style: a rounded face that blinks" }),
@@ -58,7 +65,7 @@ const MOOD_LABELS = {
   idle: msg("Idle"),
   waking: msg("Waking"),
   working: msg("Working"),
-  backup: msg("Working"),
+  backup: msg("Backup"),
   "needs-you": msg("Waiting"),
   celebrating: msg("Done"),
   quiet: msg("All clear"),

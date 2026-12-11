@@ -11,6 +11,9 @@ use crate::domain::{
 };
 use crate::rpc::AgentSlashCommand;
 
+/// Key in a user-input schema that marks it as a secret request.
+pub const SECRET_SCHEMA_MARKER: &str = "x-kingscode-secret";
+
 /// Durable event wrapper stored in `thread_events` and replayed on `after_seq`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -112,6 +115,10 @@ pub enum DurableEvent {
         /// Missing in events stored before approval rules existed.
         #[serde(default)]
         rule_candidate: Option<ApprovalRuleCandidate>,
+        /// True when a stored rule or runtime mode handles the request without a user prompt.
+        #[serde(default)]
+        #[ts(optional = nullable)]
+        auto_resolved: Option<bool>,
     },
     PermissionResolved {
         thread_id: String,

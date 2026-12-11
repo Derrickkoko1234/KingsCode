@@ -15,6 +15,75 @@ const PAIRING_TOKEN_COLUMNS: &str = "id, token_hash, label, scopes_json, client_
 const AUTH_CLIENT_COLUMNS: &str = "id, label, client_surface, token_hash, scopes_json, \
                                    peer_environment_id, mcp_access_json, created_at_ms, \
                                    last_seen_at_ms, expires_at_ms, revoked_at_ms";
+const PUSH_TOKEN_COLUMNS: &str = "id, client_id, platform, token, label, generation, \
+                                  created_at_ms, updated_at_ms";
+
+/// A push token registered by an active paired client.
+pub struct PushTokenRegistration {
+    pub id: String,
+    pub client_id: String,
+    pub platform: String,
+    pub token: String,
+    pub label: Option<String>,
+    pub generation: i64,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+/// Parameters for registering or replacing a client's token for one platform.
+pub struct NewPushTokenRegistration {
+    pub id: String,
+    pub client_id: String,
+    pub platform: String,
+    pub token: String,
+    pub label: Option<String>,
+    pub now_ms: i64,
+}
+
+fn row_to_push_token(row: &SqliteRow) -> Result<PushTokenRegistration, CoreError> {
+    let id = match row_str(row, "id") {
+        Ok(v) => v,
+        Err(e) => return Err(e),
+    };
+    let client_id = match row_str(row, "client_id") {
+        Ok(v) => v,
+        Err(e) => return Err(e),
+    };
+    let platform = match row_str(row, "platform") {
+        Ok(v) => v,
+        Err(e) => return Err(e),
+    };
+    let token = match row_str(row, "token") {
+        Ok(v) => v,
+        Err(e) => return Err(e),
+    };
+    let label = match row_opt_str(row, "label") {
+        Ok(v) => v,
+        Err(e) => return Err(e),
+    };
+    let generation = match row_i64(row, "generation") {
+        Ok(v) => v,
+        Err(e) => return Err(e),
+    };
+    let created_at_ms = match row_i64(row, "created_at_ms") {
+        Ok(v) => v,
+        Err(e) => return Err(e),
+    };
+    let updated_at_ms = match row_i64(row, "updated_at_ms") {
+        Ok(v) => v,
+        Err(e) => return Err(e),
+    };
+    Ok(PushTokenRegistration {
+        id,
+        client_id,
+        platform,
+        token,
+        label,
+        generation,
+        created_at_ms,
+        updated_at_ms,
+    })
+}
 
 /// Persisted one-time (or bounded-use) pairing token row from `auth_pairing_tokens`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -700,6 +769,137 @@ impl CoreStore {
         }
         Ok(())
     }
+
+    /// Atomically registers or replaces one platform token for an active client. Returns `None`
+    /// when the client is revoked, expired, or absent.
+    pub async fn register_push_token(
+        &self,
+        input: NewPushTokenRegistration,
+    ) -> Result<Option<PushTokenRegistration>, CoreError> {
+        let query = format!(
+            "INSERT INTO push_token_registrations (id, client_id, platform, token, label, generation, created_at_ms, updated_at_ms) \
+             SELECT ?, id, ?, ?, ?, 1, ?, ? FROM auth_clients WHERE id = ? AND revoked_at_ms IS NULL \
+               AND (expires_at_ms IS NULL OR expires_at_ms > ?) \
+             ON CONFLICT(client_id, platform) DO UPDATE SET token = excluded.token, label = excluded.label, \
+               generation = push_token_registrations.generation + 1, updated_at_ms = excluded.updated_at_ms \
+             RETURNING {PUSH_TOKEN_COLUMNS}"
+        );
+        let row = match sqlx::query(sqlx::AssertSqlSafe(query))
+            .bind(input.id)
+            .bind(input.platform)
+            .bind(input.token)
+            .bind(input.label)
+            .bind(input.now_ms)
+            .bind(input.now_ms)
+            .bind(input.client_id)
+            .bind(input.now_ms)
+            .fetch_optional(self.db().writer())
+            .await
+        {
+            Ok(row) => row,
+            Err(err) => return Err(db_err("register push token", err)),
+        };
+        match row {
+            Some(row) => match row_to_push_token(&row) {
+                Ok(registration) => Ok(Some(registration)),
+                Err(err) => Err(err),
+            },
+            None => Ok(None),
+        }
+    }
+
+    /// Unregisters one platform token owned by an active client.
+    pub async fn unregister_push_token(
+        &self,
+        client_id: &str,
+        platform: &str,
+        now_ms: i64,
+    ) -> Result<bool, CoreError> {
+        match sqlx::query(
+            "DELETE FROM push_token_registrations WHERE client_id = ? AND platform = ? \
+             AND EXISTS (SELECT 1 FROM auth_clients WHERE id = ? AND revoked_at_ms IS NULL \
+               AND (expires_at_ms IS NULL OR expires_at_ms > ?))",
+        )
+        .bind(client_id)
+        .bind(platform)
+        .bind(client_id)
+        .bind(now_ms)
+        .execute(self.db().writer())
+        .await
+        {
+            Ok(done) => Ok(done.rows_affected() > 0),
+            Err(err) => Err(db_err("unregister push token", err)),
+        }
+    }
+
+    /// Lists registrations whose paired clients are active and unexpired.
+    pub async fn list_active_push_tokens(
+        &self,
+        now_ms: i64,
+    ) -> Result<Vec<PushTokenRegistration>, CoreError> {
+        let query = format!(
+            "SELECT {PUSH_TOKEN_COLUMNS} FROM push_token_registrations p
+             WHERE EXISTS (SELECT 1 FROM auth_clients c WHERE c.id = p.client_id
+               AND c.revoked_at_ms IS NULL AND (c.expires_at_ms IS NULL OR c.expires_at_ms > ?))
+             ORDER BY p.created_at_ms ASC"
+        );
+        let rows = match sqlx::query(sqlx::AssertSqlSafe(query))
+            .bind(now_ms)
+            .fetch_all(self.db().reader())
+            .await
+        {
+            Ok(rows) => rows,
+            Err(err) => return Err(db_err("list active push tokens", err)),
+        };
+        let mut registrations = Vec::with_capacity(rows.len());
+        for row in &rows {
+            match row_to_push_token(row) {
+                Ok(registration) => registrations.push(registration),
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(registrations)
+    }
+
+    /// Rechecks a registration immediately before each delivery attempt.
+    pub async fn is_active_push_token_registration(
+        &self,
+        id: &str,
+        generation: i64,
+        now_ms: i64,
+    ) -> Result<bool, CoreError> {
+        match sqlx::query_scalar::<_, i64>(
+            "SELECT EXISTS(SELECT 1 FROM push_token_registrations p JOIN auth_clients c ON c.id = p.client_id \
+             WHERE p.id = ? AND p.generation = ? AND c.revoked_at_ms IS NULL \
+               AND (c.expires_at_ms IS NULL OR c.expires_at_ms > ?))",
+        )
+        .bind(id)
+        .bind(generation)
+        .bind(now_ms)
+        .fetch_one(self.db().reader())
+        .await
+        {
+            Ok(found) => Ok(found != 0),
+            Err(err) => Err(db_err("check active push token registration", err)),
+        }
+    }
+
+    /// Removes a registration only if it is still the generation that failed delivery.
+    pub async fn remove_push_token_if_generation(
+        &self,
+        id: &str,
+        generation: i64,
+    ) -> Result<bool, CoreError> {
+        match sqlx::query("DELETE FROM push_token_registrations WHERE id = ? AND generation = ?")
+            .bind(id)
+            .bind(generation)
+            .execute(self.db().writer())
+            .await
+        {
+            Ok(done) => Ok(done.rows_affected() > 0),
+            Err(err) => Err(db_err("remove invalid push token", err)),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -708,7 +908,7 @@ mod tests {
 
     use tempfile::TempDir;
 
-    use crate::{CoreDb, CoreStore, NewAuthClient, NewAuthPairingToken};
+    use crate::{CoreDb, CoreStore, NewAuthClient, NewAuthPairingToken, NewPushTokenRegistration};
 
     fn ok_or_panic<T, E: Debug>(res: Result<T, E>, ctx: &str) -> T {
         match res {
@@ -958,6 +1158,118 @@ mod tests {
                     .find_active_auth_client_by_hash("hash-a", now_ms + 3_001)
                     .await,
                 "find revoked client-a"
+            )
+            .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn push_token_replacement_is_generation_guarded_and_revoke_cleans_up() {
+        let dir = ok_or_panic(TempDir::new(), "tempdir");
+        let store = CoreStore::new(ok_or_panic(CoreDb::open(dir.path()).await, "open db"));
+        let now_ms = 1_700_000_000_000i64;
+        let client = ok_or_panic(
+            store
+                .insert_auth_client(NewAuthClient {
+                    id: "push-client".to_string(),
+                    label: "Phone".to_string(),
+                    client_surface: "mobile-app".to_string(),
+                    token_hash: "hash-push".to_string(),
+                    scopes_json: r#"["access:read"]"#.to_string(),
+                    peer_environment_id: None,
+                    mcp_access_json: None,
+                    created_at_ms: now_ms,
+                    expires_at_ms: None,
+                })
+                .await,
+            "insert client",
+        );
+        let first = some_or_panic(
+            ok_or_panic(
+                store
+                    .register_push_token(NewPushTokenRegistration {
+                        id: "registration-1".to_string(),
+                        client_id: client.id.clone(),
+                        platform: "apns".to_string(),
+                        token: "token-old".to_string(),
+                        label: Some("old".to_string()),
+                        now_ms,
+                    })
+                    .await,
+                "register initial token",
+            ),
+            "initial registration",
+        );
+        let replaced = some_or_panic(
+            ok_or_panic(
+                store
+                    .register_push_token(NewPushTokenRegistration {
+                        id: "registration-2".to_string(),
+                        client_id: client.id.clone(),
+                        platform: "apns".to_string(),
+                        token: "token-new".to_string(),
+                        label: None,
+                        now_ms: now_ms + 1,
+                    })
+                    .await,
+                "replace token",
+            ),
+            "replacement registration",
+        );
+        assert_eq!(replaced.token, "token-new");
+        assert_eq!(replaced.generation, first.generation + 1);
+        assert!(!ok_or_panic(
+            store
+                .is_active_push_token_registration(&first.id, first.generation, now_ms + 2)
+                .await,
+            "old generation check"
+        ));
+        assert!(ok_or_panic(
+            store
+                .is_active_push_token_registration(&replaced.id, replaced.generation, now_ms + 2)
+                .await,
+            "current generation check"
+        ));
+        assert!(!ok_or_panic(
+            store
+                .remove_push_token_if_generation(&replaced.id, first.generation)
+                .await,
+            "stale invalid removal"
+        ));
+        assert_eq!(
+            ok_or_panic(
+                store.list_active_push_tokens(now_ms + 2).await,
+                "list tokens"
+            )
+            .len(),
+            1
+        );
+        assert!(ok_or_panic(
+            store.revoke_auth_client(&client.id, now_ms + 3).await,
+            "revoke client"
+        ));
+        assert_eq!(
+            ok_or_panic(
+                sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM push_token_registrations")
+                    .fetch_one(store.db().reader())
+                    .await,
+                "count persisted tokens after revoke",
+            ),
+            0
+        );
+        assert!(
+            ok_or_panic(
+                store
+                    .register_push_token(NewPushTokenRegistration {
+                        id: "registration-3".to_string(),
+                        client_id: client.id,
+                        platform: "fcm".to_string(),
+                        token: "token-after-revoke".to_string(),
+                        label: None,
+                        now_ms: now_ms + 4,
+                    })
+                    .await,
+                "register revoked client"
             )
             .is_none()
         );

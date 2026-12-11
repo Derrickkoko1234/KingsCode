@@ -169,6 +169,16 @@ export function sampleAppSettings(): AppSettings {
     defaultAgentId: "opencode",
     worktreesDir: null,
     acpAgents: sampleEnvHealth().configuredAgents,
+    outboundNotifications: {
+      gatewayUrl: "",
+      webhookUrl: "",
+      approvalRequested: true,
+      userInputRequested: true,
+      secretRequested: true,
+      turnCompleted: true,
+      turnFailed: true,
+      botNotification: true,
+    },
   };
 }
 

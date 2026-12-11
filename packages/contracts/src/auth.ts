@@ -217,6 +217,29 @@ export const AuthClientMetadataDeviceType = Schema.Literals([
 ]);
 export type AuthClientMetadataDeviceType = typeof AuthClientMetadataDeviceType.Type;
 
+/** Native provider for an authorized client's push registration. */
+export const AuthPushPlatform = Schema.Literals(["apns", "fcm"]);
+export type AuthPushPlatform = typeof AuthPushPlatform.Type;
+
+export const AuthPushTokenRegistrationRequest = Schema.Struct({
+  platform: AuthPushPlatform,
+  token: TrimmedNonEmptyString.check(Schema.isMaxLength(4096)),
+  label: Schema.optionalKey(TrimmedNonEmptyString.check(Schema.isMaxLength(120))),
+});
+export type AuthPushTokenRegistrationRequest = typeof AuthPushTokenRegistrationRequest.Type;
+
+export const AuthPushTokenRegistrationResult = Schema.Struct({
+  registered: Schema.Literal(true),
+  platform: AuthPushPlatform,
+});
+export type AuthPushTokenRegistrationResult = typeof AuthPushTokenRegistrationResult.Type;
+
+export const AuthPushTokenUnregistrationRequest = Schema.Struct({ platform: AuthPushPlatform });
+export type AuthPushTokenUnregistrationRequest = typeof AuthPushTokenUnregistrationRequest.Type;
+
+export const AuthPushTokenUnregistrationResult = Schema.Struct({ unregistered: Schema.Boolean });
+export type AuthPushTokenUnregistrationResult = typeof AuthPushTokenUnregistrationResult.Type;
+
 export const AuthClientPresentationMetadata = Schema.Struct({
   label: Schema.optionalKey(TrimmedNonEmptyString),
   deviceType: Schema.optionalKey(AuthClientMetadataDeviceType),

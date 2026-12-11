@@ -2950,6 +2950,7 @@ async fn fork_thread_copies_history_through_a_turn_with_its_blobs() {
                 summary: "run".to_string(),
                 payload: serde_json::json!({}),
                 rule_candidate: None,
+                auto_resolved: None,
             },
         ];
         for event in events {

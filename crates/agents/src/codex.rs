@@ -18,8 +18,8 @@ use kingscode_protocol::{
     AcpAgentConfig, AgentAccount, AgentAuthMethod, AgentAuthMethodKind, AgentAuthState,
     AgentConfigChoice, AgentConfigOption, AgentConfigValue, AgentProbe, ApprovalDecision,
     ApprovalStatus, AttachmentRef, ContextBreakdown, DurableEvent, EphemeralDelta, InteractionMode,
-    PlanEntry, ProviderRetryStatus, ThreadStatus, TurnFailureClass, TurnStatus, UserInputAction,
-    UserInputStatus,
+    PlanEntry, ProviderRetryStatus, SECRET_SCHEMA_MARKER, ThreadStatus, TurnFailureClass,
+    TurnStatus, UserInputAction, UserInputStatus,
 };
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -404,10 +404,7 @@ fn is_secret_question(question: &Value) -> bool {
     question.get("isSecret").and_then(Value::as_bool) == Some(true)
 }
 
-/// Key in a user-input request's schema that marks it as a secret card. The web app shows it as
-/// private inputs and answers through `secret_request.respond`, so the values reach Codex
-/// without passing through SQLite or the event log.
-const SECRET_SCHEMA_MARKER: &str = "x-kingscode-secret";
+/// Longest label for a private input shown by the app.
 const MAX_SECRET_LABEL_CHARS: usize = 100;
 const MAX_SECRET_REASON_CHARS: usize = 1_000;
 const MAX_SECRET_PLACEHOLDER_CHARS: usize = 200;
@@ -1675,6 +1672,7 @@ impl CodexActor {
                 summary: approval.summary,
                 payload: approval.payload,
                 rule_candidate: approval.rule_candidate,
+                auto_resolved: auto_decision.is_some().then_some(true),
             },
         )
         .await;

@@ -29,6 +29,10 @@ import {
   AuthMcpTokenRequest,
   AuthMcpTokenResult,
   AuthPairingCredentialResult,
+  AuthPushTokenRegistrationRequest,
+  AuthPushTokenRegistrationResult,
+  AuthPushTokenUnregistrationRequest,
+  AuthPushTokenUnregistrationResult,
   AuthRevokeClientSessionInput,
   AuthRevokePairingLinkInput,
   AuthApproveConnectDeviceInput,
@@ -636,6 +640,22 @@ class EnvironmentAuthHttpApi extends HttpApiGroup.make("auth")
       payload: AuthCreatePairingCredentialInput,
       success: AuthPairingCredentialResult,
       error: EnvironmentPairingCredentialErrors,
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.post("registerPushToken", "/api/auth/push-token", {
+      headers: OptionalBearerHeaders,
+      payload: AuthPushTokenRegistrationRequest,
+      success: AuthPushTokenRegistrationResult,
+      error: EnvironmentScopedOperationErrors,
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.post("unregisterPushToken", "/api/auth/push-token/unregister", {
+      headers: OptionalBearerHeaders,
+      payload: AuthPushTokenUnregistrationRequest,
+      success: AuthPushTokenUnregistrationResult,
+      error: EnvironmentScopedOperationErrors,
     }).middleware(EnvironmentAuthenticatedAuth),
   )
   .add(

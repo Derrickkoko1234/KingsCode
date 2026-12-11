@@ -191,3 +191,120 @@ async fn notifications_subscribe_act_and_mark_read() {
     .await;
     assert_eq!(out_of_range.get("action"), Some(&Value::Null));
 }
+
+#[tokio::test]
+async fn committed_turn_alert_retries_ntfy_with_only_generic_metadata() {
+    use axum::Router;
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::routing::post;
+    use kingscode_protocol::{DurableEvent, ProjectAddParams, ThreadCreateParams};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    let (_data_dir, handle) = start_daemon().await;
+    let listener = ok_or_panic(TcpListener::bind("127.0.0.1:0").await, "bind ntfy listener");
+    let addr = ok_or_panic(listener.local_addr(), "ntfy address");
+    let (received_tx, mut received_rx) = tokio::sync::mpsc::unbounded_channel();
+    let first_attempt = Arc::new(AtomicBool::new(true));
+    let router = Router::new().route(
+        "/topic",
+        post(move |headers: HeaderMap, body: String| {
+            let received_tx = received_tx.clone();
+            let first_attempt = Arc::clone(&first_attempt);
+            async move {
+                let _ = received_tx.send((headers, body));
+                if first_attempt.swap(false, Ordering::Relaxed) {
+                    StatusCode::SERVICE_UNAVAILABLE
+                } else {
+                    StatusCode::NO_CONTENT
+                }
+            }
+        }),
+    );
+    let ntfy_task = tokio::spawn(async move { axum::serve(listener, router).await });
+
+    let state = handle.state();
+    let project_dir = ok_or_panic(tempfile::tempdir(), "project tempdir");
+    let project = ok_or_panic(
+        state
+            .store
+            .add_project(ProjectAddParams {
+                id: None,
+                root_path: project_dir.path().to_string_lossy().into_owned(),
+                name: Some("Private project title".to_string()),
+                setup_script: None,
+            })
+            .await,
+        "add project",
+    );
+    let params: ThreadCreateParams = ok_or_panic(
+        serde_json::from_value(json!({
+            "projectId": project.id,
+            "title": "Private thread title",
+        })),
+        "create thread params",
+    );
+    let thread = ok_or_panic(
+        state.store.create_thread(params, "opencode").await,
+        "create thread",
+    );
+
+    let mut settings = ok_or_panic(state.store.get_settings().await, "get settings");
+    settings.outbound_notifications.webhook_url = format!("http://{addr}/topic");
+    let mut ws = connect(&handle).await;
+    call_ok(
+        &mut ws,
+        "system.settings_set",
+        json!({ "settings": settings }),
+    )
+    .await;
+
+    let terminal = DurableEvent::TurnFailed {
+        thread_id: thread.id.clone(),
+        turn_id: "internal-turn-id".to_string(),
+        message: "Private failure output".to_string(),
+        auth_required: false,
+        failure_class: None,
+        usage_limit_reset_at_ms: None,
+        finished_at_ms: 1,
+    };
+    for event in [terminal.clone(), terminal] {
+        ok_or_panic(
+            state
+                .store
+                .append_durable_event(&thread.id, None, event)
+                .await,
+            "commit turn event",
+        );
+    }
+    for _ in 0..2 {
+        let (headers, body) = some_or_panic(
+            ok_or_panic(
+                tokio::time::timeout(Duration::from_secs(5), received_rx.recv()).await,
+                "await ntfy publish",
+            ),
+            "ntfy publish",
+        );
+        assert_eq!(body, "Run failed");
+        assert_eq!(
+            headers.get("Title").and_then(|value| value.to_str().ok()),
+            Some("Run failed")
+        );
+        assert_eq!(
+            headers.get("Tags").and_then(|value| value.to_str().ok()),
+            Some("turn_failed")
+        );
+        let link = format!("kingscode://thread/{}/{}", state.environment_id, thread.id);
+        assert_eq!(
+            headers.get("Click").and_then(|value| value.to_str().ok()),
+            Some(link.as_str())
+        );
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), received_rx.recv())
+            .await
+            .is_err()
+    );
+    handle.shutdown().await;
+    ntfy_task.abort();
+}

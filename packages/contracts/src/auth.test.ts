@@ -4,6 +4,7 @@ import * as Schema from "effect/Schema";
 import {
   AuthEnvironmentScopes,
   AuthEnvironmentScope,
+  AuthPushTokenRegistrationRequest,
   authScopeRequiredResponse,
   AuthGrantScopes,
   AuthStandardClientScopes,
@@ -13,6 +14,19 @@ import {
 } from "./auth.ts";
 
 describe("authorization grants", () => {
+  it("validates push-token registration contracts", () => {
+    const decode = Schema.decodeUnknownSync(AuthPushTokenRegistrationRequest);
+    const token = "a".repeat(64);
+    expect(decode({ platform: "apns", token, label: "Phone" })).toEqual({
+      platform: "apns",
+      token,
+      label: "Phone",
+    });
+    expect(() => decode({ platform: "ios", token })).toThrow();
+    expect(() => decode({ platform: "fcm", token: "  " })).toThrow();
+    expect(() => decode({ platform: "apns", token, label: "x".repeat(121) })).toThrow();
+  });
+
   it("decodes legacy review credentials without offering them in new grants", () => {
     const decodeAuthEnvironmentScopes = Schema.decodeSync(AuthEnvironmentScopes);
 

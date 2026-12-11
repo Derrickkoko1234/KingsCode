@@ -9,8 +9,10 @@ import {
   exchangeRemoteDpopAccessToken,
   issueRemoteDpopWebSocketTicket,
   issueRemoteWebSocketTicket,
+  registerRemotePushToken,
   resolveRemoteDpopWebSocketConnectionUrl,
   resolveRemoteWebSocketConnectionUrl,
+  unregisterRemotePushToken,
 } from "./remote.ts";
 import * as ClientCapabilities from "../platform/capabilities.ts";
 import * as RpcHttp from "../rpc/http.ts";
@@ -75,6 +77,40 @@ const expectFetchCall = (
 };
 
 describe("remote environment authorization", () => {
+  it.effect("posts push token registration and removal with the paired client's bearer", () => {
+    const fetch = recordedFetch(
+      Response.json({ registered: true, platform: "apns" }),
+      Response.json({ unregistered: true }),
+    );
+    const credentials = {
+      httpBaseUrl: "https://daemon.example",
+      bearerToken: "paired-client",
+    };
+    const registration = { platform: "apns", token: "a".repeat(64), label: "Phone" } as const;
+    return Effect.gen(function* () {
+      expect(yield* registerRemotePushToken({ ...credentials, registration })).toEqual({
+        registered: true,
+        platform: "apns",
+      });
+      expect(yield* unregisterRemotePushToken({ ...credentials, platform: "apns" })).toEqual({
+        unregistered: true,
+      });
+      const headers = { authorization: "Bearer paired-client" };
+      expectFetchCall(fetch.calls, 1, {
+        url: "https://daemon.example/api/auth/push-token",
+        method: "POST",
+        headers,
+        body: JSON.stringify(registration),
+      });
+      expectFetchCall(fetch.calls, 2, {
+        url: "https://daemon.example/api/auth/push-token/unregister",
+        method: "POST",
+        headers,
+        body: JSON.stringify({ platform: "apns" }),
+      });
+    }).pipe(provideRemoteHttp(fetch.fetchFn));
+  });
+
   it.effect("exchanges managed credentials and admits websocket requests with DPoP", () =>
     Effect.gen(function* () {
       const fetch = recordedFetch(

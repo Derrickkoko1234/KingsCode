@@ -1606,7 +1606,9 @@ function driverForAgentId(agentId: string): ProviderDriverKind {
  * rest. Throws if a value fails the schema.
  */
 function encodeUiServerSettings(settings: ServerSettings) {
-  return Schema.encodeSync(ServerSettings)(settings);
+  const { outboundNotifications: _outboundNotifications, ...encoded } =
+    Schema.encodeSync(ServerSettings)(settings);
+  return encoded;
 }
 
 const decodeProviderInstanceOverlay = Schema.decodeUnknownOption(ProviderInstanceConfig);
@@ -2658,6 +2660,8 @@ export function mapSystemToServerConfig(
     },
     settings: {
       ...serverSettings,
+      outboundNotifications:
+        appSettings.outboundNotifications ?? DEFAULT_SERVER_SETTINGS.outboundNotifications,
       providerInstances: providerInstancesFromAgents(
         configuredAgents,
         serverSettings.providerInstances,
@@ -11409,7 +11413,11 @@ export function createKingsCodeRpcSessionLayer(
                 : undefined;
               // The daemon's ACP agent list owns provider instances, apart from the UI overlay
               // kept with the other local settings.
-              const { providerInstances: _providerInstances, ...otherSettings } = patch ?? {};
+              const {
+                providerInstances: _providerInstances,
+                outboundNotifications: requestedOutboundNotifications,
+                ...otherSettings
+              } = patch ?? {};
               const providerOverlays = (() => {
                 if (!providerInstanceMutation) return cachedServerSettings.providerInstances;
                 const { [providerInstanceMutation.instanceId]: _replaced, ...others } =
@@ -11474,22 +11482,32 @@ export function createKingsCodeRpcSessionLayer(
                 typeof otherSettings.worktreesDirectory === "string"
                   ? otherSettings.worktreesDirectory.trim() || null
                   : undefined;
-              const saveWorktreesDir =
-                nextWorktreesDir === undefined ||
-                nextWorktreesDir === (cachedAppSettings.worktreesDir ?? null)
-                  ? Effect.void
-                  : runDaemonRpc<SystemSettingsSetResult>("system.settings_set", {
-                      settings: { ...cachedAppSettings, worktreesDir: nextWorktreesDir },
-                    }).pipe(
-                      Effect.tap((saved) =>
-                        Effect.sync(() => {
-                          cachedAppSettings = saved.settings;
-                        }),
-                      ),
-                    );
+              const saveAppSettings = Effect.suspend(() => {
+                const updatesWorktrees =
+                  nextWorktreesDir !== undefined &&
+                  nextWorktreesDir !== (cachedAppSettings.worktreesDir ?? null);
+                if (!updatesWorktrees && requestedOutboundNotifications === undefined) {
+                  return Effect.void;
+                }
+                return runDaemonRpc<SystemSettingsSetResult>("system.settings_set", {
+                  settings: {
+                    ...cachedAppSettings,
+                    ...(updatesWorktrees ? { worktreesDir: nextWorktreesDir } : {}),
+                    ...(requestedOutboundNotifications === undefined
+                      ? {}
+                      : { outboundNotifications: requestedOutboundNotifications }),
+                  },
+                }).pipe(
+                  Effect.tap((saved) =>
+                    Effect.sync(() => {
+                      cachedAppSettings = saved.settings;
+                    }),
+                  ),
+                );
+              });
               // Saved before the cache changes, so a failed save leaves the UI on the old values.
               return saveAgents.pipe(
-                Effect.andThen(() => saveWorktreesDir),
+                Effect.andThen(saveAppSettings),
                 Effect.andThen(() => {
                   // Merged like the T3 server does, so per-project overrides, `null` removals and
                   // model favorites / hidden / order changes are applied rather than overwritten.

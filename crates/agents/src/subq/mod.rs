@@ -1365,6 +1365,11 @@ impl TurnRunner {
             }
         };
         let approval_id = approval.id.clone();
+        let auto_decision = match verdict {
+            RuleVerdict::Allow => Some(ApprovalDecision::AllowOnce),
+            RuleVerdict::Deny => Some(ApprovalDecision::Deny),
+            RuleVerdict::Ask => None,
+        };
         let requested = DurableEvent::PermissionRequested {
             thread_id: thread_id.clone(),
             turn_id: Some(turn_id.clone()),
@@ -1373,6 +1378,7 @@ impl TurnRunner {
             summary: approval.summary,
             payload: approval.payload,
             rule_candidate: approval.rule_candidate,
+            auto_resolved: auto_decision.is_some().then_some(true),
         };
         let resolved = |status, decision| DurableEvent::PermissionResolved {
             thread_id: thread_id.clone(),
@@ -1382,11 +1388,6 @@ impl TurnRunner {
             decision,
         };
 
-        let auto_decision = match verdict {
-            RuleVerdict::Allow => Some(ApprovalDecision::AllowOnce),
-            RuleVerdict::Deny => Some(ApprovalDecision::Deny),
-            RuleVerdict::Ask => None,
-        };
         if let Some(decision) = auto_decision {
             self.recorder.append(requested).await;
             if let Err(err) = shared

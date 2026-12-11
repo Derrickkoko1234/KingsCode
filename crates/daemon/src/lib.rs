@@ -29,6 +29,7 @@ pub mod mcp;
 pub mod middleware;
 pub mod native_child_work;
 pub mod notifications;
+mod outbound_notifications;
 mod peer_access;
 mod peer_identity;
 mod peer_links;
@@ -297,6 +298,11 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
 
     let api_access_read_router = Router::new()
         .route("/auth/clients", get(auth_http::list_clients_handler))
+        .route("/auth/push-token", post(auth_http::register_push_token))
+        .route(
+            "/auth/push-token/unregister",
+            post(auth_http::unregister_push_token),
+        )
         .route(
             "/exposure/endpoints",
             get(auth_http::exposure_endpoints_handler),
@@ -462,6 +468,7 @@ pub struct DaemonHandle {
     lock: Mutex<Option<DaemonLock>>,
     shutdown_tx: Mutex<Option<oneshot::Sender<()>>>,
     server_task: Mutex<Option<JoinHandle<()>>>,
+    outbound_notifications_task: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl DaemonHandle {
@@ -693,6 +700,7 @@ impl DaemonHandle {
         {
             return Err(DaemonError::Internal(err));
         }
+        let outbound_notifications_task = outbound_notifications::spawn(&state);
         scheduler::spawn_scheduler_loop(Arc::clone(&state));
         workflows::spawn_workflow_loop(Arc::clone(&state));
         automation_events::spawn_automation_event_loops(Arc::clone(&state));
@@ -731,6 +739,7 @@ impl DaemonHandle {
             lock: Mutex::new(Some(lock)),
             shutdown_tx: Mutex::new(Some(shutdown_tx)),
             server_task: Mutex::new(Some(server_task)),
+            outbound_notifications_task: Mutex::new(Some(outbound_notifications_task)),
         }))
     }
 
@@ -751,6 +760,11 @@ impl DaemonHandle {
     pub async fn shutdown(&self) {
         if self.state.shutting_down.swap(true, Ordering::SeqCst) {
             return;
+        }
+        let outbound_notifications_task = self.outbound_notifications_task.lock().take();
+        if let Some(task) = outbound_notifications_task {
+            task.abort();
+            let _ = task.await;
         }
         self.state.auth.previews.clear();
 

@@ -23,7 +23,11 @@ import type {
   NotificationActResult,
   NotificationListResult,
 } from "@kingscode/protocol";
-import { bootstrapRemoteBearerSession } from "@t3tools/client-runtime/authorization";
+import {
+  bootstrapRemoteBearerSession,
+  registerRemotePushToken,
+  unregisterRemotePushToken,
+} from "@t3tools/client-runtime/authorization";
 import { BearerConnectionTarget, ConnectionBlockedError } from "@t3tools/client-runtime/connection";
 import { fetchRemoteEnvironmentDescriptor } from "@t3tools/client-runtime/environment";
 import {
@@ -41,6 +45,7 @@ import {
   DEFAULT_MAX_TERMINAL_BUFFER_BYTES,
   ORCHESTRATION_V2_WS_METHODS,
   WS_METHODS,
+  type AuthPushTokenUnregistrationRequest,
   type GitRunStackedActionResult,
   type OrchestrationV2ShellSnapshot,
   type TerminalSummary,
@@ -59,7 +64,9 @@ import { fetch } from "expo/fetch";
 import { Platform } from "react-native";
 
 import { createPreviewProxy } from "./devServerPreview.ts";
+import { readCredential } from "./environmentStorage.ts";
 import { mobileKingsCodePlatform } from "./mobileKingsCodePlatform.ts";
+import type { PushRegistration } from "./pushAlerts.ts";
 import { resolveMobilePairingTarget, RouteUnavailableError, tryRoutes } from "./routes.ts";
 import type { PairingInput, RouteDiagnostic } from "./routes.ts";
 import type { SavedEnvironment } from "./savedEnvironments.ts";
@@ -145,6 +152,35 @@ function readDescriptor(url: URL, signal?: AbortSignal) {
     }).pipe(Effect.provide(httpClient)),
     { signal },
   );
+}
+
+/** Updates this pairing's native push registration on a verified route. */
+export async function updateDaemonPushRegistration(
+  environment: SavedEnvironment,
+  platform: AuthPushTokenUnregistrationRequest["platform"],
+  registration: PushRegistration,
+  signal?: AbortSignal,
+) {
+  const bearerToken = await readCredential(environment.id);
+  if (!bearerToken) return false;
+  const result = await tryRoutes(
+    environment.routes,
+    async (url) => {
+      const descriptor = await readDescriptor(url, signal);
+      if (descriptor.environmentId !== environment.id) {
+        throw new RouteUnavailableError("This address belongs to a different KingsCode machine.");
+      }
+      const input = { httpBaseUrl: url.origin, bearerToken, timeoutMs: HTTP_TIMEOUT_MS };
+      const update = registration
+        ? registerRemotePushToken({ ...input, registration }).pipe(Effect.asVoid)
+        : unregisterRemotePushToken({ ...input, platform }).pipe(Effect.asVoid);
+      await Effect.runPromise(update.pipe(Effect.provide(httpClient)), { signal });
+      return true;
+    },
+    () => {},
+    signal,
+  );
+  return result === true;
 }
 
 /** Opens a bearer RPC session and returns its first shell and thread subscriptions. */

@@ -29,6 +29,7 @@
         }
       ],
       "expo-secure-store",
+      ["expo-notifications", { "defaultChannel": "alerts" }],
       "./plugins/withDaemonWebSocket",
       [
         "expo-image-picker",

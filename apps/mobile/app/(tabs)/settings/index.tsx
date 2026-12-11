@@ -13,8 +13,9 @@ import { useMobileEnvironments } from "../../../src/mobileEnvironments.tsx";
 
 export default function SettingsScreen() {
   const colors = useBrowserColors();
-  const { environments, connections, isLoading, storageError, clearCache } =
+  const { environments, connections, isLoading, storageError, clearCache, pushAlerts } =
     useMobileEnvironments();
+  const pushEnabled = pushAlerts.preference === "enabled";
   const [cacheStatus, setCacheStatus] = useState<"idle" | "clearing" | "cleared" | "error">("idle");
 
   async function clearSnapshots() {
@@ -73,6 +74,37 @@ export default function SettingsScreen() {
       <Text style={[styles.note, { color: colors.muted }]}>
         Tap a computer to manage its authorized devices or see connection details.
       </Text>
+
+      {pushAlerts.available && (
+        <>
+          <Text accessibilityRole="header" style={[browserStyles.heading, { color: colors.muted }]}>
+            Notifications
+          </Text>
+          <View style={[styles.notificationRows, { backgroundColor: colors.line }]}>
+            <BrowserRow
+              grouped
+              icon={pushEnabled ? "bell.slash" : "bell"}
+              title={pushEnabled ? "Turn off push alerts" : "Enable push alerts"}
+              disabled={pushAlerts.busy || pushAlerts.preference === undefined}
+              onPress={() => void pushAlerts.changePreference(pushEnabled ? "disabled" : "enabled")}
+            />
+            {pushEnabled && pushAlerts.blocked && (
+              <BrowserRow
+                grouped
+                icon="gearshape"
+                title="Open system notification settings"
+                disabled={pushAlerts.busy}
+                onPress={() => void pushAlerts.changePreference("enabled")}
+              />
+            )}
+          </View>
+          {pushAlerts.error && (
+            <Text accessibilityRole="alert" style={[styles.note, { color: colors.danger }]}>
+              {pushAlerts.error}
+            </Text>
+          )}
+        </>
+      )}
 
       <Text accessibilityRole="header" style={[browserStyles.heading, { color: colors.muted }]}>
         Providers
@@ -138,6 +170,12 @@ const styles = StyleSheet.create({
   status: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 },
   detail: { fontSize: 14 },
   note: { fontSize: 13, paddingHorizontal: spacing.xs, paddingTop: spacing.xs },
+  notificationRows: {
+    borderRadius: 18,
+    borderCurve: "continuous",
+    overflow: "hidden",
+    gap: StyleSheet.hairlineWidth,
+  },
   aboutRow: {
     minHeight: 52,
     borderRadius: 18,

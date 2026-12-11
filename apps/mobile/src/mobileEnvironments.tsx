@@ -1,5 +1,6 @@
 // Shares the saved environments and their live connections across router screens.
 import * as Linking from "expo-linking";
+import * as Notifications from "expo-notifications";
 import type { OrchestrationV2ThreadProjection } from "@t3tools/contracts";
 import {
   useGlobalSearchParams,
@@ -38,9 +39,10 @@ import {
   type OfflineSnapshot,
   type OfflineThreadAccess,
 } from "./offlineSnapshots.ts";
-import { isPairingLink, type PairingInput } from "./routes.ts";
+import { isPairingLink, resolvePushNotificationRoute, type PairingInput } from "./routes.ts";
 import type { SavedEnvironment } from "./savedEnvironments.ts";
 import { getThreadAlerts, type ThreadAlert } from "./threadAlerts.ts";
+import { usePushAlerts } from "./usePushAlerts.ts";
 import { watchEnvironment, type ConnectionSnapshot } from "./watchEnvironment.ts";
 
 interface MobileEnvironments {
@@ -63,6 +65,10 @@ interface MobileEnvironments {
   readonly storageError: string | null;
   readonly incomingPairingUrl: string | null;
   readonly clearIncomingPairingUrl: () => void;
+  readonly pushAlerts: Pick<
+    ReturnType<typeof usePushAlerts>,
+    "available" | "preference" | "blocked" | "busy" | "error" | "changePreference"
+  >;
   readonly pair: (input: PairingInput) => Promise<void>;
   readonly forget: (id: string, expectedEnvironment?: SavedEnvironment) => Promise<void>;
   readonly refresh: (environmentId?: string) => Promise<void>;
@@ -92,12 +98,15 @@ export function MobileEnvironmentsProvider({ children }: { readonly children: Re
   const [isLoading, setIsLoading] = useState(true);
   const [storageError, setStorageError] = useState<string | null>(null);
   const [incomingPairingUrl, setIncomingPairingUrl] = useState<string | null>(null);
+  const [pendingPushLink, setPendingPushLink] = useState<string | null>(null);
+  const [firstPairingCompleted, setFirstPairingCompleted] = useState(false);
   const isUpdating = useRef(false);
   const currentEnvironments = useRef<readonly SavedEnvironment[]>([]);
   const watchers = useRef(new Map<string, ReturnType<typeof watchEnvironment>>()).current;
   const router = useRouter();
   const pathname = usePathname();
   const navigationKey = useRootNavigationState()?.key;
+  const pushAlerts = usePushAlerts(environments, firstPairingCompleted, pathname === "/pair");
   const isViewingThread = useSegments()[0] === "thread";
   const { environmentId, threadId } = useGlobalSearchParams<{
     environmentId?: string;
@@ -176,8 +185,48 @@ export function MobileEnvironmentsProvider({ children }: { readonly children: Re
   const clearIncomingPairingUrl = useCallback(() => setIncomingPairingUrl(null), []);
 
   useEffect(() => {
-    if (navigationKey && incomingPairingUrl && pathname !== "/pair") router.navigate("/pair");
-  }, [navigationKey, incomingPairingUrl, pathname, router]);
+    if (!pushAlerts.available) return;
+    let lastResponseKey: string | undefined;
+    function receiveResponse(response: Notifications.NotificationResponse) {
+      const { date, request } = response.notification;
+      const responseKey = `${request.identifier}:${date}`;
+      Notifications.clearLastNotificationResponse();
+      // The cached launch response can also be delivered by the listener.
+      if (responseKey === lastResponseKey) return;
+      lastResponseKey = responseKey;
+      if (response.actionIdentifier !== Notifications.DEFAULT_ACTION_IDENTIFIER) return;
+      const { trigger } = request;
+      if (!trigger || !("type" in trigger) || trigger.type !== "push") return;
+      // Expo exposes raw APNs fields under trigger.payload and direct FCM data on content.
+      const deepLink: unknown = trigger.payload?.deepLink ?? request.content.data?.deepLink;
+      if (typeof deepLink === "string") setPendingPushLink(deepLink);
+    }
+    const subscription = Notifications.addNotificationResponseReceivedListener(receiveResponse);
+    const initial = Notifications.getLastNotificationResponse();
+    if (initial) receiveResponse(initial);
+    return () => subscription.remove();
+  }, [pushAlerts.available]);
+
+  useEffect(() => {
+    if (!navigationKey) return;
+    if (incomingPairingUrl && pathname !== "/pair") {
+      router.navigate("/pair");
+      return;
+    }
+    if (!isLoading && !incomingPairingUrl && pendingPushLink !== null) {
+      setPendingPushLink(null);
+      const route = resolvePushNotificationRoute(pendingPushLink, environments);
+      if (route) router.navigate(route);
+    }
+  }, [
+    navigationKey,
+    incomingPairingUrl,
+    pathname,
+    router,
+    isLoading,
+    pendingPushLink,
+    environments,
+  ]);
 
   function beginUpdate() {
     if (isLoading || storageError)
@@ -197,11 +246,19 @@ export function MobileEnvironmentsProvider({ children }: { readonly children: Re
     try {
       const { environment, credential } = await pairWithDaemon(input);
       const previous = currentEnvironments.current;
-      const next = previous.some(({ id }) => id === environment.id)
+      const replaced = previous.find(({ id }) => id === environment.id);
+      const next = replaced
         ? previous.map((entry) => (entry.id === environment.id ? environment : entry))
         : [...previous, environment];
       try {
-        await save(environment.id, credential, next);
+        const savePairing = () => save(environment.id, credential, next);
+        if (replaced) {
+          // Release the previous client's token while its bearer is still available.
+          await pushAlerts.releaseRegistration(replaced, savePairing, environment);
+        } else {
+          await savePairing();
+        }
+        if (previous.length === 0) setFirstPairingCompleted(true);
       } catch {
         throw new Error("Could not save the machine. Get a new pairing code and try again.");
       }
@@ -215,12 +272,21 @@ export function MobileEnvironmentsProvider({ children }: { readonly children: Re
     if (expectedEnvironment && !currentEnvironments.current.includes(expectedEnvironment)) return;
     beginUpdate();
     try {
-      await forgetOfflineEnvironment(id, () =>
-        save(
-          id,
-          null,
-          currentEnvironments.current.filter((entry) => entry.id !== id),
-        ),
+      const environment = currentEnvironments.current.find((entry) => entry.id === id);
+      if (!environment) return;
+      // Remote logout already removed the token when it supplied the expected environment.
+      const online = !expectedEnvironment && connections[id]?.status === "connected";
+      await pushAlerts.releaseRegistration(
+        environment,
+        () =>
+          forgetOfflineEnvironment(id, () =>
+            save(
+              id,
+              null,
+              currentEnvironments.current.filter((entry) => entry.id !== id),
+            ),
+          ),
+        online ? environment : undefined,
       );
       setLastKnownShells((previous) => {
         const next = new Map(previous);
@@ -346,6 +412,7 @@ export function MobileEnvironmentsProvider({ children }: { readonly children: Re
         storageError,
         incomingPairingUrl,
         clearIncomingPairingUrl,
+        pushAlerts,
         pair,
         forget,
         refresh,
@@ -357,6 +424,7 @@ export function MobileEnvironmentsProvider({ children }: { readonly children: Re
           key={environment.id}
           environment={environment}
           report={reportConnection}
+          syncPush={pushAlerts.syncMachine}
           watchers={watchers}
         />
       ))}
@@ -367,21 +435,27 @@ export function MobileEnvironmentsProvider({ children }: { readonly children: Re
 function EnvironmentConnection({
   environment,
   report,
+  syncPush,
   watchers,
 }: {
   readonly environment: SavedEnvironment;
   readonly report: (id: string, snapshot: ConnectionSnapshot, shellChanged: boolean) => void;
+  readonly syncPush: (environment: SavedEnvironment) => void;
   readonly watchers: Map<string, ReturnType<typeof watchEnvironment>>;
 }) {
   useEffect(() => {
-    const watcher = watchEnvironment(environment, (snapshot, shellChanged) =>
-      report(environment.id, snapshot, shellChanged),
-    );
+    let previousSession: ConnectionSnapshot["threadSession"];
+    const watcher = watchEnvironment(environment, (snapshot, shellChanged) => {
+      report(environment.id, snapshot, shellChanged);
+      if (snapshot.threadSession && snapshot.threadSession !== previousSession)
+        syncPush(environment);
+      previousSession = snapshot.threadSession;
+    });
     watchers.set(environment.id, watcher);
     return () => {
       watchers.delete(environment.id);
       watcher.stop();
     };
-  }, [environment, report, watchers]);
+  }, [environment, report, syncPush, watchers]);
   return null;
 }

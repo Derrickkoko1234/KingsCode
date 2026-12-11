@@ -89,7 +89,7 @@ fn build_preflight_response(request: &Request, allowed_origin: HeaderValue) -> R
     let res_headers = response.headers_mut();
     res_headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, allowed_origin);
     let methods = match request.uri().path() {
-        "/api/auth/push-token" => "POST, DELETE, OPTIONS",
+        "/api/auth/push-token" | "/api/auth/live-activity" => "POST, DELETE, OPTIONS",
         _ => "GET, POST, OPTIONS",
     };
     res_headers.insert(

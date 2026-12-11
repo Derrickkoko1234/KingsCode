@@ -5,6 +5,8 @@ import {
   AuthTokenExchangeGrantType,
   type ClientConnectionMethod,
   type AuthEnvironmentScope,
+  type AuthLiveActivityTokenRegistrationRequest,
+  type AuthLiveActivityTokenUnregistrationRequest,
   type AuthPushTokenRegistrationRequest,
   type AuthPushTokenUnregistrationRequest,
   type AuthWebSocketTicketResult,
@@ -208,6 +210,46 @@ export const unregisterRemotePushToken = Effect.fn(
     client.unregisterPushToken({
       headers: { authorization: `Bearer ${input.bearerToken}` },
       payload: { platform: input.platform },
+    }),
+  );
+});
+
+/** Registers or replaces this paired client's Live Activity token for a thread. */
+export const registerRemoteLiveActivityToken = Effect.fn(
+  "clientRuntime.authorization.registerRemoteLiveActivityToken",
+)(function* (input: {
+  readonly httpBaseUrl: string;
+  readonly bearerToken: string;
+  readonly registration: AuthLiveActivityTokenRegistrationRequest;
+  readonly timeoutMs?: number;
+}) {
+  const client = yield* makeEnvironmentHttpApiGroupClient(input.httpBaseUrl, "auth");
+  return yield* executeEnvironmentHttpRequest(
+    makeEnvironmentHttpApiUrlBuilder(input.httpBaseUrl).auth.registerLiveActivityToken(),
+    input.timeoutMs ?? DEFAULT_REMOTE_REQUEST_TIMEOUT_MS,
+    client.registerLiveActivityToken({
+      headers: { authorization: `Bearer ${input.bearerToken}` },
+      payload: input.registration,
+    }),
+  );
+});
+
+/** Unregisters this paired client's Live Activity token for a thread. */
+export const unregisterRemoteLiveActivityToken = Effect.fn(
+  "clientRuntime.authorization.unregisterRemoteLiveActivityToken",
+)(function* (input: {
+  readonly httpBaseUrl: string;
+  readonly bearerToken: string;
+  readonly threadId: AuthLiveActivityTokenUnregistrationRequest["threadId"];
+  readonly timeoutMs?: number;
+}) {
+  const client = yield* makeEnvironmentHttpApiGroupClient(input.httpBaseUrl, "auth");
+  return yield* executeEnvironmentHttpRequest(
+    makeEnvironmentHttpApiUrlBuilder(input.httpBaseUrl).auth.unregisterLiveActivityToken(),
+    input.timeoutMs ?? DEFAULT_REMOTE_REQUEST_TIMEOUT_MS,
+    client.unregisterLiveActivityToken({
+      headers: { authorization: `Bearer ${input.bearerToken}` },
+      payload: { threadId: input.threadId },
     }),
   );
 });

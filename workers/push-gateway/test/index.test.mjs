@@ -4,12 +4,19 @@ import assert from "node:assert/strict";
 import { generateKeyPairSync, randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
-import { canonicalOrigin, verifyPush } from "../src/contract.ts";
+import { canonicalOrigin, verifyDelivery } from "../src/contract.ts";
 import worker, { PushSender } from "../src/index.ts";
-import { apnsPayload, signedRequest, vector } from "./fixtures.mjs";
+import { apnsPayload, liveActivityPayload, signedRequest, vector } from "./fixtures.mjs";
 
 const now = () => vector.timestamp * 1000;
 const context = { waitUntil() {} };
+const liveActivityPath = "/v1/live-activity";
+const liveActivityUrl = vector.origin + liveActivityPath;
+const liveActivityRequest = {
+  body: JSON.stringify(liveActivityPayload),
+  url: liveActivityUrl,
+  path: liveActivityPath,
+};
 const authHeaders = [
   "X-KingsCode-Public-Key",
   "X-KingsCode-Timestamp",
@@ -18,7 +25,7 @@ const authHeaders = [
 ];
 
 function verify(request, clock = now) {
-  return verifyPush(request, vector.origin, clock);
+  return verifyDelivery(request, vector.origin, "/v1/push", clock);
 }
 
 describe("push wire contract", () => {
@@ -218,6 +225,86 @@ describe("push wire contract", () => {
   });
 });
 
+describe("Live Activity wire contract", () => {
+  it("requires the exact fields, token format, integer seconds and allowed event/status pairs", async () => {
+    const verifyActivity = (body) =>
+      verifyDelivery(
+        signedRequest({ ...liveActivityRequest, body }),
+        vector.origin,
+        liveActivityPath,
+        now,
+      );
+    for (const changes of [
+      { activityToken: null },
+      { activityToken: "b".repeat(30) },
+      { activityToken: "b".repeat(33) },
+      { activityToken: "b".repeat(514) },
+      { activityToken: "z".repeat(32) },
+      { activityToken: "b".repeat(33) + "\n" },
+      { event: "start" },
+      { event: "end", status: "running" },
+      { event: "end", status: "needs_action" },
+      { status: "completed" },
+      { status: "failed" },
+      { status: "other" },
+      { startedAt: 0.5 },
+      { startedAt: String(liveActivityPayload.startedAt) },
+      { timestamp: null },
+      { timestamp: 0.5 },
+      { timestamp: Number.MAX_SAFE_INTEGER + 1 },
+      { event: "end", status: "completed", timestamp: Number.MAX_SAFE_INTEGER },
+      { title: "Private thread title" },
+      { timestamp: undefined, title: "Private thread title" },
+      { timestamp: undefined },
+    ]) {
+      const body = JSON.stringify({ ...liveActivityPayload, ...changes });
+      assert.equal(await verifyActivity(body), 400, body);
+    }
+    assert.equal(
+      await verifyActivity('{"\\u0074imestamp":0,' + liveActivityRequest.body.slice(1)),
+      400,
+    );
+    assert.equal(await verifyActivity(vector.body), 400);
+
+    for (const [event, status] of [
+      ["update", "running"],
+      ["update", "needs_action"],
+      ["end", "completed"],
+      ["end", "failed"],
+    ]) {
+      const payload = { ...liveActivityPayload, event, status, activityToken: "aB".repeat(256) };
+      const body = JSON.stringify(payload).replace('"status"', '"\\u0073tatus"');
+      assert.deepEqual((await verifyActivity(body)).payload, payload);
+    }
+  });
+
+  it("binds the signature to the route and shares clock skew and durable replay", async (t) => {
+    const send = t.mock.fn(() => Response.json({ reason: "ExpiredToken" }, { status: 410 }));
+    const { deliver } = gateway(t, send);
+    assert.equal((await deliver({ ...liveActivityRequest, path: "/v1/push" })).status, 401);
+    assert.equal(
+      (await deliver({ ...liveActivityRequest, url: vector.origin + "/v1/push" })).status,
+      401,
+    );
+    assert.equal(
+      (await deliver({ ...liveActivityRequest, url: liveActivityUrl + "?" })).status,
+      404,
+    );
+    assert.equal(
+      (await deliver({ ...liveActivityRequest, timestamp: vector.timestamp - 301 })).status,
+      401,
+    );
+    assert.equal(send.mock.callCount(), 0);
+
+    const response = await deliver({ ...liveActivityRequest, timestamp: vector.timestamp - 300 });
+    assert.equal(response.status, 410);
+    assert.equal(response.headers.get("X-KingsCode-Error"), "token_unregistered");
+    assert.equal((await deliver(liveActivityRequest)).status, 410);
+    assert.equal((await deliver()).status, 409);
+    assert.equal(send.mock.callCount(), 1);
+  });
+});
+
 function sqliteStorage(t) {
   const db = new DatabaseSync(":memory:");
   t.after(() => db.close());
@@ -372,7 +459,11 @@ describe("sender Durable Object", () => {
     const statuses = (
       await Promise.all(
         Array.from({ length: 61 }, (_, index) =>
-          deliver(index === 0 ? {} : { requestId: randomUUID() }),
+          deliver(
+            index === 0
+              ? {}
+              : { ...(index % 2 === 0 ? liveActivityRequest : {}), requestId: randomUUID() },
+          ),
         ),
       )
     ).map((response) => response.status);

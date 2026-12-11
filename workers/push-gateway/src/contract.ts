@@ -2,8 +2,13 @@
 
 import { ed25519 } from "@noble/curves/ed25519";
 
-/** The only public path accepted and signed by the daemon. */
+/** The signed endpoint for alert notifications. */
 export const PUSH_PATH = "/v1/push";
+/** The signed endpoint for Live Activity updates and endings. */
+export const LIVE_ACTIVITY_PATH = "/v1/live-activity";
+/** How long ended Live Activities remain visible, in seconds. */
+export const LIVE_ACTIVITY_DISMISSAL_SECONDS = 900;
+type PushPath = typeof PUSH_PATH | typeof LIVE_ACTIVITY_PATH;
 const MAX_BODY_BYTES = 32 * 1024; // Fits even a fully JSON-escaped 4096-character FCM token.
 const CLOCK_SKEW_SECONDS = 300;
 const UUID = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
@@ -30,11 +35,24 @@ export interface PushPayload {
   collapseId: string;
 }
 
-interface VerifiedPush {
+/** ActivityKit state sent by the daemon, with timestamps in Unix seconds. */
+export type LiveActivityPayload = {
+  activityToken: string;
+  startedAt: number;
+  timestamp: number;
+} & (
+  | { event: "update"; status: "running" | "needs_action" }
+  | { event: "end"; status: "completed" | "failed" }
+);
+
+/** A validated alert or Live Activity payload ready for delivery. */
+export type DeliveryPayload = PushPayload | LiveActivityPayload;
+
+interface VerifiedDelivery {
   publicKey: string;
   requestId: string;
   digest: string;
-  payload: PushPayload;
+  payload: DeliveryPayload;
 }
 
 /** Encode digest, key, or JWT bytes without padding. */
@@ -122,7 +140,11 @@ async function readBody(request: Request) {
   }
 }
 
-function parsePayload(bytes: Uint8Array): PushPayload | null {
+function isApnsToken(value: unknown): value is string {
+  return typeof value === "string" && /^[0-9a-fA-F]{32,512}$/.test(value) && value.length % 2 === 0;
+}
+
+function parsePayload(bytes: Uint8Array, path: PushPath): DeliveryPayload | null {
   let json: string;
   let value: unknown;
   try {
@@ -131,14 +153,21 @@ function parsePayload(bytes: Uint8Array): PushPayload | null {
   } catch {
     return null;
   }
-  if (!value || typeof value !== "object" || Object.keys(value).length !== 6) return null;
+  if (!value || typeof value !== "object") return null;
+  // JSON.parse keeps the last duplicate member. Count the expected keys and string values.
+  const stringCount = json.match(/"(?:[^"\\]|\\.)*"/gs)?.length;
+  if (path === LIVE_ACTIVITY_PATH) {
+    if (Object.keys(value).length !== 5 || stringCount !== 8) return null;
+    return parseLiveActivity(value);
+  }
+  if (Object.keys(value).length !== 6 || stringCount !== 12) return null;
   const { platform, deviceToken, title, deepLink, eventKind, collapseId } =
     value as Partial<PushPayload>;
   if (
     (platform !== "apns" && platform !== "fcm") ||
     typeof deviceToken !== "string" ||
     !(platform === "apns"
-      ? /^[0-9a-fA-F]{32,512}$/.test(deviceToken) && deviceToken.length % 2 === 0
+      ? isApnsToken(deviceToken)
       : /^[A-Za-z0-9_:-]{16,4096}$/.test(deviceToken)) ||
     typeof eventKind !== "string" ||
     !Object.hasOwn(TITLES, eventKind) ||
@@ -150,17 +179,41 @@ function parsePayload(bytes: Uint8Array): PushPayload | null {
   ) {
     return null;
   }
-  // JSON.parse keeps the last duplicate member. Six string pairs have exactly 12 string literals.
-  if (json.match(/"(?:[^"\\]|\\.)*"/gs)?.length !== 12) return null;
   return { platform, deviceToken, title, deepLink, eventKind, collapseId };
 }
 
+function parseLiveActivity(value: object): LiveActivityPayload | null {
+  const { activityToken, event, status, startedAt, timestamp } =
+    value as Partial<LiveActivityPayload>;
+  if (
+    !isApnsToken(activityToken) ||
+    typeof startedAt !== "number" ||
+    !Number.isSafeInteger(startedAt) ||
+    typeof timestamp !== "number" ||
+    !Number.isSafeInteger(timestamp)
+  ) {
+    return null;
+  }
+  if (event === "update" && (status === "running" || status === "needs_action")) {
+    return { activityToken, event, status, startedAt, timestamp };
+  }
+  if (
+    event === "end" &&
+    (status === "completed" || status === "failed") &&
+    Number.isSafeInteger(timestamp + LIVE_ACTIVITY_DISMISSAL_SECONDS)
+  ) {
+    return { activityToken, event, status, startedAt, timestamp };
+  }
+  return null;
+}
+
 /** Return the authenticated delivery or the contract's rejection status. */
-export async function verifyPush(
+export async function verifyDelivery(
   request: Request,
   origin: string,
+  path: PushPath,
   now = Date.now,
-): Promise<VerifiedPush | 400 | 401> {
+): Promise<VerifiedDelivery | 400 | 401> {
   const auth = authentication(request.headers, now());
   if (!auth) return 401;
   const bytes = await readBody(request);
@@ -170,7 +223,7 @@ export async function verifyPush(
   const message = [
     "kingscode-push-v1",
     "POST",
-    PUSH_PATH,
+    path,
     origin,
     auth.timestamp,
     auth.requestId,
@@ -187,7 +240,7 @@ export async function verifyPush(
   } catch {
     return 401;
   }
-  const payload = parsePayload(bytes);
+  const payload = parsePayload(bytes, path);
   if (!payload) return 400;
   return { publicKey: auth.publicKey, requestId: auth.requestId, digest, payload };
 }

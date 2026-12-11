@@ -1,10 +1,10 @@
 //! SQLite persistence for remote-control pairing tokens (`auth_pairing_tokens`)
 //! and paired client sessions (`auth_clients`).
 //!
-//! Only SHA-256 hex hashes of pairing codes and bearer tokens are stored here;
-//! plaintext secrets are never persisted.
+//! Pairing codes and bearer tokens are stored only as SHA-256 hex hashes.
 
 use sqlx::{SqliteConnection, sqlite::SqliteRow};
+use uuid::Uuid;
 
 use crate::CoreError;
 use crate::store::{CoreStore, db_err, row_i64, row_opt_i64, row_opt_str, row_str};
@@ -38,6 +38,16 @@ pub struct NewPushTokenRegistration {
     pub token: String,
     pub label: Option<String>,
     pub now_ms: i64,
+}
+
+/// A paired client's Live Activity registration for a thread.
+#[derive(sqlx::FromRow)]
+pub struct LiveActivityRegistration {
+    /// Identifies this token generation and changes whenever the token changes.
+    pub id: String,
+    pub activity_token: String,
+    /// The most recent status accepted for this generation.
+    pub last_status: Option<String>,
 }
 
 fn row_to_push_token(row: &SqliteRow) -> Result<PushTokenRegistration, CoreError> {
@@ -899,6 +909,124 @@ impl CoreStore {
             Ok(done) => Ok(done.rows_affected() > 0),
             Err(err) => Err(db_err("remove invalid push token", err)),
         }
+    }
+
+    /// Registers a Live Activity for an existing thread, returning false for an inactive client.
+    /// Returns `CoreError::NotFound` when the thread is missing.
+    pub async fn register_live_activity(
+        &self,
+        client_id: &str,
+        thread_id: &str,
+        activity_token: &str,
+        now_ms: i64,
+    ) -> Result<bool, CoreError> {
+        match sqlx::query(
+            "INSERT INTO live_activity_registrations
+               (id, client_id, thread_id, activity_token, created_at_ms, updated_at_ms)
+             SELECT ?, id, ?, ?, ?, ? FROM auth_clients WHERE id = ? AND revoked_at_ms IS NULL
+               AND (expires_at_ms IS NULL OR expires_at_ms > ?)
+             ON CONFLICT(client_id, thread_id) DO UPDATE SET
+               id = CASE WHEN activity_token <> excluded.activity_token THEN excluded.id ELSE id END,
+               last_status = CASE WHEN activity_token <> excluded.activity_token THEN NULL ELSE last_status END,
+               activity_token = excluded.activity_token,
+               updated_at_ms = excluded.updated_at_ms",
+        )
+        .bind(Uuid::new_v4().to_string())
+        .bind(thread_id)
+        .bind(activity_token)
+        .bind(now_ms)
+        .bind(now_ms)
+        .bind(client_id)
+        .bind(now_ms)
+        .execute(self.db().writer())
+        .await
+        {
+            Ok(done) => Ok(done.rows_affected() > 0),
+            // The client comes from the SELECT, so the only missing reference can be the thread.
+            Err(sqlx::Error::Database(err)) if err.is_foreign_key_violation() => {
+                Err(CoreError::NotFound(format!("thread '{thread_id}'")))
+            }
+            Err(err) => Err(db_err("register live activity", err)),
+        }
+    }
+
+    /// Removes the registration owned by the given client for this thread, if any.
+    pub async fn unregister_live_activity(
+        &self,
+        client_id: &str,
+        thread_id: &str,
+    ) -> Result<(), CoreError> {
+        sqlx::query("DELETE FROM live_activity_registrations WHERE client_id = ? AND thread_id = ?")
+            .bind(client_id)
+            .bind(thread_id)
+            .execute(self.db().writer())
+            .await
+            .map(|_| ())
+            .map_err(|err| db_err("unregister live activity", err))
+    }
+
+    /// Lists current registrations for the thread whose clients are active and unexpired.
+    pub async fn list_active_live_activities(
+        &self,
+        thread_id: &str,
+        now_ms: i64,
+    ) -> Result<Vec<LiveActivityRegistration>, CoreError> {
+        sqlx::query_as::<_, LiveActivityRegistration>(
+            "SELECT r.id, r.activity_token, r.last_status FROM live_activity_registrations r
+             JOIN auth_clients c ON c.id = r.client_id WHERE r.thread_id = ?
+               AND c.revoked_at_ms IS NULL AND (c.expires_at_ms IS NULL OR c.expires_at_ms > ?)",
+        )
+        .bind(thread_id)
+        .bind(now_ms)
+        .fetch_all(self.db().reader())
+        .await
+        .map_err(|err| db_err("list active live activities", err))
+    }
+
+    /// Checks that this generation still exists and belongs to an active, unexpired client.
+    pub async fn is_active_live_activity_registration(
+        &self,
+        registration_id: &str,
+        now_ms: i64,
+    ) -> Result<bool, CoreError> {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM live_activity_registrations r
+             JOIN auth_clients c ON c.id = r.client_id WHERE r.id = ?
+               AND c.revoked_at_ms IS NULL AND (c.expires_at_ms IS NULL OR c.expires_at_ms > ?))",
+        )
+        .bind(registration_id)
+        .bind(now_ms)
+        .fetch_one(self.db().reader())
+        .await
+        .map_err(|err| db_err("check active live activity registration", err))
+    }
+
+    /// Removes the specified generation if it still exists, returning whether it was removed.
+    pub async fn remove_live_activity_registration(
+        &self,
+        registration_id: &str,
+    ) -> Result<bool, CoreError> {
+        sqlx::query("DELETE FROM live_activity_registrations WHERE id = ?")
+            .bind(registration_id)
+            .execute(self.db().writer())
+            .await
+            .map(|done| done.rows_affected() > 0)
+            .map_err(|err| db_err("remove live activity registration", err))
+    }
+
+    /// Records an accepted status for this generation, doing nothing if it was replaced or removed.
+    pub async fn record_live_activity_status(
+        &self,
+        registration_id: &str,
+        status: &str,
+    ) -> Result<(), CoreError> {
+        sqlx::query("UPDATE live_activity_registrations SET last_status = ? WHERE id = ?")
+            .bind(status)
+            .bind(registration_id)
+            .execute(self.db().writer())
+            .await
+            .map(|_| ())
+            .map_err(|err| db_err("record live activity status", err))
     }
 }
 

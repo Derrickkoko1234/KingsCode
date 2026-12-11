@@ -441,6 +441,7 @@ function ThreadDetail({
             />
           ) : (
             <ThreadComposer
+              environmentId={environmentId}
               threadId={threadId}
               session={actionSession}
               running={running}

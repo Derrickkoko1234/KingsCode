@@ -240,6 +240,21 @@ export type AuthPushTokenUnregistrationRequest = typeof AuthPushTokenUnregistrat
 export const AuthPushTokenUnregistrationResult = Schema.Struct({ unregistered: Schema.Boolean });
 export type AuthPushTokenUnregistrationResult = typeof AuthPushTokenUnregistrationResult.Type;
 
+const liveActivityThreadId = Schema.String.check(Schema.isGUID());
+
+export const AuthLiveActivityTokenRegistrationRequest = Schema.Struct({
+  threadId: liveActivityThreadId,
+  activityToken: Schema.String.check(Schema.isPattern(/^(?:[0-9a-fA-F]{2}){16,256}$/u)),
+});
+export type AuthLiveActivityTokenRegistrationRequest =
+  typeof AuthLiveActivityTokenRegistrationRequest.Type;
+
+export const AuthLiveActivityTokenUnregistrationRequest = Schema.Struct({
+  threadId: liveActivityThreadId,
+});
+export type AuthLiveActivityTokenUnregistrationRequest =
+  typeof AuthLiveActivityTokenUnregistrationRequest.Type;
+
 export const AuthClientPresentationMetadata = Schema.Struct({
   label: Schema.optionalKey(TrimmedNonEmptyString),
   deviceType: Schema.optionalKey(AuthClientMetadataDeviceType),

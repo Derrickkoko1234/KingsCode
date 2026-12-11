@@ -64,7 +64,8 @@ export default function NewThreadScreen() {
   const router = useRouter();
   const colors = useBrowserColors();
   const headerHeight = useHeaderHeight();
-  const { environments, connections, sharedDraft, clearSharedDraft } = useMobileEnvironments();
+  const { environments, connections, sharedDraft, clearSharedDraft, prepareAgentRun } =
+    useMobileEnvironments();
   const [initialShare] = useState(() =>
     sharedDraft?.id === params.shareId ? sharedDraft : undefined,
   );
@@ -203,9 +204,10 @@ export default function NewThreadScreen() {
         attachments.files,
         attachmentOptions,
       );
+      const threadId = ThreadId.make(randomUUID());
       const launch = buildLaunchThreadInput({
         commandId: CommandId.make(randomUUID()),
-        threadId: ThreadId.make(randomUUID()),
+        threadId,
         messageId: MessageId.make(randomUUID()),
         projectId: project.id,
         text: draft,
@@ -219,7 +221,9 @@ export default function NewThreadScreen() {
         await uploaded.discard();
         return;
       }
+      const startAgentRun = prepareAgentRun(environmentId, threadId);
       const result = await session.launchThread(launch);
+      startAgentRun();
       if (!mounted.current) return;
       attachments.clear();
       void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);

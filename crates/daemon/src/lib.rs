@@ -303,6 +303,10 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
             post(auth_http::register_push_token).delete(auth_http::unregister_push_token),
         )
         .route(
+            "/auth/live-activity",
+            post(auth_http::register_live_activity).delete(auth_http::unregister_live_activity),
+        )
+        .route(
             "/exposure/endpoints",
             get(auth_http::exposure_endpoints_handler),
         )

@@ -321,6 +321,10 @@ export function usePushAlerts(
 
   return {
     available: platform !== null,
+    liveActivityPushEnabled:
+      preference === undefined || (preference === "enabled" && permission === undefined)
+        ? undefined
+        : canRegister,
     preference,
     blocked: permission !== undefined && requiresSystemSettings(permission, preference),
     busy,

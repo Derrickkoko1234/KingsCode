@@ -197,6 +197,8 @@ function ThreadDetail({
   const project = (shell?.projects ?? browserShells.get(environmentId)?.data?.projects)?.find(
     ({ id }) => id === headerMetadata?.projectId,
   );
+  // The offline cache keeps only id and title; the composer needs the live project's settings.
+  const liveProject = shell?.projects.find(({ id }) => id === headerMetadata?.projectId);
   const runStatus =
     thread?.activityRunStatus ?? thread?.status ?? projection?.runs.at(-1)?.status ?? "idle";
   const running =
@@ -380,10 +382,10 @@ function ThreadDetail({
               session={actionSession}
               running={running}
               modelSelection={metadata.modelSelection}
-              project={project}
-              cwd={metadata.worktreePath ?? project?.workspaceRoot}
+              project={liveProject}
+              cwd={metadata.worktreePath ?? liveProject?.workspaceRoot}
               canCompact={Boolean(
-                project &&
+                liveProject &&
                 projection &&
                 thread?.pendingRuntimeRequest == null &&
                 hasCompactableConversation({

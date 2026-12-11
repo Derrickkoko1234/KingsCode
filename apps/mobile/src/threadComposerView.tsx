@@ -40,6 +40,7 @@ import {
 } from "./composerAttachmentsView.tsx";
 import { EffortPickerSheet, ModelPickerSheet } from "./ComposerModelPicker.tsx";
 import { textInputShortcut } from "./keyboardShortcuts.ts";
+import { useMobileEnvironments } from "./mobileEnvironments.tsx";
 import { findReasoningOption, selectableProviders, selectedOptionValue } from "./newThread.ts";
 import { buildMessageCommand } from "./threadComposer.ts";
 import {
@@ -57,6 +58,7 @@ const unsentDraftsByThreadId = new Map<string, string>();
 
 /** Keeps the draft available across reconnects and dispatches only through a live thread session. */
 export function ThreadComposer({
+  environmentId,
   threadId,
   session,
   running,
@@ -66,6 +68,7 @@ export function ThreadComposer({
   canCompact,
   unavailableMessage,
 }: {
+  readonly environmentId: string;
   readonly threadId: ThreadId;
   readonly session: ThreadSession | undefined;
   readonly running: boolean;
@@ -76,6 +79,7 @@ export function ThreadComposer({
   readonly unavailableMessage: string;
 }) {
   const colors = useBrowserColors();
+  const { prepareAgentRun } = useMobileEnvironments();
   const [draft, setDraft] = useState(() => unsentDraftsByThreadId.get(threadId) ?? "");
   useEffect(() => {
     if (draft === "") unsentDraftsByThreadId.delete(threadId);
@@ -180,7 +184,9 @@ export function ThreadComposer({
     savingModel.current = true;
     setIsSavingModel(true);
     try {
+      const startAgentRun = prepareAgentRun(environmentId, threadId);
       await session.dispatch(command);
+      startAgentRun();
     } catch (failure) {
       setError(failure instanceof Error ? failure.message : "Could not change the model.");
     } finally {

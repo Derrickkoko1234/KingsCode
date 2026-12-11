@@ -25,7 +25,9 @@ import type {
 } from "@kingscode/protocol";
 import {
   bootstrapRemoteBearerSession,
+  registerRemoteLiveActivityToken,
   registerRemotePushToken,
+  unregisterRemoteLiveActivityToken,
   unregisterRemotePushToken,
 } from "@t3tools/client-runtime/authorization";
 import { BearerConnectionTarget, ConnectionBlockedError } from "@t3tools/client-runtime/connection";
@@ -161,6 +163,49 @@ export async function updateDaemonPushRegistration(
   registration: PushRegistration,
   signal?: AbortSignal,
 ) {
+  return updateDaemonRegistration(
+    environment,
+    (input) =>
+      registration
+        ? registerRemotePushToken({ ...input, registration }).pipe(Effect.asVoid)
+        : unregisterRemotePushToken({ ...input, platform }).pipe(Effect.asVoid),
+    signal,
+  );
+}
+
+export async function updateDaemonLiveActivityRegistration(
+  environment: SavedEnvironment,
+  threadId: string,
+  activityToken: string | null,
+) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 15_000);
+  try {
+    return await updateDaemonRegistration(
+      environment,
+      (input) =>
+        activityToken === null
+          ? unregisterRemoteLiveActivityToken({ ...input, threadId })
+          : registerRemoteLiveActivityToken({
+              ...input,
+              registration: { threadId, activityToken },
+            }),
+      controller.signal,
+    );
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function updateDaemonRegistration(
+  environment: SavedEnvironment,
+  update: (input: {
+    readonly httpBaseUrl: string;
+    readonly bearerToken: string;
+    readonly timeoutMs: number;
+  }) => ReturnType<typeof registerRemoteLiveActivityToken>,
+  signal?: AbortSignal,
+) {
   const bearerToken = await readCredential(environment.id);
   if (!bearerToken) return false;
   const result = await tryRoutes(
@@ -171,10 +216,7 @@ export async function updateDaemonPushRegistration(
         throw new RouteUnavailableError("This address belongs to a different KingsCode machine.");
       }
       const input = { httpBaseUrl: url.origin, bearerToken, timeoutMs: HTTP_TIMEOUT_MS };
-      const update = registration
-        ? registerRemotePushToken({ ...input, registration }).pipe(Effect.asVoid)
-        : unregisterRemotePushToken({ ...input, platform }).pipe(Effect.asVoid);
-      await Effect.runPromise(update.pipe(Effect.provide(httpClient)), { signal });
+      await Effect.runPromise(update(input).pipe(Effect.provide(httpClient)), { signal });
       return true;
     },
     () => {},

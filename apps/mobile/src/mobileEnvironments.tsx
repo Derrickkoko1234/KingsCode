@@ -48,7 +48,9 @@ import { isPairingLink, resolvePushNotificationRoute, type PairingInput } from "
 import type { SavedEnvironment } from "./savedEnvironments.ts";
 import { readShareDraft } from "./shareDraft.ts";
 import { getThreadAlerts, type ThreadAlert } from "./threadAlerts.ts";
+import { useAgentRunActivities } from "./useAgentRunActivities.ts";
 import { usePushAlerts } from "./usePushAlerts.ts";
+import { supportsWidgets, WidgetSnapshots } from "./useWidgetSnapshots.tsx";
 import { watchEnvironment, type ConnectionSnapshot } from "./watchEnvironment.ts";
 
 type ShareDraft = ReturnType<typeof readShareDraft>;
@@ -75,6 +77,7 @@ interface MobileEnvironments {
   readonly clearIncomingPairingUrl: () => void;
   readonly sharedDraft: (ShareDraft & { readonly id: string }) | undefined;
   readonly clearSharedDraft: (id: string) => void;
+  readonly prepareAgentRun: ReturnType<typeof useAgentRunActivities>;
   readonly pushAlerts: Pick<
     ReturnType<typeof usePushAlerts>,
     "available" | "preference" | "blocked" | "busy" | "error" | "changePreference"
@@ -123,6 +126,10 @@ export function MobileEnvironmentsProvider({ children }: { readonly children: Re
   const pathname = usePathname();
   const navigationKey = useRootNavigationState()?.key;
   const pushAlerts = usePushAlerts(environments, firstPairingCompleted, pathname === "/pair");
+  const prepareAgentRun = useAgentRunActivities(
+    { environments, connections, pushEnabled: pushAlerts.liveActivityPushEnabled },
+    !isLoading && storageError === null,
+  );
   const isViewingThread = useSegments()[0] === "thread";
   const { environmentId, threadId } = useGlobalSearchParams<{
     environmentId?: string;
@@ -454,6 +461,7 @@ export function MobileEnvironmentsProvider({ children }: { readonly children: Re
         clearIncomingPairingUrl,
         sharedDraft,
         clearSharedDraft,
+        prepareAgentRun,
         pushAlerts,
         pair,
         forget,
@@ -461,6 +469,13 @@ export function MobileEnvironmentsProvider({ children }: { readonly children: Re
       }}
     >
       {children}
+      {supportsWidgets && !isLoading && storageError === null && (
+        <WidgetSnapshots
+          environments={environments}
+          connections={connections}
+          browserShells={browserShells}
+        />
+      )}
       {environments.map((environment) => (
         <EnvironmentConnection
           key={environment.id}

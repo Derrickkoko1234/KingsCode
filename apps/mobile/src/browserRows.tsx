@@ -132,6 +132,7 @@ export function BrowserRow({
   iconColor,
   children,
   disabled = false,
+  grouped = false,
 }: (
   | { readonly href: Href; readonly onPress?: never }
   | { readonly href?: never; readonly onPress: () => void }
@@ -142,6 +143,8 @@ export function BrowserRow({
   readonly iconColor?: string;
   readonly children?: ReactNode;
   readonly disabled?: boolean;
+  /** Fits inside a clipped inset group with its own row separators. */
+  readonly grouped?: boolean;
 }) {
   const colors = useBrowserColors();
   const router = useRouter();
@@ -155,6 +158,7 @@ export function BrowserRow({
       onPress={href === undefined ? onPress : () => router.push(href)}
       style={({ pressed }) => [
         styles.row,
+        grouped && styles.groupedRow,
         {
           backgroundColor: pressed ? colors.raised : colors.card,
           opacity: disabled ? 0.5 : 1,
@@ -307,6 +311,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: spacing.lg,
   },
   rowBody: { flex: 1, gap: spacing.xs },
+  groupedRow: { marginBottom: 0, borderRadius: 0 },
   title: { fontSize: 17, fontWeight: "600" },
   subtitle: { fontSize: 14 },
   chevron: { width: 13, height: 13 },

@@ -42,7 +42,8 @@ function readHostSystemLocale(): string | null {
   return window.desktopBridge?.getSystemLocale() ?? null;
 }
 
-const timestampLocale = resolveTimestampLocale(readHostSystemLocale());
+/** The desktop host's system locale, when supplied by the native bridge. */
+export const timestampLocale = resolveTimestampLocale(readHostSystemLocale());
 
 const WEEKDAY_INDEXES = [0, 1, 2, 3, 4, 5, 6] as const;
 type WeekdayIndex = (typeof WEEKDAY_INDEXES)[number];
@@ -189,33 +190,6 @@ export function formatShortTimestamp(
   const date = parseTimestampDate(isoDate);
   if (!date) return "";
   return getTimestampFormatter(timestampFormat, false, "UTC", locale).format(wallClockAsUtc(date));
-}
-
-const dateTimeFormatterCache = new Map<TimestampFormat, Intl.DateTimeFormat>();
-
-export function formatDateTimeTimestamp(isoDate: string, timestampFormat: TimestampFormat): string {
-  const date = parseTimestampDate(isoDate);
-  if (!date) return "";
-  let formatter = dateTimeFormatterCache.get(timestampFormat);
-  if (!formatter) {
-    formatter = new Intl.DateTimeFormat(timestampLocale, {
-      dateStyle: "medium",
-      timeStyle: "short",
-      ...(timestampFormat === "locale" ? {} : { hour12: timestampFormat === "12-hour" }),
-    });
-    dateTimeFormatterCache.set(timestampFormat, formatter);
-  }
-  return formatter.format(date);
-}
-
-/** A wall-clock `H:MM` or `HH:MM` that names no date or zone, such as a daily schedule's time. */
-export function formatTimeOfDay(timeOfDay: string, timestampFormat: TimestampFormat): string {
-  const match = /^(\d{1,2}):(\d{2})$/.exec(timeOfDay);
-  if (!match) return timeOfDay;
-  // Default-zone formatters run in UTC, so the host zone cannot shift the wall time.
-  return getTimestampFormatter(timestampFormat, false).format(
-    Date.UTC(2000, 0, 1, Number(match[1]), Number(match[2])),
-  );
 }
 
 const numericDateOptions: Intl.DateTimeFormatOptions = { month: "numeric", day: "numeric" };

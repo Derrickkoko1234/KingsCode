@@ -55,9 +55,12 @@ import type { PeerLinkSession } from "./watchPeerThread.ts";
 
 import type { AttachmentUploadSession } from "./composerAttachments.ts";
 import type { AuthorizedClientsSession } from "./authorizedClients.ts";
+import type { AutomationSession } from "./automations.ts";
 import type { PreviewTunnel } from "./devServerPreview.ts";
 
 export interface ThreadSession extends AttachmentUploadSession {
+  /** Reads and operates automations over the machine's existing socket. */
+  readonly automations: AutomationSession;
   readonly authorizedClients: AuthorizedClientsSession;
   readonly pullRequests: PullRequestSession;
   readonly peerLinks: PeerLinkSession;

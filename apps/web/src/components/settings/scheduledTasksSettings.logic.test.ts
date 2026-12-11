@@ -1,3 +1,4 @@
+import { scheduleLabel } from "@t3tools/client-runtime/scheduled-task-presentation";
 import {
   EnvironmentId,
   ProjectId,
@@ -22,7 +23,6 @@ import {
   defaultScheduledTaskProjectId,
   matchesScheduledTaskScope,
   scheduleFromDraft,
-  scheduleLabel,
   taskToDraft,
   unbindDraftFromThread,
 } from "./scheduledTasksSettings.logic";
@@ -435,25 +435,41 @@ function clock(hour12: boolean, hour: number, minute: number) {
 }
 
 it("appends the server zone only to fixed-time schedule labels", () => {
-  expect(scheduleLabel({ type: "fixed_time", timeOfDay: "16:31" }, "24-hour", "Etc/UTC")).toBe(
-    `Daily at ${clock(false, 16, 31)} UTC`,
-  );
-  expect(scheduleLabel({ type: "fixed_time", timeOfDay: "09:00" }, "24-hour")).toBe(
-    `Daily at ${clock(false, 9, 0)}`,
-  );
-  expect(scheduleLabel({ type: "interval", everyMs: 60_000 }, "24-hour", "Etc/UTC")).toBe(
-    "Every 1 min",
-  );
-  expect(scheduleLabel({ type: "webhook", signature: null }, "24-hour", "Etc/UTC")).toBe(
-    "On webhook",
-  );
+  expect(
+    scheduleLabel(
+      { type: "fixed_time", timeOfDay: "16:31" },
+      { timestampFormat: "24-hour", timeZone: "Etc/UTC" },
+    ),
+  ).toBe(`Daily at ${clock(false, 16, 31)} UTC`);
+  expect(
+    scheduleLabel({ type: "fixed_time", timeOfDay: "09:00" }, { timestampFormat: "24-hour" }),
+  ).toBe(`Daily at ${clock(false, 9, 0)}`);
+  expect(
+    scheduleLabel(
+      { type: "interval", everyMs: 60_000 },
+      { timestampFormat: "24-hour", timeZone: "Etc/UTC" },
+    ),
+  ).toBe("Every 1 min");
+  expect(
+    scheduleLabel(
+      { type: "webhook", signature: null },
+      { timestampFormat: "24-hour", timeZone: "Etc/UTC" },
+    ),
+  ).toBe("On webhook");
 });
 
 it("shows schedule times in the Time format setting", () => {
   const daily = { type: "fixed_time", timeOfDay: "17:30" } as const;
-  expect(scheduleLabel(daily, "24-hour")).toBe(`Daily at ${clock(false, 17, 30)}`);
-  expect(scheduleLabel(daily, "12-hour")).toBe(`Daily at ${clock(true, 17, 30)}`);
-  const midnight = scheduleLabel({ type: "fixed_time", timeOfDay: "0:05" }, "24-hour");
+  expect(scheduleLabel(daily, { timestampFormat: "24-hour" })).toBe(
+    `Daily at ${clock(false, 17, 30)}`,
+  );
+  expect(scheduleLabel(daily, { timestampFormat: "12-hour" })).toBe(
+    `Daily at ${clock(true, 17, 30)}`,
+  );
+  const midnight = scheduleLabel(
+    { type: "fixed_time", timeOfDay: "0:05" },
+    { timestampFormat: "24-hour" },
+  );
   expect(midnight).toBe(`Daily at ${clock(false, 0, 5)}`);
   // An h24 clock would print midnight as 24:05 in both the label and the helper.
   expect(midnight).not.toContain("24");
@@ -467,6 +483,8 @@ it("shows schedule times in the Time format setting", () => {
       timeStyle: "short",
       hour12,
     }).format(runAt);
-    expect(scheduleLabel(once, hour12 ? "12-hour" : "24-hour")).toBe(`Once, ${dateTime}`);
+    expect(scheduleLabel(once, { timestampFormat: hour12 ? "12-hour" : "24-hour" })).toBe(
+      `Once, ${dateTime}`,
+    );
   }
 });

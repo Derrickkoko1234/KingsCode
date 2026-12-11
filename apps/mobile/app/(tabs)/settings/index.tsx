@@ -84,6 +84,16 @@ export default function SettingsScreen() {
       />
 
       <Text accessibilityRole="header" style={[browserStyles.heading, { color: colors.muted }]}>
+        Automations
+      </Text>
+      <BrowserRow icon="clock" title="Scheduled tasks" href="/settings/scheduled-tasks" />
+      <BrowserRow
+        icon="point.3.connected.trianglepath.dotted"
+        title="Workflows"
+        href="/settings/workflows"
+      />
+
+      <Text accessibilityRole="header" style={[browserStyles.heading, { color: colors.muted }]}>
         Storage
       </Text>
       <BrowserRow

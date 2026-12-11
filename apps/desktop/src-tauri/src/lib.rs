@@ -1344,6 +1344,29 @@ fn build_macos_menu(app: &tauri::AppHandle) -> Result<Menu<tauri::Wry>, tauri::E
         .build()
 }
 
+/// Name of the bundle resource directory holding the built web app; must match the target in
+/// `tauri.web-ui.conf.json`.
+const WEB_UI_RESOURCE_DIR: &str = "web";
+
+/// Returns the bundled web app directory when this build ships one. Dev and plain cargo builds
+/// have no bundled copy, so the daemon stays API-only there.
+fn bundled_web_dir(app: &tauri::App) -> Option<PathBuf> {
+    let dir = match app.path().resource_dir() {
+        Ok(resources) => resources.join(WEB_UI_RESOURCE_DIR),
+        Err(err) => {
+            tracing::warn!(%err, "could not resolve the resource directory; web UI not served");
+            return None;
+        }
+    };
+    if kingscode_daemon::web_ui::has_index_html(&dir) {
+        tracing::info!(dir = %dir.display(), "serving the bundled web UI from the daemon");
+        Some(dir)
+    } else {
+        tracing::debug!(dir = %dir.display(), "no bundled web UI; daemon serves the API only");
+        None
+    }
+}
+
 fn resolve_data_dir(app: &tauri::App) -> Result<PathBuf, Box<dyn std::error::Error>> {
     if let Ok(dir) = app.path().app_data_dir() {
         return Ok(dir);
@@ -1558,6 +1581,9 @@ pub fn run() {
             // without HTTP MCP support.
             daemon_config.mcp_stdio_bridge =
                 kingscode_daemon::mcp_stdio_bridge::StdioBridgeCommand::current_exe();
+            // Release bundles ship the built web app as a resource so the daemon can serve it to
+            // browsers on this machine and, once network access is enabled, other devices.
+            daemon_config.web_dir = bundled_web_dir(app);
 
             // The daemon starts while the window and its boot splash load, instead of before them;
             // commands that need it (including `get_daemon_bootstrap`) wait on `daemon_rx`.

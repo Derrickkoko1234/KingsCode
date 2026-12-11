@@ -77,7 +77,7 @@ const expectFetchCall = (
 };
 
 describe("remote environment authorization", () => {
-  it.effect("posts push token registration and removal with the paired client's bearer", () => {
+  it.effect("registers and deletes a push token with the paired client's bearer", () => {
     const fetch = recordedFetch(
       Response.json({ registered: true, platform: "apns" }),
       Response.json({ unregistered: true }),
@@ -103,8 +103,8 @@ describe("remote environment authorization", () => {
         body: JSON.stringify(registration),
       });
       expectFetchCall(fetch.calls, 2, {
-        url: "https://daemon.example/api/auth/push-token/unregister",
-        method: "POST",
+        url: "https://daemon.example/api/auth/push-token",
+        method: "DELETE",
         headers,
         body: JSON.stringify({ platform: "apns" }),
       });

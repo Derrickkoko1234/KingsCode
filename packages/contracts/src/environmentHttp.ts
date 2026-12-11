@@ -651,7 +651,7 @@ class EnvironmentAuthHttpApi extends HttpApiGroup.make("auth")
     }).middleware(EnvironmentAuthenticatedAuth),
   )
   .add(
-    HttpApiEndpoint.post("unregisterPushToken", "/api/auth/push-token/unregister", {
+    HttpApiEndpoint.delete("unregisterPushToken", "/api/auth/push-token", {
       headers: OptionalBearerHeaders,
       payload: AuthPushTokenUnregistrationRequest,
       success: AuthPushTokenUnregistrationResult,

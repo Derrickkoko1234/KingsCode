@@ -298,10 +298,9 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
 
     let api_access_read_router = Router::new()
         .route("/auth/clients", get(auth_http::list_clients_handler))
-        .route("/auth/push-token", post(auth_http::register_push_token))
         .route(
-            "/auth/push-token/unregister",
-            post(auth_http::unregister_push_token),
+            "/auth/push-token",
+            post(auth_http::register_push_token).delete(auth_http::unregister_push_token),
         )
         .route(
             "/exposure/endpoints",

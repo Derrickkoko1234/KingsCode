@@ -1320,7 +1320,7 @@ pub async fn register_push_token(
         .into_response()
 }
 
-/// `POST /api/auth/push-token/unregister` — unregister this client's token for a platform.
+/// `DELETE /api/auth/push-token` — unregister this client's token for a platform.
 /// Requires `access:read`.
 pub async fn unregister_push_token(
     State(state): State<Arc<DaemonState>>,

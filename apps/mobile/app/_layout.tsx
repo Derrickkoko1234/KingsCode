@@ -1,13 +1,15 @@
 import { DarkTheme, DefaultTheme, Stack, ThemeProvider } from "expo-router";
-import { useColorScheme } from "react-native";
+import { useColorScheme, useWindowDimensions } from "react-native";
 
 import { useBrowserColors } from "../src/browserRows.tsx";
 import { MobileEnvironmentsProvider } from "../src/mobileEnvironments.tsx";
 import { glassHeaderOptions, solidHeaderOptions } from "../src/navigationOptions.ts";
 import { ThreadAlertBanner } from "../src/ThreadAlertBanner.tsx";
+import { usesThreadSplit } from "../src/threadSplit.ts";
 
 export default function RootLayout() {
   const colors = useBrowserColors();
+  const wide = usesThreadSplit(useWindowDimensions().width);
   // Native headers read their title and button colors from this theme; without it a dark
   // appearance draws dark titles on a dark bar.
   const baseTheme = useColorScheme() === "dark" ? DarkTheme : DefaultTheme;
@@ -57,7 +59,10 @@ export default function RootLayout() {
               ])
             }
           />
-          <Stack.Screen name="thread/[environmentId]/[threadId]" options={{ title: "Thread" }} />
+          <Stack.Screen
+            name="thread/[environmentId]/[threadId]"
+            options={{ title: "Thread", animation: wide ? "none" : "default" }}
+          />
           <Stack.Screen
             name="peer-thread/[viaEnvironmentId]/[peerEnvironmentId]/[threadId]"
             options={{ title: "Linked thread" }}

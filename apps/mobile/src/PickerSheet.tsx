@@ -5,6 +5,7 @@ import { useMemo, useState } from "react";
 import { Modal, Pressable, SectionList, StyleSheet, Text, TextInput, View } from "react-native";
 
 import { browserStyles, IconTile, spacing, useBrowserColors } from "./browserRows.tsx";
+import { textInputShortcut } from "./keyboardShortcuts.ts";
 
 export interface PickerOption {
   readonly id: string;
@@ -83,6 +84,9 @@ export function PickerSheet({
               placeholderTextColor={colors.muted}
               value={query}
               onChangeText={setQuery}
+              onKeyPress={({ nativeEvent }) => {
+                if (textInputShortcut(nativeEvent.key) === "dismiss") onClose();
+              }}
               style={[styles.searchInput, { color: colors.text }]}
             />
           </View>

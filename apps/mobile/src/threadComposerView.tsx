@@ -39,6 +39,7 @@ import {
   useComposerAttachments,
 } from "./composerAttachmentsView.tsx";
 import { EffortPickerSheet, ModelPickerSheet } from "./ComposerModelPicker.tsx";
+import { textInputShortcut } from "./keyboardShortcuts.ts";
 import { findReasoningOption, selectableProviders, selectedOptionValue } from "./newThread.ts";
 import { buildMessageCommand } from "./threadComposer.ts";
 import {
@@ -49,6 +50,10 @@ import {
 import { buildThreadModelSelectionCommand } from "./threadModelSelection.ts";
 import { useComposerConfig } from "./useComposerConfig.ts";
 import type { ThreadSession } from "./watchThread.ts";
+
+// Unsent text per thread. Crossing the split-view width (rotating an iPad mini, resizing in
+// multitasking) remounts the thread screen, so the draft has to outlive the component.
+const unsentDraftsByThreadId = new Map<string, string>();
 
 /** Keeps the draft available across reconnects and dispatches only through a live thread session. */
 export function ThreadComposer({
@@ -71,7 +76,11 @@ export function ThreadComposer({
   readonly unavailableMessage: string;
 }) {
   const colors = useBrowserColors();
-  const [draft, setDraft] = useState("");
+  const [draft, setDraft] = useState(() => unsentDraftsByThreadId.get(threadId) ?? "");
+  useEffect(() => {
+    if (draft === "") unsentDraftsByThreadId.delete(threadId);
+    else unsentDraftsByThreadId.set(threadId, draft);
+  }, [draft, threadId]);
   const [isSending, setIsSending] = useState(false);
   const [isStopping, setIsStopping] = useState(false);
   const [isSavingModel, setIsSavingModel] = useState(false);
@@ -411,6 +420,9 @@ export function ThreadComposer({
           placeholderTextColor={colors.muted}
           value={draft}
           onChangeText={changeDraft}
+          onKeyPress={({ nativeEvent }) => {
+            if (textInputShortcut(nativeEvent.key) === "dismiss") setIsSlashOpen(false);
+          }}
           selection={slashSelection}
           onSelectionChange={({ nativeEvent: { selection: current } }) => {
             if (current.start === slashSelection?.start && current.end === slashSelection.end) {

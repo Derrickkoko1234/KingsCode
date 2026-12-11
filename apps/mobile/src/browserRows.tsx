@@ -5,6 +5,7 @@ import { ActivityIndicator, Pressable, StyleSheet, Text, useColorScheme, View } 
 
 import { getRowStatus, type ThreadRowData } from "./inbox.ts";
 import type { ConnectionStatus } from "./reconnect.ts";
+import { threadScreenRoute } from "./threadSplit.ts";
 
 /**
  * The app palette for the current system appearance, matched to iOS system colors.
@@ -133,6 +134,7 @@ export function BrowserRow({
   children,
   disabled = false,
   grouped = false,
+  selected,
 }: (
   | { readonly href: Href; readonly onPress?: never }
   | { readonly href?: never; readonly onPress: () => void }
@@ -143,6 +145,8 @@ export function BrowserRow({
   readonly iconColor?: string;
   readonly children?: ReactNode;
   readonly disabled?: boolean;
+  /** Indicates the current detail in a split list. */
+  readonly selected?: boolean;
   /** Fits inside a clipped inset group with its own row separators. */
   readonly grouped?: boolean;
 }) {
@@ -153,14 +157,18 @@ export function BrowserRow({
   return (
     <Pressable
       accessibilityRole={href === undefined ? "button" : "link"}
-      accessibilityState={{ disabled }}
+      accessibilityState={{ disabled, selected }}
       disabled={disabled}
       onPress={href === undefined ? onPress : () => router.push(href)}
       style={({ pressed }) => [
         styles.row,
         grouped && styles.groupedRow,
         {
-          backgroundColor: pressed ? colors.raised : colors.card,
+          backgroundColor: pressed
+            ? colors.raised
+            : selected
+              ? withAlpha(colors.accent, 0.16)
+              : colors.card,
           opacity: disabled ? 0.5 : 1,
         },
       ]}
@@ -265,25 +273,33 @@ export function OfflineCacheIndicator({
   );
 }
 
-/** Links a thread to its machine-scoped details route. */
+/** Shows a thread and lets its list present it in the stack or the split detail. */
 export function ThreadRow({
   thread,
   nowMs,
   cachedAtMs,
+  selected,
+  onPress,
+  sourceProjectId,
 }: {
   readonly thread: ThreadRowData;
   readonly nowMs: number;
   readonly cachedAtMs?: number;
+  readonly selected?: boolean;
+  readonly onPress?: () => void;
+  readonly sourceProjectId?: string;
 }) {
   const colors = useBrowserColors();
+  const target = onPress
+    ? { onPress }
+    : {
+        href: threadScreenRoute(
+          { environmentId: thread.environmentId, threadId: thread.id },
+          sourceProjectId,
+        ),
+      };
   return (
-    <BrowserRow
-      href={{
-        pathname: "/thread/[environmentId]/[threadId]",
-        params: { environmentId: thread.environmentId, threadId: thread.id },
-      }}
-      title={thread.title}
-    >
+    <BrowserRow {...target} title={thread.title} selected={selected}>
       <Text numberOfLines={1} style={[styles.subtitle, { color: colors.muted }]}>
         {thread.projectTitle} · {thread.environmentLabel}
       </Text>

@@ -36,6 +36,7 @@ import {
   useComposerAttachments,
 } from "../src/composerAttachmentsView.tsx";
 import { EffortPickerSheet, ModelPickerSheet } from "../src/ComposerModelPicker.tsx";
+import { textInputShortcut } from "../src/keyboardShortcuts.ts";
 import { useMobileEnvironments } from "../src/mobileEnvironments.tsx";
 import {
   buildLaunchThreadInput,
@@ -46,6 +47,7 @@ import {
 } from "../src/newThread.ts";
 import { PickerSheet } from "../src/PickerSheet.tsx";
 import { CircleButton, ComposerSurface } from "../src/threadComposerView.tsx";
+import { threadScreenRoute } from "../src/threadSplit.ts";
 import { useComposerConfig } from "../src/useComposerConfig.ts";
 
 type Picker = "machine" | "project" | "model" | "effort" | "branch";
@@ -53,7 +55,11 @@ type Picker = "machine" | "project" | "model" | "effort" | "branch";
 const BRANCH_LIST_LIMIT = 100;
 
 export default function NewThreadScreen() {
-  const params = useLocalSearchParams<{ environmentId?: string; projectId?: string }>();
+  const params = useLocalSearchParams<{
+    environmentId?: string;
+    projectId?: string;
+    sourceProjectId?: string;
+  }>();
   const router = useRouter();
   const colors = useBrowserColors();
   const headerHeight = useHeaderHeight();
@@ -210,10 +216,14 @@ export default function NewThreadScreen() {
       attachments.clear();
       void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
       router.dismiss();
-      router.push({
-        pathname: "/thread/[environmentId]/[threadId]",
-        params: { environmentId, threadId: result.threadId },
-      });
+      router.push(
+        threadScreenRoute(
+          { environmentId, threadId: result.threadId },
+          environmentId === params.environmentId && project.id === params.sourceProjectId
+            ? project.id
+            : undefined,
+        ),
+      );
     } catch (failure) {
       void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
       setError(failure instanceof Error ? failure.message : "Could not start the thread.");
@@ -449,6 +459,11 @@ export default function NewThreadScreen() {
                 placeholderTextColor={colors.muted}
                 value={draft}
                 onChangeText={setDraft}
+                onKeyPress={({ nativeEvent }) => {
+                  if (!sending.current && textInputShortcut(nativeEvent.key) === "dismiss") {
+                    router.back();
+                  }
+                }}
                 style={[styles.input, { color: colors.text }]}
               />
               <CircleButton

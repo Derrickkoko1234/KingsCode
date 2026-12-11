@@ -1,0 +1,290 @@
+diff --git a/android/src/main/java/expo/modules/shareintent/ExpoShareIntentModule.kt b/android/src/main/java/expo/modules/shareintent/ExpoShareIntentModule.kt
+index ff5b1001e7bb3443482727cec48c22579465c73b..14bd2a237ed9e295281fb5e4ae9faa6173f6ccc0 100644
+--- a/android/src/main/java/expo/modules/shareintent/ExpoShareIntentModule.kt
++++ b/android/src/main/java/expo/modules/shareintent/ExpoShareIntentModule.kt
+@@ -24,14 +24,12 @@ import android.os.Bundle
+ import android.provider.DocumentsContract
+ import android.provider.OpenableColumns
+ import android.provider.MediaStore
+-import android.util.Log
+ import android.webkit.MimeTypeMap
+ import expo.modules.kotlin.exception.Exceptions
+ import expo.modules.kotlin.modules.Module
+ import expo.modules.kotlin.modules.ModuleDefinition
+ import java.io.File
+ import java.io.FileOutputStream
+-import java.util.Date
+ 
+ 
+ class ExpoShareIntentModule : Module() {
+@@ -56,23 +54,28 @@ class ExpoShareIntentModule : Module() {
+         }
+ 
+         @SuppressLint("Range")
+-        private fun getFileInfo(uri: Uri): Map<String, String?> {
++        private fun getFileInfo(uri: Uri): Map<String, String?>? = runCatching {
++            if (uri.scheme != ContentResolver.SCHEME_CONTENT) return@runCatching null
+             val resolver: ContentResolver? = instance?.currentActivity?.contentResolver
+                     ?: instance?.context?.contentResolver
+-            if (resolver == null) {
+-                notifyError("Cannot get resolver (getFileInfo)")
+-                return mapOf(
+-                    "contentUri" to uri.toString(),
+-                    "filePath" to instance?.getAbsolutePath(uri),
+-                )
++            if (resolver == null) return@runCatching null
++            var fileName: String? = null
++            var fileSize: String? = null
++            resolver.query(uri, null, null, null, null)?.use { result ->
++                if (result.moveToFirst()) {
++                    fileName = result.getColumnIndex(OpenableColumns.DISPLAY_NAME)
++                        .takeIf { it >= 0 }?.let { result.getString(it) }
++                    fileSize = result.getColumnIndex(OpenableColumns.SIZE)
++                        .takeIf { it >= 0 }?.let { result.getString(it) }
++                }
+             }
+-            val queryResult: Cursor = resolver.query(uri, null, null, null, null)!!
+-            queryResult.moveToFirst()
+-            val fileName = queryResult.getString(queryResult.getColumnIndex(OpenableColumns.DISPLAY_NAME))
+-            val fileSize = queryResult.getString(queryResult.getColumnIndex(OpenableColumns.SIZE))
+-            queryResult.close()
+ 
+-            val mimeType = resolver.getType(uri)!!
++            val mimeType = resolver.getType(uri) ?: return@runCatching null
++            val filePath = if (mimeType.startsWith("image/")) {
++                instance?.getDataColumn(uri, null, null) ?: return@runCatching null
++            } else {
++                instance?.getAbsolutePath(uri)
++            }
+ 
+             var mediaWidth: String? = null;
+             var mediaHeight: String? = null;
+@@ -81,7 +84,7 @@ class ExpoShareIntentModule : Module() {
+                 val options = BitmapFactory.Options().apply {
+                     inJustDecodeBounds = true
+                 }
+-                BitmapFactory.decodeStream(resolver.openInputStream(uri), null, options)
++                BitmapFactory.decodeFile(filePath, options)
+                 mediaHeight = options.outHeight.toString()
+                 mediaWidth = options.outWidth.toString()
+             }
+@@ -99,9 +102,9 @@ class ExpoShareIntentModule : Module() {
+                 mediaDuration = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toInt().toString() ?: null
+             }
+ 
+-            return mapOf(
++            mapOf(
+                     "contentUri" to uri.toString(),
+-                    "filePath" to instance?.getAbsolutePath(uri),
++                    "filePath" to filePath,
+                     "fileName" to fileName,
+                     "fileSize" to fileSize,
+                     "mimeType" to mimeType,
+@@ -109,7 +112,7 @@ class ExpoShareIntentModule : Module() {
+                     "height" to mediaHeight,
+                     "duration" to mediaDuration
+             )
+-        }
++        }.getOrNull()
+ 
+         fun handleShareIntent(intent: Intent) {
+             val activity = instance?.currentActivity
+@@ -141,15 +144,17 @@ class ExpoShareIntentModule : Module() {
+                 // files / medias
+                 if (intent.action == Intent.ACTION_SEND) {
+                     val uri = intent.parcelable<Uri>(Intent.EXTRA_STREAM);
+-                    if (uri != null) {
+-                        notifyShareIntent(mapOf( "files" to arrayOf(getFileInfo(uri), "type" to "file")))
++                    val file = uri?.let { getFileInfo(it) }
++                    if (file != null) {
++                        notifyShareIntent(mapOf("files" to listOf(file), "type" to "file"))
+                     } else {
+                         notifyError("empty uri for file sharing: " + intent.action)
+                     }
+                 } else if (intent.action == Intent.ACTION_SEND_MULTIPLE) {
+                     val uris = intent.parcelableArrayList<Uri>(Intent.EXTRA_STREAM)
+                     if (uris != null) {
+-                        notifyShareIntent(mapOf( "files" to uris.map { getFileInfo(it) }, "type" to "file"))
++                        // Match the composer limit before copying content into the cache.
++                        notifyShareIntent(mapOf("files" to uris.take(100).mapNotNull { getFileInfo(it) }, "type" to "file"))
+                     } else {
+                         notifyError("empty uris array for file sharing: " + intent.action)
+                     }
+@@ -291,47 +296,23 @@ class ExpoShareIntentModule : Module() {
+             return null
+         }
+         if (uri.authority != null) {
+-            var cursor: Cursor? = null
+-            val column = "_display_name"
+-            val projection = arrayOf(column)
+-            var targetFile: File? = null
++            val extension = MimeTypeMap.getSingleton().getExtensionFromMimeType(resolver.getType(uri))
++            // Display names can coincide within a selection or with an image already in a draft.
++            val targetFile = File.createTempFile("share-intent-", ".${extension ?: "tmp"}", context.cacheDir)
+             try {
+-                cursor = resolver.query(uri, projection, selection, selectionArgs, null)
+-                if (cursor != null && cursor.moveToFirst()) {
+-                    val columnIndex = cursor.getColumnIndexOrThrow(column)
+-                    val fileName = cursor.getString(columnIndex)
+-                    Log.i("FileDirectory", "File name: $fileName")
+-                    val safeName = fileName?.let { File(it).name }.orEmpty()
+-                    if (safeName.isNotEmpty()) {
+-                        val candidate = File(context.cacheDir, safeName)
+-                        val cacheRoot = context.cacheDir.canonicalPath + File.separator
+-                        if (candidate.canonicalPath.startsWith(cacheRoot)) {
+-                            targetFile = candidate
+-                        }
+-                    }                }
+-            } finally {
+-                cursor?.close()
+-            }
+-
+-            if (targetFile == null) {
+-                val mimeType = resolver.getType(uri)
+-                val prefix = with(mimeType ?: "") {
+-                    when {
+-                        startsWith("image") -> "IMG"
+-                        startsWith("video") -> "VID"
+-                        else -> "FILE"
+-                    }
++                val input = resolver.openInputStream(uri)
++                if (input == null) {
++                    targetFile.delete()
++                    return null
+                 }
+-                val type = MimeTypeMap.getSingleton().getExtensionFromMimeType(mimeType)
+-                targetFile = File(context.cacheDir, "${prefix}_${Date().time}.$type")
+-            }
+-
+-            resolver.openInputStream(uri)?.use { input ->
+-                FileOutputStream(targetFile).use { fileOut ->
+-                    input.copyTo(fileOut)
++                input.use { source ->
++                    FileOutputStream(targetFile).use { destination -> source.copyTo(destination) }
+                 }
++                return targetFile.path
++            } catch (failure: Exception) {
++                targetFile.delete()
++                throw failure
+             }
+-            return targetFile.path
+         }
+ 
+         var cursor: Cursor? = null
+diff --git a/ios/ExpoShareIntentModule.swift b/ios/ExpoShareIntentModule.swift
+index e52b6d089f8625d399c371daf14a9fe010d5fede..328612c4190aa517cfb57997493d226b7a3fdc6d 100644
+--- a/ios/ExpoShareIntentModule.swift
++++ b/ios/ExpoShareIntentModule.swift
+@@ -56,8 +56,12 @@ public class ExpoShareIntentModule: Module {
+     private func handleUrl(url: URL?) -> String? {
+         let appGroupIdentifier = self.getAppGroupIdentifier()
+         NSLog("HandleUrl \(String(describing: url)) \(String(describing: appGroupIdentifier))")
+-        if let url = url {
++        if let url = url, let scheme = url.scheme, url.host == "dataUrl=\(scheme)ShareKey",
++            let fragment = url.fragment, ["media", "file", "weburl", "text"].contains(fragment)
++        {
+             let userDefaults = UserDefaults(suiteName: appGroupIdentifier)
++            // Both the URL listener and app activation can ask for the same share.
++            defer { userDefaults?.removeObject(forKey: "\(scheme)ShareKey") }
+             if url.fragment == "media" {
+                 if let key = url.host?.components(separatedBy: "=").last {
+                     if let json = userDefaults?.object(forKey: key) as? Data {
+diff --git a/plugin/build/ios/ShareExtensionViewController.swift b/plugin/build/ios/ShareExtensionViewController.swift
+index f1f4b726dfe3a7bd9e341e74c6d09b22becddf2f..de438fca46092e83afd9dab3345e232903c63aa2 100644
+--- a/plugin/build/ios/ShareExtensionViewController.swift
++++ b/plugin/build/ios/ShareExtensionViewController.swift
+@@ -108,7 +108,7 @@ class ShareViewController: UIViewController {
+ 
+   private func handleText(content: NSExtensionItem, attachment: NSItemProvider, index: Int) async {
+     Task.detached {
+-      if let item = try! await attachment.loadItem(forTypeIdentifier: self.textContentType)
++      if let item = try? await attachment.loadItem(forTypeIdentifier: self.textContentType)
+         as? String
+       {
+         Task { @MainActor in
+@@ -133,7 +133,7 @@ class ShareViewController: UIViewController {
+ 
+   private func handleUrl(content: NSExtensionItem, attachment: NSItemProvider, index: Int) async {
+     Task.detached {
+-      if let item = try! await attachment.loadItem(forTypeIdentifier: self.urlContentType) as? URL {
++      if let item = try? await attachment.loadItem(forTypeIdentifier: self.urlContentType) as? URL {
+         Task { @MainActor in
+ 
+           self.sharedWebUrl.append(WebUrl(url: item.absoluteString, meta: ""))
+@@ -158,20 +158,20 @@ class ShareViewController: UIViewController {
+     async
+   {
+     Task.detached {
+-      if let item = try! await attachment.loadItem(
++      if let item = try? await attachment.loadItem(
+         forTypeIdentifier: self.propertyListType, options: nil)
+         as? NSDictionary
+       {
+         Task { @MainActor in
+ 
+-          if let results = item[NSExtensionJavaScriptPreprocessingResultsKey]
+-            as? NSDictionary
++          if let results = item[NSExtensionJavaScriptPreprocessingResultsKey] as? NSDictionary,
++            let baseURI = results["baseURI"] as? String,
++            let meta = results["meta"] as? String
+           {
+             NSLog(
+               "[DEBUG] NSExtensionJavaScriptPreprocessingResultsKey \(String(describing: results))"
+             )
+-            self.sharedWebUrl.append(
+-              WebUrl(url: results["baseURI"] as! String, meta: results["meta"] as! String))
++            self.sharedWebUrl.append(WebUrl(url: baseURI, meta: meta))
+             // If this is the last item, save sharedText in userDefaults and redirect to host app
+             if index == (content.attachments?.count)! - 1 {
+               let userDefaults = UserDefaults(suiteName: self.hostAppGroupIdentifier)
+@@ -238,11 +238,12 @@ class ShareViewController: UIViewController {
+ 
+ 
+   private func handleImages(content: NSExtensionItem, attachment: NSItemProvider, index: Int) async {
+-    Task.detached {
++    // Wait for each copy before the final image hands the batch to the host app.
++    await Task.detached {
+       do {
+         let item = try await attachment.loadItem(forTypeIdentifier: self.imageContentType)
+         
+-        Task { @MainActor in
++        await MainActor.run {
+           var url: URL? = nil
+           
+           if let dataURL = item as? URL {
+@@ -262,7 +263,7 @@ class ShareViewController: UIViewController {
+             NSLog("[ERROR] handleImages: Item is unexpected type: \(type(of: item))")
+           }
+ 
+-          guard let safeURL = url else {
++          guard let safeURL = url, safeURL.isFileURL else {
+             NSLog("[ERROR] handleImages: Failed to get URL for image item")
+             self.dismissWithError(message: "Failed to process image")
+             return
+@@ -296,10 +297,13 @@ class ShareViewController: UIViewController {
+           let fileSize = self.getFileSize(from: safeURL)
+           let mimeType = safeURL.mimeType(ext: fileExtension)
+           let newName = "\(UUID().uuidString).\(fileExtension)"
+-          let newPath = FileManager.default
+-            .containerURL(
+-              forSecurityApplicationGroupIdentifier: self.hostAppGroupIdentifier)!
+-            .appendingPathComponent(newName)
++          guard let containerURL = FileManager.default.containerURL(
++            forSecurityApplicationGroupIdentifier: self.hostAppGroupIdentifier
++          ) else {
++            self.dismissWithError(message: "Cannot access shared image storage")
++            return
++          }
++          let newPath = containerURL.appendingPathComponent(newName)
+           
+           let copied = Self.copyFile(at: safeURL, to: newPath)
+           
+@@ -323,7 +327,7 @@ class ShareViewController: UIViewController {
+         NSLog("[ERROR] handleImages: Exception loading image item: \(error)")
+         await self.dismissWithError(message: "Cannot load image content: \(error.localizedDescription)")
+       }
+-    }
++    }.value
+   }
+ 
+   private func documentDirectoryPath() -> URL? {

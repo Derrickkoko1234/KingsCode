@@ -1,5 +1,6 @@
 import * as QuickActions from "expo-quick-actions";
 import { DarkTheme, DefaultTheme, Stack, ThemeProvider } from "expo-router";
+import { ShareIntentProvider } from "expo-share-intent";
 import { useEffect } from "react";
 import { Platform, useColorScheme, useWindowDimensions } from "react-native";
 
@@ -38,7 +39,7 @@ export default function RootLayout() {
       border: colors.line,
     },
   };
-  return (
+  const layout = (
     <ThemeProvider value={theme}>
       <MobileEnvironmentsProvider>
         <Stack
@@ -104,4 +105,5 @@ export default function RootLayout() {
       </MobileEnvironmentsProvider>
     </ThemeProvider>
   );
+  return <ShareIntentProvider options={{ resetOnBackground: false }}>{layout}</ShareIntentProvider>;
 }

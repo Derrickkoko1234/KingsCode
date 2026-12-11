@@ -31,6 +31,19 @@
       ],
       "expo-secure-store",
       ["expo-notifications", { "defaultChannel": "alerts" }],
+      [
+        "expo-share-intent",
+        {
+          "iosActivationRules": {
+            "NSExtensionActivationSupportsText": true,
+            "NSExtensionActivationSupportsWebURLWithMaxCount": 1,
+            "NSExtensionActivationSupportsWebPageWithMaxCount": 1,
+            "NSExtensionActivationSupportsImageWithMaxCount": 100
+          },
+          "androidIntentFilters": ["text/plain", "image/*"],
+          "androidMultiIntentFilters": ["image/*"]
+        }
+      ],
       "./plugins/withDaemonWebSocket",
       [
         "expo-image-picker",

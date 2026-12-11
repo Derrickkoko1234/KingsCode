@@ -1,4 +1,5 @@
 // Shares the saved environments and their live connections across router screens.
+import { randomUUID } from "expo-crypto";
 import * as Linking from "expo-linking";
 import * as Notifications from "expo-notifications";
 import * as QuickActions from "expo-quick-actions";
@@ -11,6 +12,7 @@ import {
   useRouter,
   useSegments,
 } from "expo-router";
+import { useShareIntentContext } from "expo-share-intent";
 import {
   createContext,
   useCallback,
@@ -44,9 +46,12 @@ import {
 import { resolveQuickActionHref } from "./quickActions.ts";
 import { isPairingLink, resolvePushNotificationRoute, type PairingInput } from "./routes.ts";
 import type { SavedEnvironment } from "./savedEnvironments.ts";
+import { readShareDraft } from "./shareDraft.ts";
 import { getThreadAlerts, type ThreadAlert } from "./threadAlerts.ts";
 import { usePushAlerts } from "./usePushAlerts.ts";
 import { watchEnvironment, type ConnectionSnapshot } from "./watchEnvironment.ts";
+
+type ShareDraft = ReturnType<typeof readShareDraft>;
 
 interface MobileEnvironments {
   readonly environments: readonly SavedEnvironment[];
@@ -68,6 +73,8 @@ interface MobileEnvironments {
   readonly storageError: string | null;
   readonly incomingPairingUrl: string | null;
   readonly clearIncomingPairingUrl: () => void;
+  readonly sharedDraft: (ShareDraft & { readonly id: string }) | undefined;
+  readonly clearSharedDraft: (id: string) => void;
   readonly pushAlerts: Pick<
     ReturnType<typeof usePushAlerts>,
     "available" | "preference" | "blocked" | "busy" | "error" | "changePreference"
@@ -101,9 +108,13 @@ export function MobileEnvironmentsProvider({ children }: { readonly children: Re
   const [isLoading, setIsLoading] = useState(true);
   const [storageError, setStorageError] = useState<string | null>(null);
   const [incomingPairingUrl, setIncomingPairingUrl] = useState<string | null>(null);
+  const [sharedDraft, setSharedDraft] = useState<MobileEnvironments["sharedDraft"]>();
   const [pendingRoute, setPendingRoute] = useState<
-    { kind: "push"; deepLink: string } | { kind: "quickAction"; href: Href }
+    | { kind: "push"; deepLink: string }
+    | { kind: "quickAction"; href: Href }
+    | { kind: "share"; draft: ShareDraft }
   >();
+  const { hasShareIntent, shareIntent, resetShareIntent } = useShareIntentContext();
   const [firstPairingCompleted, setFirstPairingCompleted] = useState(false);
   const isUpdating = useRef(false);
   const currentEnvironments = useRef<readonly SavedEnvironment[]>([]);
@@ -188,6 +199,9 @@ export function MobileEnvironmentsProvider({ children }: { readonly children: Re
   }, []);
 
   const clearIncomingPairingUrl = useCallback(() => setIncomingPairingUrl(null), []);
+  const clearSharedDraft = useCallback((id: string) => {
+    setSharedDraft((draft) => (draft?.id === id ? undefined : draft));
+  }, []);
 
   useEffect(() => {
     if (!pushAlerts.available) return;
@@ -223,6 +237,13 @@ export function MobileEnvironmentsProvider({ children }: { readonly children: Re
   }, []);
 
   useEffect(() => {
+    if (!hasShareIntent) return;
+    const draft = readShareDraft(shareIntent);
+    if (draft.text || draft.images.length > 0) setPendingRoute({ kind: "share", draft });
+    resetShareIntent();
+  }, [hasShareIntent, shareIntent, resetShareIntent]);
+
+  useEffect(() => {
     if (!navigationKey) return;
     if (incomingPairingUrl && pathname !== "/pair") {
       router.navigate("/pair");
@@ -230,12 +251,19 @@ export function MobileEnvironmentsProvider({ children }: { readonly children: Re
     }
     if (!isLoading && !incomingPairingUrl && pendingRoute) {
       setPendingRoute(undefined);
+      if (pendingRoute.kind === "share" && environments.length > 0) {
+        const id = randomUUID();
+        setSharedDraft({ ...pendingRoute.draft, id });
+        // A new screen keeps an open composer and its edits intact when another share arrives.
+        router.push({ pathname: "/new-thread", params: { shareId: id } });
+        return;
+      }
       const route =
         pendingRoute.kind === "push"
           ? resolvePushNotificationRoute(pendingRoute.deepLink, environments)
-          : environments.length === 0
-            ? "/pair"
-            : pendingRoute.href;
+          : pendingRoute.kind === "quickAction" && environments.length > 0
+            ? pendingRoute.href
+            : "/pair";
       if (route) router.navigate(route);
     }
   }, [navigationKey, incomingPairingUrl, pathname, router, isLoading, pendingRoute, environments]);
@@ -424,6 +452,8 @@ export function MobileEnvironmentsProvider({ children }: { readonly children: Re
         storageError,
         incomingPairingUrl,
         clearIncomingPairingUrl,
+        sharedDraft,
+        clearSharedDraft,
         pushAlerts,
         pair,
         forget,

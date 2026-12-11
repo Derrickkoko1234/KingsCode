@@ -1299,3 +1299,79 @@ async fn prune_history_older_than_prunes_only_old_completed_rows_beyond_keep_lat
     );
     assert_eq!(second_report.total_deleted(), 0);
 }
+
+#[tokio::test]
+async fn workspace_roots_list_project_roots_then_every_thread_worktree() {
+    let data_dir = ok_or_panic(tempfile::tempdir(), "tempdir");
+    let project_dir = ok_or_panic(tempfile::tempdir(), "project tempdir");
+    let db = ok_or_panic(CoreDb::open(data_dir.path()).await, "open db");
+    let store = CoreStore::new(db);
+    let project_root = project_dir.path().to_string_lossy().into_owned();
+
+    let project = ok_or_panic(
+        store
+            .add_project(ProjectAddParams {
+                id: None,
+                root_path: project_root.clone(),
+                name: Some("Roots".to_string()),
+                setup_script: None,
+            })
+            .await,
+        "add project",
+    );
+    for worktree_path in [Some("/tmp/kc-worktree-a".to_string()), None] {
+        ok_or_panic(
+            store
+                .create_thread(
+                    ThreadCreateParams {
+                        id: None,
+                        project_id: project.id.clone(),
+                        title: None,
+                        provider: None,
+                        provider_agent_id: None,
+                        model: None,
+                        workspace_mode: None,
+                        runtime_mode: None,
+                        interaction_mode: None,
+                        branch: None,
+                        base_ref: None,
+                        worktree_path,
+                        start_from_origin: None,
+                        initial_message: None,
+                        worktree_submodules: None,
+                    },
+                    "opencode",
+                )
+                .await,
+            "create thread",
+        );
+    }
+
+    let roots = ok_or_panic(store.list_workspace_roots().await, "list roots");
+    let projects = ok_or_panic(store.list_projects().await, "list projects");
+    let threads = ok_or_panic(store.list_threads(None, true).await, "list threads");
+    // Project roots come first; thread worktrees follow in no particular order.
+    let project_roots: Vec<String> = projects
+        .into_iter()
+        .map(|project| project.root_path)
+        .collect();
+    assert_eq!(
+        roots.get(..project_roots.len()),
+        Some(project_roots.as_slice())
+    );
+    let mut thread_roots: Vec<String> = roots
+        .get(project_roots.len()..)
+        .map_or_else(Vec::new, <[String]>::to_vec);
+    let mut expected: Vec<String> = threads
+        .into_iter()
+        .filter_map(|thread| thread.worktree_path)
+        .collect();
+    thread_roots.sort();
+    expected.sort();
+    assert_eq!(thread_roots, expected);
+    assert!(expected.contains(&"/tmp/kc-worktree-a".to_string()));
+    assert_eq!(
+        ok_or_panic(store.count_pending_approvals().await, "count approvals"),
+        0
+    );
+}

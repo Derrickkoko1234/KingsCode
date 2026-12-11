@@ -140,10 +140,16 @@ pub fn list_project_entries(
             continue;
         }
         let path = entry.path();
-        let kind = match fs::metadata(&path) {
-            Ok(metadata) if metadata.is_dir() => "directory",
-            Ok(_) => "file",
-            Err(_) => continue,
+        // The directory listing already knows each entry's type; only symlinks need a lookup,
+        // to list a link to a folder as a folder and skip broken links.
+        let kind = match entry.file_type() {
+            Ok(file_type) if file_type.is_dir() => "directory",
+            Ok(file_type) if !file_type.is_symlink() => "file",
+            _ => match fs::metadata(&path) {
+                Ok(metadata) if metadata.is_dir() => "directory",
+                Ok(_) => "file",
+                Err(_) => continue,
+            },
         };
         let relative = match path.strip_prefix(&root) {
             Ok(path) => path,

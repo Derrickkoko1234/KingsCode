@@ -2078,13 +2078,9 @@ async fn dispatch_rpc_inner(
                 Ok(list) => list,
                 Err(err) => return Err(map_core_error(err)),
             };
-            let pending = match state.store.list_pending_approvals(None).await {
-                Ok(list) => list,
+            let count = match state.store.count_pending_approvals().await {
+                Ok(count) => count,
                 Err(err) => return Err(map_core_error(err)),
-            };
-            let count = match u32::try_from(pending.len()) {
-                Ok(n) => n,
-                Err(_) => u32::MAX,
             };
             if let Some(tx) = reply_tx.upgrade() {
                 let handle = spawn_global_forwarder(rx, tx);

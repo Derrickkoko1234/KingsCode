@@ -441,20 +441,17 @@ pub(crate) async fn authorize_cwd(
             });
         }
     };
-    let projects = match state.store.list_projects().await {
+    let roots = match state.store.list_workspace_roots().await {
         Ok(list) => list,
         Err(err) => return Err(crate::ws::map_core_error(err)),
     };
-    let threads = match state.store.list_threads(None, true).await {
-        Ok(list) => list,
-        Err(err) => return Err(crate::ws::map_core_error(err)),
-    };
-    let roots = projects.into_iter().map(|project| project.root_path).chain(
-        threads
-            .into_iter()
-            .filter_map(|thread| thread.worktree_path),
-    );
-    for root in roots {
+    // Stored roots are usually canonical already, so the ones whose path already contains
+    // `requested` go first and usually match on the first disk lookup. The rest still follow,
+    // for roots stored through a symlink, so the outcome is unchanged.
+    let (likely, others): (Vec<String>, Vec<String>) = roots
+        .into_iter()
+        .partition(|root| requested.starts_with(root));
+    for root in likely.into_iter().chain(others) {
         if let Ok(canonical_root) = tokio::fs::canonicalize(&root).await
             && requested.starts_with(&canonical_root)
         {

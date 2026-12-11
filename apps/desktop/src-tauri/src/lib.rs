@@ -174,7 +174,9 @@ const DEFAULT_MAIN_INNER_SIZE: (f64, f64) = (1280.0, 820.0);
 const MIN_MAIN_INNER_SIZE: (f64, f64) = (900.0, 600.0);
 
 struct DesktopDaemonState {
-    daemon: Arc<DaemonHandle>,
+    /// Filled once the embedded daemon is up. It starts while the window loads, so commands wait
+    /// on it; the sender is dropped without a value when startup fails.
+    daemon: tokio::sync::watch::Receiver<Option<Arc<DaemonHandle>>>,
     app_nap: Arc<app_nap::AppNapGuard>,
     runtime_handle: tokio::runtime::Handle,
     shutdown_started: AtomicBool,
@@ -358,11 +360,36 @@ fn get_drag_pasteboard_paths() -> Vec<String> {
     }
 }
 
+/// Waits for the embedded daemon to finish starting.
+///
+/// # Errors
+/// When startup failed; the app exits on its own in that case.
+async fn wait_for_daemon(
+    mut daemon: tokio::sync::watch::Receiver<Option<Arc<DaemonHandle>>>,
+) -> Result<Arc<DaemonHandle>, String> {
+    match daemon.wait_for(Option::is_some).await {
+        Ok(ready) => match ready.as_ref() {
+            Some(handle) => Ok(Arc::clone(handle)),
+            None => Err("KingsCode embedded daemon is not running".to_string()),
+        },
+        Err(_) => Err("KingsCode embedded daemon failed to start".to_string()),
+    }
+}
+
+impl DesktopDaemonState {
+    async fn daemon(&self) -> Result<Arc<DaemonHandle>, String> {
+        wait_for_daemon(self.daemon.clone()).await
+    }
+}
+
 #[tauri::command]
-fn get_daemon_bootstrap(
+async fn get_daemon_bootstrap(
     state: tauri::State<'_, DesktopDaemonState>,
 ) -> Result<DaemonBootstrap, String> {
-    Ok(state.daemon.bootstrap())
+    match state.daemon().await {
+        Ok(daemon) => Ok(daemon.bootstrap()),
+        Err(err) => Err(err),
+    }
 }
 
 #[tauri::command]
@@ -370,7 +397,11 @@ async fn list_available_editors(
     state: tauri::State<'_, DesktopDaemonState>,
     refresh: Option<bool>,
 ) -> Result<Vec<editor::ExternalEditor>, String> {
-    let env = state.daemon.state().env_resolver.current_env();
+    let daemon = match state.daemon().await {
+        Ok(daemon) => daemon,
+        Err(err) => return Err(err),
+    };
+    let env = daemon.state().env_resolver.current_env();
     let force_refresh = matches!(refresh, Some(true));
     match tauri::async_runtime::spawn_blocking(move || {
         editor::detect_installed_editors_cached(&env, force_refresh)
@@ -388,34 +419,21 @@ async fn open_in_editor(
     editor_id: editor::ExternalEditor,
     path: String,
 ) -> Result<(), String> {
-    let store = &state.daemon.state().store;
-    let (projects_result, threads_result) =
-        tokio::join!(store.list_projects(), store.list_threads(None, true));
-    let projects = match projects_result {
-        Ok(list) => list,
+    let daemon = match state.daemon().await {
+        Ok(daemon) => daemon,
+        Err(err) => return Err(err),
+    };
+    let mut roots: Vec<PathBuf> = match daemon.state().store.list_workspace_roots().await {
+        Ok(list) => list.into_iter().map(PathBuf::from).collect(),
         Err(err) => return Err(format!("Failed to list registered workspaces: {err}")),
     };
-    let threads = match threads_result {
-        Ok(list) => list,
-        Err(err) => return Err(format!("Failed to list registered thread worktrees: {err}")),
-    };
-
-    let mut roots: Vec<PathBuf> = projects
-        .into_iter()
-        .map(|project| PathBuf::from(project.root_path))
-        .collect();
-    for thread in threads {
-        if let Some(worktree_path) = thread.worktree_path {
-            roots.push(PathBuf::from(worktree_path));
-        }
-    }
     // Settings → Keybindings opens the daemon's keybindings.json, outside any workspace. Only
     // that one file is allowed, not the rest of the data folder.
     roots.push(kingscode_daemon::keybindings_file::keybindings_path(
-        &state.daemon.state().data_dir,
+        &daemon.state().data_dir,
     ));
 
-    let env = state.daemon.state().env_resolver.current_env();
+    let env = daemon.state().env_resolver.current_env();
     let launch_result = tauri::async_runtime::spawn_blocking(move || {
         editor::open_in_editor(editor_id, Path::new(&path), &roots, &env)
     })
@@ -427,27 +445,14 @@ async fn open_in_editor(
 }
 
 async fn registered_workspace_roots(state: &DesktopDaemonState) -> Result<Vec<String>, String> {
-    let store = &state.daemon.state().store;
-    let (projects_result, threads_result) =
-        tokio::join!(store.list_projects(), store.list_threads(None, true));
-    let projects = match projects_result {
-        Ok(projects) => projects,
-        Err(error) => return Err(format!("Could not list registered projects: {error}")),
+    let daemon = match state.daemon().await {
+        Ok(daemon) => daemon,
+        Err(err) => return Err(err),
     };
-    let threads = match threads_result {
-        Ok(threads) => threads,
-        Err(error) => return Err(format!("Could not list registered worktrees: {error}")),
-    };
-    let mut roots: Vec<String> = projects
-        .into_iter()
-        .map(|project| project.root_path)
-        .collect();
-    for thread in threads {
-        if let Some(worktree_path) = thread.worktree_path {
-            roots.push(worktree_path);
-        }
+    match daemon.state().store.list_workspace_roots().await {
+        Ok(roots) => Ok(roots),
+        Err(error) => Err(format!("Could not list registered workspaces: {error}")),
     }
-    Ok(roots)
 }
 
 #[tauri::command]
@@ -1554,33 +1559,43 @@ pub fn run() {
             daemon_config.mcp_stdio_bridge =
                 kingscode_daemon::mcp_stdio_bridge::StdioBridgeCommand::current_exe();
 
+            // The daemon starts while the window and its boot splash load, instead of before them;
+            // commands that need it (including `get_daemon_bootstrap`) wait on `daemon_rx`.
             let setup_started = std::time::Instant::now();
-            let daemon = match setup_runtime.block_on(async move {
-                let listener = match tokio::net::TcpListener::from_std(std_listener) {
-                    Ok(l) => l,
-                    Err(err) => return Err(format!("Convert loopback listener: {err}")),
+            let (daemon_tx, daemon_rx) = tokio::sync::watch::channel(None);
+            let startup_app = app.handle().clone();
+            setup_runtime.spawn(async move {
+                let started = match tokio::net::TcpListener::from_std(std_listener) {
+                    Ok(listener) => match DaemonHandle::start(listener, daemon_config).await {
+                        Ok(handle) => Ok(handle),
+                        Err(err) => Err(err.to_string()),
+                    },
+                    Err(err) => Err(format!("Convert loopback listener: {err}")),
                 };
-                match DaemonHandle::start(listener, daemon_config).await {
-                    Ok(handle) => Ok(handle),
-                    Err(err) => Err(err.to_string()),
+                match started {
+                    Ok(handle) => {
+                        tracing::info!(
+                            elapsed_ms = setup_started.elapsed().as_millis(),
+                            "KingsCode embedded daemon ready"
+                        );
+                        let _ = daemon_tx.send(Some(handle));
+                    }
+                    Err(err) => {
+                        // Startup failing used to abort app setup; exit the same way now that the
+                        // window is already open. Dropping `daemon_tx` fails waiting commands.
+                        tracing::error!(error = %err, "Failed to start KingsCode embedded daemon");
+                        eprintln!("Failed to start KingsCode embedded daemon: {err}");
+                        drop(daemon_tx);
+                        if let Some(state) = startup_app.try_state::<DesktopDaemonState>() {
+                            state.shutdown_done.store(true, Ordering::SeqCst);
+                        }
+                        startup_app.exit(1);
+                    }
                 }
-            }) {
-                Ok(handle) => {
-                    tracing::info!(
-                        elapsed_ms = setup_started.elapsed().as_millis(),
-                        "KingsCode embedded daemon ready"
-                    );
-                    handle
-                }
-                Err(err) => {
-                    return Err(Box::new(std::io::Error::other(format!(
-                        "Failed to start KingsCode embedded daemon: {err}"
-                    ))));
-                }
-            };
+            });
 
             app.manage(DesktopDaemonState {
-                daemon,
+                daemon: daemon_rx,
                 app_nap,
                 runtime_handle: setup_runtime.clone(),
                 shutdown_started: AtomicBool::new(false),
@@ -1750,12 +1765,19 @@ pub fn run() {
 
                 if !state.shutdown_started.swap(true, Ordering::SeqCst) {
                     preview::close_all_preview_tabs(app_handle);
-                    let daemon = Arc::clone(&state.daemon);
+                    let daemon_rx = state.daemon.clone();
                     let app_nap = Arc::clone(&state.app_nap);
                     let handle_clone = app_handle.clone();
                     state.runtime_handle.spawn(async move {
+                        // A quit during startup waits for the daemon so it still shuts down cleanly
+                        // (releasing its lock and checkpointing SQLite), within the same 5s budget.
+                        let shutdown_daemon = async move {
+                            if let Ok(daemon) = wait_for_daemon(daemon_rx).await {
+                                daemon.shutdown().await;
+                            }
+                        };
                         let _ = tokio::join!(
-                            tokio::time::timeout(Duration::from_secs(5), daemon.shutdown()),
+                            tokio::time::timeout(Duration::from_secs(5), shutdown_daemon),
                             ssh::shutdown(&handle_clone),
                             preview_tunnel::shutdown(&handle_clone),
                         );

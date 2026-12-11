@@ -9,6 +9,7 @@ import {
   type ModelSelection,
   type ServerProvider,
 } from "@t3tools/contracts";
+import { ATTACHMENT_ONLY_BOOTSTRAP_PROMPT } from "@t3tools/shared/composerContextReferences";
 
 import {
   buildLaunchThreadInput,
@@ -65,6 +66,26 @@ test("sends nothing for an empty message", () => {
     buildLaunchThreadInput({ ...launch, text: "  \n ", envMode: "local", baseBranch: null }),
     null,
   );
+});
+
+test("starts a thread with an attachment-only first message", () => {
+  const attachment = {
+    type: "file",
+    id: "uploaded-notes",
+    name: "notes.txt",
+    mimeType: "text/plain",
+    sizeBytes: 42,
+  } as const;
+  const input = buildLaunchThreadInput({
+    ...launch,
+    text: "",
+    attachments: [attachment],
+    envMode: "local",
+    baseBranch: null,
+  });
+  assert.equal(input?.initialMessage?.text, ATTACHMENT_ONLY_BOOTSTRAP_PROMPT);
+  assert.deepEqual(input?.initialMessage?.attachments, [attachment]);
+  assert.equal(input?.initialMessage?.context?.records[0]?.kind, "file");
 });
 
 test("reads and changes a model's reasoning effort", () => {

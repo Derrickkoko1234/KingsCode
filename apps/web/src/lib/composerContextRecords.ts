@@ -1,3 +1,4 @@
+import { attachmentContextRecord } from "@t3tools/client-runtime/state/attachments";
 import {
   capitalizeTerm,
   sourceControlClients,
@@ -523,27 +524,7 @@ export function uploadedAttachmentContextRecord(
     : attachmentContextRecord({ attachment, attachmentId, contextId });
 }
 
-export function attachmentContextRecord(
-  bound: BoundComposerAttachment,
-): ImageContextRecord | FileContextRecord {
-  const { attachment, attachmentId, contextId } = bound;
-  const base = {
-    version: 1 as const,
-    contextId: contextId ?? toKindScopedComposerContextId(attachment.type, attachment.id),
-    label: sanitizeComposerContextLabel(attachment.name, attachment.type),
-    attachmentId,
-    name: attachment.name,
-    mimeType: attachment.mimeType,
-    sizeBytes: attachment.sizeBytes,
-  };
-  return attachment.type === "image"
-    ? {
-        ...base,
-        kind: "image",
-        ...(attachment.source !== undefined ? { source: attachment.source } : {}),
-      }
-    : { ...base, kind: "file" };
-}
+export { attachmentContextRecord } from "@t3tools/client-runtime/state/attachments";
 
 export function buildMessageContext(input: {
   terminalContexts: ReadonlyArray<TerminalContextDraft>;

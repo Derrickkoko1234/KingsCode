@@ -1,3 +1,4 @@
+import { composerSlashItemInsertion } from "@t3tools/client-runtime/composer-slash-commands";
 import { copySnapshot } from "./copySnapshot";
 import { KINGSCODE_SUPPORTS } from "../../kingsCodeFeatures";
 import { VoiceInputSetup } from "./VoiceInputSetup";
@@ -2160,7 +2161,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         }
         return;
       }
-      const replacement = `/${item.command.name} `;
+      const replacement = composerSlashItemInsertion(item);
       const replacementRangeEnd = extendReplacementRangeForTrailingSpace(
         snapshot.value,
         trigger.rangeEnd,
@@ -2175,7 +2176,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       return;
     }
     if (item.type === "skill") {
-      const replacement = `$${item.skill.name} `;
+      const replacement = composerSlashItemInsertion(item);
       const replacementRangeEnd = extendReplacementRangeForTrailingSpace(
         snapshot.value,
         trigger.rangeEnd,

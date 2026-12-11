@@ -2,6 +2,8 @@ import {
   downscalableImageMimeType,
   fitImageAttachmentSize,
   IMAGE_ATTACHMENT_MAX_EDGE,
+  isHeicImageFile,
+  MAX_COMPRESSIBLE_SOURCE_BYTES,
 } from "@t3tools/client-runtime/image-attachment-size";
 import { msg } from "gt-react";
 
@@ -26,13 +28,13 @@ import type {
 
 const MAX_DIMENSION = IMAGE_ATTACHMENT_MAX_EDGE;
 export const MAX_STASH_IMAGE_DATA_URL_CHARS = 1_300_000;
-/** Bound source decoding: enormous ImageBitmaps can OOM the tab before resizing. */
-export const MAX_COMPRESSIBLE_SOURCE_BYTES = 50 * 1024 * 1024;
+export {
+  isHeicImageFile,
+  MAX_COMPRESSIBLE_SOURCE_BYTES,
+} from "@t3tools/client-runtime/image-attachment-size";
 const MAX_HEIC_DECODE_PIXELS = 64_000_000;
 const QUALITY_STEPS = [0.92, 0.85, 0.78, 0.68] as const;
 const FALLBACK_SCALE_STEPS = [0.75, 0.55] as const;
-const HEIC_IMAGE_MIME_TYPE = /^image\/hei(?:c|f)$/i;
-const HEIC_IMAGE_EXTENSION = /\.(?:heic|heif)$/i;
 
 export interface CompressedStashImage {
   imageSize?: ImageSize;
@@ -51,17 +53,6 @@ export type CompressStashImageResult =
 export type CompressImageFileResult =
   | { ok: true; file: File; recompressed: boolean; imageSize?: ImageSize }
   | { ok: false; reason: ImageCompressionFailureReason };
-
-/** Finder and some browsers omit the MIME type when dragging HEIC photos. */
-export function isHeicImageFile(file: Pick<File, "name" | "type">): boolean {
-  if (HEIC_IMAGE_MIME_TYPE.test(file.type)) {
-    return true;
-  }
-  return (
-    (file.type === "" || file.type.toLowerCase() === "application/octet-stream") &&
-    HEIC_IMAGE_EXTENSION.test(file.name)
-  );
-}
 
 interface HeicMetadataBox {
   payloadOffset: number;

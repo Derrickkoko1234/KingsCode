@@ -1,23 +1,53 @@
 // The thread's message bar: a rounded Liquid Glass field with circular send and stop buttons,
 // laid out like T3 Code's mobile composer.
-import { CommandId, MessageId, type ThreadId } from "@t3tools/contracts";
+import type { ComposerSlashMenuItem } from "@t3tools/client-runtime/composer-slash-commands";
+import { resolveProvidersForCwd } from "@t3tools/client-runtime/providerSkills";
+import {
+  CommandId,
+  DEFAULT_CLIENT_SETTINGS,
+  isProviderWorkspaceSnapshotCurrent,
+  isProviderWorkspaceSnapshotPending,
+  MessageId,
+  type ModelSelection,
+  type OrchestrationProjectShell,
+  type ThreadId,
+} from "@t3tools/contracts";
+import { draftModelPickMatchesThread } from "@t3tools/shared/model";
 import { randomUUID } from "expo-crypto";
 import { GlassView, isLiquidGlassAvailable } from "expo-glass-effect";
 import * as Haptics from "expo-haptics";
 import { SymbolView, type SFSymbol } from "expo-symbols";
-import { useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
   ActivityIndicator,
+  Keyboard,
   Pressable,
+  ScrollView,
   StyleSheet,
   Text,
   TextInput,
+  type TextInputInstance,
   useColorScheme,
   View,
 } from "react-native";
 
 import { spacing, useBrowserColors, withAlpha } from "./browserRows.tsx";
+import {
+  AttachmentButton,
+  AttachmentStrip,
+  uploadComposerAttachments,
+  useComposerAttachments,
+} from "./composerAttachmentsView.tsx";
+import { EffortPickerSheet, ModelPickerSheet } from "./ComposerModelPicker.tsx";
+import { findReasoningOption, selectableProviders, selectedOptionValue } from "./newThread.ts";
 import { buildMessageCommand } from "./threadComposer.ts";
+import {
+  applyComposerSlashItem,
+  findComposerSlashItems,
+  leadingSlashTrigger,
+} from "./threadComposerSlash.ts";
+import { buildThreadModelSelectionCommand } from "./threadModelSelection.ts";
+import { useComposerConfig } from "./useComposerConfig.ts";
 import type { ThreadSession } from "./watchThread.ts";
 
 /** Keeps the draft available across reconnects and dispatches only through a live thread session. */
@@ -25,38 +55,168 @@ export function ThreadComposer({
   threadId,
   session,
   running,
+  modelSelection,
+  project,
+  cwd,
+  canCompact,
   unavailableMessage,
 }: {
   readonly threadId: ThreadId;
   readonly session: ThreadSession | undefined;
   readonly running: boolean;
+  readonly modelSelection: ModelSelection;
+  readonly project: OrchestrationProjectShell | undefined;
+  readonly cwd: string | undefined;
+  readonly canCompact: boolean;
   readonly unavailableMessage: string;
 }) {
   const colors = useBrowserColors();
   const [draft, setDraft] = useState("");
   const [isSending, setIsSending] = useState(false);
   const [isStopping, setIsStopping] = useState(false);
+  const [isSavingModel, setIsSavingModel] = useState(false);
   const [error, setError] = useState<string>();
+  const [modelPick, setModelPick] = useState<ModelSelection>();
+  const [picker, setPicker] = useState<"model" | "effort">();
+  const [isSlashOpen, setIsSlashOpen] = useState(false);
+  const [slashSelection, setSlashSelection] = useState<{ start: number; end: number }>();
+  const [isRefreshingCommands, setIsRefreshingCommands] = useState(false);
   const sending = useRef(false);
   const stopping = useRef(false);
+  const savingModel = useRef(false);
+  const messageInput = useRef<TextInputInstance>(null);
+  const config = useComposerConfig(session);
+  const selection = modelPick ?? modelSelection;
+  const providers = resolveProvidersForCwd(config?.providers ?? [], cwd);
+  const provider = providers.find(({ instanceId }) => instanceId === selection.instanceId);
+  const model = provider?.models.find(({ slug }) => slug === selection.model);
+  const effort = findReasoningOption(provider, selection.model);
+  const effortValue = effort ? selectedOptionValue(selection, effort) : undefined;
+  const fileLimit = config?.environment.capabilities.fileAttachments?.maxUploadBytes;
+  const attachmentOptions = { maxFileAttachmentBytes: fileLimit };
+  const attachments = useComposerAttachments(attachmentOptions);
+  const slashTrigger = leadingSlashTrigger(draft);
+  const workspaceSnapshot = provider?.workspaceSnapshots?.find((snapshot) => snapshot.cwd === cwd);
+  const shouldRefreshCommands =
+    !workspaceSnapshot ||
+    isProviderWorkspaceSnapshotPending(workspaceSnapshot) ||
+    !isProviderWorkspaceSnapshotCurrent(workspaceSnapshot, Date.now());
+  const providerInstanceId = provider?.instanceId;
 
-  async function send(queue: boolean) {
-    if (!session || sending.current || stopping.current || !draft.trim()) return;
-    const command = buildMessageCommand({
+  useEffect(() => {
+    if (!modelPick || !draftModelPickMatchesThread(modelPick, modelSelection)) return;
+    setModelPick(undefined);
+  }, [modelPick, modelSelection]);
+
+  useEffect(() => {
+    if (!isSlashOpen || !session || !cwd || !providerInstanceId || !shouldRefreshCommands) return;
+    let isCurrent = true;
+    setIsRefreshingCommands(true);
+    void session
+      .refreshComposerProviders({ instanceId: providerInstanceId, cwd })
+      .catch(() => {
+        // The machine catalog remains available if the workspace scan fails.
+      })
+      .finally(() => {
+        if (isCurrent) setIsRefreshingCommands(false);
+      });
+    return () => {
+      isCurrent = false;
+    };
+  }, [isSlashOpen, session, cwd, providerInstanceId, shouldRefreshCommands]);
+
+  function changeDraft(text: string) {
+    const nextTrigger = leadingSlashTrigger(text);
+    if (nextTrigger?.query !== slashTrigger?.query) {
+      setIsSlashOpen(Boolean(nextTrigger && session));
+    } else if (
+      nextTrigger &&
+      text.slice(nextTrigger.rangeEnd) !== draft.slice(nextTrigger.rangeEnd)
+    ) {
+      setIsSlashOpen(false);
+    }
+    setSlashSelection(undefined);
+    setDraft(text);
+  }
+
+  function openPicker(next: "model" | "effort") {
+    setIsSlashOpen(false);
+    Keyboard.dismiss();
+    setPicker(next);
+  }
+
+  function selectSlashItem(item: ComposerSlashMenuItem) {
+    const next = applyComposerSlashItem(draft, item);
+    setDraft(next.text);
+    setIsSlashOpen(false);
+    if (item.type === "slash-command") {
+      openPicker("model");
+      return;
+    }
+    setSlashSelection({ start: next.cursor, end: next.cursor });
+    messageInput.current?.focus();
+  }
+
+  async function selectModel(next: ModelSelection) {
+    if (!session || savingModel.current || sending.current) return;
+    setError(undefined);
+    setModelPick(next);
+    const command = buildThreadModelSelectionCommand({
       threadId,
       commandId: CommandId.make(randomUUID()),
-      messageId: MessageId.make(randomUUID()),
-      text: draft,
-      running,
-      queue,
+      currentSelection: modelSelection,
+      nextSelection: next,
     });
     if (!command) return;
-    sending.current = true;
-    setIsSending(true);
-    setError(undefined);
+    savingModel.current = true;
+    setIsSavingModel(true);
     try {
       await session.dispatch(command);
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : "Could not change the model.");
+    } finally {
+      savingModel.current = false;
+      setIsSavingModel(false);
+    }
+  }
+
+  async function send(queue: boolean) {
+    if (
+      !session ||
+      sending.current ||
+      stopping.current ||
+      savingModel.current ||
+      attachments.isPicking ||
+      !hasDraft
+    )
+      return;
+    sending.current = true;
+    setIsSending(true);
+    setIsSlashOpen(false);
+    setError(undefined);
+    try {
+      const uploaded = await uploadComposerAttachments(
+        session,
+        attachments.files,
+        attachmentOptions,
+      );
+      const command = buildMessageCommand({
+        threadId,
+        commandId: CommandId.make(randomUUID()),
+        messageId: MessageId.make(randomUUID()),
+        text: draft,
+        attachments: uploaded.attachments,
+        modelSelection: selection,
+        running,
+        queue,
+      });
+      if (!command) {
+        await uploaded.discard();
+        return;
+      }
+      await session.dispatch(command);
       setDraft("");
+      attachments.clear();
       void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
     } catch (failure) {
       setError(failure instanceof Error ? failure.message : "Could not send the message.");
@@ -85,27 +245,178 @@ export function ThreadComposer({
     }
   }
 
-  const hasDraft = draft.trim() !== "";
-  const sendDisabled = !session || isSending || isStopping || !hasDraft;
+  const hasDraft = draft.trim() !== "" || attachments.files.length > 0;
+  const sendDisabled =
+    !session || isSending || isStopping || isSavingModel || attachments.isPicking || !hasDraft;
+  const pickerDisabled = !session || isSending || isSavingModel;
+  const notice = error ?? attachments.error;
+  const effortLabel = effort?.options.find(({ id }) => id === effortValue)?.label ?? effort?.label;
+  const slashItems = isSlashOpen
+    ? findComposerSlashItems({
+        provider,
+        cwd,
+        showSkills: DEFAULT_CLIENT_SETTINGS.showSkillsInSlashMenu,
+        canCompact:
+          canCompact &&
+          attachments.files.length === 0 &&
+          draft.slice(slashTrigger?.rangeEnd ?? 0).trim() === "",
+        query: slashTrigger?.query ?? "",
+      })
+    : [];
   return (
     <View style={styles.container}>
-      {(!session || error) && (
+      {(!session || notice) && (
         <Text
-          accessibilityRole={error ? "alert" : undefined}
-          style={[styles.notice, { color: error ? colors.danger : colors.muted }]}
+          accessibilityRole={notice ? "alert" : undefined}
+          style={[styles.notice, { color: notice ? colors.danger : colors.muted }]}
         >
-          {error ?? unavailableMessage}
+          {notice ?? unavailableMessage}
         </Text>
       )}
+      {isSlashOpen && (
+        <ScrollView
+          keyboardShouldPersistTaps="handled"
+          style={[styles.slashMenu, { backgroundColor: colors.card, borderColor: colors.line }]}
+        >
+          {slashItems.map((item) => (
+            <Pressable
+              key={item.id}
+              accessibilityRole="button"
+              onPress={() => selectSlashItem(item)}
+              style={({ pressed }) => [
+                styles.slashRow,
+                { backgroundColor: pressed ? colors.raised : colors.card },
+              ]}
+            >
+              <SymbolView
+                name={
+                  item.type === "skill"
+                    ? "sparkles"
+                    : item.type === "slash-command"
+                      ? "cpu"
+                      : "terminal"
+                }
+                size={16}
+                tintColor={colors.accent}
+              />
+              <View style={styles.slashText}>
+                <Text style={[styles.slashTitle, { color: colors.text }]}>{item.label}</Text>
+                {item.description !== "" && (
+                  <Text
+                    numberOfLines={2}
+                    style={[styles.slashDescription, { color: colors.muted }]}
+                  >
+                    {item.description}
+                  </Text>
+                )}
+              </View>
+            </Pressable>
+          ))}
+          {slashItems.length === 0 && (
+            <Text style={[styles.slashEmpty, { color: colors.muted }]}>
+              {isRefreshingCommands && shouldRefreshCommands
+                ? "Loading commands and skills…"
+                : "No matches."}
+            </Text>
+          )}
+        </ScrollView>
+      )}
+      <AttachmentStrip
+        files={attachments.files}
+        disabled={isSending}
+        onRemove={attachments.remove}
+      />
+      <View style={styles.toolbar}>
+        <AttachmentButton
+          disabled={!session || !config || isSending}
+          isPicking={attachments.isPicking}
+          onPick={(source) => {
+            setIsSlashOpen(false);
+            void attachments.pick(source);
+          }}
+        />
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="Slash commands and skills"
+          accessibilityState={{ expanded: isSlashOpen, disabled: !session || isSending }}
+          disabled={!session || isSending}
+          hitSlop={4}
+          onPress={() => {
+            if (!isSlashOpen) {
+              if (draft === "") setDraft("/");
+              messageInput.current?.focus();
+            }
+            setIsSlashOpen(!isSlashOpen);
+          }}
+          style={({ pressed }) => [
+            styles.slashButton,
+            { backgroundColor: isSlashOpen ? withAlpha(colors.accent, 0.14) : "transparent" },
+            pressed && styles.pressed,
+          ]}
+        >
+          <SymbolView
+            name="terminal"
+            size={17}
+            tintColor={isSlashOpen ? colors.accent : colors.muted}
+          />
+        </Pressable>
+        <View style={[styles.modelControl, { backgroundColor: colors.raised }]}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={`Model: ${model?.name ?? selection.model}`}
+            accessibilityHint={
+              selection.instanceId !== modelSelection.instanceId
+                ? "Applies to the next message"
+                : undefined
+            }
+            accessibilityState={{ disabled: pickerDisabled, busy: isSavingModel }}
+            disabled={pickerDisabled}
+            onPress={() => openPicker("model")}
+            style={({ pressed }) => [styles.modelButton, pressed && styles.pressed]}
+          >
+            <SymbolView name="cpu" size={15} tintColor={colors.accent} />
+            <Text numberOfLines={1} style={[styles.modelLabel, { color: colors.text }]}>
+              {model?.shortName ?? model?.name ?? selection.model}
+            </Text>
+            {!effortLabel && <SymbolView name="chevron.down" size={10} tintColor={colors.muted} />}
+          </Pressable>
+          {effortLabel && (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={`${effort?.label ?? "Effort"}: ${effortLabel}`}
+              accessibilityState={{ disabled: pickerDisabled }}
+              disabled={pickerDisabled}
+              onPress={() => openPicker("effort")}
+              style={({ pressed }) => [
+                styles.effortButton,
+                { borderLeftColor: colors.line },
+                pressed && styles.pressed,
+              ]}
+            >
+              <Text numberOfLines={1} style={[styles.modelLabel, { color: colors.muted }]}>
+                {effortLabel}
+              </Text>
+              <SymbolView name="chevron.down" size={10} tintColor={colors.muted} />
+            </Pressable>
+          )}
+        </View>
+      </View>
       <ComposerSurface>
         <TextInput
+          ref={messageInput}
           accessibilityLabel="Message"
           multiline
           editable={!isSending}
           placeholder={running ? "Steer or queue a follow-up" : "Message"}
           placeholderTextColor={colors.muted}
           value={draft}
-          onChangeText={setDraft}
+          onChangeText={changeDraft}
+          selection={slashSelection}
+          onSelectionChange={({ nativeEvent: { selection: current } }) => {
+            if (current.start === slashSelection?.start && current.end === slashSelection.end) {
+              setSlashSelection(undefined);
+            }
+          }}
           style={[styles.input, { color: colors.text }]}
         />
         <View style={styles.actions}>
@@ -149,6 +460,26 @@ export function ThreadComposer({
           )}
         </View>
       </ComposerSurface>
+      {picker === "model" && (
+        <ModelPickerSheet
+          providers={
+            config && project
+              ? resolveProvidersForCwd(selectableProviders(config, project), cwd)
+              : providers
+          }
+          selection={selection}
+          onSelect={(next) => void selectModel(next)}
+          onClose={() => setPicker(undefined)}
+        />
+      )}
+      {picker === "effort" && (
+        <EffortPickerSheet
+          provider={provider}
+          selection={selection}
+          onSelect={(next) => void selectModel(next)}
+          onClose={() => setPicker(undefined)}
+        />
+      )}
     </View>
   );
 }
@@ -227,6 +558,59 @@ const styles = StyleSheet.create({
     gap: spacing.xs,
   },
   notice: { fontSize: 13, paddingHorizontal: spacing.sm },
+  toolbar: { minHeight: 44, flexDirection: "row", alignItems: "center", gap: spacing.xs },
+  slashButton: {
+    width: 36,
+    height: 36,
+    borderRadius: 18,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  modelControl: {
+    flexDirection: "row",
+    marginLeft: "auto",
+    flexShrink: 1,
+    borderRadius: 18,
+    borderCurve: "continuous",
+    overflow: "hidden",
+  },
+  modelButton: {
+    minHeight: 36,
+    flexShrink: 1,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: spacing.xs,
+    paddingHorizontal: spacing.md,
+  },
+  effortButton: {
+    minHeight: 36,
+    maxWidth: 126,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: spacing.xs,
+    paddingHorizontal: spacing.sm,
+    borderLeftWidth: StyleSheet.hairlineWidth,
+  },
+  modelLabel: { fontSize: 13, fontWeight: "600", flexShrink: 1 },
+  pressed: { opacity: 0.62 },
+  slashMenu: {
+    maxHeight: 212,
+    borderRadius: 16,
+    borderCurve: "continuous",
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  slashRow: {
+    minHeight: 46,
+    paddingVertical: spacing.sm,
+    paddingHorizontal: spacing.md,
+    alignItems: "center",
+    flexDirection: "row",
+    gap: spacing.md,
+  },
+  slashText: { flex: 1 },
+  slashTitle: { fontSize: 15, fontWeight: "600" },
+  slashDescription: { fontSize: 13 },
+  slashEmpty: { padding: spacing.md, fontSize: 14 },
   surface: {
     flexDirection: "row",
     alignItems: "flex-end",

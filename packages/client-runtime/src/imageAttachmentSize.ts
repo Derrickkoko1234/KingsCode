@@ -26,3 +26,20 @@ export function fitImageAttachmentSize(size: {
     height: Math.max(1, Math.min(IMAGE_ATTACHMENT_MAX_EDGE, Math.round(size.height * scale))),
   };
 }
+
+/** Bounds source decoding before allocating the full bitmap. */
+export const MAX_COMPRESSIBLE_SOURCE_BYTES = 50 * 1024 * 1024;
+
+const HEIC_IMAGE_MIME_TYPE = /^image\/hei(?:c|f)$/i;
+const HEIC_IMAGE_EXTENSION = /\.(?:heic|heif)$/i;
+
+/** Finder and some browsers omit the MIME type when dragging HEIC photos. */
+export function isHeicImageFile(file: Pick<File, "name" | "type">): boolean {
+  if (HEIC_IMAGE_MIME_TYPE.test(file.type)) {
+    return true;
+  }
+  return (
+    (file.type === "" || file.type.toLowerCase() === "application/octet-stream") &&
+    HEIC_IMAGE_EXTENSION.test(file.name)
+  );
+}

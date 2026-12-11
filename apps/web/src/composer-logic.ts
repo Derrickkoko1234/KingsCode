@@ -27,7 +27,7 @@ import {
 } from "./keybindings";
 
 export type ComposerTriggerKind = "path" | "pull-request" | "slash-command" | "skill";
-export type ComposerSlashCommand = "model" | "side" | "btw" | "clear";
+export type { ComposerSlashCommand } from "@t3tools/client-runtime/composer-slash-commands";
 export type ComposerSubmissionIntent = "foreground" | "background" | "alternate";
 
 export interface ComposerTrigger {
@@ -326,19 +326,6 @@ export function composerStateAtPromptEnd(
   };
 }
 
-/**
- * A replacement ending in a space swallows one space already after the range, so inserting
- * `@file ` before existing text does not leave a double space.
- */
-export function extendReplacementRangeForTrailingSpace(
-  text: string,
-  rangeEnd: number,
-  replacement: string,
-): number {
-  if (!replacement.endsWith(" ")) {
-    return rangeEnd;
-  }
-  return text[rangeEnd] === " " ? rangeEnd + 1 : rangeEnd;
-}
+export { extendReplacementRangeForTrailingSpace } from "@t3tools/client-runtime/composer-slash-commands";
 
 export { replaceTextRange } from "@t3tools/shared/composerTrigger";

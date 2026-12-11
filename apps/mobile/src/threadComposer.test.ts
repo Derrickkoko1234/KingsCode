@@ -1,6 +1,16 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { CommandId, MessageId, ThreadId } from "@t3tools/contracts";
+import {
+  CommandId,
+  MessageId,
+  ProviderInstanceId,
+  ThreadId,
+  type ChatImageAttachment,
+} from "@t3tools/contracts";
+import {
+  ATTACHMENT_ONLY_BOOTSTRAP_PROMPT,
+  toKindScopedComposerContextId,
+} from "@t3tools/shared/composerContextReferences";
 
 import { buildMessageCommand, isActiveRun } from "./threadComposer.ts";
 
@@ -53,4 +63,41 @@ test("starting, preparing and waiting runs support active actions, queued runs d
   for (const status of ["idle", "queued", "completed", "interrupted", "failed"] as const) {
     assert.equal(isActiveRun(status), false, status);
   }
+});
+
+test("queues an attachment-only message with the upload id and selected model options", () => {
+  const image: ChatImageAttachment = {
+    type: "image",
+    id: "uploaded-image",
+    name: "photo.jpg",
+    mimeType: "image/jpeg",
+    sizeBytes: 100,
+  };
+  const modelSelection = {
+    instanceId: ProviderInstanceId.make("codex"),
+    model: "gpt-6",
+    options: [{ id: "reasoningEffort", value: "high" }],
+  };
+  const command = buildMessageCommand({
+    ...ids,
+    text: " ",
+    attachments: [image],
+    modelSelection,
+    running: true,
+    queue: true,
+  });
+  assert.equal(command?.text, ATTACHMENT_ONLY_BOOTSTRAP_PROMPT);
+  assert.deepEqual(command?.attachments, [image]);
+  assert.deepEqual(command?.modelSelection, modelSelection);
+  assert.deepEqual(command?.dispatchMode, { type: "queue_after_active" });
+  assert.deepEqual(command?.context?.records[0], {
+    version: 1,
+    kind: "image",
+    contextId: toKindScopedComposerContextId("image", image.id),
+    label: image.name,
+    attachmentId: image.id,
+    name: image.name,
+    mimeType: image.mimeType,
+    sizeBytes: image.sizeBytes,
+  });
 });

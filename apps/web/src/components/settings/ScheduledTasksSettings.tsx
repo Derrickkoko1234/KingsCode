@@ -36,6 +36,12 @@ import {
   type WebhookFilterDraft,
 } from "@t3tools/client-runtime/scheduled-task-webhook";
 import { scheduleTimeZoneLabel } from "@t3tools/client-runtime/scheduled-task-time-zone";
+import {
+  formatFutureScheduledRun,
+  scheduleLabel,
+  scheduledTaskRunStatusLabel,
+  weekdayShortLabel,
+} from "@t3tools/client-runtime/scheduled-task-presentation";
 import { scheduledTaskWorktreeBaseRef } from "@t3tools/client-runtime/scheduled-task-worktree";
 import {
   MAX_WEBHOOK_DELIVERY_AGE_MINUTES,
@@ -52,7 +58,7 @@ import {
 import { msg, T, useGT, useLocale, useMessages, Var } from "gt-react";
 import { m, type MessageResolver } from "../../i18n/messages";
 
-import { formatRelativeTime } from "../../timestampFormat";
+import { formatRelativeTime, timestampLocale } from "../../timestampFormat";
 import { useClientSettings, useEnvironmentSettings } from "../../hooks/useSettings";
 import { getCustomModelOptionsByInstance, selectsPlanAgent } from "../../modelSelection";
 import { providerInstanceEntriesFor } from "../../providerInstances";
@@ -104,9 +110,7 @@ import {
   defaultScheduledTaskProjectId,
   matchesScheduledTaskScope,
   scheduleFromDraft,
-  scheduleLabel,
   scheduledTaskDefaultModel,
-  weekdayShortLabel,
   taskToDraft,
   unbindDraftFromThread,
   type DraftState,
@@ -352,12 +356,7 @@ function relativeLabel(value: string | null, nowMs: number, resolve: MessageReso
     if (!relative) return resolve(msg("Not scheduled"));
     return relative.label;
   }
-  const minutes = Math.ceil(diffMs / 60_000);
-  if (minutes < 2) return resolve(msg("in under a minute"));
-  if (minutes < 60) return resolve(msg("in {minutes}m", { minutes }));
-  const hours = Math.round(minutes / 60);
-  if (hours < 24) return resolve(msg("in {hours}h", { hours }));
-  return resolve(msg("in {days}d", { days: Math.round(hours / 24) }));
+  return formatFutureScheduledRun(diffMs, resolve);
 }
 
 // Use the label's minute tick because the compiler caches render-time Date.now() on the timestamp.
@@ -381,13 +380,6 @@ function deliveryOutcomeVariant(outcome: string) {
   if (outcome === "dispatch_failed" || outcome === "rejected_signature") return "error";
   return "outline";
 }
-
-const RUN_STATUS_LABELS: Record<ScheduledTask["lastRunStatus"], string> = {
-  never: msg("Never run"),
-  running: msg("Running", { $context: "scheduled task run status" }),
-  succeeded: msg("Succeeded"),
-  failed: msg("Failed", { $context: "scheduled task run status" }),
-};
 
 function statusVariant(status: ScheduledTask["lastRunStatus"]) {
   if (status === "failed") return "error";
@@ -868,14 +860,14 @@ function ScheduledTaskRow({
       status={
         <div className="flex flex-wrap items-center gap-2">
           <span>
-            {scheduleLabel(
-              task.schedule,
+            {scheduleLabel(task.schedule, {
               timestampFormat,
               timeZone,
-              task.nextRunAt,
-              messages,
+              runAt: task.nextRunAt,
+              resolve: messages,
               locale,
-            )}{" "}
+              timestampLocale,
+            })}{" "}
             ·{" "}
             {task.blockedByPolicy !== undefined ? (
               task.blockedByPolicy
@@ -893,7 +885,7 @@ function ScheduledTaskRow({
           </span>
           {task.lastRunStatus !== "never" ? (
             <Badge variant={statusVariant(task.lastRunStatus)}>
-              {messages(RUN_STATUS_LABELS[task.lastRunStatus])}
+              {scheduledTaskRunStatusLabel(task.lastRunStatus, messages)}
             </Badge>
           ) : null}
           {task.threadId !== null && scheduledTaskThreadMode(task) !== "new_thread" ? (

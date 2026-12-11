@@ -19,6 +19,7 @@ import { resolveAssetUrl } from "@t3tools/client-runtime/state/assets";
 import { applyShellStreamEvent } from "@t3tools/client-runtime/state/shell";
 import { applyTerminalMetadataStreamEvent } from "@t3tools/client-runtime/state/terminal";
 import {
+  applyWorkflowRunsUpdate,
   AuthStandardClientScopes,
   DEFAULT_MAX_TERMINAL_BUFFER_BYTES,
   ORCHESTRATION_V2_WS_METHODS,
@@ -28,6 +29,7 @@ import {
   type TerminalSummary,
   type ThreadId,
   type VcsStatusResult,
+  type WorkflowRunsSnapshot,
 } from "@t3tools/contracts";
 import { applyGitStatusStreamEvent } from "@t3tools/shared/git";
 import { FetchHttpClient, HttpClient } from "effect/http";
@@ -445,6 +447,34 @@ export async function connectDaemonRoute(
             onConfig,
             () => onEnd?.(),
           ),
+        automations: {
+          subscribeScheduledTasks: (onSnapshot, onEnd) =>
+            runSubscription(
+              session.client[WS_METHODS.scheduledTasksSubscribe]({}),
+              onSnapshot,
+              onEnd,
+            ),
+          subscribeWorkflows: (onSnapshot, onEnd) =>
+            runSubscription(
+              session.client[WS_METHODS.workflowsSubscribe]({ changes: true }).pipe(
+                Stream.mapAccum(
+                  (): WorkflowRunsSnapshot | undefined => undefined,
+                  (snapshot, update) => {
+                    const next = applyWorkflowRunsUpdate(snapshot, update);
+                    return [next, [next]] as const;
+                  },
+                ),
+              ),
+              onSnapshot,
+              onEnd,
+            ),
+          setScheduledTaskEnabled: (input) =>
+            runCommand(() => session.client[WS_METHODS.scheduledTasksSetEnabled](input)),
+          runScheduledTaskNow: (input) =>
+            runCommand(() => session.client[WS_METHODS.scheduledTasksRunNow](input)),
+          getWorkflowRun: (runId, signal) =>
+            runCommand(() => session.client[WS_METHODS.workflowsGet]({ runId }), signal),
+        },
         refreshUsageProviders: () =>
           runCommand(() =>
             session.client[WS_METHODS.serverRefreshProviders]({}).pipe(Effect.asVoid),

@@ -1,4 +1,5 @@
-const TARGET_RATE = 16_000;
+/** The sample rate accepted by the environment speech endpoints. */
+export const SPEECH_PCM_SAMPLE_RATE = 16_000;
 
 /** Low-pass before downsampling, preserving filter and sample phase across capture blocks. */
 export class PcmResampler {
@@ -9,10 +10,10 @@ export class PcmResampler {
   private readonly ratio: number;
 
   constructor(sampleRate: number) {
-    if (sampleRate < TARGET_RATE)
+    if (sampleRate < SPEECH_PCM_SAMPLE_RATE)
       throw new Error("Microphone sample rate must be at least 16 kHz.");
-    this.ratio = sampleRate / TARGET_RATE;
-    this.coefficients = new Float64Array(sampleRate === TARGET_RATE ? 1 : 63);
+    this.ratio = sampleRate / SPEECH_PCM_SAMPLE_RATE;
+    this.coefficients = new Float64Array(sampleRate === SPEECH_PCM_SAMPLE_RATE ? 1 : 63);
     this.history = new Float32Array(this.coefficients.length);
     const middle = (this.coefficients.length - 1) / 2;
     const cutoff = 7_200 / sampleRate;

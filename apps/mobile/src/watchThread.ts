@@ -54,6 +54,7 @@ import type { PullRequestSession } from "./pullRequests.ts";
 import type { PeerLinkSession } from "./watchPeerThread.ts";
 
 import type { AttachmentUploadSession } from "./composerAttachments.ts";
+import type { ComposerVoiceSession } from "./composerVoice.ts";
 import type { AuthorizedClientsSession } from "./authorizedClients.ts";
 import type { AutomationSession } from "./automations.ts";
 import type { BotSession } from "./bots.ts";
@@ -61,6 +62,8 @@ import type { NotificationSession } from "./notifications.ts";
 import type { PreviewTunnel } from "./devServerPreview.ts";
 
 export interface ThreadSession extends AttachmentUploadSession {
+  /** Voice endpoints advertised by this machine's connection descriptor. */
+  readonly voice?: ComposerVoiceSession;
   /** Reads and operates automations over the machine's existing socket. */
   readonly automations: AutomationSession;
   /** Reads the machine’s bots and opens their chats. */

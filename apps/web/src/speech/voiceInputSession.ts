@@ -1,5 +1,7 @@
 import {
   postProcessEnvironmentTranscript,
+  resolveVoiceRecordingOptions,
+  voiceCleanupContext,
   VoiceInputController,
   voiceInputBlocksSubmission,
   type VoiceDraftSnapshot,
@@ -20,7 +22,6 @@ import type {
   SpeechTranscriptionOptions,
 } from "@t3tools/contracts";
 import { DEFAULT_CLIENT_SETTINGS, EnvironmentInternalError } from "@t3tools/contracts";
-import { resolveSpeechVocabulary } from "@t3tools/shared/speech";
 import * as Schema from "effect/Schema";
 import { useEffect, useSyncExternalStore } from "react";
 
@@ -88,18 +89,6 @@ type SessionKey = {
 
 const SILENT_ACTIVITY: VoiceInputSessionActivity = { level: 0, preview: null };
 
-function cleanupContext({ text, selection }: DraftInput): DraftInput {
-  const limit = 1_024;
-  const start = Math.max(0, Math.min(selection.start, text.length));
-  const end = Math.max(start, Math.min(selection.end, text.length));
-  const before = text.slice(Math.max(0, start - limit), start);
-  const selected = text.slice(start, Math.min(end, start + limit));
-  return {
-    text: before + selected + text.slice(end, end + limit),
-    selection: { start: before.length, end: before.length + selected.length },
-  };
-}
-
 /**
  * The browser has one microphone, so every editor shares one dictation per destination. The
  * recording belongs to the target that started it, not to whichever editor is mounted now.
@@ -143,35 +132,20 @@ export class VoiceInputSession {
       getTranscriptionOptions: (): SpeechTranscriptionOptions => {
         const context = this.target?.readContext();
         if (!context) throw new Error(m(msg("Voice input has no draft to record into.")));
-        const settings = context.clientSettings;
         const cleanupGrant = context.cleanup ? readCleanupGrant() : null;
-        const cleanupEnabled = cleanupGrant !== null;
-        const cue = cleanupEnabled && context.cleanupPrepared ? settings.speechCorrectionWord : "";
-        const { speechCustomWords, speechHints } = resolveSpeechVocabulary({
-          personal: settings.speechCustomWords,
-          project: context.projectWords,
-          hints: [cue, context.projectName ?? ""],
+        const options = resolveVoiceRecordingOptions({
+          settings: context.clientSettings,
+          projectName: context.projectName,
+          projectWords: context.projectWords,
+          cleanupEnabled: cleanupGrant !== null,
+          cleanupAvailable: context.cleanupPrepared !== null,
         });
         recordingPreferences = {
           cleanupGrant,
           cleanupPrepared: context.cleanupPrepared,
-          cleanup: cleanupEnabled
-            ? {
-                speechCustomWords,
-                speechPostProcessingPrompt: settings.speechPostProcessingPrompt,
-                ...(cue.trim() ? { speechCorrectionWord: cue } : {}),
-              }
-            : null,
+          cleanup: options.cleanup,
         };
-        return {
-          speechLanguage: settings.speechLanguage,
-          speechTranslateToEnglish: settings.speechTranslateToEnglish,
-          speechCustomWords,
-          ...(speechHints.length > 0 ? { speechHints } : {}),
-          speechRemoveFillerWords: settings.speechRemoveFillerWords,
-          ...(cue.trim() ? { speechCorrectionWord: cue } : {}),
-          speechSilenceFiltering: settings.speechSilenceFiltering,
-        };
+        return options.transcription;
       },
       getMicrophoneId: chooseRecordingMicrophone,
       onLevel: (level: number) => this.publishActivity({ ...this.activity, level }),
@@ -211,7 +185,7 @@ export class VoiceInputSession {
         postProcessEnvironmentTranscript(
           preferences.cleanupPrepared,
           transcript,
-          cleanupContext(options.draft),
+          voiceCleanupContext(options.draft),
           preferences.cleanup,
           () => hasAudioConsent() && preferences.cleanupGrant === readCleanupGrant(),
         ),

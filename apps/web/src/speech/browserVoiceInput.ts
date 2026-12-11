@@ -5,6 +5,7 @@ import {
   getEnvironmentSpeechStatus,
   getEnvironmentSpeechStreamUrl,
   openSpeechStream,
+  resolveEnvironmentVoiceMode,
   throwIfVoiceTranscriptionAborted,
   transcribeEnvironmentPcm,
   type VoiceInputErrorCode,
@@ -111,29 +112,13 @@ export function createBrowserVoiceInputPlatform(input: {
         code: "unavailable",
         message: m(msg("Could not start voice input")),
       });
-    const language = status.languages
-      ? effectiveSpeechLanguage(
-          {
-            languages: status.languages,
-            supportsLanguageDetection: status.supportsLanguageDetection ?? false,
-          },
-          recordingOptions.speechLanguage,
-        )
-      : "auto";
-    const nativeStreaming = status.supportsStreaming && streamingEnabled;
-    const batchLocale =
-      status.supportsTranslation && recordingOptions.speechTranslateToEnglish ? "en" : language;
-    const batch = { locale: batchLocale, transcribe: transcribeRecording };
-    if (
-      !canStream() ||
-      (status.supportsStreaming ? !nativeStreaming : !status.supportsBufferedStreaming)
-    ) {
-      return batch;
-    }
+    const mode = resolveEnvironmentVoiceMode(status, recordingOptions, streamingEnabled);
+    const batch = { locale: mode.batchLocale, transcribe: transcribeRecording };
+    if (!canStream() || !mode.stream) return batch;
     const url = await runEnvironmentSpeech(getEnvironmentSpeechStreamUrl(input.prepared), options);
     if (!canStream()) return batch;
     return {
-      locale: nativeStreaming ? language : batchLocale,
+      locale: mode.streamLocale,
       transcribe: transcribeRecording,
       streaming: openSpeechStream({
         url,

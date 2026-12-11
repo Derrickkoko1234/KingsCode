@@ -34,6 +34,11 @@ export {
 } from "./environment.ts";
 export { openSpeechStream } from "./stream.ts";
 export {
+  resolveEnvironmentVoiceMode,
+  resolveVoiceRecordingOptions,
+  voiceCleanupContext,
+} from "./recordingOptions.ts";
+export {
   VoiceTranscriptionError,
   throwIfVoiceTranscriptionAborted,
   type PreparedVoiceTranscription,

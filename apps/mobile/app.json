@@ -32,10 +32,16 @@
       ["expo-notifications", { "defaultChannel": "alerts" }],
       "./plugins/withDaemonWebSocket",
       [
+        "expo-audio",
+        {
+          "microphonePermission": "Allow KingsCode to record dictation for your messages. Audio is sent to your paired computer for transcription.",
+          "enableBackgroundPlayback": false
+        }
+      ],
+      [
         "expo-image-picker",
         {
-          "photosPermission": "Allow KingsCode to attach photos to your messages.",
-          "microphonePermission": false
+          "photosPermission": "Allow KingsCode to attach photos to your messages."
         }
       ],
       [

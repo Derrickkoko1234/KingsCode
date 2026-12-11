@@ -40,6 +40,12 @@ import { resolveAssetUrl } from "@t3tools/client-runtime/state/assets";
 import { applyShellStreamEvent } from "@t3tools/client-runtime/state/shell";
 import { applyTerminalMetadataStreamEvent } from "@t3tools/client-runtime/state/terminal";
 import {
+  getEnvironmentSpeechStatus,
+  getEnvironmentSpeechStreamUrl,
+  postProcessEnvironmentTranscript,
+  transcribeEnvironmentPcm,
+} from "@t3tools/client-runtime/voice-input";
+import {
   applyWorkflowRunsUpdate,
   AuthStandardClientScopes,
   DEFAULT_MAX_TERMINAL_BUFFER_BYTES,
@@ -232,7 +238,7 @@ export async function connectDaemonRoute(
 
     const runSession = Effect.gen(function* () {
       const factory = yield* RpcSessionFactory;
-      const session = yield* factory.connect({
+      const prepared = {
         environmentId: descriptor.environmentId,
         label: environment.label,
         httpBaseUrl: url.origin,
@@ -244,7 +250,8 @@ export async function connectDaemonRoute(
           connectionId: environment.id,
           label: environment.label,
         }),
-      });
+      } as const;
+      const session = yield* factory.connect(prepared);
       // These daemon-native RPCs use the transport created and disposed by the adapter.
       if (!daemonClient) throw new Error("The machine has no daemon transport.");
       const client: KingsCodeDaemonClient = daemonClient;
@@ -354,6 +361,46 @@ export async function connectDaemonRoute(
         }
       }
       const threadSession: ThreadSession = {
+        ...(descriptor.capabilities.voiceTranscription === true
+          ? {
+              voice: {
+                getStatus: (signal) =>
+                  runCommand(
+                    () => getEnvironmentSpeechStatus(prepared).pipe(Effect.provide(httpClient)),
+                    signal,
+                  ),
+                getStreamUrl: (signal) =>
+                  runCommand(
+                    () => getEnvironmentSpeechStreamUrl(prepared).pipe(Effect.provide(httpClient)),
+                    signal,
+                  ),
+                transcribe: (pcm, options, signal) =>
+                  runCommand(
+                    () =>
+                      transcribeEnvironmentPcm(prepared, pcm, options, () => !signal.aborted).pipe(
+                        Effect.map(({ text }) => text),
+                        Effect.provide(httpClient),
+                      ),
+                    signal,
+                  ),
+                postProcess: (transcript, draft, options, signal) =>
+                  runCommand(
+                    () =>
+                      postProcessEnvironmentTranscript(
+                        prepared,
+                        transcript,
+                        draft,
+                        options,
+                        () => !signal.aborted,
+                      ).pipe(
+                        Effect.map(({ text }) => text),
+                        Effect.provide(httpClient),
+                      ),
+                    signal,
+                  ),
+              },
+            }
+          : {}),
         authorizedClients: {
           list: (signal) =>
             runCommand(

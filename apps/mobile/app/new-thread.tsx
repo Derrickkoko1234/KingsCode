@@ -13,7 +13,7 @@ import { resolveSendEnvMode } from "@t3tools/shared/projectSettings";
 import { randomUUID } from "expo-crypto";
 import * as Haptics from "expo-haptics";
 import { Stack, useLocalSearchParams, useRouter } from "expo-router";
-import { useHeaderHeight } from "expo-router/react-navigation";
+import { useHeaderHeight, useIsFocused } from "expo-router/react-navigation";
 import { SymbolView, type SFSymbol } from "expo-symbols";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -36,6 +36,11 @@ import {
   useComposerAttachments,
 } from "../src/composerAttachmentsView.tsx";
 import { EffortPickerSheet, ModelPickerSheet } from "../src/ComposerModelPicker.tsx";
+import {
+  ComposerMicButton,
+  ComposerVoiceStatus,
+  useComposerVoice,
+} from "../src/composerVoiceView.tsx";
 import { useMobileEnvironments } from "../src/mobileEnvironments.tsx";
 import {
   buildLaunchThreadInput,
@@ -57,6 +62,7 @@ export default function NewThreadScreen() {
   const router = useRouter();
   const colors = useBrowserColors();
   const headerHeight = useHeaderHeight();
+  const focused = useIsFocused();
   const { environments, connections } = useMobileEnvironments();
 
   const [environmentId, setEnvironmentId] = useState(
@@ -146,6 +152,15 @@ export default function NewThreadScreen() {
     maxFileAttachmentBytes: config?.environment.capabilities.fileAttachments?.maxUploadBytes,
   };
   const attachments = useComposerAttachments(attachmentOptions);
+  const voice = useComposerVoice({
+    session: focused && project ? session?.voice : undefined,
+    ownerKey: choiceScope,
+    draft,
+    setDraft,
+    project,
+    settings: config?.settings,
+    disabled: isSending || attachments.isPicking || picker !== undefined,
+  });
   useEffect(() => {
     mounted.current = true;
     return () => {
@@ -171,6 +186,7 @@ export default function NewThreadScreen() {
     if (
       sending.current ||
       attachments.isPicking ||
+      voice.isBlockingSubmission() ||
       blockedReason ||
       !session ||
       !project ||
@@ -322,6 +338,7 @@ export default function NewThreadScreen() {
     !blockedReason &&
     !isSending &&
     !attachments.isPicking &&
+    !voice.blocksSubmission &&
     (draft.trim() !== "" || attachments.files.length > 0);
   return (
     <SafeAreaView
@@ -429,6 +446,7 @@ export default function NewThreadScreen() {
             )}
           </ScrollView>
           <View style={styles.composer}>
+            <ComposerVoiceStatus voice={voice} />
             <AttachmentStrip
               files={attachments.files}
               disabled={isSending}
@@ -436,7 +454,7 @@ export default function NewThreadScreen() {
             />
             <ComposerSurface>
               <AttachmentButton
-                disabled={!session || !config || isSending}
+                disabled={!session || !config || isSending || voice.blocksSubmission}
                 isPicking={attachments.isPicking}
                 onPick={(source) => void attachments.pick(source)}
               />
@@ -448,9 +466,15 @@ export default function NewThreadScreen() {
                 placeholder="Describe a task"
                 placeholderTextColor={colors.muted}
                 value={draft}
-                onChangeText={setDraft}
+                onChangeText={(text) => {
+                  voice.setSelection();
+                  setDraft(text);
+                }}
+                selection={voice.selection}
+                onSelectionChange={voice.onSelectionChange}
                 style={[styles.input, { color: colors.text }]}
               />
+              <ComposerMicButton voice={voice} />
               <CircleButton
                 icon="arrow.up"
                 accessibilityLabel="Start thread"

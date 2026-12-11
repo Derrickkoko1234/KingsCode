@@ -401,6 +401,7 @@ function ThreadDetail({
             <ThreadComposer
               threadId={threadId}
               session={actionSession}
+              focused={isFocused}
               running={running}
               modelSelection={metadata.modelSelection}
               project={liveProject}

@@ -219,6 +219,10 @@
       "types": "./src/voice-input/index.ts",
       "default": "./src/voice-input/index.ts"
     },
+    "./voice-input/pcm-resampler": {
+      "types": "./src/voice-input/pcmResampler.ts",
+      "default": "./src/voice-input/pcmResampler.ts"
+    },
     "./t3ToolSummary": {
       "types": "./src/t3ToolSummary.ts",
       "default": "./src/t3ToolSummary.ts"

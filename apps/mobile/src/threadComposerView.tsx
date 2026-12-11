@@ -39,6 +39,7 @@ import {
   useComposerAttachments,
 } from "./composerAttachmentsView.tsx";
 import { EffortPickerSheet, ModelPickerSheet } from "./ComposerModelPicker.tsx";
+import { ComposerMicButton, ComposerVoiceStatus, useComposerVoice } from "./composerVoiceView.tsx";
 import { findReasoningOption, selectableProviders, selectedOptionValue } from "./newThread.ts";
 import { buildMessageCommand } from "./threadComposer.ts";
 import {
@@ -60,6 +61,7 @@ export function ThreadComposer({
   cwd,
   canCompact,
   unavailableMessage,
+  focused,
 }: {
   readonly threadId: ThreadId;
   readonly session: ThreadSession | undefined;
@@ -69,6 +71,7 @@ export function ThreadComposer({
   readonly cwd: string | undefined;
   readonly canCompact: boolean;
   readonly unavailableMessage: string;
+  readonly focused: boolean;
 }) {
   const colors = useBrowserColors();
   const [draft, setDraft] = useState("");
@@ -79,7 +82,6 @@ export function ThreadComposer({
   const [modelPick, setModelPick] = useState<ModelSelection>();
   const [picker, setPicker] = useState<"model" | "effort">();
   const [isSlashOpen, setIsSlashOpen] = useState(false);
-  const [slashSelection, setSlashSelection] = useState<{ start: number; end: number }>();
   const [isRefreshingCommands, setIsRefreshingCommands] = useState(false);
   const sending = useRef(false);
   const stopping = useRef(false);
@@ -95,6 +97,18 @@ export function ThreadComposer({
   const fileLimit = config?.environment.capabilities.fileAttachments?.maxUploadBytes;
   const attachmentOptions = { maxFileAttachmentBytes: fileLimit };
   const attachments = useComposerAttachments(attachmentOptions);
+  const voice = useComposerVoice({
+    session: focused ? session?.voice : undefined,
+    ownerKey: threadId,
+    draft,
+    setDraft(text) {
+      setDraft(text);
+      setIsSlashOpen(false);
+    },
+    project,
+    settings: config?.settings,
+    disabled: isSending || attachments.isPicking || picker !== undefined,
+  });
   const slashTrigger = leadingSlashTrigger(draft);
   const workspaceSnapshot = provider?.workspaceSnapshots?.find((snapshot) => snapshot.cwd === cwd);
   const shouldRefreshCommands =
@@ -135,7 +149,7 @@ export function ThreadComposer({
     ) {
       setIsSlashOpen(false);
     }
-    setSlashSelection(undefined);
+    voice.setSelection();
     setDraft(text);
   }
 
@@ -153,7 +167,7 @@ export function ThreadComposer({
       openPicker("model");
       return;
     }
-    setSlashSelection({ start: next.cursor, end: next.cursor });
+    voice.setSelection({ start: next.cursor, end: next.cursor });
     messageInput.current?.focus();
   }
 
@@ -187,6 +201,7 @@ export function ThreadComposer({
       stopping.current ||
       savingModel.current ||
       attachments.isPicking ||
+      voice.isBlockingSubmission() ||
       !hasDraft
     )
       return;
@@ -247,7 +262,13 @@ export function ThreadComposer({
 
   const hasDraft = draft.trim() !== "" || attachments.files.length > 0;
   const sendDisabled =
-    !session || isSending || isStopping || isSavingModel || attachments.isPicking || !hasDraft;
+    !session ||
+    isSending ||
+    isStopping ||
+    isSavingModel ||
+    attachments.isPicking ||
+    voice.blocksSubmission ||
+    !hasDraft;
   const pickerDisabled = !session || isSending || isSavingModel;
   const notice = error ?? attachments.error;
   const effortLabel = effort?.options.find(({ id }) => id === effortValue)?.label ?? effort?.label;
@@ -273,6 +294,7 @@ export function ThreadComposer({
           {notice ?? unavailableMessage}
         </Text>
       )}
+      <ComposerVoiceStatus voice={voice} />
       {isSlashOpen && (
         <ScrollView
           keyboardShouldPersistTaps="handled"
@@ -328,7 +350,7 @@ export function ThreadComposer({
       />
       <View style={styles.toolbar}>
         <AttachmentButton
-          disabled={!session || !config || isSending}
+          disabled={!session || !config || isSending || voice.blocksSubmission}
           isPicking={attachments.isPicking}
           onPick={(source) => {
             setIsSlashOpen(false);
@@ -411,15 +433,12 @@ export function ThreadComposer({
           placeholderTextColor={colors.muted}
           value={draft}
           onChangeText={changeDraft}
-          selection={slashSelection}
-          onSelectionChange={({ nativeEvent: { selection: current } }) => {
-            if (current.start === slashSelection?.start && current.end === slashSelection.end) {
-              setSlashSelection(undefined);
-            }
-          }}
+          selection={voice.selection}
+          onSelectionChange={voice.onSelectionChange}
           style={[styles.input, { color: colors.text }]}
         />
         <View style={styles.actions}>
+          <ComposerMicButton voice={voice} />
           {running && hasDraft && (
             <Pressable
               accessibilityRole="button"

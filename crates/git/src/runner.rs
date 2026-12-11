@@ -441,6 +441,19 @@ struct ExecutedGit {
 pub struct GitRunner {
     repo_locks: Mutex<HashMap<PathBuf, Arc<AsyncMutex<()>>>>,
     metadata_cache: Arc<RepoMetadataCache>,
+    branch_stats_cache: Mutex<HashMap<BranchStatsKey, (String, BranchStats)>>,
+}
+
+/// A worktree root and the default branch its stats compare against.
+type BranchStatsKey = (PathBuf, String);
+
+/// How the current branch differs from the default branch: commits ahead, then lines
+/// inserted and deleted since their merge base.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BranchStats {
+    pub(crate) ahead_of_default_count: u32,
+    pub(crate) insertions: u32,
+    pub(crate) deletions: u32,
 }
 
 impl Default for GitRunner {
@@ -454,7 +467,43 @@ impl GitRunner {
         Self {
             repo_locks: Mutex::new(HashMap::new()),
             metadata_cache: Arc::new(RepoMetadataCache::new(MAX_METADATA_CACHE_ENTRIES)),
+            branch_stats_cache: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Branch stats last computed for `root` against `default_branch`, if every ref (HEAD
+    /// included) still hashes to `refs_digest`. They depend only on those commits, so a working
+    /// tree edit reuses them instead of re-running merge-base, rev-list and diff.
+    pub(crate) fn cached_branch_stats(
+        &self,
+        root: &Path,
+        default_branch: &str,
+        refs_digest: &str,
+    ) -> Option<BranchStats> {
+        let cache = self.branch_stats_cache.lock();
+        match cache.get(&(root.to_path_buf(), default_branch.to_string())) {
+            Some((digest, stats)) if digest == refs_digest => Some(*stats),
+            _ => None,
+        }
+    }
+
+    /// Remembers branch stats for `root` against `default_branch` at `refs_digest`, replacing
+    /// the older entry for the pair.
+    pub(crate) fn store_branch_stats(
+        &self,
+        root: &Path,
+        default_branch: &str,
+        refs_digest: &str,
+        stats: BranchStats,
+    ) {
+        let mut cache = self.branch_stats_cache.lock();
+        if cache.len() >= MAX_METADATA_CACHE_ENTRIES {
+            cache.clear();
+        }
+        cache.insert(
+            (root.to_path_buf(), default_branch.to_string()),
+            (refs_digest.to_string(), stats),
+        );
     }
 
     pub(crate) fn metadata_cache_handle(&self) -> Arc<RepoMetadataCache> {

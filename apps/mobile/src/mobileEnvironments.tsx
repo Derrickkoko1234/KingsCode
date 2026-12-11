@@ -1,8 +1,10 @@
 // Shares the saved environments and their live connections across router screens.
 import * as Linking from "expo-linking";
 import * as Notifications from "expo-notifications";
+import * as QuickActions from "expo-quick-actions";
 import type { OrchestrationV2ThreadProjection } from "@t3tools/contracts";
 import {
+  type Href,
   useGlobalSearchParams,
   usePathname,
   useRootNavigationState,
@@ -39,6 +41,7 @@ import {
   type OfflineSnapshot,
   type OfflineThreadAccess,
 } from "./offlineSnapshots.ts";
+import { resolveQuickActionHref } from "./quickActions.ts";
 import { isPairingLink, resolvePushNotificationRoute, type PairingInput } from "./routes.ts";
 import type { SavedEnvironment } from "./savedEnvironments.ts";
 import { getThreadAlerts, type ThreadAlert } from "./threadAlerts.ts";
@@ -98,7 +101,9 @@ export function MobileEnvironmentsProvider({ children }: { readonly children: Re
   const [isLoading, setIsLoading] = useState(true);
   const [storageError, setStorageError] = useState<string | null>(null);
   const [incomingPairingUrl, setIncomingPairingUrl] = useState<string | null>(null);
-  const [pendingPushLink, setPendingPushLink] = useState<string | null>(null);
+  const [pendingRoute, setPendingRoute] = useState<
+    { kind: "push"; deepLink: string } | { kind: "quickAction"; href: Href }
+  >();
   const [firstPairingCompleted, setFirstPairingCompleted] = useState(false);
   const isUpdating = useRef(false);
   const currentEnvironments = useRef<readonly SavedEnvironment[]>([]);
@@ -199,7 +204,7 @@ export function MobileEnvironmentsProvider({ children }: { readonly children: Re
       if (!trigger || !("type" in trigger) || trigger.type !== "push") return;
       // Expo exposes raw APNs fields under trigger.payload and direct FCM data on content.
       const deepLink: unknown = trigger.payload?.deepLink ?? request.content.data?.deepLink;
-      if (typeof deepLink === "string") setPendingPushLink(deepLink);
+      if (typeof deepLink === "string") setPendingRoute({ kind: "push", deepLink });
     }
     const subscription = Notifications.addNotificationResponseReceivedListener(receiveResponse);
     const initial = Notifications.getLastNotificationResponse();
@@ -208,25 +213,32 @@ export function MobileEnvironmentsProvider({ children }: { readonly children: Re
   }, [pushAlerts.available]);
 
   useEffect(() => {
+    function receiveAction({ id }: QuickActions.Action) {
+      const href = resolveQuickActionHref(id);
+      if (href) setPendingRoute({ kind: "quickAction", href });
+    }
+    const subscription = QuickActions.addListener(receiveAction);
+    if (QuickActions.initial) receiveAction(QuickActions.initial);
+    return () => subscription.remove();
+  }, []);
+
+  useEffect(() => {
     if (!navigationKey) return;
     if (incomingPairingUrl && pathname !== "/pair") {
       router.navigate("/pair");
       return;
     }
-    if (!isLoading && !incomingPairingUrl && pendingPushLink !== null) {
-      setPendingPushLink(null);
-      const route = resolvePushNotificationRoute(pendingPushLink, environments);
+    if (!isLoading && !incomingPairingUrl && pendingRoute) {
+      setPendingRoute(undefined);
+      const route =
+        pendingRoute.kind === "push"
+          ? resolvePushNotificationRoute(pendingRoute.deepLink, environments)
+          : environments.length === 0
+            ? "/pair"
+            : pendingRoute.href;
       if (route) router.navigate(route);
     }
-  }, [
-    navigationKey,
-    incomingPairingUrl,
-    pathname,
-    router,
-    isLoading,
-    pendingPushLink,
-    environments,
-  ]);
+  }, [navigationKey, incomingPairingUrl, pathname, router, isLoading, pendingRoute, environments]);
 
   function beginUpdate() {
     if (isLoading || storageError)

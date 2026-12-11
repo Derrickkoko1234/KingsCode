@@ -21,6 +21,28 @@ export interface RouteDiagnostic {
   readonly lastError?: string;
 }
 
+const PUSH_UUID = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
+const PUSH_THREAD_LINK = new RegExp(`^kingscode://thread/(${PUSH_UUID})/(${PUSH_UUID})$`, "u");
+
+/** Accepts the gateway's canonical links and sends alerts for forgotten machines to Inbox. */
+export function resolvePushNotificationRoute(
+  deepLink: unknown,
+  environments: readonly { readonly id: string }[],
+) {
+  const inbox = "/(tabs)/(inbox)" as const;
+  if (deepLink === "kingscode:///") return inbox;
+  if (typeof deepLink !== "string") return null;
+  const match = PUSH_THREAD_LINK.exec(deepLink);
+  // A regex end anchor also matches before a final newline.
+  if (!match || match[0] !== deepLink) return null;
+  const [, environmentId, threadId] = match;
+  if (!environments.some(({ id }) => id === environmentId)) return inbox;
+  return {
+    pathname: "/thread/[environmentId]/[threadId]" as const,
+    params: { environmentId, threadId },
+  };
+}
+
 class PlainHttpRefusedError extends Error {
   constructor(hostname: string) {
     super(

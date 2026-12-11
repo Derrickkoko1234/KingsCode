@@ -11,6 +11,7 @@ import {
 } from "react-native";
 
 import {
+  BrowserRow,
   browserStyles,
   ConnectionIndicator,
   OfflineCacheIndicator,
@@ -62,6 +63,10 @@ export default function InboxScreen() {
     ({ id }) => connections[id]?.status === "connecting" && !browserShells.get(id)?.data,
   );
   const hasMachines = environments.length > 0;
+  const unread = environments.reduce(
+    (total, { id }) => total + (connections[id]?.notifications?.unread ?? 0),
+    0,
+  );
 
   useEffect(() => {
     if (!isFocused) return;
@@ -165,6 +170,17 @@ export default function InboxScreen() {
                   );
                 })}
               </ScrollView>
+              <View style={styles.notifications}>
+                <BrowserRow
+                  icon="bell.fill"
+                  title="Notifications"
+                  href="/(tabs)/(inbox)/notifications"
+                >
+                  {unread > 0 && (
+                    <Text style={{ color: colors.accent, fontSize: 13 }}>{unread} unread</Text>
+                  )}
+                </BrowserRow>
+              </View>
             </View>
           ) : undefined
         }
@@ -197,6 +213,7 @@ export default function InboxScreen() {
 
 const styles = StyleSheet.create({
   summary: { gap: spacing.sm, marginHorizontal: -spacing.lg },
+  notifications: { marginHorizontal: spacing.lg, marginTop: spacing.sm },
   machines: { gap: spacing.sm, paddingHorizontal: spacing.lg, paddingVertical: spacing.xs },
   machine: {
     minWidth: 150,

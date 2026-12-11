@@ -3,6 +3,7 @@
  * words, the order items appear in, and what makes an answer sendable. Kept pure so the wording
  * and ordering can be tested without rendering.
  */
+import { botItemAnswerIssue } from "@kingscode/client/botStatus";
 import type { BotItem, BotItemStatus } from "@kingscode/protocol";
 import { msg } from "gt-react";
 
@@ -117,8 +118,8 @@ export function itemEventKindLabel(kind: string, resolve: MessageResolver = m): 
 
 /** Why an answer cannot be sent, or `null` when it can. */
 export function validateItemAnswer(answer: string): string | null {
-  const trimmed = answer.trim();
-  if (trimmed.length === 0) return m(msg("Write an answer."));
-  if (trimmed.length > 4000) return m(msg("Keep the answer under 4,000 characters."));
+  const issue = botItemAnswerIssue(answer);
+  if (issue === "empty") return m(msg("Write an answer."));
+  if (issue === "too-long") return m(msg("Keep the answer under 4,000 characters."));
   return null;
 }

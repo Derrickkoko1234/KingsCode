@@ -13,6 +13,7 @@ export default function InboxLayout() {
       }}
     >
       <Stack.Screen name="index" options={{ title: "Inbox" }} />
+      <Stack.Screen name="notifications" options={{ title: "Notifications" }} />
     </Stack>
   );
 }

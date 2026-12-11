@@ -4,7 +4,7 @@ import { makeUnsafe } from "effect/DateTime";
 
 import {
   collectLiveThreadKeys,
-  countNeedsActionThreads,
+  getNeedsActionBadge,
   getThreadStatus,
   groupInboxThreads,
   listEnvironmentThreads,
@@ -116,16 +116,16 @@ test("lists only live threads in the selected project, newest first", () => {
     ],
   );
   const needsAction = { ...newer, lastErrorClass: "usage_limit" } as const;
-  assert.equal(countNeedsActionThreads(), 0);
+  assert.equal(getNeedsActionBadge().count, 0);
   assert.equal(
-    countNeedsActionThreads({
+    getNeedsActionBadge({
       threads: [
         older,
         needsAction,
         { ...needsAction, archivedAt: newer.updatedAt },
         { ...needsAction, deletedAt: newer.updatedAt },
       ],
-    }),
+    }).count,
     1,
   );
 });
@@ -180,5 +180,7 @@ test("nests subagents and tasks delegated from a listed thread under their paren
   assert.deepEqual(rows.map(({ id }) => id).sort(), ["orphan", "parent"]);
   // The parent surfaces its waiting subagent, and the badge counts it once.
   assert.equal(rows.find(({ id }) => id === "parent")?.childNeedsAction, true);
-  assert.equal(countNeedsActionThreads(shell, liveThreadKeys), 1);
+  const badge = getNeedsActionBadge(shell, liveThreadKeys);
+  assert.equal(badge.count, 1);
+  assert.deepEqual([...badge.threadIds], ["parent", "subagent"]);
 });

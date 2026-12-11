@@ -2,89 +2,29 @@
  * What a bot is doing, in plain words: the mood its avatar shows, the one-line status under its
  * name, its active run, and when it works. Pure, so the wording can be tested without the daemon.
  */
-import type {
-  Bot,
-  BotEventTrigger,
-  BotItem,
-  BotRun,
-  BotSchedule,
-  TaskModelSelection,
-} from "@kingscode/protocol";
+import {
+  activeBotRun,
+  activeSchedules,
+  botMood,
+  needsYouItems,
+  nextBotRunAt,
+  type BotSummary,
+} from "@kingscode/client/botStatus";
+import type { Bot, TaskModelSelection } from "@kingscode/protocol";
 import { msg } from "gt-react";
 
 import { m, type MessageResolver } from "../../i18n/messages";
-import type { BotMood } from "./botAvatar.logic";
 import { eventTriggerDescription, nextRunLabel, scheduleDescription } from "./botTriggers.logic";
 
-/** How long after a run finishes the avatar shows its done/all-clear celebration mood. */
-const RECENT_FINISH_WINDOW_MS = 5 * 60_000;
-
-/** What the page knows about one bot beyond its row: its latest runs, open items and triggers. */
-export interface BotSummary {
-  /** Newest first. */
-  readonly runs: ReadonlyArray<BotRun>;
-  /** Open items only. */
-  readonly items: ReadonlyArray<BotItem>;
-  readonly schedules: ReadonlyArray<BotSchedule>;
-  readonly triggers: ReadonlyArray<BotEventTrigger>;
-}
-
-export const EMPTY_BOT_SUMMARY: BotSummary = { runs: [], items: [], schedules: [], triggers: [] };
-
-export function needsYouItems(summary: BotSummary): ReadonlyArray<BotItem> {
-  return summary.items.filter((item) => item.status === "needs_you");
-}
-
-/** The currently running or queued run, when the bot is active right now. */
-export function activeBotRun(summary: BotSummary): BotRun | null {
-  return summary.runs.find((run) => run.status === "running" || run.status === "queued") ?? null;
-}
-
-/**
- * The mood a bot's avatar shows: paused beats working/backup, which beats a question, then
- * failure, then a recently finished run (when `nowMs` is passed), then idle.
- */
-export function botMood(bot: Bot, summary: BotSummary, nowMs?: number): BotMood {
-  if (bot.paused) return "paused";
-  const running = activeBotRun(summary);
-  if (running !== null) {
-    return running.usedBackup ? "backup" : "working";
-  }
-  if (needsYouItems(summary).length > 0) return "needs-you";
-  const latest = summary.runs[0];
-  if (bot.consecutiveFailures > 0 || latest?.status === "failed") return "failing";
-  if (nowMs !== undefined && latest?.finishedAt !== null && latest?.finishedAt !== undefined) {
-    const finishedMs = Date.parse(latest.finishedAt);
-    if (
-      Number.isFinite(finishedMs) &&
-      nowMs >= finishedMs &&
-      nowMs - finishedMs <= RECENT_FINISH_WINDOW_MS
-    ) {
-      if (latest.status === "done") return "celebrating";
-      if (latest.status === "quiet") return "quiet";
-    }
-  }
-  return "idle";
-}
-
-/** The switched-on schedules, soonest first. */
-export function activeSchedules(summary: BotSummary): ReadonlyArray<BotSchedule> {
-  return summary.schedules
-    .filter((schedule) => schedule.task.enabled)
-    .toSorted((a, b) => {
-      const at = a.task.nextRunAt === undefined ? Infinity : Date.parse(a.task.nextRunAt);
-      const bt = b.task.nextRunAt === undefined ? Infinity : Date.parse(b.task.nextRunAt);
-      return at - bt;
-    });
-}
-
-/** Whether anything wakes the bot besides Run now. */
-export function hasActiveTriggers(summary: BotSummary): boolean {
-  return (
-    summary.schedules.some((schedule) => schedule.task.enabled) ||
-    summary.triggers.some((trigger) => trigger.automation.enabled)
-  );
-}
+export {
+  activeBotRun,
+  activeSchedules,
+  botMood,
+  EMPTY_BOT_SUMMARY,
+  hasActiveTriggers,
+  needsYouItems,
+  type BotSummary,
+} from "@kingscode/client/botStatus";
 
 /** Each switched-on trigger in plain words, such as "Weekdays at 09:00". */
 export function wakeDescriptions(
@@ -141,11 +81,9 @@ export function botStatusLine(
     case "idle":
       break;
   }
-  const next = activeSchedules(summary).find((schedule) => schedule.task.nextRunAt !== undefined);
-  if (next?.task.nextRunAt !== undefined) {
-    return resolve(
-      msg("Next run {when}", { when: nextRunLabel(next.task.nextRunAt, nowMs, resolve) }),
-    );
+  const next = nextBotRunAt(summary);
+  if (next !== undefined) {
+    return resolve(msg("Next run {when}", { when: nextRunLabel(next, nowMs, resolve) }));
   }
   const [first] = wakeDescriptions(summary, resolve);
   if (first !== undefined) return first;

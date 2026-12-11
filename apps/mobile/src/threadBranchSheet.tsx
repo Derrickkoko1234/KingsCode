@@ -15,6 +15,7 @@ import {
 import { SafeAreaView } from "react-native-safe-area-context";
 
 import { useBrowserColors } from "./browserRows.tsx";
+import { textInputShortcut } from "./keyboardShortcuts.ts";
 import { ThreadActionButton } from "./threadActionButton.tsx";
 import { newBranchName } from "./threadGitActions.ts";
 import type { ThreadSession } from "./watchThread.ts";
@@ -57,6 +58,9 @@ export function ThreadBranchSheet(props: BranchSheetProps) {
             editable={!disabled}
             maxLength={256}
             onChangeText={setQuery}
+            onKeyPress={({ nativeEvent }) => {
+              if (textInputShortcut(nativeEvent.key) === "dismiss") onClose();
+            }}
             placeholder="Search or enter a new branch name"
             placeholderTextColor={colors.muted}
             style={[styles.input, { color: colors.text, borderColor: colors.line }]}

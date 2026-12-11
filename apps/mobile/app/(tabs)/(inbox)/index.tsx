@@ -26,7 +26,10 @@ import {
   listEnvironmentThreads,
 } from "../../../src/inbox.ts";
 import { useMobileEnvironments } from "../../../src/mobileEnvironments.tsx";
+import { isSelectedThread } from "../../../src/threadSplit.ts";
+import { ThreadSplitView, useThreadSplitSelection } from "../../../src/ThreadSplitView.tsx";
 
+/** Shows the unified triage list and the selected conversation when the window can fit both. */
 export default function InboxScreen() {
   const router = useRouter();
   const { environments, connections, browserShells, isLoading, storageError, refresh } =
@@ -35,6 +38,7 @@ export default function InboxScreen() {
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [nowMs, setNowMs] = useState(Date.now);
   const isFocused = useIsFocused();
+  const { wide, selected, select } = useThreadSplitSelection();
   const sections = useMemo(() => {
     const machines = environments.map(({ id }) => ({ id, shell: browserShells.get(id)?.data }));
     const visibleThreadKeys = collectLiveThreadKeys(machines);
@@ -86,7 +90,7 @@ export default function InboxScreen() {
   }
 
   return (
-    <>
+    <ThreadSplitView wide={wide} selected={selected}>
       {hasMachines && (
         <Stack.Toolbar placement="right">
           <Stack.Toolbar.Button
@@ -103,7 +107,8 @@ export default function InboxScreen() {
         contentContainerStyle={browserStyles.content}
         alwaysBounceVertical
         sections={sections}
-        extraData={nowMs}
+        extraData={{ nowMs, selected }}
+        keyboardShouldPersistTaps={wide ? "handled" : undefined}
         stickySectionHeadersEnabled={false}
         refreshing={isRefreshing}
         onRefresh={hasMachines ? () => void refreshInbox() : undefined}
@@ -113,6 +118,8 @@ export default function InboxScreen() {
             thread={item}
             nowMs={nowMs}
             cachedAtMs={browserShells.get(item.environmentId)?.cachedAtMs}
+            selected={wide ? isSelectedThread(selected, item) : undefined}
+            onPress={wide ? () => select(item) : undefined}
           />
         )}
         renderSectionHeader={({ section }) => (
@@ -207,7 +214,7 @@ export default function InboxScreen() {
           )
         }
       />
-    </>
+    </ThreadSplitView>
   );
 }
 

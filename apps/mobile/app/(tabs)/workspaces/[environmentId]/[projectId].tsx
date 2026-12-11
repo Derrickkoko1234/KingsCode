@@ -12,12 +12,16 @@ import {
 } from "../../../../src/browserRows.tsx";
 import { collectLiveThreadKeys, listEnvironmentThreads } from "../../../../src/inbox.ts";
 import { useMobileEnvironments } from "../../../../src/mobileEnvironments.tsx";
+import { isSelectedThread } from "../../../../src/threadSplit.ts";
+import { ThreadSplitView, useThreadSplitSelection } from "../../../../src/ThreadSplitView.tsx";
 
+/** Shows project tools and threads alongside the selected conversation on wide windows. */
 export default function ProjectThreadsScreen() {
   const { environmentId, projectId } = useLocalSearchParams<{
     environmentId: string;
     projectId: string;
   }>();
+  const { wide, selected, select } = useThreadSplitSelection(projectId);
   const { environments, connections, browserShells, isLoading, storageError } =
     useMobileEnvironments();
   const colors = useBrowserColors();
@@ -45,7 +49,7 @@ export default function ProjectThreadsScreen() {
   const nowMs = Date.now();
 
   return (
-    <>
+    <ThreadSplitView wide={wide} selected={selected}>
       <Stack.Screen options={{ title: project?.title ?? "Threads" }} />
       {project && (
         <Stack.Toolbar placement="right">
@@ -54,7 +58,10 @@ export default function ProjectThreadsScreen() {
             accessibilityLabel={`New thread in ${project.title}`}
             disabled={!connection?.threadSession}
             onPress={() =>
-              router.navigate({ pathname: "/new-thread", params: { environmentId, projectId } })
+              router.navigate({
+                pathname: "/new-thread",
+                params: { environmentId, projectId, sourceProjectId: projectId },
+              })
             }
           />
         </Stack.Toolbar>
@@ -65,7 +72,17 @@ export default function ProjectThreadsScreen() {
         contentContainerStyle={browserStyles.content}
         data={threads}
         keyExtractor={(thread) => thread.id}
-        renderItem={({ item }) => <ThreadRow thread={item} nowMs={nowMs} />}
+        extraData={selected}
+        keyboardShouldPersistTaps={wide ? "handled" : undefined}
+        renderItem={({ item }) => (
+          <ThreadRow
+            thread={item}
+            nowMs={nowMs}
+            selected={wide ? isSelectedThread(selected, item) : undefined}
+            onPress={wide ? () => select(item) : undefined}
+            sourceProjectId={projectId}
+          />
+        )}
         ListHeaderComponent={
           <>
             {environment && connection?.status !== "connected" && (
@@ -145,7 +162,7 @@ export default function ProjectThreadsScreen() {
           )
         }
       />
-    </>
+    </ThreadSplitView>
   );
 }
 

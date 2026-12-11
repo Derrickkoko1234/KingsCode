@@ -39,6 +39,7 @@ import {
   useComposerAttachments,
 } from "./composerAttachmentsView.tsx";
 import { EffortPickerSheet, ModelPickerSheet } from "./ComposerModelPicker.tsx";
+import { textInputShortcut } from "./keyboardShortcuts.ts";
 import { findReasoningOption, selectableProviders, selectedOptionValue } from "./newThread.ts";
 import { buildMessageCommand } from "./threadComposer.ts";
 import {
@@ -411,6 +412,9 @@ export function ThreadComposer({
           placeholderTextColor={colors.muted}
           value={draft}
           onChangeText={changeDraft}
+          onKeyPress={({ nativeEvent }) => {
+            if (textInputShortcut(nativeEvent.key) === "dismiss") setIsSlashOpen(false);
+          }}
           selection={slashSelection}
           onSelectionChange={({ nativeEvent: { selection: current } }) => {
             if (current.start === slashSelection?.start && current.end === slashSelection.end) {

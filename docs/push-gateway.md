@@ -6,33 +6,33 @@ The KingsCode daemon sends a push to the gateway for each active, paired client 
 
 Send `POST /v1/push` to the configured origin, with no query string. Redirects are disabled. Headers are case-insensitive.
 
-| Header | Value |
-| --- | --- |
-| `Content-Type` | `application/json` |
-| `X-KingsCode-Public-Key` | Raw 32-byte Ed25519 public key, unpadded base64url |
-| `X-KingsCode-Timestamp` | UTC Unix seconds as a decimal integer, with no padding or plus sign |
+| Header                   | Value                                                                                                |
+| ------------------------ | ---------------------------------------------------------------------------------------------------- |
+| `Content-Type`           | `application/json`                                                                                   |
+| `X-KingsCode-Public-Key` | Raw 32-byte Ed25519 public key, unpadded base64url                                                   |
+| `X-KingsCode-Timestamp`  | UTC Unix seconds as a decimal integer, with no padding or plus sign                                  |
 | `X-KingsCode-Request-Id` | Lowercase hyphenated UUIDv4, unique for one alert delivery to one registration and reused on retries |
-| `X-KingsCode-Signature` | Raw 64-byte Ed25519 signature, unpadded base64url |
+| `X-KingsCode-Signature`  | Raw 64-byte Ed25519 signature, unpadded base64url                                                    |
 
 The JSON body contains these six required string fields.
 
-| Field | Meaning |
-| --- | --- |
-| `platform` | `apns` or `fcm` |
+| Field         | Meaning                                                                                                                                                                     |
+| ------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `platform`    | `apns` or `fcm`                                                                                                                                                             |
 | `deviceToken` | Raw device token for that provider. APNs tokens are 32–512 hex characters, with even length. FCM tokens are 16–4096 ASCII letters, digits, underscores, hyphens and colons. |
-| `title` | The fixed title for the event kind below |
-| `deepLink` | `kingscode://thread/<environmentId>/<threadId>` with lowercase hyphenated UUIDs, or `kingscode:///` to open the inbox when a thread link is unavailable |
-| `eventKind` | One of the event kinds below |
-| `collapseId` | 32 bytes encoded as unpadded base64url (43 ASCII characters). Stable per daemon event across registrations and retries, usable as a provider collapse ID where supported. |
+| `title`       | The fixed title for the event kind below                                                                                                                                    |
+| `deepLink`    | `kingscode://thread/<environmentId>/<threadId>` with lowercase hyphenated UUIDs, or `kingscode:///` to open the inbox when a thread link is unavailable                     |
+| `eventKind`   | One of the event kinds below                                                                                                                                                |
+| `collapseId`  | 32 bytes encoded as unpadded base64url (43 ASCII characters). Stable per daemon event across registrations and retries, usable as a provider collapse ID where supported.   |
 
-| Event kind | Title |
-| --- | --- |
-| `approval_requested` | Approval needed |
-| `user_input_requested` | Input needed |
-| `secret_requested` | Secret needed |
-| `turn_completed` | Run finished |
-| `turn_failed` | Run failed |
-| `bot_notification` | Bot notification |
+| Event kind             | Title            |
+| ---------------------- | ---------------- |
+| `approval_requested`   | Approval needed  |
+| `user_input_requested` | Input needed     |
+| `secret_requested`     | Secret needed    |
+| `turn_completed`       | Run finished     |
+| `turn_failed`          | Run failed       |
+| `bot_notification`     | Bot notification |
 
 The only alert metadata leaving the daemon is the event kind, fixed title, collapse ID, and route. Notification text, thread and project titles, prompts, code, tool I/O, and secret request details and values stay on the daemon. The token is needed to route the push. The route identifies an environment and thread and grants no access. Mobile still authenticates when opening it. Validate the title against the event kind and the route against the specified format before forwarding. The mobile notification data must carry `deepLink` unchanged.
 
@@ -56,7 +56,7 @@ For valid requests, atomically track `(verified public key, request ID)` and the
 
 The body below is a single line with no trailing newline.
 
-```json
+```text
 {"platform":"apns","deviceToken":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","title":"Run finished","deepLink":"kingscode://thread/11111111-1111-4111-8111-111111111111/22222222-2222-4222-8222-222222222222","eventKind":"turn_completed","collapseId":"AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM"}
 ```
 
@@ -86,18 +86,38 @@ X-KingsCode-Signature: o2Fh1t29CW_vUERQfEzvGc50qOlNcC1eg5d8OHQPb-aSSDqhvCLb5gb7l
 
 The daemon uses only status codes and the unregistered-token marker. The response body can be empty and should never echo the request.
 
-| Response | Gateway meaning and daemon action |
-| --- | --- |
-| `204 No Content` | The provider accepted the push, or this request ID previously succeeded. Any 2xx ends delivery successfully. |
-| `400 Bad Request` | Malformed or unsupported payload. Stop delivery and keep the token. |
-| `401 Unauthorized` | Missing or invalid signature or timestamp outside the allowed window. Stop delivery and keep the token. |
-| `409 Conflict` | This sender already used the request ID with different body bytes. Stop delivery and keep the token. |
+| Response                                                | Gateway meaning and daemon action                                                                                                                                                                                                                    |
+| ------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `204 No Content`                                        | The provider accepted the push, or this request ID previously succeeded. Any 2xx ends delivery successfully.                                                                                                                                         |
+| `400 Bad Request`                                       | Malformed or unsupported payload. Stop delivery and keep the token.                                                                                                                                                                                  |
+| `401 Unauthorized`                                      | Missing or invalid signature or timestamp outside the allowed window. Stop delivery and keep the token.                                                                                                                                              |
+| `409 Conflict`                                          | This sender already used the request ID with different body bytes. Stop delivery and keep the token.                                                                                                                                                 |
 | `410 Gone` with `X-KingsCode-Error: token_unregistered` | The provider definitively rejected this exact token as invalid or unregistered for the correctly configured app. Stop and remove the matching registration if it has not been replaced. Use this status and header only for definitive token errors. |
-| `429 Too Many Requests` | Gateway rate limit. Stop delivery and keep the token. |
-| `500`–`599` | Transient error. Retry and keep the token. Use `503` for temporary provider failures, upstream throttling, and in-progress duplicates. |
-| Other status | Stop delivery and keep the token. |
+| `429 Too Many Requests`                                 | Gateway rate limit. Stop delivery and keep the token.                                                                                                                                                                                                |
+| `500`–`599`                                             | Transient error. Retry and keep the token. Use `503` for temporary provider failures, upstream throttling, and in-progress duplicates.                                                                                                               |
+| Other status                                            | Stop delivery and keep the token.                                                                                                                                                                                                                    |
 
 Each HTTP attempt has a five-second timeout. The daemon retries 5xx and timeouts after one second and then two seconds, for at most three attempts. It signs a fresh timestamp each time using the same request ID and body. Other transport failures end the attempt. A client that loses authorization or replaces its token before a retry is no longer a destination for that attempt. Already transmitted requests may still arrive.
+
+## Live Activity updates
+
+Send `POST /v1/live-activity` to the same configured HTTPS origin, with no query string. Use the same five request headers and seven-line Ed25519 signature with `/v1/live-activity` as line 3. Both endpoints share the 300-second signature window, the per-key request ID namespace and rate limit, and the response and retry rules above.
+
+The JSON body contains exactly these five fields.
+
+| Field           | Meaning                                                                      |
+| --------------- | ---------------------------------------------------------------------------- |
+| `activityToken` | APNs Live Activity token, 32–512 hex characters with even length.            |
+| `event`         | `update` or `end`.                                                           |
+| `status`        | `running` or `needs_action` for `update`. `completed` or `failed` for `end`. |
+| `startedAt`     | Integer Unix seconds when the run started.                                   |
+| `timestamp`     | Integer Unix seconds for the content update.                                 |
+
+The gateway sends the update to APNs at `/3/device/<activityToken>` with `apns-push-type: liveactivity` and `apns-topic: <APNS_TOPIC>.push-type.liveactivity`. Priority is `5` for `running` and `10` for `needs_action` and `end`.
+
+The APNs payload contains an `aps` object with `timestamp`, `event`, and `content-state`. The content state contains `name` set to `AgentRun` and `props` set to a JSON string with exactly `status` and `startedAt`. For `end`, the gateway adds `dismissal-date` to `aps` using `timestamp + 900` seconds. For `needs_action`, it adds an `alert` with title `Input needed` and body `A run needs your action`.
+
+Delivery is APNs only. Thread titles, prompts, project names, and tool output stay on the machine. The daemon removes the matching registration after a successful `end` or after a `410 Gone` with `X-KingsCode-Error: token_unregistered`. APNs `Unregistered` and `ExpiredToken` responses use that marker.
 
 ## Direct ntfy delivery
 

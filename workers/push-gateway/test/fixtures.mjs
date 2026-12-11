@@ -17,6 +17,15 @@ export const vector = {
 /** The example notification as a parsed object. */
 export const apnsPayload = JSON.parse(vector.body);
 
+/** A running Live Activity update. */
+export const liveActivityPayload = {
+  activityToken: "bB".repeat(32),
+  event: "update",
+  status: "running",
+  startedAt: vector.timestamp - 30,
+  timestamp: vector.timestamp - 5,
+};
+
 /** Synthesize a signed request independently of the Worker implementation. */
 export function signedRequest({
   body = vector.body,
@@ -24,6 +33,7 @@ export function signedRequest({
   requestId = vector.requestId,
   origin = vector.origin,
   url = vector.origin + "/v1/push",
+  path = "/v1/push",
   seed = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
 } = {}) {
   const key = createPrivateKey({
@@ -32,7 +42,7 @@ export function signedRequest({
     key: Buffer.from("302e020100300506032b657004220420" + seed, "hex"),
   });
   const message =
-    `kingscode-push-v1\nPOST\n/v1/push\n${origin}\n${timestamp}\n${requestId}\n` +
+    `kingscode-push-v1\nPOST\n${path}\n${origin}\n${timestamp}\n${requestId}\n` +
     createHash("sha256").update(body).digest("base64url");
   return new Request(url, {
     method: "POST",

@@ -1,6 +1,12 @@
 // Public Worker entry point. Only verified requests reach private Durable Object storage.
 
-import { canonicalOrigin, PUSH_PATH, pushResponse, verifyPush } from "./contract.ts";
+import {
+  canonicalOrigin,
+  LIVE_ACTIVITY_PATH,
+  PUSH_PATH,
+  pushResponse,
+  verifyDelivery,
+} from "./contract.ts";
 import type { ProviderEnv } from "./providers.ts";
 
 /** Worker bindings and the trusted public origin used in signatures. */
@@ -14,7 +20,12 @@ export { PushSender } from "./replay.ts";
 export default {
   async fetch(request, env, ctx): Promise<Response> {
     const url = new URL(request.url);
-    if (url.protocol !== "https:" || url.pathname !== PUSH_PATH || /[?#]/.test(request.url)) {
+    const path = url.pathname;
+    if (
+      url.protocol !== "https:" ||
+      (path !== PUSH_PATH && path !== LIVE_ACTIVITY_PATH) ||
+      /[?#]/.test(request.url)
+    ) {
       return pushResponse(404);
     }
     if (request.method !== "POST") {
@@ -22,7 +33,7 @@ export default {
     }
     try {
       const origin = canonicalOrigin(env.GATEWAY_ORIGIN);
-      const verified = await verifyPush(request, origin);
+      const verified = await verifyDelivery(request, origin, path);
       if (typeof verified === "number") return pushResponse(verified);
       const { publicKey, ...delivery } = verified;
       const result = env.PUSH_SENDERS.getByName(publicKey).fetch("https://push-sender.invalid/", {

@@ -1,6 +1,6 @@
 # KingsCode Push Gateway Worker (Cloudflare Workers + APNs + FCM)
 
-The gateway accepts signed daemon requests at `POST /v1/push` and forwards a fixed title and deep link to APNs or FCM. A SQLite-backed Durable Object per verified public key keeps replay decisions consistent across Worker instances.
+The gateway accepts signed daemon requests at `POST /v1/push` and forwards a fixed title and deep link to APNs or FCM. It accepts `POST /v1/live-activity` to update or end an iOS Live Activity through APNs, using a status and timestamps. Both endpoints share replay protection and rate limits in a SQLite-backed Durable Object per verified public key. [Live Activity wire contract](../../docs/push-gateway.md#live-activity-updates)
 
 - **Retries** with matching bytes reuse the terminal result, or receive `503` while the first send is in progress. Alarms expire records ten minutes after the last accepted request for that ID.
 - **Rate limiting** uses the same object and transaction as replay admission. Each public key can burst up to 60 provider attempts and regains one attempt per second. Provider retries count toward the limit. Recorded duplicates and conflicts take no provider capacity.
@@ -20,11 +20,11 @@ Edit `wrangler.toml` in this directory before deploying.
 | Variable         | Value                                                                                                                                                                 |
 | ---------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `GATEWAY_ORIGIN` | The public HTTPS origin the daemon will use, such as `https://push.example.org`. Use the actual Cloudflare custom domain or `workers.dev` origin.                     |
-| `APNS_TOPIC`     | The app's Apple bundle ID.                                                                                                                                            |
+| `APNS_TOPIC`     | The app's Apple bundle ID. The gateway appends `.push-type.liveactivity` for Live Activity sends.                                                                     |
 | `APNS_HOST`      | `api.push.apple.com` for distribution builds or `api.sandbox.push.apple.com` for development tokens. Use separate gateway deployments for separate APNs environments. |
 | `FCM_PROJECT_ID` | The Firebase project ID for the build that registered the token.                                                                                                      |
 
-Confirm the topic and APNs environment with the intended signed build. Apple can report `BadDeviceToken` when a valid token is sent to the wrong environment, so the gateway answers it with `400` and the daemon keeps the token; only `Unregistered`, `ExpiredToken` and a bare `410` remove a registration.
+Confirm the topic and APNs environment with the intended signed build. For Live Activities, the APNs authentication key must allow the `liveactivity` push type for `<APNS_TOPIC>.push-type.liveactivity`. Apple can report `BadDeviceToken` when a valid token is sent to the wrong environment, so the gateway answers it with `400` and the daemon keeps the token; only `Unregistered`, `ExpiredToken` and a bare `410` remove a registration.
 
 ## 3. Set Worker secrets
 

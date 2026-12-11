@@ -1,6 +1,6 @@
 // Mint provider credentials, forward minimal alerts, and translate upstream responses.
 
-import { base64Url, type PushPayload } from "./contract.ts";
+import { base64Url, type DeliveryPayload, LIVE_ACTIVITY_DISMISSAL_SECONDS } from "./contract.ts";
 
 const GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token";
 const FCM_SCOPE = "https://www.googleapis.com/auth/firebase.messaging";
@@ -204,15 +204,15 @@ export function createProviderSender(env: ProviderEnv, send = fetch, now = Date.
     return token;
   }
 
-  return async function sendPush(payload: PushPayload): Promise<ProviderOutcome> {
-    const { platform, deviceToken, title, deepLink, collapseId } = payload;
+  return async function sendPush(payload: DeliveryPayload): Promise<ProviderOutcome> {
+    const platform = "platform" in payload ? payload.platform : "apns";
     const signal = AbortSignal.timeout(PROVIDER_TIMEOUT_MS);
     const time = now();
     const headers = new Headers({ "Content-Type": "application/json" });
     let url: string;
     let body: unknown;
     try {
-      if (platform === "apns") {
+      if ("activityToken" in payload || payload.platform === "apns") {
         if (
           (env.APNS_HOST !== "api.push.apple.com" &&
             env.APNS_HOST !== "api.sandbox.push.apple.com") ||
@@ -223,14 +223,40 @@ export function createProviderSender(env: ProviderEnv, send = fetch, now = Date.
           throw new Error("Invalid APNs configuration");
         }
         // Cloudflare's production origin proxy negotiates the HTTP/2 connection APNs requires.
-        url = `https://${env.APNS_HOST}/3/device/${deviceToken}`;
+        const token = "activityToken" in payload ? payload.activityToken : payload.deviceToken;
+        url = `https://${env.APNS_HOST}/3/device/${token}`;
         headers.set("authorization", `bearer ${await apnsAuthorization(time)}`);
-        headers.set("apns-topic", env.APNS_TOPIC);
-        headers.set("apns-push-type", "alert");
-        // The signed contract already requires 43 ASCII bytes, below APNs' 64-byte limit.
-        headers.set("apns-collapse-id", collapseId);
-        body = { aps: { alert: { title } }, deepLink };
+        if ("activityToken" in payload) {
+          const { event, status, startedAt, timestamp } = payload;
+          headers.set("apns-topic", `${env.APNS_TOPIC}.push-type.liveactivity`);
+          headers.set("apns-push-type", "liveactivity");
+          headers.set("apns-priority", status === "running" ? "5" : "10");
+          body = {
+            aps: {
+              timestamp,
+              event,
+              "content-state": {
+                name: "AgentRun",
+                props: JSON.stringify({ status, startedAt }),
+              },
+              ...(event === "end" && {
+                "dismissal-date": timestamp + LIVE_ACTIVITY_DISMISSAL_SECONDS,
+              }),
+              ...(status === "needs_action" && {
+                alert: { title: "Input needed", body: "A run needs your action" },
+              }),
+            },
+          };
+        } else {
+          const { title, deepLink, collapseId } = payload;
+          headers.set("apns-topic", env.APNS_TOPIC);
+          headers.set("apns-push-type", "alert");
+          // The signed contract already requires 43 ASCII bytes, below APNs' 64-byte limit.
+          headers.set("apns-collapse-id", collapseId);
+          body = { aps: { alert: { title } }, deepLink };
+        }
       } else {
+        const { deviceToken, title, deepLink, collapseId } = payload;
         if (!/^[a-z][a-z0-9-]{4,28}[a-z0-9]$/.test(env.FCM_PROJECT_ID)) {
           throw new Error("Invalid Firebase project ID");
         }

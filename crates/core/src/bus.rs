@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use kingscode_protocol::{
     AgentBackgroundTask, DurableEvent, EphemeralDelta, InFlightMessage, InFlightSnapshot,
-    PendingApproval, PendingUserInput, ProviderRetryStatus, ThreadEventRecord,
+    PendingApproval, PendingUserInput, ProviderRetryStatus, ThreadEventRecord, ThreadStatus,
 };
 use parking_lot::Mutex;
 use tokio::sync::broadcast;
@@ -105,7 +105,7 @@ impl EventBus {
         self.turn_end_sender.subscribe()
     }
 
-    /// Subscribes to newly committed requests for attention and completed or failed turns.
+    /// Subscribes to newly committed turn lifecycle events and interactive requests and replies.
     /// Historical events replayed to clients do not pass through this stream.
     pub fn subscribe_notification_events(&self) -> broadcast::Receiver<ThreadEventRecord> {
         self.notification_sender.subscribe()
@@ -258,9 +258,17 @@ impl EventBus {
             if self.notification_sender.receiver_count() > 0
                 && matches!(
                     &record.event,
-                    DurableEvent::PermissionRequested { .. }
+                    DurableEvent::TurnStarted { .. }
+                        | DurableEvent::PermissionRequested { .. }
+                        | DurableEvent::PermissionResolved { .. }
                         | DurableEvent::UserInputRequested { .. }
+                        | DurableEvent::UserInputResolved { .. }
+                        | DurableEvent::ThreadStatusChanged {
+                            status: ThreadStatus::Running,
+                            ..
+                        }
                         | DurableEvent::TurnCompleted { .. }
+                        | DurableEvent::TurnInterrupted { .. }
                         | DurableEvent::TurnFailed { .. }
                 )
             {

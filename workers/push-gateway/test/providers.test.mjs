@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { generateKeyPairSync, verify } from "node:crypto";
 import { it } from "node:test";
 import { createProviderSender } from "../src/providers.ts";
-import { apnsPayload, vector } from "./fixtures.mjs";
+import { apnsPayload, liveActivityPayload, vector } from "./fixtures.mjs";
 
 const APPLE = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
 const GOOGLE = generateKeyPairSync("rsa", { modulusLength: 2048 });
@@ -78,6 +78,51 @@ it("sends a title-only APNs alert using one ES256 JWT until refresh", async () =
     decodeJwt(tokens[3], { key: APPLE.publicKey, dsaEncoding: "ieee-p1363" })[1].iat,
     vector.timestamp + 50 * 60,
   );
+});
+
+it("sends exact APNs Live Activity headers and state with the alert sender's cached JWT", async (t) => {
+  const fetchProvider = t.mock.fn(async () => new Response());
+  const sendPush = createProviderSender(env, fetchProvider, () => vector.timestamp * 1000);
+  assert.equal(await sendPush(apnsPayload), 204);
+  const alertAuthorization = fetchProvider.mock.calls[0].arguments[1].headers.get("authorization");
+  const { startedAt, timestamp, activityToken } = liveActivityPayload;
+
+  for (const [event, status, priority, extra] of [
+    ["update", "running", "5", {}],
+    [
+      "update",
+      "needs_action",
+      "10",
+      { alert: { title: "Input needed", body: "A run needs your action" } },
+    ],
+    ["end", "completed", "10", { "dismissal-date": timestamp + 900 }],
+    ["end", "failed", "10", { "dismissal-date": timestamp + 900 }],
+  ]) {
+    assert.equal(await sendPush({ ...liveActivityPayload, event, status }), 204);
+    const [url, init] = fetchProvider.mock.calls.at(-1).arguments;
+    assert.equal(url, `https://api.push.apple.com/3/device/${activityToken}`);
+    assert.equal(init.method, "POST");
+    assert.equal(init.redirect, "manual");
+    assert.deepEqual(Object.fromEntries(init.headers), {
+      "apns-priority": priority,
+      "apns-push-type": "liveactivity",
+      "apns-topic": "org.example.kingscode.push-type.liveactivity",
+      authorization: alertAuthorization,
+      "content-type": "application/json",
+    });
+    assert.deepEqual(JSON.parse(init.body), {
+      aps: {
+        timestamp,
+        event,
+        "content-state": {
+          name: "AgentRun",
+          props: `{"status":"${status}","startedAt":${startedAt}}`,
+        },
+        ...extra,
+      },
+    });
+  }
+  assert.equal(fetchProvider.mock.callCount(), 5);
 });
 
 it("exchanges an RS256 JWT for OAuth credentials and reuses the token across FCM sends", async () => {

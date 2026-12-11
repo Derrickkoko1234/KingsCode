@@ -1,6 +1,6 @@
 // Per-sender replay protection and rate limiting in a SQLite-backed Durable Object.
 
-import { type PushPayload, pushResponse } from "./contract.ts";
+import { type DeliveryPayload, pushResponse } from "./contract.ts";
 import { createProviderSender, type ProviderEnv, type ProviderOutcome } from "./providers.ts";
 
 const RETENTION_MS = 10 * 60 * 1000;
@@ -11,7 +11,7 @@ const providerSenders = new WeakMap<ProviderEnv, ReturnType<typeof createProvide
 interface Delivery {
   requestId: string;
   digest: string;
-  payload: PushPayload;
+  payload: DeliveryPayload;
 }
 
 /** Private Durable Object keyed by the canonical, verified Ed25519 public key. */

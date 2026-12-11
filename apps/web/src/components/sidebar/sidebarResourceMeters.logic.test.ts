@@ -6,8 +6,8 @@ import {
   formatBytes,
   formatUsedOfTotal,
   resourceMeters,
-  toggledResourceMeterMode,
-} from "./sidebarResourceMeters.logic";
+} from "@t3tools/shared/hostResourceMeters";
+import { toggledResourceMeterMode } from "./sidebarResourceMeters.logic";
 
 const GIB = 1024 ** 3;
 const GB = 1000 ** 3;

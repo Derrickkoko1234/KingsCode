@@ -439,12 +439,34 @@ export async function connectDaemonRoute(
               Effect.asVoid,
             ),
           ),
-        subscribeComposerConfig: (onConfig) =>
+        subscribeServerConfig: (onConfig, onEnd) =>
           runSubscription(
             session.subscribeServerConfig().pipe(Stream.mapEffect(() => session.initialConfig)),
             onConfig,
-            () => {},
+            () => onEnd?.(),
           ),
+        refreshUsageProviders: () =>
+          runCommand(() =>
+            session.client[WS_METHODS.serverRefreshProviders]({}).pipe(Effect.asVoid),
+          ),
+        async getHostResources(signal) {
+          try {
+            return await runCommand(
+              () =>
+                session.client[WS_METHODS.serverGetHostResources]({}).pipe(
+                  Effect.timeout("5 seconds"),
+                ),
+              signal,
+            );
+          } catch (error) {
+            if (
+              error instanceof DaemonRpcError &&
+              (error.code === "method_not_found" || error.code === "forbidden")
+            )
+              return null;
+            throw error;
+          }
+        },
         refreshComposerProviders: (input) =>
           runCommand(() =>
             session.client[WS_METHODS.serverRefreshProviders](input).pipe(Effect.asVoid),

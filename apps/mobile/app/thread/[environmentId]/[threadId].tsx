@@ -37,6 +37,8 @@ import {
   useLineageProviders,
 } from "../../../src/threadLineageView.tsx";
 import { ThreadTimeline } from "../../../src/threadTimelineView.tsx";
+import { isThreadUsageLimited } from "../../../src/threadUsageLimit.ts";
+import { ThreadUsageLimit } from "../../../src/threadUsageLimitView.tsx";
 import type { ConnectionSnapshot } from "../../../src/watchEnvironment.ts";
 import {
   initialThreadView,
@@ -205,6 +207,7 @@ function ThreadDetail({
     isActiveRun(runStatus) ||
     thread?.activeRunId != null ||
     (thread === undefined && (projection?.runs.some(({ status }) => isActiveRun(status)) ?? false));
+  const usageLimitedThread = thread && !running && isThreadUsageLimited(thread) ? thread : null;
   const isReconnecting = connection?.status === "waiting" || connection?.status === "connecting";
   const screenStyle = [browserStyles.screen, { backgroundColor: colors.background }];
   const openChanges = useCallback(
@@ -355,6 +358,7 @@ function ThreadDetail({
                     ))
                   : undefined
               }
+              showUsageLimitNotice={usageLimitedThread !== null}
             />
           ) : view.status === "loading" && (session || isReconnecting || !connection) ? (
             <ActivityIndicator style={browserStyles.empty} accessibilityLabel="Loading thread" />
@@ -368,6 +372,23 @@ function ThreadDetail({
             </View>
           ) : null}
         </View>
+        {usageLimitedThread && (
+          <ThreadUsageLimit
+            key={JSON.stringify([
+              usageLimitedThread.latestRunId,
+              usageLimitedThread.usageLimitResetAt,
+            ])}
+            thread={usageLimitedThread}
+            session={actionSession}
+            focused={isFocused}
+            requestPending={
+              projection?.runtimeRequests.some(
+                ({ status, kind }) =>
+                  status === "pending" && kind !== "dynamic_tool_call" && kind !== "auth_refresh",
+              ) ?? false
+            }
+          />
+        )}
         {metadata &&
           (providerSubagent ? (
             <ProviderSubagentBar

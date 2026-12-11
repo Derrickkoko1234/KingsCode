@@ -1,6 +1,10 @@
 // Renders the chronological timeline and keeps scroll position during live updates and paging.
 // Layout follows T3 Code's mobile feed: user messages in right-aligned bubbles, assistant replies
 // as full-width markdown, and tool calls as quiet one-line rows that expand to their output.
+import {
+  deriveUsageLimitNoticeRows,
+  withoutUsageLimitNoticeRows,
+} from "@t3tools/client-runtime/state/thread-execution";
 import { turnItemOutputText } from "@t3tools/client-runtime/work-log/item-detail";
 import type {
   OrchestrationV2GetTurnItemInput,
@@ -75,6 +79,7 @@ export function ThreadTimeline({
   loadTurnItem,
   childResponses,
   peerReferences,
+  showUsageLimitNotice = false,
 }: {
   readonly view: ThreadView;
   readonly offlineItems?: readonly OrchestrationV2ProjectedTurnItem[];
@@ -86,6 +91,7 @@ export function ThreadTimeline({
   readonly loadTurnItem?: LoadTurnItem;
   readonly childResponses?: ReactNode;
   readonly peerReferences?: PeerReferences;
+  readonly showUsageLimitNotice?: boolean;
 }) {
   const colors = useBrowserColors();
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set());
@@ -94,7 +100,15 @@ export function ThreadTimeline({
   const isScrolling = useRef(false);
   const { projection, historyCursor } = view.stream;
   const groups = useMemo(() => {
-    if (projection) return buildTimelineRows(projection);
+    if (projection) {
+      const visibleTurnItems = showUsageLimitNotice
+        ? withoutUsageLimitNoticeRows(
+            projection.visibleTurnItems,
+            deriveUsageLimitNoticeRows(projection),
+          )
+        : projection.visibleTurnItems;
+      return buildTimelineRows({ ...projection, visibleTurnItems });
+    }
     if (!offlineItems) return [];
     return buildTimelineRows({
       thread: { id: threadId },
@@ -106,7 +120,7 @@ export function ThreadTimeline({
       runtimeRequests: [],
       turnItems: [],
     });
-  }, [projection, offlineItems, threadId]);
+  }, [projection, offlineItems, threadId, showUsageLimitNotice]);
   const responseRows = useMemo(() => groups.filter((row) => row.kind === "response"), [groups]);
   const rows = useMemo(
     () =>

@@ -12,6 +12,7 @@ import type {
   GitActionProgressEvent,
   GitRunStackedActionInput,
   GitRunStackedActionResult,
+  HostResourcesSnapshot,
   OrchestrationGetFullThreadDiffInput,
   OrchestrationGetFullThreadDiffResult,
   OrchestrationGetTurnDiffInput,
@@ -74,8 +75,15 @@ export interface ThreadSession extends AttachmentUploadSession {
     cursor: string,
   ) => Promise<OrchestrationV2ThreadHistoryPage | null>;
   readonly dispatch: (command: OrchestrationV2Command) => Promise<void>;
-  /** Observes the same live provider catalog and settings as the desktop composer. */
-  readonly subscribeComposerConfig: (onConfig: (config: ServerConfig) => void) => () => void;
+  /** Observes the live provider catalog, quota readings and settings on this socket. */
+  readonly subscribeServerConfig: (
+    onConfig: (config: ServerConfig) => void,
+    onEnd?: () => void,
+  ) => () => void;
+  /** Refreshes provider readings for the Usage screen, as web's Limits view does. */
+  readonly refreshUsageProviders: () => Promise<void>;
+  /** Samples CPU, memory and disk. A missing endpoint or scope returns null. */
+  readonly getHostResources: (signal: AbortSignal) => Promise<HostResourcesSnapshot | null>;
   readonly refreshComposerProviders: (input: {
     readonly instanceId: ProviderInstanceId;
     readonly cwd: string;

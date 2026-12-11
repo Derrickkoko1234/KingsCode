@@ -13,6 +13,7 @@ export default function SettingsLayout() {
       }}
     >
       <Stack.Screen name="index" options={{ title: "Settings" }} />
+      <Stack.Screen name="usage" options={{ title: "Usage" }} />
       <Stack.Screen name="authorized-clients/[id]" options={{ title: "Authorized clients" }} />
     </Stack>
   );

@@ -75,6 +75,15 @@ export default function SettingsScreen() {
       </Text>
 
       <Text accessibilityRole="header" style={[browserStyles.heading, { color: colors.muted }]}>
+        Providers
+      </Text>
+      <BrowserRow
+        icon="gauge.with.dots.needle.50percent"
+        title="Usage & rate limits"
+        href="/settings/usage"
+      />
+
+      <Text accessibilityRole="header" style={[browserStyles.heading, { color: colors.muted }]}>
         Storage
       </Text>
       <BrowserRow

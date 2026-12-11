@@ -11,7 +11,7 @@ export function useComposerConfig(session: ThreadSession | undefined): ServerCon
   }>();
   useEffect(() => {
     if (!session) return;
-    return session.subscribeComposerConfig((config) => setSnapshot({ session, config }));
+    return session.subscribeServerConfig((config) => setSnapshot({ session, config }));
   }, [session]);
   return snapshot?.session === session ? snapshot?.config : undefined;
 }

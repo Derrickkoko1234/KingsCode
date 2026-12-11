@@ -26,14 +26,16 @@ import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import { SidebarMenuButton, SidebarMenuItem } from "../ui/sidebar";
 import {
   formatBytes,
-  RESOURCE_METER_MODE_KEY,
   RESOURCE_METER_POLL_MS,
-  ResourceMeterMode,
   resourceMeters,
-  toggledResourceMeterMode,
   type ResourceMeter,
   type ResourceMeterKind,
   type ResourceMeterLevel,
+} from "@t3tools/shared/hostResourceMeters";
+import {
+  RESOURCE_METER_MODE_KEY,
+  ResourceMeterMode,
+  toggledResourceMeterMode,
 } from "./sidebarResourceMeters.logic";
 
 export function useResourceMeterMode() {

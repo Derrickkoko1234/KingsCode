@@ -1,5 +1,6 @@
 // Shares the saved environments and their live connections across router screens.
 import * as Linking from "expo-linking";
+import type { OrchestrationV2ThreadProjection } from "@t3tools/contracts";
 import {
   useGlobalSearchParams,
   usePathname,
@@ -13,6 +14,7 @@ import {
   useContext,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
 } from "react";
@@ -22,6 +24,20 @@ import { AppState } from "react-native";
 import { pairWithDaemon } from "./daemon.ts";
 import { loadEnvironments, updateEnvironmentStorage } from "./environmentStorage.ts";
 import { isLiveThread } from "./inbox.ts";
+import {
+  cacheOfflineShell,
+  cacheOfflineThread,
+  clearOfflineCache,
+  flushOfflineWrites,
+  forgetOfflineEnvironment,
+  readOfflineShells,
+} from "./offlineCache.ts";
+import {
+  selectOfflineSnapshot,
+  type OfflineShell,
+  type OfflineSnapshot,
+  type OfflineThreadAccess,
+} from "./offlineSnapshots.ts";
 import { isPairingLink, type PairingInput } from "./routes.ts";
 import type { SavedEnvironment } from "./savedEnvironments.ts";
 import { getThreadAlerts, type ThreadAlert } from "./threadAlerts.ts";
@@ -30,6 +46,17 @@ import { watchEnvironment, type ConnectionSnapshot } from "./watchEnvironment.ts
 interface MobileEnvironments {
   readonly environments: readonly SavedEnvironment[];
   readonly connections: Readonly<Record<string, ConnectionSnapshot | undefined>>;
+  readonly browserShells: ReadonlyMap<
+    string,
+    ReturnType<typeof selectOfflineSnapshot<OfflineShell>>
+  >;
+  readonly cacheRevision: number;
+  readonly clearCache: () => Promise<void>;
+  readonly recordThreadSnapshot: (
+    access: OfflineThreadAccess,
+    projection: OrchestrationV2ThreadProjection,
+    updatedAtMs: number,
+  ) => void;
   readonly threadAlert: ThreadAlert | undefined;
   readonly dismissThreadAlert: (alert: ThreadAlert) => void;
   readonly isLoading: boolean;
@@ -58,6 +85,10 @@ export function MobileEnvironmentsProvider({ children }: { readonly children: Re
     readonly connections: MobileEnvironments["connections"];
     readonly alerts: readonly ThreadAlert[];
   }>({ connections: {}, alerts: [] });
+  const [lastKnownShells, setLastKnownShells] = useState<
+    ReadonlyMap<string, OfflineSnapshot<OfflineShell>>
+  >(new Map());
+  const [cacheRevision, setCacheRevision] = useState(0);
   const [isLoading, setIsLoading] = useState(true);
   const [storageError, setStorageError] = useState<string | null>(null);
   const [incomingPairingUrl, setIncomingPairingUrl] = useState<string | null>(null);
@@ -91,10 +122,12 @@ export function MobileEnvironmentsProvider({ children }: { readonly children: Re
 
   useEffect(() => {
     let isMounted = true;
-    void loadEnvironments().then(
-      (saved) => {
+    void Promise.all([loadEnvironments(), readOfflineShells()]).then(
+      ([saved, cachedShells]) => {
         if (!isMounted) return;
         currentEnvironments.current = saved;
+        const savedIds = new Set(saved.map(({ id }) => id));
+        setLastKnownShells(new Map([...cachedShells].filter(([id]) => savedIds.has(id))));
         setEnvironments(saved);
         setIsLoading(false);
       },
@@ -107,6 +140,13 @@ export function MobileEnvironmentsProvider({ children }: { readonly children: Re
     return () => {
       isMounted = false;
     };
+  }, []);
+
+  useEffect(() => {
+    const subscription = AppState.addEventListener("change", (state) => {
+      if (state !== "active") flushOfflineWrites();
+    });
+    return () => subscription.remove();
   }, []);
 
   useEffect(() => {
@@ -173,11 +213,18 @@ export function MobileEnvironmentsProvider({ children }: { readonly children: Re
   async function forget(id: string) {
     beginUpdate();
     try {
-      await save(
-        id,
-        null,
-        currentEnvironments.current.filter((entry) => entry.id !== id),
+      await forgetOfflineEnvironment(id, () =>
+        save(
+          id,
+          null,
+          currentEnvironments.current.filter((entry) => entry.id !== id),
+        ),
       );
+      setLastKnownShells((previous) => {
+        const next = new Map(previous);
+        next.delete(id);
+        return next;
+      });
       setConnectionState((previous) => {
         const nextConnections = { ...previous.connections };
         delete nextConnections[id];
@@ -191,9 +238,34 @@ export function MobileEnvironmentsProvider({ children }: { readonly children: Re
     }
   }
 
+  async function clearCache() {
+    await clearOfflineCache();
+    setLastKnownShells(new Map());
+    setCacheRevision((revision) => revision + 1);
+  }
+
+  const recordThreadSnapshot = useCallback(
+    (
+      access: OfflineThreadAccess,
+      projection: OrchestrationV2ThreadProjection,
+      updatedAtMs: number,
+    ) => {
+      // A thread subscription can publish while React is still unmounting a forgotten machine.
+      if (currentEnvironments.current.some(({ id }) => id === access.environmentId)) {
+        cacheOfflineThread(access, projection, updatedAtMs);
+      }
+    },
+    [],
+  );
+
   const reportConnection = useCallback((id: string, snapshot: ConnectionSnapshot) => {
     const environment = currentEnvironments.current.find((entry) => entry.id === id);
     if (!environment) return;
+    if (snapshot.status === "connected" && snapshot.shell) {
+      const latest = { data: snapshot.shell, updatedAtMs: Date.now() };
+      setLastKnownShells((previous) => new Map(previous).set(id, latest));
+      cacheOfflineShell(id, latest);
+    }
     const isActive = AppState.currentState === "active";
     const viewedThreadId =
       viewedThread.current.environmentId === id ? viewedThread.current.threadId : undefined;
@@ -230,11 +302,32 @@ export function MobileEnvironmentsProvider({ children }: { readonly children: Re
     await Promise.all(Array.from(watchers.values(), (watcher) => watcher.refresh()));
   }
 
+  const browserShells = useMemo(
+    () =>
+      new Map(
+        environments.map(({ id }) => {
+          const connection = connections[id];
+          return [
+            id,
+            selectOfflineSnapshot(
+              connection?.status === "connected" ? connection.shell : undefined,
+              lastKnownShells.get(id),
+            ),
+          ];
+        }),
+      ),
+    [connections, environments, lastKnownShells],
+  );
+
   return (
     <MobileEnvironmentsContext.Provider
       value={{
         environments,
         connections,
+        browserShells,
+        cacheRevision,
+        clearCache,
+        recordThreadSnapshot,
         threadAlert: alerts.find(
           (alert) =>
             alert.environmentId !== viewedEnvironmentId || alert.threadId !== viewedThreadId,

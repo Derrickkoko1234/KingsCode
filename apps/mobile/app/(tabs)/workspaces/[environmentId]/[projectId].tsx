@@ -5,6 +5,7 @@ import {
   BrowserRow,
   browserStyles,
   ConnectionIndicator,
+  OfflineCacheIndicator,
   spacing,
   ThreadRow,
   useBrowserColors,
@@ -17,15 +18,25 @@ export default function ProjectThreadsScreen() {
     environmentId: string;
     projectId: string;
   }>();
-  const { environments, connections, isLoading, storageError } = useMobileEnvironments();
+  const { environments, connections, browserShells, isLoading, storageError } =
+    useMobileEnvironments();
   const colors = useBrowserColors();
   const router = useRouter();
   const environment = environments.find(({ id }) => id === environmentId);
   const connection = connections[environmentId];
-  const shell = connection?.shell;
+  const snapshot = browserShells.get(environmentId);
+  const shell = snapshot?.data;
+  const cachedAtMs = snapshot?.cachedAtMs;
   const project = shell?.projects.find(({ id }) => id === projectId);
   const liveThreadKeys = collectLiveThreadKeys(
-    environments.map(({ id }) => ({ id, shell: connections[id]?.shell })),
+    environments.map(({ id }) => {
+      const machine = browserShells.get(id);
+      return {
+        id,
+        shell:
+          cachedAtMs !== undefined || machine?.cachedAtMs === undefined ? machine?.data : undefined,
+      };
+    }),
   );
   const threads =
     environment && project
@@ -41,6 +52,7 @@ export default function ProjectThreadsScreen() {
           <Stack.Toolbar.Button
             icon="square.and.pencil"
             accessibilityLabel={`New thread in ${project.title}`}
+            disabled={!connection?.threadSession}
             onPress={() =>
               router.navigate({ pathname: "/new-thread", params: { environmentId, projectId } })
             }
@@ -58,7 +70,11 @@ export default function ProjectThreadsScreen() {
           <>
             {environment && connection?.status !== "connected" && (
               <View style={styles.status}>
-                <ConnectionIndicator status={connection?.status} />
+                {cachedAtMs === undefined ? (
+                  <ConnectionIndicator status={connection?.status} />
+                ) : (
+                  <OfflineCacheIndicator updatedAtMs={cachedAtMs} />
+                )}
               </View>
             )}
             {(project || (environment && !shell)) && (
@@ -98,6 +114,7 @@ export default function ProjectThreadsScreen() {
                 icon="globe"
                 iconColor={colors.action}
                 title="Dev servers"
+                disabled={!connection?.threadSession}
               />
             )}
             {threads.length > 0 && (

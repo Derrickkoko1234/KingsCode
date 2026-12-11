@@ -1,6 +1,6 @@
 import { useRouter, type Href } from "expo-router";
 import { SymbolView, type SFSymbol } from "expo-symbols";
-import type { ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { ActivityIndicator, Pressable, StyleSheet, Text, useColorScheme, View } from "react-native";
 
 import { getRowStatus, type ThreadRowData } from "./inbox.ts";
@@ -123,16 +123,19 @@ export function CapsuleButton({
   );
 }
 
-/** A rounded card row that links somewhere, with room for supporting text or status. */
+/** A rounded card row for navigation or a local action, with room for supporting status. */
 export function BrowserRow({
   href,
+  onPress,
   title,
   icon,
   iconColor,
   children,
   disabled = false,
-}: {
-  readonly href: Href;
+}: (
+  | { readonly href: Href; readonly onPress?: never }
+  | { readonly href?: never; readonly onPress: () => void }
+) & {
   readonly title: string;
   /** Optional SF Symbol shown in a tinted tile before the title. */
   readonly icon?: SFSymbol;
@@ -146,10 +149,10 @@ export function BrowserRow({
   // style, which removed the row's background and layout and pushed the chevron to a new line.
   return (
     <Pressable
-      accessibilityRole="link"
+      accessibilityRole={href === undefined ? "button" : "link"}
       accessibilityState={{ disabled }}
       disabled={disabled}
-      onPress={() => router.push(href)}
+      onPress={href === undefined ? onPress : () => router.push(href)}
       style={({ pressed }) => [
         styles.row,
         {
@@ -165,13 +168,15 @@ export function BrowserRow({
         </Text>
         {children}
       </View>
-      <SymbolView
-        name="chevron.right"
-        size={13}
-        weight="semibold"
-        tintColor={colors.muted}
-        style={styles.chevron}
-      />
+      {href !== undefined && (
+        <SymbolView
+          name="chevron.right"
+          size={13}
+          weight="semibold"
+          tintColor={colors.muted}
+          style={styles.chevron}
+        />
+      )}
     </Pressable>
   );
 }
@@ -231,13 +236,40 @@ export function formatRelativeTime(updatedAtMs: number, nowMs: number) {
   return `${Math.floor(minutes / 1_440)}d ago`;
 }
 
+/** Marks a visible last-known snapshot, using the list's clock when one is available. */
+export function OfflineCacheIndicator({
+  updatedAtMs,
+  nowMs,
+}: {
+  readonly updatedAtMs: number;
+  readonly nowMs?: number;
+}) {
+  const colors = useBrowserColors();
+  const [currentTime, setCurrentTime] = useState(Date.now);
+  useEffect(() => {
+    if (nowMs !== undefined) return;
+    const timer = setInterval(() => setCurrentTime(Date.now()), 60_000);
+    return () => clearInterval(timer);
+  }, [nowMs]);
+  return (
+    <View style={styles.connection}>
+      <SymbolView name="clock.arrow.circlepath" size={12} tintColor={colors.muted} />
+      <Text style={[styles.connectionLabel, { color: colors.muted }]}>
+        Offline · updated {formatRelativeTime(updatedAtMs, nowMs ?? currentTime).toLowerCase()}
+      </Text>
+    </View>
+  );
+}
+
 /** Links a thread to its machine-scoped details route. */
 export function ThreadRow({
   thread,
   nowMs,
+  cachedAtMs,
 }: {
   readonly thread: ThreadRowData;
   readonly nowMs: number;
+  readonly cachedAtMs?: number;
 }) {
   const colors = useBrowserColors();
   return (
@@ -257,6 +289,7 @@ export function ThreadRow({
           {formatRelativeTime(thread.updatedAtMs, nowMs)}
         </Text>
       </View>
+      {cachedAtMs !== undefined && <OfflineCacheIndicator updatedAtMs={cachedAtMs} nowMs={nowMs} />}
     </BrowserRow>
   );
 }

@@ -1,4 +1,5 @@
 import Constants from "expo-constants";
+import { useState } from "react";
 import { ActivityIndicator, ScrollView, StyleSheet, Text, View } from "react-native";
 
 import {
@@ -12,7 +13,19 @@ import { useMobileEnvironments } from "../../../src/mobileEnvironments.tsx";
 
 export default function SettingsScreen() {
   const colors = useBrowserColors();
-  const { environments, connections, isLoading, storageError } = useMobileEnvironments();
+  const { environments, connections, isLoading, storageError, clearCache } =
+    useMobileEnvironments();
+  const [cacheStatus, setCacheStatus] = useState<"idle" | "clearing" | "cleared" | "error">("idle");
+
+  async function clearSnapshots() {
+    setCacheStatus("clearing");
+    try {
+      await clearCache();
+      setCacheStatus("cleared");
+    } catch {
+      setCacheStatus("error");
+    }
+  }
 
   return (
     <ScrollView
@@ -60,6 +73,34 @@ export default function SettingsScreen() {
       <Text style={[styles.note, { color: colors.muted }]}>
         Tap a computer to see its connection routes or forget it.
       </Text>
+
+      <Text accessibilityRole="header" style={[browserStyles.heading, { color: colors.muted }]}>
+        Storage
+      </Text>
+      <BrowserRow
+        icon="trash"
+        iconColor={colors.danger}
+        title="Clear offline cache"
+        onPress={() => void clearSnapshots()}
+        disabled={isLoading || cacheStatus === "clearing"}
+      >
+        {cacheStatus === "clearing" && (
+          <ActivityIndicator accessibilityLabel="Clearing offline cache" />
+        )}
+        {(cacheStatus === "cleared" || cacheStatus === "error") && (
+          <Text
+            accessibilityLiveRegion="polite"
+            style={[
+              styles.detail,
+              { color: cacheStatus === "error" ? colors.danger : colors.muted },
+            ]}
+          >
+            {cacheStatus === "cleared"
+              ? "Offline cache cleared."
+              : "Could not clear offline cache. Try again."}
+          </Text>
+        )}
+      </BrowserRow>
 
       <Text accessibilityRole="header" style={[browserStyles.heading, { color: colors.muted }]}>
         About

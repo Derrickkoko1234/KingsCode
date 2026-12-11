@@ -1,6 +1,7 @@
 import { EnvironmentId, ThreadId, type RunId } from "@t3tools/contracts";
-import { useLocalSearchParams, useRouter } from "expo-router";
+import { Stack, useLocalSearchParams, useRouter } from "expo-router";
 import { useHeaderHeight } from "expo-router/react-navigation";
+import { SymbolView } from "expo-symbols";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
@@ -16,6 +17,7 @@ import { SafeAreaView } from "react-native-safe-area-context";
 import {
   browserStyles,
   ConnectionIndicator,
+  spacing,
   ThreadStatusPill,
   useBrowserColors,
 } from "../../../src/browserRows.tsx";
@@ -174,17 +176,30 @@ function ThreadDetail({
         keyboardVerticalOffset={headerHeight}
         style={browserStyles.screen}
       >
-        <View style={[styles.header, { borderColor: colors.line }]}>
-          <Text accessibilityRole="header" style={[styles.title, { color: colors.text }]}>
-            {metadata?.title ?? "Thread"}
-          </Text>
-          {!providerSubagent && (project || metadata) && (
-            <View style={styles.headerActions}>
+        <Stack.Screen options={{ title: metadata?.title ?? "Thread" }} />
+        {!providerSubagent && metadata && (
+          <Stack.Toolbar placement="right">
+            <Stack.Toolbar.Menu icon="ellipsis" accessibilityLabel="Thread tools">
+              <Stack.Toolbar.MenuAction
+                icon="terminal"
+                onPress={() =>
+                  router.push({
+                    pathname: "/thread/[environmentId]/[threadId]/terminal",
+                    params: { environmentId, threadId },
+                  })
+                }
+              >
+                Terminal
+              </Stack.Toolbar.MenuAction>
+              <Stack.Toolbar.MenuAction
+                icon="plus.forwardslash.minus"
+                onPress={() => openChanges()}
+              >
+                Changes
+              </Stack.Toolbar.MenuAction>
               {project && (
-                <Pressable
-                  accessibilityRole="link"
-                  accessibilityLabel="Thread files"
-                  accessibilityState={{ disabled: !session }}
+                <Stack.Toolbar.MenuAction
+                  icon="folder"
                   disabled={!session}
                   onPress={() =>
                     router.push({
@@ -192,57 +207,29 @@ function ThreadDetail({
                       params: { environmentId, threadId },
                     })
                   }
-                  style={styles.retry}
                 >
-                  <Text style={{ color: session ? colors.accent : colors.muted }}>Files ›</Text>
-                </Pressable>
+                  Files
+                </Stack.Toolbar.MenuAction>
               )}
-              {metadata && (
-                <>
-                  <Pressable
-                    accessibilityRole="link"
-                    accessibilityLabel="Thread terminal"
-                    onPress={() =>
-                      router.push({
-                        pathname: "/thread/[environmentId]/[threadId]/terminal",
-                        params: { environmentId, threadId },
-                      })
-                    }
-                    style={styles.retry}
-                  >
-                    <Text style={{ color: colors.accent }}>Terminal ›</Text>
-                  </Pressable>
-                  <Pressable
-                    accessibilityRole="link"
-                    accessibilityLabel="Thread changes"
-                    onPress={() => openChanges()}
-                    style={styles.retry}
-                  >
-                    <Text style={{ color: colors.accent }}>Changes ›</Text>
-                  </Pressable>
-                  <Pressable
-                    accessibilityRole="link"
-                    accessibilityLabel="Preview dev servers"
-                    onPress={() =>
-                      router.push({
-                        pathname: "/preview/[environmentId]",
-                        params: { environmentId },
-                      })
-                    }
-                    style={styles.retry}
-                  >
-                    <Text style={{ color: colors.accent }}>Preview ›</Text>
-                  </Pressable>
-                </>
-              )}
-            </View>
-          )}
+              <Stack.Toolbar.MenuAction
+                icon="safari"
+                onPress={() =>
+                  router.push({ pathname: "/preview/[environmentId]", params: { environmentId } })
+                }
+              >
+                Preview dev servers
+              </Stack.Toolbar.MenuAction>
+            </Stack.Toolbar.Menu>
+          </Stack.Toolbar>
+        )}
+        <View style={[styles.header, { borderColor: colors.line }]}>
           {metadata && (
             <View style={styles.metadata}>
-              <View style={styles.metadataText}>
-                <Text style={{ color: colors.muted }}>{project?.title ?? "Unknown project"}</Text>
-                {metadata.branch && <Text style={{ color: colors.muted }}>{metadata.branch}</Text>}
-              </View>
+              <SymbolView name="folder" size={13} tintColor={colors.muted} />
+              <Text numberOfLines={1} style={[styles.metadataText, { color: colors.muted }]}>
+                {project?.title ?? "Unknown project"}
+                {metadata.branch ? ` · ${metadata.branch}` : ""}
+              </Text>
               {!providerSubagent && (
                 <ThreadStatusPill activity={{ status: runStatus, pendingRuntimeRequest: null }} />
               )}
@@ -344,15 +331,14 @@ function ThreadDetail({
 
 const styles = StyleSheet.create({
   header: {
-    paddingHorizontal: 16,
-    paddingVertical: 12,
+    paddingHorizontal: spacing.lg,
+    paddingTop: spacing.xs,
+    paddingBottom: spacing.sm,
     borderBottomWidth: StyleSheet.hairlineWidth,
-    gap: 7,
+    gap: spacing.sm,
   },
-  headerActions: { flexDirection: "row", flexWrap: "wrap", gap: 8 },
-  title: { fontSize: 22, fontWeight: "700" },
-  metadata: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 10 },
-  metadataText: { flexShrink: 1, gap: 2 },
-  error: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 12 },
-  retry: { minHeight: 44, justifyContent: "center", paddingHorizontal: 8 },
+  metadata: { flexDirection: "row", alignItems: "center", gap: 6 },
+  metadataText: { flex: 1, fontSize: 14 },
+  error: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: spacing.md },
+  retry: { minHeight: 44, justifyContent: "center", paddingHorizontal: spacing.sm },
 });

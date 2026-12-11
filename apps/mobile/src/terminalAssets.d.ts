@@ -13,3 +13,8 @@ declare module "@xterm/addon-fit/lib/addon-fit.js" {
   const source: string;
   export default source;
 }
+
+declare module "pele/global" {
+  const source: string;
+  export default source;
+}

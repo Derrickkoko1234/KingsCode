@@ -1,58 +1,44 @@
-import { Tabs } from "expo-router";
-import { StyleSheet, Text, View } from "react-native";
+import { NativeTabs } from "expo-router/unstable-native-tabs";
 
 import { useBrowserColors } from "../../src/browserRows.tsx";
-import { countNeedsActionThreads } from "../../src/inbox.ts";
+import { collectLiveThreadKeys, countNeedsActionThreads } from "../../src/inbox.ts";
 import { useMobileEnvironments } from "../../src/mobileEnvironments.tsx";
 
+/** The system tab bar (UITabBarController on iOS, so it renders in Liquid Glass). */
 export default function TabLayout() {
   const { environments, connections } = useMobileEnvironments();
   const colors = useBrowserColors();
+  const liveThreadKeys = collectLiveThreadKeys(
+    environments.map(({ id }) => ({ id, shell: connections[id]?.shell })),
+  );
   const needsActionCount = environments.reduce(
-    (count, { id }) => count + countNeedsActionThreads(connections[id]?.shell),
+    (count, { id }) => count + countNeedsActionThreads(connections[id]?.shell, liveThreadKeys),
     0,
   );
 
   return (
-    <Tabs
-      screenOptions={{
-        tabBarIcon: () => null,
-        tabBarIconStyle: { display: "none" },
-        tabBarLabelPosition: "beside-icon",
-        tabBarLabelStyle: { fontSize: 13, marginStart: 0, marginEnd: 0 },
-      }}
-    >
-      <Tabs.Screen
-        name="index"
-        options={{
-          title: "Inbox",
-          // The built-in badge lives inside the icon, which these text-only tabs hide.
-          tabBarLabel: needsActionCount
-            ? ({ color, children }) => (
-                <View style={styles.label}>
-                  <Text style={[styles.title, { color }]}>{children}</Text>
-                  <View style={[styles.badge, { backgroundColor: colors.action }]}>
-                    <Text style={[styles.count, { color: colors.background }]}>
-                      {needsActionCount}
-                    </Text>
-                  </View>
-                </View>
-              )
-            : undefined,
-          tabBarAccessibilityLabel: needsActionCount
-            ? `Inbox, ${needsActionCount} ${needsActionCount === 1 ? "thread needs" : "threads need"} action`
-            : undefined,
-        }}
-      />
-      <Tabs.Screen name="workspaces" options={{ title: "Workspaces", headerShown: false }} />
-      <Tabs.Screen name="settings" options={{ title: "Settings" }} />
-    </Tabs>
+    <NativeTabs tintColor={colors.accent} minimizeBehavior="onScrollDown">
+      <NativeTabs.Trigger name="(inbox)">
+        <NativeTabs.Trigger.Icon sf={{ default: "tray", selected: "tray.fill" }} md="inbox" />
+        <NativeTabs.Trigger.Label>Inbox</NativeTabs.Trigger.Label>
+        <NativeTabs.Trigger.Badge hidden={needsActionCount === 0}>
+          {String(needsActionCount)}
+        </NativeTabs.Trigger.Badge>
+      </NativeTabs.Trigger>
+      <NativeTabs.Trigger name="workspaces">
+        <NativeTabs.Trigger.Icon
+          sf={{ default: "desktopcomputer", selected: "desktopcomputer" }}
+          md="computer"
+        />
+        <NativeTabs.Trigger.Label>Machines</NativeTabs.Trigger.Label>
+      </NativeTabs.Trigger>
+      <NativeTabs.Trigger name="settings">
+        <NativeTabs.Trigger.Icon
+          sf={{ default: "gearshape", selected: "gearshape.fill" }}
+          md="settings"
+        />
+        <NativeTabs.Trigger.Label>Settings</NativeTabs.Trigger.Label>
+      </NativeTabs.Trigger>
+    </NativeTabs>
   );
 }
-
-const styles = StyleSheet.create({
-  label: { flexDirection: "row", alignItems: "center", gap: 5 },
-  title: { fontSize: 13, fontWeight: "500" },
-  badge: { minWidth: 18, borderRadius: 999, paddingHorizontal: 4, alignItems: "center" },
-  count: { fontSize: 11, fontWeight: "700", lineHeight: 18 },
-});

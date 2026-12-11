@@ -7,6 +7,7 @@ import {
   type ThreadStreamState,
 } from "@t3tools/client-runtime/state/thread-stream";
 import type {
+  AssetCreateUrlInput,
   DiscoveredLocalServer,
   GitActionProgressEvent,
   GitRunStackedActionInput,
@@ -17,6 +18,8 @@ import type {
   OrchestrationGetTurnDiffResult,
   OrchestrationV2Command,
   OrchestrationV2ThreadHistoryPage,
+  OrchestrationV2ThreadLaunchInput,
+  OrchestrationV2ThreadLaunchResult,
   OrchestrationV2ThreadStreamItem,
   OrchestrationV2ThreadTitles,
   ProjectListEntriesInput,
@@ -66,6 +69,10 @@ export interface ThreadSession {
     cursor: string,
   ) => Promise<OrchestrationV2ThreadHistoryPage | null>;
   readonly dispatch: (command: OrchestrationV2Command) => Promise<void>;
+  /** Creates a thread and sends its first message in one request, as desktop's composer does. */
+  readonly launchThread: (
+    input: OrchestrationV2ThreadLaunchInput,
+  ) => Promise<OrchestrationV2ThreadLaunchResult>;
   readonly answerSecret: (input: SecretRequestAnswerInput) => Promise<void>;
   readonly listEntries: (
     input: ProjectListEntriesInput,
@@ -83,6 +90,8 @@ export interface ThreadSession {
     input: OrchestrationGetFullThreadDiffInput,
     signal: AbortSignal,
   ) => Promise<OrchestrationGetFullThreadDiffResult>;
+  /** Signs a short-lived daemon URL for an attachment, such as an agent's HTML render. */
+  readonly createAssetUrl: (input: AssetCreateUrlInput, signal: AbortSignal) => Promise<string>;
   readonly getTurnDiff: (
     input: OrchestrationGetTurnDiffInput,
     signal: AbortSignal,

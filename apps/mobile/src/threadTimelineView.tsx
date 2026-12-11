@@ -1,4 +1,6 @@
 // Renders the chronological timeline and keeps scroll position during live updates and paging.
+// Layout follows T3 Code's mobile feed: user messages in right-aligned bubbles, assistant replies
+// as full-width markdown, and tool calls as quiet one-line rows that expand to their output.
 import { turnItemOutputText } from "@t3tools/client-runtime/work-log/item-detail";
 import type {
   OrchestrationV2GetTurnItemInput,
@@ -9,13 +11,15 @@ import type {
   PeerLinkName,
 } from "@t3tools/contracts";
 import { threadLinkRefs } from "@t3tools/shared/threadLinks";
-import { Link } from "expo-router";
+import { useRouter } from "expo-router";
+import { SymbolView, type SFSymbol } from "expo-symbols";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   ActivityIndicator,
   FlatList,
   Platform,
   Pressable,
+  ScrollView,
   StyleSheet,
   Text,
   View,
@@ -23,14 +27,15 @@ import {
   type NativeSyntheticEvent,
 } from "react-native";
 
-import { browserStyles, useBrowserColors } from "./browserRows.tsx";
+import { browserStyles, spacing, useBrowserColors, withAlpha } from "./browserRows.tsx";
+import { HtmlRenderView } from "./HtmlRenderView.tsx";
+import { MarkdownText } from "./MarkdownText.tsx";
 import { ThreadResponseCard } from "./threadResponseCard.tsx";
 import {
   buildTimelineRows,
   expandTimelineRows,
   getToolGroupStatus,
   isNearTimelineBottom,
-  splitMessageText,
   type TimelineRow,
   type ToolRow,
 } from "./threadTimeline.ts";
@@ -44,6 +49,17 @@ type LoadTurnItem = (
 type PeerReferences = {
   readonly viaEnvironmentId: EnvironmentId;
   readonly links: readonly PeerLinkName[];
+};
+
+const MONOSPACE = Platform.select({ ios: "Menlo", default: "monospace" });
+const OUTPUT_PREVIEW_CHARACTERS = 4_000;
+
+const TOOL_ICONS: Record<ToolRow["type"], SFSymbol> = {
+  command_execution: "terminal",
+  dynamic_tool: "wrench.and.screwdriver",
+  file_change: "pencil",
+  file_search: "magnifyingglass",
+  web_search: "globe",
 };
 
 /** Shows a thread's loaded rows and requests an older page as the reader approaches the top. */
@@ -127,52 +143,93 @@ export function ThreadTimeline({
     switch (row.kind) {
       case "message": {
         const { item } = row;
-        const isUser = item.type === "user_message";
+        if (item.type === "user_message") {
+          return (
+            <View style={styles.userRow}>
+              <View style={[styles.userBubble, { backgroundColor: colors.card }]}>
+                <MarkdownText text={item.text} />
+                {item.attachments?.map(({ id, name }) => (
+                  <View key={id} style={styles.attachment}>
+                    <SymbolView name="paperclip" size={13} tintColor={colors.muted} />
+                    <Text
+                      numberOfLines={1}
+                      style={[styles.attachmentName, { color: colors.muted }]}
+                    >
+                      {name}
+                    </Text>
+                  </View>
+                ))}
+              </View>
+            </View>
+          );
+        }
         return (
-          <View
-            style={[styles.message, isUser && [styles.userMessage, { borderColor: colors.accent }]]}
-          >
-            <Text
-              accessibilityRole="header"
-              style={[styles.label, { color: isUser ? colors.accent : colors.muted }]}
-            >
-              {isUser ? "You" : item.streaming ? "Assistant · Streaming" : "Assistant"}
-            </Text>
-            <MessageText text={item.text} />
+          <View style={styles.assistant}>
+            <MarkdownText text={item.text} />
+            {item.streaming && (
+              <ActivityIndicator
+                size="small"
+                accessibilityLabel="Assistant is writing"
+                style={styles.streaming}
+              />
+            )}
             {peerReferences && <PeerReferenceLinks text={item.text} peers={peerReferences} />}
-            {item.attachments?.map(({ id, name }) => (
-              <Text key={id} style={{ color: colors.muted }}>
-                Attachment • {name}
-              </Text>
-            ))}
           </View>
         );
       }
+      case "sentMessage":
+        return (
+          <View style={styles.assistant}>
+            <MarkdownText text={row.text} />
+          </View>
+        );
+      case "htmlRender":
+        return <HtmlRenderView reference={row.reference} session={session} />;
+      case "plan":
+        return (
+          <View style={[styles.card, { backgroundColor: colors.card }]}>
+            <View style={styles.cardHeader}>
+              <SymbolView name="list.bullet.clipboard" size={15} tintColor={colors.accent} />
+              <Text style={[styles.cardTitle, { color: colors.text }]}>Plan</Text>
+              {row.streaming && <ActivityIndicator size="small" />}
+            </View>
+            <MarkdownText text={row.markdown} />
+          </View>
+        );
+      case "todo":
+        return (
+          <TodoRow row={row} expanded={expanded.has(row.key)} toggle={() => toggle(row.key)} />
+        );
+      case "notice":
+        return <NoticeRow text={row.text} tone={row.tone} />;
       case "response":
         return null;
       case "changes": {
         const text = `${row.count} ${row.count === 1 ? "file" : "files"} changed`;
         return (
-          <Pressable
+          <WorkRow
+            icon="plus.forwardslash.minus"
+            iconColor={colors.accent}
+            title={text}
+            titleColor={colors.accent}
             accessibilityRole="link"
             accessibilityHint="Opens the changes for this turn"
             onPress={() => openChanges?.(row.runId)}
-            style={styles.changesLink}
-          >
-            <Text style={[styles.label, { color: colors.accent }]}>{text} ›</Text>
-          </Pressable>
+            trailing={<Chevron expanded={false} />}
+          />
         );
       }
       case "tool":
         return (
-          <ToolCard
-            tool={row}
-            nested
-            expanded={expanded.has(row.key)}
-            toggle={() => toggle(row.key)}
-            loadTurnItem={loadTurnItem}
-            peerReferences={peerReferences}
-          />
+          <View style={styles.nestedTool}>
+            <ToolCard
+              tool={row}
+              expanded={expanded.has(row.key)}
+              toggle={() => toggle(row.key)}
+              loadTurnItem={loadTurnItem}
+              peerReferences={peerReferences}
+            />
+          </View>
         );
       case "toolGroup": {
         const latest = row.tools.at(-1);
@@ -211,6 +268,7 @@ export function ThreadTimeline({
       contentContainerStyle={[browserStyles.content, styles.listContent]}
       maintainVisibleContentPosition={{ minIndexForVisible: 1 }}
       keyboardShouldPersistTaps="handled"
+      keyboardDismissMode="interactive"
       scrollEventThrottle={16}
       onLayout={followOutput}
       onContentSizeChange={followOutput}
@@ -224,23 +282,17 @@ export function ThreadTimeline({
       }}
       onMomentumScrollEnd={endScroll}
       ListHeaderComponent={
-        <View>
-          {loadEarlier && view.historyStatus === "loading" ? (
-            <ActivityIndicator accessibilityLabel="Loading earlier activity" />
-          ) : historyCursor !== null && loadEarlier ? (
-            <Pressable
-              accessibilityRole="button"
-              onPress={loadEarlier}
-              style={styles.historyButton}
-            >
-              <Text style={{ color: colors.accent }}>
-                {view.historyStatus === "error"
-                  ? "Retry loading earlier activity"
-                  : "Load earlier activity"}
-              </Text>
-            </Pressable>
-          ) : null}
-        </View>
+        loadEarlier && view.historyStatus === "loading" ? (
+          <ActivityIndicator style={styles.history} accessibilityLabel="Loading earlier activity" />
+        ) : historyCursor !== null && loadEarlier ? (
+          <Pressable accessibilityRole="button" onPress={loadEarlier} style={styles.history}>
+            <Text style={[styles.historyLabel, { color: colors.accent }]}>
+              {view.historyStatus === "error"
+                ? "Retry loading earlier activity"
+                : "Load earlier activity"}
+            </Text>
+          </Pressable>
+        ) : undefined
       }
       ListFooterComponent={
         responseRows.length > 0 || childResponses ? (
@@ -253,7 +305,7 @@ export function ThreadTimeline({
                 threadId={threadId}
                 session={session}
                 readOnly={readOnly}
-                renderPrompt={(prompt) => <MessageText text={prompt} />}
+                renderPrompt={(prompt) => <MarkdownText text={prompt} />}
               />
             ))}
             {childResponses}
@@ -271,35 +323,84 @@ export function ThreadTimeline({
   );
 }
 
-/** Renders selectable prose and fenced code in timeline messages and response prompts. */
-export function MessageText({ text }: { readonly text: string }) {
+/** A disclosure chevron that points right when closed and down when open. */
+function Chevron({ expanded }: { readonly expanded: boolean }) {
   const colors = useBrowserColors();
-  const parts = useMemo(() => splitMessageText(text), [text]);
-  return parts.map((part, index) => (
-    <Text
-      key={index}
-      selectable
-      style={[
-        styles.body,
-        { color: colors.text },
-        part.kind === "code" && [styles.code, { borderColor: colors.line }],
-      ]}
+  return (
+    <SymbolView
+      name={expanded ? "chevron.down" : "chevron.right"}
+      size={11}
+      weight="semibold"
+      tintColor={colors.muted}
+      style={styles.chevron}
+    />
+  );
+}
+
+/** The shared one-line row for work items: a small icon, a title, a muted detail, and an end slot. */
+function WorkRow({
+  icon,
+  iconColor,
+  title,
+  titleColor,
+  detail,
+  detailLines = 1,
+  trailing,
+  onPress,
+  accessibilityRole = "button",
+  accessibilityLabel,
+  accessibilityHint,
+  expanded,
+}: {
+  readonly icon: SFSymbol;
+  readonly iconColor: string;
+  readonly title: string;
+  readonly titleColor?: string;
+  readonly detail?: string;
+  readonly detailLines?: number;
+  readonly trailing?: ReactNode;
+  readonly onPress: () => void;
+  readonly accessibilityRole?: "button" | "link";
+  readonly accessibilityLabel?: string;
+  readonly accessibilityHint?: string;
+  readonly expanded?: boolean;
+}) {
+  const colors = useBrowserColors();
+  return (
+    <Pressable
+      accessibilityRole={accessibilityRole}
+      accessibilityState={expanded === undefined ? undefined : { expanded }}
+      accessibilityLabel={accessibilityLabel}
+      accessibilityHint={accessibilityHint}
+      onPress={onPress}
+      style={({ pressed }) => [styles.workRow, pressed && { backgroundColor: colors.raised }]}
     >
-      {part.text}
-    </Text>
-  ));
+      <View style={styles.iconSlot}>
+        <SymbolView name={icon} size={14} weight="medium" tintColor={iconColor} />
+      </View>
+      <View style={styles.workText}>
+        <Text numberOfLines={1} style={[styles.workTitle, { color: titleColor ?? colors.text }]}>
+          {title}
+        </Text>
+        {detail ? (
+          <Text numberOfLines={detailLines} style={[styles.workDetail, { color: colors.muted }]}>
+            {detail}
+          </Text>
+        ) : null}
+      </View>
+      {trailing}
+    </Pressable>
+  );
 }
 
 function ToolCard({
   tool,
-  nested,
   expanded,
   toggle,
   loadTurnItem,
   peerReferences,
 }: {
   readonly tool: ToolRow;
-  readonly nested?: boolean;
   readonly expanded: boolean;
   readonly toggle: () => void;
   readonly loadTurnItem?: LoadTurnItem;
@@ -310,56 +411,146 @@ function ToolCard({
   const output = tool.output?.trim();
   const status = tool.status[0].toUpperCase() + tool.status.slice(1);
   const hasSummary = summary !== "" && summary !== tool.title;
-  const statusColor =
-    tool.status === "failed" || tool.status === "waiting"
-      ? colors.action
-      : tool.status === "running"
-        ? colors.accent
-        : colors.muted;
+  const isActive = tool.status === "running" || tool.status === "pending";
+  const isProblem = tool.status === "failed" || tool.status === "waiting";
   return (
-    <View style={[styles.tool, nested && styles.nestedTool, { borderColor: colors.line }]}>
-      <Pressable
-        accessibilityRole="button"
-        accessibilityState={{ expanded }}
+    <View>
+      <WorkRow
+        icon={isProblem ? "exclamationmark.circle" : TOOL_ICONS[tool.type]}
+        iconColor={isProblem ? colors.danger : colors.muted}
+        title={tool.title}
+        detail={
+          hasSummary
+            ? summary.length > OUTPUT_PREVIEW_CHARACTERS
+              ? `${summary.slice(0, OUTPUT_PREVIEW_CHARACTERS)}…`
+              : summary
+            : undefined
+        }
+        detailLines={expanded ? 12 : 1}
+        expanded={expanded}
         accessibilityLabel={
           hasSummary
             ? `${tool.title}, ${status}. ${summary.slice(0, 180)}`
             : `${tool.title}, ${status}`
         }
         onPress={toggle}
-        style={styles.toolButton}
-      >
-        <View style={styles.toolTitle}>
-          <Text
-            style={[styles.label, styles.toolName, { color: colors.text }]}
-            numberOfLines={expanded ? undefined : 1}
-          >
-            {tool.title}
-          </Text>
-          <Text style={{ color: statusColor }}>{status}</Text>
-          <Text
-            importantForAccessibility="no"
-            accessibilityElementsHidden
-            style={{ color: colors.muted }}
-          >
-            {expanded ? "▾" : "▸"}
-          </Text>
+        trailing={
+          <View style={styles.trailing}>
+            {isActive ? (
+              <ActivityIndicator size="small" />
+            ) : isProblem ? (
+              <Text style={[styles.status, { color: colors.danger }]}>{status}</Text>
+            ) : null}
+            <Chevron expanded={expanded} />
+          </View>
+        }
+      />
+      {expanded && (
+        <View style={styles.indented}>
+          {tool.detail && loadTurnItem ? (
+            <PeerToolOutput detail={tool.detail} loadTurnItem={loadTurnItem} fallback={output} />
+          ) : output ? (
+            <ToolOutput text={output} />
+          ) : null}
+          {peerReferences && (
+            <PeerReferenceLinks text={tool.referenceText ?? output ?? ""} peers={peerReferences} />
+          )}
         </View>
-        {hasSummary ? (
-          <Text numberOfLines={expanded ? undefined : 2} style={{ color: colors.muted }}>
-            {summary.length > 4_000 ? `${summary.slice(0, 4_000)}…` : summary}
-          </Text>
-        ) : null}
-      </Pressable>
-      {expanded &&
-        (tool.detail && loadTurnItem ? (
-          <PeerToolOutput detail={tool.detail} loadTurnItem={loadTurnItem} fallback={output} />
-        ) : output ? (
-          <ToolOutput text={output} />
-        ) : null)}
-      {expanded && peerReferences && (
-        <PeerReferenceLinks text={tool.referenceText ?? output ?? ""} peers={peerReferences} />
       )}
+    </View>
+  );
+}
+
+/** A to-do update as one quiet "Tasks 2/5 · current step" row that expands to the checklist. */
+function TodoRow({
+  row,
+  expanded,
+  toggle,
+}: {
+  readonly row: Extract<TimelineRow, { kind: "todo" }>;
+  readonly expanded: boolean;
+  readonly toggle: () => void;
+}) {
+  const colors = useBrowserColors();
+  const doneCount = row.steps.filter(({ status }) => status === "completed").length;
+  const current =
+    row.steps.find(({ status }) => status === "running") ??
+    row.steps.find(({ status }) => status === "pending");
+  return (
+    <View>
+      <WorkRow
+        icon="checklist"
+        iconColor={colors.muted}
+        title={`Tasks ${doneCount}/${row.steps.length}`}
+        detail={current?.text}
+        expanded={expanded}
+        onPress={toggle}
+        trailing={<Chevron expanded={expanded} />}
+      />
+      {expanded && (
+        <View style={[styles.indented, styles.checklist]}>
+          {row.explanation ? (
+            <Text style={[styles.workDetail, { color: colors.muted }]}>{row.explanation}</Text>
+          ) : null}
+          {row.steps.map((step) => (
+            <View key={step.id} style={styles.step}>
+              <SymbolView
+                name={
+                  step.status === "completed"
+                    ? "checkmark.circle.fill"
+                    : step.status === "running"
+                      ? "circle.dotted"
+                      : "circle"
+                }
+                size={15}
+                tintColor={step.status === "completed" ? colors.online : colors.muted}
+                style={styles.stepIcon}
+              />
+              <Text
+                selectable
+                style={[
+                  styles.stepText,
+                  { color: step.status === "completed" ? colors.muted : colors.text },
+                  step.status === "running" && styles.stepRunning,
+                ]}
+              >
+                {step.text}
+              </Text>
+            </View>
+          ))}
+        </View>
+      )}
+    </View>
+  );
+}
+
+function NoticeRow({
+  text,
+  tone,
+}: {
+  readonly text: string;
+  readonly tone: "info" | "warning" | "error";
+}) {
+  const colors = useBrowserColors();
+  const color =
+    tone === "error" ? colors.danger : tone === "warning" ? colors.action : colors.muted;
+  return (
+    <View
+      accessibilityRole={tone === "info" ? undefined : "alert"}
+      style={[styles.notice, tone !== "info" && { backgroundColor: withAlpha(color, 0.1) }]}
+    >
+      <SymbolView
+        name={tone === "info" ? "info.circle" : "exclamationmark.triangle"}
+        size={14}
+        tintColor={color}
+        style={styles.noticeIcon}
+      />
+      <Text
+        selectable
+        style={[styles.noticeText, { color: tone === "info" ? colors.muted : color }]}
+      >
+        {text}
+      </Text>
     </View>
   );
 }
@@ -373,27 +564,31 @@ function PeerReferenceLinks({
   readonly peers: PeerReferences;
 }) {
   const colors = useBrowserColors();
+  const router = useRouter();
   if (peers.links.length === 0) return null;
   return threadLinkRefs(text, peers.viaEnvironmentId).map(({ environmentId, threadId }) => {
     const label = peers.links.find((link) => link.environmentId === environmentId)?.label;
     return label ? (
-      <Link
+      <WorkRow
         key={JSON.stringify([environmentId, threadId])}
-        href={{
-          pathname: "/peer-thread/[viaEnvironmentId]/[peerEnvironmentId]/[threadId]",
-          params: {
-            viaEnvironmentId: peers.viaEnvironmentId,
-            peerEnvironmentId: environmentId,
-            threadId,
-            label,
-          },
-        }}
-        asChild
-      >
-        <Pressable accessibilityRole="link" style={styles.referenceLink}>
-          <Text style={[styles.label, { color: colors.accent }]}>Open thread on {label} ›</Text>
-        </Pressable>
-      </Link>
+        icon="arrow.up.right.square"
+        iconColor={colors.accent}
+        title={`Open thread on ${label}`}
+        titleColor={colors.accent}
+        accessibilityRole="link"
+        onPress={() =>
+          router.push({
+            pathname: "/peer-thread/[viaEnvironmentId]/[peerEnvironmentId]/[threadId]",
+            params: {
+              viaEnvironmentId: peers.viaEnvironmentId,
+              peerEnvironmentId: environmentId,
+              threadId,
+              label,
+            },
+          })
+        }
+        trailing={<Chevron expanded={false} />}
+      />
     ) : null;
   });
 }
@@ -439,7 +634,7 @@ function PeerToolOutput({
       {!current ? (
         <ActivityIndicator accessibilityLabel="Loading tool output" />
       ) : current.output === null ? (
-        <Text accessibilityRole="alert" style={[styles.toolOutput, { color: colors.muted }]}>
+        <Text accessibilityRole="alert" style={[styles.workDetail, { color: colors.muted }]}>
           Could not load tool output. Reopen this item to try again.
         </Text>
       ) : null}
@@ -450,37 +645,88 @@ function PeerToolOutput({
 function ToolOutput({ text, full = false }: { readonly text: string; readonly full?: boolean }) {
   const colors = useBrowserColors();
   return (
-    <Text
-      selectable
-      style={[styles.code, styles.toolOutput, { color: colors.text, borderColor: colors.line }]}
-    >
-      {full || text.length <= 4_000 ? text : `${text.slice(0, 4_000)}…`}
-    </Text>
+    <View style={[styles.output, { backgroundColor: colors.card }]}>
+      <ScrollView nestedScrollEnabled style={styles.outputScroll}>
+        <Text selectable style={[styles.outputText, { color: colors.text }]}>
+          {full || text.length <= OUTPUT_PREVIEW_CHARACTERS
+            ? text
+            : `${text.slice(0, OUTPUT_PREVIEW_CHARACTERS)}…`}
+        </Text>
+      </ScrollView>
+    </View>
   );
 }
 
+/** Space reserved for a work row's icon, so expanded output lines up under the title. */
+const ICON_SLOT = 24;
+
 const styles = StyleSheet.create({
-  listContent: { gap: 12, paddingVertical: 12 },
-  historyButton: { alignSelf: "center", justifyContent: "center", minHeight: 44 },
-  message: { gap: 4, paddingVertical: 5 },
-  userMessage: { borderLeftWidth: 2, paddingLeft: 12 },
-  label: { fontSize: 14, fontWeight: "600" },
-  changesLink: { alignSelf: "flex-start", minHeight: 44, justifyContent: "center" },
-  referenceLink: { minHeight: 44, justifyContent: "center", paddingHorizontal: 10 },
-  body: { fontSize: 16, lineHeight: 23 },
-  code: {
-    fontFamily: Platform.select({ ios: "Menlo", default: "monospace" }),
-    fontSize: 13,
-    lineHeight: 19,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderRadius: 6,
-    padding: 10,
+  listContent: { gap: spacing.md, paddingTop: spacing.md, paddingBottom: spacing.lg },
+  history: { alignSelf: "center", justifyContent: "center", minHeight: 44 },
+  historyLabel: { fontSize: 15 },
+  userRow: { alignItems: "flex-end", paddingLeft: spacing.xxl },
+  userBubble: {
+    maxWidth: "100%",
+    borderRadius: 20,
+    borderCurve: "continuous",
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    gap: spacing.sm,
   },
-  responses: { gap: 12 },
-  tool: { borderWidth: StyleSheet.hairlineWidth, borderRadius: 8 },
-  nestedTool: { marginLeft: 12 },
-  toolButton: { minHeight: 44, justifyContent: "center", padding: 10, gap: 4 },
-  toolTitle: { flexDirection: "row", alignItems: "center", gap: 8 },
-  toolName: { flex: 1 },
-  toolOutput: { marginHorizontal: 10, marginBottom: 10 },
+  attachment: { flexDirection: "row", alignItems: "center", gap: 6 },
+  attachmentName: { flexShrink: 1, fontSize: 14 },
+  assistant: { gap: spacing.sm },
+  streaming: { alignSelf: "flex-start" },
+  card: {
+    borderRadius: 16,
+    borderCurve: "continuous",
+    padding: spacing.lg,
+    gap: spacing.md,
+  },
+  cardHeader: { flexDirection: "row", alignItems: "center", gap: spacing.sm },
+  cardTitle: { flex: 1, fontSize: 15, fontWeight: "600" },
+  workRow: {
+    minHeight: 40,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    marginHorizontal: -6,
+    paddingHorizontal: 6,
+    paddingVertical: spacing.xs,
+    borderRadius: 10,
+    borderCurve: "continuous",
+  },
+  iconSlot: { width: ICON_SLOT, height: ICON_SLOT, alignItems: "center", justifyContent: "center" },
+  workText: { flex: 1, gap: 1 },
+  workTitle: { fontSize: 15, fontWeight: "500" },
+  workDetail: { fontSize: 13, lineHeight: 18 },
+  trailing: { flexDirection: "row", alignItems: "center", gap: spacing.sm },
+  status: { fontSize: 13, fontWeight: "500" },
+  chevron: { width: 12, height: 12 },
+  nestedTool: { marginLeft: ICON_SLOT },
+  indented: { marginLeft: ICON_SLOT + 6, marginTop: spacing.xs, gap: spacing.sm },
+  output: { borderRadius: 12, borderCurve: "continuous", overflow: "hidden" },
+  outputScroll: { maxHeight: 320 },
+  outputText: {
+    fontFamily: MONOSPACE,
+    fontSize: 12,
+    lineHeight: 17,
+    padding: spacing.md,
+  },
+  checklist: { gap: 6 },
+  step: { flexDirection: "row", gap: spacing.sm },
+  stepIcon: { width: 15, height: 20 },
+  stepText: { flex: 1, fontSize: 15, lineHeight: 20 },
+  stepRunning: { fontWeight: "600" },
+  notice: {
+    flexDirection: "row",
+    gap: spacing.sm,
+    borderRadius: 12,
+    borderCurve: "continuous",
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.sm,
+  },
+  noticeIcon: { width: 14, height: 20 },
+  noticeText: { flex: 1, fontSize: 14, lineHeight: 20 },
+  responses: { gap: spacing.md, paddingTop: spacing.md },
 });

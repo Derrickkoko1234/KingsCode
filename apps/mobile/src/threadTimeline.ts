@@ -16,17 +16,21 @@ import type {
   RunId,
   RuntimeRequestId,
 } from "@t3tools/contracts";
+import type { HtmlRenderReference } from "@t3tools/shared/htmlRender";
 import { deriveToolActivityPresentation, dynamicToolTitle } from "@t3tools/shared/toolActivity";
+import { htmlRenderFromToolItem, sentMessageFromToolItem } from "@t3tools/shared/toolOutput";
 
 type ToolItem = Extract<
   OrchestrationV2TurnItem,
   { type: "command_execution" | "dynamic_tool" | "file_change" | "file_search" | "web_search" }
 >;
 type MessageItem = Extract<OrchestrationV2TurnItem, { type: "user_message" | "assistant_message" }>;
+type TodoItem = Extract<OrchestrationV2TurnItem, { type: "todo_list" }>;
 
 export type ToolRow = {
   readonly kind: "tool";
   readonly key: string;
+  readonly type: ToolItem["type"];
   readonly title: string;
   readonly summary: string;
   readonly status: ToolItem["status"];
@@ -68,6 +72,27 @@ export type ResponseRow = {
 
 export type TimelineRow =
   | { readonly kind: "message"; readonly key: string; readonly item: MessageItem }
+  /** Text an agent showed with `send_to_user`, which reads as its own words, as on desktop. */
+  | { readonly kind: "sentMessage"; readonly key: string; readonly text: string }
+  | { readonly kind: "htmlRender"; readonly key: string; readonly reference: HtmlRenderReference }
+  | {
+      readonly kind: "plan";
+      readonly key: string;
+      readonly markdown: string;
+      readonly streaming: boolean;
+    }
+  | {
+      readonly kind: "todo";
+      readonly key: string;
+      readonly steps: TodoItem["steps"];
+      readonly explanation?: string;
+    }
+  | {
+      readonly kind: "notice";
+      readonly key: string;
+      readonly text: string;
+      readonly tone: "info" | "warning" | "error";
+    }
   | {
       readonly kind: "changes";
       readonly key: string;
@@ -124,7 +149,16 @@ function presentTool(item: ToolItem, key: string): ToolRow {
     item.type === "dynamic_tool" && item.toolName?.endsWith("peer_thread_launch")
       ? (turnItemOutputText(item) ?? undefined)
       : undefined;
-  return { kind: "tool", key, title, summary, status: item.status, output, referenceText };
+  return {
+    kind: "tool",
+    key,
+    type: item.type,
+    title,
+    summary,
+    status: item.status,
+    output,
+    referenceText,
+  };
 }
 
 /** Reads pending cards even when the request items are outside the visible history window. */
@@ -236,7 +270,20 @@ export function buildTimelineRows(projection: OrchestrationV2ThreadProjection): 
       case "dynamic_tool":
       case "file_change":
       case "file_search":
-      case "web_search":
+      case "web_search": {
+        if (item.type === "dynamic_tool" && item.status === "completed") {
+          const reference = htmlRenderFromToolItem(item);
+          const sentText = reference ? undefined : sentMessageFromToolItem(item);
+          if (reference || sentText !== undefined) {
+            group = undefined;
+            rows.push(
+              reference
+                ? { kind: "htmlRender", key, reference }
+                : { kind: "sentMessage", key, text: sentText ?? "" },
+            );
+            break;
+          }
+        }
         if (!group || groupThreadId !== sourceThreadId || groupRunId !== item.runId) {
           group = { kind: "toolGroup", key: `tools:${key}`, tools: [] };
           groupThreadId = sourceThreadId;
@@ -258,11 +305,35 @@ export function buildTimelineRows(projection: OrchestrationV2ThreadProjection): 
             : tool,
         );
         break;
+      }
+      case "user_message":
+      case "assistant_message":
+        group = undefined;
+        rows.push({ kind: "message", key, item });
+        break;
+      case "proposed_plan":
+        group = undefined;
+        rows.push({ kind: "plan", key, markdown: item.markdown, streaming: item.streaming });
+        break;
+      case "todo_list":
+        group = undefined;
+        rows.push({
+          kind: "todo",
+          key,
+          steps: item.steps,
+          ...(item.explanation ? { explanation: item.explanation } : {}),
+        });
+        break;
+      case "error":
+        group = undefined;
+        rows.push({ kind: "notice", key, text: item.failure.message, tone: "error" });
+        break;
+      case "system_notice":
+        group = undefined;
+        rows.push({ kind: "notice", key, text: item.message, tone: item.level ?? "info" });
+        break;
       default:
         group = undefined;
-        if (item.type === "user_message" || item.type === "assistant_message") {
-          rows.push({ kind: "message", key, item });
-        }
     }
     const runId = item.runId;
     if (
@@ -297,29 +368,6 @@ export function getToolGroupStatus(tools: readonly ToolRow[]): ToolRow["status"]
     tools.at(-1)?.status ??
     "idle"
   );
-}
-
-/** Preserves prose and shows fenced code as code, including a fence still streaming. */
-export function splitMessageText(text: string) {
-  const parts: { readonly kind: "text" | "code"; readonly text: string }[] = [];
-  const fences = /^ {0,3}(?<fence>`{3,}|~{3,})(?<info>[^\r\n]*)(?:\r?\n|$)/gmu;
-  let opening: string | undefined;
-  let start = 0;
-  for (const match of text.matchAll(fences)) {
-    const fence = match.groups?.fence;
-    if (!fence) continue;
-    if (
-      opening &&
-      (fence[0] !== opening[0] || fence.length < opening.length || match.groups?.info.trim())
-    )
-      continue;
-    const content = text.slice(start, match.index);
-    if (content) parts.push({ kind: opening ? "code" : "text", text: content });
-    start = match.index + match[0].length;
-    opening = opening ? undefined : fence;
-  }
-  if (start < text.length) parts.push({ kind: opening ? "code" : "text", text: text.slice(start) });
-  return parts;
 }
 
 /** Follows live output until the reader moves more than 32 points away from the end. */

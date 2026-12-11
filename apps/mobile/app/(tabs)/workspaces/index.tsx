@@ -1,3 +1,4 @@
+import { useRouter, Stack } from "expo-router";
 import { ActivityIndicator, ScrollView, Text } from "react-native";
 
 import {
@@ -6,39 +7,59 @@ import {
   ConnectionIndicator,
   useBrowserColors,
 } from "../../../src/browserRows.tsx";
+import { ConnectComputerCard } from "../../../src/ConnectComputerCard.tsx";
 import { useMobileEnvironments } from "../../../src/mobileEnvironments.tsx";
 
 export default function WorkspacesScreen() {
+  const router = useRouter();
   const { environments, connections, isLoading, storageError } = useMobileEnvironments();
   const colors = useBrowserColors();
   return (
-    <ScrollView
-      style={[browserStyles.screen, { backgroundColor: colors.background }]}
-      contentContainerStyle={browserStyles.content}
-    >
-      {isLoading && (
-        <ActivityIndicator style={browserStyles.empty} accessibilityLabel="Loading machines" />
+    <>
+      {environments.length > 0 && (
+        <Stack.Toolbar placement="right">
+          <Stack.Toolbar.Button
+            icon="plus"
+            accessibilityLabel="Connect a computer"
+            onPress={() => router.navigate("/pair")}
+          />
+        </Stack.Toolbar>
       )}
-      {!isLoading && environments.length === 0 && (
-        <Text
-          accessibilityRole={storageError ? "alert" : undefined}
-          style={[browserStyles.empty, { color: colors.text }]}
-        >
-          {storageError ?? "No machines paired yet."}
-        </Text>
-      )}
-      {environments.map((environment) => (
-        <BrowserRow
-          key={environment.id}
-          title={environment.label}
-          href={{
-            pathname: "/workspaces/[environmentId]",
-            params: { environmentId: environment.id },
-          }}
-        >
-          <ConnectionIndicator status={connections[environment.id]?.status} />
-        </BrowserRow>
-      ))}
-    </ScrollView>
+      <ScrollView
+        contentInsetAdjustmentBehavior="automatic"
+        style={[browserStyles.screen, { backgroundColor: colors.background }]}
+        contentContainerStyle={browserStyles.content}
+      >
+        {isLoading && (
+          <ActivityIndicator style={browserStyles.empty} accessibilityLabel="Loading machines" />
+        )}
+        {!isLoading &&
+          environments.length === 0 &&
+          (storageError ? (
+            <Text accessibilityRole="alert" style={[browserStyles.empty, { color: colors.text }]}>
+              {storageError}
+            </Text>
+          ) : (
+            <ConnectComputerCard />
+          ))}
+        {environments.map((environment) => {
+          const connection = connections[environment.id];
+          return (
+            <BrowserRow
+              key={environment.id}
+              icon="desktopcomputer"
+              iconColor={connection?.status === "connected" ? colors.online : colors.muted}
+              title={environment.label}
+              href={{
+                pathname: "/workspaces/[environmentId]",
+                params: { environmentId: environment.id },
+              }}
+            >
+              <ConnectionIndicator status={connection?.status} />
+            </BrowserRow>
+          );
+        })}
+      </ScrollView>
+    </>
   );
 }

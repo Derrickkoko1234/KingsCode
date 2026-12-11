@@ -137,7 +137,7 @@ it("maps only definitive Apple token failures to 410 and treats provider auth an
     [410, null, 410],
     [410, "Unregistered", 410],
     [410, "ExpiredToken", 410],
-    [400, "BadDeviceToken", 410],
+    [400, "BadDeviceToken", 400],
     [400, "BadCollapseId", 400],
     [413, "PayloadTooLarge", 400],
     [400, "DeviceTokenNotForTopic", 503],

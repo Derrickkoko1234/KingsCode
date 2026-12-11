@@ -79,11 +79,17 @@ async function apnsOutcome(response: Response): Promise<ProviderOutcome> {
   const { status } = response;
   if (status === 400 || status === 410) {
     const { reason } = await responseJson(response);
-    if (reason === "BadDeviceToken" || reason === "Unregistered" || reason === "ExpiredToken") {
-      return 410; // APNS_HOST must match the token environment.
-    }
+    if (reason === "Unregistered" || reason === "ExpiredToken") return 410;
     if (status === 410 && reason === undefined) return 410;
-    if (reason === "BadCollapseId" || reason === "PayloadEmpty" || reason === "PayloadTooLarge") {
+    // Apple also sends BadDeviceToken for valid tokens when APNS_HOST is the wrong environment
+    // (sandbox vs production). Treating it as unregistered would let one gateway misconfiguration
+    // delete every iOS registration, so keep the token; the app replaces bad tokens on launch.
+    if (
+      reason === "BadDeviceToken" ||
+      reason === "BadCollapseId" ||
+      reason === "PayloadEmpty" ||
+      reason === "PayloadTooLarge"
+    ) {
       return 400;
     }
     // BadTopic, DeviceTokenNotForTopic, and other configuration errors retain registrations.

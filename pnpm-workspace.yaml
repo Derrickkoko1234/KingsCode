@@ -2,6 +2,7 @@ packages:
   - apps/mobile
   - apps/web
   - packages/*
+  - workers/push-gateway
 
 allowBuilds:
   browser-tabs-lock: false

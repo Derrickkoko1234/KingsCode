@@ -1,0 +1,30 @@
+name = "kingscode-push-gateway"
+main = "src/index.ts"
+compatibility_date = "2026-10-01"
+
+# Secrets to configure via `npx wrangler secret put <NAME>`:
+#   APNS_PRIVATE_KEY          - Complete APNs .p8 file (PKCS#8 PEM)
+#   APNS_KEY_ID               - Apple APNs key ID
+#   APNS_TEAM_ID              - Apple Developer team ID
+#   FCM_SERVICE_ACCOUNT_JSON  - Firebase service-account JSON
+[vars]
+GATEWAY_ORIGIN = "https://push.example.org"
+APNS_TOPIC = "org.example.kingscode"
+APNS_HOST = "api.push.apple.com" # Use "api.sandbox.push.apple.com" for development tokens.
+FCM_PROJECT_ID = "replace-with-firebase-project-id"
+
+[[durable_objects.bindings]]
+name = "PUSH_SENDERS"
+class_name = "PushSender"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["PushSender"]
+
+# Keep console diagnostics, but omit request metadata and subrequest URLs.
+[observability.logs]
+enabled = true
+invocation_logs = false
+
+[observability.traces]
+enabled = false

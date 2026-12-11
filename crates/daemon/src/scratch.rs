@@ -93,6 +93,27 @@ pub(crate) async fn prepare_scratch_folder_for_thread(
         return Ok(());
     }
 
+    create_thread_folder(&canonical_root, params).await
+}
+
+/// A delegated scratch thread keeps its parent's project and permission ceiling, but starts
+/// in its own empty directory. Never accept a caller-supplied path for this.
+pub(crate) async fn prepare_delegated_folder(
+    state: &Arc<DaemonState>,
+    params: &mut ThreadCreateParams,
+) -> Result<(), RpcError> {
+    let root = scratch_root(state.store.data_dir());
+    let scratch = match state.store.ensure_scratch_project(&root).await {
+        Ok(project) => project,
+        Err(err) => return Err(crate::ws::map_core_error(err)),
+    };
+    create_thread_folder(Path::new(&scratch.root_path), params).await
+}
+
+async fn create_thread_folder(
+    canonical_root: &Path,
+    params: &mut ThreadCreateParams,
+) -> Result<(), RpcError> {
     let thread_id = match params
         .id
         .as_deref()

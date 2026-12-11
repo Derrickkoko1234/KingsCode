@@ -1328,6 +1328,13 @@ fn call_kingscode_tool(config_path: Option<&str>, tool: &str, arguments: &str) -
 }
 
 fn main() {
+    if std::path::Path::new(".fake-deny-cwd").exists() {
+        eprintln!(
+            "Can't read the current directory (EPERM). Start Claude Code from a different directory."
+        );
+        eprintln!("private stderr detail");
+        std::process::exit(1);
+    }
     let opts = parse_cli_options();
     let signed_out = is_signed_out();
 

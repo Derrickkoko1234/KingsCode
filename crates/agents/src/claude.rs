@@ -3283,6 +3283,16 @@ impl ClaudeActor {
             self.stop_process(true, false).await;
             return;
         }
+        // On early exit, stdout EOF can race the task collecting the startup diagnostic.
+        // Bound the wait in case a descendant still holds the stderr pipe.
+        if !self.initialized
+            && let Some(reader) = self
+                .process
+                .as_mut()
+                .and_then(|proc| proc.stderr_reader.take())
+        {
+            let _ = tokio::time::timeout(Duration::from_millis(200), reader).await;
+        }
         let stderr = self.stderr_summary();
         if self.active_turn.is_some() {
             let is_interrupting = self

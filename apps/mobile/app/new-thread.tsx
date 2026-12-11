@@ -6,7 +6,6 @@ import {
   MessageId,
   ThreadId,
   type ModelSelection,
-  type ServerConfig,
   type ThreadEnvMode,
   type VcsListRefsResult,
 } from "@t3tools/contracts";
@@ -30,6 +29,13 @@ import {
 import { SafeAreaView } from "react-native-safe-area-context";
 
 import { spacing, useBrowserColors, withAlpha } from "../src/browserRows.tsx";
+import {
+  AttachmentButton,
+  AttachmentStrip,
+  uploadComposerAttachments,
+  useComposerAttachments,
+} from "../src/composerAttachmentsView.tsx";
+import { EffortPickerSheet, ModelPickerSheet } from "../src/ComposerModelPicker.tsx";
 import { useMobileEnvironments } from "../src/mobileEnvironments.tsx";
 import {
   buildLaunchThreadInput,
@@ -37,10 +43,10 @@ import {
   resolveThreadDefaults,
   selectableProviders,
   selectedOptionValue,
-  withSelectedOption,
 } from "../src/newThread.ts";
-import { PickerSheet, type PickerSection } from "../src/PickerSheet.tsx";
+import { PickerSheet } from "../src/PickerSheet.tsx";
 import { CircleButton, ComposerSurface } from "../src/threadComposerView.tsx";
+import { useComposerConfig } from "../src/useComposerConfig.ts";
 
 type Picker = "machine" | "project" | "model" | "effort" | "branch";
 
@@ -71,22 +77,7 @@ export default function NewThreadScreen() {
   const [chosenProjectId, setChosenProjectId] = useState(params.projectId);
   const project = projects.find(({ id }) => id === chosenProjectId) ?? projects[0];
 
-  const [config, setConfig] = useState<ServerConfig>();
-  useEffect(() => {
-    if (!session) return;
-    let isCurrent = true;
-    session.pullRequests.getServerConfig().then(
-      (next) => {
-        if (isCurrent) setConfig(next);
-      },
-      () => {
-        if (isCurrent) setConfig(undefined);
-      },
-    );
-    return () => {
-      isCurrent = false;
-    };
-  }, [session]);
+  const config = useComposerConfig(session);
 
   const defaults = useMemo(
     () => (config && project ? resolveThreadDefaults(config, project, Date.now()) : undefined),
@@ -150,6 +141,17 @@ export default function NewThreadScreen() {
   const [error, setError] = useState<string>();
   const [picker, setPicker] = useState<Picker>();
   const sending = useRef(false);
+  const mounted = useRef(false);
+  const attachmentOptions = {
+    maxFileAttachmentBytes: config?.environment.capabilities.fileAttachments?.maxUploadBytes,
+  };
+  const attachments = useComposerAttachments(attachmentOptions);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
 
   const blockedReason = !environmentId
     ? "Connect a computer to start a thread."
@@ -166,27 +168,46 @@ export default function NewThreadScreen() {
             : undefined;
 
   async function send() {
-    if (sending.current || blockedReason || !session || !project || !selection || !defaults) {
+    if (
+      sending.current ||
+      attachments.isPicking ||
+      blockedReason ||
+      !session ||
+      !project ||
+      !selection ||
+      !defaults ||
+      !environmentId ||
+      !canSend
+    )
       return;
-    }
-    const threadId = ThreadId.make(randomUUID());
-    const launch = buildLaunchThreadInput({
-      commandId: CommandId.make(randomUUID()),
-      threadId,
-      messageId: MessageId.make(randomUUID()),
-      projectId: project.id,
-      text: draft,
-      modelSelection: selection,
-      runtimeMode: defaults.runtimeMode,
-      envMode,
-      baseBranch,
-    });
-    if (!launch || !environmentId) return;
     sending.current = true;
     setIsSending(true);
     setError(undefined);
     try {
+      const uploaded = await uploadComposerAttachments(
+        session,
+        attachments.files,
+        attachmentOptions,
+      );
+      const launch = buildLaunchThreadInput({
+        commandId: CommandId.make(randomUUID()),
+        threadId: ThreadId.make(randomUUID()),
+        messageId: MessageId.make(randomUUID()),
+        projectId: project.id,
+        text: draft,
+        attachments: uploaded.attachments,
+        modelSelection: selection,
+        runtimeMode: defaults.runtimeMode,
+        envMode,
+        baseBranch,
+      });
+      if (!launch || !mounted.current) {
+        await uploaded.discard();
+        return;
+      }
       const result = await session.launchThread(launch);
+      if (!mounted.current) return;
+      attachments.clear();
       void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
       router.dismiss();
       router.push({
@@ -250,48 +271,22 @@ export default function NewThreadScreen() {
         );
       case "model":
         return (
-          <PickerSheet
-            title="Model"
-            selectedId={selection ? modelKey(selection) : undefined}
-            searchPlaceholder="Search models"
-            emptyMessage="No model providers are enabled on this machine."
-            sections={providers.map((candidate): PickerSection => ({
-              title: candidate.displayName ?? candidate.driver,
-              options: candidate.models.map((option) => ({
-                id: modelKey({ instanceId: candidate.instanceId, model: option.slug }),
-                title: option.name,
-                ...(option.isDefault ? { subtitle: "Default" } : {}),
-              })),
-            }))}
-            onSelect={(id) => {
-              const [instanceId, slug] = JSON.parse(id) as [string, string];
-              const next = providers.find((candidate) => candidate.instanceId === instanceId);
-              // Options such as effort belong to one model, so a new model starts from its own.
-              if (next) choose({ selection: { instanceId: next.instanceId, model: slug } });
-            }}
+          <ModelPickerSheet
+            providers={providers}
+            selection={selection}
+            onSelect={(model) => choose({ selection: model })}
             onClose={() => setPicker(undefined)}
           />
         );
       case "effort":
-        return effort && selection ? (
-          <PickerSheet
-            title={effort.label}
-            selectedId={effortValue}
-            sections={[
-              {
-                options: effort.options.map(({ id, label, description }) => ({
-                  id,
-                  title: label,
-                  ...(description ? { subtitle: description } : {}),
-                })),
-              },
-            ]}
-            onSelect={(value) =>
-              choose({ selection: withSelectedOption(selection, effort.id, value) })
-            }
+        return (
+          <EffortPickerSheet
+            provider={provider}
+            selection={selection}
+            onSelect={(model) => choose({ selection: model })}
             onClose={() => setPicker(undefined)}
           />
-        ) : null;
+        );
       case "branch":
         return (
           <PickerSheet
@@ -322,7 +317,12 @@ export default function NewThreadScreen() {
   })();
 
   const environmentLabel = environments.find(({ id }) => id === environmentId)?.label;
-  const canSend = !blockedReason && !isSending && draft.trim() !== "";
+  const notice = error ?? attachments.error;
+  const canSend =
+    !blockedReason &&
+    !isSending &&
+    !attachments.isPicking &&
+    (draft.trim() !== "" || attachments.files.length > 0);
   return (
     <SafeAreaView
       edges={["bottom", "left", "right"]}
@@ -358,16 +358,17 @@ export default function NewThreadScreen() {
         </ScrollView>
 
         <View style={styles.bottom}>
-          {(error || (blockedReason && project)) && (
+          {(notice || (blockedReason && project)) && (
             <Text
-              accessibilityRole={error ? "alert" : undefined}
-              style={[styles.notice, { color: error ? colors.danger : colors.muted }]}
+              accessibilityRole={notice ? "alert" : undefined}
+              style={[styles.notice, { color: notice ? colors.danger : colors.muted }]}
             >
-              {error ?? blockedReason}
+              {notice ?? blockedReason}
             </Text>
           )}
           <ScrollView
             horizontal
+            pointerEvents={isSending ? "none" : "auto"}
             showsHorizontalScrollIndicator={false}
             keyboardShouldPersistTaps="handled"
             contentContainerStyle={styles.chips}
@@ -428,7 +429,17 @@ export default function NewThreadScreen() {
             )}
           </ScrollView>
           <View style={styles.composer}>
+            <AttachmentStrip
+              files={attachments.files}
+              disabled={isSending}
+              onRemove={attachments.remove}
+            />
             <ComposerSurface>
+              <AttachmentButton
+                disabled={!session || !config || isSending}
+                isPicking={attachments.isPicking}
+                onPick={(source) => void attachments.pick(source)}
+              />
               <TextInput
                 accessibilityLabel="First message"
                 autoFocus
@@ -455,11 +466,6 @@ export default function NewThreadScreen() {
       {pickerSheet}
     </SafeAreaView>
   );
-}
-
-/** Identifies a model across providers, since two providers can share a model slug. */
-function modelKey(selection: Pick<ModelSelection, "instanceId" | "model">) {
-  return JSON.stringify([selection.instanceId, selection.model]);
 }
 
 /** A tappable capsule above the message field, like T3 Code's composer context controls. */

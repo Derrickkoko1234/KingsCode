@@ -31,9 +31,16 @@
       "expo-secure-store",
       "./plugins/withDaemonWebSocket",
       [
+        "expo-image-picker",
+        {
+          "photosPermission": "Allow KingsCode to attach photos to your messages.",
+          "microphonePermission": false
+        }
+      ],
+      [
         "expo-camera",
         {
-          "cameraPermission": "Allow KingsCode to scan pairing QR codes.",
+          "cameraPermission": "Allow KingsCode to scan pairing QR codes and take photos to attach to messages.",
           "microphonePermission": false,
           "recordAudioAndroid": false
         }

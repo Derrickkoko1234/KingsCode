@@ -18,8 +18,11 @@ import {
   type ThreadId,
   type VcsRef,
 } from "@t3tools/contracts";
+import { ATTACHMENT_ONLY_BOOTSTRAP_PROMPT } from "@t3tools/shared/composerContextReferences";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { resolveNewThreadModelSelection } from "@t3tools/shared/usageLimits";
+
+import { composerAttachmentContext, type ComposerMessageAttachment } from "./threadComposer.ts";
 
 // The ids providers use for their reasoning control, in the order desktop's effort label reads them.
 const REASONING_OPTION_IDS = [
@@ -134,14 +137,17 @@ export function buildLaunchThreadInput(input: {
   readonly messageId: MessageId;
   readonly projectId: OrchestrationProjectShell["id"];
   readonly text: string;
+  readonly attachments?: readonly ComposerMessageAttachment[];
   readonly modelSelection: ModelSelection;
   readonly runtimeMode: RuntimeMode;
   readonly envMode: ThreadEnvMode;
   /** For a new worktree: the branch it starts from. Ignored for the local checkout. */
   readonly baseBranch: VcsRef["name"] | null;
 }): OrchestrationV2ThreadLaunchInput | null {
+  const { attachments = [] } = input;
   const text = input.text.trim();
-  if (!text) return null;
+  if (!text && attachments.length === 0) return null;
+  const context = composerAttachmentContext(attachments);
   // A worktree needs a base; without one the thread starts in the project's checkout as it is.
   const workspaceStrategy =
     input.envMode === "worktree" && input.baseBranch
@@ -152,12 +158,17 @@ export function buildLaunchThreadInput(input: {
     creationSource: "mobile",
     threadId: input.threadId,
     projectId: input.projectId,
-    title: deriveThreadTitleSeed({ text, attachments: [] }),
+    title: deriveThreadTitleSeed({ text, attachments }),
     generateTitle: true,
     modelSelection: input.modelSelection,
     runtimeMode: input.runtimeMode,
     interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
     workspaceStrategy,
-    initialMessage: { messageId: input.messageId, text, attachments: [] },
+    initialMessage: {
+      messageId: input.messageId,
+      text: text || ATTACHMENT_ONLY_BOOTSTRAP_PROMPT,
+      attachments,
+      ...(context === undefined ? {} : { context }),
+    },
   };
 }

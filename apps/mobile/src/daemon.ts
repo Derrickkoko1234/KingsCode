@@ -10,6 +10,7 @@ import { bootstrapRemoteBearerSession } from "@t3tools/client-runtime/authorizat
 import { BearerConnectionTarget, ConnectionBlockedError } from "@t3tools/client-runtime/connection";
 import { fetchRemoteEnvironmentDescriptor } from "@t3tools/client-runtime/environment";
 import { RpcSessionFactory } from "@t3tools/client-runtime/rpc";
+import { resolveAssetUrl } from "@t3tools/client-runtime/state/assets";
 import { applyShellStreamEvent } from "@t3tools/client-runtime/state/shell";
 import { applyTerminalMetadataStreamEvent } from "@t3tools/client-runtime/state/terminal";
 import {
@@ -372,6 +373,31 @@ export async function connectDaemonRoute(
             session.client[ORCHESTRATION_V2_WS_METHODS.dispatchCommand](command).pipe(
               Effect.asVoid,
             ),
+          ),
+        subscribeComposerConfig: (onConfig) =>
+          runSubscription(
+            session.subscribeServerConfig().pipe(Stream.mapEffect(() => session.initialConfig)),
+            onConfig,
+            () => {},
+          ),
+        refreshComposerProviders: (input) =>
+          runCommand(() =>
+            session.client[WS_METHODS.serverRefreshProviders](input).pipe(Effect.asVoid),
+          ),
+        async createAttachmentUpload(input) {
+          const { attachmentId, relativeUrl } = await runCommand(() =>
+            session.client[WS_METHODS.attachmentsCreateUploadUrl](input),
+          );
+          const uploadUrl = resolveAssetUrl(url.origin, relativeUrl);
+          if (!uploadUrl || new URL(uploadUrl).origin !== url.origin) {
+            await this.deleteAttachmentUpload(attachmentId).catch(() => {});
+            throw new Error("The machine returned an invalid attachment upload URL.");
+          }
+          return { attachmentId, uploadUrl };
+        },
+        deleteAttachmentUpload: (attachmentId) =>
+          runCommand(() =>
+            session.client[WS_METHODS.attachmentsDelete]({ attachmentId }).pipe(Effect.asVoid),
           ),
         launchThread: (input) =>
           runCommand(() => session.client[ORCHESTRATION_V2_WS_METHODS.launchThread](input)),

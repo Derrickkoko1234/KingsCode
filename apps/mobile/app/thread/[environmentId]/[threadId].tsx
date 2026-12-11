@@ -1,3 +1,4 @@
+import { hasCompactableConversation } from "@t3tools/client-runtime/state/context-window";
 import { EnvironmentId, ThreadId, type RunId } from "@t3tools/contracts";
 import { Stack, useLocalSearchParams, useRouter } from "expo-router";
 import { useHeaderHeight } from "expo-router/react-navigation";
@@ -317,6 +318,19 @@ function ThreadDetail({
               threadId={threadId}
               session={actionSession}
               running={running}
+              modelSelection={metadata.modelSelection}
+              project={project}
+              cwd={metadata.worktreePath ?? project?.workspaceRoot}
+              canCompact={Boolean(
+                project &&
+                projection &&
+                thread?.pendingRuntimeRequest == null &&
+                hasCompactableConversation({
+                  visibleTurnItems: projection.visibleTurnItems,
+                  hasMoreHistory: view.stream.historyCursor !== null,
+                  latestUserMessageAt: thread?.latestUserMessageAt ?? null,
+                }),
+              )}
               unavailableMessage={
                 session
                   ? "Waiting for this thread to sync…"

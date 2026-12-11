@@ -28,7 +28,9 @@ import type {
   ProjectReadFileResult,
   ProjectSearchEntriesInput,
   ProjectSearchEntriesResult,
+  ProviderInstanceId,
   SecretRequestAnswerInput,
+  ServerConfig,
   TerminalAttachInput,
   TerminalAttachStreamEvent,
   TerminalCloseInput,
@@ -50,9 +52,10 @@ import type {
 import type { PullRequestSession } from "./pullRequests.ts";
 import type { PeerLinkSession } from "./watchPeerThread.ts";
 
+import type { AttachmentUploadSession } from "./composerAttachments.ts";
 import type { PreviewTunnel } from "./devServerPreview.ts";
 
-export interface ThreadSession {
+export interface ThreadSession extends AttachmentUploadSession {
   readonly pullRequests: PullRequestSession;
   readonly peerLinks: PeerLinkSession;
   readonly getThreadTitles: (
@@ -69,6 +72,12 @@ export interface ThreadSession {
     cursor: string,
   ) => Promise<OrchestrationV2ThreadHistoryPage | null>;
   readonly dispatch: (command: OrchestrationV2Command) => Promise<void>;
+  /** Observes the same live provider catalog and settings as the desktop composer. */
+  readonly subscribeComposerConfig: (onConfig: (config: ServerConfig) => void) => () => void;
+  readonly refreshComposerProviders: (input: {
+    readonly instanceId: ProviderInstanceId;
+    readonly cwd: string;
+  }) => Promise<void>;
   /** Creates a thread and sends its first message in one request, as desktop's composer does. */
   readonly launchThread: (
     input: OrchestrationV2ThreadLaunchInput,

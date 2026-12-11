@@ -14,7 +14,8 @@ use crate::checkpoint::{
     TempIndexFile, command_failed, git_ok, resolve_repo_context, trimmed_text,
 };
 use crate::runner::{
-    DEFAULT_GIT_READ_TIMEOUT, DEFAULT_GIT_WRITE_TIMEOUT, GitRunner, trim_incomplete_utf8_tail,
+    BranchStats, DEFAULT_GIT_READ_TIMEOUT, DEFAULT_GIT_WRITE_TIMEOUT, GitRunner,
+    trim_incomplete_utf8_tail,
 };
 use crate::workspace_fs::{MAX_READ_FILE_BYTES, write_file};
 
@@ -533,10 +534,27 @@ pub async fn status_with_options(
         (Some(cur), Some(def)) if cur == def
     );
 
+    let refs_digest = show_ref_res
+        .ok()
+        .filter(|o| o.success)
+        .map(|o| sha256_hex(&o.stdout));
+
     let mut branch_insertions = 0u32;
     let mut branch_deletions = 0u32;
     let mut ahead_of_default_count = 0u32;
+    let cached_branch_stats = match (default_branch.as_deref(), refs_digest.as_deref()) {
+        (Some(def), Some(digest)) => runner.cached_branch_stats(&root, def, digest),
+        _ => None,
+    };
     if head_exists
+        && let Some(ref def) = default_branch
+        && ref_name.as_deref() != Some(def.as_str())
+        && let Some(stats) = cached_branch_stats
+    {
+        ahead_of_default_count = stats.ahead_of_default_count;
+        branch_insertions = stats.insertions;
+        branch_deletions = stats.deletions;
+    } else if head_exists
         && let Some(ref def) = default_branch
         && ref_name.as_deref() != Some(def.as_str())
         && let Ok(mb_out) = runner
@@ -574,10 +592,13 @@ pub async fn status_with_options(
                     None,
                 ),
             );
+            let mut counted = false;
+            let mut diffed = false;
             if let Ok(cnt_out) = cnt_res
                 && cnt_out.success
             {
                 ahead_of_default_count = parse_u32(&cnt_out.stdout_lossy());
+                counted = true;
             }
             if let Ok(br_num) = br_num_res
                 && br_num.success
@@ -588,14 +609,26 @@ pub async fn status_with_options(
                     branch_insertions = branch_insertions.saturating_add(*ins);
                     branch_deletions = branch_deletions.saturating_add(*del);
                 }
+                diffed = true;
+            }
+            // Only complete results are reused; a failed or timed-out command runs again.
+            if counted
+                && diffed
+                && let Some(digest) = refs_digest.as_deref()
+            {
+                runner.store_branch_stats(
+                    &root,
+                    def,
+                    digest,
+                    BranchStats {
+                        ahead_of_default_count,
+                        insertions: branch_insertions,
+                        deletions: branch_deletions,
+                    },
+                );
             }
         }
     }
-
-    let refs_digest = show_ref_res
-        .ok()
-        .filter(|o| o.success)
-        .map(|o| sha256_hex(&o.stdout));
 
     Ok(GitStatusSummary {
         is_repo: true,

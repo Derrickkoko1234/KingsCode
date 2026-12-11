@@ -199,4 +199,37 @@ async fn persists_subagent_lineage_and_claims_completion_once() {
         global_rx.try_recv().is_err(),
         "unchanged summary should not publish ThreadUpdated"
     );
+
+    // When the subagent runs again, its next result must reach the parent too.
+    let rearmed = ok(
+        store.rearm_delegated_completion(&child.id).await,
+        "re-arm after a new run",
+    );
+    assert!(rearmed, "a delivered completion should be re-armed");
+    assert!(
+        global_rx.try_recv().is_err(),
+        "re-arming should not publish events the completion watcher reacts to"
+    );
+    let rearmed_again = ok(
+        store.rearm_delegated_completion(&child.id).await,
+        "re-arm twice",
+    );
+    assert!(!rearmed_again, "an armed completion has nothing to clear");
+    let next_run_claim = ok(
+        store
+            .claim_delegated_completion(&child.id, Some("Second run result"))
+            .await,
+        "claim after re-arm",
+    );
+    assert!(
+        next_run_claim.is_some(),
+        "the next run's completion should be delivered"
+    );
+
+    // Re-arming only applies to delegated subagents, never to the parent thread.
+    let parent_rearmed = ok(
+        store.rearm_delegated_completion(&parent.id).await,
+        "re-arm a non-subagent thread",
+    );
+    assert!(!parent_rearmed);
 }

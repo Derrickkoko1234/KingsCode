@@ -714,12 +714,17 @@ pub fn search_contents(
         raw_pattern
     };
 
+    // A literal search matches a line exactly when it matches somewhere in the file, so one
+    // whole-file check can skip files without a match. Regex searches still scan every line:
+    // anchors such as `^` or `\A` mean something different on the whole file.
+    let mut whole_file_check_is_exact = !use_regex;
     let compiled_regex = match RegexBuilder::new(&full_pattern)
         .case_insensitive(!case_sensitive)
         .build()
     {
         Ok(re) => re,
         Err(err) => {
+            whole_file_check_is_exact = true;
             regex_fallback_error = Some(err.to_string());
             let escaped = regex::escape(query);
             let fallback_pattern = if whole_word {
@@ -783,6 +788,9 @@ pub fn search_contents(
         let Ok(text) = std::str::from_utf8(&bytes) else {
             continue;
         };
+        if whole_file_check_is_exact && !compiled_regex.is_match(text) {
+            continue;
+        }
         let rel_slash = path_to_slash_string(rel);
         for (line_idx, line) in text.lines().enumerate() {
             let mut ranges = Vec::new();

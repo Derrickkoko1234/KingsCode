@@ -583,3 +583,40 @@ async fn commit_context_describes_the_commit_without_touching_the_index() {
     );
     assert_eq!(clean, None);
 }
+
+#[tokio::test]
+async fn status_branch_stats_follow_new_commits_but_not_working_tree_edits() {
+    let repo = init_test_repo();
+    let runner = GitRunner::new();
+    let env = BTreeMap::new();
+    run_git_sync(repo.path(), &["checkout", "-b", "feat/stats"]);
+    ok_or_panic(
+        fs::write(repo.path().join("feature.txt"), "one\ntwo\n"),
+        "write feature",
+    );
+    run_git_sync(repo.path(), &["add", "feature.txt"]);
+    run_git_sync(repo.path(), &["commit", "-m", "feature"]);
+
+    let first = ok_or_panic(diff::status(&runner, repo.path(), &env).await, "status");
+    assert_eq!(first.default_base_ref.as_deref(), Some("main"));
+    assert_eq!(first.ahead_of_default_count, 1);
+    assert_eq!((first.branch_insertions, first.branch_deletions), (2, 0));
+
+    // A working-tree edit leaves the commits alone, so the stats stay the same.
+    ok_or_panic(
+        fs::write(repo.path().join("feature.txt"), "one\ntwo\nthree\n"),
+        "edit feature",
+    );
+    let edited = ok_or_panic(diff::status(&runner, repo.path(), &env).await, "status");
+    assert_eq!(edited.ahead_of_default_count, 1);
+    assert_eq!((edited.branch_insertions, edited.branch_deletions), (2, 0));
+
+    // A new commit moves HEAD, so the stats are computed again.
+    run_git_sync(repo.path(), &["commit", "-am", "more"]);
+    let committed = ok_or_panic(diff::status(&runner, repo.path(), &env).await, "status");
+    assert_eq!(committed.ahead_of_default_count, 2);
+    assert_eq!(
+        (committed.branch_insertions, committed.branch_deletions),
+        (3, 0)
+    );
+}

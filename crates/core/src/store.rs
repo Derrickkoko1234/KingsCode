@@ -2345,6 +2345,31 @@ impl CoreStore {
         Ok(Some(thread))
     }
 
+    /// Re-arms one-time completion delivery when a delegated subagent starts another run, so the
+    /// parent is woken again when that run settles. Returns whether a delivered flag was cleared.
+    ///
+    /// Publishes nothing: the completion watcher calls this from its own event loop, and an extra
+    /// `ThreadUpdated` here would feed back into it.
+    pub async fn rearm_delegated_completion(
+        &self,
+        child_thread_id: &str,
+    ) -> Result<bool, CoreError> {
+        match sqlx::query(
+            "UPDATE threads SET delegated_completion_delivered = 0 \
+             WHERE id = ? \
+               AND relationship_to_parent = 'subagent' \
+               AND parent_thread_id IS NOT NULL \
+               AND delegated_completion_delivered = 1",
+        )
+        .bind(child_thread_id)
+        .execute(self.db.writer())
+        .await
+        {
+            Ok(res) => Ok(res.rows_affected() > 0),
+            Err(err) => Err(db_err("rearm_delegated_completion", err)),
+        }
+    }
+
     /// Returns the text of the latest completed assistant message in `thread_id`, if any.
     pub async fn latest_assistant_message_text(
         &self,

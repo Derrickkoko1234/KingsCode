@@ -51,7 +51,7 @@ export default function SettingsScreen() {
             key={environment.id}
             icon="desktopcomputer"
             title={environment.label}
-            href={{ pathname: "/diagnostics/[id]", params: { id: environment.id } }}
+            href={{ pathname: "/settings/authorized-clients/[id]", params: { id: environment.id } }}
           >
             <View style={styles.status}>
               <ConnectionIndicator status={connection?.status} />
@@ -71,7 +71,7 @@ export default function SettingsScreen() {
         disabled={isLoading || storageError !== null}
       />
       <Text style={[styles.note, { color: colors.muted }]}>
-        Tap a computer to see its connection routes or forget it.
+        Tap a computer to manage its authorized devices or see connection details.
       </Text>
 
       <Text accessibilityRole="header" style={[browserStyles.heading, { color: colors.muted }]}>

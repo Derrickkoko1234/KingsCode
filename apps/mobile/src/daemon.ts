@@ -9,7 +9,12 @@ import type { KingsCodePreviewTunnel } from "@kingscode/client/kingsCodePlatform
 import { bootstrapRemoteBearerSession } from "@t3tools/client-runtime/authorization";
 import { BearerConnectionTarget, ConnectionBlockedError } from "@t3tools/client-runtime/connection";
 import { fetchRemoteEnvironmentDescriptor } from "@t3tools/client-runtime/environment";
-import { RpcSessionFactory } from "@t3tools/client-runtime/rpc";
+import {
+  executeEnvironmentHttpRequest,
+  makeEnvironmentHttpApiGroupClient,
+  makeEnvironmentHttpApiUrlBuilder,
+  RpcSessionFactory,
+} from "@t3tools/client-runtime/rpc";
 import { resolveAssetUrl } from "@t3tools/client-runtime/state/assets";
 import { applyShellStreamEvent } from "@t3tools/client-runtime/state/shell";
 import { applyTerminalMetadataStreamEvent } from "@t3tools/client-runtime/state/terminal";
@@ -25,9 +30,10 @@ import {
   type VcsStatusResult,
 } from "@t3tools/contracts";
 import { applyGitStatusStreamEvent } from "@t3tools/shared/git";
-import { FetchHttpClient } from "effect/http";
+import { FetchHttpClient, HttpClient } from "effect/http";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
 import { isRunningInExpoGo } from "expo";
 import { fetch } from "expo/fetch";
@@ -259,6 +265,65 @@ export async function connectDaemonRoute(
         }
       }
       const threadSession: ThreadSession = {
+        authorizedClients: {
+          list: (signal) =>
+            runCommand(
+              () =>
+                session.client[WS_METHODS.subscribeAuthAccess]({}).pipe(
+                  Stream.filter((event) => event.type === "snapshot"),
+                  Stream.runHead,
+                  Effect.flatMap(
+                    Option.match({
+                      onNone: () => Effect.fail(new Error("The authorized clients stream closed.")),
+                      onSome: (event) => Effect.succeed(event.payload.clientSessions),
+                    }),
+                  ),
+                  Effect.timeout(HTTP_TIMEOUT_MS),
+                ),
+              signal,
+            ),
+          async revoke(revocation) {
+            const headers = { authorization: `Bearer ${token}` };
+            if (revocation.kind === "current") {
+              if (sessionController.signal.aborted) throw new Error("The machine is disconnected.");
+              const logoutUrl = new URL("/api/auth/logout", url).href;
+              // Logout kicks this socket before returning. Let the HTTP reply finish independently.
+              await Effect.runPromise(
+                executeEnvironmentHttpRequest(
+                  logoutUrl,
+                  HTTP_TIMEOUT_MS,
+                  HttpClient.post(logoutUrl, { headers }).pipe(
+                    Effect.flatMap(({ status }) =>
+                      status === 200 || status === 401
+                        ? Effect.void
+                        : Effect.fail(new Error("Could not revoke this device.")),
+                    ),
+                  ),
+                ).pipe(Effect.provide(httpClient)),
+              );
+              return;
+            }
+            const urls = makeEnvironmentHttpApiUrlBuilder(url.origin).auth;
+            await runCommand(() =>
+              makeEnvironmentHttpApiGroupClient(url.origin, "auth").pipe(
+                Effect.flatMap((client) =>
+                  revocation.kind === "single"
+                    ? executeEnvironmentHttpRequest(
+                        urls.revokeClient(),
+                        HTTP_TIMEOUT_MS,
+                        client.revokeClient({ headers, payload: revocation.input }),
+                      ).pipe(Effect.asVoid)
+                    : executeEnvironmentHttpRequest(
+                        urls.revokeOtherClients(),
+                        HTTP_TIMEOUT_MS,
+                        client.revokeOtherClients({ headers }),
+                      ).pipe(Effect.asVoid),
+                ),
+                Effect.provide(httpClient),
+              ),
+            );
+          },
+        },
         getThreadTitles: (threadIds, signal) =>
           runCommand(
             () => session.client[ORCHESTRATION_V2_WS_METHODS.getThreadTitles]({ threadIds }),

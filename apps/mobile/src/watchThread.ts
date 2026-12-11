@@ -53,9 +53,11 @@ import type { PullRequestSession } from "./pullRequests.ts";
 import type { PeerLinkSession } from "./watchPeerThread.ts";
 
 import type { AttachmentUploadSession } from "./composerAttachments.ts";
+import type { AuthorizedClientsSession } from "./authorizedClients.ts";
 import type { PreviewTunnel } from "./devServerPreview.ts";
 
 export interface ThreadSession extends AttachmentUploadSession {
+  readonly authorizedClients: AuthorizedClientsSession;
   readonly pullRequests: PullRequestSession;
   readonly peerLinks: PeerLinkSession;
   readonly getThreadTitles: (

@@ -1,4 +1,4 @@
-import { useRouter, Stack } from "expo-router";
+import { useIsFocused, useRouter, Stack } from "expo-router";
 import { ActivityIndicator, ScrollView, Text } from "react-native";
 
 import {
@@ -9,10 +9,12 @@ import {
   useBrowserColors,
 } from "../../../src/browserRows.tsx";
 import { ConnectComputerCard } from "../../../src/ConnectComputerCard.tsx";
+import { HostMeters } from "../../../src/hostMeters.tsx";
 import { useMobileEnvironments } from "../../../src/mobileEnvironments.tsx";
 
 export default function WorkspacesScreen() {
   const router = useRouter();
+  const isFocused = useIsFocused();
   const { environments, connections, browserShells, isLoading, storageError } =
     useMobileEnvironments();
   const colors = useBrowserColors();
@@ -62,6 +64,9 @@ export default function WorkspacesScreen() {
                 <ConnectionIndicator status={connection?.status} />
               ) : (
                 <OfflineCacheIndicator updatedAtMs={cachedAtMs} />
+              )}
+              {isFocused && connection?.threadSession && (
+                <HostMeters session={connection.threadSession} />
               )}
             </BrowserRow>
           );

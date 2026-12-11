@@ -526,6 +526,11 @@ export interface LimitPool {
   readonly windows: readonly LimitPoolWindow[];
 }
 
+/** Finds the next reset that restores a visible share of the provider pool. */
+export function nextLimitPoolRefill(window: LimitPoolWindow, now: number) {
+  return window.resets.find((reset) => reset.at > now && reset.restoresPercent > 0);
+}
+
 function hasDuplicateCursorTotal(pool: LimitPool): boolean {
   if (pool.windows.length !== 2) return false;
   const total = pool.windows.find((window) => window.id === "totalPercentUsed");

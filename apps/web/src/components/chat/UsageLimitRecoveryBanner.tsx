@@ -8,7 +8,11 @@ import {
 } from "@t3tools/contracts";
 import { type TimestampFormat } from "@t3tools/contracts/settings";
 import { deadlineStore } from "@t3tools/client-runtime/clock";
-import { limitRecoveryOwnsSnooze } from "@t3tools/client-runtime/state/thread-execution";
+import {
+  limitRecoveryOwnsSnooze,
+  limitRecoveryScheduleState,
+  toggleLimitRecovery,
+} from "@t3tools/client-runtime/state/thread-execution";
 import {
   CHATGPT_USAGE_LIMIT_CODE,
   CHATGPT_WORKSPACE_USAGE_LIMIT_CODE,
@@ -43,33 +47,6 @@ function parseEpochMs(isoDate: string | null): number | null {
   if (isoDate === null) return null;
   const parsed = Date.parse(isoDate);
   return Number.isFinite(parsed) ? parsed : null;
-}
-
-function limitRecoveryScheduleState(
-  props: Pick<
-    RecoveryProps,
-    "runId" | "resetAt" | "stoppedAt" | "settled" | "requestPending" | "recovery" | "snoozedUntil"
-  >,
-) {
-  // The server refuses recovery changes while a request is pending.
-  const canSchedule =
-    !props.settled &&
-    !props.requestPending &&
-    props.resetAt !== null &&
-    Date.parse(props.resetAt) > Date.parse(props.stoppedAt);
-  const resumes =
-    canSchedule &&
-    props.recovery?.runId === props.runId &&
-    props.recovery.resetAt === props.resetAt &&
-    props.recovery.autoResume;
-  const displayAt =
-    resumes &&
-    props.resetAt &&
-    props.snoozedUntil &&
-    Date.parse(props.snoozedUntil) > Date.parse(props.resetAt)
-      ? props.snoozedUntil
-      : props.resetAt;
-  return { canSchedule, resumes, displayAt };
 }
 
 export function useUsageLimitRecoveryBannerItem(
@@ -174,11 +151,9 @@ function RecoveryActions({ runId, resetAt, recovery, snoozedUntil, onChange }: R
     }
     setPending(true);
     try {
-      await onChange({
-        runId,
-        resetAt,
-        ...(action === "resume" ? { autoResume: !scheduled } : { snooze: !snoozed }),
-      });
+      await onChange(
+        toggleLimitRecovery(runId, resetAt, action, action === "resume" ? scheduled : snoozed),
+      );
     } catch (cause) {
       toastManager.add({
         type: "error",

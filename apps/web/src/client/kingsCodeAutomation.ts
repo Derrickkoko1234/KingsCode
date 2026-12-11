@@ -200,11 +200,14 @@ export function daemonTopicStream<A>(options: {
         unlisten = listen();
         requestSnapshot();
       }) ?? (() => undefined);
-    return Effect.sync(() => {
-      active = false;
-      unlisten();
-      unlistenConnection();
-    });
+    // Stream.callback runs the returned effect at startup, so cleanup must be a scope finalizer.
+    return Effect.addFinalizer(() =>
+      Effect.sync(() => {
+        active = false;
+        unlisten();
+        unlistenConnection();
+      }),
+    );
   });
 }
 

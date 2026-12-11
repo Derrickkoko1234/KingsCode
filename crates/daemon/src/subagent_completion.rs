@@ -24,6 +24,18 @@ pub fn spawn_subagent_completion_watcher(state: Arc<DaemonState>) {
         loop {
             match receiver.recv().await {
                 Ok(item) => {
+                    // A delegate can run again after its first result (a steer, a follow-up from
+                    // the parent, or a restart after an interruption). Re-arm delivery so the
+                    // parent hears when that run settles too.
+                    if let DurableEvent::ThreadStatusChanged {
+                        thread_id,
+                        status: ThreadStatus::Running,
+                        ..
+                    } = &item.event
+                        && let Err(err) = state.store.rearm_delegated_completion(thread_id).await
+                    {
+                        warn!(thread_id = %thread_id, error = %err, "failed to re-arm delegated subagent completion");
+                    }
                     let candidate_thread_id = match &item.event {
                         DurableEvent::ThreadStatusChanged {
                             thread_id,

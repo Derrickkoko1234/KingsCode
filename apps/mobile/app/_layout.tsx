@@ -1,15 +1,29 @@
+import * as QuickActions from "expo-quick-actions";
 import { DarkTheme, DefaultTheme, Stack, ThemeProvider } from "expo-router";
-import { useColorScheme, useWindowDimensions } from "react-native";
+import { useEffect } from "react";
+import { Platform, useColorScheme, useWindowDimensions } from "react-native";
 
 import { useBrowserColors } from "../src/browserRows.tsx";
 import { MobileEnvironmentsProvider } from "../src/mobileEnvironments.tsx";
 import { glassHeaderOptions, solidHeaderOptions } from "../src/navigationOptions.ts";
+import { quickActions } from "../src/quickActions.ts";
 import { ThreadAlertBanner } from "../src/ThreadAlertBanner.tsx";
 import { usesThreadSplit } from "../src/threadSplit.ts";
 
 export default function RootLayout() {
   const colors = useBrowserColors();
   const wide = usesThreadSplit(useWindowDimensions().width);
+  useEffect(() => {
+    const items = quickActions.map(({ id, title, icon }) => ({
+      id,
+      title,
+      icon: Platform.OS === "ios" ? icon : undefined,
+    }));
+    void QuickActions.setItems(items).catch((error: unknown) => {
+      console.warn("Could not register app icon quick actions.", error);
+    });
+  }, []);
+
   // Native headers read their title and button colors from this theme; without it a dark
   // appearance draws dark titles on a dark bar.
   const baseTheme = useColorScheme() === "dark" ? DarkTheme : DefaultTheme;

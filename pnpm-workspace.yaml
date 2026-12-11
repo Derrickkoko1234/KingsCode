@@ -140,6 +140,7 @@ patchedDependencies:
   effect@4.1.5: patches/effect@4.1.5.patch
   "@generaltranslation/format@0.1.9": patches/@generaltranslation__format@0.1.9.patch
   gt-i18n@1.0.40: patches/gt-i18n@1.0.40.patch
+  expo-quick-actions@6.0.2: patches/expo-quick-actions@6.0.2.patch
 
 strictPeerDependencies: true
 

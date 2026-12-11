@@ -155,10 +155,12 @@ export function daemonTopicStream<A>(options: {
   readonly params: unknown;
   readonly mapSnapshot: (raw: unknown) => A;
   readonly mapUpdate: (raw: unknown) => A | null;
+  /** A full topic snapshot received during the request supersedes its initial response. */
+  readonly fullSnapshotUpdates?: boolean;
 }): Stream.Stream<A, Error> {
   return Stream.callback<A, Error>((queue) => {
     let active = true;
-    let snapshot: A | null = null;
+    let updateCount = 0;
     const fail = (error: unknown) => {
       if (!active) return;
       active = false;
@@ -171,16 +173,19 @@ export function daemonTopicStream<A>(options: {
       options.client.subscribeTopic(options.topic, (raw) => {
         if (!active) return;
         const mapped = options.mapUpdate(raw);
-        if (mapped !== null) Queue.offerUnsafe(queue, mapped);
+        if (mapped !== null) {
+          updateCount += 1;
+          Queue.offerUnsafe(queue, mapped);
+        }
       });
     let unlisten = listen();
     const requestSnapshot = () => {
+      const updatesAtRequest = updateCount;
       void options.client
         .request<unknown>(options.method, options.params)
         .then((raw) => {
-          if (!active) return;
-          snapshot = options.mapSnapshot(raw);
-          Queue.offerUnsafe(queue, snapshot);
+          if (!active || (options.fullSnapshotUpdates && updateCount !== updatesAtRequest)) return;
+          Queue.offerUnsafe(queue, options.mapSnapshot(raw));
         })
         .catch(fail);
     };
@@ -201,11 +206,14 @@ export function daemonTopicStream<A>(options: {
         unlisten = listen();
         requestSnapshot();
       }) ?? (() => undefined);
-    return Effect.sync(() => {
-      active = false;
-      unlisten();
-      unlistenConnection();
-    });
+    // Stream.callback runs the returned effect at startup. Register cleanup with its scope.
+    return Effect.addFinalizer(() =>
+      Effect.sync(() => {
+        active = false;
+        unlisten();
+        unlistenConnection();
+      }),
+    );
   });
 }
 

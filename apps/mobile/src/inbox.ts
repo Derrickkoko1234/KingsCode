@@ -108,13 +108,12 @@ export function isListedThread(
   return !parent || !liveThreadKeys.has(scopedThreadKey(parent.environmentId, parent.threadId));
 }
 
-function hasChildNeedingAction(parent: ThreadSummary, threads: readonly ThreadSummary[]) {
-  return threads.some(
-    (child) =>
-      child.id !== parent.id &&
-      isLiveThread(child) &&
-      (child.lineage.parentThreadId === parent.id || child.delegatedFrom?.threadId === parent.id) &&
-      getThreadStatus(child).section === "Needs Action",
+function isChildNeedingAction(parent: ThreadSummary, child: ThreadSummary): boolean {
+  return (
+    child.id !== parent.id &&
+    isLiveThread(child) &&
+    (child.lineage.parentThreadId === parent.id || child.delegatedFrom?.threadId === parent.id) &&
+    getThreadStatus(child).section === "Needs Action"
   );
 }
 
@@ -126,21 +125,24 @@ export function getRowStatus(row: Pick<ThreadRowData, "activity" | "childNeedsAc
     : status;
 }
 
-/** Counts listed threads in the Needs Action section of a machine's latest shell. */
-export function countNeedsActionThreads(
+/** Counts Needs Action rows and collects the thread ids responsible for those rows. */
+export function getNeedsActionBadge(
   shell?: Pick<ShellRows, "threads">,
   liveThreadKeys: ReadonlySet<string> = NO_THREAD_KEYS,
-): number {
-  if (!shell) return 0;
-  return shell.threads.filter(
-    (thread) =>
-      isLiveThread(thread) &&
-      isListedThread(thread, liveThreadKeys) &&
-      getRowStatus({
-        activity: thread,
-        childNeedsAction: hasChildNeedingAction(thread, shell.threads),
-      }).section === "Needs Action",
-  ).length;
+): { count: number; threadIds: ReadonlySet<string> } {
+  const threadIds = new Set<string>();
+  let count = 0;
+  const threads = shell?.threads ?? [];
+  for (const thread of threads) {
+    if (!isLiveThread(thread) || !isListedThread(thread, liveThreadKeys)) continue;
+    const children = threads.filter((child) => isChildNeedingAction(thread, child));
+    if (getThreadStatus(thread).section === "Needs Action" || children.length > 0) {
+      count += 1;
+      threadIds.add(thread.id);
+      for (const child of children) threadIds.add(child.id);
+    }
+  }
+  return { count, threadIds };
 }
 
 function compareNewest(left: ThreadRowData, right: ThreadRowData) {
@@ -171,7 +173,7 @@ export function listEnvironmentThreads(
       environmentLabel: environment.label,
       updatedAtMs: thread.updatedAt.epochMilliseconds,
       activity: thread,
-      childNeedsAction: hasChildNeedingAction(thread, shell.threads),
+      childNeedsAction: shell.threads.some((child) => isChildNeedingAction(thread, child)),
     }))
     .sort(compareNewest);
 }

@@ -1,4 +1,5 @@
 // Runs one foreground connection per saved machine and owns its route retries.
+import type { NotificationListResult } from "@kingscode/protocol";
 import type { OrchestrationV2ShellSnapshot } from "@t3tools/contracts";
 import * as Network from "expo-network";
 import { AppState } from "react-native";
@@ -25,13 +26,15 @@ export interface ConnectionSnapshot {
   readonly status: ConnectionStatus;
   readonly shell?: OrchestrationV2ShellSnapshot;
   readonly threadSession?: ThreadSession;
+  readonly notifications?: NotificationListResult;
+  readonly notificationStatus?: "loading" | "ready" | "error";
   readonly diagnostics: readonly RouteDiagnostic[];
 }
 
 /** Watches app and network state and closes the current socket as soon as the session pauses. */
 export function watchEnvironment(
   environment: SavedEnvironment,
-  publish: (snapshot: ConnectionSnapshot) => void,
+  publish: (snapshot: ConnectionSnapshot, shellChanged: boolean) => void,
 ) {
   const diagnostics = new Map<string, RouteDiagnostic>();
   for (const route of environment.routes) {
@@ -54,13 +57,21 @@ export function watchEnvironment(
   let shell: OrchestrationV2ShellSnapshot | undefined;
   let threadSession: ThreadSession | undefined;
 
-  function publishSnapshot(status: ConnectionStatus) {
-    publish({
-      status,
-      shell,
-      threadSession: status === "connected" ? threadSession : undefined,
-      diagnostics: [...diagnostics.values()],
-    });
+  let notifications: NotificationListResult | undefined;
+  let notificationStatus: ConnectionSnapshot["notificationStatus"];
+
+  function publishSnapshot(status: ConnectionStatus, shellChanged = false) {
+    publish(
+      {
+        status,
+        shell,
+        threadSession: status === "connected" ? threadSession : undefined,
+        notifications,
+        notificationStatus: status === "connected" ? notificationStatus : undefined,
+        diagnostics: [...diagnostics.values()],
+      },
+      shellChanged,
+    );
   }
 
   function scheduleRetry(
@@ -115,7 +126,7 @@ export function watchEnvironment(
               latestShell = snapshot;
               if (isConnected) {
                 shell = snapshot;
-                publishSnapshot("connected");
+                publishSnapshot("connected", true);
               }
             },
             (error) => {
@@ -150,7 +161,22 @@ export function watchEnvironment(
         isConnected = true;
         shell = latestShell ?? result.shell;
         threadSession = result.threadSession;
-        publishSnapshot("connected");
+        notificationStatus = "loading";
+        publishSnapshot("connected", true);
+        // Keep the unread badge live across tabs, with a fresh snapshot on each new socket.
+        threadSession.notifications.subscribe(
+          (snapshot) => {
+            if (cycle.signal.aborted || !isConnected) return;
+            notifications = snapshot;
+            notificationStatus = "ready";
+            publishSnapshot("connected");
+          },
+          () => {
+            if (cycle.signal.aborted || !isConnected) return;
+            notificationStatus = "error";
+            publishSnapshot("connected");
+          },
+        );
       } else {
         scheduleRetry(
           failures.some(({ result }) => result === "unreachable" || result === "timeout"),

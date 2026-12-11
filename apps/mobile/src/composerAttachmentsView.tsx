@@ -21,7 +21,7 @@ import {
   type ImagePickerAsset,
 } from "expo-image-picker";
 import { SymbolView } from "expo-symbols";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useRef, useState } from "react";
 import {
   ActionSheetIOS,
   ActivityIndicator,
@@ -48,8 +48,10 @@ import {
 /** Sources offered by the native attachment menu. */
 export type ComposerAttachmentSource = "camera" | "photos" | "files";
 
+type AttachmentAsset = ImagePickerAsset | Pick<DocumentPickerAsset, "uri" | "name" | "mimeType">;
+
 /** Reads the picked file and prepares a provider-compatible representation where needed. */
-async function preparePickedAttachment(asset: DocumentPickerAsset | ImagePickerAsset) {
+async function preparePickedAttachment(asset: AttachmentAsset) {
   const file = new File(asset.uri);
   const name = ("name" in asset ? asset.name : asset.fileName) || file.name;
   const type = (asset.mimeType || file.type || "").toLowerCase();
@@ -90,13 +92,16 @@ async function preparePickedAttachment(asset: DocumentPickerAsset | ImagePickerA
   }
 }
 
-/** Keeps native picks in the draft until they are removed by URI or cleared. */
-export function useComposerAttachments(options: ComposerAttachmentOptions = {}) {
+/** Prepares native picks and initial shared images using the same draft limits and image conversion. */
+export function useComposerAttachments(
+  options: ComposerAttachmentOptions = {},
+  initialImages?: readonly Pick<DocumentPickerAsset, "uri" | "name" | "mimeType">[],
+) {
   const [draft, setDraft] = useState<{
     files: readonly ComposerAttachmentDraft[];
     error: string | undefined;
   }>({ files: [], error: undefined });
-  const [isPicking, setIsPicking] = useState(false);
+  const [isPicking, setIsPicking] = useState(Boolean(initialImages?.length));
   const picking = useRef(false);
   const draftRevision = useRef(0);
   useEffect(
@@ -106,7 +111,12 @@ export function useComposerAttachments(options: ComposerAttachmentOptions = {}) 
     [],
   );
 
-  async function pick(source: ComposerAttachmentSource) {
+  async function addAttachments(
+    loadAssets: (
+      remaining: number,
+      isCurrent: () => boolean,
+    ) => Promise<readonly AttachmentAsset[] | undefined>,
+  ) {
     if (picking.current) return;
     const remaining = PROVIDER_SEND_TURN_MAX_ATTACHMENTS - draft.files.length;
     if (remaining <= 0) {
@@ -121,14 +131,64 @@ export function useComposerAttachments(options: ComposerAttachmentOptions = {}) 
     setIsPicking(true);
     setDraft((current) => ({ ...current, error: undefined }));
     const revision = draftRevision.current;
+    const isCurrent = () => revision === draftRevision.current;
     try {
+      const picked = await loadAssets(remaining, isCurrent);
+      if (!picked || !isCurrent()) return;
+
+      const assets: Awaited<ReturnType<typeof preparePickedAttachment>>[] = [];
+      let readError: string | undefined;
+      // Bound decoding to one full bitmap at a time.
+      for (const asset of picked.slice(0, remaining)) {
+        if (!isCurrent()) return;
+        try {
+          assets.push(await preparePickedAttachment(asset));
+        } catch {
+          readError = "One or more selected attachments could not be read.";
+        }
+      }
+      if (picked.length > remaining) {
+        readError ??= `You can attach up to ${PROVIDER_SEND_TURN_MAX_ATTACHMENTS} files per message.`;
+      }
+      if (!isCurrent()) return;
+      setDraft((current) => {
+        const appended = appendComposerAttachments(current.files, assets, options);
+        return { ...appended, error: appended.error ?? readError };
+      });
+    } catch {
+      if (isCurrent()) {
+        setDraft((current) => ({ ...current, error: "Could not read the selected attachments." }));
+      }
+    } finally {
+      picking.current = false;
+      setIsPicking(false);
+    }
+  }
+
+  const importSharedImages = useEffectEvent((images: NonNullable<typeof initialImages>) => {
+    void addAttachments(async () => images);
+  });
+  useEffect(() => {
+    if (!initialImages?.length) return;
+    let mounted = true;
+    // Let an initial effect cleanup finish before starting the import in Strict Mode.
+    queueMicrotask(() => {
+      if (mounted) importSharedImages(initialImages);
+    });
+    return () => {
+      mounted = false;
+    };
+  }, [initialImages]);
+
+  async function pick(source: ComposerAttachmentSource) {
+    await addAttachments(async (remaining, isCurrent) => {
       if (Platform.OS === "ios") {
         // The action callback runs before UIKit finishes dismissing the sheet.
         await new Promise<void>((resolve) => setTimeout(resolve, 350));
       }
-      if (revision !== draftRevision.current) return;
+      if (!isCurrent()) return;
       if (source === "camera" && !(await requestCameraPermissionsAsync()).granted) {
-        if (revision === draftRevision.current) {
+        if (isCurrent()) {
           setDraft((current) => ({
             ...current,
             error: "Allow camera access in Settings to take a photo.",
@@ -136,7 +196,7 @@ export function useComposerAttachments(options: ComposerAttachmentOptions = {}) 
         }
         return;
       }
-      if (revision !== draftRevision.current) return;
+      if (!isCurrent()) return;
       const result =
         source === "photos"
           ? await launchImageLibraryAsync({
@@ -150,35 +210,8 @@ export function useComposerAttachments(options: ComposerAttachmentOptions = {}) 
           : source === "camera"
             ? await launchCameraAsync({ mediaTypes: ["images"], quality: 0.85 })
             : await getDocumentAsync({ multiple: true, copyToCacheDirectory: true });
-      if (result.canceled || revision !== draftRevision.current) return;
-
-      const assets: Awaited<ReturnType<typeof preparePickedAttachment>>[] = [];
-      let readError: string | undefined;
-      // Bound decoding to one full bitmap at a time.
-      for (const asset of result.assets.slice(0, remaining)) {
-        if (revision !== draftRevision.current) return;
-        try {
-          assets.push(await preparePickedAttachment(asset));
-        } catch {
-          readError = "One or more selected attachments could not be read.";
-        }
-      }
-      if (result.assets.length > remaining) {
-        readError ??= `You can attach up to ${PROVIDER_SEND_TURN_MAX_ATTACHMENTS} files per message.`;
-      }
-      if (revision !== draftRevision.current) return;
-      setDraft((current) => {
-        const appended = appendComposerAttachments(current.files, assets, options);
-        return { ...appended, error: appended.error ?? readError };
-      });
-    } catch {
-      if (revision === draftRevision.current) {
-        setDraft((current) => ({ ...current, error: "Could not read the selected attachments." }));
-      }
-    } finally {
-      picking.current = false;
-      setIsPicking(false);
-    }
+      if (!result.canceled) return result.assets;
+    });
   }
 
   function remove(uri: string) {

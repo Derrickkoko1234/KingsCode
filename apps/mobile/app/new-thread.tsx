@@ -59,11 +59,19 @@ export default function NewThreadScreen() {
     environmentId?: string;
     projectId?: string;
     sourceProjectId?: string;
+    shareId?: string;
   }>();
   const router = useRouter();
   const colors = useBrowserColors();
   const headerHeight = useHeaderHeight();
-  const { environments, connections } = useMobileEnvironments();
+  const { environments, connections, sharedDraft, clearSharedDraft } = useMobileEnvironments();
+  const [initialShare] = useState(() =>
+    sharedDraft?.id === params.shareId ? sharedDraft : undefined,
+  );
+  const sharedDraftId = initialShare?.id;
+  useEffect(() => {
+    if (sharedDraftId) clearSharedDraft(sharedDraftId);
+  }, [clearSharedDraft, sharedDraftId]);
 
   const [environmentId, setEnvironmentId] = useState(
     () =>
@@ -142,7 +150,7 @@ export default function NewThreadScreen() {
   const effort = selection ? findReasoningOption(provider, selection.model) : undefined;
   const effortValue = selection && effort ? selectedOptionValue(selection, effort) : undefined;
 
-  const [draft, setDraft] = useState("");
+  const [draft, setDraft] = useState(initialShare?.text ?? "");
   const [isSending, setIsSending] = useState(false);
   const [error, setError] = useState<string>();
   const [picker, setPicker] = useState<Picker>();
@@ -151,7 +159,7 @@ export default function NewThreadScreen() {
   const attachmentOptions = {
     maxFileAttachmentBytes: config?.environment.capabilities.fileAttachments?.maxUploadBytes,
   };
-  const attachments = useComposerAttachments(attachmentOptions);
+  const attachments = useComposerAttachments(attachmentOptions, initialShare?.images);
   useEffect(() => {
     mounted.current = true;
     return () => {

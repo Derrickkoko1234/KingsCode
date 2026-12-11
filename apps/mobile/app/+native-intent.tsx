@@ -1,6 +1,14 @@
 import { isPairingLink } from "../src/routes.ts";
 
-/** Keeps the pairing credential out of Router state. Expo Linking still receives the raw URL. */
-export function redirectSystemPath({ path }: { readonly path: string }): string {
+/** Keeps pairing credentials and share wake-up links out of Router state. */
+export function redirectSystemPath({
+  path,
+  initial,
+}: {
+  readonly path: string;
+  readonly initial: boolean;
+}): string | null {
+  // Expo Linking still delivers the wake-up URL to the share provider.
+  if (path.startsWith("kingscode://dataUrl=kingscodeShareKey")) return initial ? "/" : null;
   return isPairingLink(path) ? "/pair" : path;
 }

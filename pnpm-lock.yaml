@@ -391,7 +391,7 @@ importers:
         specifier: ~58.1.11
         version: 58.1.11(expo@58.1.1)(react-native@0.88.1(@babel/core@7.29.13(supports-color@8.1.1))(@react-native/metro-config@0.88.1(@babel/core@7.29.13(supports-color@8.1.1))(supports-color@8.1.1))(@types/react@19.3.3)(react@19.3.0)(supports-color@8.1.1))(react@19.3.0)(supports-color@8.1.1)(typescript@6.0.3)
       expo-quick-actions:
-        specifier: ^6.0.2
+        specifier: 6.0.2
         version: 6.0.2(patch_hash=befc2ad370e6c080850f3471a21f4ef6b83312b9bd39f7aef5ed1196493c8f07)(expo@58.1.1)(supports-color@8.1.1)(typescript@6.0.3)
       expo-router:
         specifier: ~58.0.34

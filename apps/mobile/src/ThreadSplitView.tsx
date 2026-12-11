@@ -75,7 +75,13 @@ export function ThreadSplitView({
           style={{ paddingTop: headerHeight }}
         >
           {selected ? (
-            <ThreadScreen {...selected} embedded />
+            // Keyed so switching threads starts a fresh screen: its stream refs, offline
+            // snapshot and composer state all belong to one thread.
+            <ThreadScreen
+              key={`${selected.environmentId}/${selected.threadId}`}
+              {...selected}
+              embedded
+            />
           ) : (
             <View style={styles.placeholder}>
               <Text style={{ color: colors.muted, fontSize: 17 }}>Select a thread</Text>

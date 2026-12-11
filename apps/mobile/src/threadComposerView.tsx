@@ -51,6 +51,10 @@ import { buildThreadModelSelectionCommand } from "./threadModelSelection.ts";
 import { useComposerConfig } from "./useComposerConfig.ts";
 import type { ThreadSession } from "./watchThread.ts";
 
+// Unsent text per thread. Crossing the split-view width (rotating an iPad mini, resizing in
+// multitasking) remounts the thread screen, so the draft has to outlive the component.
+const unsentDraftsByThreadId = new Map<string, string>();
+
 /** Keeps the draft available across reconnects and dispatches only through a live thread session. */
 export function ThreadComposer({
   threadId,
@@ -72,7 +76,11 @@ export function ThreadComposer({
   readonly unavailableMessage: string;
 }) {
   const colors = useBrowserColors();
-  const [draft, setDraft] = useState("");
+  const [draft, setDraft] = useState(() => unsentDraftsByThreadId.get(threadId) ?? "");
+  useEffect(() => {
+    if (draft === "") unsentDraftsByThreadId.delete(threadId);
+    else unsentDraftsByThreadId.set(threadId, draft);
+  }, [draft, threadId]);
   const [isSending, setIsSending] = useState(false);
   const [isStopping, setIsStopping] = useState(false);
   const [isSavingModel, setIsSavingModel] = useState(false);

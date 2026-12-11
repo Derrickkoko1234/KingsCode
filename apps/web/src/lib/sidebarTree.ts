@@ -35,7 +35,6 @@ export function installSidebarTree(root: HTMLElement) {
   };
 
   const focusRow = (row: HTMLElement) => {
-    // Revealing before focusing also materializes content-visibility:auto descendants.
     row.scrollIntoView({ block: "nearest" });
     row.focus({ preventScroll: true });
   };

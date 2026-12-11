@@ -350,6 +350,11 @@ pub(crate) async fn append_journal(home: &Path, date: &str, line: &str) -> Resul
     if let Err(err) = file.write_all(format!("- {line}\n").as_bytes()).await {
         return Err(format!("failed to append to {}: {err}", path.display()));
     }
+    // tokio's File finishes writes on a background thread; flush waits for the line to land
+    // and reports a failed write instead of dropping it.
+    if let Err(err) = file.flush().await {
+        return Err(format!("failed to append to {}: {err}", path.display()));
+    }
     Ok(())
 }
 

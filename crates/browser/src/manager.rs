@@ -34,7 +34,10 @@ pub const DEFAULT_PROFILE_ID: &str = "default";
 /// Built-in incognito browser profile id (isolated CDP BrowserContext).
 pub const INCOGNITO_PROFILE_ID: &str = "incognito";
 
-const CHROMIUM_STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long to wait for Chromium to print its DevTools endpoint. A cold start on a busy
+/// machine (CI runners, or Windows scanning a freshly downloaded binary) can take well over
+/// 15s. A Chromium that exits early still fails at once, so only a real hang waits this long.
+const CHROMIUM_STARTUP_TIMEOUT: Duration = Duration::from_secs(45);
 const PREVIEW_EVENT_CHANNEL_CAPACITY: usize = 256;
 
 struct RunningBrowser {

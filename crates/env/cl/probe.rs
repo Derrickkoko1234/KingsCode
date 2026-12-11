@@ -569,6 +569,44 @@ mod tests {
     #[cfg(unix)]
     use super::{probe_environment, probe_tool_with_timeout};
 
+    /// Writes an executable script and waits until it can run. A process that another test
+    /// thread forks while the file is still open for writing keeps that handle until it execs,
+    /// so running the script right away can fail with "Text file busy" (ETXTBSY).
+    #[cfg(unix)]
+    fn write_test_script(path: &std::path::Path, contents: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::{Command, Stdio};
+
+        // ETXTBSY is 26 on Linux and macOS.
+        const ETXTBSY: i32 = 26;
+
+        if let Err(err) = fs::write(path, contents) {
+            panic!("failed to write {}: {err}", path.display());
+        }
+        if let Err(err) = fs::set_permissions(path, fs::Permissions::from_mode(0o755)) {
+            panic!("failed to chmod {}: {err}", path.display());
+        }
+        for _ in 0..200 {
+            let spawned = Command::new(path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+            match spawned {
+                Ok(mut child) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return;
+                }
+                Err(err) if err.raw_os_error() == Some(ETXTBSY) => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(err) => panic!("failed to run {}: {err}", path.display()),
+            }
+        }
+        panic!("{} stayed busy", path.display());
+    }
+
     #[test]
     fn parses_and_validates_git_versions() {
         assert_eq!(
@@ -691,8 +729,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn probe_environment_rejects_claude_below_minimum_version() {
-        use std::os::unix::fs::PermissionsExt;
-
         let temp = match tempfile::tempdir() {
             Ok(dir) => dir,
             Err(err) => panic!("failed to create tempdir: {err}"),
@@ -702,12 +738,7 @@ mod tests {
             panic!("failed to create bin dir: {err}");
         }
         let fake_claude = bin_dir.join("claude");
-        if let Err(err) = fs::write(&fake_claude, "#!/bin/sh\necho '1.0.99 (Claude Code)'\n") {
-            panic!("failed to write fake claude script: {err}");
-        }
-        if let Err(err) = fs::set_permissions(&fake_claude, fs::Permissions::from_mode(0o755)) {
-            panic!("failed to chmod fake claude script: {err}");
-        }
+        write_test_script(&fake_claude, "#!/bin/sh\necho '1.0.99 (Claude Code)'\n");
 
         let mut env_map = BTreeMap::new();
         env_map.insert("PATH".to_string(), bin_dir.to_string_lossy().into_owned());
@@ -728,8 +759,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn probe_tool_timeout_marks_found_and_meets_minimum() {
-        use std::os::unix::fs::PermissionsExt;
-
         let temp = match tempfile::tempdir() {
             Ok(dir) => dir,
             Err(err) => panic!("failed to create tempdir: {err}"),
@@ -739,12 +768,7 @@ mod tests {
             panic!("failed to create bin dir: {err}");
         }
         let slow_tool = bin_dir.join("slowtool");
-        if let Err(err) = fs::write(&slow_tool, "#!/bin/sh\nexec /bin/sleep 5\n") {
-            panic!("failed to write slow script: {err}");
-        }
-        if let Err(err) = fs::set_permissions(&slow_tool, fs::Permissions::from_mode(0o755)) {
-            panic!("failed to chmod slow script: {err}");
-        }
+        write_test_script(&slow_tool, "#!/bin/sh\nexec /bin/sleep 5\n");
 
         let mut env_map = BTreeMap::new();
         env_map.insert("PATH".to_string(), bin_dir.to_string_lossy().into_owned());
@@ -775,8 +799,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn git_timeout_does_not_emit_outdated_git_warning() {
-        use std::os::unix::fs::PermissionsExt;
-
         let temp = match tempfile::tempdir() {
             Ok(dir) => dir,
             Err(err) => panic!("failed to create tempdir: {err}"),
@@ -786,12 +808,7 @@ mod tests {
             panic!("failed to create bin dir: {err}");
         }
         let slow_git = bin_dir.join("git");
-        if let Err(err) = fs::write(&slow_git, "#!/bin/sh\nexec /bin/sleep 5\n") {
-            panic!("failed to write slow git script: {err}");
-        }
-        if let Err(err) = fs::set_permissions(&slow_git, fs::Permissions::from_mode(0o755)) {
-            panic!("failed to chmod slow git script: {err}");
-        }
+        write_test_script(&slow_git, "#!/bin/sh\nexec /bin/sleep 5\n");
 
         let mut env_map = BTreeMap::new();
         env_map.insert("PATH".to_string(), bin_dir.to_string_lossy().into_owned());
@@ -834,8 +851,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn broken_shim_nonzero_exit_reports_broken_installation_and_preserves_acp_order() {
-        use std::os::unix::fs::PermissionsExt;
-
         let temp = match tempfile::tempdir() {
             Ok(dir) => dir,
             Err(err) => panic!("failed to create tempdir: {err}"),
@@ -845,23 +860,13 @@ mod tests {
             panic!("failed to create bin dir: {err}");
         }
         let broken_shim = bin_dir.join("broken-agent");
-        if let Err(err) = fs::write(
+        write_test_script(
             &broken_shim,
             "#!/bin/sh\necho 'The system cannot find the path specified.' >&2\nexit 1\n",
-        ) {
-            panic!("failed to write broken shim: {err}");
-        }
-        if let Err(err) = fs::set_permissions(&broken_shim, fs::Permissions::from_mode(0o755)) {
-            panic!("failed to chmod broken shim: {err}");
-        }
+        );
 
         let ok_agent = bin_dir.join("ok-agent");
-        if let Err(err) = fs::write(&ok_agent, "#!/bin/sh\necho 'ok-agent 1.2.3'\n") {
-            panic!("failed to write ok agent: {err}");
-        }
-        if let Err(err) = fs::set_permissions(&ok_agent, fs::Permissions::from_mode(0o755)) {
-            panic!("failed to chmod ok agent: {err}");
-        }
+        write_test_script(&ok_agent, "#!/bin/sh\necho 'ok-agent 1.2.3'\n");
 
         let mut env_map = BTreeMap::new();
         env_map.insert("PATH".to_string(), bin_dir.to_string_lossy().into_owned());
@@ -994,14 +999,8 @@ mod tests {
 
         #[cfg(unix)]
         let codex_path = {
-            use std::os::unix::fs::PermissionsExt;
             let path = bin_dir.join("codex");
-            if let Err(err) = fs::write(&path, "#!/bin/sh\necho 'codex-cli 0.174.0'\n") {
-                panic!("failed to write codex script: {err}");
-            }
-            if let Err(err) = fs::set_permissions(&path, fs::Permissions::from_mode(0o755)) {
-                panic!("failed to chmod codex script: {err}");
-            }
+            write_test_script(&path, "#!/bin/sh\necho 'codex-cli 0.174.0'\n");
             path
         };
 

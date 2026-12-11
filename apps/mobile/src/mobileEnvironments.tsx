@@ -64,7 +64,7 @@ interface MobileEnvironments {
   readonly incomingPairingUrl: string | null;
   readonly clearIncomingPairingUrl: () => void;
   readonly pair: (input: PairingInput) => Promise<void>;
-  readonly forget: (id: string) => Promise<void>;
+  readonly forget: (id: string, expectedEnvironment?: SavedEnvironment) => Promise<void>;
   readonly refresh: () => Promise<void>;
 }
 
@@ -210,7 +210,9 @@ export function MobileEnvironmentsProvider({ children }: { readonly children: Re
     }
   }
 
-  async function forget(id: string) {
+  async function forget(id: string, expectedEnvironment?: SavedEnvironment) {
+    // A pairing that finished during remote logout belongs to a new session.
+    if (expectedEnvironment && !currentEnvironments.current.includes(expectedEnvironment)) return;
     beginUpdate();
     try {
       await forgetOfflineEnvironment(id, () =>

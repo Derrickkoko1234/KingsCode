@@ -2709,8 +2709,19 @@ describe("kingsCodeAdapter", () => {
     expect(shellEvents[1]?.kind).toBe("synchronized");
   });
 
-  it("pushes settings and provider statuses to config subscribers after adding a provider", async () => {
+  it("round trips outbound notification settings through daemon and config subscribers", async () => {
     const savedSettings: Array<AppSettings> = [];
+    const savedUiSettings: Array<unknown> = [];
+    const outboundNotifications = {
+      gatewayUrl: "https://gateway.example",
+      webhookUrl: "https://hooks.example/notify",
+      approvalRequested: false,
+      userInputRequested: true,
+      secretRequested: false,
+      turnCompleted: true,
+      turnFailed: true,
+      botNotification: true,
+    };
     const mockClient = {
       ensureConnected: async () => undefined,
       request: async <T>(method: string, params?: unknown): Promise<T> => {
@@ -2722,7 +2733,10 @@ describe("kingsCodeAdapter", () => {
         if (method === "system.ui_settings_get") {
           return { settings: null } satisfies SystemUiSettingsGetResult as T;
         }
-        if (method === "system.ui_settings_set") return params as T;
+        if (method === "system.ui_settings_set") {
+          savedUiSettings.push((params as { readonly settings: unknown }).settings);
+          return params as T;
+        }
         if (method === "system.settings_set") {
           const { settings } = params as { readonly settings: AppSettings };
           savedSettings.push(settings);
@@ -2746,12 +2760,7 @@ describe("kingsCodeAdapter", () => {
               Effect.sleep("20 millis").pipe(
                 Effect.andThen(
                   session.client[WS_METHODS.serverUpdateSettings]({
-                    patch: {},
-                    providerInstanceMutation: {
-                      operation: "create",
-                      instanceId: ProviderInstanceId.make("claudeAgent_2"),
-                      instance: { driver: ProviderDriverKind.make("claudeAgent"), enabled: true },
-                    },
+                    patch: { outboundNotifications, worktreesDirectory: "/tmp/test-worktrees" },
                   }),
                 ),
               ),
@@ -2763,7 +2772,14 @@ describe("kingsCodeAdapter", () => {
       ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(testKingsCodePlatform, mockClient))),
     );
 
-    expect(savedSettings.at(-1)?.acpAgents.map((agent) => agent.id)).toContain("claudeAgent_2");
+    expect(savedSettings).toEqual([
+      expect.objectContaining({
+        worktreesDir: "/tmp/test-worktrees",
+        outboundNotifications,
+      }),
+    ]);
+    expect(savedUiSettings).toHaveLength(1);
+    expect(savedUiSettings[0]).not.toHaveProperty("outboundNotifications");
     expect(events.map((event) => event.type)).toEqual([
       "snapshot",
       "settingsUpdated",
@@ -2771,14 +2787,10 @@ describe("kingsCodeAdapter", () => {
     ]);
     const [, settingsEvent, statusesEvent] = events;
     if (settingsEvent?.type === "settingsUpdated") {
-      expect(Object.keys(settingsEvent.payload.settings.providerInstances)).toContain(
-        "claudeAgent_2",
-      );
+      expect(settingsEvent.payload.settings.outboundNotifications).toEqual(outboundNotifications);
     }
     if (statusesEvent?.type === "providerStatuses") {
-      expect(statusesEvent.payload.providers.map((provider) => provider.instanceId)).toContain(
-        "claudeAgent_2",
-      );
+      expect(statusesEvent.payload.providers).toEqual(expect.any(Array));
     }
   });
 
@@ -4913,6 +4925,7 @@ describe("kingsCodeAdapter", () => {
     };
 
     const config = mapSystemToServerConfig(sampleSystemInfo(), nativeHealth, {
+      ...sampleAppSettings(),
       defaultAgentId: "claude-code",
       worktreesDir: null,
       acpAgents: nativeHealth.configuredAgents,
@@ -4958,6 +4971,7 @@ describe("kingsCodeAdapter", () => {
         if (method === "system.settings_get") {
           return {
             settings: {
+              ...sampleAppSettings(),
               defaultAgentId: "claude-code",
               worktreesDir: null,
               acpAgents: nativeHealth.configuredAgents,

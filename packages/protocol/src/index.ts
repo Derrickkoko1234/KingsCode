@@ -244,6 +244,7 @@ export type { NotificationListResult } from "./generated/NotificationListResult"
 export type { NotificationMarkReadInput } from "./generated/NotificationMarkReadInput";
 export type { NotificationMarkReadResult } from "./generated/NotificationMarkReadResult";
 export type { NotificationSourceKind } from "./generated/NotificationSourceKind";
+export type { OutboundNotificationSettings } from "./generated/OutboundNotificationSettings";
 export type { PendingApproval } from "./generated/PendingApproval";
 export type { PendingRequestKind } from "./generated/PendingRequestKind";
 export type { PendingUserInput } from "./generated/PendingUserInput";

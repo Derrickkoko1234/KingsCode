@@ -718,6 +718,37 @@ pub struct AppSettings {
     pub default_agent_id: String,
     pub worktrees_dir: Option<String>,
     pub acp_agents: Vec<AcpAgentConfig>,
+    #[serde(default)]
+    pub outbound_notifications: OutboundNotificationSettings,
+}
+
+/// Destinations and event types enabled for daemon outbound notifications.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct OutboundNotificationSettings {
+    pub gateway_url: String,
+    pub webhook_url: String,
+    pub approval_requested: bool,
+    pub user_input_requested: bool,
+    pub secret_requested: bool,
+    pub turn_completed: bool,
+    pub turn_failed: bool,
+    pub bot_notification: bool,
+}
+
+impl Default for OutboundNotificationSettings {
+    fn default() -> Self {
+        Self {
+            gateway_url: String::new(),
+            webhook_url: String::new(),
+            approval_requested: true,
+            user_input_requested: true,
+            secret_requested: true,
+            turn_completed: true,
+            turn_failed: true,
+            bot_notification: true,
+        }
+    }
 }
 
 impl Default for AppSettings {
@@ -767,6 +798,7 @@ impl Default for AppSettings {
                     env: Vec::new(),
                 },
             ],
+            outbound_notifications: OutboundNotificationSettings::default(),
         }
     }
 }
@@ -793,7 +825,7 @@ impl AppSettings {
 
 #[cfg(test)]
 mod tests {
-    use super::AcpAgentConfig;
+    use super::{AcpAgentConfig, AppSettings};
 
     #[test]
     fn agents_saved_without_env_still_deserialize() {
@@ -803,5 +835,18 @@ mod tests {
             Ok(agent) => assert!(agent.env.is_empty()),
             Err(err) => panic!("old agent settings failed to load: {err}"),
         }
+    }
+
+    #[test]
+    fn settings_saved_before_outbound_notifications_still_deserialize() {
+        let saved = r#"{"defaultAgentId":"opencode","worktreesDir":null,"acpAgents":[]}"#;
+        let settings = match serde_json::from_str::<AppSettings>(saved) {
+            Ok(settings) => settings,
+            Err(err) => panic!("old app settings failed to load: {err}"),
+        };
+        assert!(settings.outbound_notifications.gateway_url.is_empty());
+        assert!(settings.outbound_notifications.webhook_url.is_empty());
+        assert!(settings.outbound_notifications.approval_requested);
+        assert!(settings.outbound_notifications.bot_notification);
     }
 }

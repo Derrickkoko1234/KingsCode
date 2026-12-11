@@ -917,7 +917,7 @@ async fn revoke_others_keeps_caller_and_access_stream_pushes_snapshot_and_update
         None,
         Some(json!({
             "label": "Client B",
-            "scopes": ["orchestration:read"],
+            "scopes": ["orchestration:read", "access:read"],
         })),
     )
     .await;
@@ -938,6 +938,55 @@ async fn revoke_others_keeps_caller_and_access_stream_pushes_snapshot_and_update
     let token_b =
         some_or_panic(t2.get("access_token").and_then(Value::as_str), "token_b").to_string();
 
+    let register_push_token = || {
+        send_json_request(
+            &app,
+            &host,
+            Method::POST,
+            "/api/auth/push-token",
+            Some(&token_b),
+            None,
+            None,
+            Some(json!({ "platform": "apns", "token": "a".repeat(64), "label": "Phone" })),
+        )
+    };
+    let (status, _, registration) = register_push_token().await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        registration,
+        json!({ "registered": true, "platform": "apns" })
+    );
+    assert_eq!(
+        ok_or_panic(
+            state.store.list_active_push_tokens(0).await,
+            "registered tokens"
+        )
+        .len(),
+        1,
+    );
+
+    let delete_push_token = |bearer| {
+        send_json_request(
+            &app,
+            &host,
+            Method::DELETE,
+            "/api/auth/push-token",
+            bearer,
+            None,
+            None,
+            Some(json!({ "platform": "apns" })),
+        )
+    };
+    let (status, _, _) = delete_push_token(None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _, removal) = delete_push_token(Some(token_b.as_str())).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(removal, json!({ "unregistered": true }));
+    let (status, _, removal) = delete_push_token(Some(token_b.as_str())).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(removal, json!({ "unregistered": false }));
+    assert_eq!(register_push_token().await.0, StatusCode::OK);
+
     // Connect client B over WS so we can verify `revoke-others` kicks B while keeping A.
     let mut ws_b = connect_ws_authenticated(&bootstrap.ws_url, &token_b).await;
 
@@ -955,6 +1004,13 @@ async fn revoke_others_keeps_caller_and_access_stream_pushes_snapshot_and_update
     .await;
     assert_eq!(ro_status, StatusCode::OK);
     assert_eq!(ro_body.get("revokedCount").and_then(Value::as_u64), Some(1));
+    assert!(
+        ok_or_panic(
+            state.store.list_active_push_tokens(0).await,
+            "remaining tokens"
+        )
+        .is_empty()
+    );
 
     // Client A still works; Client B gets 401 and its WS receives AuthErr("Session revoked").
     let (a_health, _, _) = send_json_request(

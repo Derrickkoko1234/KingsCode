@@ -5,6 +5,8 @@ import {
   AuthTokenExchangeGrantType,
   type ClientConnectionMethod,
   type AuthEnvironmentScope,
+  type AuthPushTokenRegistrationRequest,
+  type AuthPushTokenUnregistrationRequest,
   type AuthWebSocketTicketResult,
   type AuthWebSocketTicketUse,
 } from "@t3tools/contracts";
@@ -19,6 +21,7 @@ import * as ClientCapabilities from "../platform/capabilities.ts";
 import {
   executeEnvironmentHttpRequest,
   makeEnvironmentHttpApiGroupClient,
+  makeEnvironmentHttpApiUrlBuilder,
   RemoteEnvironmentAuthUndeclaredStatusError,
   type RemoteEnvironmentRequestError,
 } from "../rpc/http.ts";
@@ -165,6 +168,46 @@ export const bootstrapRemoteBearerSession = Effect.fn(
         ...(input.scopes ? { scope: encodeOAuthScope(input.scopes) } : {}),
         ...clientMetadataTokenExchangeFields(input.clientMetadata),
       },
+    }),
+  );
+});
+
+/** Registers or replaces the native push token for this bearer and platform. */
+export const registerRemotePushToken = Effect.fn(
+  "clientRuntime.authorization.registerRemotePushToken",
+)(function* (input: {
+  readonly httpBaseUrl: string;
+  readonly bearerToken: string;
+  readonly registration: AuthPushTokenRegistrationRequest;
+  readonly timeoutMs?: number;
+}) {
+  const client = yield* makeEnvironmentHttpApiGroupClient(input.httpBaseUrl, "auth");
+  return yield* executeEnvironmentHttpRequest(
+    makeEnvironmentHttpApiUrlBuilder(input.httpBaseUrl).auth.registerPushToken(),
+    input.timeoutMs ?? DEFAULT_REMOTE_REQUEST_TIMEOUT_MS,
+    client.registerPushToken({
+      headers: { authorization: `Bearer ${input.bearerToken}` },
+      payload: input.registration,
+    }),
+  );
+});
+
+/** Unregisters the native push token for this bearer and platform. */
+export const unregisterRemotePushToken = Effect.fn(
+  "clientRuntime.authorization.unregisterRemotePushToken",
+)(function* (input: {
+  readonly httpBaseUrl: string;
+  readonly bearerToken: string;
+  readonly platform: AuthPushTokenUnregistrationRequest["platform"];
+  readonly timeoutMs?: number;
+}) {
+  const client = yield* makeEnvironmentHttpApiGroupClient(input.httpBaseUrl, "auth");
+  return yield* executeEnvironmentHttpRequest(
+    makeEnvironmentHttpApiUrlBuilder(input.httpBaseUrl).auth.unregisterPushToken(),
+    input.timeoutMs ?? DEFAULT_REMOTE_REQUEST_TIMEOUT_MS,
+    client.unregisterPushToken({
+      headers: { authorization: `Bearer ${input.bearerToken}` },
+      payload: { platform: input.platform },
     }),
   );
 });

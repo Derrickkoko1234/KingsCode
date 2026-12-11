@@ -83,13 +83,18 @@ fn path_for_log(path: &str) -> &str {
     }
 }
 
-fn build_preflight_response(request_headers: &HeaderMap, allowed_origin: HeaderValue) -> Response {
+fn build_preflight_response(request: &Request, allowed_origin: HeaderValue) -> Response {
+    let request_headers = request.headers();
     let mut response = StatusCode::NO_CONTENT.into_response();
     let res_headers = response.headers_mut();
     res_headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, allowed_origin);
+    let methods = match request.uri().path() {
+        "/api/auth/push-token" => "POST, DELETE, OPTIONS",
+        _ => "GET, POST, OPTIONS",
+    };
     res_headers.insert(
         header::ACCESS_CONTROL_ALLOW_METHODS,
-        HeaderValue::from_static("GET, POST, OPTIONS"),
+        HeaderValue::from_static(methods),
     );
     let allow_headers = match request_headers.get(header::ACCESS_CONTROL_REQUEST_HEADERS) {
         Some(requested) => requested.clone(),
@@ -172,7 +177,7 @@ pub async fn host_and_origin_guard(
         let maybe_origin = validated_origin_header(headers, &state.exposure);
         if request.method() == Method::OPTIONS {
             if let Some(allowed_origin) = maybe_origin {
-                return build_preflight_response(headers, allowed_origin);
+                return build_preflight_response(&request, allowed_origin);
             }
             return StatusCode::NO_CONTENT.into_response();
         }
@@ -227,7 +232,7 @@ pub async fn host_and_origin_guard(
     };
 
     if request.method() == Method::OPTIONS {
-        return build_preflight_response(headers, allowed_origin);
+        return build_preflight_response(&request, allowed_origin);
     }
 
     let mut response = next.run(request).await;

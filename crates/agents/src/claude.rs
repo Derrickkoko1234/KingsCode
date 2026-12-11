@@ -2643,6 +2643,11 @@ impl ClaudeActor {
             }
         };
         let approval_id = approval.id.clone();
+        let auto_decision = match verdict {
+            RuleVerdict::Allow => Some(ApprovalDecision::AllowOnce),
+            RuleVerdict::Deny => Some(ApprovalDecision::Deny),
+            RuleVerdict::Ask => None,
+        };
         let requested = DurableEvent::PermissionRequested {
             thread_id: self.config.thread_id.clone(),
             turn_id: turn_id.clone(),
@@ -2651,15 +2656,11 @@ impl ClaudeActor {
             summary: approval.summary,
             payload: approval.payload,
             rule_candidate: approval.rule_candidate,
+            auto_resolved: auto_decision.is_some().then_some(true),
         };
 
         // Stored rules and thread runtime modes settle the request without pausing on a prompt,
         // while keeping the request + resolution recorded in the thread timeline.
-        let auto_decision = match verdict {
-            RuleVerdict::Allow => Some(ApprovalDecision::AllowOnce),
-            RuleVerdict::Deny => Some(ApprovalDecision::Deny),
-            RuleVerdict::Ask => None,
-        };
         if let Some(decision) = auto_decision {
             self.append_event(turn_id.as_deref(), requested).await;
             if let Err(err) = self

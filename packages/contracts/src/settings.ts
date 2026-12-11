@@ -136,6 +136,18 @@ export const DEFAULT_SNOOZE_PRESETS: ReadonlyArray<SnoozePresetSetting> = [
   { kind: "at", day: "monday", time: "09:00" },
 ];
 
+export const OutboundNotificationSettings = Schema.Struct({
+  gatewayUrl: Schema.String.pipe(Schema.withDecodingDefault(Effect.succeed(""))),
+  webhookUrl: Schema.String.pipe(Schema.withDecodingDefault(Effect.succeed(""))),
+  approvalRequested: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+  userInputRequested: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+  secretRequested: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+  turnCompleted: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+  turnFailed: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+  botNotification: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+});
+export type OutboundNotificationSettings = typeof OutboundNotificationSettings.Type;
+
 export const MIN_GLASS_OPACITY = 40;
 export const MAX_GLASS_OPACITY = 100;
 export const GlassOpacity = Schema.Int.check(
@@ -1419,6 +1431,9 @@ export const ServerSettings = Schema.Struct({
   ),
 
   worktreesDirectory: TrimmedString.pipe(Schema.withDecodingDefault(Effect.succeed(""))),
+  outboundNotifications: OutboundNotificationSettings.pipe(
+    Schema.withDecodingDefault(Effect.succeed(Schema.decodeSync(OutboundNotificationSettings)({}))),
+  ),
   /** macOS only, Labs beta: clone new worktrees from a cached checkout instead of writing every file. */
   fastWorktreeCheckout: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   /** Server-maintained history keeps old worktrees eligible for cleanup and review diffs. */
@@ -1906,6 +1921,7 @@ export const ServerSettingsPatch = Schema.Struct({
     }),
   ),
   worktreesDirectory: Schema.optionalKey(TrimmedString),
+  outboundNotifications: Schema.optionalKey(OutboundNotificationSettings),
   fastWorktreeCheckout: Schema.optionalKey(Schema.Boolean),
   responseStreamingMode: Schema.optionalKey(ResponseStreamingMode),
   agentFeedback: Schema.optionalKey(Schema.Struct({ mode: AgentFeedbackMode })),

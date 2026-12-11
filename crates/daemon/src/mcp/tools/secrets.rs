@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use kingscode_protocol::{
-    DurableEvent, ThreadStatus, TurnStatus, UserInputAction, UserInputStatus,
+    DurableEvent, SECRET_SCHEMA_MARKER, ThreadStatus, TurnStatus, UserInputAction, UserInputStatus,
 };
 use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
@@ -22,10 +22,6 @@ use tracing::warn;
 
 use super::{ToolContext, ToolResult, ToolSpec, optional_text, required_text};
 use crate::DaemonState;
-
-/// Key in the stored request schema that marks it as a secret card (the adapter renders
-/// these as `secret_request` items instead of questions).
-const SECRET_SCHEMA_MARKER: &str = "x-kingscode-secret";
 
 const MAX_LABEL_CHARS: usize = 100;
 const MAX_REASON_CHARS: usize = 1_000;

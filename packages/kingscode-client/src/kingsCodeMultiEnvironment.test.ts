@@ -15,6 +15,7 @@ import { RpcSessionFactory } from "@t3tools/client-runtime/rpc";
 import {
   AuthAccessStreamError,
   AuthSessionId,
+  DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
   ORCHESTRATION_V2_WS_METHODS,
   WS_METHODS,
@@ -182,6 +183,7 @@ class MultiDaemonWebSocket {
             defaultAgentId: "claude-code",
             worktreesDir: null,
             acpAgents: [],
+            outboundNotifications: DEFAULT_SERVER_SETTINGS.outboundNotifications,
           } satisfies AppSettings,
         };
       case "system.ui_settings_get":

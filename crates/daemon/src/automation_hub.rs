@@ -32,8 +32,13 @@ pub enum HubEvent {
     AutomationRunChanged(Box<AutomationRun>),
     WorkflowRunsChanged,
     WorkflowQuestionsChanged,
-    /// A notification was created or marked read.
+    /// A notification was marked read or a non-bot notification was created.
     NotificationsChanged,
+    /// A new bot inbox entry, with only the identifiers needed for outbound delivery.
+    BotNotificationCreated {
+        notification_id: String,
+        thread_id: Option<String>,
+    },
     /// A bot was created, changed or deleted.
     BotsChanged,
 }

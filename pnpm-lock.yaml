@@ -1650,6 +1650,19 @@ importers:
         specifier: 1.8.0
         version: 1.8.0(@types/node@24.12.4)(@vitest/browser-playwright@5.1.1)(@vitest/ui@5.1.1)(jiti@2.7.0)(playwright@1.64.1)(terser@5.51.4)(typescript@6.0.3)(yaml@2.9.1)
 
+  workers/push-gateway:
+    dependencies:
+      '@noble/curves':
+        specifier: 'catalog:'
+        version: 1.9.1
+    devDependencies:
+      '@cloudflare/workers-types':
+        specifier: 5.20261115.1
+        version: 5.20261115.1
+      typescript:
+        specifier: ~6.0.3
+        version: 6.0.3
+
 packages:
 
   2g@1.0.1:
@@ -2231,6 +2244,9 @@ packages:
         optional: true
       react-dom:
         optional: true
+
+  '@cloudflare/workers-types@5.20261115.1':
+    resolution: {integrity: sha512-p0i+8isig1e9qK3KJDGxy6Ng3RTONO6DMFrMrLmpt9/KJRAY5gEfgIm9bGrsQhz9p1PkMGwOx9OHA3I8al/5cw==}
 
   '@connectrpc/connect-web@1.7.0':
     resolution: {integrity: sha512-qyP0YOnUPRWwCc/VfsoydMJvkb7EyUPr2q9sHgBuJzbADjiqck1gKH5V5ZPzPhTLBvmz5UvG+wiZ5sMRQHU1MQ==}
@@ -8252,6 +8268,8 @@ snapshots:
     optionalDependencies:
       react: 19.3.0
       react-dom: 19.3.0(react@19.3.0)
+
+  '@cloudflare/workers-types@5.20261115.1': {}
 
   '@connectrpc/connect-web@1.7.0(@bufbuild/protobuf@1.10.0)(@connectrpc/connect@1.7.0(@bufbuild/protobuf@1.10.0))':
     dependencies:

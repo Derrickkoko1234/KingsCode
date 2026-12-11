@@ -1053,4 +1053,90 @@ mod tests {
         assert_eq!(codex.version.as_deref(), Some("codex-cli 0.174.0"));
         assert_eq!(codex.error, None);
     }
+
+    #[tokio::test]
+    async fn codex_acp_probe_prefers_codex_cli_when_both_are_on_path() {
+        let temp = match tempfile::tempdir() {
+            Ok(dir) => dir,
+            Err(err) => panic!("failed to create tempdir: {err}"),
+        };
+        let bin_dir = temp.path();
+
+        #[cfg(windows)]
+        let codex_path = {
+            let codex = bin_dir.join("codex.cmd");
+            if let Err(err) = fs::write(&codex, "@echo off\r\necho codex-cli 0.177.1\r\n") {
+                panic!("failed to write codex.cmd: {err}");
+            }
+            let acp = bin_dir.join("codex-acp.cmd");
+            if let Err(err) = fs::write(
+                &acp,
+                "@echo off\r\necho @agentclientprotocol/codex-acp 2.14.0\r\n",
+            ) {
+                panic!("failed to write codex-acp.cmd: {err}");
+            }
+            codex
+        };
+
+        #[cfg(unix)]
+        let codex_path = {
+            let codex = bin_dir.join("codex");
+            write_test_script(&codex, "#!/bin/sh\necho 'codex-cli 0.177.1'\n");
+            let acp = bin_dir.join("codex-acp");
+            write_test_script(
+                &acp,
+                "#!/bin/sh\necho '@agentclientprotocol/codex-acp 2.14.0'\n",
+            );
+            codex
+        };
+
+        let mut env_map = BTreeMap::new();
+        env_map.insert("PATH".to_string(), bin_dir.to_string_lossy().into_owned());
+        #[cfg(windows)]
+        {
+            if let Ok(comspec) = std::env::var("COMSPEC") {
+                env_map.insert("COMSPEC".to_string(), comspec);
+            }
+            if let Ok(system_root) = std::env::var("SystemRoot") {
+                env_map.insert("SystemRoot".to_string(), system_root);
+            }
+        }
+
+        let agents = vec![AcpAgentConfig {
+            id: "codex_personal".to_string(),
+            display_name: "ChatGPT - Personal".to_string(),
+            command: "codex-acp".to_string(),
+            args: Vec::new(),
+            default_model: None,
+            enabled: true,
+            provider: ProviderKind::Acp,
+            env: Vec::new(),
+        }];
+
+        let health = probe_environment_with_timeout(
+            "shell",
+            &env_map,
+            &agents,
+            false,
+            None,
+            Duration::from_secs(5),
+        )
+        .await;
+
+        let Some(codex) = health.acp_agents.first() else {
+            panic!("expected Codex probe status");
+        };
+        assert_eq!(codex.command, "codex-acp");
+        assert!(
+            codex.found,
+            "expected native codex CLI to be probed: {:?}",
+            codex.error
+        );
+        assert_eq!(
+            codex.path.as_deref(),
+            Some(codex_path.to_string_lossy().as_ref())
+        );
+        assert_eq!(codex.version.as_deref(), Some("codex-cli 0.177.1"));
+        assert_eq!(codex.error, None);
+    }
 }

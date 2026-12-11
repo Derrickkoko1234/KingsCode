@@ -49,6 +49,13 @@ export default function ProjectsScreen() {
           )}
         </View>
       )}
+      {environment && (
+        <BrowserRow
+          icon="cpu"
+          title="Bots"
+          href={{ pathname: "/workspaces/[environmentId]/bots", params: { environmentId } }}
+        />
+      )}
       {environment && !!projects?.length && (
         <Text accessibilityRole="header" style={[browserStyles.heading, { color: colors.muted }]}>
           Projects

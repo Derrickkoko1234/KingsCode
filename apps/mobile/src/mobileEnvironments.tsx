@@ -65,7 +65,7 @@ interface MobileEnvironments {
   readonly clearIncomingPairingUrl: () => void;
   readonly pair: (input: PairingInput) => Promise<void>;
   readonly forget: (id: string, expectedEnvironment?: SavedEnvironment) => Promise<void>;
-  readonly refresh: () => Promise<void>;
+  readonly refresh: (environmentId?: string) => Promise<void>;
 }
 
 const MobileEnvironmentsContext = createContext<MobileEnvironments | null>(null);
@@ -260,38 +260,41 @@ export function MobileEnvironmentsProvider({ children }: { readonly children: Re
     [],
   );
 
-  const reportConnection = useCallback((id: string, snapshot: ConnectionSnapshot) => {
-    const environment = currentEnvironments.current.find((entry) => entry.id === id);
-    if (!environment) return;
-    if (snapshot.status === "connected" && snapshot.shell) {
-      const latest = { data: snapshot.shell, updatedAtMs: Date.now() };
-      setLastKnownShells((previous) => new Map(previous).set(id, latest));
-      cacheOfflineShell(id, latest);
-    }
-    const isActive = AppState.currentState === "active";
-    const viewedThreadId =
-      viewedThread.current.environmentId === id ? viewedThread.current.threadId : undefined;
-    setConnectionState((previous) => {
-      const connections = { ...previous.connections, [id]: snapshot };
-      // Pausing the foreground watchers also clears any banners still waiting to show.
-      if (!isActive) return { connections, alerts: [] };
+  const reportConnection = useCallback(
+    (id: string, snapshot: ConnectionSnapshot, shellChanged: boolean) => {
+      const environment = currentEnvironments.current.find((entry) => entry.id === id);
+      if (!environment) return;
+      if (shellChanged && snapshot.shell) {
+        const latest = { data: snapshot.shell, updatedAtMs: Date.now() };
+        setLastKnownShells((previous) => new Map(previous).set(id, latest));
+        cacheOfflineShell(id, latest);
+      }
+      const isActive = AppState.currentState === "active";
+      const viewedThreadId =
+        viewedThread.current.environmentId === id ? viewedThread.current.threadId : undefined;
+      setConnectionState((previous) => {
+        const connections = { ...previous.connections, [id]: snapshot };
+        // Pausing the foreground watchers also clears any banners still waiting to show.
+        if (!isActive) return { connections, alerts: [] };
 
-      const remainingAlerts = previous.alerts.filter(
-        (alert) =>
-          alert.environmentId !== id ||
-          snapshot.shell?.threads.some(
-            (thread) => thread.id === alert.threadId && isLiveThread(thread),
-          ),
-      );
-      const newAlerts = getThreadAlerts(
-        environment,
-        previous.connections[id],
-        snapshot,
-        viewedThreadId,
-      );
-      return { connections, alerts: [...remainingAlerts, ...newAlerts].slice(0, MAX_ALERTS) };
-    });
-  }, []);
+        const remainingAlerts = previous.alerts.filter(
+          (alert) =>
+            alert.environmentId !== id ||
+            snapshot.shell?.threads.some(
+              (thread) => thread.id === alert.threadId && isLiveThread(thread),
+            ),
+        );
+        const newAlerts = getThreadAlerts(
+          environment,
+          previous.connections[id],
+          snapshot,
+          viewedThreadId,
+        );
+        return { connections, alerts: [...remainingAlerts, ...newAlerts].slice(0, MAX_ALERTS) };
+      });
+    },
+    [],
+  );
 
   const dismissThreadAlert = useCallback((alert: ThreadAlert) => {
     setConnectionState((previous) => ({
@@ -300,7 +303,11 @@ export function MobileEnvironmentsProvider({ children }: { readonly children: Re
     }));
   }, []);
 
-  async function refresh() {
+  async function refresh(environmentId?: string) {
+    if (environmentId !== undefined) {
+      await watchers.get(environmentId)?.refresh();
+      return;
+    }
     await Promise.all(Array.from(watchers.values(), (watcher) => watcher.refresh()));
   }
 
@@ -363,11 +370,13 @@ function EnvironmentConnection({
   watchers,
 }: {
   readonly environment: SavedEnvironment;
-  readonly report: (id: string, snapshot: ConnectionSnapshot) => void;
+  readonly report: (id: string, snapshot: ConnectionSnapshot, shellChanged: boolean) => void;
   readonly watchers: Map<string, ReturnType<typeof watchEnvironment>>;
 }) {
   useEffect(() => {
-    const watcher = watchEnvironment(environment, (snapshot) => report(environment.id, snapshot));
+    const watcher = watchEnvironment(environment, (snapshot, shellChanged) =>
+      report(environment.id, snapshot, shellChanged),
+    );
     watchers.set(environment.id, watcher);
     return () => {
       watchers.delete(environment.id);

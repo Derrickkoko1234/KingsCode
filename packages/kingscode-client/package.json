@@ -3,6 +3,14 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./notificationActions": {
+      "types": "./src/notificationActions.ts",
+      "import": "./src/notificationActions.ts"
+    },
+    "./botStatus": {
+      "types": "./src/botStatus.ts",
+      "import": "./src/botStatus.ts"
+    },
     "./deltaBatcher": {
       "types": "./src/deltaBatcher.ts",
       "import": "./src/deltaBatcher.ts"

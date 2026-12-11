@@ -56,11 +56,17 @@ import type { PeerLinkSession } from "./watchPeerThread.ts";
 import type { AttachmentUploadSession } from "./composerAttachments.ts";
 import type { AuthorizedClientsSession } from "./authorizedClients.ts";
 import type { AutomationSession } from "./automations.ts";
+import type { BotSession } from "./bots.ts";
+import type { NotificationSession } from "./notifications.ts";
 import type { PreviewTunnel } from "./devServerPreview.ts";
 
 export interface ThreadSession extends AttachmentUploadSession {
   /** Reads and operates automations over the machine's existing socket. */
   readonly automations: AutomationSession;
+  /** Reads the machine’s bots and opens their chats. */
+  readonly bots: BotSession;
+  /** Reads and acts on the machine’s notification inbox. */
+  readonly notifications: NotificationSession;
   readonly authorizedClients: AuthorizedClientsSession;
   readonly pullRequests: PullRequestSession;
   readonly peerLinks: PeerLinkSession;

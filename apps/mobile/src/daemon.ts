@@ -1,11 +1,28 @@
 // Uses the shared daemon descriptor, bearer exchange and first-frame WebSocket auth.
-import { DaemonAuthError, DaemonRpcError } from "@kingscode/client/daemonClient";
+import {
+  DaemonAuthError,
+  DaemonRpcError,
+  type KingsCodeDaemonClient,
+} from "@kingscode/client/daemonClient";
+import { daemonTopicStream } from "@kingscode/client/kingsCodeAutomation";
 import { loadKingsCodePullRequestDiff } from "@kingscode/client/kingsCodePullRequests";
 import {
   createKingsCodeRpcSessionLayer,
   loadKingsCodeThreadHistoryPage,
 } from "@kingscode/client/kingsCodeAdapter";
 import type { KingsCodePreviewTunnel } from "@kingscode/client/kingsCodePlatformHooks";
+import type {
+  BotChatsListResult,
+  BotChatsNewResult,
+  BotEventTriggersListResult,
+  BotItemShowResult,
+  BotItemsListResult,
+  BotListResult,
+  BotRunsListResult,
+  BotSchedulesListResult,
+  NotificationActResult,
+  NotificationListResult,
+} from "@kingscode/protocol";
 import { bootstrapRemoteBearerSession } from "@t3tools/client-runtime/authorization";
 import { BearerConnectionTarget, ConnectionBlockedError } from "@t3tools/client-runtime/connection";
 import { fetchRemoteEnvironmentDescriptor } from "@t3tools/client-runtime/environment";
@@ -165,8 +182,13 @@ export async function connectDaemonRoute(
     }, SHELL_TIMEOUT_MS);
     let snapshot: OrchestrationV2ShellSnapshot | undefined;
     let previewTunnel: KingsCodePreviewTunnel | undefined;
+    let daemonClient: KingsCodeDaemonClient | undefined;
     const mobileSessionLayer = createKingsCodeRpcSessionLayer({
       ...mobileKingsCodePlatform,
+      getDaemonClient(bootstrap) {
+        daemonClient = mobileKingsCodePlatform.getDaemonClient(bootstrap);
+        return daemonClient;
+      },
       onPreviewTunnelAvailable: (tunnel) => {
         previewTunnel = tunnel;
       },
@@ -187,6 +209,9 @@ export async function connectDaemonRoute(
           label: environment.label,
         }),
       });
+      // These daemon-native RPCs use the transport created and disposed by the adapter.
+      if (!daemonClient) throw new Error("The machine has no daemon transport.");
+      const client: KingsCodeDaemonClient = daemonClient;
       const peerLinksSupported = descriptor.capabilities.kingsCodePeerLinkProtocol === 1;
       const tunnel = previewTunnel;
       const openPreviews = new Set<Promise<{ readonly token: string }>>();
@@ -251,6 +276,32 @@ export async function connectDaemonRoute(
         }
         void Effect.runPromise(follow, { signal: subscription.signal }).then(end, end);
         return unsubscribe;
+      }
+      function requestDaemon<Result>(method: string, params: unknown, signal?: AbortSignal) {
+        return runCommand(
+          () => Effect.tryPromise(() => client.request<Result>(method, params)),
+          signal,
+        );
+      }
+      function followDaemonSnapshots<Snapshot>(
+        topic: "bots" | "notifications",
+        onSnapshot: (snapshot: Snapshot) => void,
+        onEnd: () => void,
+      ) {
+        const read = (payload: unknown) => payload as Snapshot;
+        return runSubscription(
+          daemonTopicStream({
+            client,
+            topic,
+            method: `${topic}.subscribe`,
+            params: {},
+            mapSnapshot: read,
+            mapUpdate: read,
+            fullSnapshotUpdates: true,
+          }),
+          onSnapshot,
+          onEnd,
+        );
       }
       async function runPeerCommand<Result, Failure>(
         command: () => Effect.Effect<Result, Failure>,
@@ -447,6 +498,42 @@ export async function connectDaemonRoute(
             onConfig,
             () => onEnd?.(),
           ),
+        bots: {
+          subscribe: (onSnapshot, onEnd) =>
+            followDaemonSnapshots<BotListResult>("bots", onSnapshot, onEnd),
+          readSummary: async (id, limit, signal) => {
+            const [runs, items, schedules, triggers] = await Promise.all([
+              requestDaemon<BotRunsListResult>("bots.runs.list", { id, limit }, signal),
+              requestDaemon<BotItemsListResult>("bots.items.list", { id }, signal),
+              requestDaemon<BotSchedulesListResult>("bots.schedules.list", { id }, signal),
+              requestDaemon<BotEventTriggersListResult>("bots.eventTriggers.list", { id }, signal),
+            ]);
+            return {
+              runs: runs.runs,
+              items: items.items,
+              schedules: schedules.schedules,
+              triggers: triggers.triggers,
+            };
+          },
+          listChats: (id, signal) =>
+            requestDaemon<BotChatsListResult>("bots.chats.list", { id }, signal),
+          startChat: async (id) =>
+            (await requestDaemon<BotChatsNewResult>("bots.chats.new", { id })).thread.id,
+          showItem: (id, signal) =>
+            requestDaemon<BotItemShowResult>("bots.items.show", { id }, signal),
+          answerItem: async (id, answer) => {
+            await requestDaemon("bots.items.answer", { id, answer });
+          },
+        },
+        notifications: {
+          subscribe: (onSnapshot, onEnd) =>
+            followDaemonSnapshots<NotificationListResult>("notifications", onSnapshot, onEnd),
+          markRead: async (ids) => {
+            await requestDaemon("notifications.markRead", { ids });
+          },
+          act: (id, actionIndex) =>
+            requestDaemon<NotificationActResult>("notifications.act", { id, actionIndex }),
+        },
         automations: {
           subscribeScheduledTasks: (onSnapshot, onEnd) =>
             runSubscription(

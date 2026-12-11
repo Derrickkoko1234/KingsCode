@@ -2,22 +2,13 @@
  * The pure parts of a bot's drawn avatar: its colors, seeded random details across all seven
  * styles, expressive terminal glyphs per mood, and the blob outlines the Blob style morphs between.
  */
+import type { BotMood } from "@kingscode/client/botStatus";
 import type { BotAvatar, BotAvatarStyle } from "@kingscode/protocol";
 import { msg } from "gt-react";
 
 import { m, type MessageResolver } from "../../i18n/messages";
 
-/** What a bot is doing, which the avatar shows with its motion, expression, and status accents. */
-export type BotMood =
-  | "idle"
-  | "waking"
-  | "working"
-  | "backup"
-  | "needs-you"
-  | "celebrating"
-  | "quiet"
-  | "paused"
-  | "failing";
+export type { BotMood } from "@kingscode/client/botStatus";
 
 /** Short-lived interactive reactions driven by hovering nearby controls (Run, Pause, Delete). */
 export type BotAvatarReaction = "none" | "eager" | "sleepy" | "worried";

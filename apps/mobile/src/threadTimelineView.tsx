@@ -5,6 +5,7 @@ import { turnItemOutputText } from "@t3tools/client-runtime/work-log/item-detail
 import type {
   OrchestrationV2GetTurnItemInput,
   OrchestrationV2GetTurnItemResult,
+  OrchestrationV2ProjectedTurnItem,
   RunId,
   ThreadId,
   EnvironmentId,
@@ -65,6 +66,7 @@ const TOOL_ICONS: Record<ToolRow["type"], SFSymbol> = {
 /** Shows a thread's loaded rows and requests an older page as the reader approaches the top. */
 export function ThreadTimeline({
   view,
+  offlineItems,
   threadId,
   session,
   loadEarlier,
@@ -75,6 +77,7 @@ export function ThreadTimeline({
   peerReferences,
 }: {
   readonly view: ThreadView;
+  readonly offlineItems?: readonly OrchestrationV2ProjectedTurnItem[];
   readonly threadId: ThreadId;
   readonly session: ThreadSession | undefined;
   readonly loadEarlier?: () => void;
@@ -90,7 +93,20 @@ export function ThreadTimeline({
   const followsBottom = useRef(true);
   const isScrolling = useRef(false);
   const { projection, historyCursor } = view.stream;
-  const groups = useMemo(() => (projection ? buildTimelineRows(projection) : []), [projection]);
+  const groups = useMemo(() => {
+    if (projection) return buildTimelineRows(projection);
+    if (!offlineItems) return [];
+    return buildTimelineRows({
+      thread: { id: threadId },
+      visibleTurnItems: offlineItems,
+      runs: [],
+      checkpoints: [],
+      checkpointScopes: [],
+      messages: [],
+      runtimeRequests: [],
+      turnItems: [],
+    });
+  }, [projection, offlineItems, threadId]);
   const responseRows = useMemo(() => groups.filter((row) => row.kind === "response"), [groups]);
   const rows = useMemo(
     () =>

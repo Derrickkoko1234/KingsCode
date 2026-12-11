@@ -238,7 +238,18 @@ export function buildResponseRows(
 }
 
 /** Preserves projected order, grouping tools and showing changes at the end of visible turns. */
-export function buildTimelineRows(projection: OrchestrationV2ThreadProjection): TimelineRow[] {
+export function buildTimelineRows(
+  projection: Pick<
+    OrchestrationV2ThreadProjection,
+    | "visibleTurnItems"
+    | "runs"
+    | "checkpoints"
+    | "checkpointScopes"
+    | "messages"
+    | "runtimeRequests"
+    | "turnItems"
+  > & { readonly thread: Pick<OrchestrationV2ThreadProjection["thread"], "id"> },
+): TimelineRow[] {
   const rows: TimelineRow[] = [];
   const completedRuns = new Set(
     projection.runs.filter(({ status }) => status === "completed").map(({ id }) => id),

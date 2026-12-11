@@ -5,6 +5,7 @@ import {
   BrowserRow,
   browserStyles,
   ConnectionIndicator,
+  OfflineCacheIndicator,
   spacing,
   useBrowserColors,
 } from "../../../../src/browserRows.tsx";
@@ -12,12 +13,15 @@ import { useMobileEnvironments } from "../../../../src/mobileEnvironments.tsx";
 
 export default function ProjectsScreen() {
   const { environmentId } = useLocalSearchParams<{ environmentId: string }>();
-  const { environments, connections, isLoading, storageError } = useMobileEnvironments();
+  const { environments, connections, browserShells, isLoading, storageError } =
+    useMobileEnvironments();
   const colors = useBrowserColors();
   const router = useRouter();
   const environment = environments.find(({ id }) => id === environmentId);
   const connection = connections[environmentId];
-  const projects = connection?.shell?.projects;
+  const snapshot = browserShells.get(environmentId);
+  const projects = snapshot?.data?.projects;
+  const cachedAtMs = snapshot?.cachedAtMs;
 
   return (
     <ScrollView
@@ -31,13 +35,18 @@ export default function ProjectsScreen() {
           <Stack.Toolbar.Button
             icon="square.and.pencil"
             accessibilityLabel={`New thread on ${environment?.label ?? "this machine"}`}
+            disabled={!connection?.threadSession}
             onPress={() => router.navigate({ pathname: "/new-thread", params: { environmentId } })}
           />
         </Stack.Toolbar>
       )}
       {environment && (
         <View style={styles.status}>
-          <ConnectionIndicator status={connection?.status} />
+          {cachedAtMs === undefined ? (
+            <ConnectionIndicator status={connection?.status} />
+          ) : (
+            <OfflineCacheIndicator updatedAtMs={cachedAtMs} />
+          )}
         </View>
       )}
       {environment && !!projects?.length && (

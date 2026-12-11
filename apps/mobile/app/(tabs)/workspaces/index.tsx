@@ -5,6 +5,7 @@ import {
   BrowserRow,
   browserStyles,
   ConnectionIndicator,
+  OfflineCacheIndicator,
   useBrowserColors,
 } from "../../../src/browserRows.tsx";
 import { ConnectComputerCard } from "../../../src/ConnectComputerCard.tsx";
@@ -12,7 +13,8 @@ import { useMobileEnvironments } from "../../../src/mobileEnvironments.tsx";
 
 export default function WorkspacesScreen() {
   const router = useRouter();
-  const { environments, connections, isLoading, storageError } = useMobileEnvironments();
+  const { environments, connections, browserShells, isLoading, storageError } =
+    useMobileEnvironments();
   const colors = useBrowserColors();
   return (
     <>
@@ -44,6 +46,7 @@ export default function WorkspacesScreen() {
           ))}
         {environments.map((environment) => {
           const connection = connections[environment.id];
+          const cachedAtMs = browserShells.get(environment.id)?.cachedAtMs;
           return (
             <BrowserRow
               key={environment.id}
@@ -55,7 +58,11 @@ export default function WorkspacesScreen() {
                 params: { environmentId: environment.id },
               }}
             >
-              <ConnectionIndicator status={connection?.status} />
+              {cachedAtMs === undefined ? (
+                <ConnectionIndicator status={connection?.status} />
+              ) : (
+                <OfflineCacheIndicator updatedAtMs={cachedAtMs} />
+              )}
             </BrowserRow>
           );
         })}

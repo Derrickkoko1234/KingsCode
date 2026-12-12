@@ -44,13 +44,15 @@ export function SidebarBotDock({ onOpenBots }: { readonly onOpenBots: (botId?: s
             aria-label={label}
             onClick={() => onOpenBots(!offline && busy.length === 1 ? lead?.bot.id : undefined)}
             size="icon"
+            className="size-12"
           >
             <span className="relative inline-flex">
               <BotAvatar
+                dock
                 avatar={lead ? lead.bot.avatar : KINGSBOT}
                 avatarKey={lead?.bot.id ?? "kingsbot"}
-                size="xs"
-                className={!lead || lead.bot.avatar?.style === "kingsbot" ? "size-8" : ""}
+                size="md"
+                className="size-12"
                 mood={mood}
                 activity={offline ? "Offline" : queued ? "Thinking" : undefined}
               />
@@ -58,7 +60,7 @@ export function SidebarBotDock({ onOpenBots }: { readonly onOpenBots: (botId?: s
                 <span
                   aria-hidden="true"
                   className={cn(
-                    "absolute -top-0.5 -right-0.5 flex items-center justify-center rounded-full text-[9px] leading-none font-semibold text-white ring-2 ring-sidebar",
+                    "absolute top-1 right-1 flex items-center justify-center rounded-full text-[9px] leading-none font-semibold text-white ring-2 ring-sidebar",
                     busy.length > 1 ? "h-3 min-w-3 px-0.5" : "size-2",
                     mood === "needs-you" || mood === "failing"
                       ? "bg-warning"
@@ -97,7 +99,7 @@ export function SidebarBotList() {
           return (
             <SidebarMenuItem key={bot.id}>
               <SidebarMenuButton
-                className="h-12 gap-2 px-2"
+                className="h-16 gap-2 px-2 py-1"
                 isActive={selected === bot.id}
                 aria-current={selected === bot.id ? "page" : undefined}
                 onClick={() => {
@@ -106,9 +108,10 @@ export function SidebarBotList() {
                 }}
               >
                 <BotAvatar
+                  dock
                   avatar={bot.avatar}
                   avatarKey={bot.id}
-                  size="sm"
+                  size="lg"
                   mood={mood}
                   activity={
                     offline

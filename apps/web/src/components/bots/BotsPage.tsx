@@ -193,7 +193,7 @@ function BotDetail({ bot, bots }: { readonly bot: Bot; readonly bots: ReadonlyAr
     ? "Offline"
     : bot.paused || waking
       ? undefined
-      : runtime?.status === "waiting"
+      : runtime?.status === "waiting" || promptOpen
         ? "Listening"
         : speaking
           ? "Speaking"

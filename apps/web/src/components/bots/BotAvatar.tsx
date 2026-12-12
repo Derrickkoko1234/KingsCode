@@ -9,7 +9,8 @@
 import type { BotAvatar as BotAvatarValue } from "@kingscode/protocol";
 import { type CSSProperties, type PointerEvent, useId, useState } from "react";
 
-import { KingsBotAvatar } from "./KingsBotAvatar";
+import { useKingsBotMotion } from "./kingsBotSettings";
+import { KingsBotAvatar, type KingsBotPreview } from "./KingsBotAvatar";
 import type { KingsBotActivity } from "./kingsBot.logic";
 import { useMediaQuery } from "../../hooks/useMediaQuery";
 import { cn } from "../../lib/utils";
@@ -44,6 +45,8 @@ const MAX_LOOK_PX = 2.4;
 export function BotAvatar({
   avatar,
   avatarKey,
+  preview,
+  dock = false,
   size = "sm",
   mood = "idle",
   reaction = "none",
@@ -56,6 +59,8 @@ export function BotAvatar({
   readonly avatar: BotAvatarValue | null;
   /** Seeds the avatar of a bot that has none yet, usually the bot's id. */
   readonly avatarKey?: string;
+  readonly preview?: KingsBotPreview | undefined;
+  readonly dock?: boolean;
   readonly size?: BotAvatarSize;
   readonly mood?: BotMood;
   /** More specific Rive activity for queued runs or a live chat. */
@@ -73,7 +78,10 @@ export function BotAvatar({
   const reducedMotion = useMediaQuery("(prefers-reduced-motion: reduce)");
   const resolved = resolveBotAvatar(avatar, avatarKey ?? "bot");
   const palette = avatarPalette(resolved.color);
-  const animate = !still && !reducedMotion;
+  const [motion] = useKingsBotMotion();
+  const reduce =
+    resolved.style === "kingsbot" && motion !== "system" ? motion === "reduced" : reducedMotion;
+  const animate = !still && !reduce;
   const phase = ambientPhaseOffsetSeconds(resolved.seed);
   const [look, setLook] = useState<{ readonly x: number; readonly y: number }>({ x: 0, y: 0 });
 
@@ -118,6 +126,12 @@ export function BotAvatar({
       {kingsBot ? (
         <>
           <KingsBotAvatar
+            key={avatarKey}
+            botId={avatarKey}
+            avatar={resolved}
+            preview={preview}
+            dock={dock}
+            gentle={motion === "gentle"}
             mood={mood}
             reaction={reaction}
             animate={animate}

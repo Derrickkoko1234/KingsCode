@@ -42,6 +42,30 @@ pub enum BotAvatarStyle {
     Kingsbot,
 }
 
+/// The physical shape of a bot avatar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "PascalCase")]
+#[ts(export)]
+pub enum BotAvatarShape {
+    ClassicPod,
+    ByteBox,
+    AegisMech,
+    NekoCore,
+    OrbiHalo,
+}
+
+/// The surface finish of a bot avatar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "PascalCase")]
+#[ts(export)]
+pub enum BotAvatarFinish {
+    SatinGraphite,
+    PearlWhite,
+    MidnightCobalt,
+    RoyalGold,
+    RetroCRT,
+}
+
 /// A bot's avatar: a drawn style, its main color, and a seed that varies the details. Avatars
 /// saved before styles existed (an emoji and a color) read as an orb in their color.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -55,6 +79,64 @@ pub struct BotAvatar {
     /// Varies the shape, so two bots with the same style and color still look different.
     #[serde(default)]
     pub seed: u32,
+    /// Optional physical shape for avatars that support it.
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub bot_shape: Option<BotAvatarShape>,
+    /// Optional surface finish for avatars that support it.
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub finish: Option<BotAvatarFinish>,
+}
+
+#[cfg(test)]
+mod avatar_tests {
+    use super::{BotAvatar, BotAvatarFinish, BotAvatarShape, BotAvatarStyle};
+
+    #[test]
+    fn avatar_preserves_legacy_json_and_round_trips_new_options() {
+        let legacy = r##"{"color":"#123456"}"##;
+        let decoded: BotAvatar = match serde_json::from_str(legacy) {
+            Ok(avatar) => avatar,
+            Err(error) => panic!("failed to decode legacy avatar: {error}"),
+        };
+        assert_eq!(decoded.style, BotAvatarStyle::Orb);
+        assert_eq!(decoded.seed, 0);
+        assert_eq!(decoded.bot_shape, None);
+        assert_eq!(decoded.finish, None);
+
+        let encoded_legacy = match serde_json::to_value(&decoded) {
+            Ok(value) => value,
+            Err(error) => panic!("failed to encode legacy avatar: {error}"),
+        };
+        assert!(encoded_legacy.get("botShape").is_none());
+        assert!(encoded_legacy.get("finish").is_none());
+
+        let avatar = BotAvatar {
+            bot_shape: Some(BotAvatarShape::NekoCore),
+            finish: Some(BotAvatarFinish::RetroCRT),
+            ..decoded
+        };
+        let encoded = match serde_json::to_value(&avatar) {
+            Ok(value) => value,
+            Err(error) => panic!("failed to encode avatar: {error}"),
+        };
+        assert_eq!(
+            encoded.get("botShape").and_then(|value| value.as_str()),
+            Some("NekoCore")
+        );
+        assert_eq!(
+            encoded.get("finish").and_then(|value| value.as_str()),
+            Some("RetroCRT")
+        );
+        let round_trip: BotAvatar = match serde_json::from_value(encoded) {
+            Ok(avatar) => avatar,
+            Err(error) => panic!("failed to decode avatar: {error}"),
+        };
+        assert_eq!(round_trip, avatar);
+    }
 }
 
 /// What a bot does when its model hits a usage limit.

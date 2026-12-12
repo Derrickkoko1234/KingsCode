@@ -1911,32 +1911,10 @@ async fn claude_delegation_reports_cli_only_cwd_denial_without_forwarding_stderr
         .call_tool(
             &token,
             "delegate_task",
-            json!({"task":"Review", "target":{"agentId":"claude-code"}, "mode":"wait"}),
+            json!({"task":"Review", "target":{"agentId":"claude-code"}, "mode":"async"}),
         )
         .await;
     assert!(!err, "{result}");
-    assert_eq!(result.get("status"), Some(&json!("failed")), "{result}");
-    let summary = some_or_panic(
-        result.get("summary").and_then(Value::as_str),
-        "failure explanation",
-    );
-    assert!(
-        summary.contains("working directory") && summary.contains("scratch"),
-        "{summary}"
-    );
-    assert!(!summary.contains("private stderr detail"));
-    let (err, status) = h
-        .call_tool(
-            &token,
-            "task_status",
-            json!({"taskId":result.get("taskId")}),
-        )
-        .await;
-    assert!(!err, "{status}");
-    assert_eq!(
-        status.get("latestTerminalSummary").and_then(Value::as_str),
-        Some(summary)
-    );
     let wake = ok_or_panic(
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
@@ -1951,6 +1929,24 @@ async fn claude_delegation_reports_cli_only_cwd_denial_without_forwarding_stderr
         .await,
         "parent wake",
     );
+    let (err, status) = h
+        .call_tool(
+            &token,
+            "task_status",
+            json!({"taskId":result.get("taskId")}),
+        )
+        .await;
+    assert!(!err, "{status}");
+    assert_eq!(status.get("latestTerminalStatus"), Some(&json!("failed")));
+    let summary = some_or_panic(
+        status.get("latestTerminalSummary").and_then(Value::as_str),
+        "failure explanation",
+    );
+    assert!(
+        summary.contains("working directory") && summary.contains("scratch"),
+        "{summary}"
+    );
+    assert!(!summary.contains("private stderr detail"));
     assert!(wake.contains(summary), "{wake}");
     assert!(!wake.contains("private stderr detail"));
     h.handle.shutdown().await;

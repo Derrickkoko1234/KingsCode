@@ -582,6 +582,12 @@ pub(super) async fn delegate_task(ctx: &ToolContext, args: &Value) -> ToolResult
         }
     };
 
+    let wait_guard = if mode == "wait" {
+        Some(WaitedSubagentGuard::enter(state, &child.id))
+    } else {
+        None
+    };
+
     if let Err(msg) = rpc(
         state,
         "turn.send",
@@ -604,10 +610,43 @@ pub(super) async fn delegate_task(ctx: &ToolContext, args: &Value) -> ToolResult
         wait_timed_out = wait_for_child_turn(state, &child.id, ctx.ended.clone(), timeout_ms).await;
     }
 
-    let latest_child = match state.store.get_thread(&child.id).await {
+    let mut latest_child = match state.store.get_thread(&child.id).await {
         Ok(t) => t,
         Err(_) => child,
     };
+    if let Some(guard) = wait_guard {
+        let settled_terminal =
+            matches!(latest_child.status, ThreadStatus::Idle | ThreadStatus::Error)
+                && matches!(
+                    latest_child.latest_turn_status,
+                    Some(TurnStatus::Completed | TurnStatus::Failed | TurnStatus::Interrupted)
+                );
+        if settled_terminal {
+            // Returning the child's result inline fulfills delivery; claim it before releasing the
+            // guard so `subagent_completion` never enqueues a duplicate wake onto the parent.
+            let summary = match state
+                .store
+                .latest_assistant_message_text(&latest_child.id)
+                .await
+            {
+                Ok(Some(text)) => Some(truncate_chars(&text, MAX_SUMMARY_CHARS)),
+                _ => None,
+            };
+            if let Ok(Some(claimed)) = state
+                .store
+                .claim_delegated_completion(&latest_child.id, summary.as_deref())
+                .await
+            {
+                latest_child = claimed;
+            }
+            drop(guard);
+        } else {
+            drop(guard);
+            // If the child settled right before the guard dropped, deliver asynchronously now.
+            crate::subagent_completion::maybe_deliver_subagent_completion(state, &latest_child.id)
+                .await;
+        }
+    }
     let mut payload = build_task_status_payload(state, &latest_child, wait_timed_out).await;
     if let Value::Object(map) = &mut payload {
         if isolation == "scratch" {
@@ -621,6 +660,31 @@ pub(super) async fn delegate_task(ctx: &ToolContext, args: &Value) -> ToolResult
         }
     }
     ToolResult::Ok(payload)
+}
+
+/// Marks a child thread as actively waited on by `delegate_task(mode = "wait")` until dropped.
+struct WaitedSubagentGuard {
+    state: Arc<DaemonState>,
+    child_thread_id: String,
+}
+
+impl WaitedSubagentGuard {
+    fn enter(state: &Arc<DaemonState>, child_thread_id: &str) -> Self {
+        state
+            .waited_subagents
+            .lock()
+            .insert(child_thread_id.to_string());
+        Self {
+            state: Arc::clone(state),
+            child_thread_id: child_thread_id.to_string(),
+        }
+    }
+}
+
+impl Drop for WaitedSubagentGuard {
+    fn drop(&mut self) {
+        self.state.waited_subagents.lock().remove(&self.child_thread_id);
+    }
 }
 
 async fn wait_for_child_turn(

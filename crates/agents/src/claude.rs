@@ -1698,11 +1698,10 @@ impl ClaudeActor {
         self.append_event(Some(&turn.turn_id), event).await;
         // A completed turn leaves the CLI process alive; background work it left running can
         // make it start a turn by itself later, and that output opens a continuation turn
-        // instead of vanishing. Without background work, stray output after the result must
-        // not open a turn that no `result` will ever close.
-        self.wake_pending = completed
-            && self.process.is_some()
-            && (!self.background_tasks.is_empty() || !self.background_task_calls.is_empty());
+        // instead of vanishing. Without active background work, stray output after the result
+        // must not open a turn that no `result` will ever close.
+        self.wake_pending =
+            completed && self.process.is_some() && !self.background_tasks.is_empty();
         self.notify_turn_ended(outcome);
     }
 
@@ -2099,8 +2098,7 @@ impl ClaudeActor {
                         || self.wake_pending
                         || !self.pending_approvals.is_empty()
                         || !self.pending_user_inputs.is_empty()
-                        || !self.background_tasks.is_empty()
-                        || !self.background_task_calls.is_empty(),
+                        || !self.background_tasks.is_empty(),
                     has_process: self.process.is_some(),
                     can_resume: true,
                 });
@@ -2124,13 +2122,15 @@ impl ClaudeActor {
             ),
         };
         self.send_control_success(&entry.request_id, response).await;
-        if self.pending_approvals.is_empty()
-            && self.pending_user_inputs.is_empty()
-            && self.active_turn.is_some()
-        {
+        if self.pending_approvals.is_empty() && self.pending_user_inputs.is_empty() {
+            let next_status = if self.active_turn.is_some() {
+                ThreadStatus::Running
+            } else {
+                ThreadStatus::Idle
+            };
             let _ = self
                 .store
-                .update_thread_status(&self.config.thread_id, ThreadStatus::Running, None)
+                .update_thread_status(&self.config.thread_id, next_status, None)
                 .await;
         }
         self.append_event(
@@ -2216,13 +2216,15 @@ impl ClaudeActor {
         status: UserInputStatus,
         content: Option<Value>,
     ) {
-        if self.pending_approvals.is_empty()
-            && self.pending_user_inputs.is_empty()
-            && self.active_turn.is_some()
-        {
+        if self.pending_approvals.is_empty() && self.pending_user_inputs.is_empty() {
+            let next_status = if self.active_turn.is_some() {
+                ThreadStatus::Running
+            } else {
+                ThreadStatus::Idle
+            };
             let _ = self
                 .store
-                .update_thread_status(&self.config.thread_id, ThreadStatus::Running, None)
+                .update_thread_status(&self.config.thread_id, next_status, None)
                 .await;
         }
         self.append_event(
@@ -2325,6 +2327,11 @@ impl ClaudeActor {
                 } else if subtype == Some("background_tasks_changed") {
                     let had_tasks = !self.background_tasks.is_empty();
                     let tasks = parse_claude_background_tasks(&frame, &self.background_task_calls);
+                    for previous in &self.background_tasks {
+                        if !tasks.iter().any(|task| task.task_id == previous.task_id) {
+                            self.background_task_calls.remove(&previous.task_id);
+                        }
+                    }
                     self.set_background_tasks(tasks);
                     // A task that settles while the thread is idle makes the CLI start a turn.
                     if had_tasks && self.background_tasks.is_empty() && self.active_turn.is_none() {
@@ -2501,7 +2508,12 @@ impl ClaudeActor {
         let is_tool_permission = frame.pointer("/request/subtype").and_then(Value::as_str)
             == Some("can_use_tool")
             && frame.get("request_id").and_then(Value::as_str).is_some();
-        if is_tool_permission && self.active_turn.is_none() {
+        let is_subagent_request = frame_parent_tool_use_id(frame).is_some()
+            || frame
+                .pointer("/request/agent_id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| !id.is_empty());
+        if is_tool_permission && !is_subagent_request && self.active_turn.is_none() {
             let _ = self.start_continuation_turn().await;
         }
         if let Some(mut turn) = self.active_turn.take() {
@@ -2838,8 +2850,13 @@ impl ClaudeActor {
         let Some(event) = frame.get("event") else {
             return;
         };
-        if self.active_turn.is_none() && !self.start_continuation_turn().await {
-            return;
+        if self.active_turn.is_none() {
+            if frame_parent_tool_use_id(frame).is_some() {
+                return;
+            }
+            if !self.start_continuation_turn().await {
+                return;
+            }
         }
         let Some(mut turn) = self.active_turn.take() else {
             return;
@@ -2977,8 +2994,12 @@ impl ClaudeActor {
         let Some(items) = frame.pointer("/message/content").and_then(Value::as_array) else {
             return;
         };
+        // Set on messages a subagent (Task/Agent tool) produced, naming that tool call.
+        let parent_call_id = frame_parent_tool_use_id(frame).map(str::to_string);
         if self.active_turn.is_none() {
-            if items.is_empty() {
+            // Subagent messages do not end with a main-thread `result` frame, so they must not
+            // open a continuation turn on an idle main thread.
+            if items.is_empty() || parent_call_id.is_some() {
                 return;
             }
             if !self.start_continuation_turn().await {
@@ -2994,12 +3015,6 @@ impl ClaudeActor {
                 .await;
             turn.has_progress = true;
         }
-        // Set on messages a subagent (Task/Agent tool) produced, naming that tool call.
-        let parent_call_id = frame
-            .get("parent_tool_use_id")
-            .and_then(Value::as_str)
-            .filter(|id| !id.is_empty())
-            .map(str::to_string);
         // A subagent's requests run in their own context, so only the main thread's count.
         if let (None, Some(usage)) = (
             &parent_call_id,
@@ -3119,13 +3134,17 @@ impl ClaudeActor {
         let Some(items) = frame.pointer("/message/content").and_then(Value::as_array) else {
             return;
         };
-        if self.active_turn.is_none()
-            && items
+        if self.active_turn.is_none() {
+            if frame_parent_tool_use_id(frame).is_some() {
+                return;
+            }
+            if items
                 .iter()
                 .any(|item| item.get("type").and_then(Value::as_str) == Some("tool_result"))
-            && !self.start_continuation_turn().await
-        {
-            return;
+                && !self.start_continuation_turn().await
+            {
+                return;
+            }
         }
         let Some(turn_id) = self.active_turn.as_ref().map(|turn| turn.turn_id.clone()) else {
             return;
@@ -3151,6 +3170,15 @@ impl ClaudeActor {
             if let Some(turn) = self.active_turn.as_mut() {
                 turn.open_tool_calls.retain(|open| open != &call_id);
             }
+            // Foreground subagents emit `task_started` without a `task_notification`; drop their
+            // call mapping once the tool result lands unless the task is still live in the background.
+            self.background_task_calls.retain(|task_id, mapped_call_id| {
+                mapped_call_id != &call_id
+                    || self
+                        .background_tasks
+                        .iter()
+                        .any(|task| task.task_id == *task_id)
+            });
             let is_error = item.get("is_error").and_then(Value::as_bool) == Some(true);
             let content = item.get("content");
             let found = match content {
@@ -4408,6 +4436,14 @@ pub(crate) async fn logout_claude_until_cancelled(
         },
         _ = wait_for_cancel(cancel) => Err("KingsCode is shutting down".to_string()),
     }
+}
+
+/// Returns the parent tool call id when a Claude Code stream frame was produced by a subagent.
+fn frame_parent_tool_use_id(frame: &Value) -> Option<&str> {
+    frame
+        .get("parent_tool_use_id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
 }
 
 /// The background tasks in a `background_tasks_changed` frame (the CLI's full live set), each

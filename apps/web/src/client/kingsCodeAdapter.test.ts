@@ -9813,4 +9813,170 @@ describe("network retry, connecting startupPhase, and mergeAgentProbe", () => {
     ).toHaveLength(1);
     expect(projection.turnItems.filter((item) => item.type === "todo_list")).toHaveLength(1);
   });
+
+  it("updates live currentThread.status on thread_status_changed so queued runs become held when idle", async () => {
+    const runningThread: Thread = {
+      id: "thread-live-status",
+      projectId: "proj-1",
+      title: "Main thread",
+      provider: "claude_code",
+      providerAgentId: "claude-code",
+      model: "claude-sonnet-4-6",
+      providerSessionId: "sess-1",
+      workspaceMode: "local",
+      runtimeMode: "approval-required",
+      interactionMode: "default",
+      branch: "main",
+      baseRef: null,
+      worktreePath: null,
+      status: "running",
+      archived: false,
+      sideChat: false,
+      lastSeq: 2,
+      createdAtMs: 1_700_000_000_000,
+      updatedAtMs: 1_700_000_002_000,
+      latestTurnId: "turn-1",
+      latestTurnStatus: "running",
+      latestTurnStartedAtMs: 1_700_000_000_000,
+      latestTurnFinishedAtMs: null,
+    };
+    const runningTurn: Turn = {
+      id: "turn-1",
+      threadId: runningThread.id,
+      turnIndex: 1,
+      status: "running",
+      headSha: null,
+      preTurnCommitSha: null,
+      preTurnIndexSha: null,
+      preTurnRef: null,
+      postTurnCommitSha: null,
+      postTurnRef: null,
+      inputTokens: null,
+      outputTokens: null,
+      contextUsedTokens: null,
+      contextWindowTokens: null,
+      costUsd: null,
+      startedAtMs: 1_700_000_000_000,
+      finishedAtMs: null,
+      checkpointStatus: null,
+      checkpointWarning: null,
+      checkpointFiles: [],
+    };
+    let capturedCallbacks: ThreadSubscriptionCallbacks | null = null;
+    const mockClient = {
+      ensureConnected: async () => undefined,
+      request: async <T>(method: string): Promise<T> => {
+        if (method === "system.info") return sampleSystemInfo() as T;
+        if (method === "system.env_health") return sampleEnvHealth() as T;
+        if (method === "system.settings_get") {
+          return { settings: sampleAppSettings() } satisfies SystemSettingsGetResult as T;
+        }
+        if (method === "system.ui_settings_get") {
+          return { settings: null } satisfies SystemUiSettingsGetResult as T;
+        }
+        if (method === "system.keybindings_get") return { rules: [] } as T;
+        if (method === "git.project_identities") return { identities: [] } as T;
+        throw new Error(`Unexpected mock RPC: ${method}`);
+      },
+      subscribeGlobalThreads: (callbacks: GlobalThreadsCallbacks) => {
+        callbacks.onInitialSnapshot({
+          projects: [],
+          threads: [runningThread],
+          pendingApprovalsCount: 0,
+        });
+        return () => undefined;
+      },
+      subscribeThread: (_threadId: string, callbacks: ThreadSubscriptionCallbacks) => {
+        capturedCallbacks = callbacks;
+        callbacks.onInitialSnapshot({
+          thread: runningThread,
+          turns: [runningTurn],
+          events: [
+            {
+              threadId: runningThread.id,
+              seq: 1,
+              turnId: "turn-1",
+              createdAtMs: 1_700_000_000_000,
+              event: {
+                kind: "user_message",
+                thread_id: runningThread.id,
+                turn_id: "turn-1",
+                message_id: "msg-user-1",
+                text: "Kick off subagent",
+                attachments: [],
+              },
+            },
+            {
+              threadId: runningThread.id,
+              seq: 2,
+              turnId: null,
+              createdAtMs: 1_700_000_001_000,
+              event: {
+                kind: "queue_updated",
+                thread_id: runningThread.id,
+                queued: [
+                  {
+                    id: "q-1",
+                    threadId: runningThread.id,
+                    position: 1,
+                    text: "Paused follow-up",
+                    attachments: [],
+                    messageId: "msg-q-1",
+                    model: null,
+                    configValues: [],
+                    createdAtMs: 1_700_000_001_000,
+                  },
+                ],
+              },
+            },
+          ],
+          inFlight: { messages: [], pendingApprovals: [] },
+          lastReplayedSeq: 2,
+        });
+        return () => undefined;
+      },
+    } as unknown as KingsCodeDaemonClient;
+
+    const snapshots: Extract<OrchestrationV2ThreadStreamItem, { kind: "snapshot" }>[] = [];
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const factory = yield* RpcSessionFactory;
+          const session = yield* factory.connect(preparedKingsCodeConnection());
+          const stream = session.client[ORCHESTRATION_V2_WS_METHODS.subscribeThread]({
+            threadId: ThreadId.make(runningThread.id),
+          });
+          const fiber = yield* Stream.runForEach(Stream.take(stream, 3), (item) =>
+            Effect.sync(() => {
+              if (item.kind === "snapshot") snapshots.push(item);
+            }),
+          ).pipe(Effect.forkChild);
+          yield* Effect.sleep("10 millis");
+          capturedCallbacks?.onEvent(3, {
+            kind: "thread_status_changed",
+            thread_id: runningThread.id,
+            status: "idle",
+            message: null,
+          });
+          capturedCallbacks?.onEvent(4, {
+            kind: "turn_interrupted",
+            thread_id: runningThread.id,
+            turn_id: "turn-1",
+            reason: "cancelled",
+            finished_at_ms: 1_700_000_005_000,
+          });
+          yield* Fiber.await(fiber);
+        }),
+      ).pipe(Effect.provide(createKingsCodeRpcSessionLayer(mockClient))),
+    );
+
+    const initialQueued = snapshots[0]?.projection.runs.find((r) => r.status === "queued");
+    expect(initialQueued?.queueHeld).toBe(false);
+
+    const latestProjection = snapshots.at(-1)?.projection;
+    expect(latestProjection).toBeDefined();
+    const settledQueued = latestProjection!.runs.find((r) => r.status === "queued");
+    expect(settledQueued?.queueHeld).toBe(true);
+    expect(deriveThreadStructureRuntime(latestProjection!)?.status).toBe("interrupted");
+  });
 });

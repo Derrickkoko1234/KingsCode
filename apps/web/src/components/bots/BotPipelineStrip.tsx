@@ -22,7 +22,12 @@ import { cn } from "../../lib/utils";
 import { BotAvatar } from "./BotAvatar";
 import { useBotModelChoices } from "./BotModelPicker";
 import { type BotMood, resolveBotAvatar } from "./botAvatar.logic";
-import { type BotSummary, modelSelectionLabel, wakeDescriptions } from "./botStatus.logic";
+import {
+  activeBotRun,
+  type BotSummary,
+  modelSelectionLabel,
+  wakeDescriptions,
+} from "./botStatus.logic";
 
 /** How many schedules the live card lists before "+N more". */
 const SHOWN_WAKES = 2;
@@ -147,7 +152,18 @@ function LivePipeline({
           actionLabel={gt("Edit instructions")}
           centered
         >
-          <BotAvatar avatar={bot.avatar} avatarKey={bot.id} size="md" mood={mood} interactive />
+          <BotAvatar
+            avatar={bot.avatar}
+            avatarKey={bot.id}
+            size="md"
+            mood={mood}
+            activity={
+              mood === "working" && activeBotRun(summary)?.status === "queued"
+                ? "Thinking"
+                : undefined
+            }
+            interactive
+          />
           <span className="line-clamp-2 max-w-full text-xs font-medium text-foreground">
             {bot.purpose.trim().length > 0 ? bot.purpose : gt("Ready to help whenever you ask")}
           </span>

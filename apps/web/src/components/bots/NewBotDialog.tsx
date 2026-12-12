@@ -58,11 +58,11 @@ function errorText(error: unknown): string {
 const CARD_CLASS =
   "flex w-full items-start gap-3 rounded-xl border p-3 text-left transition-colors hover:bg-accent/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring";
 
-/** A new blank bot's avatar: a friendly face in a color picked from its seed. */
+/** A new blank bot's avatar: KingsBot in a color picked from its seed. */
 function blankAvatar(): BotAvatarValue {
   const seed = Math.floor(Math.random() * 10_000);
   return {
-    style: "face",
+    style: "kingsbot",
     color: BOT_AVATAR_COLORS[hashString(String(seed)) % BOT_AVATAR_COLORS.length] ?? "#6366f1",
     seed,
   };

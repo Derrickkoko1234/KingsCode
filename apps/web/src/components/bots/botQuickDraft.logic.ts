@@ -28,11 +28,13 @@ export interface BotQuickDraft {
 /** The longest name a draft suggests; the user can always type a longer one. */
 const MAX_NAME_LENGTH = 32;
 
+type DraftStyle = Exclude<BotAvatarStyle, "kingsbot">;
+
 /** One keyword family: the name it suggests and the avatar style that fits the job. */
 interface DraftRule {
   readonly pattern: RegExp;
   readonly name: string;
-  readonly style: BotAvatarStyle;
+  readonly style: DraftStyle;
 }
 
 /**
@@ -90,7 +92,7 @@ const DRAFT_RULES: ReadonlyArray<DraftRule> = [
 ];
 
 /** Each style's color, from the picker's palette so the draft looks like a picked avatar. */
-const STYLE_COLORS: Record<BotAvatarStyle, string> = {
+const STYLE_COLORS: Record<DraftStyle, string> = {
   radar: "#f59e0b",
   terminal: "#22c55e",
   prism: "#8b5cf6",
@@ -102,7 +104,7 @@ const STYLE_COLORS: Record<BotAvatarStyle, string> = {
 
 /** How each kind of bot works, for its starter instructions. */
 const STYLE_SOUL: Record<
-  BotAvatarStyle,
+  DraftStyle,
   { readonly howIWork: ReadonlyArray<string>; readonly rules: ReadonlyArray<string> }
 > = {
   radar: {

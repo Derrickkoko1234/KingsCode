@@ -70,8 +70,9 @@ describe("seeded details", () => {
     expect(offset).toBeGreaterThanOrEqual(-6);
   });
 
-  it("exposes all seven avatar styles", () => {
+  it("exposes KingsBot and the seven drawn styles", () => {
     expect(BOT_AVATAR_STYLES).toEqual([
+      "kingsbot",
       "orb",
       "blob",
       "face",

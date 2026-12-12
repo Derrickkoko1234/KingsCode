@@ -123,6 +123,9 @@ packageExtensions:
       vite-plus: "catalog:"
 
 patchedDependencies:
+  # Preserve the WebGL renderer's minified bindContext method for Rive.cleanup()
+  # so closing multiple GPU canvases releases textures in their own contexts.
+  "@rive-app/webgl2@2.59.0": patches/@rive-app__webgl2@2.59.0.patch
   mdast-util-math@3.0.0: patches/mdast-util-math@3.0.0.patch
   micromark-extension-llm-math@3.1.0: patches/micromark-extension-llm-math@3.1.0.patch
   "@legendapp/list@3.9.0": patches/@legendapp__list@3.9.0.patch

@@ -70,6 +70,7 @@ export interface BotsState {
   readonly bots: ReadonlyArray<Bot>;
   /** Whether the daemon's first snapshot has arrived. */
   readonly loaded: boolean;
+  readonly offline: boolean;
   /** Why the list could not be read, if it could not. */
   readonly error: string | null;
 }
@@ -77,12 +78,14 @@ export interface BotsState {
 export function useBots(): BotsState {
   const daemonActive = isKingsCodeDaemonActive();
   const [bots, setBots] = useState<ReadonlyArray<Bot>>([]);
+  const [offline, setOffline] = useState(false);
   const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const applySnapshot = useCallback((raw: unknown) => {
     const snapshot = raw as BotListResult;
     setBots(snapshot.bots);
+    setOffline(false);
     setLoaded(true);
     setError(null);
   }, []);
@@ -119,6 +122,7 @@ export function useBots(): BotsState {
       typeof client.onConnectionStateChange === "function"
         ? client.onConnectionStateChange((state) => {
             if (state !== "connected") {
+              setOffline(true);
               dropped = true;
               return;
             }
@@ -134,7 +138,7 @@ export function useBots(): BotsState {
     };
   }, [daemonActive, applySnapshot]);
 
-  return { bots, loaded, error };
+  return { bots, loaded, error, offline: loaded && offline };
 }
 
 function request<TResult>(method: string, params: unknown): Promise<TResult> {

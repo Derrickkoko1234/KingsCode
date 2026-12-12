@@ -7,10 +7,10 @@ use kingscode_core::{
     BotItemPatch, BotPatch, CoreDb, CoreError, CoreStore, NewBot, NewBotItem, NewNotification,
 };
 use kingscode_protocol::{
-    BotAvatar, BotAvatarStyle, BotFallback, BotItemLink, BotItemQuestion, BotItemStatus,
-    BotNotificationTone, BotRunStatus, BotTools, NotificationAction, NotificationLevel,
-    NotificationSourceKind, Project, ProjectAddParams, RuntimeMode, TaskModelSelection, Thread,
-    ThreadCreateParams,
+    BotAvatar, BotAvatarFinish, BotAvatarShape, BotAvatarStyle, BotFallback, BotItemLink,
+    BotItemQuestion, BotItemStatus, BotNotificationTone, BotRunStatus, BotTools,
+    NotificationAction, NotificationLevel, NotificationSourceKind, Project, ProjectAddParams,
+    RuntimeMode, TaskModelSelection, Thread, ThreadCreateParams,
 };
 
 fn ok_or_panic<T, E: Debug>(res: Result<T, E>, ctx: &str) -> T {
@@ -180,8 +180,18 @@ async fn update_bot_only_changes_given_fields() {
         style: BotAvatarStyle::Face,
         color: "#123456".to_string(),
         seed: 7,
+        bot_shape: Some(BotAvatarShape::NekoCore),
+        finish: Some(BotAvatarFinish::PearlWhite),
     });
     let bot = ok_or_panic(store.create_bot(input).await, "create_bot");
+    assert_eq!(
+        bot.avatar.as_ref().and_then(|avatar| avatar.bot_shape),
+        Some(BotAvatarShape::NekoCore)
+    );
+    assert_eq!(
+        bot.avatar.as_ref().and_then(|avatar| avatar.finish),
+        Some(BotAvatarFinish::PearlWhite)
+    );
 
     let renamed = ok_or_panic(
         store
@@ -1416,6 +1426,8 @@ async fn an_emoji_avatar_reads_as_an_orb_in_its_color() {
             style: BotAvatarStyle::Orb,
             color: "#123456".to_string(),
             seed: 0,
+            bot_shape: None,
+            finish: None,
         })
     );
 }

@@ -1,0 +1,6 @@
+diff --git a/rive.js b/rive.js
+--- a/rive.js
++++ b/rive.js
+@@ -1102 +1102 @@
+-this.la);C.add(this);w.Wb||p()};this.bindContext=function(){const da=this.lb;da&&da.W&&Va(da.W)};this["delete"]=function(){}}function k(ca,da=!1,ia=!1){var ja=Pa(da,ia);da=ca.getContext("webgl2",ja);if(!da)return null;ja=Wa(da,ja);Va(ja);const ua=H(ca.width,ca.height);ua.W=ja;ua.G=ca;ua.Ta=ca.width;ua.Sa=ca.height;ua.kb=da;ua.dc=function(){this.W&&Va(this.W)};var Ga=ua.delete;ua.delete=function(){this.dc();Ga.call(this);var na=this.W;Xa===Ya[na]&&(Xa=null);"object"==typeof JSEvents&&JSEvents.Kl(Ya[na].F.canvas);
++this.la);C.add(this);w.Wb||p()};this.bindContext=function(){const da=this.lb;da&&da.W&&Va(da.W)};this["delete"]=function(){}}function k(ca,da=!1,ia=!1){var ja=Pa(da,ia);da=ca.getContext("webgl2",ja);if(!da)return null;ja=Wa(da,ja);Va(ja);const ua=H(ca.width,ca.height);ua.W=ja;ua.G=ca;ua.Ta=ca.width;ua.Sa=ca.height;ua.kb=da;ua["bindContext"]=ua.dc=function(){this.W&&Va(this.W)};var Ga=ua.delete;ua.delete=function(){this.dc();Ga.call(this);var na=this.W;Xa===Ya[na]&&(Xa=null);"object"==typeof JSEvents&&JSEvents.Kl(Ya[na].F.canvas);

@@ -1,22 +1,32 @@
 /**
- * The sidebar's Bots button. While no bot is working or waiting it is the plain Bots icon; once
+ * The sidebar's bots: a row of up to three live KingsBots under the search field, and the Bots
+ * button at the bottom.
+ *
+ * The Bots button. While no bot is working or waiting it is the plain Bots icon; once
  * one is, it becomes that bot's live mini avatar with a dot (amber when a bot needs you,
  * pulsing while one works) and a tooltip naming each busy bot. Clicking opens the bots home,
  * or the bot itself when only one is busy.
  */
 import type { Bot } from "@kingscode/protocol";
+import { useLocation, useNavigate } from "@tanstack/react-router";
 import { useGT, useMessages } from "gt-react";
 import { BotIcon } from "lucide-react";
 
-import { useNowMinute } from "../../hooks/useNowMinute";
+import { useMediaQuery } from "../../hooks/useMediaQuery";
 import { cn } from "../../lib/utils";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
-import { SidebarMenuButton, SidebarMenuItem } from "../ui/sidebar";
+import { SidebarMenuButton, SidebarMenuItem, useSidebar } from "../ui/sidebar";
 import { BotAvatar } from "./BotAvatar";
 import type { BotMood } from "./botAvatar.logic";
-import { botMood, botStatusLine, EMPTY_BOT_SUMMARY } from "./botStatus.logic";
-import { useBotSummaries } from "./useBotSummary";
-import { useBots } from "./useBots";
+import { useBotDirectory } from "./BotDirectory";
+import {
+  activeBotRun,
+  botMood,
+  botStatusLine,
+  EMPTY_BOT_SUMMARY,
+  sidebarBotRow,
+} from "./botStatus.logic";
+import { KingsBotAvatar } from "./KingsBotAvatar";
 
 /** The moods that put a bot in the dock. */
 const DOCKED_MOODS: ReadonlySet<BotMood> = new Set(["working", "backup", "needs-you", "failing"]);
@@ -32,11 +42,8 @@ export function SidebarBotDock({
 }) {
   const gt = useGT();
   const messages = useMessages();
-  // `useBots` stays empty unless bots are supported and the daemon is running.
-  const { bots } = useBots();
-  const summaries = useBotSummaries(bots);
-  const nowMinute = useNowMinute();
-  const nowMs = Date.parse(`${nowMinute}:00.000Z`);
+  // Empty unless bots are supported and the daemon is running.
+  const { bots, summaries, nowMs } = useBotDirectory();
   const busy: Array<{ readonly bot: Bot; readonly mood: BotMood; readonly status: string }> = [];
   for (const bot of bots) {
     const summary = summaries.get(bot.id) ?? EMPTY_BOT_SUMMARY;
@@ -103,5 +110,99 @@ export function SidebarBotDock({
         className="whitespace-pre-line"
       />
     </SidebarMenuItem>
+  );
+}
+
+/** The status dot on a row bot: amber or red when it needs you, pulsing while it works. */
+function rowDotClass(mood: BotMood): string | null {
+  switch (mood) {
+    case "needs-you":
+      return "bg-warning";
+    case "failing":
+      return "bg-destructive";
+    case "working":
+    case "backup":
+    case "waking":
+      return "bg-primary motion-safe:visible-animate-pulse";
+    default:
+      return null;
+  }
+}
+
+/**
+ * Up to three bots side by side under the sidebar search, attention first, each a live KingsBot
+ * that opens its bot. Renders nothing when there are no bots.
+ */
+export function SidebarBotRow() {
+  const gt = useGT();
+  const messages = useMessages();
+  const navigate = useNavigate();
+  const { isMobile, setOpenMobile } = useSidebar();
+  const reducedMotion = useMediaQuery("(prefers-reduced-motion: reduce)");
+  const openBotId = useLocation({
+    select: (location) =>
+      location.pathname === "/bots" && "bot" in location.search
+        ? String(location.search.bot)
+        : null,
+  });
+  const { bots, summaries, nowMs } = useBotDirectory();
+  const row = sidebarBotRow(bots, summaries, nowMs);
+  if (row.length === 0) return null;
+
+  return (
+    <ul aria-label={gt("Bots")} className="grid grid-flow-col auto-cols-fr gap-1">
+      {row.map(({ bot, summary, mood }) => {
+        const status = botStatusLine(bot, summary, nowMs, messages);
+        const label = gt("{bot} — {status}", { bot: bot.name, status });
+        const dotClass = rowDotClass(mood);
+        const isOpen = openBotId === bot.id;
+        return (
+          <li key={bot.id} className="min-w-0">
+            <SharedTooltipTrigger
+              render={
+                <button
+                  type="button"
+                  aria-label={label}
+                  aria-current={isOpen ? "page" : undefined}
+                  onClick={() => {
+                    if (isMobile) setOpenMobile(false);
+                    void navigate({ to: "/bots", search: { bot: bot.id } });
+                  }}
+                  className={cn(
+                    "flex w-full min-w-0 flex-col items-center gap-0.5 rounded-md px-1 pt-1 pb-0.5 text-sidebar-muted-foreground outline-none hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-1 focus-visible:ring-ring/70",
+                    isOpen && "bg-sidebar-row-active text-sidebar-foreground",
+                  )}
+                />
+              }
+              label={label}
+            >
+              <span className="relative size-10 shrink-0">
+                <KingsBotAvatar
+                  mood={mood}
+                  reaction="none"
+                  activity={
+                    mood === "working" && activeBotRun(summary)?.status === "queued"
+                      ? "Thinking"
+                      : undefined
+                  }
+                  welcome={false}
+                  animate={!reducedMotion}
+                />
+                {dotClass === null ? null : (
+                  <span
+                    aria-hidden="true"
+                    className={cn(
+                      "absolute top-0 right-0 size-2 rounded-full ring-2 ring-sidebar",
+                      dotClass,
+                    )}
+                  />
+                )}
+              </span>
+              <span className="w-full truncate text-center text-xs">{bot.name}</span>
+            </SharedTooltipTrigger>
+          </li>
+        );
+      })}
+    </ul>
   );
 }

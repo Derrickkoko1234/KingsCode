@@ -1,6 +1,7 @@
 // Hosts one ephemeral, path-restricted WebView for a paired dev server.
+import { useIsFocused } from "expo-router";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ActivityIndicator, StyleSheet, Text, View } from "react-native";
+import { ActivityIndicator, Alert, AppState, StyleSheet, Text, View } from "react-native";
 import { WebView } from "react-native-webview";
 
 import { useBrowserColors } from "./browserRows.tsx";
@@ -10,6 +11,7 @@ import {
   watchPreviewTunnel,
   type PreviewProxy,
 } from "./devServerPreview.ts";
+import { hasNativePreviewRelay } from "./devServerPreviewNative.ts";
 import { ThreadActionButton } from "./threadActionButton.tsx";
 import type { ThreadSession } from "./watchThread.ts";
 
@@ -28,6 +30,32 @@ export function DevServerPreview({
   readonly port: number;
   readonly host: string | undefined;
 }) {
+  const focused = useIsFocused();
+  const [foreground, setForeground] = useState(AppState.currentState !== "background");
+  useEffect(() => {
+    const listener = AppState.addEventListener("change", (state) => {
+      if (state === "background" || state === "active") setForeground(state === "active");
+    });
+    return () => listener.remove();
+  }, []);
+  // Unmount the relay when the preview leaves the screen or the app goes into the background.
+  if (!focused || !foreground) return null;
+  return (
+    <ActivePreview key={JSON.stringify([port, host])} session={session} port={port} host={host} />
+  );
+}
+
+function ActivePreview({
+  session,
+  port,
+  host,
+}: {
+  session: ThreadSession;
+  port: number;
+  host: string | undefined;
+}) {
+  const [nativeSession, setNativeSession] = useState<ThreadSession>();
+  const useRelay = nativeSession === session;
   const [attempt, setAttempt] = useState(0);
   const [desktop, setDesktop] = useState(false);
   const [result, setResult] = useState<{
@@ -41,11 +69,11 @@ export function DevServerPreview({
   useEffect(() => {
     const request = { port, ...(host ? { host } : {}) };
     return watchPreviewTunnel(
-      () => session.openPreviewTunnel(request),
+      () => session.openPreviewTunnel(request, useRelay),
       (proxy) => setResult({ session, port, host, attempt, proxy }),
       () => setResult({ session, port, host, attempt }),
     );
-  }, [session, port, host, attempt]);
+  }, [session, port, host, attempt, useRelay]);
 
   const current =
     result?.session === session &&
@@ -62,10 +90,39 @@ export function DevServerPreview({
   if (!current) {
     return <ActivityIndicator style={styles.status} accessibilityLabel="Opening preview tunnel" />;
   }
+  const usingRelay = current.proxy?.pathPrefix === "/";
+  function changeMode() {
+    if (usingRelay) {
+      setNativeSession(undefined);
+      retry();
+      return;
+    }
+    Alert.alert(
+      "Enable local preview?",
+      "This helps load assets and hot reload. Other apps on this device may reach this dev server while the preview is open.",
+      [
+        { text: "Cancel", style: "cancel" },
+        {
+          text: "Enable",
+          onPress: () => {
+            setNativeSession(session);
+            retry();
+          },
+        },
+      ],
+    );
+  }
   if (!current.proxy) return <PreviewUnreachable port={port} retry={retry} />;
+  const modeButton = hasNativePreviewRelay ? (
+    <ThreadActionButton
+      label={usingRelay ? "Use standard preview" : "Enable local preview"}
+      onPress={changeMode}
+    />
+  ) : null;
   return (
     <PreviewWebView
       proxy={current.proxy}
+      modeButton={modeButton}
       port={port}
       desktop={desktop}
       toggleDesktop={() => setDesktop((value) => !value)}
@@ -76,12 +133,14 @@ export function DevServerPreview({
 
 function PreviewWebView({
   proxy,
+  modeButton,
   port,
   desktop,
   toggleDesktop,
   retry,
 }: {
   readonly proxy: PreviewProxy;
+  readonly modeButton: React.ReactNode;
   readonly port: number;
   readonly desktop: boolean;
   readonly toggleDesktop: () => void;
@@ -104,7 +163,7 @@ function PreviewWebView({
     webView.current?.reload();
   }, [desktop]);
 
-  if (failed) return <PreviewUnreachable port={port} retry={retry} />;
+  if (failed) return <PreviewUnreachable port={port} retry={retry} modeButton={modeButton} />;
 
   return (
     <View style={styles.surface}>
@@ -142,6 +201,7 @@ function PreviewWebView({
             checked={desktop}
             onPress={toggleDesktop}
           />
+          {modeButton}
         </View>
       </View>
       <WebView<unknown>
@@ -191,9 +251,11 @@ function PreviewWebView({
 }
 
 function PreviewUnreachable({
+  modeButton,
   port,
   retry,
 }: {
+  readonly modeButton?: React.ReactNode;
   readonly port: number;
   readonly retry: () => void;
 }) {
@@ -207,6 +269,7 @@ function PreviewUnreachable({
         Check that the dev server is running on port {port} and that the machine is connected.
       </Text>
       <ThreadActionButton label="Retry" accessibilityLabel="Retry preview" onPress={retry} />
+      {modeButton}
     </View>
   );
 }

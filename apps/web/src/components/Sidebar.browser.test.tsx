@@ -1,3 +1,4 @@
+import type { Bot } from "@kingscode/protocol";
 import appCss from "../index.css?inline";
 import type { EnvironmentServerConfig } from "@t3tools/client-runtime/connection";
 import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
@@ -31,6 +32,7 @@ import { useOrchestrationCommand } from "../state/use-orchestration-command";
 import { useTerminalUiStateStore } from "../terminalUiStateStore";
 import { readLocalApi } from "../localApi";
 import type { Project } from "../types";
+import { useBots } from "./bots/useBots";
 import Sidebar from "./Sidebar";
 import { THREAD_JUMP_HINT_SHOW_DELAY_MS } from "./Sidebar.logic";
 import { SortableThreadRow } from "./sidebar/SidebarThreadRow";
@@ -40,6 +42,8 @@ vi.mock(import("../state/olderSettledShelf"), async (original) => {
   const actual = await original();
   return { ...actual, useOlderSettledShelf: vi.fn(actual.useOlderSettledShelf) };
 });
+vi.mock("./bots/useBots", { spy: true });
+vi.mock("./bots/useBotSummary", () => ({ useBotSummaries: () => new Map() }));
 vi.mock("../state/entities", { spy: true });
 vi.mock("../state/environments", { spy: true });
 vi.mock("../hooks/useHandleNewThread", { spy: true });
@@ -82,6 +86,49 @@ function project(id: string): Project {
     scripts: [],
   };
 }
+
+it("shows up to three live bots in one row directly below sidebar search", async () => {
+  using stack = new DisposableStack();
+  const style = document.createElement("style");
+  style.textContent = appCss;
+  document.head.append(style);
+  stack.defer(() => style.remove());
+  const bots = ["Ada", "Lin", "Sam", "Pat"].map(
+    (name) => ({ id: name, name, paused: false, consecutiveFailures: 0 }) as Bot,
+  );
+  vi.mocked(useBots).mockReturnValue({ bots, loaded: true, error: null });
+  stack.defer(() => vi.mocked(useBots).mockReset());
+  vi.mocked(useProjects).mockReturnValue([]);
+  vi.mocked(useHandleNewThread).mockReturnValue({
+    activeDraftThread: null,
+    activeThread: null,
+    defaultProjectRef: null,
+    defaultProjectFallbackReady: true,
+    handleNewThread: vi.fn(),
+    routeDraftId: null,
+    routeThreadRef: null,
+  });
+  await using screen = await render(
+    <SidebarProvider style={{ width: 300 }}>
+      <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+    </SidebarProvider>,
+  );
+  const search = screen.getByRole("combobox", { name: "Search threads" }).element();
+  const row = screen.getByRole("list", { name: "Bots" }).element();
+  const entries = Array.from(row.querySelectorAll("button"));
+  expect(entries.map((button) => button.textContent)).toEqual(["Ada", "Lin", "Sam"]);
+  expect(row.getBoundingClientRect().top).toBeGreaterThanOrEqual(
+    search.getBoundingClientRect().bottom,
+  );
+  expect(new Set(entries.map((button) => button.getBoundingClientRect().top)).size).toBe(1);
+  await vi.waitFor(() => expect(row.querySelectorAll("canvas[data-ready=true]")).toHaveLength(3), {
+    timeout: 30000,
+  });
+  for (const button of entries) {
+    expect(button.querySelector("canvas")!.getBoundingClientRect().width).toBeGreaterThan(0);
+    expect(getComputedStyle(button.querySelector("img")!).display).toBe("none");
+  }
+}, 45000);
 
 describe("sidebar header new thread", () => {
   it.each([

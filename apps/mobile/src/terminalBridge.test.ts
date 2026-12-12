@@ -5,6 +5,7 @@ import {
   encodeTerminalControl,
   encodeTerminalOutput,
   encodeTerminalShortcut,
+  parseHiddenShortcuts,
   parseTerminalMessage,
 } from "./terminalBridge.ts";
 
@@ -65,6 +66,19 @@ test("the bridge rejects invalid input, shortcut names and dimensions", () => {
   assert.equal(
     parseTerminalMessage(
       JSON.stringify({ type: "input", data: "a".repeat(128 * 1024 + 1), binary: false }),
+    ),
+    null,
+  );
+});
+
+test("hidden shortcuts round trip without accepting unknown keys or changing bridge validation", () => {
+  const hidden = ["Control", "ArrowLeft", "Interrupt"];
+  assert.deepEqual(parseHiddenShortcuts(JSON.stringify(hidden)), hidden);
+  assert.deepEqual(parseHiddenShortcuts('[false,"Tab","toString","Other"]'), ["Tab"]);
+  for (const value of [null, "{", "{}", "false"]) assert.deepEqual(parseHiddenShortcuts(value), []);
+  assert.equal(
+    parseTerminalMessage(
+      JSON.stringify({ type: "shortcut", key: "Control", applicationCursorKeys: false }),
     ),
     null,
   );

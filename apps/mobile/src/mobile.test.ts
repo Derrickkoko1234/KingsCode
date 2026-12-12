@@ -2,7 +2,7 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { buildPairingAppLink } from "@t3tools/shared/remote";
+import { buildMobilePairingLink, buildPairingAppLink } from "@t3tools/shared/remote";
 
 import {
   getConnectionAvailability,
@@ -60,6 +60,23 @@ test("resolves HTTPS, wrapped and native fragment links in route order", () => {
       routes: [primary],
     },
   );
+});
+
+test("verified links keep the entire pairing request in the fragment", () => {
+  const link = buildMobilePairingLink(`${primary}/pair#token=code%2B1&route=${lan}`);
+  assert.equal(link.split("#")[0], "https://kingscode.dev/pair");
+  assert.ok(isPairingLink(link));
+  assert.deepEqual(resolveMobilePairingTarget({ pairingUrl: link }), {
+    credential: "code+1",
+    routes: [primary, lan],
+  });
+  for (const pairingUrl of [
+    "https://kingscode.dev/pair#token=code",
+    "https://kingscode.dev/pair?pairingUrl=bad",
+    buildMobilePairingLink(`${primary}/other#token=code`),
+  ]) {
+    assert.throws(() => resolveMobilePairingTarget({ pairingUrl }));
+  }
 });
 
 test("retains refused origins for diagnostics and falls back without handing them a request", async () => {

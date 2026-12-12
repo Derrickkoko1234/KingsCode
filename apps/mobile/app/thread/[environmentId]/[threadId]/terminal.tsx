@@ -5,6 +5,7 @@ import { randomUUID } from "expo-crypto";
 import { useKeepAwake } from "expo-keep-awake";
 import { useLocalSearchParams } from "expo-router";
 import { useHeaderHeight } from "expo-router/react-navigation";
+import { SymbolView } from "expo-symbols";
 import { useEffect, useState } from "react";
 import {
   ActivityIndicator,
@@ -21,6 +22,7 @@ import { SafeAreaView } from "react-native-safe-area-context";
 import {
   browserStyles,
   ConnectionIndicator,
+  spacing,
   useBrowserColors,
 } from "../../../../src/browserRows.tsx";
 import { useMobileEnvironments } from "../../../../src/mobileEnvironments.tsx";
@@ -193,7 +195,7 @@ function ThreadTerminals({
 
   return (
     <View style={browserStyles.screen}>
-      <View style={[styles.controls, { borderColor: colors.line }]}>
+      <View style={styles.controls}>
         <View style={styles.actions}>
           <ThreadActionButton
             label="New terminal"
@@ -208,9 +210,10 @@ function ThreadTerminals({
               onPress={() => void closeTerminal()}
             />
           )}
-          <View style={styles.awake}>
-            <Text style={{ color: colors.text }}>Keep awake</Text>
+          <View style={[styles.awake, { backgroundColor: colors.card }]}>
+            <Text style={[styles.awakeLabel, { color: colors.text }]}>Keep awake</Text>
             <Switch
+              trackColor={{ true: colors.accent }}
               accessibilityLabel="Keep screen awake"
               value={keepAwake}
               onValueChange={setKeepAwake}
@@ -221,6 +224,7 @@ function ThreadTerminals({
         {terminals.length > 1 && (
           <ScrollView
             horizontal
+            style={styles.tabBar}
             contentContainerStyle={styles.tabs}
             keyboardShouldPersistTaps="always"
           >
@@ -265,18 +269,47 @@ function ThreadTerminals({
           onReopen={(size) => void openTerminal(terminal, size)}
         />
       ) : activeSession ? (
-        <Text style={[styles.empty, { color: colors.muted }]}>
-          {project ? "No terminals yet." : "The thread’s workspace is unavailable."}
-        </Text>
+        <View style={styles.empty}>
+          <SymbolView
+            name={{ ios: "terminal", android: "terminal" }}
+            tintColor={colors.accent}
+            size={32}
+          />
+          <Text style={[styles.emptyTitle, { color: colors.text }]}>
+            {project ? "No terminals yet." : "The thread’s workspace is unavailable."}
+          </Text>
+          {project && (
+            <Text style={[styles.project, { color: colors.muted }]}>{project.title}</Text>
+          )}
+        </View>
       ) : null}
     </View>
   );
 }
 
 const styles = StyleSheet.create({
-  controls: { gap: 8, padding: 8, borderBottomWidth: StyleSheet.hairlineWidth },
-  actions: { flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 },
-  awake: { flexDirection: "row", alignItems: "center", gap: 6, marginLeft: "auto" },
-  tabs: { flexDirection: "row", gap: 6 },
-  empty: { padding: 16 },
+  controls: { gap: spacing.sm, paddingHorizontal: spacing.md, paddingBottom: spacing.sm },
+  actions: { flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: spacing.sm },
+  awake: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: spacing.sm,
+    marginLeft: "auto",
+    minHeight: 44,
+    paddingLeft: spacing.md,
+    paddingRight: spacing.sm,
+    borderRadius: 24,
+  },
+  awakeLabel: { fontSize: 14, fontWeight: "500", flexShrink: 1 },
+  tabBar: { flexGrow: 0 },
+  tabs: { flexDirection: "row", gap: spacing.sm },
+  empty: {
+    flex: 1,
+    justifyContent: "center",
+    alignItems: "center",
+    padding: spacing.lg,
+    gap: spacing.sm,
+  },
+  emptyTitle: { fontSize: 18, fontWeight: "600", textAlign: "center" },
+  project: { fontSize: 15, textAlign: "center" },
 });

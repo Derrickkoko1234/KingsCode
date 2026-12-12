@@ -144,6 +144,7 @@ function LinkedPullRequest({
   return (
     <View style={[styles.card, { borderColor: colors.line }]}>
       <BrowserRow
+        grouped
         href={pullRequestDetailsHref(environmentId, reference)}
         title={`#${number} ${pullRequest?.title ?? "Pull request"}`}
         disabled={!session || busy}
@@ -159,5 +160,5 @@ function LinkedPullRequest({
 }
 
 const styles = StyleSheet.create({
-  card: { borderWidth: StyleSheet.hairlineWidth, borderRadius: 8, paddingHorizontal: 10 },
+  card: { borderTopWidth: StyleSheet.hairlineWidth },
 });

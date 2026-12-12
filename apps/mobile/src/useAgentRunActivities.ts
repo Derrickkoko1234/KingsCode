@@ -1,9 +1,15 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import * as Schema from "effect/Schema";
-import type { LiveActivity, LiveActivityFactory } from "expo-widgets";
+import { requireOptionalNativeModule } from "expo";
 import { useCallback, useEffect, useLayoutEffect, useRef } from "react";
-import { AppState } from "react-native";
+import { AppState, Platform } from "react-native";
 import { agentRunEvent, type AgentRunProps } from "./agentRunStatus.ts";
+import {
+  createAndroidRunFactory,
+  type AndroidNotifications,
+  type RunActivity,
+  type RunFactory,
+} from "./androidRunNotifications.ts";
 import { updateDaemonLiveActivityRegistration } from "./daemon.ts";
 import { subscribeAppActive } from "./mobileKingsCodePlatform.ts";
 import type { SavedEnvironment } from "./savedEnvironments.ts";
@@ -22,9 +28,14 @@ const ActivityRecords = Schema.Array(
 );
 type ActivityRecord = (typeof ActivityRecords.Type)[number];
 
+const androidNotifications =
+  Platform.OS === "android"
+    ? requireOptionalNativeModule<AndroidNotifications>("AgentRunNotifications")
+    : null;
+
 type TrackedActivity = {
   readonly record: ActivityRecord;
-  readonly activity: LiveActivity<AgentRunProps>;
+  readonly activity: RunActivity;
   readonly stopListening: () => void;
   status: AgentRunProps["status"] | undefined;
   token?: string;
@@ -58,7 +69,7 @@ function findThread(
 }
 
 function trackActivities(
-  factory: LiveActivityFactory<AgentRunProps>,
+  factory: RunFactory,
   records: readonly ActivityRecord[],
   current: () => AppSnapshot,
 ) {
@@ -116,11 +127,7 @@ function trackActivities(
       writeToken(url, entry, environment, token);
   }
 
-  function attach(
-    record: ActivityRecord,
-    activity: LiveActivity<AgentRunProps>,
-    restored: boolean,
-  ) {
+  function attach(record: ActivityRecord, activity: RunActivity, restored: boolean) {
     const url = threadUrl(record.environmentId, record.threadId);
     function acceptToken(token: string) {
       if (tracked.get(url) !== entry || entry.ending) return;
@@ -128,11 +135,11 @@ function trackActivities(
       const environment = current().environments.find(({ id }) => id === record.environmentId);
       if (environment) syncToken(url, entry, environment);
     }
-    const listener = activity.addPushTokenListener(({ pushToken }) => acceptToken(pushToken));
+    const listener = activity.addPushTokenListener?.(({ pushToken }) => acceptToken(pushToken));
     const entry: TrackedActivity = {
       record,
       activity,
-      stopListening: () => listener.remove(),
+      stopListening: () => listener?.remove(),
       status: restored ? undefined : "running",
       mayHaveRegistration: restored,
       requestedToken: undefined,
@@ -227,8 +234,9 @@ function trackActivities(
       const url = threadUrl(environmentId, threadId);
       if (tracked.has(url)) return;
       const startedAt = Math.floor(Date.now() / 1_000);
-      // ActivityKit checks whether the user allows Live Activities before starting.
+      // Native surfaces check OS permission before starting.
       const activity = factory.start({ status: "running", startedAt }, url);
+      if (!activity) return;
       attach(
         {
           id: activity.getId(),
@@ -263,17 +271,17 @@ export function useAgentRunActivities(
   }, [environments, connections, pushEnabled]);
 
   useEffect(() => {
-    if (!supportsWidgets || !loaded) return;
+    if ((!supportsWidgets && !androidNotifications) || !loaded) return;
     tracker.current ??= Promise.all([
-      import("./widgets/AgentRun.tsx"),
+      androidNotifications
+        ? createAndroidRunFactory(androidNotifications)
+        : import("./widgets/AgentRun.tsx").then(({ default: factory }) => factory),
       AsyncStorage.getItem(STORAGE_KEY)
         .then((value) =>
           value ? Schema.decodeUnknownSync(ActivityRecords)(JSON.parse(value)) : [],
         )
         .catch(() => []),
-    ]).then(([{ default: factory }, records]) =>
-      trackActivities(factory, records, () => latest.current),
-    );
+    ]).then(([factory, records]) => trackActivities(factory, records, () => latest.current));
     void tracker.current.catch(() => {});
     return subscribeAppActive((active) => {
       if (active) void tracker.current?.then((activities) => activities.resume()).catch(() => {});

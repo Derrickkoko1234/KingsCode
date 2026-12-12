@@ -7,6 +7,8 @@ import type {
 import { sanitizeNewRefName } from "@t3tools/shared/git";
 import { workspaceRelativeFilePath } from "@t3tools/shared/path";
 
+import { isLiteralGitPath } from "./gitHunks.ts";
+
 /** Mirrors the web quick action and menu guards for the requested Git actions. */
 export function availableGitActions(status: VcsStatusResult | null | undefined) {
   const stacked: GitStackedAction[] = [];
@@ -46,6 +48,38 @@ export function availableGitActions(status: VcsStatusResult | null | undefined) 
 /** Identifies which stacked actions take the optional commit message. */
 export function actionIncludesCommit(action: GitStackedAction): boolean {
   return action === "commit" || action === "commit_push" || action === "commit_push_pr";
+}
+
+/**
+ * Explains why an explicit file selection can't be sent to the daemon, which stages it with
+ * `git add -- <paths>`. An empty list would stage everything, a stale path would fail, and a
+ * pattern-like name could match files the user did not select. Returns null when it is safe.
+ */
+export function commitFilePathsError(
+  filePaths: readonly string[],
+  files: readonly { readonly path: string }[],
+): string | null {
+  if (!filePaths.length || filePaths.some((path) => !files.some((file) => file.path === path))) {
+    return "The selected files changed. Review them before committing.";
+  }
+  const unsafe = filePaths.find((path) => !isLiteralGitPath(path));
+  return unsafe === undefined
+    ? null
+    : `“${unsafe}” can’t be staged by name from mobile. Select all files, or stage it on your computer.`;
+}
+
+/**
+ * Deselects a file after one of its hunks is staged, so committing doesn't `git add` the rest of
+ * it. A missing selection means every file, so it becomes an explicit list of the others.
+ */
+export function deselectAfterStagingHunk(
+  selected: ReadonlySet<string> | undefined,
+  files: readonly { readonly path: string }[],
+  path: string,
+): Set<string> {
+  const paths = new Set(selected ?? files.map((file) => file.path));
+  paths.delete(path);
+  return paths;
 }
 
 /** Uses the same normalization and exact-match guard as the web branch picker. */

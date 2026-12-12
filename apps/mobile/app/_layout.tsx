@@ -3,6 +3,7 @@ import { DarkTheme, DefaultTheme, Stack, ThemeProvider } from "expo-router";
 import { ShareIntentProvider } from "expo-share-intent";
 import { useEffect } from "react";
 import { Platform, useColorScheme, useWindowDimensions } from "react-native";
+import { GestureHandlerRootView } from "react-native-gesture-handler";
 
 import { useBrowserColors } from "../src/browserRows.tsx";
 import { MobileEnvironmentsProvider } from "../src/mobileEnvironments.tsx";
@@ -105,5 +106,9 @@ export default function RootLayout() {
       </MobileEnvironmentsProvider>
     </ThemeProvider>
   );
-  return <ShareIntentProvider options={{ resetOnBackground: false }}>{layout}</ShareIntentProvider>;
+  return (
+    <GestureHandlerRootView style={{ flex: 1 }}>
+      <ShareIntentProvider options={{ resetOnBackground: false }}>{layout}</ShareIntentProvider>
+    </GestureHandlerRootView>
+  );
 }

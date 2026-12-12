@@ -248,6 +248,13 @@ export const readHostedPairingRequest = (url: URL): HostedPairingRequest | null 
   };
 };
 
+/** Keep the entire daemon URL, including private network addresses, out of HTTP requests. */
+export const MOBILE_PAIRING_URL = "https://kingscode.dev/pair";
+
+/** Constructs a verified app link without changing the daemon's pairing payload. */
+export const buildMobilePairingLink = (pairingUrl: string): string =>
+  `${MOBILE_PAIRING_URL}#${new URLSearchParams([[PAIRING_APP_LINK_PARAM, pairingUrl]])}`;
+
 /** Wraps a pairing URL in the `kingscode://pair` link that desktop opens and mobile scans. */
 export const buildPairingAppLink = (pairingUrl: string): string =>
   `kingscode://pair?${new URLSearchParams([[PAIRING_APP_LINK_PARAM, pairingUrl]])}`;

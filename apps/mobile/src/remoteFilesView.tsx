@@ -1,6 +1,7 @@
 // Browses one workspace root over the paired machine's session.
 import type { ProjectEntry, ProjectEntryKind } from "@t3tools/contracts";
 import { useIsFocused } from "expo-router";
+import { SymbolView } from "expo-symbols";
 import { useEffect, useMemo, useState } from "react";
 import {
   ActivityIndicator,
@@ -13,13 +14,14 @@ import {
   View,
 } from "react-native";
 
-import { browserStyles, ConnectionIndicator, useBrowserColors } from "./browserRows.tsx";
+import { browserStyles, ConnectionIndicator, spacing, useBrowserColors } from "./browserRows.tsx";
 import {
   getRemoteFilePreview,
   isRemoteFilePath,
   readRemoteFilePage,
   sortRemoteDirectory,
 } from "./remoteFiles.ts";
+import { SyntaxText } from "./syntaxText.tsx";
 import { ThreadActionButton } from "./threadActionButton.tsx";
 import type { ConnectionSnapshot } from "./watchEnvironment.ts";
 
@@ -172,7 +174,7 @@ export function RemoteFilesView({
 
   return (
     <>
-      <View style={[styles.header, { borderColor: colors.line }]}>
+      <View style={styles.header}>
         <View style={styles.pathRow}>
           {path !== "" && (
             <ThreadActionButton
@@ -203,21 +205,28 @@ export function RemoteFilesView({
           </View>
         </View>
         {isDirectory && (
-          <TextInput
-            accessibilityRole="search"
-            accessibilityLabel={`Search files in ${rootTitle}`}
-            accessibilityState={{ disabled: isOffline }}
-            autoCapitalize="none"
-            autoCorrect={false}
-            clearButtonMode="while-editing"
-            editable={!isOffline}
-            onChangeText={setSearchText}
-            placeholder="Search files and folders"
-            placeholderTextColor={colors.muted}
-            returnKeyType="search"
-            style={[styles.search, { borderColor: colors.line, color: colors.text }]}
-            value={searchText}
-          />
+          <View style={[styles.search, { backgroundColor: colors.raised }]}>
+            <SymbolView
+              name={{ ios: "magnifyingglass", android: "search" }}
+              size={16}
+              tintColor={colors.muted}
+            />
+            <TextInput
+              accessibilityRole="search"
+              accessibilityLabel={`Search files in ${rootTitle}`}
+              accessibilityState={{ disabled: isOffline }}
+              autoCapitalize="none"
+              autoCorrect={false}
+              clearButtonMode="while-editing"
+              editable={!isOffline}
+              onChangeText={setSearchText}
+              placeholder="Search files and folders"
+              placeholderTextColor={colors.muted}
+              returnKeyType="search"
+              style={[styles.input, { color: colors.text }]}
+              value={searchText}
+            />
+          </View>
         )}
       </View>
       {isDirectory ? (
@@ -241,7 +250,7 @@ export function RemoteFilesView({
           }
           onRefresh={isOffline ? undefined : refresh}
           refreshing={!isOffline && !!current && isPending}
-          renderItem={({ item }) => {
+          renderItem={({ item, index }) => {
             const name = item.path.slice(item.path.lastIndexOf("/") + 1);
             const isFolder = item.kind === "directory";
             return (
@@ -253,37 +262,61 @@ export function RemoteFilesView({
                 onPress={() => openEntry(item.path, item.kind)}
                 style={({ pressed }) => [
                   styles.entry,
-                  { borderColor: colors.line, opacity: pressed ? 0.6 : 1 },
+                  { backgroundColor: pressed ? colors.raised : colors.card },
+                  index === 0 && styles.first,
+                  index + 1 === listing?.entries.length && styles.last,
                 ]}
               >
+                <SymbolView
+                  name={
+                    isFolder
+                      ? { ios: "folder.fill", android: "folder" }
+                      : { ios: "doc.text", android: "description" }
+                  }
+                  size={22}
+                  tintColor={item.ignored || !isFolder ? colors.muted : colors.accent}
+                />
                 <View style={styles.pathText}>
                   <Text
                     numberOfLines={1}
+                    ellipsizeMode="middle"
                     style={[styles.entryName, { color: item.ignored ? colors.muted : colors.text }]}
                   >
                     {name}
                   </Text>
-                  <Text numberOfLines={1} ellipsizeMode="middle" style={{ color: colors.muted }}>
-                    {isFolder ? "Folder" : "File"}
-                    {item.ignored ? " · Ignored" : ""}
-                    {query && item.path !== name
-                      ? ` · ${item.path.slice(0, item.path.lastIndexOf("/"))}`
-                      : ""}
-                  </Text>
+                  {(item.ignored || (query !== "" && item.path !== name)) && (
+                    <Text numberOfLines={1} ellipsizeMode="middle" style={{ color: colors.muted }}>
+                      {item.ignored ? "Ignored" : ""}
+                      {query && item.path !== name
+                        ? `${item.ignored ? " · " : ""}${item.path.slice(0, item.path.lastIndexOf("/"))}`
+                        : ""}
+                    </Text>
+                  )}
                 </View>
-                <Text
-                  accessibilityElementsHidden
-                  importantForAccessibility="no"
-                  style={{ color: colors.muted, fontSize: 23 }}
-                >
-                  ›
-                </Text>
+                <SymbolView
+                  name={{ ios: "chevron.right", android: "chevron_right" }}
+                  size={13}
+                  weight="semibold"
+                  tintColor={colors.muted}
+                />
               </Pressable>
             );
           }}
         />
       ) : !isOffline && !isPending && response?.kind === "text" && response.contents ? (
-        <FileTextView contents={response.contents} />
+        <>
+          {response.truncated && (
+            <Text
+              style={[
+                styles.previewNotice,
+                { backgroundColor: colors.raised, color: colors.muted },
+              ]}
+            >
+              Partial preview · Only the beginning of this file is available.
+            </Text>
+          )}
+          <FileTextView key={path} path={path} contents={response.contents} />
+        </>
       ) : (
         <View style={browserStyles.content}>{renderStatus()}</View>
       )}
@@ -291,7 +324,7 @@ export function RemoteFilesView({
   );
 }
 
-function FileTextView({ contents }: { readonly contents: string }) {
+function FileTextView({ contents, path }: { readonly contents: string; readonly path: string }) {
   const colors = useBrowserColors();
   const [pages, setPages] = useState<readonly ReturnType<typeof readRemoteFilePage>["next"][]>([
     undefined,
@@ -303,7 +336,7 @@ function FileTextView({ contents }: { readonly contents: string }) {
     <>
       <FlatList
         key={cursor?.offset ?? 0}
-        style={browserStyles.screen}
+        style={[browserStyles.screen, { backgroundColor: colors.card }]}
         contentContainerStyle={styles.textPage}
         data={rows}
         maxToRenderPerBatch={12}
@@ -311,11 +344,17 @@ function FileTextView({ contents }: { readonly contents: string }) {
         keyExtractor={(row) => String(row.offset)}
         renderItem={({ item }) => (
           <View style={styles.codeRow}>
-            <Text style={[styles.code, styles.lineNumber, { color: colors.muted }]}>
+            <Text
+              style={[
+                styles.code,
+                styles.lineNumber,
+                { color: colors.muted, borderColor: colors.line },
+              ]}
+            >
               {item.isContinuation ? "↳" : item.lineNumber}
             </Text>
             <Text selectable style={[styles.code, styles.lineText, { color: colors.text }]}>
-              {item.text}
+              <SyntaxText text={item.text} hint={path} />
             </Text>
           </View>
         )}
@@ -344,22 +383,32 @@ const styles = StyleSheet.create({
     paddingHorizontal: 16,
     paddingVertical: 12,
     gap: 10,
-    borderBottomWidth: StyleSheet.hairlineWidth,
   },
   pathRow: { flexDirection: "row", alignItems: "center", gap: 12 },
   pathText: { flex: 1, gap: 3 },
-  title: { fontSize: 17, fontWeight: "700" },
-  search: { borderWidth: 1, borderRadius: 8, paddingHorizontal: 12, minHeight: 44, fontSize: 15 },
+  title: { fontSize: 20, fontWeight: "700" },
+  search: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: spacing.sm,
+    borderRadius: 12,
+    paddingHorizontal: spacing.md,
+  },
+  input: { flex: 1, minHeight: 44, fontSize: 16 },
+  first: { borderTopLeftRadius: 16, borderTopRightRadius: 16 },
+  last: { borderBottomLeftRadius: 16, borderBottomRightRadius: 16 },
   entry: {
+    borderCurve: "continuous",
+    paddingHorizontal: spacing.lg,
     minHeight: 52,
     paddingVertical: 10,
-    borderBottomWidth: StyleSheet.hairlineWidth,
     flexDirection: "row",
     alignItems: "center",
     gap: 12,
   },
   entryName: { fontSize: 16, fontWeight: "600" },
   status: { alignItems: "flex-start", gap: 10, paddingVertical: 24 },
+  previewNotice: { paddingHorizontal: 16, paddingVertical: 8, fontSize: 13 },
   textPage: { paddingHorizontal: 12, paddingVertical: 8 },
   codeRow: { flexDirection: "row", gap: 12, minHeight: 19 },
   code: {
@@ -367,7 +416,12 @@ const styles = StyleSheet.create({
     fontSize: 12,
     lineHeight: 19,
   },
-  lineNumber: { minWidth: 48, textAlign: "right" },
+  lineNumber: {
+    minWidth: 44,
+    paddingRight: spacing.sm,
+    borderRightWidth: StyleSheet.hairlineWidth,
+    textAlign: "right",
+  },
   lineText: { flex: 1 },
   pageControls: {
     flexDirection: "row",

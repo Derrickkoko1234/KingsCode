@@ -1,4 +1,5 @@
 import { hasCompactableConversation } from "@t3tools/client-runtime/state/context-window";
+import { resolveActiveThreadRun } from "@t3tools/client-runtime/state/thread-workflows";
 import { EnvironmentId, ThreadId, type RunId } from "@t3tools/contracts";
 import { Stack, useIsFocused, useRouter } from "expo-router";
 import { useHeaderHeight } from "expo-router/react-navigation";
@@ -32,6 +33,12 @@ import { PickerSheet } from "./PickerSheet.tsx";
 import { ThreadChildResponses } from "./threadChildResponses.tsx";
 import { isActiveRun } from "./threadComposer.ts";
 import { ThreadComposer } from "./threadComposerView.tsx";
+import { deriveMessageControls } from "./threadControls.ts";
+import {
+  ThreadQueue,
+  usePromptSuggestion,
+  useThreadMessageActions,
+} from "./threadControlsView.tsx";
 import { deriveThreadLineage, findRequestingChildren } from "./threadLineage.ts";
 import {
   ProviderSubagentBar,
@@ -230,6 +237,32 @@ function ThreadDetail({
     },
     [router, environmentId, threadId],
   );
+  // A provider's own subagent is read-only here, as is a cached snapshot.
+  const controlSession = providerSubagent ? undefined : actionSession;
+  const [restoredDraft, setRestoredDraft] = useState<{ readonly text: string }>();
+  const messageActionHandlers = useThreadMessageActions({
+    environmentId,
+    threadId,
+    title: headerMetadata?.title ?? "",
+    session: controlSession,
+    onRewound: (text) => setRestoredDraft({ text }),
+  });
+  const promptSuggestion = usePromptSuggestion(
+    environmentId,
+    threadId,
+    controlSession,
+    projection?.runs ?? [],
+  );
+  const hasMoreHistory = view.stream.historyCursor !== null;
+  const messageControls = useMemo(
+    () =>
+      projection && controlSession
+        ? deriveMessageControls(projection, { running, hasMoreHistory })
+        : undefined,
+    [projection, controlSession, running, hasMoreHistory],
+  );
+  const activeRunId =
+    thread?.activeRunId ?? (projection ? resolveActiveThreadRun(projection)?.id : undefined);
 
   if (view.status === "missing") {
     return (
@@ -401,6 +434,14 @@ function ThreadDetail({
                   : undefined
               }
               showUsageLimitNotice={usageLimitedThread !== null}
+              messageActions={
+                messageControls && {
+                  controls: messageControls,
+                  isBusy: messageActionHandlers.isBusy,
+                  rewind: messageActionHandlers.rewind,
+                  fork: messageActionHandlers.fork,
+                }
+              }
             />
           ) : view.status === "loading" && (session || isReconnecting || !connection) ? (
             <ActivityIndicator style={browserStyles.empty} accessibilityLabel="Loading thread" />
@@ -440,30 +481,38 @@ function ThreadDetail({
               providers={providers}
             />
           ) : (
-            <ThreadComposer
-              environmentId={environmentId}
-              threadId={threadId}
-              session={actionSession}
-              running={running}
-              modelSelection={metadata.modelSelection}
-              project={liveProject}
-              cwd={metadata.worktreePath ?? liveProject?.workspaceRoot}
-              canCompact={Boolean(
-                liveProject &&
-                projection &&
-                thread?.pendingRuntimeRequest == null &&
-                hasCompactableConversation({
-                  visibleTurnItems: projection.visibleTurnItems,
-                  hasMoreHistory: view.stream.historyCursor !== null,
-                  latestUserMessageAt: thread?.latestUserMessageAt ?? null,
-                }),
+            <>
+              {projection && (
+                <ThreadQueue threadId={threadId} session={actionSession} projection={projection} />
               )}
-              unavailableMessage={
-                session
-                  ? "Waiting for this thread to sync…"
-                  : "Connect to this machine to send a message."
-              }
-            />
+              <ThreadComposer
+                environmentId={environmentId}
+                threadId={threadId}
+                session={actionSession}
+                running={running}
+                activeRunId={activeRunId}
+                promptSuggestion={promptSuggestion}
+                restoredDraft={restoredDraft}
+                modelSelection={metadata.modelSelection}
+                project={liveProject}
+                cwd={metadata.worktreePath ?? liveProject?.workspaceRoot}
+                canCompact={Boolean(
+                  liveProject &&
+                  projection &&
+                  thread?.pendingRuntimeRequest == null &&
+                  hasCompactableConversation({
+                    visibleTurnItems: projection.visibleTurnItems,
+                    hasMoreHistory: view.stream.historyCursor !== null,
+                    latestUserMessageAt: thread?.latestUserMessageAt ?? null,
+                  }),
+                )}
+                unavailableMessage={
+                  session
+                    ? "Waiting for this thread to sync…"
+                    : "Connect to this machine to send a message."
+                }
+              />
+            </>
           ))}
         {embedded && toolsOpen && hasTools && (
           <PickerSheet

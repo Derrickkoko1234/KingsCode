@@ -48,6 +48,9 @@ jobs:
       - name: Type-check mobile app
         run: pnpm --filter @kingscode/mobile typecheck
 
+      - name: Lint mobile app
+        run: pnpm --filter @kingscode/mobile lint
+
       - name: Run mobile unit tests
         run: pnpm --filter @kingscode/mobile test
 

@@ -1,9 +1,9 @@
-// A native page sheet listing choices in grouped rounded cards, with optional search, like the
-// context pickers in T3 Code's new-task screen. Used for machine, project, model, effort and branch.
+import { BottomSheetSectionList, BottomSheetTextInput } from "@gorhom/bottom-sheet";
 import { SymbolView, type SFSymbol } from "expo-symbols";
 import { useMemo, useState } from "react";
-import { Modal, Pressable, SectionList, StyleSheet, Text, TextInput, View } from "react-native";
+import { Pressable, StyleSheet, Text, View } from "react-native";
 
+import { AppBottomSheet } from "./AppBottomSheet.tsx";
 import { browserStyles, IconTile, spacing, useBrowserColors } from "./browserRows.tsx";
 import { textInputShortcut } from "./keyboardShortcuts.ts";
 
@@ -20,13 +20,14 @@ export interface PickerSection {
   readonly options: readonly PickerOption[];
 }
 
-/** Shows `sections` in a sheet; tapping an enabled row calls `onSelect` and closes the sheet. */
+/** A searchable, grouped picker shared by both composers and thread actions. */
 export function PickerSheet({
   title,
   sections,
   selectedId,
   searchPlaceholder,
   emptyMessage = "Nothing to choose from.",
+  compact = false,
   onSelect,
   onClose,
 }: {
@@ -36,6 +37,7 @@ export function PickerSheet({
   /** Shows a search field that filters rows by title and subtitle. */
   readonly searchPlaceholder?: string;
   readonly emptyMessage?: string;
+  readonly compact?: boolean;
   readonly onSelect: (id: string) => void;
   readonly onClose: () => void;
 }) {
@@ -55,133 +57,140 @@ export function PickerSheet({
       .filter((section) => section.data.length > 0);
   }, [sections, query]);
 
-  return (
-    <Modal animationType="slide" presentationStyle="pageSheet" onRequestClose={onClose}>
-      <View style={[styles.screen, { backgroundColor: colors.background }]}>
-        <View style={styles.header}>
-          <Text accessibilityRole="header" style={[styles.title, { color: colors.text }]}>
-            {title}
-          </Text>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="Close"
-            hitSlop={10}
-            onPress={onClose}
-            style={[styles.close, { backgroundColor: colors.raised }]}
-          >
-            <SymbolView name="xmark" size={13} weight="bold" tintColor={colors.muted} />
-          </Pressable>
+  const header = (
+    <>
+      <View style={styles.header}>
+        <Text
+          accessibilityRole="header"
+          style={[styles.title, compact && styles.compactTitle, { color: colors.text }]}
+        >
+          {title}
+        </Text>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="Close"
+          hitSlop={10}
+          onPress={onClose}
+          style={[styles.close, { backgroundColor: colors.raised }]}
+        >
+          <SymbolView name="xmark" size={13} weight="bold" tintColor={colors.muted} />
+        </Pressable>
+      </View>
+      {searchPlaceholder && (
+        <View style={[styles.search, { backgroundColor: colors.raised }]}>
+          <SymbolView name="magnifyingglass" size={15} tintColor={colors.muted} />
+          <BottomSheetTextInput
+            accessibilityLabel={searchPlaceholder}
+            autoCapitalize="none"
+            autoCorrect={false}
+            clearButtonMode="while-editing"
+            placeholder={searchPlaceholder}
+            placeholderTextColor={colors.muted}
+            value={query}
+            onChangeText={setQuery}
+            onKeyPress={({ nativeEvent }) => {
+              if (textInputShortcut(nativeEvent.key) === "dismiss") onClose();
+            }}
+            style={[styles.searchInput, { color: colors.text }]}
+          />
         </View>
-        {searchPlaceholder && (
-          <View style={[styles.search, { backgroundColor: colors.raised }]}>
-            <SymbolView name="magnifyingglass" size={15} tintColor={colors.muted} />
-            <TextInput
-              accessibilityLabel={searchPlaceholder}
-              autoCapitalize="none"
-              autoCorrect={false}
-              clearButtonMode="while-editing"
-              placeholder={searchPlaceholder}
-              placeholderTextColor={colors.muted}
-              value={query}
-              onChangeText={setQuery}
-              onKeyPress={({ nativeEvent }) => {
-                if (textInputShortcut(nativeEvent.key) === "dismiss") onClose();
+      )}
+    </>
+  );
+
+  return (
+    <AppBottomSheet size={compact ? "compact" : "regular"} onClose={onClose}>
+      <BottomSheetSectionList<PickerOption, (typeof visibleSections)[number]>
+        ListHeaderComponent={header}
+        sections={visibleSections}
+        keyExtractor={(option) => option.id}
+        keyboardShouldPersistTaps="handled"
+        keyboardDismissMode="on-drag"
+        stickySectionHeadersEnabled={false}
+        contentContainerStyle={styles.content}
+        renderSectionHeader={({ section }) =>
+          section.title ? (
+            <Text
+              accessibilityRole="header"
+              style={[browserStyles.heading, styles.sectionHeading, { color: colors.muted }]}
+            >
+              {section.title}
+            </Text>
+          ) : null
+        }
+        renderItem={({ item, index, section }) => {
+          const isSelected = item.id === selectedId;
+          const isFirst = index === 0;
+          const isLast = index === section.data.length - 1;
+          return (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityState={{ selected: isSelected, disabled: item.disabled }}
+              disabled={item.disabled}
+              onPress={() => {
+                onSelect(item.id);
+                onClose();
               }}
-              style={[styles.searchInput, { color: colors.text }]}
-            />
-          </View>
-        )}
-        <SectionList
-          sections={visibleSections}
-          keyExtractor={(option) => option.id}
-          keyboardShouldPersistTaps="handled"
-          keyboardDismissMode="on-drag"
-          stickySectionHeadersEnabled={false}
-          contentContainerStyle={browserStyles.content}
-          renderSectionHeader={({ section }) =>
-            section.title ? (
-              <Text
-                accessibilityRole="header"
-                style={[browserStyles.heading, styles.sectionHeading, { color: colors.muted }]}
-              >
-                {section.title}
-              </Text>
-            ) : null
-          }
-          renderItem={({ item, index, section }) => {
-            const isSelected = item.id === selectedId;
-            const isFirst = index === 0;
-            const isLast = index === section.data.length - 1;
-            return (
-              <Pressable
-                accessibilityRole="button"
-                accessibilityState={{ selected: isSelected, disabled: item.disabled }}
-                disabled={item.disabled}
-                onPress={() => {
-                  onSelect(item.id);
-                  onClose();
-                }}
-                style={({ pressed }) => [
-                  styles.row,
-                  { backgroundColor: pressed ? colors.raised : colors.card },
-                  isFirst && styles.firstRow,
-                  isLast && styles.lastRow,
-                  item.disabled && styles.disabled,
+              style={({ pressed }) => [
+                styles.row,
+                { backgroundColor: pressed ? colors.raised : colors.card },
+                isFirst && styles.firstRow,
+                isLast && styles.lastRow,
+                item.disabled && styles.disabled,
+              ]}
+            >
+              {item.icon && <IconTile name={item.icon} color={colors.accent} />}
+              <View
+                style={[
+                  styles.rowBody,
+                  !isLast && {
+                    borderBottomColor: colors.line,
+                    borderBottomWidth: StyleSheet.hairlineWidth,
+                  },
                 ]}
               >
-                {item.icon && <IconTile name={item.icon} color={colors.accent} />}
-                <View
-                  style={[
-                    styles.rowBody,
-                    !isLast && {
-                      borderBottomColor: colors.line,
-                      borderBottomWidth: StyleSheet.hairlineWidth,
-                    },
-                  ]}
-                >
-                  <View style={styles.rowText}>
-                    <Text numberOfLines={1} style={[styles.rowTitle, { color: colors.text }]}>
-                      {item.title}
+                <View style={styles.rowText}>
+                  <Text numberOfLines={1} style={[styles.rowTitle, { color: colors.text }]}>
+                    {item.title}
+                  </Text>
+                  {item.subtitle ? (
+                    <Text numberOfLines={2} style={[styles.rowSubtitle, { color: colors.muted }]}>
+                      {item.subtitle}
                     </Text>
-                    {item.subtitle ? (
-                      <Text numberOfLines={2} style={[styles.rowSubtitle, { color: colors.muted }]}>
-                        {item.subtitle}
-                      </Text>
-                    ) : null}
-                  </View>
-                  {isSelected && (
-                    <SymbolView
-                      name="checkmark"
-                      size={15}
-                      weight="semibold"
-                      tintColor={colors.accent}
-                      style={styles.check}
-                    />
-                  )}
+                  ) : null}
                 </View>
-              </Pressable>
-            );
-          }}
-          ListEmptyComponent={
-            <Text style={[browserStyles.empty, { color: colors.muted }]}>
-              {query.trim() ? "No matches." : emptyMessage}
-            </Text>
-          }
-        />
-      </View>
-    </Modal>
+                {isSelected && (
+                  <SymbolView
+                    name="checkmark"
+                    size={15}
+                    weight="semibold"
+                    tintColor={colors.accent}
+                    style={styles.check}
+                  />
+                )}
+              </View>
+            </Pressable>
+          );
+        }}
+        ListEmptyComponent={
+          <Text style={[browserStyles.empty, { color: colors.muted }]}>
+            {query.trim() ? "No matches." : emptyMessage}
+          </Text>
+        }
+      />
+    </AppBottomSheet>
   );
 }
 
 const ROW_RADIUS = 14;
 
 const styles = StyleSheet.create({
-  screen: { flex: 1 },
+  content: { paddingHorizontal: spacing.lg, paddingBottom: spacing.lg },
+  compactTitle: { fontSize: 17, fontWeight: "600" },
   header: {
     flexDirection: "row",
     alignItems: "center",
-    paddingHorizontal: spacing.lg,
-    paddingTop: spacing.lg,
+    paddingTop: spacing.xs,
     paddingBottom: spacing.sm,
   },
   title: { flex: 1, fontSize: 20, fontWeight: "700" },
@@ -196,8 +205,7 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     gap: spacing.sm,
-    marginHorizontal: spacing.lg,
-    marginBottom: spacing.xs,
+    marginBottom: spacing.sm,
     paddingHorizontal: spacing.md,
     borderRadius: 12,
     borderCurve: "continuous",

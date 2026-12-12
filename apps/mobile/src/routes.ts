@@ -1,6 +1,8 @@
 // Normalizes pairing links and applies the cleartext policy before a route can be used.
+import { parseUrl } from "@t3tools/shared/url";
 import { isPlainHttpPairingHost } from "@t3tools/shared/hostClassification";
 import {
+  MOBILE_PAIRING_URL,
   readHashParams,
   readPairingAppLink,
   resolveRemotePairingTarget,
@@ -94,6 +96,14 @@ export function isPairingLink(value: string): boolean {
 export function resolveMobilePairingTarget(input: PairingInput) {
   const link = input.pairingUrl?.trim();
   let pairingUrl = link ? (readPairingAppLink(link) ?? link) : undefined;
+  const url = pairingUrl && parseUrl(pairingUrl);
+  if (url && url.hostname === new URL(MOBILE_PAIRING_URL).hostname) {
+    const wrapped = readHashParams(url).get("pairingUrl");
+    if (!pairingUrl?.startsWith(`${MOBILE_PAIRING_URL}#`) || !wrapped || !isPairingLink(wrapped)) {
+      throw new Error("Enter a complete KingsCode mobile link.");
+    }
+    pairingUrl = wrapped;
+  }
   if (pairingUrl && /^kingscode:\/\//i.test(pairingUrl)) {
     if (!isPairingLink(pairingUrl)) throw new Error("Enter a KingsCode pairing link.");
     const appUrl = new URL(pairingUrl);

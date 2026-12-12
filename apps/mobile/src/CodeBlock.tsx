@@ -1,6 +1,7 @@
 import { Platform, ScrollView, StyleSheet, Text, View } from "react-native";
 
 import { spacing, useBrowserColors } from "./browserRows.tsx";
+import { SyntaxText } from "./syntaxText.tsx";
 
 /** A scrollable monospace block with its language label, like the desktop's code fences. */
 export function CodeBlock({
@@ -18,7 +19,7 @@ export function CodeBlock({
       ) : null}
       <ScrollView horizontal showsHorizontalScrollIndicator={false}>
         <Text selectable style={[styles.code, { color: colors.text }]}>
-          {code.replace(/\n$/, "")}
+          <SyntaxText text={code.replace(/\n$/, "")} hint={language ?? ""} isFence />
         </Text>
       </ScrollView>
     </View>

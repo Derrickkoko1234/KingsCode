@@ -1,3 +1,8 @@
+import { effectiveSnoozed } from "@t3tools/client-runtime/state/thread-settled";
+import {
+  sortActiveThreadsByOrderKey,
+  sortPinnedThreadsByOrderKey,
+} from "@t3tools/client-runtime/state/thread-sort";
 import {
   isListedThreadLineage,
   type OrchestrationV2ShellSnapshot,
@@ -7,7 +12,25 @@ import {
 type ThreadActivity = Pick<
   OrchestrationV2ThreadShell,
   "status" | "activityRunStatus" | "pendingRuntimeRequest" | "lastErrorClass"
->;
+> &
+  Partial<
+    Pick<
+      OrchestrationV2ThreadShell,
+      | "settledOverride"
+      | "settledAt"
+      | "snoozedUntil"
+      | "snoozedAt"
+      | "pinnedAt"
+      | "pinOrderKey"
+      | "activeOrderKey"
+      | "createdAt"
+      | "unsettledAt"
+      | "latestRunCompletedAt"
+      | "pendingGuestMessageCount"
+      | "latestUserAuthoredMessageAt"
+      | "latestRunRequestedAt"
+    >
+  >;
 type ThreadSummary = ThreadActivity &
   Pick<
     OrchestrationV2ThreadShell,
@@ -27,6 +50,7 @@ export interface ThreadRowData {
   readonly id: string;
   readonly title: string;
   readonly projectTitle: string;
+  readonly projectId?: string;
   readonly environmentId: string;
   readonly environmentLabel: string;
   readonly updatedAtMs: number;
@@ -168,6 +192,7 @@ export function listEnvironmentThreads(
     .map((thread) => ({
       id: thread.id,
       title: thread.title,
+      projectId: thread.projectId,
       projectTitle: projectTitles.get(thread.projectId) ?? "Unknown project",
       environmentId: environment.id,
       environmentLabel: environment.label,
@@ -181,33 +206,86 @@ export function listEnvironmentThreads(
 export interface InboxGroup {
   readonly key: string;
   readonly title: string;
-  readonly tone: "action" | "active" | "project";
+  readonly tone: "active" | "pinned" | "working" | "settled" | "snoozed" | "project";
   readonly data: ThreadRowData[];
 }
 
-/**
- * Puts threads waiting on the user and running threads first, then groups the rest by project
- * like the desktop sidebar's folders. Projects with the newest work come first.
- */
-export function groupInboxThreads(threads: readonly ThreadRowData[]): InboxGroup[] {
-  const needsAction: ThreadRowData[] = [];
-  const active: ThreadRowData[] = [];
+function isSnoozed(row: ThreadRowData, now: string) {
+  const thread = row.activity;
+  if (!thread.snoozedUntil || row.childNeedsAction) return false;
+  return effectiveSnoozed(
+    {
+      snoozedUntil: new Date(thread.snoozedUntil.epochMilliseconds).toISOString(),
+      snoozedAt: thread.snoozedAt
+        ? new Date(thread.snoozedAt.epochMilliseconds).toISOString()
+        : null,
+      source: { pendingRuntimeRequest: thread.pendingRuntimeRequest },
+      hasPendingApprovals: thread.pendingRuntimeRequest?.kind === "permission",
+      hasPendingUserInput: thread.pendingRuntimeRequest?.kind === "user_input",
+      pendingGuestMessageCount: thread.pendingGuestMessageCount ?? 0,
+      runtime: {
+        status: getThreadRunStatus(thread),
+        updatedAt: new Date(
+          thread.latestRunCompletedAt?.epochMilliseconds ?? row.updatedAtMs,
+        ).toISOString(),
+      },
+    },
+    { now },
+  );
+}
+
+/** Desktop orders pins and active threads using the same keys across machines. */
+function sortable(row: ThreadRowData) {
+  const { createdAt, unsettledAt, pinOrderKey, activeOrderKey } = row.activity;
+  return {
+    row,
+    id: row.id,
+    environmentId: row.environmentId,
+    pinOrderKey,
+    activeOrderKey,
+    createdAt: new Date(createdAt?.epochMilliseconds ?? row.updatedAtMs).toISOString(),
+    unsettledAt: unsettledAt ? new Date(unsettledAt.epochMilliseconds).toISOString() : null,
+  };
+}
+
+/** Settlement is explicit. Finishing a run does not take a thread out of Active. */
+export function groupInboxThreads(
+  threads: readonly ThreadRowData[],
+  {
+    byProject = false,
+    query = "",
+    nowMs = Date.now(),
+  }: { byProject?: boolean; query?: string; nowMs?: number } = {},
+): InboxGroup[] {
+  const now = new Date(nowMs).toISOString();
+  const needle = query.trim().toLowerCase();
+  const pinned: ThreadRowData[] = [],
+    active: ThreadRowData[] = [],
+    working: ThreadRowData[] = [],
+    snoozed: ThreadRowData[] = [],
+    settled: ThreadRowData[] = [];
   const projects = new Map<string, InboxGroup>();
   const machineCount = new Set(threads.map(({ environmentId }) => environmentId)).size;
-  for (const thread of [...threads].sort(compareNewest)) {
-    const { section } = getRowStatus(thread);
-    if (section === "Needs Action") needsAction.push(thread);
-    else if (section === "Active Now") active.push(thread);
-    else {
-      const key = JSON.stringify([thread.environmentId, thread.projectTitle]);
+  for (const thread of threads) {
+    if (
+      needle &&
+      ![thread.title, thread.environmentLabel, thread.projectTitle].some((name) =>
+        name.toLowerCase().includes(needle),
+      )
+    )
+      continue;
+    if (isSnoozed(thread, now)) snoozed.push(thread);
+    else if (thread.activity.settledOverride === "settled") settled.push(thread);
+    else if (thread.activity.pinnedAt) pinned.push(thread);
+    else if (byProject) {
+      const key = JSON.stringify([thread.environmentId, thread.projectId ?? thread.projectTitle]);
       let group = projects.get(key);
       if (!group) {
         group = {
           key,
-          // Two machines can have a project with the same name.
           title:
             machineCount > 1
-              ? `${thread.projectTitle} · ${thread.environmentLabel}`
+              ? thread.projectTitle + " · " + thread.environmentLabel
               : thread.projectTitle,
           tone: "project",
           data: [],
@@ -215,11 +293,59 @@ export function groupInboxThreads(threads: readonly ThreadRowData[]): InboxGroup
         projects.set(key, group);
       }
       group.data.push(thread);
+    } else {
+      const { section } = getRowStatus(thread);
+      const status = getThreadRunStatus(thread.activity);
+      if (
+        section === "Active Now" ||
+        (section !== "Needs Action" && (status === "queued" || status === "waiting"))
+      )
+        working.push(thread);
+      else active.push(thread);
     }
   }
-  const urgent: InboxGroup[] = [
-    { key: "needs-action", title: "Needs your action", tone: "action", data: needsAction },
-    { key: "active", title: "Running now", tone: "active", data: active },
+  const settledTime = (row: ThreadRowData) =>
+    row.activity.settledAt?.epochMilliseconds ?? row.updatedAtMs;
+  const sendTime = (row: ThreadRowData) =>
+    row.activity.latestUserAuthoredMessageAt?.epochMilliseconds ??
+    row.activity.latestRunRequestedAt?.epochMilliseconds ??
+    row.updatedAtMs;
+  for (const group of projects.values()) group.data.sort(compareNewest);
+  const sections: InboxGroup[] = [
+    {
+      key: "pinned",
+      title: "Pinned",
+      tone: "pinned",
+      data: sortPinnedThreadsByOrderKey(pinned.map(sortable)).map(({ row }) => row),
+    },
+    {
+      key: "active",
+      title: "Active",
+      tone: "active",
+      data: sortActiveThreadsByOrderKey(active.map(sortable)).map(({ row }) => row),
+    },
+    ...Array.from(projects.values()).sort((a, b) => compareNewest(a.data[0], b.data[0])),
+    {
+      key: "working",
+      title: "Working",
+      tone: "working",
+      data: working.sort((a, b) => sendTime(b) - sendTime(a)),
+    },
+    {
+      key: "snoozed",
+      title: "Snoozed",
+      tone: "snoozed",
+      data: snoozed.sort(
+        (a, b) =>
+          a.activity.snoozedUntil!.epochMilliseconds - b.activity.snoozedUntil!.epochMilliseconds,
+      ),
+    },
+    {
+      key: "settled",
+      title: "Settled",
+      tone: "settled",
+      data: settled.sort((a, b) => settledTime(b) - settledTime(a)),
+    },
   ];
-  return [...urgent.filter(({ data }) => data.length > 0), ...projects.values()];
+  return sections.filter(({ data }) => data.length > 0);
 }

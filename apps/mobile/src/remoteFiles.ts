@@ -52,7 +52,7 @@ export function sortRemoteDirectory(entries: readonly ProjectEntry[], directoryP
 }
 
 type RemoteFilePreview =
-  | { readonly kind: "text"; readonly contents: string }
+  | { readonly kind: "text"; readonly contents: string; readonly truncated?: true }
   | { readonly kind: "large" | "binary" | "missing" | "error" };
 
 /** Uses the read result's truncation flag and the structured binary failure for preview states. */
@@ -73,7 +73,11 @@ export function getRemoteFilePreview(
   if (data.exists === false) return { kind: "missing" };
   // FilePreviewPanel loads images through a separate asset URL. readFile only returns text.
   if (isWorkspaceImagePreviewPath(path)) return { kind: "binary" };
-  if (data.truncated) return { kind: "large" };
+  if (data.truncated) {
+    return data.contents
+      ? { kind: "text", contents: data.contents, truncated: true }
+      : { kind: "large" };
+  }
   return { kind: "text", contents: data.contents };
 }
 

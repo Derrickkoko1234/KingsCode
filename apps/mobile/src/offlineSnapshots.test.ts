@@ -89,13 +89,20 @@ function message(index: number): OrchestrationV2ProjectedTurnItem & {
 
 test("the cached shell restores project names, inbox priority and contract timestamps", () => {
   const project = { id: projectId, title: "Project", scripts: [{ command: "private-command" }] };
-  const pending = { ...shellThread(), latestVisibleMessage: { text: "private-message" } };
+  const pending = {
+    ...shellThread(),
+    settledOverride: "settled" as const,
+    settledAt: timestamp,
+    latestVisibleMessage: { text: "private-message" },
+  };
   const payload = encodeOfflineShell({ projects: [project], threads: [pending] });
   assert.doesNotMatch(payload, /private-command|private-message/);
   const cached = decodeOfflineShell(stored(payload));
   assert.equal(cached?.updatedAtMs, 23_456);
   const [row] = listEnvironmentThreads({ id: "machine", label: "Machine" }, cached?.data);
   assert.equal(row?.projectTitle, "Project");
+  assert.equal(row?.activity.settledOverride, "settled");
+  assert.equal(row?.activity.settledAt?.epochMilliseconds, 12_345);
   assert.equal(row?.updatedAtMs, 12_345);
   assert.equal(row && getRowStatus(row).section, "Needs Action");
 });

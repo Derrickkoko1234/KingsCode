@@ -3,3 +3,10 @@
 /ios/
 /android/
 /google-services.json
+/credentials.json
+/credentials/
+*.jks
+*.keystore
+*.p8
+*.p12
+*.mobileprovision

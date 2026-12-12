@@ -36,6 +36,7 @@ import {
   useComposerAttachments,
 } from "../src/composerAttachmentsView.tsx";
 import { EffortPickerSheet, ModelPickerSheet } from "../src/ComposerModelPicker.tsx";
+import { DictationButton } from "../src/DictationButton.tsx";
 import { textInputShortcut } from "../src/keyboardShortcuts.ts";
 import { useMobileEnvironments } from "../src/mobileEnvironments.tsx";
 import {
@@ -152,6 +153,7 @@ export default function NewThreadScreen() {
   const effortValue = selection && effort ? selectedOptionValue(selection, effort) : undefined;
 
   const [draft, setDraft] = useState(initialShare?.text ?? "");
+  const [dictating, setDictating] = useState(false);
   const [isSending, setIsSending] = useState(false);
   const [error, setError] = useState<string>();
   const [picker, setPicker] = useState<Picker>();
@@ -342,6 +344,7 @@ export default function NewThreadScreen() {
   const notice = error ?? attachments.error;
   const canSend =
     !blockedReason &&
+    !dictating &&
     !isSending &&
     !attachments.isPicking &&
     (draft.trim() !== "" || attachments.files.length > 0);
@@ -456,11 +459,28 @@ export default function NewThreadScreen() {
               disabled={isSending}
               onRemove={attachments.remove}
             />
-            <ComposerSurface>
+            <ComposerSurface
+              actions={
+                picker || isSending || attachments.isPicking
+                  ? {}
+                  : {
+                      send: canSend ? () => void send() : undefined,
+                      dismiss: () => {
+                        if (!sending.current) router.back();
+                      },
+                    }
+              }
+            >
               <AttachmentButton
                 disabled={!session || !config || isSending}
                 isPicking={attachments.isPicking}
                 onPick={(source) => void attachments.pick(source)}
+              />
+              <DictationButton
+                disabled={!session || isSending || attachments.isPicking || Boolean(picker)}
+                setDraft={setDraft}
+                setError={setError}
+                setDictating={setDictating}
               />
               <TextInput
                 accessibilityLabel="First message"

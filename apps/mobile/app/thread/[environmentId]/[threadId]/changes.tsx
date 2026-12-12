@@ -7,12 +7,14 @@ import { SafeAreaView } from "react-native-safe-area-context";
 import {
   browserStyles,
   ConnectionIndicator,
+  spacing,
+  withAlpha,
   useBrowserColors,
 } from "../../../../src/browserRows.tsx";
 import { useMobileEnvironments } from "../../../../src/mobileEnvironments.tsx";
 import { ThreadActionButton } from "../../../../src/threadActionButton.tsx";
 import { indexThreadChanges, selectCheckpointDiffRange } from "../../../../src/threadChanges.ts";
-import { ThreadChangesList } from "../../../../src/threadChangesView.tsx";
+import { DiffCounts, ThreadChangesList } from "../../../../src/threadChangesView.tsx";
 import { ThreadGitActions } from "../../../../src/threadGitActionsView.tsx";
 import type { ConnectionSnapshot } from "../../../../src/watchEnvironment.ts";
 import {
@@ -169,13 +171,18 @@ function ChangesDetail({
     <ThreadChangesList
       files={changes?.files}
       header={
-        <View style={[styles.summary, { borderColor: colors.line }]}>
+        <View style={styles.summary}>
           <View style={styles.headingRow}>
             <Text accessibilityRole="header" style={[styles.title, { color: colors.text }]}>
               {title}
             </Text>
             {metadata?.worktreePath && (
-              <Text style={[styles.badge, { color: colors.muted, borderColor: colors.line }]}>
+              <Text
+                style={[
+                  styles.badge,
+                  { color: colors.accent, backgroundColor: withAlpha(colors.accent, 0.12) },
+                ]}
+              >
                 Worktree
               </Text>
             )}
@@ -200,10 +207,12 @@ function ChangesDetail({
             }
           />
           {changes && (
-            <Text style={{ color: colors.text }}>
-              {changes.files.length} {changes.files.length === 1 ? "file" : "files"} changed · +
-              {changes.additions} −{changes.deletions}
-            </Text>
+            <View style={styles.headingRow}>
+              <Text accessibilityRole="header" style={[styles.heading, { color: colors.text }]}>
+                {changes.files.length} {changes.files.length === 1 ? "file" : "files"} changed
+              </Text>
+              <DiffCounts additions={changes.additions} deletions={changes.deletions} />
+            </View>
           )}
           {changes?.isTruncated && (
             <Text accessibilityRole="alert" style={{ color: colors.action }}>
@@ -250,9 +259,17 @@ function ChangesDetail({
 }
 
 const styles = StyleSheet.create({
-  summary: { gap: 8, paddingVertical: 16, borderBottomWidth: StyleSheet.hairlineWidth },
+  summary: { gap: spacing.md, paddingBottom: spacing.md },
   headingRow: { flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 10 },
-  title: { fontSize: 21, fontWeight: "700" },
-  badge: { borderWidth: 1, borderRadius: 12, paddingHorizontal: 8, paddingVertical: 3 },
+  title: { fontSize: 22, fontWeight: "700" },
+  heading: { fontSize: 17, fontWeight: "600" },
+  badge: {
+    fontSize: 13,
+    fontWeight: "600",
+    overflow: "hidden",
+    borderRadius: 12,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+  },
   error: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 },
 });

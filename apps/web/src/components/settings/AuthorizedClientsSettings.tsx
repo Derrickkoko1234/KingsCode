@@ -2,6 +2,7 @@ import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { m as resolveMessage } from "~/i18n/messages";
 import { managedCapabilityDenial } from "@t3tools/client-runtime/contract-labels";
 import { AUTH_SCOPE_OPTIONS as PAIRING_SCOPE_OPTIONS } from "@t3tools/shared/authScopeOptions";
+import { buildMobilePairingLink } from "@t3tools/shared/remote";
 import { PlugIcon, PlusIcon, QrCodeIcon, SmartphoneIcon } from "lucide-react";
 import { type ReactNode, memo, useId, useRef, useState } from "react";
 import { T, useGT, useMessages } from "gt-react";
@@ -473,9 +474,20 @@ const PairingLinkListRow = memo(function PairingLinkListRow({
                 <T>Copy link</T>
               </Button>
             </div>
-            <Button size="xs" variant="ghost" onClick={handleCopyCode}>
-              <T>Copy code only</T>
-            </Button>
+            <div className="flex flex-wrap gap-2">
+              {canRenderQrForSelection && (
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  onClick={() => copyPairingValue(buildMobilePairingLink(qrPairingUrl), "link")}
+                >
+                  <T>Copy mobile link</T>
+                </Button>
+              )}
+              <Button size="xs" variant="ghost" onClick={handleCopyCode}>
+                <T>Copy code only</T>
+              </Button>
+            </div>
           </div>
           {canRenderQrForSelection ? (
             <div className="w-fit shrink-0 self-center rounded-xl bg-white p-3 sm:self-start">

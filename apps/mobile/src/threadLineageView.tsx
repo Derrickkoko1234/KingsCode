@@ -18,7 +18,8 @@ import { Link, type Href } from "expo-router";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Alert, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 
-import { useBrowserColors } from "./browserRows.tsx";
+import { SymbolView } from "expo-symbols";
+import { spacing, useBrowserColors, withAlpha } from "./browserRows.tsx";
 import { ThreadActionButton } from "./threadActionButton.tsx";
 import {
   type ThreadLineage,
@@ -144,17 +145,31 @@ export function ThreadLineageView({
         ? providers.find(({ instanceId }) => instanceId === modelSelection.instanceId)
         : undefined;
     const label = threadLineageStatusLabel(status, pendingRequest !== null);
-    const metadata = [label, peerLabel, modelDescription(modelSelection, provider)]
+    const metadata = [peerLabel, modelDescription(modelSelection, provider)]
       .filter(Boolean)
       .join(" · ");
+    const tint = pendingRequest
+      ? colors.action
+      : status === "failed"
+        ? colors.danger
+        : status === "running"
+          ? colors.accent
+          : colors.muted;
     const content = (
       <>
-        <Text style={[styles.name, { color: colors.text }]}>{row.title}</Text>
-        <Text
-          style={{ color: pendingRequest || status === "failed" ? colors.action : colors.muted }}
-        >
-          {metadata}
-        </Text>
+        <View style={styles.summary}>
+          <Text numberOfLines={2} style={[styles.name, styles.grow, { color: colors.text }]}>
+            {row.title}
+          </Text>
+          <Text style={[styles.status, { color: tint, backgroundColor: withAlpha(tint, 0.12) }]}>
+            {label}
+          </Text>
+        </View>
+        {metadata && (
+          <Text numberOfLines={2} style={{ color: colors.muted }}>
+            {metadata}
+          </Text>
+        )}
       </>
     );
     return (
@@ -170,6 +185,7 @@ export function ThreadLineageView({
         )}
         {row.stopTarget && (
           <ThreadActionButton
+            tone="danger"
             label={stopping === row.key ? "Stopping…" : "Stop"}
             accessibilityLabel={`Stop subagent ${row.title}`}
             disabled={!actionSession || stopping !== null}
@@ -208,9 +224,14 @@ export function ThreadLineageView({
           asChild
         >
           <Pressable accessibilityRole="link" style={styles.control}>
-            <Text style={{ color: colors.accent }}>
+            <SymbolView
+              name={{ ios: "arrow.turn.up.left", android: "reply" }}
+              size={16}
+              tintColor={colors.accent}
+            />
+            <Text numberOfLines={2} style={[styles.grow, { color: colors.accent }]}>
               From {resolvedParent?.title ?? parent.title}
-              {parentLabel ? ` on ${parentLabel}` : ""} ›
+              {parentLabel ? ` on ${parentLabel}` : ""}
             </Text>
           </Pressable>
         </Link>
@@ -222,13 +243,24 @@ export function ThreadLineageView({
           onPress={() => setExpanded(!expanded)}
           style={styles.control}
         >
-          <Text style={[styles.name, { color: colors.accent }]}>
-            Subagents ({activeChildren.length + previousChildren.length}) {expanded ? "▾" : "›"}
+          <SymbolView
+            name={{ ios: "person.2.fill", android: "group" }}
+            size={17}
+            tintColor={colors.accent}
+          />
+          <Text style={[styles.name, styles.grow, { color: colors.text }]}>Subagents</Text>
+          <Text style={{ color: colors.muted }}>
+            {activeChildren.length} active · {previousChildren.length} previous
           </Text>
+          <Text style={{ color: colors.muted }}>{expanded ? "⌄" : "›"}</Text>
         </Pressable>
       )}
       {expanded && hasChildren && (
-        <ScrollView nestedScrollEnabled style={styles.children} keyboardShouldPersistTaps="handled">
+        <ScrollView
+          nestedScrollEnabled
+          style={[styles.children, { backgroundColor: colors.card }]}
+          keyboardShouldPersistTaps="handled"
+        >
           {activeChildren.map(renderChild)}
           {previousChildren.length > 0 && (
             <Pressable
@@ -307,7 +339,7 @@ export function ProviderSubagentBar({
     projection ? deriveReportedModelSelection(projection) : null,
   );
   return (
-    <View style={[styles.providerBar, { borderColor: colors.line }]}>
+    <View style={[styles.providerBar, { borderColor: colors.line, backgroundColor: colors.card }]}>
       <Text style={[styles.name, { color: colors.text }]}>
         {[modelDescription(modelSelection, provider), effort].filter(Boolean).join(" · ")}
       </Text>
@@ -319,16 +351,32 @@ export function ProviderSubagentBar({
 }
 
 const styles = StyleSheet.create({
-  control: { minHeight: 44, justifyContent: "center" },
-  children: { maxHeight: 220 },
+  control: {
+    minHeight: 44,
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    gap: spacing.sm,
+  },
+  children: { maxHeight: 220, paddingHorizontal: spacing.md, borderRadius: 16 },
+  grow: { flex: 1 },
+  summary: { flexDirection: "row", alignItems: "center", gap: spacing.sm },
+  status: {
+    fontSize: 12,
+    fontWeight: "600",
+    paddingHorizontal: spacing.sm,
+    paddingVertical: 3,
+    borderRadius: 10,
+    overflow: "hidden",
+  },
   child: {
     flexDirection: "row",
     alignItems: "center",
     gap: 8,
-    borderTopWidth: StyleSheet.hairlineWidth,
-    paddingVertical: 3,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    paddingVertical: spacing.sm,
   },
   childLink: { flex: 1, minHeight: 44, justifyContent: "center", gap: 3 },
-  name: { fontWeight: "600" },
+  name: { fontSize: 15, fontWeight: "600" },
   providerBar: { padding: 16, gap: 4, borderTopWidth: StyleSheet.hairlineWidth },
 });

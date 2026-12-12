@@ -35,6 +35,7 @@ import {
 import { browserStyles, spacing, useBrowserColors, withAlpha } from "./browserRows.tsx";
 import { HtmlRenderView } from "./HtmlRenderView.tsx";
 import { MarkdownText } from "./MarkdownText.tsx";
+import type { MessageControls, RewindTarget } from "./threadControls.ts";
 import { ThreadResponseCard } from "./threadResponseCard.tsx";
 import {
   buildTimelineRows,
@@ -54,6 +55,14 @@ type LoadTurnItem = (
 type PeerReferences = {
   readonly viaEnvironmentId: EnvironmentId;
   readonly links: readonly PeerLinkName[];
+};
+
+/** Rewind and fork actions for message rows, keyed by row key. */
+export type MessageActions = {
+  readonly controls: ReadonlyMap<string, MessageControls>;
+  readonly isBusy: boolean;
+  readonly rewind: (target: RewindTarget) => void;
+  readonly fork: (runId: RunId) => void;
 };
 
 const MONOSPACE = Platform.select({ ios: "Menlo", default: "monospace" });
@@ -80,6 +89,7 @@ export function ThreadTimeline({
   childResponses,
   peerReferences,
   showUsageLimitNotice = false,
+  messageActions,
 }: {
   readonly view: ThreadView;
   readonly offlineItems?: readonly OrchestrationV2ProjectedTurnItem[];
@@ -92,6 +102,7 @@ export function ThreadTimeline({
   readonly childResponses?: ReactNode;
   readonly peerReferences?: PeerReferences;
   readonly showUsageLimitNotice?: boolean;
+  readonly messageActions?: MessageActions;
 }) {
   const colors = useBrowserColors();
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set());
@@ -173,6 +184,9 @@ export function ThreadTimeline({
     switch (row.kind) {
       case "message": {
         const { item } = row;
+        const controls = messageActions?.controls.get(row.key);
+        const rewind = controls?.rewind;
+        const forkRunId = controls?.forkRunId;
         if (item.type === "user_message") {
           return (
             <View style={styles.userRow}>
@@ -190,6 +204,16 @@ export function ThreadTimeline({
                   </View>
                 ))}
               </View>
+              {messageActions && rewind && (
+                <MessageAction
+                  icon="arrow.uturn.backward"
+                  label="Rewind"
+                  accessibilityLabel="Rewind to this message"
+                  align="end"
+                  disabled={messageActions.isBusy}
+                  onPress={() => messageActions.rewind(rewind)}
+                />
+              )}
             </View>
           );
         }
@@ -204,6 +228,16 @@ export function ThreadTimeline({
               />
             )}
             {peerReferences && <PeerReferenceLinks text={item.text} peers={peerReferences} />}
+            {messageActions && forkRunId && (
+              <MessageAction
+                icon="arrow.triangle.branch"
+                label="Fork"
+                accessibilityLabel="Fork a new thread from this reply"
+                align="start"
+                disabled={messageActions.isBusy}
+                onPress={() => messageActions.fork(forkRunId)}
+              />
+            )}
           </View>
         );
       }
@@ -295,6 +329,7 @@ export function ThreadTimeline({
       data={rows}
       keyExtractor={(row) => row.key}
       renderItem={({ item }) => renderRow(item)}
+      extraData={messageActions}
       contentContainerStyle={[browserStyles.content, styles.listContent]}
       maintainVisibleContentPosition={{ minIndexForVisible: 1 }}
       keyboardShouldPersistTaps="handled"
@@ -350,6 +385,46 @@ export function ThreadTimeline({
         ) : undefined
       }
     />
+  );
+}
+
+/** A small labeled action under a message, such as Rewind or Fork. */
+function MessageAction({
+  icon,
+  label,
+  accessibilityLabel,
+  align,
+  disabled,
+  onPress,
+}: {
+  readonly icon: SFSymbol;
+  readonly label: string;
+  readonly accessibilityLabel: string;
+  readonly align: "start" | "end";
+  readonly disabled: boolean;
+  readonly onPress: () => void;
+}) {
+  const colors = useBrowserColors();
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={accessibilityLabel}
+      accessibilityState={{ disabled }}
+      disabled={disabled}
+      hitSlop={6}
+      onPress={onPress}
+      // Hug the label on the message's side, so the row is not one wide touch target.
+      style={({ pressed }) => [
+        styles.messageAction,
+        {
+          alignSelf: align === "end" ? "flex-end" : "flex-start",
+          opacity: disabled ? 0.4 : pressed ? 0.6 : 1,
+        },
+      ]}
+    >
+      <SymbolView name={icon} size={12} weight="medium" tintColor={colors.muted} />
+      <Text style={[styles.messageActionLabel, { color: colors.muted }]}>{label}</Text>
+    </Pressable>
   );
 }
 
@@ -705,6 +780,14 @@ const styles = StyleSheet.create({
   },
   attachment: { flexDirection: "row", alignItems: "center", gap: 6 },
   attachmentName: { flexShrink: 1, fontSize: 14 },
+  messageAction: {
+    minHeight: 32,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: spacing.xs,
+    paddingHorizontal: spacing.xs,
+  },
+  messageActionLabel: { fontSize: 13, fontWeight: "500" },
   assistant: { gap: spacing.sm },
   streaming: { alignSelf: "flex-start" },
   card: {

@@ -1,4 +1,5 @@
 // Keeps only visible file cards and one page of the expanded patch mounted.
+import { SymbolView } from "expo-symbols";
 import { useMemo, useState, type ReactElement } from "react";
 import {
   FlatList,
@@ -11,7 +12,8 @@ import {
   View,
 } from "react-native";
 
-import { browserStyles, useBrowserColors } from "./browserRows.tsx";
+import { browserStyles, spacing, useBrowserColors } from "./browserRows.tsx";
+import { SyntaxText } from "./syntaxText.tsx";
 import { ThreadActionButton } from "./threadActionButton.tsx";
 import { readDiffPage, type ChangedFile } from "./threadChanges.ts";
 
@@ -43,32 +45,39 @@ export function ThreadChangesList({
       renderItem={({ item }) => {
         const expanded = item.key === expandedKey;
         return (
-          <View style={[styles.file, { borderColor: colors.line }]}>
+          <View style={[styles.file, { backgroundColor: colors.card }]}>
             <Pressable
               accessibilityRole="button"
               accessibilityState={{ expanded }}
-              accessibilityLabel={`${item.path}, ${item.kind}, ${item.additions} additions, ${item.deletions} deletions`}
+              accessibilityLabel={`${item.path}, ${item.kind}${item.previousPath ? ` from ${item.previousPath}` : ""}, ${item.additions} additions, ${item.deletions} deletions`}
               onPress={() => setExpandedKey(expanded ? null : item.key)}
-              style={({ pressed }) => [styles.fileButton, pressed && { opacity: 0.6 }]}
+              style={({ pressed }) => [
+                styles.fileButton,
+                pressed && { backgroundColor: colors.raised },
+              ]}
             >
               <View style={styles.fileDescription}>
                 <Text style={[styles.path, { color: colors.text }]}>{item.path}</Text>
-                <Text style={{ color: colors.muted }}>
-                  {item.kind}
-                  {item.previousPath ? ` from ${item.previousPath}` : ""}
-                  {" · +"}
-                  {item.additions} −{item.deletions}
-                </Text>
+                <View style={styles.metadata}>
+                  <Text style={[styles.kind, { color: colors.muted }]}>
+                    {item.kind}
+                    {item.previousPath ? ` from ${item.previousPath}` : ""}
+                  </Text>
+                  <DiffCounts additions={item.additions} deletions={item.deletions} />
+                </View>
               </View>
-              <Text
-                accessibilityElementsHidden
-                importantForAccessibility="no"
-                style={{ color: colors.muted }}
-              >
-                {expanded ? "▾" : "▸"}
-              </Text>
+              <SymbolView
+                name={
+                  expanded
+                    ? { ios: "chevron.down", android: "expand_more" }
+                    : { ios: "chevron.right", android: "chevron_right" }
+                }
+                size={13}
+                weight="semibold"
+                tintColor={colors.muted}
+              />
             </Pressable>
-            {expanded && <FileDiff patch={item.patch} />}
+            {expanded && <FileDiff path={item.path} patch={item.patch} />}
           </View>
         );
       }}
@@ -76,7 +85,22 @@ export function ThreadChangesList({
   );
 }
 
-function FileDiff({ patch }: { readonly patch: string }) {
+/** Keeps Git totals and individual file counts aligned and readable without color. */
+export function DiffCounts({ additions, deletions }: Pick<ChangedFile, "additions" | "deletions">) {
+  const colors = useBrowserColors();
+  return (
+    <Text
+      accessibilityLabel={`${additions} additions, ${deletions} deletions`}
+      style={styles.counts}
+    >
+      <Text style={{ color: colors.online }}>+{additions}</Text>
+      {"  "}
+      <Text style={{ color: colors.danger }}>−{deletions}</Text>
+    </Text>
+  );
+}
+
+function FileDiff({ patch, path }: Pick<ChangedFile, "patch" | "path">) {
   const colors = useBrowserColors();
   const isDark = useColorScheme() === "dark";
   const palette = {
@@ -86,7 +110,7 @@ function FileDiff({ patch }: { readonly patch: string }) {
     removed: isDark
       ? { color: "#ffc2c2", backgroundColor: "#462529" }
       : { color: "#92232b", backgroundColor: "#ffebed" },
-    context: { color: colors.text, backgroundColor: colors.background },
+    context: { color: colors.text, backgroundColor: colors.card },
     header: { color: colors.muted, backgroundColor: colors.background },
   };
   const [pagination, setPagination] = useState<{
@@ -107,7 +131,7 @@ function FileDiff({ patch }: { readonly patch: string }) {
         horizontal
         directionalLockEnabled
         nestedScrollEnabled
-        style={[styles.horizontal, { borderColor: colors.line }]}
+        style={{ borderTopWidth: StyleSheet.hairlineWidth, borderColor: colors.line }}
         contentContainerStyle={styles.diffContent}
       >
         {rows.map((row) => {
@@ -115,7 +139,15 @@ function FileDiff({ patch }: { readonly patch: string }) {
           const newLine = (row.newLine?.toString() ?? "").padStart(6);
           return (
             <Text key={row.offset} style={[styles.code, palette[row.kind]]} numberOfLines={1}>
-              {`${oldLine} ${newLine} ${row.isContinuation ? "↪" : " "} ${row.text}`}
+              {`${oldLine} ${newLine} ${row.isContinuation ? "↪" : " "} `}
+              {row.kind === "header" || row.isContinuation ? (
+                row.text
+              ) : (
+                <>
+                  {row.text[0]}
+                  <SyntaxText text={row.text.slice(1)} hint={path} />
+                </>
+              )}
             </Text>
           );
         })}
@@ -140,18 +172,25 @@ function FileDiff({ patch }: { readonly patch: string }) {
 }
 
 const styles = StyleSheet.create({
-  file: { borderBottomWidth: StyleSheet.hairlineWidth },
+  file: {
+    marginBottom: spacing.sm,
+    borderRadius: 18,
+    borderCurve: "continuous",
+    overflow: "hidden",
+  },
   fileButton: {
-    minHeight: 52,
-    paddingVertical: 10,
+    paddingVertical: spacing.md,
+    paddingHorizontal: spacing.lg,
     flexDirection: "row",
     alignItems: "center",
-    gap: 10,
+    gap: spacing.md,
   },
-  fileDescription: { gap: 4, flex: 1 },
-  path: { fontSize: 15, fontWeight: "600" },
-  diff: { gap: 8, paddingBottom: 12 },
-  horizontal: { borderWidth: StyleSheet.hairlineWidth, borderRadius: 6 },
+  fileDescription: { gap: spacing.xs, flex: 1 },
+  path: { fontSize: 16, fontWeight: "600" },
+  metadata: { flexDirection: "row", flexWrap: "wrap", gap: spacing.sm, alignItems: "center" },
+  kind: { fontSize: 14 },
+  counts: { fontSize: 14, fontWeight: "600", fontVariant: ["tabular-nums"] },
+  diff: { gap: spacing.sm, paddingBottom: spacing.sm },
   diffContent: { flexDirection: "column", flexGrow: 1, paddingVertical: 6 },
   code: {
     fontFamily: Platform.select({ ios: "Menlo", default: "monospace" }),
@@ -159,6 +198,12 @@ const styles = StyleSheet.create({
     paddingHorizontal: 8,
     lineHeight: 19,
   },
-  pageControls: { flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8 },
-  noPatch: { paddingBottom: 12 },
+  pageControls: {
+    paddingHorizontal: spacing.md,
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: 8,
+  },
+  noPatch: { paddingHorizontal: spacing.lg, paddingBottom: spacing.md },
 });

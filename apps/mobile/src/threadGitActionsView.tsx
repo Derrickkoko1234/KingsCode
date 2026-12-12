@@ -1,3 +1,4 @@
+import { BottomSheetFlatList } from "@gorhom/bottom-sheet";
 import {
   deriveThreadStructureRuntime,
   threadRuntimeHasInterruptibleRun,
@@ -14,19 +15,26 @@ import {
   type VcsStatusResult,
 } from "@t3tools/contracts";
 import { randomUUID } from "expo-crypto";
+import { SymbolView } from "expo-symbols";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Alert, StyleSheet, Text, TextInput, View } from "react-native";
 
-import { useBrowserColors } from "./browserRows.tsx";
+import { AppBottomSheet } from "./AppBottomSheet.tsx";
+import { spacing, useBrowserColors } from "./browserRows.tsx";
+import { readStageableHunks, type GitHunk } from "./gitHunks.ts";
 import { ThreadActionButton } from "./threadActionButton.tsx";
+import { DiffCounts } from "./threadChangesView.tsx";
 import { ThreadBranchSheet } from "./threadBranchSheet.tsx";
 import { ThreadPullRequestCard, type ThreadPullRequestMetadata } from "./threadPullRequestCard.tsx";
 import {
   actionIncludesCommit,
   availableGitActions,
   branchSwitchTarget,
+  commitFilePathsError,
+  deselectAfterStagingHunk,
   gitActionProgressLabel,
 } from "./threadGitActions.ts";
+import { ThreadGitHunks } from "./threadGitActionsHunks.tsx";
 import type { ThreadSession } from "./watchThread.ts";
 
 const ACTION_LABELS: Record<GitStackedAction, string> = {
@@ -120,8 +128,23 @@ export function ThreadGitActions({
     readonly revision: number;
     readonly status: VcsStatusResult | null;
   }>();
+  const [selection, setSelection] = useState<{
+    cwd: string;
+    branch: string | null;
+    paths: Set<string>;
+  }>();
+  // Hunks staged from this screen, by file. The diff against HEAD can't show what is staged.
+  const [stagedHunks, setStagedHunks] = useState<{
+    cwd: string;
+    branch: string | null;
+    hunks: ReadonlyMap<string, ReadonlySet<string>>;
+  }>();
+  const [hunkPath, setHunkPath] = useState<string>();
   const [commitMessage, setCommitMessage] = useState("");
-  const [sheet, setSheet] = useState<Pick<Checkout, "session" | "cwd">>();
+  const [commitOnNewBranch, setCommitOnNewBranch] = useState(false);
+  const [sheet, setSheet] = useState<
+    Pick<Checkout, "session" | "cwd"> & { kind: "files" | "branches" }
+  >();
   const [progress, setProgress] = useState<string>();
   const [result, setResult] = useState<{ readonly message: string; readonly failed: boolean }>();
   const running = useRef(false);
@@ -139,6 +162,16 @@ export function ThreadGitActions({
   const status =
     snapshot?.session === session && snapshot?.cwd === cwd && snapshot?.revision === statusRevision
       ? snapshot.status
+      : undefined;
+  const selected =
+    selection && selection.cwd === cwd && selection.branch === status?.refName
+      ? selection.paths
+      : undefined;
+  // Keep stale selections intact so commitFilePathsError can reject them before the request.
+  const selectedPaths = selected ? [...selected] : undefined;
+  const hunksStagedHere =
+    stagedHunks && stagedHunks.cwd === cwd && stagedHunks.branch === status?.refName
+      ? stagedHunks.hunks
       : undefined;
   const runtime = projection ? deriveThreadStructureRuntime(projection) : null;
   const checkout: Checkout | null =
@@ -171,11 +204,23 @@ export function ThreadGitActions({
   const mergeRun = mergeTarget && projection ? resolveLatestMergeBackRun(projection) : null;
   const disabled = busy || checkout === null;
 
+  const currentSheet =
+    checkout && sheet?.session === checkout.session && sheet.cwd === checkout.cwd
+      ? sheet.kind
+      : undefined;
+
+  function openSheet(kind: "files" | "branches") {
+    if (checkout && !running.current)
+      setSheet({ kind, session: checkout.session, cwd: checkout.cwd });
+  }
+
   function runAction(
     initial: Checkout,
     label: string,
     execute: (current: () => Checkout) => Promise<string | undefined>,
     confirmation?: Confirmation,
+    // The daemon pushes status after staging. Resubscribing would close the file picker.
+    shouldResubscribeStatus = true,
   ) {
     if (running.current || !latest.current) return;
     running.current = true;
@@ -217,7 +262,7 @@ export function ThreadGitActions({
         setBusy(false);
         setProgress(undefined);
         // A stacked action can fail after committing or pushing. Read the stream again either way.
-        if (started) setStatusRevision((revision) => revision + 1);
+        if (started && shouldResubscribeStatus) setStatusRevision((revision) => revision + 1);
       }
     })();
   }
@@ -226,8 +271,12 @@ export function ThreadGitActions({
     if (!checkout) return;
     const label = ACTION_LABELS[action];
     const refName = checkout.status.refName;
+    // The daemon only creates the branch when the action commits, as web requires.
+    const featureBranch = commitOnNewBranch && actionIncludesCommit(action);
     const confirmation =
-      refName && requiresDefaultBranchConfirmation(action, checkout.status.isDefaultRef)
+      refName &&
+      !featureBranch &&
+      requiresDefaultBranchConfirmation(action, checkout.status.isDefaultRef)
         ? {
             title: `${label} on the default branch?`,
             message: `This will ${label.toLowerCase()} on “${refName}”.`,
@@ -238,14 +287,22 @@ export function ThreadGitActions({
       checkout,
       label,
       async (current) => {
-        const { session, cwd, projection, status } = current();
+        const active = current();
+        const { session, cwd, projection, status } = active;
         if (
           !availableGitActions(status).stacked.includes(action) ||
-          (requiresDefaultBranchConfirmation(action, status.isDefaultRef) && !confirmation)
+          (!featureBranch &&
+            requiresDefaultBranchConfirmation(action, status.isDefaultRef) &&
+            !confirmation)
         ) {
           throw new Error("This Git action is no longer available.");
         }
         const message = actionIncludesCommit(action) ? commitMessage.trim() : "";
+        const stagedOnly = actionIncludesCommit(action) && selected?.size === 0;
+        const filePaths = actionIncludesCommit(action) && !stagedOnly ? selectedPaths : undefined;
+        const filePathsError =
+          filePaths && commitFilePathsError(filePaths, status.workingTree.files);
+        if (filePathsError) throw new Error(filePathsError);
         const outcome = await session.runGitAction(
           {
             actionId: randomUUID(),
@@ -254,10 +311,22 @@ export function ThreadGitActions({
             threadId: projection.thread.id,
             projectId: projection.thread.projectId,
             ...(message && { commitMessage: message }),
+            ...(featureBranch && { featureBranch }),
+            ...(stagedOnly && { stagedOnly }),
+            ...(filePaths && { filePaths }),
           },
           (event) => setProgress(gitActionProgressLabel(event)),
         );
-        if (outcome.commit.status === "created") setCommitMessage("");
+        if (outcome.commit.status === "created") {
+          setCommitMessage("");
+          setSelection(undefined);
+          setStagedHunks(undefined);
+          setCommitOnNewBranch(false);
+        }
+        // Follow the new branch as web does. The checkout itself has already switched.
+        if (outcome.branch.status === "created" && outcome.branch.name) {
+          await updateThreadCheckout(active, outcome.branch.name, active.worktreePath);
+        }
         return [
           outcome.toast.title,
           outcome.toast.description ?? outcome.commit.subject,
@@ -267,6 +336,54 @@ export function ThreadGitActions({
           .join("\n");
       },
       confirmation,
+    );
+  }
+
+  function stageHunk(path: string, hunk: GitHunk) {
+    if (!checkout) return;
+    runAction(
+      checkout,
+      "Staging hunk…",
+      async (current) => {
+        const { session, cwd, status } = current();
+        if (!status.workingTree.files.some((file) => file.path === path)) {
+          throw new Error("This file no longer has changes. Review Git status and try again.");
+        }
+        // Read the diff again so a hunk edited on the computer is never staged from a stale view.
+        const latestHunks = readStageableHunks(
+          (await session.readWorkingTreeFileDiff(cwd, path)).sources,
+          path,
+        );
+        const latestHunk =
+          "hunks" in latestHunks
+            ? latestHunks.hunks.find((item) => item.text === hunk.text)
+            : undefined;
+        if (!latestHunk) {
+          throw new Error("This hunk changed on your computer. Review it again before staging.");
+        }
+        const { refName } = current().status;
+        // `git apply --cached` only adds to the index, so earlier staged changes stay staged.
+        await session.stageGitHunk({ cwd, patch: latestHunk.patch });
+        setStagedHunks((previous) => {
+          const hunks = new Map<string, ReadonlySet<string>>(
+            previous?.cwd === cwd && previous.branch === refName ? previous.hunks : undefined,
+          );
+          hunks.set(path, new Set(hunks.get(path)).add(hunk.text));
+          return { cwd, branch: refName, hunks };
+        });
+        setSelection((previous) => ({
+          cwd,
+          branch: refName,
+          paths: deselectAfterStagingHunk(
+            previous?.cwd === cwd && previous.branch === refName ? previous.paths : undefined,
+            status.workingTree.files,
+            path,
+          ),
+        }));
+        return `Staged a hunk of ${path}. The file is deselected so the commit keeps only its staged hunks.`;
+      },
+      undefined,
+      false,
     );
   }
 
@@ -390,35 +507,152 @@ export function ThreadGitActions({
     );
   }
 
-  return (
+  // Shown in the panel and in the file picker, which covers the panel while hunks are staged.
+  const feedback = (
     <>
-      <Text style={{ color: colors.muted }}>
-        {status?.isRepo === false
-          ? "No Git repository"
-          : status
-            ? (status.refName ?? "Detached HEAD")
-            : (branch ?? "Branch unavailable")}
-      </Text>
-      {pullRequestMetadata && (
-        <ThreadPullRequestCard
-          environmentId={environmentId}
-          thread={pullRequestMetadata}
-          status={status ?? null}
-          session={session}
-          busy={busy}
-        />
+      {progress && (
+        <Text accessibilityLiveRegion="polite" style={{ color: colors.muted }}>
+          {progress}
+        </Text>
       )}
+      {result && (
+        <Text
+          accessibilityRole={result.failed ? "alert" : undefined}
+          accessibilityLiveRegion="polite"
+          selectable
+          style={{ color: result.failed ? colors.action : colors.online }}
+        >
+          {result.message}
+        </Text>
+      )}
+    </>
+  );
+
+  return (
+    <View style={[styles.panel, { backgroundColor: colors.card }]}>
+      <View style={styles.branch}>
+        <SymbolView
+          name={{ ios: "arrow.triangle.branch", android: "fork_right" }}
+          tintColor={colors.accent}
+          size={24}
+        />
+        <View style={styles.branchInfo}>
+          <Text style={[styles.branchName, { color: colors.text }]}>
+            {status?.isRepo === false
+              ? "No Git repository"
+              : status
+                ? (status.refName ?? "Detached HEAD")
+                : (branch ?? "Branch unavailable")}
+          </Text>
+          {status?.isRepo && (
+            <Text style={{ color: colors.muted }}>
+              {status.hasUpstream
+                ? `${status.aheadCount} ahead · ${status.behindCount} behind`
+                : "No upstream branch"}
+            </Text>
+          )}
+        </View>
+      </View>
       {status?.isRepo && (
         <>
-          <Text style={{ color: colors.muted }}>
-            {status.hasUpstream
-              ? `${status.aheadCount} ahead · ${status.behindCount} behind`
-              : "No upstream branch"}
-          </Text>
-          <Text style={{ color: colors.muted }}>
-            Working tree · {status.workingTree.files.length} changed · +
-            {status.workingTree.insertions} −{status.workingTree.deletions}
-          </Text>
+          <View style={styles.actions}>
+            <Text style={{ color: colors.text }}>
+              Working tree · {status.workingTree.files.length} changed
+            </Text>
+            <DiffCounts
+              additions={status.workingTree.insertions}
+              deletions={status.workingTree.deletions}
+            />
+          </View>
+          {stacked.some(actionIncludesCommit) && status.workingTree.files.length > 0 && (
+            <ThreadActionButton
+              label={
+                selectedPaths?.length === 0
+                  ? "Commit staged changes only"
+                  : selectedPaths
+                    ? `Stage ${selectedPaths.length} of ${status.workingTree.files.length} files`
+                    : "Stage all files"
+              }
+              detail="Choose files to stage when committing, or stage single hunks now. Already staged changes are included."
+              disabled={disabled}
+              onPress={() => openSheet("files")}
+            />
+          )}
+          {checkout && currentSheet === "files" && (
+            <AppBottomSheet size="expandable" onClose={() => setSheet(undefined)}>
+              <View style={styles.picker}>
+                <View style={styles.actions}>
+                  <Text
+                    accessibilityRole="header"
+                    style={[styles.branchName, styles.grow, { color: colors.text }]}
+                  >
+                    Stage on commit
+                  </Text>
+                  <ThreadActionButton label="Done" onPress={() => setSheet(undefined)} />
+                </View>
+                <View style={styles.actions}>
+                  <ThreadActionButton label="Select all" onPress={() => setSelection(undefined)} />
+                  <ThreadActionButton
+                    label="Staged only"
+                    onPress={() =>
+                      setSelection({ cwd: checkout.cwd, branch: status.refName, paths: new Set() })
+                    }
+                  />
+                </View>
+                <Text style={{ color: colors.muted }}>
+                  Changes already staged on your computer will also be committed. Staging a hunk
+                  deselects its file so the rest of the file stays out of the commit.
+                </Text>
+                {feedback}
+                <BottomSheetFlatList
+                  contentContainerStyle={styles.choices}
+                  data={status.workingTree.files}
+                  keyExtractor={(file) => file.path}
+                  renderItem={({ item }) => {
+                    const stagedTexts = hunksStagedHere?.get(item.path);
+                    const showsHunks = hunkPath === item.path;
+                    return (
+                      <View style={styles.choice}>
+                        <ThreadActionButton
+                          role="checkbox"
+                          label={stagedTexts ? `${item.path} · hunks staged` : item.path}
+                          detail={
+                            stagedTexts
+                              ? "Selecting it also stages the rest of the file."
+                              : undefined
+                          }
+                          checked={selected?.has(item.path) ?? true}
+                          onPress={() => {
+                            const paths = new Set(
+                              selected ?? status.workingTree.files.map((file) => file.path),
+                            );
+                            if (paths.has(item.path)) paths.delete(item.path);
+                            else paths.add(item.path);
+                            setSelection({ cwd: checkout.cwd, branch: status.refName, paths });
+                          }}
+                        />
+                        <ThreadActionButton
+                          label={showsHunks ? "Hide hunks" : "Stage hunks…"}
+                          accessibilityLabel={`${showsHunks ? "Hide" : "Show"} hunks of ${item.path}`}
+                          onPress={() => setHunkPath(showsHunks ? undefined : item.path)}
+                        />
+                        {showsHunks && (
+                          <ThreadGitHunks
+                            session={checkout.session}
+                            cwd={checkout.cwd}
+                            path={item.path}
+                            disabled={disabled}
+                            isStaged={(hunk) => stagedTexts?.has(hunk.text) ?? false}
+                            onStage={(hunk) => stageHunk(item.path, hunk)}
+                          />
+                        )}
+                      </View>
+                    );
+                  }}
+                />
+              </View>
+            </AppBottomSheet>
+          )}
           {stacked.some(actionIncludesCommit) && (
             <TextInput
               accessibilityLabel="Commit message, optional"
@@ -428,9 +662,25 @@ export function ThreadGitActions({
               onChangeText={setCommitMessage}
               placeholder="Commit message (leave blank to auto-generate)"
               placeholderTextColor={colors.muted}
-              style={[styles.input, { color: colors.text, borderColor: colors.line }]}
+              style={[styles.input, { color: colors.text, backgroundColor: colors.background }]}
               value={commitMessage}
             />
+          )}
+          {stacked.some(actionIncludesCommit) && (
+            <ThreadActionButton
+              role="checkbox"
+              label="Commit on a new branch"
+              detail="Creates and switches to a new feature branch before committing, so nothing lands on the current branch."
+              checked={commitOnNewBranch}
+              disabled={disabled}
+              onPress={() => setCommitOnNewBranch((value) => !value)}
+            />
+          )}
+          {selected?.size === 0 && (
+            <Text style={{ color: colors.muted }}>
+              Only changes already staged on your computer will be committed, including hunks staged
+              here.
+            </Text>
           )}
           <View style={styles.actions}>
             {stacked.map((action) => (
@@ -462,10 +712,7 @@ export function ThreadGitActions({
             <ThreadActionButton
               label="Branches"
               disabled={disabled}
-              onPress={() => {
-                if (checkout && !running.current)
-                  setSheet({ session: checkout.session, cwd: checkout.cwd });
-              }}
+              onPress={() => openSheet("branches")}
             />
             {mergeTarget && (
               <ThreadActionButton
@@ -495,22 +742,17 @@ export function ThreadGitActions({
           />
         </View>
       )}
-      {progress && (
-        <Text accessibilityLiveRegion="polite" style={{ color: colors.muted }}>
-          {progress}
-        </Text>
+      {feedback}
+      {pullRequestMetadata && (
+        <ThreadPullRequestCard
+          environmentId={environmentId}
+          thread={pullRequestMetadata}
+          status={status ?? null}
+          session={session}
+          busy={busy}
+        />
       )}
-      {result && (
-        <Text
-          accessibilityRole={result.failed ? "alert" : undefined}
-          accessibilityLiveRegion="polite"
-          selectable
-          style={{ color: result.failed ? colors.action : colors.online }}
-        >
-          {result.message}
-        </Text>
-      )}
-      {checkout && sheet?.session === checkout.session && sheet.cwd === checkout.cwd && (
+      {checkout && currentSheet === "branches" && (
         <ThreadBranchSheet
           session={checkout.session}
           cwd={checkout.cwd}
@@ -527,11 +769,25 @@ export function ThreadGitActions({
           }
         />
       )}
-    </>
+    </View>
   );
 }
 
 const styles = StyleSheet.create({
+  picker: { flex: 1, padding: spacing.lg, gap: spacing.md },
+  grow: { flex: 1 },
+  choices: { gap: spacing.sm, paddingBottom: spacing.xxl },
+  choice: { gap: spacing.xs },
+  panel: { padding: spacing.lg, gap: spacing.md, borderRadius: 18, borderCurve: "continuous" },
+  branch: { flexDirection: "row", gap: spacing.md, alignItems: "center" },
+  branchInfo: { flex: 1, gap: 2 },
+  branchName: { fontSize: 17, fontWeight: "600" },
   actions: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 },
-  input: { minHeight: 52, borderWidth: 1, borderRadius: 8, padding: 10, textAlignVertical: "top" },
+  input: {
+    minHeight: 74,
+    fontSize: 16,
+    borderRadius: 12,
+    padding: spacing.md,
+    textAlignVertical: "top",
+  },
 });

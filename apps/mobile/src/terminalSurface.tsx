@@ -1,4 +1,5 @@
 // Mounts the terminal page and binds its bridge to one daemon attachment at a time.
+import AsyncStorage from "@react-native-async-storage/async-storage";
 import {
   chunkTerminalWrite,
   skipTerminalSnapshotContinuation,
@@ -12,21 +13,29 @@ import { useEffect, useRef, useState } from "react";
 import { ScrollView, StyleSheet, Text, View } from "react-native";
 import { WebView, type WebViewMessageEvent } from "react-native-webview";
 
-import { useBrowserColors } from "./browserRows.tsx";
+import { spacing, useBrowserColors } from "./browserRows.tsx";
 import {
   encodeTerminalControl,
   encodeTerminalOutput,
   encodeTerminalShortcut,
+  parseHiddenShortcuts,
   parseTerminalMessage,
   terminalShortcuts,
   type TerminalGrid,
   type TerminalShortcut,
+  type TerminalToolbarKey,
 } from "./terminalBridge.ts";
 import { TERMINAL_ORIGIN, terminalPage } from "./terminalPage.ts";
 import { ThreadActionButton } from "./threadActionButton.tsx";
 import type { ThreadSession } from "./watchThread.ts";
 
 const shortcutKeys = Object.keys(terminalShortcuts) as TerminalShortcut[];
+const toolbarKeys: TerminalToolbarKey[] = [
+  ...shortcutKeys.slice(0, 2),
+  "Control",
+  ...shortcutKeys.slice(2),
+];
+const hiddenShortcutsKey = "kingscode.terminal.hidden-shortcuts.v1";
 const allowedOrigins = [TERMINAL_ORIGIN];
 
 type AttachmentStatus = {
@@ -62,6 +71,28 @@ export function TerminalSurface({
   );
   const stickyControl = useRef(false);
   const [hasControl, setHasControl] = useState(false);
+  const [hidden, setHidden] = useState<TerminalToolbarKey[]>();
+  const [isEditing, setIsEditing] = useState(false);
+  const [isSaving, setIsSaving] = useState(false);
+  const [preferenceError, setPreferenceError] = useState<string>();
+
+  useEffect(() => {
+    let active = true;
+    void AsyncStorage.getItem(hiddenShortcutsKey).then(
+      (value) => {
+        if (active) setHidden(parseHiddenShortcuts(value));
+      },
+      () => {
+        if (!active) return;
+        setHidden([]);
+        setPreferenceError("Could not load shortcut preferences.");
+      },
+    );
+    return () => {
+      active = false;
+    };
+  }, []);
+
   const [isReady, setIsReady] = useState(false);
   const [pageFailed, setPageFailed] = useState(false);
   const [pageVersion, setPageVersion] = useState(0);
@@ -77,7 +108,7 @@ export function TerminalSurface({
     setHasControl(false);
   }, [canWrite]);
 
-  const { background, text, line } = colors;
+  const { card: background, text, line } = colors;
   useEffect(() => {
     if (!isReady) return;
     webView.current?.injectJavaScript(
@@ -260,8 +291,60 @@ export function TerminalSurface({
     }
   }
 
-  function renderShortcut(key: TerminalShortcut) {
-    const { label, name } = terminalShortcuts[key];
+  async function editShortcuts() {
+    if (!hidden || isSaving) return;
+    setPreferenceError(undefined);
+    if (!isEditing) {
+      updateControl(false);
+      setIsEditing(true);
+      return;
+    }
+    setIsSaving(true);
+    try {
+      await AsyncStorage.setItem(hiddenShortcutsKey, JSON.stringify(hidden));
+    } catch {
+      setPreferenceError(
+        "Shortcut changes apply only to this terminal. Could not save preferences.",
+      );
+    } finally {
+      setIsEditing(false);
+      setIsSaving(false);
+    }
+  }
+
+  function renderShortcut(key: TerminalToolbarKey) {
+    const { label, name } =
+      key === "Control" ? { label: "Ctrl", name: "Control" } : terminalShortcuts[key];
+    if (isEditing && hidden) {
+      const visible = !hidden.includes(key);
+      return (
+        <ThreadActionButton
+          key={key}
+          label={label}
+          accessibilityLabel={`Show ${name}`}
+          role="checkbox"
+          checked={visible}
+          disabled={isSaving}
+          onPress={() =>
+            setHidden(visible ? [...hidden, key] : hidden.filter((item) => item !== key))
+          }
+        />
+      );
+    }
+    if (hidden?.includes(key)) return null;
+    if (key === "Control") {
+      return (
+        <ThreadActionButton
+          key={key}
+          label={label}
+          accessibilityLabel="Control for next key"
+          role="checkbox"
+          checked={hasControl}
+          disabled={!canWrite}
+          onPress={() => updateControl(!stickyControl.current)}
+        />
+      );
+    }
     return (
       <ThreadActionButton
         key={key}
@@ -305,7 +388,7 @@ export function TerminalSurface({
           key={pageVersion}
           ref={webView}
           source={terminalPage}
-          style={{ backgroundColor: colors.background }}
+          style={{ backgroundColor: background }}
           accessibilityLabel={`Interactive terminal ${terminal.terminalId}`}
           originWhitelist={allowedOrigins}
           onShouldStartLoadWithRequest={({ url }) =>
@@ -327,7 +410,7 @@ export function TerminalSurface({
         />
       )}
       {!pageFailed && statusMessage && (
-        <View style={[styles.status, { borderColor: colors.line }]}>
+        <View style={[styles.status, { backgroundColor: colors.card, borderColor: colors.line }]}>
           <Text
             accessibilityLiveRegion="polite"
             style={[styles.statusText, { color: colors.text }]}
@@ -350,37 +433,42 @@ export function TerminalSurface({
           )}
         </View>
       )}
-      <ScrollView
-        horizontal
-        style={[styles.toolbar, { borderColor: colors.line }]}
-        contentContainerStyle={styles.shortcuts}
-        keyboardShouldPersistTaps="always"
-      >
-        {shortcutKeys.slice(0, 2).map(renderShortcut)}
+      {preferenceError && (
+        <Text accessibilityRole="alert" style={{ color: colors.danger }}>
+          {preferenceError}
+        </Text>
+      )}
+      <View style={styles.toolbar}>
+        <ScrollView
+          horizontal
+          style={styles.shortcutScroll}
+          contentContainerStyle={styles.shortcuts}
+          keyboardShouldPersistTaps="always"
+        >
+          {toolbarKeys.map(renderShortcut)}
+        </ScrollView>
         <ThreadActionButton
-          label="Ctrl"
-          accessibilityLabel="Control for next key"
-          role="checkbox"
-          checked={hasControl}
-          disabled={!canWrite}
-          onPress={() => updateControl(!stickyControl.current)}
+          label={isEditing ? "Done" : "Edit"}
+          accessibilityLabel={isEditing ? "Save visible shortcuts" : "Edit visible shortcuts"}
+          disabled={!hidden || isSaving}
+          onPress={() => void editShortcuts()}
         />
-        {shortcutKeys.slice(2).map(renderShortcut)}
-      </ScrollView>
+      </View>
     </View>
   );
 }
 
 const styles = StyleSheet.create({
   surface: { flex: 1 },
-  toolbar: { flexGrow: 0, borderTopWidth: StyleSheet.hairlineWidth },
-  shortcuts: { gap: 6, paddingHorizontal: 8, paddingVertical: 6 },
+  toolbar: { flexDirection: "row", alignItems: "center", paddingRight: spacing.sm },
+  shortcutScroll: { flex: 1 },
+  shortcuts: { gap: spacing.sm, paddingHorizontal: spacing.md, paddingVertical: spacing.sm },
   status: {
     flexDirection: "row",
     alignItems: "center",
     gap: 8,
-    padding: 8,
+    padding: spacing.md,
     borderTopWidth: StyleSheet.hairlineWidth,
   },
-  statusText: { flex: 1 },
+  statusText: { flex: 1, fontSize: 15, fontWeight: "500" },
 });

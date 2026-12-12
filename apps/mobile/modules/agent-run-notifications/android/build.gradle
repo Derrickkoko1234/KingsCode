@@ -1,0 +1,18 @@
+plugins {
+  id 'com.android.library'
+  id 'expo-module-gradle-plugin'
+}
+
+group = 'com.kingscode.runs'
+version = '1.0.0'
+
+android {
+  namespace 'com.kingscode.runs'
+}
+
+dependencies {
+  // Expo SDK 58 resolves published AARs by default and Gradle projects for source builds.
+  compileOnly(findProject(':expo-notifications') ?: 'host.exp.exponent:expo.modules.notifications:58.1.11')
+  // Match expo-notifications. Its Firebase implementation is not on our compile classpath.
+  implementation 'com.google.firebase:firebase-messaging:25.0.1'
+}

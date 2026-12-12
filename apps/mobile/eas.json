@@ -1,0 +1,36 @@
+{
+  "cli": {
+    "version": ">= 27.11.0",
+    "appVersionSource": "remote"
+  },
+  "build": {
+    "development": {
+      "extends": "preview",
+      "environment": "development",
+      "developmentClient": true
+    },
+    "preview": {
+      "node": "22.23.4",
+      "pnpm": "12.21.0",
+      "environment": "preview",
+      "distribution": "internal",
+      "ios": { "env": { "APNS_ENVIRONMENT": "production" } },
+      "android": { "buildType": "apk" }
+    },
+    "production": {
+      "node": "22.23.4",
+      "pnpm": "12.21.0",
+      "environment": "production",
+      "distribution": "store",
+      "autoIncrement": true,
+      "ios": { "env": { "APNS_ENVIRONMENT": "production" } },
+      "android": { "buildType": "app-bundle" }
+    }
+  },
+  "submit": {
+    "production": {
+      "ios": {},
+      "android": { "track": "internal", "releaseStatus": "completed" }
+    }
+  }
+}

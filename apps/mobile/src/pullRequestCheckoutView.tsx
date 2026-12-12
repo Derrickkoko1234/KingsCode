@@ -12,7 +12,7 @@ import { randomUUID } from "expo-crypto";
 import { useCallback, useLayoutEffect, useRef, useState } from "react";
 import { ActivityIndicator, Alert, StyleSheet, Text, View } from "react-native";
 
-import { useBrowserColors } from "./browserRows.tsx";
+import { CapsuleButton, spacing, useBrowserColors } from "./browserRows.tsx";
 import { resolveThreadDefaults } from "./newThread.ts";
 import { usePullRequestRead } from "./pullRequestReads.ts";
 import {
@@ -234,8 +234,9 @@ export function PullRequestCheckout({
   if (!open) {
     return (
       <View style={styles.actions}>
-        <ThreadActionButton
-          label="Open in a thread"
+        <CapsuleButton
+          icon="bubble.left.and.bubble.right"
+          title="Open in a thread"
           disabled={!available || busy !== null}
           onPress={() => setOpen(true)}
         />
@@ -251,7 +252,7 @@ export function PullRequestCheckout({
   const canCheckout =
     available && !busy && !!resolution.value && !resolution.loading && !resolution.error;
   return (
-    <View style={[styles.panel, { borderColor: colors.line }]}>
+    <View style={[styles.panel, { backgroundColor: colors.card }]}>
       <Text accessibilityRole="header" style={[styles.heading, { color: colors.text }]}>
         Open in a thread
       </Text>
@@ -308,7 +309,7 @@ export function PullRequestCheckout({
 }
 
 const styles = StyleSheet.create({
-  panel: { padding: 12, borderWidth: StyleSheet.hairlineWidth, borderRadius: 8, gap: 8 },
+  panel: { padding: spacing.lg, borderRadius: 18, borderCurve: "continuous", gap: spacing.md },
   heading: { fontSize: 16, fontWeight: "600" },
-  actions: { flexDirection: "row", flexWrap: "wrap", gap: 8 },
+  actions: { gap: spacing.sm },
 });

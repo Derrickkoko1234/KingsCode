@@ -6,6 +6,8 @@ import {
   actionIncludesCommit,
   availableGitActions,
   branchSwitchTarget,
+  commitFilePathsError,
+  deselectAfterStagingHunk,
   gitActionProgressLabel,
   newBranchName,
 } from "./threadGitActions.ts";
@@ -86,6 +88,22 @@ test("normalizes a new branch the same way as web and rejects blanks and exact d
   assert.equal(newBranchName("  feature/new\t branch  ", []), "feature/new-branch");
   assert.equal(newBranchName("feature/new branch", [existing]), null);
   assert.equal(newBranchName("  \t ", []), null);
+});
+
+test("never sends a file selection the daemon would broaden", () => {
+  const files = [{ path: "src/app.ts" }, { path: "src/*.ts" }, { path: "README.md" }];
+  assert.equal(commitFilePathsError(["src/app.ts", "README.md"], files), null);
+  assert.match(commitFilePathsError([], files) ?? "", /selected files changed/u);
+  assert.match(commitFilePathsError(["gone.ts"], files) ?? "", /selected files changed/u);
+  assert.match(commitFilePathsError(["src/*.ts"], files) ?? "", /can’t be staged by name/u);
+});
+
+test("deselects only the file whose hunk was staged", () => {
+  const files = [{ path: "a.ts" }, { path: "b.ts" }, { path: "c.ts" }];
+  assert.deepEqual([...deselectAfterStagingHunk(undefined, files, "b.ts")], ["a.ts", "c.ts"]);
+  const selected = new Set(["a.ts", "b.ts"]);
+  assert.deepEqual([...deselectAfterStagingHunk(selected, files, "b.ts")], ["a.ts"]);
+  assert.deepEqual([...selected], ["a.ts", "b.ts"]);
 });
 
 test("keeps branch switches in their checkout unless web moves the thread", () => {

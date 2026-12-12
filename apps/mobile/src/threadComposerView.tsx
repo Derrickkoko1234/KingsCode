@@ -10,16 +10,19 @@ import {
   MessageId,
   type ModelSelection,
   type OrchestrationProjectShell,
+  type RunId,
   type ThreadId,
 } from "@t3tools/contracts";
 import { draftModelPickMatchesThread } from "@t3tools/shared/model";
 import { randomUUID } from "expo-crypto";
 import { GlassView, isLiquidGlassAvailable } from "expo-glass-effect";
 import * as Haptics from "expo-haptics";
+import { useRouter } from "expo-router";
 import { SymbolView, type SFSymbol } from "expo-symbols";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
   ActivityIndicator,
+  Alert,
   Keyboard,
   Pressable,
   ScrollView,
@@ -39,7 +42,9 @@ import {
   useComposerAttachments,
 } from "./composerAttachmentsView.tsx";
 import { EffortPickerSheet, ModelPickerSheet } from "./ComposerModelPicker.tsx";
-import { textInputShortcut } from "./keyboardShortcuts.ts";
+import { DictationButton } from "./DictationButton.tsx";
+import { textInputShortcut, type ComposerActions } from "./keyboardShortcuts.ts";
+import { ComposerShortcuts } from "./keyboardShortcutsView.tsx";
 import { useMobileEnvironments } from "./mobileEnvironments.tsx";
 import { findReasoningOption, selectableProviders, selectedOptionValue } from "./newThread.ts";
 import { buildMessageCommand } from "./threadComposer.ts";
@@ -48,6 +53,7 @@ import {
   findComposerSlashItems,
   leadingSlashTrigger,
 } from "./threadComposerSlash.ts";
+import { forceStopOutcomeNotice } from "./threadControls.ts";
 import { buildThreadModelSelectionCommand } from "./threadModelSelection.ts";
 import { useComposerConfig } from "./useComposerConfig.ts";
 import type { ThreadSession } from "./watchThread.ts";
@@ -55,6 +61,8 @@ import type { ThreadSession } from "./watchThread.ts";
 // Unsent text per thread. Crossing the split-view width (rotating an iPad mini, resizing in
 // multitasking) remounts the thread screen, so the draft has to outlive the component.
 const unsentDraftsByThreadId = new Map<string, string>();
+// Rewound messages already put in a draft, so a remount does not append one twice.
+const appliedRestoredDrafts = new WeakSet<object>();
 
 /** Keeps the draft available across reconnects and dispatches only through a live thread session. */
 export function ThreadComposer({
@@ -67,6 +75,9 @@ export function ThreadComposer({
   cwd,
   canCompact,
   unavailableMessage,
+  activeRunId,
+  promptSuggestion,
+  restoredDraft,
 }: {
   readonly environmentId: string;
   readonly threadId: ThreadId;
@@ -77,14 +88,32 @@ export function ThreadComposer({
   readonly cwd: string | undefined;
   readonly canCompact: boolean;
   readonly unavailableMessage: string;
+  /** The run a Stop targets, so a later Force stop cannot hit a newer run. */
+  readonly activeRunId?: RunId;
+  readonly promptSuggestion?: { readonly text: string; readonly dismiss: () => void };
+  /** A rewound message's text, appended to the draft once per object. */
+  readonly restoredDraft?: { readonly text: string };
 }) {
   const colors = useBrowserColors();
+  const router = useRouter();
   const { prepareAgentRun } = useMobileEnvironments();
   const [draft, setDraft] = useState(() => unsentDraftsByThreadId.get(threadId) ?? "");
   useEffect(() => {
     if (draft === "") unsentDraftsByThreadId.delete(threadId);
     else unsentDraftsByThreadId.set(threadId, draft);
   }, [draft, threadId]);
+  useEffect(() => {
+    if (!restoredDraft || appliedRestoredDrafts.has(restoredDraft)) return;
+    appliedRestoredDrafts.add(restoredDraft);
+    // Like web, a rewind adds the message below any text already in the draft.
+    setDraft((current) =>
+      current.trim() === "" ? restoredDraft.text : `${current}\n\n${restoredDraft.text}`,
+    );
+  }, [restoredDraft]);
+  // The run a Stop was sent for; Force stop is offered while that run keeps going.
+  const [stopRequestedRunId, setStopRequestedRunId] = useState<RunId>();
+  const [isForceStopping, setIsForceStopping] = useState(false);
+  const [dictating, setDictating] = useState(false);
   const [isSending, setIsSending] = useState(false);
   const [isStopping, setIsStopping] = useState(false);
   const [isSavingModel, setIsSavingModel] = useState(false);
@@ -202,6 +231,7 @@ export function ThreadComposer({
       stopping.current ||
       savingModel.current ||
       attachments.isPicking ||
+      dictating ||
       !hasDraft
     )
       return;
@@ -255,16 +285,72 @@ export function ThreadComposer({
     } catch (failure) {
       setError(failure instanceof Error ? failure.message : "Could not stop the run.");
     } finally {
+      setStopRequestedRunId(activeRunId);
       stopping.current = false;
       setIsStopping(false);
     }
   }
 
+  function forceStop() {
+    if (!session || !stopRequestedRunId || stopping.current) return;
+    Alert.alert(
+      "Force stop the agent?",
+      "This kills the agent's processes and ends the turn as interrupted. Work the agent has not saved is lost.",
+      [
+        { text: "Cancel", style: "cancel" },
+        {
+          text: "Force stop",
+          style: "destructive",
+          onPress: () => {
+            if (stopping.current) return;
+            stopping.current = true;
+            setIsForceStopping(true);
+            setError(undefined);
+            void session
+              .forceStopThread({ threadId, runId: stopRequestedRunId })
+              .then(
+                (result) => {
+                  setStopRequestedRunId(undefined);
+                  setError(forceStopOutcomeNotice(result));
+                },
+                (failure: unknown) =>
+                  setError(
+                    failure instanceof Error ? failure.message : "Could not force stop the agent.",
+                  ),
+              )
+              .finally(() => {
+                stopping.current = false;
+                setIsForceStopping(false);
+              });
+          },
+        },
+      ],
+    );
+  }
+
   const hasDraft = draft.trim() !== "" || attachments.files.length > 0;
   const sendDisabled =
-    !session || isSending || isStopping || isSavingModel || attachments.isPicking || !hasDraft;
+    dictating ||
+    !session ||
+    isSending ||
+    isStopping ||
+    isForceStopping ||
+    isSavingModel ||
+    attachments.isPicking ||
+    !hasDraft;
   const pickerDisabled = !session || isSending || isSavingModel;
   const notice = error ?? attachments.error;
+  // Offered only after a Stop the run has not answered, and where the machine supports it.
+  const showForceStop =
+    running &&
+    config?.environment.capabilities.threadForceStop === true &&
+    stopRequestedRunId !== undefined &&
+    !isStopping &&
+    stopRequestedRunId === activeRunId;
+  const suggestion =
+    !running && !dictating && draft === "" && attachments.files.length === 0
+      ? promptSuggestion
+      : undefined;
   const effortLabel = effort?.options.find(({ id }) => id === effortValue)?.label ?? effort?.label;
   const slashItems = isSlashOpen
     ? findComposerSlashItems({
@@ -336,6 +422,60 @@ export function ThreadComposer({
           )}
         </ScrollView>
       )}
+      {suggestion && (
+        <View
+          style={[styles.suggestion, { backgroundColor: colors.card, borderColor: colors.line }]}
+        >
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={`Use suggested prompt: ${suggestion.text}`}
+            accessibilityState={{ disabled: !session }}
+            disabled={!session}
+            onPress={() => {
+              setDraft(suggestion.text);
+              messageInput.current?.focus();
+            }}
+            style={({ pressed }) => [styles.suggestionUse, pressed && styles.pressed]}
+          >
+            <SymbolView name="sparkles" size={14} tintColor={colors.accent} />
+            <Text numberOfLines={2} style={[styles.suggestionText, { color: colors.text }]}>
+              {suggestion.text}
+            </Text>
+          </Pressable>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Dismiss suggested prompt"
+            hitSlop={6}
+            onPress={suggestion.dismiss}
+            style={({ pressed }) => [styles.suggestionDismiss, pressed && styles.pressed]}
+          >
+            <SymbolView name="xmark" size={12} weight="semibold" tintColor={colors.muted} />
+          </Pressable>
+        </View>
+      )}
+      {showForceStop && (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="Force stop"
+          accessibilityHint="Kills the agent when Stop has not ended the turn"
+          accessibilityState={{ disabled: isForceStopping, busy: isForceStopping }}
+          disabled={isForceStopping}
+          onPress={forceStop}
+          style={({ pressed }) => [
+            styles.queue,
+            {
+              backgroundColor: withAlpha(colors.danger, 0.14),
+              opacity: pressed ? 0.7 : 1,
+            },
+          ]}
+        >
+          {isForceStopping ? (
+            <ActivityIndicator size="small" color={colors.danger} />
+          ) : (
+            <Text style={[styles.queueLabel, { color: colors.danger }]}>Force stop</Text>
+          )}
+        </Pressable>
+      )}
       <AttachmentStrip
         files={attachments.files}
         disabled={isSending}
@@ -375,6 +515,12 @@ export function ThreadComposer({
             tintColor={isSlashOpen ? colors.accent : colors.muted}
           />
         </Pressable>
+        <DictationButton
+          disabled={!session || isSending || attachments.isPicking || Boolean(picker)}
+          setDraft={setDraft}
+          setError={setError}
+          setDictating={setDictating}
+        />
         <View style={[styles.modelControl, { backgroundColor: colors.raised }]}>
           <Pressable
             accessibilityRole="button"
@@ -416,7 +562,22 @@ export function ThreadComposer({
           )}
         </View>
       </View>
-      <ComposerSurface>
+      <ComposerSurface
+        actions={
+          picker || isSending || attachments.isPicking
+            ? {}
+            : {
+                send: sendDisabled ? undefined : () => void send(false),
+                queue: running && !sendDisabled ? () => void send(true) : undefined,
+                newThread: () =>
+                  router.navigate({
+                    pathname: "/new-thread",
+                    params: { environmentId, projectId: project?.id },
+                  }),
+                dismiss: () => setIsSlashOpen(false),
+              }
+        }
+      >
         <TextInput
           ref={messageInput}
           accessibilityLabel="Message"
@@ -461,7 +622,7 @@ export function ThreadComposer({
               icon="stop.fill"
               accessibilityLabel="Stop run"
               color={colors.danger}
-              disabled={!session || isStopping}
+              disabled={!session || isStopping || isForceStopping}
               isLoading={isStopping}
               onPress={() => void stop()}
             />
@@ -503,10 +664,16 @@ export function ThreadComposer({
 }
 
 /** The message field's rounded container: Liquid Glass on iOS 26, a solid card elsewhere. */
-export function ComposerSurface({ children }: { readonly children: ReactNode }) {
+export function ComposerSurface({
+  children,
+  actions,
+}: {
+  readonly children: ReactNode;
+  readonly actions: ComposerActions;
+}) {
   const colors = useBrowserColors();
   const colorScheme = useColorScheme() === "dark" ? "dark" : "light";
-  return isLiquidGlassAvailable() ? (
+  const surface = isLiquidGlassAvailable() ? (
     <GlassView colorScheme={colorScheme} style={styles.surface}>
       {children}
     </GlassView>
@@ -524,6 +691,7 @@ export function ComposerSurface({ children }: { readonly children: ReactNode }) 
       {children}
     </View>
   );
+  return <ComposerShortcuts actions={actions}>{surface}</ComposerShortcuts>;
 }
 
 /** A round icon button for the message field, such as send (↑) or stop. */
@@ -664,4 +832,22 @@ const styles = StyleSheet.create({
     justifyContent: "center",
   },
   queueLabel: { fontSize: 14, fontWeight: "600" },
+  suggestion: {
+    flexDirection: "row",
+    alignItems: "center",
+    borderRadius: 16,
+    borderCurve: "continuous",
+    borderWidth: StyleSheet.hairlineWidth,
+    paddingLeft: spacing.md,
+  },
+  suggestionUse: {
+    flex: 1,
+    minHeight: 44,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: spacing.sm,
+    paddingVertical: spacing.xs,
+  },
+  suggestionText: { flex: 1, fontSize: 14, lineHeight: 19 },
+  suggestionDismiss: { width: 44, height: 44, alignItems: "center", justifyContent: "center" },
 });

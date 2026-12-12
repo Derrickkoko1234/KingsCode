@@ -14,6 +14,24 @@ export const terminalShortcuts = {
 
 export type TerminalShortcut = keyof typeof terminalShortcuts;
 
+/** Control is a local modifier and must never become a WebView shortcut message. */
+export type TerminalToolbarKey = TerminalShortcut | "Control";
+
+/** Restores only recognized hidden keys. Missing or corrupt preferences show all shortcuts. */
+export function parseHiddenShortcuts(value: string | null): TerminalToolbarKey[] {
+  if (!value) return [];
+  try {
+    const keys: unknown = JSON.parse(value);
+    if (!Array.isArray(keys)) return [];
+    return keys.filter(
+      (key): key is TerminalToolbarKey =>
+        typeof key === "string" && (key === "Control" || Object.hasOwn(terminalShortcuts, key)),
+    );
+  } catch {
+    return [];
+  }
+}
+
 /** Encodes a shortcut in the PTY's cursor-key mode, including Control-arrow sequences. */
 export function encodeTerminalShortcut(
   key: TerminalShortcut,

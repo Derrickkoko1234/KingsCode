@@ -6,7 +6,7 @@ import {
   UsageLimitSourceId,
   type ServerProvider,
 } from "@t3tools/contracts";
-import { limitWindowResetText, nextUsageRefill, presentUsage } from "./usage.ts";
+import { limitWindowResetText, nextUsageRefill, presentUsage, providerLogoKind } from "./usage.ts";
 
 const now = Date.parse("2026-12-11T12:00:00Z");
 const window = {
@@ -103,4 +103,27 @@ test("keeps quota sources scoped to their reporting machine", () => {
     usage.quotaSources.map(({ key, label }) => [key, label]),
     [["dev:quota", "Dev VM · Shared quota"]],
   );
+});
+
+test("matches provider logos by driver, alias and custom instance or registry id", () => {
+  const cases = [
+    ["codex", "codex"],
+    ["openai", "codex"],
+    ["codex_work", "codex"],
+    ["codex-acp", "codex"],
+    ["claudeAgent", "claude"],
+    ["claude", "claude"],
+    ["Claude Code", "claude"],
+    ["claude-acp", "claude"],
+    ["opencode", "opencode"],
+    ["opencode-go", "opencode"],
+    ["OpenCode_v2", "opencode"],
+    ["antigravity", "antigravity"],
+    ["antigravity-acp", "antigravity"],
+    ["openaiCompatible", null],
+    ["cursor", null],
+    ["my-codex", null],
+    ["", null],
+  ] as const;
+  for (const [driver, logo] of cases) assert.equal(providerLogoKind(driver), logo, driver);
 });

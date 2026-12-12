@@ -72,3 +72,10 @@ export function botStatus(
     }
   }
 }
+
+/** Fill the single shortcut row in saved machine order, even if snapshots arrive out of order. */
+export function inboxBots(machines: readonly { id: string; bots: readonly Bot[] }[]) {
+  return machines
+    .flatMap(({ id, bots }) => bots.slice(0, 3).map((bot) => ({ environmentId: id, bot })))
+    .slice(0, 3);
+}

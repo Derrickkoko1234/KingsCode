@@ -23,9 +23,7 @@ import {
 import { SymbolView } from "expo-symbols";
 import { useEffect, useEffectEvent, useRef, useState } from "react";
 import {
-  ActionSheetIOS,
   ActivityIndicator,
-  Alert,
   Image,
   Keyboard,
   Platform,
@@ -36,6 +34,7 @@ import {
   View,
 } from "react-native";
 
+import { PickerSheet } from "./PickerSheet.tsx";
 import { spacing, useBrowserColors } from "./browserRows.tsx";
 import {
   appendComposerAttachments,
@@ -259,7 +258,7 @@ export function uploadComposerAttachments(
   );
 }
 
-/** Presents Camera, Photos and Files using the platform's native choice UI. */
+/** Presents Camera, Photos and Files in the shared composer picker. */
 export function AttachmentButton({
   onPick,
   isPicking,
@@ -272,54 +271,51 @@ export function AttachmentButton({
   const colors = useBrowserColors();
   const unavailable = disabled || isPicking;
 
-  function openAttachmentMenu() {
-    Keyboard.dismiss();
-    if (Platform.OS === "ios") {
-      ActionSheetIOS.showActionSheetWithOptions(
-        {
-          options: ["Take Photo", "Photo Library", "Choose Files", "Cancel"],
-          cancelButtonIndex: 3,
-          tintColor: colors.accent,
-        },
-        (index) => {
-          if (index === 0) onPick("camera");
-          if (index === 1) onPick("photos");
-          if (index === 2) onPick("files");
-        },
-      );
-    } else {
-      Alert.alert(
-        "Add attachment",
-        undefined,
-        [
-          { text: "Take Photo", onPress: () => onPick("camera") },
-          { text: "Photo Library", onPress: () => onPick("photos") },
-          { text: "Choose Files", onPress: () => onPick("files") },
-        ],
-        { cancelable: true },
-      );
-    }
-  }
+  const [open, setOpen] = useState(false);
 
   return (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityLabel="Add attachment"
-      accessibilityState={{ disabled: unavailable, busy: isPicking }}
-      disabled={unavailable}
-      onPress={openAttachmentMenu}
-      style={({ pressed }) => [styles.add, { opacity: disabled || pressed ? 0.5 : 1 }]}
-    >
-      {isPicking ? (
-        <ActivityIndicator size="small" color={colors.accent} />
-      ) : (
-        <SymbolView
-          name={{ ios: "paperclip", android: "attach_file" }}
-          size={21}
-          tintColor={colors.accent}
+    <>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel="Add attachment"
+        accessibilityState={{ disabled: unavailable, busy: isPicking }}
+        disabled={unavailable}
+        onPress={() => {
+          Keyboard.dismiss();
+          setOpen(true);
+        }}
+        style={({ pressed }) => [styles.add, { opacity: disabled || pressed ? 0.5 : 1 }]}
+      >
+        {isPicking ? (
+          <ActivityIndicator size="small" color={colors.accent} />
+        ) : (
+          <SymbolView
+            name={{ ios: "paperclip", android: "attach_file" }}
+            size={21}
+            tintColor={colors.accent}
+          />
+        )}
+      </Pressable>
+      {open && (
+        <PickerSheet
+          title="Add attachment"
+          compact
+          sections={[
+            {
+              options: [
+                { id: "camera", title: "Take Photo", icon: "camera", disabled: unavailable },
+                { id: "photos", title: "Photo Library", icon: "photo", disabled: unavailable },
+                { id: "files", title: "Choose Files", icon: "folder", disabled: unavailable },
+              ],
+            },
+          ]}
+          onSelect={(source) => {
+            if (source === "camera" || source === "photos" || source === "files") onPick(source);
+          }}
+          onClose={() => setOpen(false)}
         />
       )}
-    </Pressable>
+    </>
   );
 }
 

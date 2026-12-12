@@ -1,4 +1,4 @@
-// Native model and reasoning-effort sheets shared by the mobile composers.
+// Compact model and reasoning-effort sheets shared by the mobile composers.
 import type { ModelSelection, ServerProvider } from "@t3tools/contracts";
 import { pickModelSelection } from "@t3tools/shared/model";
 
@@ -40,6 +40,7 @@ export function ModelPickerSheet({
   return (
     <PickerSheet
       title="Model"
+      compact
       selectedId={selection ? modelKey(selection) : undefined}
       searchPlaceholder="Search models"
       emptyMessage="No model providers are enabled on this machine."
@@ -72,6 +73,7 @@ export function EffortPickerSheet({
   return (
     <PickerSheet
       title={effort.label}
+      compact
       selectedId={selectedOptionValue(selection, effort)}
       sections={[
         {

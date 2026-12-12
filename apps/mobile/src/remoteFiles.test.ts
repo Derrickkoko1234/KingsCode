@@ -79,8 +79,16 @@ test("classifies complete text, truncated files, images, and structured binary f
   };
   assert.deepEqual(getRemoteFilePreview("file.md", { data }), { kind: "text", contents: "# Text" });
   assert.deepEqual(getRemoteFilePreview("file.md", { data: { ...data, truncated: true } }), {
-    kind: "large",
+    kind: "text",
+    contents: "# Text",
+    truncated: true,
   });
+  assert.deepEqual(
+    getRemoteFilePreview("file.md", { data: { ...data, contents: "", truncated: true } }),
+    {
+      kind: "large",
+    },
+  );
   assert.deepEqual(getRemoteFilePreview("icon.svg", { data }), { kind: "binary" });
   assert.deepEqual(getRemoteFilePreview("file.md", { data: { ...data, exists: false } }), {
     kind: "missing",

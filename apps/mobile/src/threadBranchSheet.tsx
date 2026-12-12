@@ -1,20 +1,12 @@
+import { BottomSheetFlatList, BottomSheetTextInput } from "@gorhom/bottom-sheet";
 import type { VcsRef } from "@t3tools/contracts";
 import { sanitizeNewRefName } from "@t3tools/shared/git";
+import { SymbolView } from "expo-symbols";
 import { useEffect, useState } from "react";
-import {
-  ActivityIndicator,
-  FlatList,
-  KeyboardAvoidingView,
-  Modal,
-  Platform,
-  StyleSheet,
-  Text,
-  TextInput,
-  View,
-} from "react-native";
-import { SafeAreaView } from "react-native-safe-area-context";
+import { ActivityIndicator, Pressable, StyleSheet, Text, View } from "react-native";
 
-import { useBrowserColors } from "./browserRows.tsx";
+import { AppBottomSheet } from "./AppBottomSheet.tsx";
+import { spacing, useBrowserColors } from "./browserRows.tsx";
 import { textInputShortcut } from "./keyboardShortcuts.ts";
 import { ThreadActionButton } from "./threadActionButton.tsx";
 import { newBranchName } from "./threadGitActions.ts";
@@ -38,20 +30,22 @@ export function ThreadBranchSheet(props: BranchSheetProps) {
   const [query, setQuery] = useState("");
   const search = sanitizeNewRefName(query);
   return (
-    <Modal animationType="slide" presentationStyle="pageSheet" onRequestClose={onClose}>
-      <SafeAreaView style={[styles.screen, { backgroundColor: colors.background }]}>
-        <KeyboardAvoidingView
-          style={styles.screen}
-          behavior={Platform.OS === "ios" ? "padding" : undefined}
-        >
-          <View style={styles.heading}>
-            <Text accessibilityRole="header" style={[styles.title, { color: colors.text }]}>
-              Branches
-            </Text>
-            <ThreadActionButton label="Close" onPress={onClose} />
-          </View>
-          <Text style={{ color: colors.muted }}>Current branch · {branch ?? "Detached HEAD"}</Text>
-          <TextInput
+    <AppBottomSheet size="expandable" onClose={onClose}>
+      <View style={styles.screen}>
+        <View style={styles.heading}>
+          <Text accessibilityRole="header" style={[styles.title, { color: colors.text }]}>
+            Branches
+          </Text>
+          <ThreadActionButton label="Close" onPress={onClose} />
+        </View>
+        <Text style={{ color: colors.muted }}>Current branch · {branch ?? "Detached HEAD"}</Text>
+        <View style={[styles.search, { backgroundColor: colors.raised }]}>
+          <SymbolView
+            name={{ ios: "magnifyingglass", android: "search" }}
+            size={16}
+            tintColor={colors.muted}
+          />
+          <BottomSheetTextInput
             accessibilityLabel="Search branches or enter a new branch name"
             autoCapitalize="none"
             autoCorrect={false}
@@ -63,13 +57,14 @@ export function ThreadBranchSheet(props: BranchSheetProps) {
             }}
             placeholder="Search or enter a new branch name"
             placeholderTextColor={colors.muted}
-            style={[styles.input, { color: colors.text, borderColor: colors.line }]}
+            clearButtonMode="while-editing"
+            style={[styles.input, { color: colors.text }]}
             value={query}
           />
-          <BranchResults key={search} {...props} search={search} />
-        </KeyboardAvoidingView>
-      </SafeAreaView>
-    </Modal>
+        </View>
+        <BranchResults key={search} {...props} search={search} />
+      </View>
+    </AppBottomSheet>
   );
 }
 
@@ -131,24 +126,46 @@ function BranchResults({
     result && !pending && !result.error ? newBranchName(search, result.refs) : null;
   const nextCursor = result?.nextCursor ?? null;
   return (
-    <FlatList
+    <BottomSheetFlatList<VcsRef>
       data={result?.refs}
       keyExtractor={(ref) => ref.name}
       keyboardShouldPersistTaps="handled"
       renderItem={({ item }) => {
         const current = !item.isRemote && item.name === branch;
         const blocked = switchBlockedReason(item);
+        const detail = current
+          ? "Current branch"
+          : (blocked ?? (item.isRemote ? "Remote ref" : undefined));
+        const isDisabled = disabled || current || blocked !== undefined;
         return (
-          <View style={styles.row}>
-            <ThreadActionButton
-              label={item.name}
-              detail={
-                current ? "Current branch" : (blocked ?? (item.isRemote ? "Remote ref" : undefined))
-              }
-              disabled={disabled || current || blocked !== undefined}
-              onPress={() => onSwitch(item)}
-            />
-          </View>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={item.name}
+            accessibilityHint={detail}
+            accessibilityState={{ disabled: isDisabled, selected: current }}
+            disabled={isDisabled}
+            onPress={() => onSwitch(item)}
+            style={({ pressed }) => [
+              styles.branch,
+              {
+                backgroundColor: pressed ? colors.raised : colors.card,
+                opacity: isDisabled && !current ? 0.55 : 1,
+              },
+            ]}
+          >
+            <View style={styles.description}>
+              <Text style={[styles.name, { color: colors.text }]}>{item.name}</Text>
+              {detail && <Text style={{ color: colors.muted }}>{detail}</Text>}
+            </View>
+            {current && (
+              <SymbolView
+                name={{ ios: "checkmark", android: "check" }}
+                size={16}
+                weight="semibold"
+                tintColor={colors.accent}
+              />
+            )}
+          </Pressable>
         );
       }}
       ListFooterComponent={
@@ -194,7 +211,7 @@ function BranchResults({
 }
 
 const styles = StyleSheet.create({
-  screen: { flex: 1, paddingHorizontal: 16, gap: 10 },
+  screen: { flex: 1, paddingHorizontal: spacing.lg, gap: spacing.md },
   heading: {
     flexDirection: "row",
     justifyContent: "space-between",
@@ -203,6 +220,25 @@ const styles = StyleSheet.create({
     gap: 8,
   },
   title: { fontSize: 21, fontWeight: "700" },
-  input: { minHeight: 44, borderWidth: 1, borderRadius: 8, padding: 10 },
+  search: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: spacing.sm,
+    borderRadius: 12,
+    paddingHorizontal: spacing.md,
+  },
+  input: { flex: 1, minHeight: 44, fontSize: 16 },
+  branch: {
+    minHeight: 50,
+    paddingHorizontal: spacing.lg,
+    paddingVertical: spacing.sm,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: spacing.sm,
+    borderRadius: 14,
+    marginBottom: spacing.xs,
+  },
+  description: { flex: 1, gap: 2 },
+  name: { fontSize: 17 },
   row: { paddingVertical: 4, gap: 8 },
 });

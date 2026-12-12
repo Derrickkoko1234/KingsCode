@@ -278,6 +278,9 @@ import {
 import { SidebarContent, SidebarGroup, useSidebar } from "./ui/sidebar";
 import { SidebarChromeFooter, SidebarChromeHeader } from "./sidebar/SidebarChrome";
 import { SidebarHeaderIconButton, SidebarThreadHeader } from "./sidebar/SidebarThreadHeader";
+import { BotDirectoryProvider } from "./bots/BotDirectory";
+import { SidebarBotRow } from "./bots/SidebarBotDock";
+import { KINGSCODE_SUPPORTS } from "../kingsCodeFeatures";
 import { TooltipScrollDismissArea } from "./ui/tooltip";
 import {
   composerDraftHasUserContent,
@@ -3462,7 +3465,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       ? shortcutLabelForCommand(keybindings, "chat.newLocal")
       : undefined);
   const newThreadInProjectShortcutLabel = shortcutLabelForCommand(keybindings, "chat.newLocal");
-  return (
+  const sidebar = (
     <SidebarFolderDrop>
       <SidebarChromeHeader isElectron={isElectron} />
       <SidebarContent
@@ -3720,6 +3723,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
               needsYouOnly={needsYouOnly}
               needsYouCount={needsYouCount}
               onToggleNeedsYou={toggleNeedsYouOnly}
+              bots={KINGSCODE_SUPPORTS.bots ? <SidebarBotRow /> : null}
             />
           </SidebarGroup>
         }
@@ -4240,4 +4244,5 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       <SidebarChromeFooter />
     </SidebarFolderDrop>
   );
+  return <BotDirectoryProvider>{sidebar}</BotDirectoryProvider>;
 }

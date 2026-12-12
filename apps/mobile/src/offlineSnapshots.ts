@@ -21,8 +21,8 @@ const MAX_TEXT_LENGTH = 4_096;
 const OfflineShell = Schema.Struct({
   projects: Schema.Array(OrchestrationProjectShell.mapFields(Struct.pick(["id", "title"]))),
   threads: Schema.Array(
-    OrchestrationV2ThreadShellJson.mapFields(
-      Struct.pick([
+    OrchestrationV2ThreadShellJson.mapFields((fields) => ({
+      ...Struct.pick(fields, [
         "id",
         "title",
         "projectId",
@@ -35,8 +35,22 @@ const OfflineShell = Schema.Struct({
         "activityRunStatus",
         "pendingRuntimeRequest",
         "lastErrorClass",
+        "unsettledAt",
+        "snoozedAt",
+        "snoozedUntil",
+        "pinnedAt",
+        "pinOrderKey",
+        "activeOrderKey",
+        "pendingGuestMessageCount",
+        "latestRunCompletedAt",
+        "latestUserAuthoredMessageAt",
+        "latestRunRequestedAt",
       ]),
-    ),
+      // Older caches predate desktop-style inbox placement.
+      createdAt: Schema.optional(fields.createdAt),
+      settledAt: Schema.optional(fields.settledAt),
+      settledOverride: Schema.optional(fields.settledOverride),
+    })),
   ),
 });
 /** The shell fields used by the Inbox and Workspaces browsers. */

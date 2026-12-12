@@ -1,0 +1,16 @@
+plugins {
+  id 'com.android.library'
+  id 'expo-module-gradle-plugin'
+}
+
+group = 'com.kingscode.previewtunnel'
+version = '1.0.0'
+
+android {
+  namespace 'com.kingscode.previewtunnel'
+}
+
+dependencies {
+  // React Native exposes OkHttp and Okio as API dependencies; its Gradle plugin pins the version.
+  implementation 'com.facebook.react:react-android'
+}

@@ -1,0 +1,90 @@
+name: Mobile build
+
+on:
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: Build platform
+        type: choice
+        required: true
+        options: [ios, android, all]
+      profile:
+        description: Build profile
+        type: choice
+        required: true
+        default: preview
+        options: [development, preview, production]
+      submit:
+        description: Send production build to TestFlight or Google Play internal testing
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mobile-build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    environment: mobile
+    defaults:
+      run:
+        working-directory: apps/mobile
+    env:
+      PLATFORM: ${{ inputs.platform }}
+      PROFILE: ${{ inputs.profile }}
+      SUBMIT: ${{ inputs.submit }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check release setup
+        run: |
+          if [[ "$SUBMIT" == true && "$PROFILE" != production ]]; then
+            echo "::error::Only production builds can be submitted."
+            exit 1
+          fi
+          jq -e '.expo.extra.eas.projectId | strings | length > 0' app.json >/dev/null || {
+            echo "::error::Link the Expo project first. See apps/mobile/README.md."
+            exit 1
+          }
+          if [[ "$PLATFORM" != android ]]; then
+            jq -e '.expo.ios.appleTeamId | strings | test("^[A-Z0-9]{10}$")' app.json >/dev/null || {
+              echo "::error::Set expo.ios.appleTeamId in app.json for all three iOS targets."
+              exit 1
+            }
+          fi
+          if [[ "$SUBMIT" == true && "$PLATFORM" != android ]]; then
+            jq -e '.submit.production.ios.ascAppId | strings | test("^[0-9]+$")' eas.json >/dev/null || {
+              echo "::error::Set submit.production.ios.ascAppId in eas.json for TestFlight."
+              exit 1
+            }
+          fi
+
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+        working-directory: .
+      - run: pnpm typecheck
+      - run: pnpm lint
+      - run: pnpm test
+      - name: Install EAS CLI
+        run: npm install --global eas-cli@27.11.0
+      - name: Build and optionally submit
+        env:
+          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+        run: |
+          : "${EXPO_TOKEN:?Set EXPO_TOKEN in the mobile environment}"
+          args=(--platform "$PLATFORM" --profile "$PROFILE" --non-interactive --freeze-credentials --wait)
+          if [[ "$SUBMIT" == true ]]; then
+            args+=(--auto-submit)
+          fi
+          eas build "${args[@]}"

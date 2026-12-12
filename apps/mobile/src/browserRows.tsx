@@ -1,5 +1,5 @@
 import { useRouter, type Href } from "expo-router";
-import { SymbolView, type SFSymbol } from "expo-symbols";
+import { SymbolView, type SFSymbol, type SymbolViewProps } from "expo-symbols";
 import { useEffect, useState, type ReactNode } from "react";
 import { ActivityIndicator, Pressable, StyleSheet, Text, useColorScheme, View } from "react-native";
 
@@ -71,7 +71,13 @@ export const browserStyles = StyleSheet.create({
 });
 
 /** A rounded square holding an SF Symbol, used to lead list rows. */
-export function IconTile({ name, color }: { readonly name: SFSymbol; readonly color: string }) {
+export function IconTile({
+  name,
+  color,
+}: {
+  readonly name: SymbolViewProps["name"];
+  readonly color: string;
+}) {
   return (
     <View style={[styles.iconTile, { backgroundColor: withAlpha(color, 0.14) }]}>
       <SymbolView name={name} size={17} weight="semibold" tintColor={color} />
@@ -131,6 +137,7 @@ export function BrowserRow({
   title,
   icon,
   iconColor,
+  leading,
   children,
   disabled = false,
   grouped = false,
@@ -143,6 +150,7 @@ export function BrowserRow({
   /** Optional SF Symbol shown in a tinted tile before the title. */
   readonly icon?: SFSymbol;
   readonly iconColor?: string;
+  readonly leading?: ReactNode;
   readonly children?: ReactNode;
   readonly disabled?: boolean;
   /** Indicates the current detail in a split list. */
@@ -173,6 +181,7 @@ export function BrowserRow({
         },
       ]}
     >
+      {leading}
       {icon && <IconTile name={icon} color={iconColor ?? colors.accent} />}
       <View style={styles.rowBody}>
         <Text numberOfLines={2} style={[styles.title, { color: colors.text }]}>

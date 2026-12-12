@@ -6,8 +6,10 @@ import {
   activeBotRun,
   activeSchedules,
   botMood,
+  EMPTY_BOT_SUMMARY,
   needsYouItems,
   nextBotRunAt,
+  type BotMood,
   type BotSummary,
 } from "@kingscode/client/botStatus";
 import type { Bot, TaskModelSelection } from "@kingscode/protocol";
@@ -88,6 +90,44 @@ export function botStatusLine(
   const [first] = wakeDescriptions(summary, resolve);
   if (first !== undefined) return first;
   return resolve(msg("Runs when you ask it to"));
+}
+
+/** Row order for the sidebar: needs you first, then working, just finished, idle, sleeping. */
+const SIDEBAR_MOOD_RANK: Readonly<Record<BotMood, number>> = {
+  "needs-you": 0,
+  failing: 0,
+  working: 1,
+  backup: 1,
+  waking: 1,
+  celebrating: 2,
+  quiet: 2,
+  idle: 3,
+  paused: 4,
+};
+
+export interface SidebarBotEntry {
+  readonly bot: Bot;
+  readonly summary: BotSummary;
+  readonly mood: BotMood;
+}
+
+/**
+ * The bots the sidebar row shows, at most `limit`: the ones needing attention first, ties kept
+ * in the daemon's order. Returns fewer when there are fewer bots, never padding.
+ */
+export function sidebarBotRow(
+  bots: ReadonlyArray<Bot>,
+  summaries: ReadonlyMap<string, BotSummary>,
+  nowMs: number,
+  limit = 3,
+): ReadonlyArray<SidebarBotEntry> {
+  return bots
+    .map((bot) => {
+      const summary = summaries.get(bot.id) ?? EMPTY_BOT_SUMMARY;
+      return { bot, summary, mood: botMood(bot, summary, nowMs) };
+    })
+    .sort((a, b) => SIDEBAR_MOOD_RANK[a.mood] - SIDEBAR_MOOD_RANK[b.mood])
+    .slice(0, limit);
 }
 
 /** How a model reads in a summary: the agent's name, then the model's. */

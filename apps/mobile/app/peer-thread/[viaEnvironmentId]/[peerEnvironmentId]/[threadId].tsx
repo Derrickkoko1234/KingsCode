@@ -9,6 +9,8 @@ import { SafeAreaView } from "react-native-safe-area-context";
 import {
   browserStyles,
   ConnectionIndicator,
+  IconTile,
+  spacing,
   useBrowserColors,
 } from "../../../../src/browserRows.tsx";
 import { useMobileEnvironments } from "../../../../src/mobileEnvironments.tsx";
@@ -155,13 +157,22 @@ function PeerThreadDetail({
       edges={["bottom", "left", "right"]}
       style={[browserStyles.screen, { backgroundColor: colors.background }]}
     >
-      <View style={[styles.header, { borderColor: colors.line }]}>
-        <Text accessibilityRole="header" style={[styles.title, { color: colors.text }]}>
-          {projection?.thread.title || fallbackTitle || `Thread on ${peerLabel}`}
-        </Text>
-        <Text style={{ color: colors.muted }}>
-          Read-only on {peerLabel} via {viaLabel}
-        </Text>
+      <View style={[styles.header, { borderColor: colors.line, backgroundColor: colors.card }]}>
+        <View style={styles.link}>
+          <IconTile name={{ ios: "link", android: "link" }} color={colors.accent} />
+          <View style={styles.description}>
+            <Text
+              accessibilityRole="header"
+              numberOfLines={2}
+              style={[styles.title, { color: colors.text }]}
+            >
+              {projection?.thread.title || fallbackTitle || `Thread on ${peerLabel}`}
+            </Text>
+            <Text style={{ color: colors.muted }}>
+              Read-only on {peerLabel} via {viaLabel}
+            </Text>
+          </View>
+        </View>
         {parent?.environmentId === viaEnvironmentId && (
           <Link
             href={{
@@ -177,7 +188,7 @@ function PeerThreadDetail({
         {!session && <ConnectionIndicator status={status} />}
         {error && (
           <>
-            <Text accessibilityRole="alert" style={{ color: colors.text }}>
+            <Text accessibilityRole="alert" style={{ color: colors.danger }}>
               {error.message}
             </Text>
             {canRetry && (
@@ -219,6 +230,8 @@ const styles = StyleSheet.create({
     gap: 7,
     borderBottomWidth: StyleSheet.hairlineWidth,
   },
-  title: { fontSize: 22, fontWeight: "700" },
+  link: { flexDirection: "row", gap: spacing.md, alignItems: "center" },
+  description: { flex: 1, gap: spacing.xs },
+  title: { fontSize: 18, fontWeight: "600" },
   parent: { minHeight: 44, textAlignVertical: "center", lineHeight: 44 },
 });

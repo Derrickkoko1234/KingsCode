@@ -32,6 +32,8 @@ export interface SidebarThreadHeaderProps {
   needsYouOnly: boolean;
   needsYouCount: number;
   onToggleNeedsYou: () => void;
+  /** Shown right under the search field, above the thread filters. */
+  bots?: ReactNode;
 }
 
 export function SidebarThreadHeader({
@@ -53,6 +55,7 @@ export function SidebarThreadHeader({
   needsYouOnly,
   needsYouCount,
   onToggleNeedsYou,
+  bots,
 }: SidebarThreadHeaderProps) {
   const gt = useGT();
   const resultsVisible = isSearching && searchResultCount > 0;
@@ -130,6 +133,7 @@ export function SidebarThreadHeader({
           </SidebarHeaderIconButton>
         </div>
       </div>
+      {bots}
       <div className="flex items-center">
         <SharedTooltipTrigger
           render={

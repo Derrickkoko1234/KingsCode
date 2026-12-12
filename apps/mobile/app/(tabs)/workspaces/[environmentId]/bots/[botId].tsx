@@ -1,3 +1,4 @@
+import { KingsBotAvatar } from "../../../../../src/KingsBotAvatar.tsx";
 import { httpUrlOrNull } from "@kingscode/client/notificationActions";
 import { botItemAnswerIssue } from "@kingscode/client/botStatus";
 import type { BotChatsListResult, BotItem, BotRunStatus } from "@kingscode/protocol";
@@ -7,7 +8,7 @@ import {
 } from "@t3tools/client-runtime/scheduled-task-presentation";
 import { Stack, useLocalSearchParams, useNavigation, useRouter } from "expo-router";
 import { useEffect, useRef, useState } from "react";
-import { Linking, StyleSheet, TextInput } from "react-native";
+import { Linking, StyleSheet, TextInput, View } from "react-native";
 
 import { describeNextScheduledRun } from "../../../../../src/automations.ts";
 import {
@@ -138,6 +139,9 @@ function BotDetails({ environmentId, botId, itemId }: BotRoute) {
         <>
           <AutomationGroup title={machine.label} machine={{ status }}>
             <AutomationCell>
+              <View style={{ alignSelf: "center" }}>
+                <KingsBotAvatar bot={bot} summary={summary} nowMs={nowMs} size={112} />
+              </View>
               {bot.purpose.length > 0 && <AutomationText>{bot.purpose}</AutomationText>}
               <BotStatus bot={bot} summary={summary} nowMs={nowMs} />
             </AutomationCell>

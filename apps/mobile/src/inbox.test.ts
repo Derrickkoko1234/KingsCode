@@ -52,7 +52,7 @@ test("pending approvals, questions, secret cards and usage limits take priority 
   assert.equal(getThreadStatus({ ...idle, status: "waiting" }).section, "Recent");
 });
 
-test("merges machines with duplicate thread IDs, placing urgent groups first, then projects by recency", () => {
+test("matches desktop placement across machines and only groups by project on request", () => {
   function row(environmentId: string, updatedAtMs: number, activity = idle): ThreadRowData {
     return {
       id: "shared",
@@ -68,15 +68,51 @@ test("merges machines with duplicate thread IDs, placing urgent groups first, th
   const oldest = row("desktop", 50);
   const active = row("laptop", 500, { ...idle, status: "running" });
   const limited = row("desktop", 150, { ...idle, lastErrorClass: "usage_limit" });
+  const settled = row("desktop", 800, {
+    ...idle,
+    settledOverride: "settled",
+    settledAt: makeUnsafe(10),
+  });
+  const completed = row("laptop", 700, { ...idle, status: "completed" });
+  const pinned = row("laptop", 100, { ...idle, pinnedAt: makeUnsafe(5) });
+  const snoozed = row("desktop", 300, { ...idle, snoozedUntil: makeUnsafe(200) });
+  const threads = [oldest, active, limited, newest, settled, completed, pinned, snoozed];
   assert.deepEqual(
-    groupInboxThreads([oldest, active, limited, newest]).map(({ title, data }) => [title, data]),
+    groupInboxThreads(threads, { nowMs: 100 }).map(({ title, data }) => [title, data]),
     [
-      ["Needs your action", [limited]],
-      ["Running now", [active]],
-      ["Project · laptop", [newest]],
-      ["Project · desktop", [oldest]],
+      ["Pinned", [pinned]],
+      ["Active", [completed, newest, limited, oldest]],
+      ["Working", [active]],
+      ["Snoozed", [snoozed]],
+      ["Settled", [settled]],
     ],
   );
+  assert.deepEqual(
+    groupInboxThreads(threads, { nowMs: 201, query: "DESKtop" }).map(({ title, data }) => [
+      title,
+      data,
+    ]),
+    [
+      ["Active", [snoozed, limited, oldest]],
+      ["Settled", [settled]],
+    ],
+  );
+  assert.deepEqual(
+    groupInboxThreads([oldest, active, limited, newest], { byProject: true }).map(
+      ({ title, data }) => [title, data],
+    ),
+    [
+      ["Project · laptop", [newest, active]],
+      ["Project · desktop", [limited, oldest]],
+    ],
+  );
+  const question = row("laptop", 400, {
+    ...idle,
+    pendingRuntimeRequest: { ...request, kind: "user_input", createdAt: makeUnsafe(50) },
+    snoozedAt: makeUnsafe(30),
+    snoozedUntil: makeUnsafe(200),
+  });
+  assert.equal(groupInboxThreads([question], { nowMs: 100 })[0]?.tone, "active");
   assert.deepEqual(groupInboxThreads([]), []);
 });
 

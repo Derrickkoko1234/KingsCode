@@ -44,6 +44,25 @@ export function presentUsage(machines: readonly UsageMachine[], now: number) {
   };
 }
 
+export type ProviderLogoKind = "codex" | "claude" | "opencode" | "antigravity";
+
+// Normalized id prefixes, so instance and registry ids such as `codex_work`, `claude-acp`,
+// `opencode-go` or `antigravity-acp` keep their brand. Plain `openai` is the Codex brand too,
+// but `openaiCompatible` endpoints are unbranded.
+const PROVIDER_LOGO_PREFIXES: readonly (readonly [string, ProviderLogoKind])[] = [
+  ["codex", "codex"],
+  ["claude", "claude"],
+  ["opencode", "opencode"],
+  ["antigravity", "antigravity"],
+];
+
+/** Picks the bundled brand logo for a provider driver or custom id, or null when it has none. */
+export function providerLogoKind(driver: string): ProviderLogoKind | null {
+  const normalized = driver.toLowerCase().replace(/[^a-z0-9]/g, "");
+  if (normalized === "openai") return "codex";
+  return PROVIDER_LOGO_PREFIXES.find(([prefix]) => normalized.startsWith(prefix))?.[1] ?? null;
+}
+
 /** Shows the next refill of pooled quota even if some accounts still have headroom. */
 export function nextUsageRefill(window: LimitPoolWindow, now: number) {
   const refill = nextLimitPoolRefill(window, now);

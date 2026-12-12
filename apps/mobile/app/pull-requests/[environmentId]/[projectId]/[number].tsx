@@ -12,6 +12,8 @@ import { SafeAreaView } from "react-native-safe-area-context";
 import {
   browserStyles,
   ConnectionIndicator,
+  spacing,
+  withAlpha,
   useBrowserColors,
 } from "../../../../src/browserRows.tsx";
 import { useMobileEnvironments } from "../../../../src/mobileEnvironments.tsx";
@@ -25,7 +27,7 @@ import {
 } from "../../../../src/pullRequests.ts";
 import { ThreadActionButton } from "../../../../src/threadActionButton.tsx";
 import { indexThreadChanges } from "../../../../src/threadChanges.ts";
-import { ThreadChangesList } from "../../../../src/threadChangesView.tsx";
+import { DiffCounts, ThreadChangesList } from "../../../../src/threadChangesView.tsx";
 import type { ConnectionSnapshot } from "../../../../src/watchEnvironment.ts";
 
 const CHECK_STATUS_LABELS: Record<PullRequestCheckStatus, string> = {
@@ -166,7 +168,7 @@ function PullRequestDetails({
       refreshing={refreshing && !!detail}
       onRefresh={session ? refresh : undefined}
       header={
-        <View style={[styles.summary, { borderColor: colors.line }]}>
+        <View style={styles.summary}>
           {!connection?.threadSession && (
             <>
               <ConnectionIndicator status={connection?.status} />
@@ -192,12 +194,12 @@ function PullRequestDetails({
               />
               <Text
                 accessibilityLabel={`Base branch ${detail.baseBranch}, head branch ${detail.headBranch}`}
-                style={{ color: colors.muted }}
+                style={[styles.branches, { color: colors.text, backgroundColor: colors.card }]}
               >
                 {detail.baseBranch} ← {detail.headBranch}
               </Text>
               {detail.body.trim() && (
-                <Text selectable style={{ color: colors.text }}>
+                <Text selectable style={[styles.body, { color: colors.text }]}>
                   {detail.body}
                 </Text>
               )}
@@ -256,18 +258,53 @@ function PullRequestDetails({
                   {checks.error}
                 </Text>
               )}
-              {detail.checks.map((check, index) => (
-                <View
-                  key={`${check.name}:${index}`}
-                  style={[styles.check, { borderColor: colors.line }]}
-                >
-                  <Text style={[styles.checkName, { color: colors.text }]}>{check.name}</Text>
-                  <Text style={{ color: colors.muted }}>{CHECK_STATUS_LABELS[check.status]}</Text>
+              {!checks.loading && !checks.error && detail.checks.length === 0 && (
+                <Text style={{ color: colors.muted }}>No check runs reported.</Text>
+              )}
+              {detail.checks.length > 0 && (
+                <View style={[styles.checks, { backgroundColor: colors.card }]}>
+                  {detail.checks.map((check, index) => {
+                    const color =
+                      check.status === "success"
+                        ? colors.online
+                        : check.status === "failure"
+                          ? colors.danger
+                          : check.status === "pending" || check.status === "action-required"
+                            ? colors.action
+                            : colors.muted;
+                    return (
+                      <View
+                        key={`${check.name}:${index}`}
+                        style={[
+                          styles.check,
+                          index > 0 && {
+                            borderTopWidth: StyleSheet.hairlineWidth,
+                            borderColor: colors.line,
+                          },
+                        ]}
+                      >
+                        <Text style={[styles.checkName, { color: colors.text }]}>{check.name}</Text>
+                        <Text
+                          style={[
+                            styles.status,
+                            { color, backgroundColor: withAlpha(color, 0.12) },
+                          ]}
+                        >
+                          {CHECK_STATUS_LABELS[check.status]}
+                        </Text>
+                      </View>
+                    );
+                  })}
                 </View>
-              ))}
-              <Text accessibilityRole="header" style={[styles.heading, { color: colors.text }]}>
-                Changed files · {detail.changedFiles}
-              </Text>
+              )}
+              <View style={styles.actions}>
+                <Text accessibilityRole="header" style={[styles.heading, { color: colors.text }]}>
+                  Changed files · {detail.changedFiles}
+                </Text>
+                {diff.value && !diff.value.isTruncated && (
+                  <DiffCounts additions={diff.value.additions} deletions={diff.value.deletions} />
+                )}
+              </View>
             </>
           )}
           {diff.loading && !diff.value && (
@@ -302,16 +339,33 @@ function PullRequestDetails({
 }
 
 const styles = StyleSheet.create({
-  summary: { gap: 10, paddingVertical: 16, borderBottomWidth: StyleSheet.hairlineWidth },
-  title: { fontSize: 21, fontWeight: "700" },
-  heading: { fontSize: 17, fontWeight: "700", paddingTop: 8 },
+  summary: { gap: spacing.md, paddingBottom: spacing.md },
+  branches: {
+    fontSize: 15,
+    fontWeight: "500",
+    padding: spacing.md,
+    borderRadius: 12,
+    overflow: "hidden",
+  },
+  body: { fontSize: 16, lineHeight: 23 },
+  checks: { borderRadius: 18, borderCurve: "continuous", paddingHorizontal: spacing.lg },
+  status: {
+    fontSize: 13,
+    fontWeight: "600",
+    paddingHorizontal: spacing.sm,
+    paddingVertical: spacing.xs,
+    overflow: "hidden",
+    borderRadius: 12,
+    maxWidth: "48%",
+  },
+  title: { fontSize: 22, fontWeight: "700" },
+  heading: { fontSize: 17, fontWeight: "600" },
   actions: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 },
   check: {
     flexDirection: "row",
     alignItems: "center",
     gap: 12,
-    paddingVertical: 8,
-    borderBottomWidth: StyleSheet.hairlineWidth,
+    paddingVertical: spacing.md,
   },
-  checkName: { flex: 1 },
+  checkName: { flex: 1, fontSize: 15 },
 });

@@ -15,6 +15,7 @@ import {
 } from "../../../src/browserRows.tsx";
 import { MeterBar } from "../../../src/meterBar.tsx";
 import { useMobileEnvironments } from "../../../src/mobileEnvironments.tsx";
+import { ProviderLogo } from "../../../src/providerLogo.tsx";
 import { limitWindowResetText, nextUsageRefill, presentUsage } from "../../../src/usage.ts";
 import type { ThreadSession } from "../../../src/watchThread.ts";
 
@@ -134,7 +135,7 @@ export default function UsageScreen() {
       {pools.map(({ driver, accounts, windows }) => (
         <View key={driver} style={[styles.card, { backgroundColor: colors.card }]}>
           <View style={styles.provider}>
-            <IconTile name="gauge.with.dots.needle.50percent" color={colors.accent} />
+            <ProviderLogo driver={driver} />
             <View style={styles.providerText}>
               <Text accessibilityRole="header" style={[styles.title, { color: colors.text }]}>
                 {PROVIDER_DISPLAY_NAMES[driver] ?? accounts[0]?.displayName ?? driver}

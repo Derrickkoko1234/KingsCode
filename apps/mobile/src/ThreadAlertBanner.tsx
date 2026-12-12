@@ -6,15 +6,17 @@ import {
   performAndroidHapticsAsync,
 } from "expo-haptics";
 import { useRouter } from "expo-router";
-import { useCallback, useEffect, useMemo } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   AccessibilityInfo,
   AppState,
+  Keyboard,
   PanResponder,
   Platform,
   Pressable,
   StyleSheet,
   Text,
+  useWindowDimensions,
   View,
 } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -31,6 +33,18 @@ export function ThreadAlertBanner() {
   const router = useRouter();
   const insets = useSafeAreaInsets();
   const colors = useBrowserColors();
+  const { height } = useWindowDimensions();
+  const [keyboardTop, setKeyboardTop] = useState<number>();
+  useEffect(() => {
+    const shown = Keyboard.addListener("keyboardDidShow", (event) =>
+      setKeyboardTop(event.endCoordinates.screenY),
+    );
+    const hidden = Keyboard.addListener("keyboardDidHide", () => setKeyboardTop(undefined));
+    return () => {
+      shown.remove();
+      hidden.remove();
+    };
+  }, []);
 
   const dismiss = useCallback(() => {
     if (alert) dismissThreadAlert(alert);
@@ -68,9 +82,10 @@ export function ThreadAlertBanner() {
   const swipe = useMemo(
     () =>
       PanResponder.create({
-        onMoveShouldSetPanResponderCapture: (_event, { dx, dy }) => Math.abs(dx) > 10 || dy < -10,
+        onMoveShouldSetPanResponderCapture: (_event, { dx, dy }) =>
+          Math.abs(dx) > 10 || Math.abs(dy) > 10,
         onPanResponderRelease: (_event, { dx, dy }) => {
-          if (Math.abs(dx) >= SWIPE_DISTANCE || dy <= -SWIPE_DISTANCE) dismiss();
+          if (Math.abs(dx) >= SWIPE_DISTANCE || Math.abs(dy) >= SWIPE_DISTANCE) dismiss();
         },
       }),
     [dismiss],
@@ -81,65 +96,77 @@ export function ThreadAlertBanner() {
   const highlight = alert.needsAction ? colors.action : colors.accent;
   return (
     <View
-      {...swipe.panHandlers}
+      pointerEvents="box-none"
       style={[
-        styles.banner,
+        styles.anchor,
         {
-          top: insets.top + 8,
-          left: insets.left + 12,
-          right: insets.right + 12,
-          backgroundColor: colors.card,
-          borderColor: colors.line,
-          borderStartColor: highlight,
+          bottom: Math.max(insets.bottom, height - (keyboardTop ?? height)) + 76,
+          left: insets.left + 16,
+          right: insets.right + 16,
         },
       ]}
     >
-      <Pressable
-        accessibilityRole="button"
-        accessibilityHint="Opens the thread"
-        onPress={() => {
-          dismiss();
-          router.push({
-            pathname: "/thread/[environmentId]/[threadId]",
-            params: { environmentId: alert.environmentId, threadId: alert.threadId },
-          });
-        }}
-        style={({ pressed }) => [styles.body, { opacity: pressed ? 0.6 : 1 }]}
+      <View
+        {...swipe.panHandlers}
+        style={[
+          styles.banner,
+          {
+            backgroundColor: colors.card,
+            borderColor: colors.line,
+          },
+        ]}
       >
-        <Text numberOfLines={1} style={[styles.title, { color: colors.text }]}>
-          {alert.title}
-        </Text>
-        <Text numberOfLines={1} style={{ color: colors.muted }}>
-          {alert.environmentLabel}
-        </Text>
-        <Text style={[styles.reason, { color: highlight }]}>{alert.reason}</Text>
-      </Pressable>
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel="Dismiss alert"
-        onPress={dismiss}
-        style={({ pressed }) => [styles.close, { opacity: pressed ? 0.6 : 1 }]}
-      >
-        <Text style={[styles.closeText, { color: colors.muted }]}>×</Text>
-      </Pressable>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityHint="Opens the thread"
+          onPress={() => {
+            dismiss();
+            router.push({
+              pathname: "/thread/[environmentId]/[threadId]",
+              params: { environmentId: alert.environmentId, threadId: alert.threadId },
+            });
+          }}
+          style={({ pressed }) => [styles.body, { opacity: pressed ? 0.6 : 1 }]}
+        >
+          <Text numberOfLines={1} style={[styles.title, { color: colors.text }]}>
+            {alert.title}
+          </Text>
+          <Text numberOfLines={1} style={[styles.reason, { color: highlight }]}>
+            {alert.reason}
+            <Text style={{ color: colors.muted }}> · {alert.environmentLabel}</Text>
+          </Text>
+        </Pressable>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="Dismiss alert"
+          onPress={dismiss}
+          style={({ pressed }) => [styles.close, { opacity: pressed ? 0.6 : 1 }]}
+        >
+          <Text style={[styles.closeText, { color: colors.muted }]}>×</Text>
+        </Pressable>
+      </View>
     </View>
   );
 }
 
 const styles = StyleSheet.create({
+  anchor: { position: "absolute", zIndex: 1, alignItems: "center" },
   banner: {
-    position: "absolute",
     flexDirection: "row",
-    alignItems: "flex-start",
-    zIndex: 1,
+    alignItems: "center",
+    width: "100%",
+    maxWidth: 360,
+    shadowColor: "#000",
+    shadowOpacity: 0.15,
+    shadowRadius: 12,
+    shadowOffset: { width: 0, height: 4 },
     elevation: 4,
-    borderRadius: 12,
+    borderRadius: 18,
     borderWidth: StyleSheet.hairlineWidth,
-    borderStartWidth: 3,
   },
-  body: { flex: 1, paddingVertical: 10, paddingStart: 12, gap: 2 },
-  title: { fontSize: 16, fontWeight: "700" },
-  reason: { fontWeight: "600" },
+  body: { flex: 1, paddingVertical: 8, paddingStart: 16, gap: 2 },
+  title: { fontSize: 14, fontWeight: "600" },
+  reason: { fontSize: 12, fontWeight: "500" },
   close: { width: 44, minHeight: 44, alignItems: "center", justifyContent: "center" },
   closeText: { fontSize: 24 },
 });

@@ -21,7 +21,7 @@ import { randomUUID } from "expo-crypto";
 import { useEffect, useRef, useState, type ComponentRef, type ReactNode } from "react";
 import { ActivityIndicator, Platform, StyleSheet, Text, TextInput, View } from "react-native";
 
-import { useBrowserColors } from "./browserRows.tsx";
+import { IconTile, spacing, useBrowserColors } from "./browserRows.tsx";
 import { ThreadActionButton } from "./threadActionButton.tsx";
 import {
   approvalOptions,
@@ -81,11 +81,26 @@ export function ThreadResponseCard({
   }
 
   return (
-    <View style={[styles.card, { borderColor: colors.action }]}>
-      <Text accessibilityRole="header" style={[styles.heading, { color: colors.action }]}>
-        {sourceTitle ? `Needs your response from ${sourceTitle}` : "Needs your response"}
-      </Text>
-      <Text style={[styles.heading, { color: colors.text }]}>{row.title}</Text>
+    <View style={[styles.card, { backgroundColor: colors.card, borderColor: colors.line }]}>
+      <View style={styles.request}>
+        <IconTile
+          name={
+            row.type === "secret"
+              ? { ios: "lock.fill", android: "lock" }
+              : row.type === "question"
+                ? { ios: "questionmark.bubble.fill", android: "help" }
+                : { ios: "hand.raised.fill", android: "pan_tool" }
+          }
+          color={row.type === "approval" ? colors.action : colors.accent}
+        />
+        <View style={styles.caption}>
+          <Text accessibilityRole="header" style={[styles.heading, { color: colors.text }]}>
+            {row.title}
+          </Text>
+          {sourceTitle && <Text style={{ color: colors.muted }}>From {sourceTitle}</Text>}
+        </View>
+        {isSubmitting && <ActivityIndicator accessibilityLabel="Submitting response" />}
+      </View>
       {(row.type !== "question" || readOnly) &&
         row.prompts.length > 0 &&
         renderPrompt(row.prompts.join("\n\n"))}
@@ -103,6 +118,13 @@ export function ThreadResponseCard({
               key={decision}
               label={label}
               detail={warning}
+              tone={
+                decision === "accept" && !warning
+                  ? "primary"
+                  : decision === "decline"
+                    ? "danger"
+                    : "normal"
+              }
               disabled={disabled}
               onPress={() =>
                 submit((liveSession) =>
@@ -139,9 +161,8 @@ export function ThreadResponseCard({
           answer={(input) => submit((liveSession) => liveSession.answerSecret(input))}
         />
       )}
-      {isSubmitting && <ActivityIndicator accessibilityLabel="Submitting response" />}
       {error && (
-        <Text accessibilityRole="alert" style={{ color: colors.action }}>
+        <Text accessibilityRole="alert" style={{ color: colors.danger }}>
           {error}
         </Text>
       )}
@@ -179,9 +200,9 @@ function QuestionForm({
             {header !== prompt && (
               <Text style={[styles.heading, { color: colors.text }]}>{header}</Text>
             )}
-            <Text style={{ color: colors.text }}>{prompt}</Text>
+            <Text style={[styles.prompt, { color: colors.text }]}>{prompt}</Text>
             {showOptions && (
-              <View style={styles.actions}>
+              <View style={styles.options}>
                 {input.options.map(({ value, label, description }) => (
                   <ThreadActionButton
                     key={value}
@@ -238,7 +259,7 @@ function QuestionForm({
                     [id]: setPendingUserInputCustomAnswer(question, current[id], value),
                   }))
                 }
-                style={[styles.input, { borderColor: colors.line, color: colors.text }]}
+                style={[styles.input, { backgroundColor: colors.raised, color: colors.text }]}
               />
             )}
           </View>
@@ -247,6 +268,7 @@ function QuestionForm({
       <View style={styles.actions}>
         <ThreadActionButton
           label="Submit answers"
+          tone="primary"
           disabled={disabled || answers === null}
           onPress={() => {
             if (answers !== null) answer(answers);
@@ -303,7 +325,7 @@ function SecretForm({
     <View style={styles.fields}>
       {secretRequestInputs(item).map(({ key, label, placeholder }) => (
         <View key={key} style={styles.field}>
-          <Text style={{ color: colors.text }}>{label}</Text>
+          <Text style={[styles.heading, { color: colors.text }]}>{label}</Text>
           <TextInput
             key={inputRevision}
             ref={(input) => {
@@ -323,12 +345,12 @@ function SecretForm({
             onChangeText={(value) => {
               if (!disabled) values.current.set(key, value);
             }}
-            style={[styles.input, { borderColor: colors.line, color: colors.text }]}
+            style={[styles.input, { backgroundColor: colors.raised, color: colors.text }]}
           />
         </View>
       ))}
       {error && (
-        <Text accessibilityRole="alert" style={{ color: colors.action }}>
+        <Text accessibilityRole="alert" style={{ color: colors.danger }}>
           {error}
         </Text>
       )}
@@ -341,6 +363,7 @@ function SecretForm({
         />
         <ThreadActionButton
           label="Submit secret"
+          tone="primary"
           disabled={disabled}
           onPress={() => submit(true)}
         />
@@ -350,14 +373,22 @@ function SecretForm({
 }
 
 const styles = StyleSheet.create({
-  card: { borderWidth: 1, borderRadius: 8, gap: 8, padding: 12 },
-  heading: { fontSize: 14, fontWeight: "600" },
+  card: {
+    borderWidth: StyleSheet.hairlineWidth,
+    borderRadius: 20,
+    gap: spacing.md,
+    padding: spacing.lg,
+  },
+  request: { flexDirection: "row", alignItems: "center", gap: spacing.md },
+  caption: { flex: 1, gap: 2 },
+  heading: { fontSize: 16, fontWeight: "600" },
+  prompt: { fontSize: 16, lineHeight: 22 },
+  options: { gap: spacing.sm },
   fields: { gap: 12 },
   field: { gap: 6 },
   actions: { flexDirection: "row", flexWrap: "wrap", gap: 8 },
   input: {
-    borderWidth: 1,
-    borderRadius: 8,
+    borderRadius: 12,
     minHeight: 44,
     maxHeight: 120,
     padding: 10,

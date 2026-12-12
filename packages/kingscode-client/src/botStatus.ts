@@ -67,9 +67,10 @@ export function botMood(bot: Bot, summary: BotSummary, nowMs?: number): BotMood 
 
 /** The switched-on schedules, soonest first. */
 export function activeSchedules(summary: BotSummary): ReadonlyArray<BotSchedule> {
+  // filter creates a fresh array, so sorting it is safe on mobile runtimes without toSorted.
   return summary.schedules
     .filter((schedule) => schedule.task.enabled)
-    .toSorted((a, b) => {
+    .sort((a, b) => {
       const at = a.task.nextRunAt === undefined ? Infinity : Date.parse(a.task.nextRunAt);
       const bt = b.task.nextRunAt === undefined ? Infinity : Date.parse(b.task.nextRunAt);
       return at - bt;

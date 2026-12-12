@@ -2,7 +2,7 @@
 import type { ProjectId, PullRequestListState } from "@t3tools/contracts";
 import { useIsFocused, useLocalSearchParams } from "expo-router";
 import { useMemo, useState } from "react";
-import { ActivityIndicator, FlatList, StyleSheet, Text, View } from "react-native";
+import { ActivityIndicator, FlatList, Pressable, StyleSheet, Text, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 
 import {
@@ -10,6 +10,7 @@ import {
   browserStyles,
   ConnectionIndicator,
   formatRelativeTime,
+  spacing,
   useBrowserColors,
 } from "../../../../src/browserRows.tsx";
 import { useMobileEnvironments } from "../../../../src/mobileEnvironments.tsx";
@@ -123,21 +124,33 @@ function ProjectPullRequests({
         <View style={styles.header}>
           <Text
             accessibilityRole="header"
-            style={{ color: colors.text, fontSize: 18, fontWeight: "700" }}
+            style={{ color: colors.text, fontSize: 22, fontWeight: "700" }}
           >
             {title}
           </Text>
           {!connection?.threadSession && <ConnectionIndicator status={connection?.status} />}
-          <View accessibilityRole="radiogroup" style={styles.filters}>
+          <View
+            accessibilityRole="radiogroup"
+            style={[styles.filters, { backgroundColor: colors.raised }]}
+          >
             {Object.entries(STATE_FILTERS).map(([value, label]) => (
-              <ThreadActionButton
+              <Pressable
                 key={value}
-                label={label}
-                role="radio"
-                checked={value === filter}
+                accessibilityRole="radio"
+                accessibilityState={{
+                  checked: value === filter,
+                  disabled: !session || list.loading,
+                }}
                 disabled={!session || list.loading}
                 onPress={() => onFilterChange(value as PullRequestListState)}
-              />
+                style={({ pressed }) => [
+                  styles.segment,
+                  value === filter && { backgroundColor: colors.card },
+                  pressed && { opacity: 0.6 },
+                ]}
+              >
+                <Text style={[styles.label, { color: colors.text }]}>{label}</Text>
+              </Pressable>
             ))}
           </View>
           {loadError && (
@@ -205,6 +218,15 @@ function ProjectPullRequests({
 }
 
 const styles = StyleSheet.create({
-  header: { gap: 8, paddingVertical: 12 },
-  filters: { flexDirection: "row", flexWrap: "wrap", gap: 6 },
+  header: { gap: spacing.md, paddingBottom: spacing.md },
+  filters: { flexDirection: "row", flexWrap: "wrap", borderRadius: 14, padding: 3 },
+  segment: {
+    flexGrow: 1,
+    flexBasis: "auto",
+    minHeight: 44,
+    borderRadius: 11,
+    justifyContent: "center",
+    paddingHorizontal: spacing.sm,
+  },
+  label: { fontSize: 15, fontWeight: "600", textAlign: "center" },
 });

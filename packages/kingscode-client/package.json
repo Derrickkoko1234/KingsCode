@@ -7,6 +7,10 @@
       "types": "./src/notificationActions.ts",
       "import": "./src/notificationActions.ts"
     },
+    "./kingsBot": {
+      "types": "./src/kingsBot.ts",
+      "import": "./src/kingsBot.ts"
+    },
     "./botStatus": {
       "types": "./src/botStatus.ts",
       "import": "./src/botStatus.ts"

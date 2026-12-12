@@ -3,7 +3,7 @@ import type { PullRequestChecksState, PullRequestRef, PullRequestState } from "@
 import type { Href } from "expo-router";
 import { StyleSheet, Text, View } from "react-native";
 
-import { useBrowserColors } from "./browserRows.tsx";
+import { useBrowserColors, withAlpha } from "./browserRows.tsx";
 import { pullRequestStateLabel } from "./pullRequests.ts";
 
 const CHECK_LABELS: Record<PullRequestChecksState, string> = {
@@ -43,10 +43,19 @@ export function PullRequestStatus({
       : state === "open" && !isDraft
         ? colors.online
         : colors.muted;
-  const checkColor = checks === "passing" ? colors.online : checks ? colors.action : colors.muted;
+  const checkColor =
+    checks === "passing"
+      ? colors.online
+      : checks === "failing"
+        ? colors.danger
+        : checks
+          ? colors.action
+          : colors.muted;
   return (
     <View style={styles.metadata}>
-      <Text style={[styles.state, { color: stateColor, borderColor: stateColor }]}>
+      <Text
+        style={[styles.state, { color: stateColor, backgroundColor: withAlpha(stateColor, 0.13) }]}
+      >
         {state ? pullRequestStateLabel(state, isDraft) : "State unavailable"}
       </Text>
       <Text style={{ color: checkColor }}>
@@ -59,7 +68,9 @@ export function PullRequestStatus({
 const styles = StyleSheet.create({
   metadata: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 },
   state: {
-    borderWidth: StyleSheet.hairlineWidth,
+    overflow: "hidden",
+    fontSize: 13,
+    fontWeight: "600",
     borderRadius: 10,
     paddingHorizontal: 7,
     paddingVertical: 2,

@@ -20,6 +20,8 @@ import type {
   BotListResult,
   BotRunsListResult,
   BotSchedulesListResult,
+  GitDiffPreviewParams,
+  GitDiffPreviewResult,
   NotificationActResult,
   NotificationListResult,
 } from "@kingscode/protocol";
@@ -66,6 +68,7 @@ import { fetch } from "expo/fetch";
 import { Platform } from "react-native";
 
 import { createPreviewProxy } from "./devServerPreview.ts";
+import { openNativePreviewTunnel } from "./devServerPreviewNative.ts";
 import { readCredential } from "./environmentStorage.ts";
 import { mobileKingsCodePlatform } from "./mobileKingsCodePlatform.ts";
 import type { PushRegistration } from "./pushAlerts.ts";
@@ -570,6 +573,15 @@ export async function connectDaemonRoute(
               Effect.asVoid,
             ),
           ),
+        forceStopThread: (input) =>
+          runCommand(() => session.client[ORCHESTRATION_V2_WS_METHODS.forceStopThread](input)),
+        subscribePromptSuggestion: (threadId, onSuggestion) =>
+          runSubscription(
+            session.client[ORCHESTRATION_V2_WS_METHODS.subscribePromptSuggestion]({ threadId }),
+            onSuggestion,
+            // A suggestion is optional; its stream ending just leaves none offered.
+            () => {},
+          ),
         subscribeServerConfig: (onConfig, onEnd) =>
           runSubscription(
             session.subscribeServerConfig().pipe(Stream.mapEffect(() => session.initialConfig)),
@@ -748,6 +760,17 @@ export async function connectDaemonRoute(
         listRefs: (input) => runCommand(() => session.client[WS_METHODS.vcsListRefs](input)),
         switchRef: (input) => runCommand(() => session.client[WS_METHODS.vcsSwitchRef](input)),
         createRef: (input) => runCommand(() => session.client[WS_METHODS.vcsCreateRef](input)),
+        readWorkingTreeFileDiff: (cwd, path, signal) => {
+          const params: GitDiffPreviewParams = {
+            cwd,
+            sourceKind: "working-tree",
+            file: { path, previousPath: null, sourceKind: "working-tree" },
+          };
+          return requestDaemon<GitDiffPreviewResult>("git.diff_preview", params, signal);
+        },
+        stageGitHunk: async (input) => {
+          await requestDaemon("git.stage_hunk", input);
+        },
         listTerminals(threadId, onList, onError) {
           let terminals: readonly TerminalSummary[] = [];
           let hasSnapshot = false;
@@ -792,26 +815,41 @@ export async function connectDaemonRoute(
             ({ servers }) => onServers(servers),
             onError,
           ),
-        async openPreviewTunnel(input) {
+        async openPreviewTunnel(input, useNativeRelay = false) {
           if (!tunnel || sessionController.signal.aborted)
             throw new Error("The machine is disconnected.");
           // Keep the open reply observable after screen cleanup so its token can be released.
           const opening = tunnel.open(input);
           openPreviews.add(opening);
-          let token: string | undefined;
+          let previewToken: string | undefined;
           try {
             const result = await opening;
-            token = result.token;
-            const proxy = createPreviewProxy(url.origin, result.proxyPath);
-            if (!proxy) throw new Error("The preview address is unavailable.");
+            previewToken = result.token;
+            const pathProxy = createPreviewProxy(url.origin, result.proxyPath);
+            if (!pathProxy) throw new Error("The preview address is unavailable.");
+            // A native loopback relay serves the dev server from its root, so absolute asset
+            // paths and hot reload work. Builds without it keep the path proxy.
+            const relay = useNativeRelay
+              ? await openNativePreviewTunnel({
+                  httpBaseUrl: url.origin,
+                  bearerToken: token,
+                  tunnelPath: result.tunnelPath,
+                  signal: sessionController.signal,
+                })
+              : null;
+            if (sessionController.signal.aborted) {
+              await relay?.close();
+              throw new Error("The machine is disconnected.");
+            }
             return {
-              proxy,
+              proxy: relay?.proxy ?? pathProxy,
               async close() {
+                await relay?.close();
                 await closePreview(result.token).then(() => openPreviews.delete(opening));
               },
             };
           } catch (error) {
-            if (token) await closePreview(token).catch(() => undefined);
+            if (previewToken) await closePreview(previewToken).catch(() => undefined);
             openPreviews.delete(opening);
             throw error;
           }

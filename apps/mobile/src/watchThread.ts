@@ -1,5 +1,9 @@
 // Follows a thread projection for one session and restores its loaded window after reconnecting.
-import type { PreviewOpenTunnelParams } from "@kingscode/protocol";
+import type {
+  GitDiffPreviewResult,
+  GitStageHunkParams,
+  PreviewOpenTunnelParams,
+} from "@kingscode/protocol";
 import {
   applyThreadHistoryPage,
   applyThreadStreamItem,
@@ -18,6 +22,9 @@ import type {
   OrchestrationGetTurnDiffInput,
   OrchestrationGetTurnDiffResult,
   OrchestrationV2Command,
+  OrchestrationV2ForceStopThreadInput,
+  OrchestrationV2ForceStopThreadResult,
+  OrchestrationV2PromptSuggestion,
   OrchestrationV2ThreadHistoryPage,
   OrchestrationV2ThreadLaunchInput,
   OrchestrationV2ThreadLaunchResult,
@@ -84,6 +91,15 @@ export interface ThreadSession extends AttachmentUploadSession {
     cursor: string,
   ) => Promise<OrchestrationV2ThreadHistoryPage | null>;
   readonly dispatch: (command: OrchestrationV2Command) => Promise<void>;
+  /** Kills the agent of a turn that ignored Stop. `runId` keeps it from hitting a newer run. */
+  readonly forceStopThread: (
+    input: OrchestrationV2ForceStopThreadInput,
+  ) => Promise<OrchestrationV2ForceStopThreadResult>;
+  /** Follows the provider's predicted next prompt for the thread; null while there is none. */
+  readonly subscribePromptSuggestion: (
+    threadId: ThreadId,
+    onSuggestion: (suggestion: OrchestrationV2PromptSuggestion) => void,
+  ) => () => void;
   /** Observes the live provider catalog, quota readings and settings on this socket. */
   readonly subscribeServerConfig: (
     onConfig: (config: ServerConfig) => void,
@@ -137,6 +153,14 @@ export interface ThreadSession extends AttachmentUploadSession {
   readonly listRefs: (input: VcsListRefsInput) => Promise<VcsListRefsResult>;
   readonly switchRef: (input: VcsSwitchRefInput) => Promise<VcsSwitchRefResult>;
   readonly createRef: (input: VcsCreateRefInput) => Promise<VcsCreateRefResult>;
+  /** Reads one file's working-tree patch against HEAD, including an untracked file's. */
+  readonly readWorkingTreeFileDiff: (
+    cwd: string,
+    path: string,
+    signal?: AbortSignal,
+  ) => Promise<GitDiffPreviewResult>;
+  /** Applies a patch to the index only (`git apply --cached`). The working tree is untouched. */
+  readonly stageGitHunk: (input: GitStageHunkParams) => Promise<void>;
   readonly listTerminals: (
     threadId: ThreadId,
     onList: (terminals: readonly TerminalSummary[]) => void,
@@ -155,7 +179,10 @@ export interface ThreadSession extends AttachmentUploadSession {
     onServers: (servers: readonly DiscoveredLocalServer[]) => void,
     onError: () => void,
   ) => () => void;
-  readonly openPreviewTunnel: (input: PreviewOpenTunnelParams) => Promise<PreviewTunnel>;
+  readonly openPreviewTunnel: (
+    input: PreviewOpenTunnelParams,
+    useNativeRelay?: boolean,
+  ) => Promise<PreviewTunnel>;
 }
 
 export interface ThreadView {

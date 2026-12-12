@@ -5,8 +5,10 @@
     "version": "0.1.0",
     "platforms": ["ios", "android"],
     "scheme": "kingscode",
+    "icon": "./assets/icon.png",
     "ios": {
       "supportsTablet": true,
+      "associatedDomains": ["applinks:kingscode.dev"],
       "bundleIdentifier": "com.kingscode.mobile",
       "userInterfaceStyle": "automatic",
       "infoPlist": {
@@ -17,10 +19,32 @@
       }
     },
     "android": {
-      "package": "com.kingscode.mobile"
+      "package": "com.kingscode.mobile",
+      "adaptiveIcon": {
+        "foregroundImage": "./assets/adaptive-foreground.png",
+        "backgroundColor": "#FFFFFF"
+      },
+      "intentFilters": [
+        {
+          "action": "VIEW",
+          "autoVerify": true,
+          "data": [{ "scheme": "https", "host": "kingscode.dev", "path": "/pair" }],
+          "category": ["BROWSABLE", "DEFAULT"]
+        }
+      ]
     },
     "plugins": [
       "expo-router",
+      [
+        "expo-splash-screen",
+        {
+          "image": "./assets/splash.png",
+          "imageWidth": 144,
+          "resizeMode": "contain",
+          "backgroundColor": "#FFFFFF",
+          "dark": { "backgroundColor": "#111318" }
+        }
+      ],
       [
         "expo-build-properties",
         {
@@ -73,19 +97,27 @@
         }
       ],
       "./plugins/withDaemonWebSocket",
+      "./plugins/withAgentRunNotifications",
       [
         "expo-image-picker",
         {
           "photosPermission": "Allow KingsCode to attach photos to your messages.",
-          "microphonePermission": false
+          "microphonePermission": "Allow KingsCode to use the microphone when you dictate a message."
         }
       ],
       [
         "expo-camera",
         {
           "cameraPermission": "Allow KingsCode to scan pairing QR codes and take photos to attach to messages.",
-          "microphonePermission": false,
+          "microphonePermission": "Allow KingsCode to use the microphone when you dictate a message.",
           "recordAudioAndroid": false
+        }
+      ],
+      [
+        "expo-speech-recognition",
+        {
+          "microphonePermission": "Allow KingsCode to use the microphone when you dictate a message.",
+          "speechRecognitionPermission": "Allow KingsCode to turn speech into a draft on this device."
         }
       ]
     ]

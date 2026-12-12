@@ -1212,6 +1212,26 @@ impl CoreStore {
         Ok(projects)
     }
 
+    /// Every registered workspace folder as stored: project roots, then the worktree of every
+    /// thread that has one, archived threads included. Reads only the paths, for access checks
+    /// that would otherwise load every project and thread row.
+    pub async fn list_workspace_roots(&self) -> Result<Vec<String>, CoreError> {
+        match sqlx::query_scalar::<_, String>(
+            "SELECT root_path FROM (\
+               SELECT root_path, 0 AS source FROM projects \
+               UNION ALL \
+               SELECT worktree_path AS root_path, 1 AS source FROM threads \
+               WHERE worktree_path IS NOT NULL\
+             ) ORDER BY source",
+        )
+        .fetch_all(self.db.reader())
+        .await
+        {
+            Ok(roots) => Ok(roots),
+            Err(err) => Err(db_err("list_workspace_roots", err)),
+        }
+    }
+
     pub async fn get_project(&self, project_id: &str) -> Result<Project, CoreError> {
         let row_opt = match sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {PROJECT_COLUMNS} FROM projects WHERE id = ?"
@@ -2323,6 +2343,56 @@ impl CoreStore {
             thread: thread.clone(),
         });
         Ok(Some(thread))
+    }
+
+    /// Re-arms one-time completion delivery when a delegated subagent starts another run, so the
+    /// parent is woken again when that run settles. Returns whether a delivered flag was cleared.
+    ///
+    /// Publishes nothing: the completion watcher calls this from its own event loop, and an extra
+    /// `ThreadUpdated` here would feed back into it.
+    pub async fn rearm_delegated_completion(
+        &self,
+        child_thread_id: &str,
+    ) -> Result<bool, CoreError> {
+        match sqlx::query(
+            "UPDATE threads SET delegated_completion_delivered = 0 \
+             WHERE id = ? \
+               AND relationship_to_parent = 'subagent' \
+               AND parent_thread_id IS NOT NULL \
+               AND delegated_completion_delivered = 1",
+        )
+        .bind(child_thread_id)
+        .execute(self.db.writer())
+        .await
+        {
+            Ok(res) => Ok(res.rows_affected() > 0),
+            Err(err) => Err(db_err("rearm_delegated_completion", err)),
+        }
+    }
+
+    /// The current error, if the latest status change was an error. The status event
+    /// is available to completion watchers before the provider emits TurnFailed.
+    pub async fn latest_thread_error(&self, thread_id: &str) -> Result<Option<String>, CoreError> {
+        let payload = match sqlx::query_scalar::<_, String>(
+            "SELECT payload_json FROM thread_events WHERE thread_id = ? \
+             AND kind = 'thread_status_changed' ORDER BY seq DESC LIMIT 1",
+        )
+        .bind(thread_id)
+        .fetch_optional(self.db.reader())
+        .await
+        {
+            Ok(Some(payload)) => payload,
+            Ok(None) => return Ok(None),
+            Err(err) => return Err(db_err("latest_thread_error", err)),
+        };
+        match serde_json::from_str::<DurableEvent>(&payload) {
+            Ok(DurableEvent::ThreadStatusChanged {
+                status: ThreadStatus::Error,
+                message,
+                ..
+            }) => Ok(message),
+            _ => Ok(None),
+        }
     }
 
     /// Returns the text of the latest completed assistant message in `thread_id`, if any.
@@ -4650,6 +4720,22 @@ impl CoreStore {
             }
         }
         Ok(list)
+    }
+
+    /// Counts approvals still waiting on the user, across all threads, without loading them.
+    pub async fn count_pending_approvals(&self) -> Result<u32, CoreError> {
+        match sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM pending_approvals WHERE status = 'pending'",
+        )
+        .fetch_one(self.db.reader())
+        .await
+        {
+            Ok(count) => match u32::try_from(count) {
+                Ok(count) => Ok(count),
+                Err(_) => Ok(u32::MAX),
+            },
+            Err(err) => Err(db_err("count_pending_approvals", err)),
+        }
     }
 
     pub async fn get_approval(&self, approval_id: &str) -> Result<PendingApproval, CoreError> {

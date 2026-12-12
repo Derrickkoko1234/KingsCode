@@ -9552,6 +9552,14 @@ export function createKingsCodeRpcSessionLayer(
         ): void => {
           if (event.kind === "thread_updated") {
             state.currentThread = event.thread;
+          } else if (event.kind === "thread_status_changed" && state.currentThread !== null) {
+            // The daemon publishes ThreadUpdated on the global stream, not this thread stream.
+            // Keep currentThread.status in sync so queued runs (queueHeld) and provider session
+            // status immediately reflect idle/running/waiting transitions.
+            state.currentThread = {
+              ...state.currentThread,
+              status: event.status,
+            };
           } else if (event.kind === "agent_handed_off" && state.currentThread !== null) {
             // The daemon announces the agent switch as a global ThreadUpdated, which
             // this thread stream never sees. Without this the open thread keeps the
@@ -9586,6 +9594,19 @@ export function createKingsCodeRpcSessionLayer(
                 checkpointWarning: null,
                 checkpointFiles: [],
               });
+            }
+            if (state.currentThread !== null) {
+              state.currentThread = {
+                ...state.currentThread,
+                status:
+                  state.currentThread.status === "waiting_approval"
+                    ? "waiting_approval"
+                    : "running",
+                latestTurnId: event.turn_id,
+                latestTurnStatus: "running",
+                latestTurnStartedAtMs: event.started_at_ms,
+                latestTurnFinishedAtMs: null,
+              };
             }
           } else if (event.kind === "checkpoint_captured") {
             state.currentTurns = state.currentTurns.map((t) => {
@@ -9625,20 +9646,33 @@ export function createKingsCodeRpcSessionLayer(
             event.kind === "turn_interrupted" ||
             event.kind === "turn_failed"
           ) {
+            const terminalTurnStatus =
+              event.kind === "turn_completed"
+                ? "completed"
+                : event.kind === "turn_interrupted"
+                  ? "interrupted"
+                  : "failed";
             state.currentTurns = state.currentTurns.map((t) =>
               t.id === event.turn_id
                 ? {
                     ...t,
-                    status:
-                      event.kind === "turn_completed"
-                        ? "completed"
-                        : event.kind === "turn_interrupted"
-                          ? "interrupted"
-                          : "failed",
+                    status: terminalTurnStatus,
                     finishedAtMs: event.finished_at_ms,
                   }
                 : t,
             );
+            if (
+              state.currentThread !== null &&
+              !state.currentTurns.some((t) => t.status === "running")
+            ) {
+              state.currentThread = {
+                ...state.currentThread,
+                status: event.kind === "turn_failed" ? "error" : "idle",
+                latestTurnId: event.turn_id,
+                latestTurnStatus: terminalTurnStatus,
+                latestTurnFinishedAtMs: event.finished_at_ms,
+              };
+            }
             // Background tasks outlive the turn that started them, so they stay.
             state.currentInFlight = { ...state.currentInFlight, messages: [] };
             state.setLiveDeltas([]);

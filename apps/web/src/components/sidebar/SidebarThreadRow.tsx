@@ -1342,11 +1342,9 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
         data-thread-item={threadKey}
         {...sortableRootProps}
         {...(fileDropHandlers ?? {})}
-        className={cn(
-          "list-none [content-visibility:auto] [contain-intrinsic-size:auto_--spacing(9)]",
-          metaLine !== null && multiline && "[contain-intrinsic-size:auto_--spacing(13.5)]",
-          sortable?.isDragging && "relative z-20",
-        )}
+        // No content-visibility:auto here: WebKit (the Tauri webview) can leave a reordered row
+        // unpainted until the next interaction. Lists over 50 rows are virtualized instead.
+        className={cn("list-none", sortable?.isDragging && "relative z-20")}
       >
         <ThreadHoverCardTrigger
           card={detailsTooltip}
@@ -1554,13 +1552,8 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
       data-thread-item={threadKey}
       {...sortableRootProps}
       {...(fileDropHandlers ?? {})}
-      // The hints are the rendered heights inside py-0.5. Revealing the open thread measures rows
-      // that have not rendered yet, so a hint off by a pixel lands it a pixel short per row above.
-      className={cn(
-        "list-none py-0.5 [content-visibility:auto] [contain-intrinsic-size:auto_78px]",
-        metaLineEmpty && "[contain-intrinsic-size:auto_60px]",
-        sortable?.isDragging && "relative z-20",
-      )}
+      // See the folder row above for why this skips content-visibility:auto.
+      className={cn("list-none py-0.5", sortable?.isDragging && "relative z-20")}
     >
       <ThreadHoverCardTrigger
         card={detailsTooltip}

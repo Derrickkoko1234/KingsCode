@@ -276,6 +276,16 @@ pub fn resolve_command_in_env(
     resolve_command_in_env_for_platform(command, env_map, cfg!(windows))
 }
 
+/// Preferred replacement when a bare legacy command should upgrade to the native
+/// CLI if it is installed on `PATH` (saved `codex-acp` configs upgrade to the
+/// official `codex` CLI; explicit paths containing directory separators never upgrade).
+fn preferred_agent_command(command: &str) -> Option<&'static str> {
+    match command.trim() {
+        "codex-acp" => Some("codex"),
+        _ => None,
+    }
+}
+
 /// Alternate bare command that can satisfy a built-in Codex default when the configured
 /// command is not on `PATH` (official `codex` CLI <-> legacy `codex-acp` ACP adapter).
 /// Explicit paths containing directory separators never fall back.
@@ -287,8 +297,10 @@ pub fn fallback_agent_command(command: &str) -> Option<&'static str> {
     }
 }
 
-/// Resolves the effective command for an agent in `env_map`: keeps `command` when it is
-/// found on `PATH`, otherwise falls back to [`fallback_agent_command`] when that resolves.
+/// Resolves the effective command for an agent in `env_map`: upgrades bare
+/// legacy `codex-acp` to the native `codex` CLI when `codex` is on `PATH`,
+/// otherwise keeps `command` when found, falling back to
+/// [`fallback_agent_command`] when that resolves.
 pub fn resolve_agent_command_in_env<'a>(
     command: &'a str,
     env_map: &BTreeMap<String, String>,
@@ -301,6 +313,11 @@ fn resolve_agent_command_in_env_for_platform<'a>(
     env_map: &BTreeMap<String, String>,
     is_windows: bool,
 ) -> std::borrow::Cow<'a, str> {
+    if let Some(preferred) = preferred_agent_command(command)
+        && resolve_command_in_env_for_platform(preferred, env_map, is_windows).is_some()
+    {
+        return std::borrow::Cow::Borrowed(preferred);
+    }
     if resolve_command_in_env_for_platform(command, env_map, is_windows).is_some() {
         return std::borrow::Cow::Borrowed(command);
     }
@@ -990,7 +1007,8 @@ mod tests {
             "codex-acp"
         );
 
-        // When both exist, each configured command keeps its own binary.
+        // When both exist, bare legacy `codex-acp` upgrades to the native `codex` CLI so
+        // saved/managed accounts do not stay pinned to an older embedded Codex version.
         let both_env = env_for(&both_dir);
         assert_eq!(
             resolve_agent_command_in_env_for_platform("codex", &both_env, true),
@@ -998,10 +1016,16 @@ mod tests {
         );
         assert_eq!(
             resolve_agent_command_in_env_for_platform("codex-acp", &both_env, true),
-            "codex-acp"
+            "codex"
         );
 
-        // Explicit paths never fall back to another binary.
+        // Explicit paths never upgrade or fall back to another binary.
+        let explicit_acp = both_dir.join("codex-acp.cmd");
+        let explicit_acp_str = explicit_acp.to_string_lossy();
+        assert_eq!(
+            resolve_agent_command_in_env_for_platform(&explicit_acp_str, &both_env, true),
+            explicit_acp_str.as_ref()
+        );
         assert_eq!(
             resolve_agent_command_in_env_for_platform(
                 "C:\\custom\\codex-acp.exe",

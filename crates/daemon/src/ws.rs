@@ -28,30 +28,31 @@ use kingscode_protocol::{
     AttachmentCreateUploadParams, AttachmentCreateUploadResult, AttachmentDeleteParams,
     AttachmentDeleteResult, AttachmentPersistInlineParams, AttachmentPersistInlineResult,
     AttachmentRef, BlobReadParams, BlobReadResult, BranchNamingModeParam, ClientFrame,
-    DurableEvent, GhAuthAccount, PROTOCOL_VERSION, ProjectAddParams, ProjectAddResult,
-    ProjectCreateNewParams, ProjectCreateNewResult, ProjectEnsureScratchResult, ProjectListResult,
-    ProjectRemoveParams, ProjectRemoveResult, ProjectUpdateParams, ProjectUpdateResult,
-    ProviderKind, RpcError, ServerFrame, SystemEnvHealthParams, SystemKeybindingsGetResult,
-    SystemKeybindingsSetParams, SystemKeybindingsSetResult, SystemSettingsGetResult,
-    SystemSettingsSetParams, SystemSettingsSetResult, SystemSourceControlDiscoveryResult,
-    SystemUiSettingsGetResult, SystemUiSettingsSetParams, SystemUiSettingsSetResult,
-    TelemetryConsent, TelemetrySetConsentParams, TelemetrySetConsentResult, TelemetryTrackParams,
-    TelemetryTrackResult, ThreadArchiveParams, ThreadArchiveResult, ThreadCreateParams,
-    ThreadCreateResult, ThreadDeleteParams, ThreadDeleteResult, ThreadForkParams, ThreadForkResult,
-    ThreadGenerateBranchNameParams, ThreadGenerateBranchNameResult, ThreadGenerateTitleParams,
-    ThreadGenerateTitleResult, ThreadGetParams, ThreadGetResult, ThreadHistoryPageParams,
-    ThreadLimitRecoveryParams, ThreadLimitRecoveryResult, ThreadListParams, ThreadListResult,
-    ThreadOrganizeParams, ThreadOrganizeResult, ThreadRenameParams, ThreadRenameResult,
-    ThreadSearchMessagesParams, ThreadSetInteractionModeParams, ThreadSetInteractionModeResult,
-    ThreadSetRuntimeModeParams, ThreadSetRuntimeModeResult, ThreadStatus, ThreadSubscribeParams,
-    ThreadSuggestPromptParams, ThreadSuggestPromptResult, ThreadToolOutputParams,
-    ThreadUnsubscribeParams, ThreadUnsubscribeResult, ThreadUpdateModelParams,
-    ThreadUpdateModelResult, ThreadUpdateWorkspaceParams, ThreadUpdateWorkspaceResult,
-    ThreadsSubscribeResult, TurnFollowUpResult, TurnForceStopParams, TurnForceStopResult,
-    TurnInterruptParams, TurnInterruptResult, TurnQueueCancelParams, TurnQueueCancelResult,
-    TurnQueueEditParams, TurnQueueReorderParams, TurnQueueResult, TurnQueueStartParams,
-    TurnRollbackParams, TurnRollbackResult, TurnSendParams, TurnSendResult, TurnStatus,
-    UsageSummaryParams, UserInputRespondParams, UserInputRespondResult, WorkspaceMode,
+    DurableEvent, EphemeralDelta, GhAuthAccount, PROTOCOL_VERSION, ProjectAddParams,
+    ProjectAddResult, ProjectCreateNewParams, ProjectCreateNewResult, ProjectEnsureScratchResult,
+    ProjectListResult, ProjectRemoveParams, ProjectRemoveResult, ProjectUpdateParams,
+    ProjectUpdateResult, ProviderKind, RpcError, ServerFrame, SystemEnvHealthParams,
+    SystemKeybindingsGetResult, SystemKeybindingsSetParams, SystemKeybindingsSetResult,
+    SystemSettingsGetResult, SystemSettingsSetParams, SystemSettingsSetResult,
+    SystemSourceControlDiscoveryResult, SystemUiSettingsGetResult, SystemUiSettingsSetParams,
+    SystemUiSettingsSetResult, TelemetryConsent, TelemetrySetConsentParams,
+    TelemetrySetConsentResult, TelemetryTrackParams, TelemetryTrackResult, ThreadArchiveParams,
+    ThreadArchiveResult, ThreadCreateParams, ThreadCreateResult, ThreadDeleteParams,
+    ThreadDeleteResult, ThreadForkParams, ThreadForkResult, ThreadGenerateBranchNameParams,
+    ThreadGenerateBranchNameResult, ThreadGenerateTitleParams, ThreadGenerateTitleResult,
+    ThreadGetParams, ThreadGetResult, ThreadHistoryPageParams, ThreadLimitRecoveryParams,
+    ThreadLimitRecoveryResult, ThreadListParams, ThreadListResult, ThreadOrganizeParams,
+    ThreadOrganizeResult, ThreadRenameParams, ThreadRenameResult, ThreadSearchMessagesParams,
+    ThreadSetInteractionModeParams, ThreadSetInteractionModeResult, ThreadSetRuntimeModeParams,
+    ThreadSetRuntimeModeResult, ThreadStatus, ThreadSubscribeParams, ThreadSuggestPromptParams,
+    ThreadSuggestPromptResult, ThreadToolOutputParams, ThreadUnsubscribeParams,
+    ThreadUnsubscribeResult, ThreadUpdateModelParams, ThreadUpdateModelResult,
+    ThreadUpdateWorkspaceParams, ThreadUpdateWorkspaceResult, ThreadsSubscribeResult,
+    TurnFollowUpResult, TurnForceStopParams, TurnForceStopResult, TurnInterruptParams,
+    TurnInterruptResult, TurnQueueCancelParams, TurnQueueCancelResult, TurnQueueEditParams,
+    TurnQueueReorderParams, TurnQueueResult, TurnQueueStartParams, TurnRollbackParams,
+    TurnRollbackResult, TurnSendParams, TurnSendResult, TurnStatus, UsageSummaryParams,
+    UserInputRespondParams, UserInputRespondResult, WorkspaceMode,
 };
 use kingscode_protocol::{AppSettings, OutboundNotificationSettings};
 use kingscode_usage::{UsageDirectories, UsageError};
@@ -71,6 +72,10 @@ const MAX_BLOB_READ_RPC_BYTES: usize = 2 * 1024 * 1024;
 const MAX_TOTAL_IMAGE_BYTES_PER_TURN: usize = 80 * 1024 * 1024;
 const WS_MAIN_OUTBOUND_CAPACITY: usize = 1024;
 const WS_PTY_OUTBOUND_CAPACITY: usize = 256;
+/// Frames written before one socket flush.
+const MAX_WS_WRITE_BATCH: usize = 64;
+/// Queued stream deltas stop joining once a frame's text reaches this size.
+const MAX_MERGED_DELTA_BYTES: usize = 64 * 1024;
 
 /// Parse a notification destination without including its value in diagnostics.
 /// Empty destinations disable that delivery channel.
@@ -222,6 +227,9 @@ pub(crate) fn map_agent_error(err: AgentError) -> RpcError {
 
 pub(crate) enum WsOutbound {
     Text(Box<ServerFrame>),
+    /// A frame already encoded as JSON by the task that produced it, so large RPC results
+    /// don't hold up the connection's single writer while they serialize.
+    Json(String),
     Binary(Vec<u8>),
 }
 
@@ -265,10 +273,6 @@ fn decode_pty_binary_frame(bytes: &[u8]) -> Option<(&str, &[u8])> {
     Some((pty_id, payload))
 }
 
-async fn send_frame(out_tx: &mpsc::Sender<WsOutbound>, frame: ServerFrame) {
-    let _ = out_tx.send(WsOutbound::text(frame)).await;
-}
-
 fn response_frame(id: String, response: Result<Value, RpcError>) -> ServerFrame {
     match response {
         Ok(result) => ServerFrame::Res {
@@ -286,6 +290,73 @@ fn response_frame(id: String, response: Result<Value, RpcError>) -> ServerFrame 
     }
 }
 
+/// Appends `incoming` to `existing` when both stream into the same block (same kind, turn,
+/// message or call, and content index), the way the client's delta batcher joins them.
+/// Returns `incoming` untouched when they don't belong together.
+fn merge_stream_delta(
+    existing: &mut EphemeralDelta,
+    incoming: EphemeralDelta,
+) -> Option<EphemeralDelta> {
+    match (existing, incoming) {
+        (
+            EphemeralDelta::TextDelta {
+                turn_id,
+                message_id,
+                content_index,
+                text,
+                ..
+            },
+            EphemeralDelta::TextDelta {
+                turn_id: next_turn_id,
+                message_id: next_message_id,
+                content_index: next_content_index,
+                text: next_text,
+                ..
+            },
+        )
+        | (
+            EphemeralDelta::ThinkingDelta {
+                turn_id,
+                message_id,
+                content_index,
+                text,
+                ..
+            },
+            EphemeralDelta::ThinkingDelta {
+                turn_id: next_turn_id,
+                message_id: next_message_id,
+                content_index: next_content_index,
+                text: next_text,
+                ..
+            },
+        )
+        | (
+            EphemeralDelta::ToolOutputDelta {
+                turn_id,
+                call_id: message_id,
+                content_index,
+                chunk: text,
+                ..
+            },
+            EphemeralDelta::ToolOutputDelta {
+                turn_id: next_turn_id,
+                call_id: next_message_id,
+                content_index: next_content_index,
+                chunk: next_text,
+                ..
+            },
+        ) if *turn_id == next_turn_id
+            && *message_id == next_message_id
+            && *content_index == next_content_index
+            && text.len() + next_text.len() <= MAX_MERGED_DELTA_BYTES =>
+        {
+            text.push_str(&next_text);
+            None
+        }
+        (_, incoming) => Some(incoming),
+    }
+}
+
 fn spawn_thread_forwarder(
     thread_id: String,
     mut live_rx: broadcast::Receiver<ThreadBroadcastItem>,
@@ -298,8 +369,14 @@ fn spawn_thread_forwarder(
         if let Some(rx) = start_after {
             let _ = rx.await;
         }
+        // An item read while merging deltas that didn't merge; handled on the next pass.
+        let mut held: Option<Result<ThreadBroadcastItem, broadcast::error::RecvError>> = None;
         loop {
-            match live_rx.recv().await {
+            let received = match held.take() {
+                Some(item) => item,
+                None => live_rx.recv().await,
+            };
+            match received {
                 Ok(ThreadBroadcastItem::Durable(record)) => {
                     if record.seq <= last_replayed_seq {
                         continue;
@@ -317,7 +394,32 @@ fn spawn_thread_forwarder(
                         break;
                     }
                 }
-                Ok(ThreadBroadcastItem::Delta(delta)) => {
+                Ok(ThreadBroadcastItem::Delta(mut delta)) => {
+                    // Join the deltas already queued behind this one into one frame, without
+                    // waiting for more: a busy stream or slow socket sends fewer, larger frames.
+                    loop {
+                        match live_rx.try_recv() {
+                            Ok(ThreadBroadcastItem::Delta(next)) => {
+                                if let Some(unmerged) = merge_stream_delta(&mut delta, next) {
+                                    held = Some(Ok(ThreadBroadcastItem::Delta(unmerged)));
+                                    break;
+                                }
+                            }
+                            Ok(other) => {
+                                held = Some(Ok(other));
+                                break;
+                            }
+                            Err(broadcast::error::TryRecvError::Empty) => break,
+                            Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
+                                held = Some(Err(broadcast::error::RecvError::Lagged(skipped)));
+                                break;
+                            }
+                            Err(broadcast::error::TryRecvError::Closed) => {
+                                held = Some(Err(broadcast::error::RecvError::Closed));
+                                break;
+                            }
+                        }
+                    }
                     if out_tx
                         .send(WsOutbound::text(ServerFrame::Delta {
                             topic: topic.clone(),
@@ -812,14 +914,39 @@ async fn run_ws_writer<S, E>(
                 }
             }
         };
-        let msg = match item {
-            WsOutbound::Text(frame) => {
-                let Ok(text) = serde_json::to_string(&frame) else {
-                    continue;
-                };
-                Message::Text(text.into())
+        // Write this frame and any already queued behind it, then flush once, rather than
+        // flushing the socket after every streamed delta.
+        let mut batch = Vec::with_capacity(1);
+        batch.push(item);
+        while batch.len() < MAX_WS_WRITE_BATCH {
+            match out_rx.try_recv() {
+                Ok(next) => batch.push(next),
+                Err(_) => break,
             }
-            WsOutbound::Binary(bytes) => Message::Binary(bytes.into()),
+        }
+        while pty_open && batch.len() < MAX_WS_WRITE_BATCH {
+            match pty_rx.try_recv() {
+                Ok(next) => batch.push(next),
+                Err(_) => break,
+            }
+        }
+        let write_batch = async {
+            for item in batch {
+                let msg = match item {
+                    WsOutbound::Text(frame) => {
+                        let Ok(text) = serde_json::to_string(&frame) else {
+                            continue;
+                        };
+                        Message::Text(text.into())
+                    }
+                    WsOutbound::Json(text) => Message::Text(text.into()),
+                    WsOutbound::Binary(bytes) => Message::Binary(bytes.into()),
+                };
+                if let Err(err) = ws_sink.feed(msg).await {
+                    return Err(err);
+                }
+            }
+            ws_sink.flush().await
         };
         let send_result = tokio::select! {
             biased;
@@ -827,7 +954,7 @@ async fn run_ws_writer<S, E>(
                 terminal_frame = shutdown.ok().flatten();
                 break;
             }
-            result = ws_sink.send(msg) => result,
+            result = write_batch => result,
         };
         if send_result.is_err() {
             break;
@@ -1079,7 +1206,13 @@ async fn handle_ws_connection(socket: WebSocket, state: Arc<DaemonState>) {
                             )
                             .await;
                             if let Some(tx) = reply_tx.upgrade() {
-                                send_frame(&tx, response_frame(id, response)).await;
+                                // Serialize here, in parallel with other requests, not on the
+                                // writer. A frame that fails to serialize is dropped, as before.
+                                if let Ok(json) =
+                                    serde_json::to_string(&response_frame(id, response))
+                                {
+                                    let _ = tx.send(WsOutbound::Json(json)).await;
+                                }
                             }
                             let _ = post_response_tx.send(());
                         });
@@ -2035,13 +2168,9 @@ async fn dispatch_rpc_inner(
                 Ok(list) => list,
                 Err(err) => return Err(map_core_error(err)),
             };
-            let pending = match state.store.list_pending_approvals(None).await {
-                Ok(list) => list,
+            let count = match state.store.count_pending_approvals().await {
+                Ok(count) => count,
                 Err(err) => return Err(map_core_error(err)),
-            };
-            let count = match u32::try_from(pending.len()) {
-                Ok(n) => n,
-                Err(_) => u32::MAX,
             };
             if let Some(tx) = reply_tx.upgrade() {
                 let handle = spawn_global_forwarder(rx, tx);
@@ -3849,6 +3978,64 @@ async fn dispatch_agent_rpc(
             }
         }
         other => Err(unknown_method(other)),
+    }
+}
+
+#[cfg(test)]
+mod stream_delta_merge_tests {
+    use super::{EphemeralDelta, merge_stream_delta};
+
+    fn text(message_id: &str, offset: u64, text: &str) -> EphemeralDelta {
+        EphemeralDelta::TextDelta {
+            thread_id: "t".to_string(),
+            turn_id: "turn".to_string(),
+            message_id: message_id.to_string(),
+            content_index: 0,
+            offset,
+            text: text.to_string(),
+        }
+    }
+
+    #[test]
+    fn joins_consecutive_text_for_the_same_block_keeping_the_first_offset() {
+        let mut delta = text("m1", 4, "Hel");
+        assert!(merge_stream_delta(&mut delta, text("m1", 7, "lo")).is_none());
+        match delta {
+            EphemeralDelta::TextDelta { offset, text, .. } => {
+                assert_eq!(offset, 4);
+                assert_eq!(text, "Hello");
+            }
+            _ => panic!("merged delta changed kind"),
+        }
+    }
+
+    #[test]
+    fn leaves_other_blocks_and_kinds_unmerged() {
+        let mut delta = text("m1", 0, "a");
+        let other_message = merge_stream_delta(&mut delta, text("m2", 0, "b"));
+        assert!(matches!(
+            other_message,
+            Some(EphemeralDelta::TextDelta { .. })
+        ));
+        let thinking = EphemeralDelta::ThinkingDelta {
+            thread_id: "t".to_string(),
+            turn_id: "turn".to_string(),
+            message_id: "m1".to_string(),
+            content_index: 0,
+            offset: 1,
+            text: "b".to_string(),
+        };
+        let other_kind = merge_stream_delta(&mut delta, thinking);
+        assert!(matches!(
+            other_kind,
+            Some(EphemeralDelta::ThinkingDelta { .. })
+        ));
+    }
+
+    #[test]
+    fn stops_joining_at_the_size_cap() {
+        let mut delta = text("m1", 0, &"a".repeat(super::MAX_MERGED_DELTA_BYTES));
+        assert!(merge_stream_delta(&mut delta, text("m1", 0, "b")).is_some());
     }
 }
 

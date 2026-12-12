@@ -1263,6 +1263,115 @@ fn handle_user_turn(msg: &Value, rx: &Receiver<Value>, state: &mut SessionState)
         return;
     }
 
+    if prompt_text.contains("trigger_foreground_subagent_with_stray") {
+        // A foreground subagent emits `task_started` without `background_tasks_changed` or
+        // `task_notification`. Any stray frame after the turn's `result` must not open an
+        // unclosed continuation turn.
+        write_frame(&json!({
+            "type": "system",
+            "subtype": "task_started",
+            "task_id": "fg-sub-1",
+            "tool_use_id": "toolu_fg_sub",
+            "task_type": "local_agent",
+            "description": "Inspect files"
+        }));
+        write_frame(&json!({
+            "type": "assistant",
+            "session_id": state.session_id,
+            "message": {
+                "role": "assistant",
+                "content": [{
+                    "type": "tool_use",
+                    "id": "toolu_fg_sub",
+                    "name": "Agent",
+                    "input": { "description": "Inspect files", "prompt": "Inspect files" }
+                }]
+            }
+        }));
+        write_frame(&json!({
+            "type": "user",
+            "session_id": state.session_id,
+            "message": {
+                "role": "user",
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "toolu_fg_sub",
+                    "content": "subagent finished"
+                }]
+            }
+        }));
+        send_assistant_text(&state.session_id, "done with subagent");
+        send_result_success(&state.session_id);
+        send_assistant_text(&state.session_id, "stray after foreground subagent");
+        return;
+    }
+
+    if prompt_text.contains("trigger_background_subagent_frames_while_idle") {
+        // The main turn launches a background subagent and finishes. While the main thread is
+        // idle, subagent frames (`parent_tool_use_id`) arrive before the subagent finishes; those
+        // frames must not open an unclosed continuation turn on the main thread.
+        write_frame(&json!({
+            "type": "system",
+            "subtype": "task_started",
+            "task_id": "bg-sub-1",
+            "tool_use_id": "toolu_bg_sub",
+            "task_type": "local_agent",
+            "description": "Background helper"
+        }));
+        write_frame(&json!({
+            "type": "system",
+            "subtype": "background_tasks_changed",
+            "tasks": [{
+                "task_id": "bg-sub-1",
+                "task_type": "local_agent",
+                "description": "Background helper"
+            }]
+        }));
+        send_assistant_text(&state.session_id, "kicked off subagent");
+        send_result_success(&state.session_id);
+
+        write_frame(&json!({
+            "type": "assistant",
+            "session_id": state.session_id,
+            "parent_tool_use_id": "toolu_bg_sub",
+            "message": {
+                "role": "assistant",
+                "content": [{
+                    "type": "tool_use",
+                    "id": "toolu_bg_sub_read",
+                    "name": "Read",
+                    "input": { "file_path": "/tmp/example.txt" }
+                }]
+            }
+        }));
+        write_frame(&json!({
+            "type": "user",
+            "session_id": state.session_id,
+            "parent_tool_use_id": "toolu_bg_sub",
+            "message": {
+                "role": "user",
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "toolu_bg_sub_read",
+                    "content": "file contents"
+                }]
+            }
+        }));
+        write_frame(&json!({
+            "type": "system",
+            "subtype": "task_notification",
+            "task_id": "bg-sub-1",
+            "status": "completed",
+            "summary": "Background helper finished"
+        }));
+        write_frame(&json!({
+            "type": "system",
+            "subtype": "background_tasks_changed",
+            "tasks": []
+        }));
+        return;
+    }
+
     if prompt_text.contains("report_args") {
         let report = json!({
             "session_id": state.session_id,
@@ -1328,6 +1437,13 @@ fn call_kingscode_tool(config_path: Option<&str>, tool: &str, arguments: &str) -
 }
 
 fn main() {
+    if std::path::Path::new(".fake-deny-cwd").exists() {
+        eprintln!(
+            "Can't read the current directory (EPERM). Start Claude Code from a different directory."
+        );
+        eprintln!("private stderr detail");
+        std::process::exit(1);
+    }
     let opts = parse_cli_options();
     let signed_out = is_signed_out();
 

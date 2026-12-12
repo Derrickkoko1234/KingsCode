@@ -200,6 +200,10 @@ pub struct DaemonState {
     /// Agents (and agent models) a bot run found at their usage limit, and when each limit
     /// resets (epoch ms), so later runs go straight to a backup instead of hitting it again.
     pub bot_agent_limits: Mutex<HashMap<String, i64>>,
+    /// Delegated subagent child thread IDs whose parent is currently blocked inside
+    /// `delegate_task(mode = "wait")`. While present, `subagent_completion` defers automatic wake
+    /// delivery because the blocking tool call returns the child's result directly.
+    pub(crate) waited_subagents: Mutex<HashSet<String>>,
     /// Scheduled tasks and workflows, installed just after the state is built, since they hold
     /// it only weakly.
     pub services: ServiceHooks,
@@ -680,6 +684,7 @@ impl DaemonHandle {
             telemetry,
             automation_hub: hub,
             bot_agent_limits: Mutex::new(HashMap::new()),
+            waited_subagents: Mutex::new(HashSet::new()),
             services: ServiceHooks::default(),
         });
         // The services act on the daemon through a weak reference, so the daemon can own them.

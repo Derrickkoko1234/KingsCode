@@ -543,6 +543,7 @@ pub(crate) struct RunningProcess {
     pub(crate) stdin_tx: Option<mpsc::Sender<String>>,
     pub(crate) stdout_rx: mpsc::Receiver<Result<String, String>>,
     pub(crate) stderr_tail: Arc<Mutex<String>>,
+    pub(crate) stderr_reader: Option<tokio::task::JoinHandle<()>>,
     /// Access to KingsCode's MCP server; revoked when the process is dropped.
     pub(crate) mcp_lease: Option<McpLease>,
     /// Stops the agent's process group when dropped or when KingsCode dies; see
@@ -891,7 +892,7 @@ pub(crate) async fn spawn_acp_process(
     }
 
     let stderr_tail = Arc::new(Mutex::new(String::new()));
-    if let Some(stderr) = child.stderr.take() {
+    let stderr_reader = child.stderr.take().map(|stderr| {
         let tail_ref = Arc::clone(&stderr_tail);
         tokio::spawn(async move {
             let mut reader = FramedRead::new(stderr, LinesCodec::new_with_max_length(64 * 1024));
@@ -907,8 +908,8 @@ pub(crate) async fn spawn_acp_process(
                 guard.push_str(&clean_line);
                 truncate_to_tail(&mut guard, STDERR_TAIL_MAX_BYTES);
             }
-        });
-    }
+        })
+    });
 
     Ok(RunningProcess {
         child,
@@ -918,6 +919,7 @@ pub(crate) async fn spawn_acp_process(
         stdin_tx: Some(stdin_tx),
         stdout_rx,
         stderr_tail,
+        stderr_reader,
         mcp_lease: None,
         #[cfg(unix)]
         _group_watchdog: spawn_group_watchdog(leader_pid),

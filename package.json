@@ -9,7 +9,7 @@
     "dev:marketing": "pnpm --dir apps/marketing dev",
     "build:marketing": "pnpm --dir apps/marketing build",
     "tauri:dev": "pnpm --dir apps/desktop exec tauri dev",
-    "tauri:build": "pnpm --dir apps/desktop exec tauri build",
+    "tauri:build": "pnpm --dir apps/desktop exec tauri build --config src-tauri/tauri.web-ui.conf.json",
     "protocol:generate": "cargo run -p kingscode-protocol --bin export_ts",
     "licenses:rust": "node scripts/generate-rust-licenses.mjs",
     "protocol:check": "cargo test -p kingscode-protocol --test ts_drift",

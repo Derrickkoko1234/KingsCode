@@ -528,6 +528,87 @@ async fn branch_range_diff_preview_on_default_branch_includes_working_tree_and_f
 }
 
 #[tokio::test]
+async fn staged_only_commit_preserves_unstaged_edits_to_the_same_file() {
+    let repo = init_test_repo();
+    let runner = GitRunner::new();
+    let root = repo.path();
+    let readme = root.join("README.md");
+    ok_or_panic(fs::write(&readme, "selected\n"), "first edit");
+    run_git_sync(root, &["add", "README.md"]);
+    ok_or_panic(fs::write(&readme, "selected\nremaining\n"), "second edit");
+    let context = ok_or_panic(
+        diff::prepare_commit_context(&runner, root, Some(&[])).await,
+        "staged context",
+    );
+    assert!(
+        context.is_some_and(|value| value.staged_patch.contains("+selected")
+            && !value.staged_patch.contains("remaining"))
+    );
+    let env = BTreeMap::new();
+    let outcome = ok_or_panic(
+        diff::run_stacked_action(
+            &runner,
+            root,
+            &env,
+            "commit",
+            Some("partial"),
+            false,
+            Some(&[]),
+        )
+        .await,
+        "commit staged hunks",
+    );
+    assert_eq!(outcome.commit_status, "created");
+    let committed = ok_or_panic(
+        Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["show", "HEAD:README.md"])
+            .output(),
+        "read committed file",
+    );
+    assert_eq!(committed.stdout, b"selected\n");
+    assert_eq!(
+        ok_or_panic(fs::read(&readme), "working tree"),
+        b"selected\nremaining\n"
+    );
+    assert!(matches!(
+        diff::run_stacked_action(
+            &runner,
+            root,
+            &env,
+            "commit",
+            Some("empty"),
+            true,
+            Some(&[])
+        )
+        .await,
+        Err(GitError::InvalidInput(_))
+    ));
+    assert_eq!(
+        ok_or_panic(fs::read_to_string(root.join(".git/HEAD")), "read branch").trim(),
+        "ref: refs/heads/main"
+    );
+}
+
+#[tokio::test]
+async fn selected_commit_paths_are_literal_filenames() {
+    let repo = init_test_repo();
+    let runner = GitRunner::new();
+    for name in ["[id].tsx", "i.tsx"] {
+        ok_or_panic(fs::write(repo.path().join(name), "example"), "write route");
+    }
+    let context = ok_or_panic(
+        diff::prepare_commit_context(&runner, repo.path(), Some(&["[id].tsx".to_string()])).await,
+        "context for literal path",
+    );
+    assert_eq!(
+        context.map(|value| value.staged_summary),
+        Some("A\t[id].tsx".to_string())
+    );
+}
+
+#[tokio::test]
 async fn commit_context_describes_the_commit_without_touching_the_index() {
     let repo = init_test_repo();
     let runner = GitRunner::new();

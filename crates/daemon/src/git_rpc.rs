@@ -1623,11 +1623,32 @@ pub(crate) async fn dispatch_workspace_or_git_rpc(
             state.git_status_hub.invalidate_async(&parsed.cwd).await;
             Ok(json!({}))
         }
-        "git.run_stacked_action" => {
-            let parsed: GitRunStackedActionParams = match parse_params(params) {
+        "git.run_stacked_action" | "git.run_staged_action" => {
+            let mut parsed: GitRunStackedActionParams = match parse_params(params) {
                 Ok(p) => p,
                 Err(e) => return Err(e),
             };
+            // A distinct method makes old daemons reject a staged-only request instead of
+            // ignoring a new option and staging the entire working tree.
+            if method == "git.run_staged_action" {
+                if parsed.file_paths.is_some()
+                    || !matches!(
+                        parsed.action.as_str(),
+                        "commit" | "commit_push" | "commit_push_pr"
+                    )
+                {
+                    return Err(map_git_error(GitError::InvalidInput(
+                        "A staged commit requires a commit action without file paths.".to_string(),
+                    )));
+                }
+                if let Err(err) = authorize_cwd(state, &parsed.cwd).await {
+                    return Err(err);
+                }
+                parsed.file_paths = Some(Vec::new());
+            } else {
+                // Legacy clients use an empty list to mean all files.
+                parsed.file_paths = parsed.file_paths.filter(|paths| !paths.is_empty());
+            }
             let wants_pull_request =
                 matches!(parsed.action.as_str(), "create_pr" | "commit_push_pr");
             let env_map = state.env_resolver.current_env();

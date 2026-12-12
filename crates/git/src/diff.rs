@@ -2113,15 +2113,17 @@ pub async fn discard_file(
     Ok(())
 }
 
-/// `git add` arguments staging what a commit takes: the given paths, or every change.
-fn commit_stage_args(file_paths: Option<&[String]>) -> Vec<&str> {
-    match file_paths.filter(|paths| !paths.is_empty()) {
+/// An explicit empty selection keeps the index as-is. No selection stages everything.
+fn commit_stage_args(file_paths: Option<&[String]>) -> Option<Vec<&str>> {
+    match file_paths {
+        Some([]) => None,
         Some(paths) => {
-            let mut args = vec!["add", "--"];
+            // File pickers pass actual names, including brackets in route filenames.
+            let mut args = vec!["--literal-pathspecs", "add", "--"];
             args.extend(paths.iter().map(String::as_str));
-            args
+            Some(args)
         }
-        None => vec!["add", "-A"],
+        None => Some(vec!["add", "-A"]),
     }
 }
 
@@ -2157,19 +2159,10 @@ pub async fn prepare_commit_context(
     };
     let env = temp_index.env();
     let root = ctx.work_root.as_path();
-    {
+    if let Some(args) = commit_stage_args(file_paths) {
         // `git add` writes objects even into a scratch index, so it takes the repository lock.
         let _lock = runner.lock_repo(root).await;
-        if let Err(err) = git_ok(
-            runner,
-            root,
-            &commit_stage_args(file_paths),
-            None,
-            &env,
-            false,
-        )
-        .await
-        {
+        if let Err(err) = git_ok(runner, root, &args, None, &env, false).await {
             return Err(err);
         }
     }
@@ -2273,6 +2266,7 @@ pub async fn recent_commit_subjects(
     }
 }
 
+/// Runs a commit or push. For commits an empty selection takes only the current index.
 pub async fn run_stacked_action(
     runner: &GitRunner,
     cwd: &Path,
@@ -2286,6 +2280,34 @@ pub async fn run_stacked_action(
         Ok(r) => r,
         Err(err) => return Err(err),
     };
+
+    let stage_args = commit_stage_args(file_paths);
+    let has_staged_changes = || async {
+        match runner
+            .run(
+                &root,
+                base_env,
+                &["diff", "--cached", "--quiet"],
+                true,
+                DEFAULT_GIT_READ_TIMEOUT,
+                None,
+            )
+            .await
+        {
+            Ok(out) if out.status_code == 1 => Ok(true),
+            Ok(out) if out.success => Ok(false),
+            Ok(out) => Err(GitError::CommandFailed(out.stderr_lossy())),
+            Err(err) => Err(err),
+        }
+    };
+    // Refuse an empty staged-only commit before creating a branch or pushing prior commits.
+    if stage_args.is_none() {
+        match has_staged_changes().await {
+            Ok(true) => {}
+            Ok(false) => return Err(GitError::InvalidInput("No changes are staged.".to_string())),
+            Err(err) => return Err(err),
+        }
+    }
 
     let mut branch_created = None;
     if feature_branch {
@@ -2320,30 +2342,20 @@ pub async fn run_stacked_action(
     let mut commit_status = "skipped_not_requested";
 
     if wants_commit {
-        if let Err(err) = runner
-            .run_ok(
-                &root,
-                base_env,
-                &commit_stage_args(file_paths),
-                false,
-                DEFAULT_GIT_WRITE_TIMEOUT,
-            )
-            .await
-        {
-            return Err(err);
-        }
-
-        let has_staged = !runner
-            .run(
-                &root,
-                base_env,
-                &["diff", "--cached", "--quiet"],
-                true,
-                DEFAULT_GIT_READ_TIMEOUT,
-                None,
-            )
-            .await
-            .is_ok_and(|o| o.success);
+        let has_staged = if let Some(args) = &stage_args {
+            if let Err(err) = runner
+                .run_ok(&root, base_env, args, false, DEFAULT_GIT_WRITE_TIMEOUT)
+                .await
+            {
+                return Err(err);
+            }
+            match has_staged_changes().await {
+                Ok(staged) => staged,
+                Err(err) => return Err(err),
+            }
+        } else {
+            true
+        };
 
         if has_staged {
             let msg = match commit_message.map(str::trim).filter(|s| !s.is_empty()) {

@@ -6,6 +6,7 @@ import {
   activeBotRun,
   activeSchedules,
   botMood,
+  EMPTY_BOT_SUMMARY,
   needsYouItems,
   nextBotRunAt,
   type BotSummary,

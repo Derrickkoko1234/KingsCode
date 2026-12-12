@@ -46,3 +46,33 @@ it("does not replace a newer full topic snapshot with a late initial response", 
   expect(values).toEqual(["newer", "latest"]);
   expect(listener).toBeUndefined();
 });
+
+it("delivers the snapshot and live updates, then unsubscribes when the stream ends", async () => {
+  let listener: ((payload: unknown) => void) | undefined;
+  const stream = daemonTopicStream({
+    client: {
+      request: <T>() => Promise.resolve("snapshot" as T),
+      subscribeTopic: (_topic, callback) => {
+        listener = callback;
+        return () => {
+          listener = undefined;
+        };
+      },
+    },
+    topic: "notifications",
+    method: "notifications.subscribe",
+    params: {},
+    mapSnapshot: String,
+    mapUpdate: String,
+  });
+  const values = await Effect.runPromise(
+    stream.pipe(
+      Stream.tap(() => Effect.sync(() => listener?.("update"))),
+      Stream.take(2),
+      Stream.runCollect,
+      Effect.timeout("1 second"),
+    ),
+  );
+  expect(values).toEqual(["snapshot", "update"]);
+  expect(listener).toBeUndefined();
+});

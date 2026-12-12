@@ -210,10 +210,50 @@ export const AuthClientMetadataDeviceType = Schema.Literals([
   "desktop",
   "mobile",
   "tablet",
+  "ios",
+  "android",
   "bot",
   "unknown",
 ]);
 export type AuthClientMetadataDeviceType = typeof AuthClientMetadataDeviceType.Type;
+
+/** Native provider for an authorized client's push registration. */
+export const AuthPushPlatform = Schema.Literals(["apns", "fcm"]);
+export type AuthPushPlatform = typeof AuthPushPlatform.Type;
+
+export const AuthPushTokenRegistrationRequest = Schema.Struct({
+  platform: AuthPushPlatform,
+  token: TrimmedNonEmptyString.check(Schema.isMaxLength(4096)),
+  label: Schema.optionalKey(TrimmedNonEmptyString.check(Schema.isMaxLength(120))),
+});
+export type AuthPushTokenRegistrationRequest = typeof AuthPushTokenRegistrationRequest.Type;
+
+export const AuthPushTokenRegistrationResult = Schema.Struct({
+  registered: Schema.Literal(true),
+  platform: AuthPushPlatform,
+});
+export type AuthPushTokenRegistrationResult = typeof AuthPushTokenRegistrationResult.Type;
+
+export const AuthPushTokenUnregistrationRequest = Schema.Struct({ platform: AuthPushPlatform });
+export type AuthPushTokenUnregistrationRequest = typeof AuthPushTokenUnregistrationRequest.Type;
+
+export const AuthPushTokenUnregistrationResult = Schema.Struct({ unregistered: Schema.Boolean });
+export type AuthPushTokenUnregistrationResult = typeof AuthPushTokenUnregistrationResult.Type;
+
+const liveActivityThreadId = Schema.String.check(Schema.isGUID());
+
+export const AuthLiveActivityTokenRegistrationRequest = Schema.Struct({
+  threadId: liveActivityThreadId,
+  activityToken: Schema.String.check(Schema.isPattern(/^(?:[0-9a-fA-F]{2}){16,256}$/u)),
+});
+export type AuthLiveActivityTokenRegistrationRequest =
+  typeof AuthLiveActivityTokenRegistrationRequest.Type;
+
+export const AuthLiveActivityTokenUnregistrationRequest = Schema.Struct({
+  threadId: liveActivityThreadId,
+});
+export type AuthLiveActivityTokenUnregistrationRequest =
+  typeof AuthLiveActivityTokenUnregistrationRequest.Type;
 
 export const AuthClientPresentationMetadata = Schema.Struct({
   label: Schema.optionalKey(TrimmedNonEmptyString),
@@ -354,6 +394,7 @@ export const AuthClientMetadata = Schema.Struct({
   ipAddress: Schema.optionalKey(TrimmedNonEmptyString),
   userAgent: Schema.optionalKey(TrimmedNonEmptyString),
   deviceType: AuthClientMetadataDeviceType,
+  surface: Schema.optionalKey(ClientSurface),
   os: Schema.optionalKey(TrimmedNonEmptyString),
   browser: Schema.optionalKey(TrimmedNonEmptyString),
 });

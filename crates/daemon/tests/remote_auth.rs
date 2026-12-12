@@ -835,7 +835,7 @@ async fn ws_tickets_are_single_use_respect_audience_and_expire() {
 
 #[tokio::test]
 async fn revoke_others_keeps_caller_and_access_stream_pushes_snapshot_and_updates() {
-    let (_data_dir, handle) = start_test_daemon().await;
+    let (data_dir, handle) = start_test_daemon().await;
     let state = handle.state().clone();
     let app = build_router(state.clone());
     let host = state.expected_host.clone();
@@ -917,7 +917,7 @@ async fn revoke_others_keeps_caller_and_access_stream_pushes_snapshot_and_update
         None,
         Some(json!({
             "label": "Client B",
-            "scopes": ["orchestration:read"],
+            "scopes": ["orchestration:read", "access:read"],
         })),
     )
     .await;
@@ -938,6 +938,165 @@ async fn revoke_others_keeps_caller_and_access_stream_pushes_snapshot_and_update
     let token_b =
         some_or_panic(t2.get("access_token").and_then(Value::as_str), "token_b").to_string();
 
+    let register_push_token = || {
+        send_json_request(
+            &app,
+            &host,
+            Method::POST,
+            "/api/auth/push-token",
+            Some(&token_b),
+            None,
+            None,
+            Some(json!({ "platform": "apns", "token": "a".repeat(64), "label": "Phone" })),
+        )
+    };
+    let (status, _, registration) = register_push_token().await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        registration,
+        json!({ "registered": true, "platform": "apns" })
+    );
+    assert_eq!(
+        ok_or_panic(
+            state.store.list_active_push_tokens(0).await,
+            "registered tokens"
+        )
+        .len(),
+        1,
+    );
+
+    let delete_push_token = |bearer| {
+        send_json_request(
+            &app,
+            &host,
+            Method::DELETE,
+            "/api/auth/push-token",
+            bearer,
+            None,
+            None,
+            Some(json!({ "platform": "apns" })),
+        )
+    };
+    let (status, _, _) = delete_push_token(None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _, removal) = delete_push_token(Some(token_b.as_str())).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(removal, json!({ "unregistered": true }));
+    let (status, _, removal) = delete_push_token(Some(token_b.as_str())).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(removal, json!({ "unregistered": false }));
+    assert_eq!(register_push_token().await.0, StatusCode::OK);
+
+    let thread = add_peer_test_thread(&state, data_dir.path(), "live-activity").await;
+    let live_activity_request = |method, bearer, body| {
+        send_json_request(
+            &app,
+            &host,
+            method,
+            "/api/auth/live-activity",
+            bearer,
+            None,
+            None,
+            Some(body),
+        )
+    };
+    for body in [
+        json!({ "threadId": "invalid", "activityToken": "a".repeat(64) }),
+        json!({ "threadId": uuid::Uuid::new_v4(), "activityToken": "a".repeat(64) }),
+        json!({ "threadId": thread.id, "activityToken": "a".repeat(33) }),
+    ] {
+        let (status, _, _) =
+            live_activity_request(Method::POST, Some(token_b.as_str()), body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+    let register_live_activity = |token: &str| {
+        live_activity_request(
+            Method::POST,
+            Some(token_b.as_str()),
+            json!({ "threadId": thread.id, "activityToken": token }),
+        )
+    };
+    let list_live_activities = || async {
+        ok_or_panic(
+            state.store.list_active_live_activities(&thread.id, 0).await,
+            "list Live Activities",
+        )
+    };
+    let first_token = "a".repeat(64);
+    let (status, _, body) = register_live_activity(&first_token).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(body, Value::Null);
+    let first = list_live_activities().await;
+    let [first] = first.as_slice() else {
+        panic!("expected one Live Activity registration");
+    };
+    ok_or_panic(
+        state
+            .store
+            .record_live_activity_status(&first.id, "running")
+            .await,
+        "record accepted status",
+    );
+    assert_eq!(
+        register_live_activity(&first_token).await.0,
+        StatusCode::NO_CONTENT
+    );
+    assert!(matches!(
+        list_live_activities().await.as_slice(),
+        [duplicate] if duplicate.id == first.id && duplicate.last_status.as_deref() == Some("running")
+    ));
+
+    let replacement_token = "B".repeat(32);
+    assert_eq!(
+        register_live_activity(&replacement_token).await.0,
+        StatusCode::NO_CONTENT
+    );
+    let replacement = list_live_activities().await;
+    let [replacement] = replacement.as_slice() else {
+        panic!("expected one replacement registration");
+    };
+    assert_ne!(replacement.id, first.id);
+    assert_eq!(replacement.activity_token, replacement_token);
+    assert_eq!(replacement.last_status, None);
+    assert!(!ok_or_panic(
+        state
+            .store
+            .is_active_live_activity_registration(&first.id, 0)
+            .await,
+        "check replaced generation",
+    ));
+    assert!(!ok_or_panic(
+        state
+            .store
+            .remove_live_activity_registration(&first.id)
+            .await,
+        "remove replaced generation",
+    ));
+
+    let delete_live_activity =
+        |bearer| live_activity_request(Method::DELETE, bearer, json!({ "threadId": thread.id }));
+    assert_eq!(delete_live_activity(None).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        delete_live_activity(Some(owner_token.as_str())).await.0,
+        StatusCode::FORBIDDEN,
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            delete_live_activity(Some(token_b.as_str())).await.0,
+            StatusCode::NO_CONTENT,
+        );
+    }
+    assert!(list_live_activities().await.is_empty());
+    assert_eq!(
+        register_live_activity(&replacement_token).await.0,
+        StatusCode::NO_CONTENT
+    );
+    let reinserted = list_live_activities().await;
+    let [reinserted] = reinserted.as_slice() else {
+        panic!("expected one reinserted registration");
+    };
+    assert_ne!(reinserted.id, replacement.id);
+
     // Connect client B over WS so we can verify `revoke-others` kicks B while keeping A.
     let mut ws_b = connect_ws_authenticated(&bootstrap.ws_url, &token_b).await;
 
@@ -955,6 +1114,21 @@ async fn revoke_others_keeps_caller_and_access_stream_pushes_snapshot_and_update
     .await;
     assert_eq!(ro_status, StatusCode::OK);
     assert_eq!(ro_body.get("revokedCount").and_then(Value::as_u64), Some(1));
+    assert!(
+        ok_or_panic(
+            state.store.list_active_push_tokens(0).await,
+            "remaining tokens"
+        )
+        .is_empty()
+    );
+    assert!(list_live_activities().await.is_empty());
+    assert!(!ok_or_panic(
+        state
+            .store
+            .remove_live_activity_registration(&reinserted.id)
+            .await,
+        "revocation already deleted Live Activity registration",
+    ));
 
     // Client A still works; Client B gets 401 and its WS receives AuthErr("Session revoked").
     let (a_health, _, _) = send_json_request(

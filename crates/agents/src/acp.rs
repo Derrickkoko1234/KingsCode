@@ -2133,6 +2133,11 @@ impl AcpActor {
                 }
             };
             let approval_id = approval.id.clone();
+            let auto_decision = match verdict {
+                RuleVerdict::Allow => Some(ApprovalDecision::AllowOnce),
+                RuleVerdict::Deny => Some(ApprovalDecision::Deny),
+                RuleVerdict::Ask => None,
+            };
             let requested = DurableEvent::PermissionRequested {
                 thread_id: self.config.thread_id.clone(),
                 turn_id: turn_id.clone(),
@@ -2141,15 +2146,11 @@ impl AcpActor {
                 summary: approval.summary,
                 payload: approval.payload,
                 rule_candidate: approval.rule_candidate,
+                auto_resolved: auto_decision.is_some().then_some(true),
             };
 
             // A stored rule settles the request without a card; the timeline still records
             // the request and its outcome.
-            let auto_decision = match verdict {
-                RuleVerdict::Allow => Some(ApprovalDecision::AllowOnce),
-                RuleVerdict::Deny => Some(ApprovalDecision::Deny),
-                RuleVerdict::Ask => None,
-            };
             if let Some(decision) = auto_decision {
                 self.append_event(turn_id.as_deref(), requested).await;
                 let (option_id, status) = match decision {

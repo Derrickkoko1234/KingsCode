@@ -29,7 +29,7 @@ import { useComposerDraftStore } from "../../composerDraftStore";
 import { threadEnvironment } from "../../state/threads";
 import { waitForThreadShell } from "../../state/entities";
 import { openRevertConfirm, openRollbackForceConfirm } from "./ChatOverlayHosts";
-import { type RollbackConfirmationOverrides } from "../../client/rollbackConfirmation";
+import { type RollbackConfirmationOverrides } from "@kingscode/client/rollbackConfirmation";
 import { assetEnvironment } from "../../state/assets";
 import { readEnvironmentScope } from "../../state/session";
 import { useAtomCommand } from "../../state/use-atom-command";

@@ -14,7 +14,7 @@ import { useGT, useMessages } from "gt-react";
 import { PencilIcon, PlayIcon, PlusIcon, Trash2Icon } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 
-import { getKingsCodeDaemonClient } from "../../client/daemonClient";
+import { getKingsCodeDaemonClient } from "../../client/webDaemonClient";
 import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
 import { useNowMinute } from "../../hooks/useNowMinute";
 import { formatRelativeTime } from "../../timestampFormat";

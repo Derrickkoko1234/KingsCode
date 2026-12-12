@@ -5,6 +5,10 @@ import {
   AuthTokenExchangeGrantType,
   type ClientConnectionMethod,
   type AuthEnvironmentScope,
+  type AuthLiveActivityTokenRegistrationRequest,
+  type AuthLiveActivityTokenUnregistrationRequest,
+  type AuthPushTokenRegistrationRequest,
+  type AuthPushTokenUnregistrationRequest,
   type AuthWebSocketTicketResult,
   type AuthWebSocketTicketUse,
 } from "@t3tools/contracts";
@@ -19,6 +23,7 @@ import * as ClientCapabilities from "../platform/capabilities.ts";
 import {
   executeEnvironmentHttpRequest,
   makeEnvironmentHttpApiGroupClient,
+  makeEnvironmentHttpApiUrlBuilder,
   RemoteEnvironmentAuthUndeclaredStatusError,
   type RemoteEnvironmentRequestError,
 } from "../rpc/http.ts";
@@ -74,19 +79,17 @@ export const appendClientConnectionParams = (
   if (clientMetadata?.appVersion) {
     url.searchParams.set("clientAppVersion", clientMetadata.appVersion);
   }
-  if (clientMetadata?.deviceType) {
-    const deviceType =
-      clientMetadata.deviceType === "mobile"
-        ? "phone"
-        : clientMetadata.deviceType === "desktop" || clientMetadata.deviceType === "tablet"
-          ? clientMetadata.deviceType
-          : "unknown";
-    url.searchParams.set("clientDeviceType", deviceType);
+  const deviceType = clientMetadata?.deviceType;
+  if (deviceType) {
+    url.searchParams.set(
+      "clientDeviceType",
+      deviceType === "mobile" ? "phone" : deviceType === "bot" ? "unknown" : deviceType,
+    );
   }
   if (clientMetadata?.os) {
     url.searchParams.set("clientOs", clientMetadata.os);
   }
-  if (clientMetadata?.surface === "web") {
+  if (clientMetadata?.surface === "web" || clientMetadata?.surface === "mobile-web") {
     if (clientMetadata.webDeployment) {
       url.searchParams.set("clientWebDeployment", clientMetadata.webDeployment);
     }
@@ -94,7 +97,7 @@ export const appendClientConnectionParams = (
       url.searchParams.set("clientBrowser", clientMetadata.browser);
     }
   }
-  if (clientMetadata?.surface === "mobile") {
+  if (clientMetadata?.surface === "mobile" || clientMetadata?.surface === "mobile-app") {
     if (clientMetadata.osMajorVersion !== undefined) {
       url.searchParams.set("clientOsMajorVersion", String(clientMetadata.osMajorVersion));
     }
@@ -167,6 +170,86 @@ export const bootstrapRemoteBearerSession = Effect.fn(
         ...(input.scopes ? { scope: encodeOAuthScope(input.scopes) } : {}),
         ...clientMetadataTokenExchangeFields(input.clientMetadata),
       },
+    }),
+  );
+});
+
+/** Registers or replaces the native push token for this bearer and platform. */
+export const registerRemotePushToken = Effect.fn(
+  "clientRuntime.authorization.registerRemotePushToken",
+)(function* (input: {
+  readonly httpBaseUrl: string;
+  readonly bearerToken: string;
+  readonly registration: AuthPushTokenRegistrationRequest;
+  readonly timeoutMs?: number;
+}) {
+  const client = yield* makeEnvironmentHttpApiGroupClient(input.httpBaseUrl, "auth");
+  return yield* executeEnvironmentHttpRequest(
+    makeEnvironmentHttpApiUrlBuilder(input.httpBaseUrl).auth.registerPushToken(),
+    input.timeoutMs ?? DEFAULT_REMOTE_REQUEST_TIMEOUT_MS,
+    client.registerPushToken({
+      headers: { authorization: `Bearer ${input.bearerToken}` },
+      payload: input.registration,
+    }),
+  );
+});
+
+/** Unregisters the native push token for this bearer and platform. */
+export const unregisterRemotePushToken = Effect.fn(
+  "clientRuntime.authorization.unregisterRemotePushToken",
+)(function* (input: {
+  readonly httpBaseUrl: string;
+  readonly bearerToken: string;
+  readonly platform: AuthPushTokenUnregistrationRequest["platform"];
+  readonly timeoutMs?: number;
+}) {
+  const client = yield* makeEnvironmentHttpApiGroupClient(input.httpBaseUrl, "auth");
+  return yield* executeEnvironmentHttpRequest(
+    makeEnvironmentHttpApiUrlBuilder(input.httpBaseUrl).auth.unregisterPushToken(),
+    input.timeoutMs ?? DEFAULT_REMOTE_REQUEST_TIMEOUT_MS,
+    client.unregisterPushToken({
+      headers: { authorization: `Bearer ${input.bearerToken}` },
+      payload: { platform: input.platform },
+    }),
+  );
+});
+
+/** Registers or replaces this paired client's Live Activity token for a thread. */
+export const registerRemoteLiveActivityToken = Effect.fn(
+  "clientRuntime.authorization.registerRemoteLiveActivityToken",
+)(function* (input: {
+  readonly httpBaseUrl: string;
+  readonly bearerToken: string;
+  readonly registration: AuthLiveActivityTokenRegistrationRequest;
+  readonly timeoutMs?: number;
+}) {
+  const client = yield* makeEnvironmentHttpApiGroupClient(input.httpBaseUrl, "auth");
+  return yield* executeEnvironmentHttpRequest(
+    makeEnvironmentHttpApiUrlBuilder(input.httpBaseUrl).auth.registerLiveActivityToken(),
+    input.timeoutMs ?? DEFAULT_REMOTE_REQUEST_TIMEOUT_MS,
+    client.registerLiveActivityToken({
+      headers: { authorization: `Bearer ${input.bearerToken}` },
+      payload: input.registration,
+    }),
+  );
+});
+
+/** Unregisters this paired client's Live Activity token for a thread. */
+export const unregisterRemoteLiveActivityToken = Effect.fn(
+  "clientRuntime.authorization.unregisterRemoteLiveActivityToken",
+)(function* (input: {
+  readonly httpBaseUrl: string;
+  readonly bearerToken: string;
+  readonly threadId: AuthLiveActivityTokenUnregistrationRequest["threadId"];
+  readonly timeoutMs?: number;
+}) {
+  const client = yield* makeEnvironmentHttpApiGroupClient(input.httpBaseUrl, "auth");
+  return yield* executeEnvironmentHttpRequest(
+    makeEnvironmentHttpApiUrlBuilder(input.httpBaseUrl).auth.unregisterLiveActivityToken(),
+    input.timeoutMs ?? DEFAULT_REMOTE_REQUEST_TIMEOUT_MS,
+    client.unregisterLiveActivityToken({
+      headers: { authorization: `Bearer ${input.bearerToken}` },
+      payload: { threadId: input.threadId },
     }),
   );
 });

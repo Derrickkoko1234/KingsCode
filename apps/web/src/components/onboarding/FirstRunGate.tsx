@@ -5,7 +5,7 @@ import { Atom } from "effect/reactivity";
 import { useGT } from "gt-react";
 import { useEffect, useRef, useState } from "react";
 
-import { isKingsCodeDaemonActive } from "../../client/daemonBootstrap";
+import { isKingsCodeDaemonActive } from "@kingscode/client/daemonBootstrap";
 import {
   ensureClientSettingsHydrated,
   useClientSettings,

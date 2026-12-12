@@ -6,7 +6,8 @@ use std::sync::Arc;
 use kingscode_core::NewNotification;
 use kingscode_protocol::{
     Notification, NotificationActInput, NotificationActResult, NotificationAction,
-    NotificationListResult, NotificationMarkReadInput, NotificationMarkReadResult, RpcError,
+    NotificationListResult, NotificationMarkReadInput, NotificationMarkReadResult,
+    NotificationSourceKind, RpcError,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -53,7 +54,19 @@ pub(crate) async fn notify(
         Ok(notification) => notification,
         Err(err) => return Err(err.to_string()),
     };
-    state.automation_hub.publish(HubEvent::NotificationsChanged);
+    let event = if notification.source_kind == NotificationSourceKind::Bot {
+        let thread_id = notification.actions.iter().find_map(|action| match action {
+            NotificationAction::OpenThread { thread_id } => Some(thread_id.clone()),
+            _ => None,
+        });
+        HubEvent::BotNotificationCreated {
+            notification_id: notification.id.clone(),
+            thread_id,
+        }
+    } else {
+        HubEvent::NotificationsChanged
+    };
+    state.automation_hub.publish(event);
     Ok(notification)
 }
 
@@ -122,7 +135,12 @@ pub(crate) async fn dispatch(
                 subs,
                 req_seq,
                 TOPIC_NOTIFICATIONS,
-                |event| matches!(event, HubEvent::NotificationsChanged),
+                |event| {
+                    matches!(
+                        event,
+                        HubEvent::NotificationsChanged | HubEvent::BotNotificationCreated { .. }
+                    )
+                },
                 |state| async move {
                     match inbox_snapshot(&state).await {
                         Ok(snapshot) => serde_json::to_value(snapshot).ok(),

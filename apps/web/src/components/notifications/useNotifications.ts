@@ -13,8 +13,9 @@ import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { ThreadId } from "@t3tools/contracts";
 import { useCallback, useEffect, useState } from "react";
 
-import { isKingsCodeDaemonActive } from "../../client/daemonBootstrap";
-import { getKingsCodeDaemonClient } from "../../client/daemonClient";
+import { httpUrlOrNull } from "@kingscode/client/notificationActions";
+import { isKingsCodeDaemonActive } from "@kingscode/client/daemonBootstrap";
+import { getKingsCodeDaemonClient } from "../../client/webDaemonClient";
 import { KINGSCODE_SUPPORTS } from "../../kingsCodeFeatures";
 import { usePrimaryEnvironmentId } from "../../state/environments";
 import { buildThreadRouteParams } from "../../threadRoutes";
@@ -28,16 +29,6 @@ export interface NotificationsState {
   readonly markRead: (ids: ReadonlyArray<string>) => void;
   /** Run the notification's action at `actionIndex` and follow where it points. */
   readonly act: (notification: Notification, actionIndex: number) => void;
-}
-
-/** Why: a notification's `open_url` action must not hand the browser a `javascript:` URL. */
-function httpUrlOrNull(value: string): string | null {
-  try {
-    const url = new URL(value);
-    return url.protocol === "http:" || url.protocol === "https:" ? url.href : null;
-  } catch {
-    return null;
-  }
 }
 
 export function useNotifications(): NotificationsState {

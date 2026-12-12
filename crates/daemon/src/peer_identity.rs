@@ -64,6 +64,11 @@ impl PeerIdentity {
         let message = proof_message(environment_id, host, challenge);
         URL_SAFE_NO_PAD.encode(self.0.sign(&message).as_ref())
     }
+
+    /// Signs the versioned canonical bytes of an outbound push request.
+    pub(crate) fn sign_push_request(&self, message: &[u8]) -> String {
+        URL_SAFE_NO_PAD.encode(self.0.sign(message).as_ref())
+    }
 }
 
 /// Generates an independent challenge or returns an error if the system RNG is unavailable.
@@ -124,6 +129,27 @@ mod tests {
             panic!("parse test key");
         };
         PeerIdentity(key_pair)
+    }
+
+    #[test]
+    fn signs_push_request_with_the_documented_ed25519_vector() {
+        let Ok(seed) = URL_SAFE_NO_PAD.decode("nWGxne_9WmC6hEr0kuwsxERJxWl7MmkZcDusAxyuf2A") else {
+            panic!("decode example test seed");
+        };
+        let Ok(key_pair) = Ed25519KeyPair::from_seed_unchecked(&seed) else {
+            panic!("parse example test key");
+        };
+        let identity = PeerIdentity(key_pair);
+        assert_eq!(
+            identity.public_key(),
+            "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"
+        );
+        assert_eq!(
+            identity.sign_push_request(
+                b"kingscode-push-v1\nPOST\n/v1/push\nhttps://push.example.org\n1797000000\n33333333-3333-4333-8333-333333333333\n-_wUJci83Tp8ABbe57bKOlg5XUfxMdgRKv7Skb4YFj4",
+            ),
+            "o2Fh1t29CW_vUERQfEzvGc50qOlNcC1eg5d8OHQPb-aSSDqhvCLb5gb7luYaD7JVu04u8t9y-VqIqjnT8uwZBw",
+        );
     }
 
     #[test]

@@ -9,8 +9,12 @@ import {
   exchangeRemoteDpopAccessToken,
   issueRemoteDpopWebSocketTicket,
   issueRemoteWebSocketTicket,
+  registerRemoteLiveActivityToken,
+  registerRemotePushToken,
   resolveRemoteDpopWebSocketConnectionUrl,
   resolveRemoteWebSocketConnectionUrl,
+  unregisterRemoteLiveActivityToken,
+  unregisterRemotePushToken,
 } from "./remote.ts";
 import * as ClientCapabilities from "../platform/capabilities.ts";
 import * as RpcHttp from "../rpc/http.ts";
@@ -75,6 +79,74 @@ const expectFetchCall = (
 };
 
 describe("remote environment authorization", () => {
+  it.effect("registers and deletes a push token with the paired client's bearer", () => {
+    const fetch = recordedFetch(
+      Response.json({ registered: true, platform: "apns" }),
+      Response.json({ unregistered: true }),
+    );
+    const credentials = {
+      httpBaseUrl: "https://daemon.example",
+      bearerToken: "paired-client",
+    };
+    const registration = { platform: "apns", token: "a".repeat(64), label: "Phone" } as const;
+    return Effect.gen(function* () {
+      expect(yield* registerRemotePushToken({ ...credentials, registration })).toEqual({
+        registered: true,
+        platform: "apns",
+      });
+      expect(yield* unregisterRemotePushToken({ ...credentials, platform: "apns" })).toEqual({
+        unregistered: true,
+      });
+      const headers = { authorization: "Bearer paired-client" };
+      expectFetchCall(fetch.calls, 1, {
+        url: "https://daemon.example/api/auth/push-token",
+        method: "POST",
+        headers,
+        body: JSON.stringify(registration),
+      });
+      expectFetchCall(fetch.calls, 2, {
+        url: "https://daemon.example/api/auth/push-token",
+        method: "DELETE",
+        headers,
+        body: JSON.stringify({ platform: "apns" }),
+      });
+    }).pipe(provideRemoteHttp(fetch.fetchFn));
+  });
+
+  it.effect("registers and deletes a Live Activity token with the paired client's bearer", () => {
+    const fetch = recordedFetch(
+      new Response(null, { status: 204 }),
+      new Response(null, { status: 204 }),
+    );
+    const credentials = {
+      httpBaseUrl: "https://daemon.example",
+      bearerToken: "paired-client",
+    };
+    const threadId = "d71583f9-708a-47e6-b92c-459b1c15cde7";
+    const registration = { threadId, activityToken: "a".repeat(64) };
+    return Effect.gen(function* () {
+      expect(
+        yield* registerRemoteLiveActivityToken({ ...credentials, registration }),
+      ).toBeUndefined();
+      expect(
+        yield* unregisterRemoteLiveActivityToken({ ...credentials, threadId }),
+      ).toBeUndefined();
+      const headers = { authorization: "Bearer paired-client" };
+      expectFetchCall(fetch.calls, 1, {
+        url: "https://daemon.example/api/auth/live-activity",
+        method: "POST",
+        headers,
+        body: JSON.stringify(registration),
+      });
+      expectFetchCall(fetch.calls, 2, {
+        url: "https://daemon.example/api/auth/live-activity",
+        method: "DELETE",
+        headers,
+        body: JSON.stringify({ threadId }),
+      });
+    }).pipe(provideRemoteHttp(fetch.fetchFn));
+  });
+
   it.effect("exchanges managed credentials and admits websocket requests with DPoP", () =>
     Effect.gen(function* () {
       const fetch = recordedFetch(

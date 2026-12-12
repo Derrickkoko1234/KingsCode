@@ -4,6 +4,9 @@ import * as Schema from "effect/Schema";
 import {
   AuthEnvironmentScopes,
   AuthEnvironmentScope,
+  AuthLiveActivityTokenRegistrationRequest,
+  AuthLiveActivityTokenUnregistrationRequest,
+  AuthPushTokenRegistrationRequest,
   authScopeRequiredResponse,
   AuthGrantScopes,
   AuthStandardClientScopes,
@@ -13,6 +16,19 @@ import {
 } from "./auth.ts";
 
 describe("authorization grants", () => {
+  it("validates push-token registration contracts", () => {
+    const decode = Schema.decodeUnknownSync(AuthPushTokenRegistrationRequest);
+    const token = "a".repeat(64);
+    expect(decode({ platform: "apns", token, label: "Phone" })).toEqual({
+      platform: "apns",
+      token,
+      label: "Phone",
+    });
+    expect(() => decode({ platform: "ios", token })).toThrow();
+    expect(() => decode({ platform: "fcm", token: "  " })).toThrow();
+    expect(() => decode({ platform: "apns", token, label: "x".repeat(121) })).toThrow();
+  });
+
   it("decodes legacy review credentials without offering them in new grants", () => {
     const decodeAuthEnvironmentScopes = Schema.decodeSync(AuthEnvironmentScopes);
 
@@ -21,6 +37,27 @@ describe("authorization grants", () => {
 
     expect(() => decodeAuthGrantScopes(["review:write"])).toThrow();
     expect(AuthStandardClientScopes).not.toContain("review:write");
+  });
+
+  it("validates Live Activity thread IDs and APNs tokens", () => {
+    const register = Schema.decodeUnknownSync(AuthLiveActivityTokenRegistrationRequest);
+    const unregister = Schema.decodeUnknownSync(AuthLiveActivityTokenUnregistrationRequest);
+    const threadId = "d71583f9-708a-47e6-b92c-459b1c15cde7";
+    for (const activityToken of ["aB".repeat(16), "01".repeat(256)]) {
+      expect(register({ threadId, activityToken })).toEqual({ threadId, activityToken });
+    }
+    for (const activityToken of [
+      "0".repeat(31),
+      "a".repeat(33),
+      "b".repeat(514),
+      "z".repeat(32),
+      `${"a".repeat(32)}\n`,
+    ]) {
+      expect(() => register({ threadId, activityToken })).toThrow();
+    }
+    expect(() => register({ threadId: "thread", activityToken: "a".repeat(64) })).toThrow();
+    expect(() => unregister({ threadId: "thread" })).toThrow();
+    expect(unregister({ threadId })).toEqual({ threadId });
   });
 
   // Keep the pre-granular vocabulary frozen to expose compatibility regressions.

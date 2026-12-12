@@ -62,8 +62,8 @@ import type {
 } from "@kingscode/protocol";
 import { useCallback, useEffect, useState } from "react";
 
-import { isKingsCodeDaemonActive } from "../../client/daemonBootstrap";
-import { getKingsCodeDaemonClient } from "../../client/daemonClient";
+import { isKingsCodeDaemonActive } from "@kingscode/client/daemonBootstrap";
+import { getKingsCodeDaemonClient } from "../../client/webDaemonClient";
 import { KINGSCODE_SUPPORTS } from "../../kingsCodeFeatures";
 
 export interface BotsState {

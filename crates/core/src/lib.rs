@@ -23,7 +23,8 @@ pub mod usage_limit;
 use thiserror::Error;
 
 pub use auth_store::{
-    AuthClientRecord, AuthPairingTokenRecord, NewAuthClient, NewAuthPairingToken,
+    AuthClientRecord, AuthPairingTokenRecord, LiveActivityRegistration, NewAuthClient,
+    NewAuthPairingToken, NewPushTokenRegistration, PushTokenRegistration,
 };
 pub use automation::{AutomationRecord, ScheduledTaskClaim, ScheduledTaskRecord};
 pub use blobs::{BLOB_SPILL_THRESHOLD_BYTES, BlobRecord, DEFAULT_UNBOUND_BLOB_MAX_AGE_MS};

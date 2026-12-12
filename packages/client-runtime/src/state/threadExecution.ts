@@ -23,6 +23,7 @@ import {
   type ServerProviderModel,
   type OrchestrationV2ExecutionNode,
   type OrchestrationV2LimitRecovery,
+  type OrchestrationV2LimitRecoveryUpdate,
   type OrchestrationV2ThreadProjection,
   orchestrationV2RunWorkStartedAt,
   type RunId,
@@ -657,6 +658,42 @@ export function limitRecoveryOwnsSnooze(input: {
     snoozedUntil != null &&
     Date.parse(snoozedUntil) === Date.parse(resetAt)
   );
+}
+
+/** Derives the available recovery controls and the time an armed thread can resume. */
+export function limitRecoveryScheduleState(input: {
+  readonly runId: RunId;
+  readonly resetAt: string | null;
+  readonly stoppedAt: string;
+  readonly settled: boolean;
+  readonly requestPending: boolean;
+  readonly recovery: OrchestrationV2LimitRecovery | null;
+  readonly snoozedUntil: string | null;
+}) {
+  const { runId, resetAt, stoppedAt, settled, requestPending, recovery, snoozedUntil } = input;
+  const canSchedule =
+    !settled && !requestPending && resetAt !== null && Date.parse(resetAt) > Date.parse(stoppedAt);
+  const resumes =
+    canSchedule && recovery?.runId === runId && recovery.resetAt === resetAt && recovery.autoResume;
+  const displayAt =
+    resumes && resetAt && snoozedUntil && Date.parse(snoozedUntil) > Date.parse(resetAt)
+      ? snoozedUntil
+      : resetAt;
+  return { canSchedule, resumes, displayAt };
+}
+
+/** Toggles one recovery preference while leaving the other preference to the server. */
+export function toggleLimitRecovery(
+  runId: RunId,
+  resetAt: string,
+  action: "resume" | "snooze",
+  enabled: boolean,
+): OrchestrationV2LimitRecoveryUpdate {
+  return {
+    runId,
+    resetAt,
+    ...(action === "resume" ? { autoResume: !enabled } : { snooze: !enabled }),
+  };
 }
 
 export function threadRuntimeHasInterruptibleRun(

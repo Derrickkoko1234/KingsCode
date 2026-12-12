@@ -23,8 +23,8 @@ import {
   getKingsCodeBrowserDaemonMode,
   getKingsCodeDaemonBootstrap,
   isKingsCodeBrowserMode,
-} from "../../client/daemonBootstrap";
-import { getKingsCodeDaemonClient } from "../../client/daemonClient";
+} from "@kingscode/client/daemonBootstrap";
+import { getKingsCodeDaemonClient } from "../../client/webDaemonClient";
 import { hasHostedPairingRequest } from "../../hostedPairing";
 import { PrimaryEnvironmentHttpClient } from "./httpClient";
 import { resolvePrimaryEnvironmentHttpUrl } from "./target";

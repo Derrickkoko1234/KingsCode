@@ -54,6 +54,7 @@ use kingscode_protocol::{
     TurnRollbackResult, TurnSendParams, TurnSendResult, TurnStatus, UsageSummaryParams,
     UserInputRespondParams, UserInputRespondResult, WorkspaceMode,
 };
+use kingscode_protocol::{AppSettings, OutboundNotificationSettings};
 use kingscode_usage::{UsageDirectories, UsageError};
 use parking_lot::Mutex;
 use serde::Serialize;
@@ -75,6 +76,83 @@ const WS_PTY_OUTBOUND_CAPACITY: usize = 256;
 const MAX_WS_WRITE_BATCH: usize = 64;
 /// Queued stream deltas stop joining once a frame's text reaches this size.
 const MAX_MERGED_DELTA_BYTES: usize = 64 * 1024;
+
+/// Parse a notification destination without including its value in diagnostics.
+/// Empty destinations disable that delivery channel.
+pub(crate) fn notification_url(value: &str, is_gateway: bool) -> Option<reqwest::Url> {
+    let Some((_, location)) = value.trim().split_once("://") else {
+        return None;
+    };
+    let Some(authority) = location.split(['/', '\\', '?', '#']).next() else {
+        return None;
+    };
+    // URL normalization removes an empty userinfo marker.
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let url = match reqwest::Url::parse(value) {
+        Ok(url) => url,
+        Err(_) => return None,
+    };
+    if url.authority().contains('@') || url.fragment().is_some() {
+        return None;
+    }
+    if is_gateway {
+        if url.scheme() != "https" || url.query().is_some() || url.path() != "/" {
+            return None;
+        }
+    } else if url.scheme() != "http" && url.scheme() != "https" {
+        return None;
+    }
+    if url.host_str().is_none() {
+        return None;
+    }
+    Some(url)
+}
+
+fn validate_notification_settings(settings: &OutboundNotificationSettings) -> Result<(), RpcError> {
+    let valid_gateway =
+        settings.gateway_url.is_empty() || notification_url(&settings.gateway_url, true).is_some();
+    if !valid_gateway {
+        return Err(RpcError {
+            code: "invalid_params".to_string(),
+            message: "Invalid outbound notification gateway URL".to_string(),
+        });
+    }
+    let valid_webhook =
+        settings.webhook_url.is_empty() || notification_url(&settings.webhook_url, false).is_some();
+    if !valid_webhook {
+        return Err(RpcError {
+            code: "invalid_params".to_string(),
+            message: "Invalid outbound notification webhook URL".to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn has_notification_settings_param(params: &Value) -> bool {
+    params
+        .get("settings")
+        .and_then(Value::as_object)
+        .is_some_and(|settings| settings.contains_key("outboundNotifications"))
+}
+
+fn preserve_omitted_notification_settings(
+    has_notification_settings: bool,
+    requested: &mut SystemSettingsSetParams,
+    persisted: &AppSettings,
+) {
+    if !has_notification_settings {
+        requested.settings.outbound_notifications = persisted.outbound_notifications.clone();
+    }
+}
+
+fn redact_notification_destinations(auth: &crate::auth::AuthContext, settings: &mut AppSettings) {
+    if !auth.has(crate::auth_scope::AuthScope::SettingsWrite) {
+        settings.outbound_notifications.gateway_url.clear();
+        settings.outbound_notifications.webhook_url.clear();
+    }
+}
 
 pub async fn ws_upgrade_handler(
     ws: WebSocketUpgrade,
@@ -1318,14 +1396,16 @@ async fn dispatch_rpc_inner(
             })
         }
         "system.settings_get" => {
-            let settings = match state.store.get_settings().await {
+            let mut settings = match state.store.get_settings().await {
                 Ok(s) => s,
                 Err(err) => return Err(map_core_error(err)),
             };
+            redact_notification_destinations(auth, &mut settings);
             serialize_result(SystemSettingsGetResult { settings })
         }
         "system.settings_set" => {
-            let parsed: SystemSettingsSetParams = match parse_params(params) {
+            let has_notification_settings = has_notification_settings_param(&params);
+            let mut parsed: SystemSettingsSetParams = match parse_params(params) {
                 Ok(p) => p,
                 Err(e) => return Err(e),
             };
@@ -1333,6 +1413,16 @@ async fn dispatch_rpc_inner(
                 Ok(s) => s,
                 Err(err) => return Err(map_core_error(err)),
             };
+            preserve_omitted_notification_settings(
+                has_notification_settings,
+                &mut parsed,
+                &previous,
+            );
+            if let Err(err) =
+                validate_notification_settings(&parsed.settings.outbound_notifications)
+            {
+                return Err(err);
+            }
             let saved = match state.store.set_settings(&parsed.settings).await {
                 Ok(s) => s,
                 Err(err) => return Err(map_core_error(err)),
@@ -4105,11 +4195,17 @@ mod ws_writer_tests {
 
     use axum::extract::ws::Message;
     use futures_util::Sink;
-    use kingscode_protocol::ServerFrame;
+    use kingscode_protocol::{AppSettings, ServerFrame, SystemSettingsSetParams};
     use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
     use tokio::sync::{mpsc, oneshot};
 
-    use super::{ConnectionSubscriptions, WsOutbound, run_ws_writer};
+    use crate::auth::{AuthContext, SessionMethod};
+    use crate::auth_scope::AuthScope;
+
+    use super::{
+        ConnectionSubscriptions, WsOutbound, has_notification_settings_param, notification_url,
+        preserve_omitted_notification_settings, redact_notification_destinations, run_ws_writer,
+    };
 
     struct RecordingSink {
         sent_tx: mpsc::UnboundedSender<Message>,
@@ -4346,5 +4442,85 @@ mod ws_writer_tests {
         drop(pty_tx);
         assert!(subs.upgrade_pty_sender().is_none());
         assert!(pty_rx.is_closed());
+    }
+
+    #[test]
+    fn notification_urls_enforce_gateway_origin_and_webhook_destination_rules() {
+        assert!(notification_url("", true).is_none());
+        assert!(notification_url("https://gateway.example", true).is_some());
+        assert!(notification_url("https://gateway.example/", true).is_some());
+        assert!(notification_url("http://gateway.example", true).is_none());
+        assert!(notification_url("https://user:secret@gateway.example", true).is_none());
+        assert!(notification_url("https://@gateway.example", true).is_none());
+        assert!(notification_url("https://gateway.example/path", true).is_none());
+        assert!(notification_url("https://gateway.example/?token=secret", true).is_none());
+        assert!(notification_url("https://hooks.example/path", false).is_some());
+        assert!(notification_url("http://hooks.example/path", false).is_some());
+        assert!(notification_url("https://user:secret@hooks.example/path", false).is_none());
+        assert!(notification_url("https://@hooks.example/path", false).is_none());
+        assert!(notification_url("https://hooks.example/path#secret", false).is_none());
+        assert!(notification_url("ftp://hooks.example/path", false).is_none());
+    }
+
+    #[test]
+    fn legacy_settings_set_preserves_persisted_notification_settings() {
+        let mut persisted = AppSettings::default();
+        persisted.outbound_notifications.gateway_url = "https://gateway.example".to_string();
+        persisted.outbound_notifications.webhook_url =
+            "https://ntfy.example/private-topic".to_string();
+        persisted.outbound_notifications.turn_failed = false;
+
+        let old_payload = serde_json::json!({
+            "settings": { "defaultAgentId": "opencode", "worktreesDir": null, "acpAgents": [] }
+        });
+        assert!(!has_notification_settings_param(&old_payload));
+        let mut requested = SystemSettingsSetParams {
+            settings: AppSettings::default(),
+        };
+        preserve_omitted_notification_settings(
+            has_notification_settings_param(&old_payload),
+            &mut requested,
+            &persisted,
+        );
+        assert_eq!(
+            requested.settings.outbound_notifications,
+            persisted.outbound_notifications
+        );
+
+        let new_payload = serde_json::json!({
+            "settings": { "outboundNotifications": {} }
+        });
+        assert!(has_notification_settings_param(&new_payload));
+    }
+
+    #[test]
+    fn settings_read_hides_notification_destinations_without_settings_write() {
+        let mut settings = AppSettings::default();
+        settings.outbound_notifications.gateway_url = "https://gateway.example".to_string();
+        settings.outbound_notifications.webhook_url =
+            "https://ntfy.example/private-topic".to_string();
+        let read_only = AuthContext::client(
+            "client".to_string(),
+            SessionMethod::Bearer,
+            vec![AuthScope::OrchestrationRead],
+            None,
+        );
+        redact_notification_destinations(&read_only, &mut settings);
+        assert!(settings.outbound_notifications.gateway_url.is_empty());
+        assert!(settings.outbound_notifications.webhook_url.is_empty());
+
+        settings.outbound_notifications.webhook_url =
+            "https://ntfy.example/private-topic".to_string();
+        let writer = AuthContext::client(
+            "client".to_string(),
+            SessionMethod::Bearer,
+            vec![AuthScope::SettingsWrite],
+            None,
+        );
+        redact_notification_destinations(&writer, &mut settings);
+        assert_eq!(
+            settings.outbound_notifications.webhook_url,
+            "https://ntfy.example/private-topic"
+        );
     }
 }

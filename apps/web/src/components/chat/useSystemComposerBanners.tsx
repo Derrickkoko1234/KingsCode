@@ -12,11 +12,11 @@ import {
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 import { AlertTriangleIcon, WifiOffIcon } from "lucide-react";
-import { isKingsCodeDaemonActive } from "../../client/daemonBootstrap";
+import { isKingsCodeDaemonActive } from "@kingscode/client/daemonBootstrap";
 import {
   getCachedKingsCodeEnvHealth,
   subscribeKingsCodeEnvHealth,
-} from "../../client/kingsCodeAdapter";
+} from "@kingscode/client/kingsCodeAdapter";
 import { useComposerDraftStore } from "../../composerDraftStore";
 import { useThreadShell } from "../../state/entities";
 import { resolveThreadRouteTarget } from "../../threadRoutes";

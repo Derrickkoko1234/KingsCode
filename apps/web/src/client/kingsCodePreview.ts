@@ -5,22 +5,15 @@
  * Each thread owns an independent set of desktop preview tabs with monotonic
  * revision numbers and a stable `serverEpoch` matching `previewStateStore.ts`.
  */
+import type { KingsCodePreviewRegistry } from "@kingscode/client/kingsCodePlatformHooks";
 import {
   FILL_PREVIEW_VIEWPORT,
   PreviewClearProfileError,
   PreviewInvalidUrlError,
   PreviewSessionLookupError,
   PreviewTabId,
-  type PreviewAdjustInput,
-  type PreviewClearProfileInput,
-  type PreviewCloseInput,
   type PreviewEvent,
-  type PreviewListInput,
-  type PreviewListResult,
-  type PreviewOpenInput,
   type PreviewReportProfilesInput,
-  type PreviewReportStatusInput,
-  type PreviewResizeInput,
   type PreviewSessionSnapshot,
 } from "@t3tools/contracts";
 import { isPreviewUrlNormalizationError, normalizePreviewUrl } from "@t3tools/shared/preview";
@@ -82,31 +75,6 @@ export interface KingsCodePreviewRegistryOptions {
   readonly serverEpoch?: string;
   readonly openForward?: (target: PreviewLoopbackTarget) => Effect.Effect<PreviewForward, Error>;
   readonly defaultForwardHost?: PreviewLoopbackTarget["host"];
-}
-
-export interface KingsCodePreviewRegistry {
-  readonly serverEpoch: string;
-  readonly open: (
-    input: PreviewOpenInput,
-  ) => Effect.Effect<PreviewSessionSnapshot, PreviewInvalidUrlError>;
-  readonly resize: (
-    input: PreviewResizeInput,
-  ) => Effect.Effect<PreviewSessionSnapshot, PreviewSessionLookupError>;
-  readonly adjust: (
-    input: PreviewAdjustInput,
-  ) => Effect.Effect<PreviewSessionSnapshot, PreviewSessionLookupError>;
-  readonly close: (input: PreviewCloseInput) => Effect.Effect<void>;
-  readonly list: (input: PreviewListInput) => Effect.Effect<PreviewListResult>;
-  readonly reportStatus: (
-    input: PreviewReportStatusInput,
-  ) => Effect.Effect<void, PreviewSessionLookupError>;
-  readonly clearProfile: (
-    input: PreviewClearProfileInput,
-  ) => Effect.Effect<void, PreviewClearProfileError>;
-  readonly reportProfiles: (input: PreviewReportProfilesInput) => Effect.Effect<void>;
-  readonly subscribeEvents: () => Stream.Stream<PreviewEvent>;
-  readonly hasTab: (threadId: string, tabId: string) => boolean;
-  readonly dispose: Effect.Effect<void>;
 }
 
 /** Finds HTTP addresses that refer to the environment's own loopback interface. */

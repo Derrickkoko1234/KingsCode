@@ -1,6 +1,7 @@
 import { errorDisplayMessage, thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { m as resolveMessage } from "~/i18n/messages";
 import { managedCapabilityDenial } from "@t3tools/client-runtime/contract-labels";
+import { OutboundNotificationSettings } from "./OutboundNotificationSettings";
 import { SessionPermissions } from "./SessionPermissions";
 import { useSearch } from "@tanstack/react-router";
 import { ChevronRightIcon, EllipsisIcon } from "lucide-react";
@@ -40,7 +41,7 @@ import { Checkbox } from "../ui/checkbox";
 import { DialogTrigger } from "../ui/dialog";
 import { accessConfig } from "../auth/ConnectAgentSurface";
 
-import { isKingsCodeBrowserMode } from "../../client/daemonBootstrap";
+import { isKingsCodeBrowserMode } from "@kingscode/client/daemonBootstrap";
 import { logoutBrowserSession } from "../../environments/primary";
 import { isLocalEnvironmentDisabled } from "../../localEnvironment";
 import {
@@ -1779,6 +1780,9 @@ function ConnectionsSettingsContent({
                 )}
               </ScrollArea>
             </FoldedSettingsSection>
+          ) : null}
+          {accessEnvironment ? (
+            <OutboundNotificationSettings environment={accessEnvironment} />
           ) : null}
           {KINGSCODE_SUPPORTS.cloudRelay &&
           canReadAccess &&

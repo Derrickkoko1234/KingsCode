@@ -129,6 +129,38 @@ describe("storage cleanup settings", () => {
   });
 });
 
+describe("outbound notification settings", () => {
+  it("defaults old settings to disabled destinations and enabled event types", () => {
+    expect(decodeServerSettings({}).outboundNotifications).toEqual({
+      gatewayUrl: "",
+      webhookUrl: "",
+      approvalRequested: true,
+      userInputRequested: true,
+      secretRequested: true,
+      turnCompleted: true,
+      turnFailed: true,
+      botNotification: true,
+    });
+  });
+
+  it("accepts a partial update and preserves the notification fields", () => {
+    const outboundNotifications = {
+      gatewayUrl: "https://gateway.example",
+      webhookUrl: "",
+      approvalRequested: false,
+      userInputRequested: true,
+      secretRequested: true,
+      turnCompleted: false,
+      turnFailed: true,
+      botNotification: true,
+    };
+    expect(decodeServerSettingsPatch({ outboundNotifications })).toEqual({ outboundNotifications });
+    expect(decodeServerSettings({ outboundNotifications }).outboundNotifications).toEqual(
+      outboundNotifications,
+    );
+  });
+});
+
 describe("ClientSettings terminal close confirmation", () => {
   it("keeps confirmation enabled for settings without a saved preference", () => {
     expect(decodeClientSettings({}).confirmTerminalClose).toBe(true);

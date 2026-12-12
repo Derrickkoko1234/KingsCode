@@ -300,6 +300,33 @@ async fn environment_descriptor_and_cors_preflight() {
         Some("tauri://localhost")
     );
 
+    let unregister_preflight = ok_or_panic(
+        Request::builder()
+            .method(Method::OPTIONS)
+            .uri("/api/auth/push-token")
+            .header(header::HOST, &expected_host)
+            .header(header::ORIGIN, "tauri://localhost")
+            .header(header::ACCESS_CONTROL_REQUEST_METHOD, "DELETE")
+            .header(
+                header::ACCESS_CONTROL_REQUEST_HEADERS,
+                "authorization, content-type",
+            )
+            .body(Body::empty()),
+        "build push token preflight",
+    );
+    let unregister_preflight_res = ok_or_panic(
+        app.clone().oneshot(unregister_preflight).await,
+        "push token preflight",
+    );
+    assert_eq!(unregister_preflight_res.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        unregister_preflight_res
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_METHODS)
+            .and_then(|value| value.to_str().ok()),
+        Some("POST, DELETE, OPTIONS")
+    );
+
     // Rejected origins/hosts get 403 and no Access-Control-Allow-Origin header.
     let rejected_cases = [
         (expected_host.as_str(), Some("https://evil.example")),

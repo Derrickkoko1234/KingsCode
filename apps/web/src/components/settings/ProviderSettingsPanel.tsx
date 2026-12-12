@@ -137,7 +137,7 @@ import {
 } from "./ProviderSettingsPanel.logic";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import { KINGSCODE_SUPPORTS } from "../../kingsCodeFeatures";
-import { isUntouchedDaemonDefaultInstance } from "../../client/kingsCodeAdapter";
+import { isUntouchedDaemonDefaultInstance } from "@kingscode/client/kingsCodeAdapter";
 
 function providerInstanceName(instance: ProviderInstanceConfig): string {
   return (

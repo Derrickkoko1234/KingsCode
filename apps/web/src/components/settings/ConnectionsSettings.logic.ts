@@ -442,31 +442,35 @@ export function endpointDefaultPreferenceKey(endpoint: AdvertisedEndpoint): stri
   return `${endpoint.provider.id}:${endpoint.reachability}:${scheme}:${endpoint.label}`;
 }
 
+/** Builds a pairing link with the selected advertised endpoint as its primary route. */
 export function resolveAdvertisedEndpointPairingUrl(
   endpoint: AdvertisedEndpoint,
   credential: string,
+  alternateRoutes?: readonly string[],
 ): string {
   // Without a hosted web relay app, pairing URLs always point directly at the machine's
   // advertised endpoint so another KingsCode client or browser can connect directly.
   if (KINGSCODE_SUPPORTS.cloudRelay && endpoint.compatibility.hostedHttpsApp === "compatible") {
     return (
-      resolveHostedPairingUrl(endpoint.httpBaseUrl, credential) ??
-      resolveDesktopPairingUrl(endpoint.httpBaseUrl, credential)
+      resolveHostedPairingUrl(endpoint.httpBaseUrl, credential, alternateRoutes) ??
+      resolveDesktopPairingUrl(endpoint.httpBaseUrl, credential, alternateRoutes)
     );
   }
-  return resolveDesktopPairingUrl(endpoint.httpBaseUrl, credential);
+  return resolveDesktopPairingUrl(endpoint.httpBaseUrl, credential, alternateRoutes);
 }
 
+/** Builds a pairing link for a browser served by the daemon at a non-loopback origin. */
 export function resolveCurrentOriginPairingUrl(
   credential: string,
   currentHref: string = window.location.href,
+  alternateRoutes?: readonly string[],
 ): string | null {
   const url = new URL("/pair", currentHref);
   // The packaged desktop window loads from the app's own URL scheme, which no other device can open.
   if ((url.protocol !== "http:" && url.protocol !== "https:") || isLoopbackHostname(url.hostname)) {
     return null;
   }
-  return setPairingTokenOnUrl(url, credential).toString();
+  return setPairingTokenOnUrl(url, credential, alternateRoutes).toString();
 }
 
 export function isHostedAppPairingUrl(value: string): boolean {

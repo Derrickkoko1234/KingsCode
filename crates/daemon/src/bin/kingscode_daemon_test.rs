@@ -94,6 +94,7 @@ async fn main() {
             default_agent_id: "claude-agent-acp".to_string(),
             worktrees_dir: None,
             acp_agents,
+            outbound_notifications: Default::default(),
         };
         if let Err(err) = state.store.set_settings(&settings).await {
             eprintln!("kingscode-daemon-test: set_settings failed: {err}");

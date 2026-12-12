@@ -1,11 +1,24 @@
 import {
+  isProviderSendTurnSupportedImageMimeType,
   PROVIDER_SEND_TURN_MAX_FILE_BYTES,
   WS_METHODS,
   type AttachmentCreateUploadUrlInput,
   type AttachmentCreateUploadUrlResult,
   type AttachmentDeleteInput,
+  type ChatFileAttachment,
+  type ChatImageAttachment,
+  type ComposerContextId,
   type EnvironmentId,
+  type FileContextRecord,
+  type ImageContextRecord,
 } from "@t3tools/contracts";
+import {
+  sanitizeComposerContextLabel,
+  toKindScopedComposerContextId,
+} from "@t3tools/shared/composerContextReferences";
+import { isSvgAttachment } from "@t3tools/shared/image";
+import { isWorkspaceImagePreviewPath } from "@t3tools/shared/mediaPreview";
+import { videoMimeType } from "@t3tools/shared/video";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -13,6 +26,7 @@ import { mFallback, msg } from "gt-i18n";
 import type { MFunctionType } from "gt-i18n/types";
 import type { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 
+import { isHeicImageFile } from "../imageAttachmentSize.ts";
 import type { EnvironmentRegistry } from "../connection/registry.ts";
 import {
   createEnvironmentRpcCommand,
@@ -20,6 +34,104 @@ import {
   runAtomCommand,
   type AtomCommand,
 } from "./runtime.ts";
+
+type ComposerAttachmentFileKind = "image" | "file" | "unsupported-image";
+
+const IMAGE_MIME_TYPE_BY_EXTENSION: Readonly<Record<string, string>> = {
+  gif: "image/gif",
+  jpeg: "image/jpeg",
+  jpg: "image/jpeg",
+  png: "image/png",
+  webp: "image/webp",
+};
+
+/**
+ * Some sources (drags from other apps, files piped through a shell) hand over a
+ * `File` with an empty or generic MIME type.
+ */
+function inferImageMimeTypeFromName(name: string): string | null {
+  const dotIndex = name.lastIndexOf(".");
+  if (dotIndex <= 0) {
+    return null;
+  }
+  return IMAGE_MIME_TYPE_BY_EXTENSION[name.slice(dotIndex + 1).toLowerCase()] ?? null;
+}
+
+/** Infers a supported image type when the file picker supplied no specific MIME type. */
+export function inferImageMimeTypeForUnknownFile(file: Pick<File, "name" | "type">): string | null {
+  const mimeType = file.type.toLowerCase();
+  if (mimeType !== "" && mimeType !== "application/octet-stream") {
+    return null;
+  }
+  return inferImageMimeTypeFromName(file.name);
+}
+
+/** Identifies a raw DNG image, including files whose picker supplied a generic MIME type. */
+export function isDngFile(file: Pick<File, "name" | "type">): boolean {
+  const mimeType = file.type.split(";", 1)[0]?.trim().toLowerCase();
+  return (
+    file.name.toLowerCase().endsWith(".dng") ||
+    mimeType === "image/dng" ||
+    mimeType === "image/x-dng" ||
+    mimeType === "image/x-adobe-dng"
+  );
+}
+
+/** Resolves the MIME type used for a file upload, including previewable formats. */
+export function composerFileAttachmentMimeType(file: Pick<File, "name" | "type">): string {
+  // Downstream image detection uses MIME, even for attachments staged as files.
+  if (isDngFile(file)) return "image/x-adobe-dng";
+  if (isSvgAttachment({ name: file.name, mimeType: file.type })) return "image/svg+xml";
+  return (
+    videoMimeType({ name: file.name, mimeType: file.type }) ??
+    (file.type || "application/octet-stream")
+  );
+}
+
+/** Chooses the attachment wire type, accounting for images that need conversion. */
+export function classifyComposerAttachmentFile(
+  file: Pick<File, "name" | "type">,
+): ComposerAttachmentFileKind {
+  if (isSvgAttachment({ name: file.name, mimeType: file.type })) return "file";
+  if (isDngFile(file)) return "file";
+  if (isHeicImageFile(file)) {
+    return "image";
+  }
+  if (inferImageMimeTypeForUnknownFile(file)) {
+    return "image";
+  }
+  if (!file.type.toLowerCase().startsWith("image/")) {
+    return "file";
+  }
+  if (isProviderSendTurnSupportedImageMimeType(file.type)) return "image";
+  // These can be previewed as files, but providers must not receive them as images.
+  return isWorkspaceImagePreviewPath(file.name) ? "file" : "unsupported-image";
+}
+
+/** Builds a message context record with the local context id and the daemon's upload id. */
+export function attachmentContextRecord(bound: {
+  readonly attachment: ChatImageAttachment | ChatFileAttachment;
+  readonly attachmentId: string;
+  readonly contextId?: ComposerContextId | undefined;
+}): ImageContextRecord | FileContextRecord {
+  const { attachment, attachmentId, contextId } = bound;
+  const base = {
+    version: 1 as const,
+    contextId: contextId ?? toKindScopedComposerContextId(attachment.type, attachment.id),
+    label: sanitizeComposerContextLabel(attachment.name, attachment.type),
+    attachmentId,
+    name: attachment.name,
+    mimeType: attachment.mimeType,
+    sizeBytes: attachment.sizeBytes,
+  };
+  return attachment.type === "image"
+    ? {
+        ...base,
+        kind: "image",
+        ...(attachment.source !== undefined ? { source: attachment.source } : {}),
+      }
+    : { ...base, kind: "file" };
+}
 
 export function createAttachmentEnvironmentAtoms<R, E>(
   runtime: Atom.AtomRuntime<EnvironmentRegistry | R, E>,

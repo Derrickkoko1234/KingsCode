@@ -9,7 +9,9 @@ use axum::body::to_bytes;
 use axum::extract::{ConnectInfo, Path as AxumPath, Request, State};
 use axum::http::{Extensions, HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
-use kingscode_core::{AuthPairingTokenRecord, CoreError, NewAuthClient, NewAuthPairingToken};
+use kingscode_core::{
+    AuthPairingTokenRecord, CoreError, NewAuthClient, NewAuthPairingToken, NewPushTokenRegistration,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -156,6 +158,7 @@ fn server_auth_descriptor(state: &DaemonState) -> Value {
 fn map_client_surface(client_device_type: Option<&str>) -> &'static str {
     match client_device_type {
         Some("desktop") => "desktop",
+        Some("ios" | "android") => "mobile-app",
         Some("mobile" | "tablet") => "mobile-web",
         Some("bot") => "cli",
         _ => "web",
@@ -260,6 +263,73 @@ fn parse_token_exchange_body(headers: &HeaderMap, bytes: &[u8]) -> Result<TokenE
 #[derive(Deserialize)]
 struct BrowserSessionBody {
     credential: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RegisterPushTokenBody {
+    platform: String,
+    token: String,
+    label: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct UnregisterPushTokenBody {
+    platform: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RegisterLiveActivityBody {
+    thread_id: String,
+    activity_token: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct UnregisterLiveActivityBody {
+    thread_id: String,
+}
+
+fn is_valid_apns_token(token: &str) -> bool {
+    (32..=512).contains(&token.len())
+        && token.len().is_multiple_of(2)
+        && token.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn validate_push_registration(
+    input: RegisterPushTokenBody,
+) -> Result<(String, String, Option<String>), &'static str> {
+    let token = &input.token;
+    // APNs tokens are variable-length bytes encoded as hex. FCM tokens are opaque ASCII.
+    let valid_token = match input.platform.as_str() {
+        "apns" => is_valid_apns_token(token),
+        "fcm" => {
+            (16..=4096).contains(&token.len())
+                && token
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b':'))
+        }
+        _ => return Err("invalid_push_platform"),
+    };
+    if !valid_token {
+        return Err("invalid_push_token");
+    }
+    let label = match input.label {
+        Some(value) => {
+            let value = value.trim();
+            if value.is_empty()
+                || value.chars().count() > 120
+                || value.chars().any(char::is_control)
+            {
+                return Err("invalid_push_label");
+            }
+            Some(value.to_string())
+        }
+        None => None,
+    };
+    Ok((input.platform, input.token, label))
 }
 
 /// Request parameters for minting a one-time pairing credential.
@@ -1214,6 +1284,175 @@ pub async fn list_clients_handler(
     (StatusCode::OK, Json(json!({ "clientSessions": sessions }))).into_response()
 }
 
+/// `POST /api/auth/push-token` — register or replace this paired client's token for a platform.
+/// Requires `access:read`; token text is never included in responses or logs.
+pub async fn register_push_token(
+    State(state): State<Arc<DaemonState>>,
+    request: Request,
+) -> Response {
+    let (_headers, _uri, extensions, bytes) = match read_body_bytes(request).await {
+        Ok(parts) => parts,
+        Err(resp) => return *resp,
+    };
+    let Some(ctx) = extensions.get::<AuthContext>().cloned() else {
+        return auth_invalid_response("missing_credential");
+    };
+    if !ctx.has(AuthScope::AccessRead) {
+        return crate::auth::scope_required_response(AuthScope::AccessRead);
+    }
+    let Some(client_id) = ctx.client_id().map(str::to_string) else {
+        return operation_forbidden_response("paired_client_required");
+    };
+    let input: RegisterPushTokenBody = match serde_json::from_slice(&bytes) {
+        Ok(parsed) => parsed,
+        Err(_) => return request_invalid_response("invalid_command"),
+    };
+    let (platform, token, label) = match validate_push_registration(input) {
+        Ok(values) => values,
+        Err(reason) => return request_invalid_response(reason),
+    };
+    let now_ms = crate::now_ms();
+    let registration = match state
+        .store
+        .register_push_token(NewPushTokenRegistration {
+            id: Uuid::new_v4().to_string(),
+            client_id,
+            platform,
+            token,
+            label,
+            now_ms,
+        })
+        .await
+    {
+        Ok(Some(registration)) => registration,
+        Ok(None) => return auth_invalid_response("missing_credential"),
+        Err(_) => return internal_error_response("push_token_registration_failed", None),
+    };
+    (
+        StatusCode::OK,
+        Json(json!({ "registered": true, "platform": registration.platform })),
+    )
+        .into_response()
+}
+
+/// `DELETE /api/auth/push-token` — unregister this client's token for a platform.
+/// Requires `access:read`.
+pub async fn unregister_push_token(
+    State(state): State<Arc<DaemonState>>,
+    request: Request,
+) -> Response {
+    let (_headers, _uri, extensions, bytes) = match read_body_bytes(request).await {
+        Ok(parts) => parts,
+        Err(resp) => return *resp,
+    };
+    let Some(ctx) = extensions.get::<AuthContext>().cloned() else {
+        return auth_invalid_response("missing_credential");
+    };
+    if !ctx.has(AuthScope::AccessRead) {
+        return crate::auth::scope_required_response(AuthScope::AccessRead);
+    }
+    let Some(client_id) = ctx.client_id() else {
+        return operation_forbidden_response("paired_client_required");
+    };
+    let input: UnregisterPushTokenBody = match serde_json::from_slice(&bytes) {
+        Ok(parsed) => parsed,
+        Err(_) => return request_invalid_response("invalid_command"),
+    };
+    let platform = input.platform.as_str();
+    if !matches!(platform, "apns" | "fcm") {
+        return request_invalid_response("invalid_push_platform");
+    }
+    let removed = match state
+        .store
+        .unregister_push_token(client_id, platform, crate::now_ms())
+        .await
+    {
+        Ok(removed) => removed,
+        Err(_) => return internal_error_response("push_token_unregistration_failed", None),
+    };
+    (StatusCode::OK, Json(json!({ "unregistered": removed }))).into_response()
+}
+
+/// `POST /api/auth/live-activity` — register or replace this paired client's token for a thread.
+pub async fn register_live_activity(
+    State(state): State<Arc<DaemonState>>,
+    request: Request,
+) -> Response {
+    let (_headers, _uri, extensions, bytes) = match read_body_bytes(request).await {
+        Ok(parts) => parts,
+        Err(resp) => return *resp,
+    };
+    let Some(ctx) = extensions.get::<AuthContext>() else {
+        return auth_invalid_response("missing_credential");
+    };
+    if !ctx.has(AuthScope::AccessRead) {
+        return crate::auth::scope_required_response(AuthScope::AccessRead);
+    }
+    let Some(client_id) = ctx.client_id() else {
+        return operation_forbidden_response("paired_client_required");
+    };
+    let input: RegisterLiveActivityBody = match serde_json::from_slice(&bytes) {
+        Ok(parsed) => parsed,
+        Err(_) => return request_invalid_response("invalid_command"),
+    };
+    if Uuid::parse_str(&input.thread_id).is_err() {
+        return request_invalid_response("invalid_thread_id");
+    }
+    if !is_valid_apns_token(&input.activity_token) {
+        return request_invalid_response("invalid_activity_token");
+    }
+    match state
+        .store
+        .register_live_activity(
+            client_id,
+            &input.thread_id,
+            &input.activity_token,
+            crate::now_ms(),
+        )
+        .await
+    {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => auth_invalid_response("missing_credential"),
+        Err(CoreError::NotFound(_)) => request_invalid_response("thread_not_found"),
+        Err(_) => internal_error_response("live_activity_registration_failed", None),
+    }
+}
+
+/// `DELETE /api/auth/live-activity` — remove this paired client's registration for a thread.
+pub async fn unregister_live_activity(
+    State(state): State<Arc<DaemonState>>,
+    request: Request,
+) -> Response {
+    let (_headers, _uri, extensions, bytes) = match read_body_bytes(request).await {
+        Ok(parts) => parts,
+        Err(resp) => return *resp,
+    };
+    let Some(ctx) = extensions.get::<AuthContext>() else {
+        return auth_invalid_response("missing_credential");
+    };
+    if !ctx.has(AuthScope::AccessRead) {
+        return crate::auth::scope_required_response(AuthScope::AccessRead);
+    }
+    let Some(client_id) = ctx.client_id() else {
+        return operation_forbidden_response("paired_client_required");
+    };
+    let input: UnregisterLiveActivityBody = match serde_json::from_slice(&bytes) {
+        Ok(parsed) => parsed,
+        Err(_) => return request_invalid_response("invalid_command"),
+    };
+    if Uuid::parse_str(&input.thread_id).is_err() {
+        return request_invalid_response("invalid_thread_id");
+    }
+    match state
+        .store
+        .unregister_live_activity(client_id, &input.thread_id)
+        .await
+    {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(_) => internal_error_response("live_activity_unregistration_failed", None),
+    }
+}
+
 /// `GET /api/exposure/endpoints` — returns the same `AdvertisedEndpointsResponse` JSON as the
 /// `exposure.advertised_endpoints` RPC (requires `access:read`).
 pub async fn exposure_endpoints_handler(State(state): State<Arc<DaemonState>>) -> Response {
@@ -1336,4 +1575,81 @@ pub async fn revoke_other_clients_handler(
         Json(json!({ "revokedCount": revoked_ids.len() })),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RegisterPushTokenBody, map_client_surface, validate_push_registration};
+
+    #[test]
+    fn maps_native_mobile_device_types_without_changing_existing_surfaces() {
+        for (device_type, surface) in [
+            (Some("ios"), "mobile-app"),
+            (Some("android"), "mobile-app"),
+            (Some("desktop"), "desktop"),
+            (Some("mobile"), "mobile-web"),
+            (Some("tablet"), "mobile-web"),
+            (Some("bot"), "cli"),
+            (Some("unknown"), "web"),
+            (None, "web"),
+        ] {
+            assert_eq!(map_client_surface(device_type), surface, "{device_type:?}");
+        }
+    }
+
+    #[test]
+    fn validates_push_token_platform_token_and_optional_label() {
+        let accepted = validate_push_registration(RegisterPushTokenBody {
+            platform: "apns".to_string(),
+            token: "a".repeat(64),
+            label: Some(" Phone ".to_string()),
+        });
+        assert_eq!(
+            accepted,
+            Ok((
+                "apns".to_string(),
+                "a".repeat(64),
+                Some("Phone".to_string())
+            ))
+        );
+        assert_eq!(
+            validate_push_registration(RegisterPushTokenBody {
+                platform: "web".to_string(),
+                token: "token".to_string(),
+                label: None,
+            }),
+            Err("invalid_push_platform")
+        );
+        assert!(
+            validate_push_registration(RegisterPushTokenBody {
+                platform: "fcm".to_string(),
+                token: "asciitoken:with-_separator".to_string(),
+                label: None,
+            })
+            .is_ok()
+        );
+        for (platform, token) in [
+            ("apns", "a".repeat(63)),
+            ("apns", "Z".repeat(64)),
+            ("fcm", "x".repeat(4097)),
+            ("fcm", "asciitoken:with a space".to_string()),
+        ] {
+            assert_eq!(
+                validate_push_registration(RegisterPushTokenBody {
+                    platform: platform.to_string(),
+                    token,
+                    label: None,
+                }),
+                Err("invalid_push_token")
+            );
+        }
+        assert_eq!(
+            validate_push_registration(RegisterPushTokenBody {
+                platform: "apns".to_string(),
+                token: "a".repeat(64),
+                label: Some("  ".to_string()),
+            }),
+            Err("invalid_push_label")
+        );
+    }
 }

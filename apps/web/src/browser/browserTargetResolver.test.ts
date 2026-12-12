@@ -1,7 +1,7 @@
 import { EnvironmentId } from "@t3tools/contracts";
 import { isPrivateNetworkHost, isPublicFaviconHost } from "@t3tools/shared/hostClassification";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
-import { setKingsCodeBrowserDaemonMode } from "~/client/daemonBootstrap";
+import { setKingsCodeBrowserDaemonMode } from "@kingscode/client/daemonBootstrap";
 
 const readPreparedConnection = vi.fn();
 const env = vi.hoisted(() => ({ isElectron: false }));

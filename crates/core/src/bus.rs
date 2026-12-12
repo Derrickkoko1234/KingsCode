@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use kingscode_protocol::{
     AgentBackgroundTask, DurableEvent, EphemeralDelta, InFlightMessage, InFlightSnapshot,
-    PendingApproval, PendingUserInput, ProviderRetryStatus, ThreadEventRecord,
+    PendingApproval, PendingUserInput, ProviderRetryStatus, ThreadEventRecord, ThreadStatus,
 };
 use parking_lot::Mutex;
 use tokio::sync::broadcast;
@@ -12,6 +12,7 @@ use tokio::sync::broadcast;
 const THREAD_CHANNEL_CAPACITY: usize = 1024;
 const GLOBAL_CHANNEL_CAPACITY: usize = 1024;
 const TURN_END_CHANNEL_CAPACITY: usize = 256;
+const NOTIFICATION_CHANNEL_CAPACITY: usize = 256;
 const MAX_IN_FLIGHT_BYTES: usize = 256 * 1024;
 
 /// Items transmitted over a live thread subscription channel.
@@ -61,6 +62,7 @@ pub struct EventBus {
     threads: Mutex<HashMap<String, ThreadChannelState>>,
     global_sender: broadcast::Sender<GlobalBroadcastItem>,
     turn_end_sender: broadcast::Sender<ThreadEventRecord>,
+    notification_sender: broadcast::Sender<ThreadEventRecord>,
     global_seq: Mutex<i64>,
 }
 
@@ -68,10 +70,13 @@ impl EventBus {
     pub fn new() -> Self {
         let (global_sender, _rx) = broadcast::channel(GLOBAL_CHANNEL_CAPACITY);
         let (turn_end_sender, _turn_rx) = broadcast::channel(TURN_END_CHANNEL_CAPACITY);
+        let (notification_sender, _notification_rx) =
+            broadcast::channel(NOTIFICATION_CHANNEL_CAPACITY);
         Self {
             threads: Mutex::new(HashMap::new()),
             global_sender,
             turn_end_sender,
+            notification_sender,
             global_seq: Mutex::new(0),
         }
     }
@@ -98,6 +103,12 @@ impl EventBus {
     /// Subscribes to committed terminal turn events (`TurnCompleted`, `TurnInterrupted`, `TurnFailed`).
     pub fn subscribe_turn_ends(&self) -> broadcast::Receiver<ThreadEventRecord> {
         self.turn_end_sender.subscribe()
+    }
+
+    /// Subscribes to newly committed turn lifecycle events and interactive requests and replies.
+    /// Historical events replayed to clients do not pass through this stream.
+    pub fn subscribe_notification_events(&self) -> broadcast::Receiver<ThreadEventRecord> {
+        self.notification_sender.subscribe()
     }
 
     /// Captures currently buffered ephemeral messages alongside pending approvals and user inputs.
@@ -243,6 +254,25 @@ impl EventBus {
 
             if is_turn_terminal {
                 let _ = self.turn_end_sender.send(record.clone());
+            }
+            if self.notification_sender.receiver_count() > 0
+                && matches!(
+                    &record.event,
+                    DurableEvent::TurnStarted { .. }
+                        | DurableEvent::PermissionRequested { .. }
+                        | DurableEvent::PermissionResolved { .. }
+                        | DurableEvent::UserInputRequested { .. }
+                        | DurableEvent::UserInputResolved { .. }
+                        | DurableEvent::ThreadStatusChanged {
+                            status: ThreadStatus::Running,
+                            ..
+                        }
+                        | DurableEvent::TurnCompleted { .. }
+                        | DurableEvent::TurnInterrupted { .. }
+                        | DurableEvent::TurnFailed { .. }
+                )
+            {
+                let _ = self.notification_sender.send(record.clone());
             }
 
             let _ = entry

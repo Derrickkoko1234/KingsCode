@@ -12,7 +12,7 @@ import {
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import { HttpClient } from "effect/http";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vite-plus/test";
 
 import {
   BROWSER_SESSION_SIGNED_OUT_MESSAGE,
@@ -37,15 +37,14 @@ import {
   isKingsCodeDaemonActive,
   setKingsCodeBrowserDaemonMode,
   setKingsCodeDaemonBootstrap,
-} from "./daemonBootstrap";
+} from "@kingscode/client/daemonBootstrap";
+import { DaemonAuthError } from "@kingscode/client/daemonClient";
 import {
-  DaemonAuthError,
-  KingsCodeDaemonClient,
+  createWebDaemonClient,
   fetchBrowserWebSocketTicket,
   getKingsCodeDaemonClient,
-  resolveDefaultDaemonBootstrap,
-} from "./daemonClient";
-import { createKingsCodeRpcSessionLayer } from "./kingsCodeAdapter";
+} from "./webDaemonClient";
+import { createWebKingsCodeRpcSessionLayer } from "./webKingsCodeAdapter";
 import { detectKingsCodeBrowserDaemonMode } from "./localEnvironmentIdentity";
 
 type TestWindow = {
@@ -456,7 +455,7 @@ describe("daemon-served browser mode", () => {
         }),
       );
 
-      const client = new KingsCodeDaemonClient(resolveDefaultDaemonBootstrap);
+      const client = createWebDaemonClient();
 
       // First connect mints ticket #1.
       const firstConnect = client.ensureConnected();
@@ -545,7 +544,7 @@ describe("daemon-served browser mode", () => {
 
       // Reconnect attempt hitting 401 notifies auth error listeners and stops the reconnect timer.
       ticketCalls = 0;
-      const client = new KingsCodeDaemonClient(resolveDefaultDaemonBootstrap);
+      const client = createWebDaemonClient();
       const authErrors: Array<DaemonAuthError> = [];
       client.onAuthError((err) => authErrors.push(err));
 
@@ -679,7 +678,7 @@ describe("daemon-served browser mode", () => {
       const invalidated = vi.fn();
       onBrowserSessionInvalidated(invalidated);
 
-      const client = new KingsCodeDaemonClient(async () => ({
+      const client = createWebDaemonClient(async () => ({
         httpUrl: "https://box.tailnet.ts.net",
         wsUrl: "wss://box.tailnet.ts.net/ws",
         token: "ws-ticket-live",
@@ -768,6 +767,10 @@ describe("daemon-served browser mode", () => {
   describe("local-only feature gating in browser mode", () => {
     it("treats the daemon as remote to the browser even on loopback and blocks shellOpenInEditor while allowing filesystemBrowse", async () => {
       installBrowserWindow("http://127.0.0.1:3773/");
+      const connectBrowserClient = vi.spyOn(getKingsCodeDaemonClient(), "ensureConnected");
+      onTestFinished(() => {
+        connectBrowserClient.mockRestore();
+      });
       setKingsCodeBrowserDaemonMode({
         httpUrl: "http://127.0.0.1:3773",
         wsUrl: "ws://127.0.0.1:3773/ws",
@@ -942,7 +945,7 @@ describe("daemon-served browser mode", () => {
               }),
             );
             return { browsed, openEditorExit };
-          }).pipe(Effect.provide(createKingsCodeRpcSessionLayer())),
+          }).pipe(Effect.provide(createWebKingsCodeRpcSessionLayer())),
         ),
       );
 
@@ -951,6 +954,7 @@ describe("daemon-served browser mode", () => {
         entries: [{ name: "repo", fullPath: "/home/dev/repo" }],
       });
       expect(Exit.isFailure(outcome.openEditorExit)).toBe(true);
+      expect(connectBrowserClient).toHaveBeenCalled();
     });
   });
 });

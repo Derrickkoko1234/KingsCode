@@ -229,6 +229,7 @@ pub fn export_typescript_bindings(package_src_dir: &Path) -> Result<(), String> 
         export_one::<AcpAgentConfig>,
         export_one::<EnvHealth>,
         export_one::<AppSettings>,
+        export_one::<crate::OutboundNotificationSettings>,
         export_one::<DurableEvent>,
         export_one::<EphemeralDelta>,
         export_one::<SystemSettingsGetResult>,

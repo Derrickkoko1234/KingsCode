@@ -1,6 +1,7 @@
 import { DEFAULT_HOSTED_APP_URL } from "@t3tools/shared/connectAuth";
 
 import { getPairingTokenFromUrl, setPairingTokenOnUrl } from "@t3tools/shared/remote";
+import { parseUrl } from "@t3tools/shared/url";
 
 export interface HostedPairingRequest {
   readonly host: string;
@@ -73,10 +74,12 @@ export function hasHostedPairingRequest(url: URL = new URL(window.location.href)
   return readHostedPairingRequest(url) !== null;
 }
 
+/** Builds a hosted link with the backend as the primary route. */
 export function buildHostedPairingUrl(input: {
   readonly host: string;
   readonly token: string;
   readonly label?: string | null;
+  readonly alternateRoutes?: readonly string[];
 }): string {
   const url = new URL("/pair", configuredHostedAppUrl());
   url.searchParams.set("host", input.host);
@@ -86,7 +89,12 @@ export function buildHostedPairingUrl(input: {
     url.searchParams.set("label", label);
   }
 
-  return setPairingTokenOnUrl(url, input.token).toString();
+  return setPairingTokenOnUrl(
+    url,
+    input.token,
+    input.alternateRoutes,
+    parseUrl(input.host)?.origin ?? "",
+  ).toString();
 }
 
 export function buildHostedChannelSelectionUrl(input: {

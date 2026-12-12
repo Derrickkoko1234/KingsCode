@@ -16,7 +16,7 @@ import {
   setKingsCodeLocalEnvironmentIdentity,
   type KingsCodeBrowserDaemonMode,
   type KingsCodeLocalEnvironmentIdentity,
-} from "./daemonBootstrap";
+} from "@kingscode/client/daemonBootstrap";
 import { migrateLegacyLocalEnvironmentId } from "./migrateLegacyLocalEnvironmentId";
 
 const LOCAL_DESCRIPTOR_FETCH_TIMEOUT_MS = 3_000;

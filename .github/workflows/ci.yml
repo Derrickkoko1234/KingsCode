@@ -45,6 +45,18 @@ jobs:
       - name: Install JS dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Type-check mobile app
+        run: pnpm --filter @kingscode/mobile typecheck
+
+      - name: Run mobile unit tests
+        run: pnpm --filter @kingscode/mobile test
+
+      - name: Check push gateway Worker
+        run: |
+          pnpm --filter @kingscode/push-gateway typecheck
+          pnpm --filter @kingscode/push-gateway lint
+          pnpm --filter @kingscode/push-gateway test
+
       - name: Verify protocol TypeScript bindings drift
         run: pnpm protocol:check
 
@@ -68,6 +80,12 @@ jobs:
 
       - name: Run shared unit tests
         run: pnpm --filter @t3tools/shared exec vp test run
+
+      - name: Run kingscode-client unit tests
+        run: pnpm --filter @kingscode/client exec vp test run
+
+      - name: Run kingscode-client typecheck
+        run: pnpm --filter @kingscode/client typecheck
 
       - name: Run client-runtime unit tests
         run: pnpm --filter @t3tools/client-runtime exec vp test run

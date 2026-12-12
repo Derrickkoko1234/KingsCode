@@ -30,7 +30,7 @@ import { startThreadNotifications } from "./components/ThreadNotificationCoordin
 import { startGuideRunNotifications } from "./components/pullRequest/guide/PullRequestGuideRunCoordinator";
 import { APP_BASE_NAME, APP_DISPLAY_NAME, APP_STAGE_LABEL } from "./branding";
 import { resolveServerBackedAppDisplayName, resolveWindowTitle } from "./branding.logic";
-import { getKingsCodeDaemonClient } from "./client/daemonClient";
+import { getKingsCodeDaemonClient } from "./client/webDaemonClient";
 import {
   capturePendingPairingTokenFromUrl,
   notifyBrowserSessionLost,

@@ -1,0 +1,336 @@
+/**
+ * How the KingsCode adapter answers every T3 RPC method the Rust daemon does not implement. The
+ * rule is that nothing reports success for work that was not done: a query gets an empty value only
+ * when "there is nothing" is true, and everything else fails with a message the UI can show.
+ * `docs/ui-parity.md` lists each method; `kingsCodeUnsupported.test.ts` keeps both complete.
+ */
+import {
+  ORCHESTRATION_V2_WS_METHODS,
+  WS_METHODS,
+  WsRpcGroup,
+  type DeviceServiceState,
+  type IssueTrackerConnectionList,
+  type OrchestrationV2OlderSettledThreadsPage,
+  type ProviderRuntimeModeLimitsResult,
+  type WorkspaceLayoutCommandsResult,
+  type WorkspaceTaskFolderResult,
+} from "@t3tools/contracts";
+import * as Effect from "effect/Effect";
+import * as RpcSchema from "effect/rpc/RpcSchema";
+import * as Stream from "effect/Stream";
+
+import { KINGSCODE_PULL_REQUEST_METHODS } from "./kingsCodePullRequests.ts";
+import { AUTOMATION_RPC_METHODS } from "./kingsCodeAutomation.ts";
+
+/**
+ * Methods `invokeRpcMethod` in `kingsCodeAdapter.ts` answers itself. The contract test compares
+ * this list with the adapter's source, so a new handler must be added here too.
+ */
+export const WIRED_RPC_METHODS: ReadonlySet<string> = new Set<string>([
+  ...KINGSCODE_PULL_REQUEST_METHODS,
+  ...AUTOMATION_RPC_METHODS,
+  WS_METHODS.workspaceListFolders,
+  WS_METHODS.workspaceScanFolders,
+  WS_METHODS.serverRunStorageCleanup,
+  WS_METHODS.serverGetStorageCleanupReport,
+  WS_METHODS.serverGetHostResources,
+  WS_METHODS.subscribeServerConfig,
+  WS_METHODS.subscribeServerLifecycle,
+  ORCHESTRATION_V2_WS_METHODS.subscribeShell,
+  ORCHESTRATION_V2_WS_METHODS.subscribeThread,
+  WS_METHODS.providerAuthSubscribe,
+  WS_METHODS.serverGetConfig,
+  WS_METHODS.serverProbe,
+  WS_METHODS.serverRefreshProviders,
+  WS_METHODS.serverGetSettings,
+  WS_METHODS.serverGetUsageSummary,
+  WS_METHODS.serverRefreshUsageRates,
+  WS_METHODS.serverUpdateSettings,
+  WS_METHODS.secretsAnswerRequest,
+  WS_METHODS.providerAuthStart,
+  WS_METHODS.providerAuthRespond,
+  WS_METHODS.providerAuthCancel,
+  WS_METHODS.providerAuthLogout,
+  WS_METHODS.serverSearchAcpRegistry,
+  WS_METHODS.serverPrepareAcpRegistryAgent,
+  WS_METHODS.serverLogoutAcpRegistry,
+  WS_METHODS.providerInstallSubscribe,
+  WS_METHODS.providerInstallStart,
+  WS_METHODS.providerInstallCancel,
+  WS_METHODS.providerInstallRemove,
+  WS_METHODS.serverUpdateProvider,
+  WS_METHODS.projectsMutate,
+  WS_METHODS.shellOpenInEditor,
+  ORCHESTRATION_V2_WS_METHODS.dispatchCommand,
+  ORCHESTRATION_V2_WS_METHODS.getThreadProjection,
+  ORCHESTRATION_V2_WS_METHODS.getThreadFamily,
+  ORCHESTRATION_V2_WS_METHODS.getNativeChildWork,
+  ORCHESTRATION_V2_WS_METHODS.getTurnDiff,
+  ORCHESTRATION_V2_WS_METHODS.getFullThreadDiff,
+  ORCHESTRATION_V2_WS_METHODS.getArchivedShellSnapshot,
+  ORCHESTRATION_V2_WS_METHODS.getWorktreeThreadIds,
+  ORCHESTRATION_V2_WS_METHODS.getThreadTitles,
+  ORCHESTRATION_V2_WS_METHODS.getTurnItem,
+  ORCHESTRATION_V2_WS_METHODS.forceStopThread,
+  ORCHESTRATION_V2_WS_METHODS.subscribeCommandOutput,
+  ORCHESTRATION_V2_WS_METHODS.subscribePromptSuggestion,
+  ORCHESTRATION_V2_WS_METHODS.launchThread,
+  WS_METHODS.agentSessionsScan,
+  WS_METHODS.agentSessionsImport,
+  ORCHESTRATION_V2_WS_METHODS.searchThreads,
+  ORCHESTRATION_V2_WS_METHODS.searchThread,
+  ORCHESTRATION_V2_WS_METHODS.searchThreadStream,
+  WS_METHODS.serverUpsertKeybinding,
+  WS_METHODS.serverRemoveKeybinding,
+  WS_METHODS.projectsEnsureScratch,
+  WS_METHODS.projectsListEntries,
+  WS_METHODS.projectsReadFile,
+  WS_METHODS.projectsWriteFile,
+  WS_METHODS.projectsSearchEntries,
+  WS_METHODS.projectsSearchContents,
+  WS_METHODS.projectsListIgnoredFiles,
+  WS_METHODS.filesystemBrowse,
+  WS_METHODS.filesystemGetMetadata,
+  WS_METHODS.vcsListRefs,
+  WS_METHODS.vcsRefreshStatus,
+  WS_METHODS.subscribeVcsStatus,
+  WS_METHODS.subscribeVcsBranch,
+  WS_METHODS.vcsRefreshBranch,
+  WS_METHODS.vcsPull,
+  WS_METHODS.vcsCreateRef,
+  WS_METHODS.vcsSwitchRef,
+  WS_METHODS.vcsInit,
+  WS_METHODS.vcsCreateWorktree,
+  WS_METHODS.vcsRemoveWorktree,
+  WS_METHODS.worktreeSetupCancel,
+  WS_METHODS.subscribeWorktreeSetup,
+  WS_METHODS.gitRunStackedAction,
+  WS_METHODS.gitResolvePullRequest,
+  WS_METHODS.gitPreparePullRequestThread,
+  WS_METHODS.serverDiscoverSourceControl,
+  WS_METHODS.subscribeProjectClones,
+  WS_METHODS.projectsCreateNew,
+  WS_METHODS.sourceControlLookupRepository,
+  WS_METHODS.sourceControlCloneRepository,
+  WS_METHODS.sourceControlPublishRepository,
+  WS_METHODS.projectCloneStart,
+  WS_METHODS.projectCloneCancel,
+  WS_METHODS.projectCloneRetry,
+  WS_METHODS.reviewGetDiffPreview,
+  WS_METHODS.reviewGetDiffFileContents,
+  WS_METHODS.reviewGetBranchCommits,
+  WS_METHODS.subscribeTerminalMetadata,
+  WS_METHODS.terminalOpen,
+  WS_METHODS.terminalAttach,
+  WS_METHODS.terminalObserve,
+  WS_METHODS.terminalWrite,
+  WS_METHODS.terminalResize,
+  WS_METHODS.terminalClear,
+  WS_METHODS.terminalClose,
+  WS_METHODS.assetsCreateUrl,
+  WS_METHODS.assetsPersistChatAttachments,
+  WS_METHODS.attachmentsCreateUploadUrl,
+  WS_METHODS.attachmentsDelete,
+  WS_METHODS.previewOpen,
+  WS_METHODS.previewResize,
+  WS_METHODS.previewAdjust,
+  WS_METHODS.previewClose,
+  WS_METHODS.previewList,
+  WS_METHODS.previewClearProfile,
+  WS_METHODS.previewReportProfiles,
+  WS_METHODS.previewReportStatus,
+  WS_METHODS.subscribePreviewEvents,
+  WS_METHODS.subscribeDiscoveredLocalServers,
+  WS_METHODS.subscribeAuthAccess,
+  WS_METHODS.peerLinksList,
+  WS_METHODS.peerLinksNames,
+  WS_METHODS.peerLinksLink,
+  WS_METHODS.peerLinksUnlink,
+  WS_METHODS.peerLinksAnswerRequest,
+  WS_METHODS.peerLinksSubscribeThread,
+  WS_METHODS.peerLinksThreadHistoryPage,
+  WS_METHODS.peerLinksThreadItem,
+  WS_METHODS.peerLinksPairClient,
+  WS_METHODS.peerLinksPairLink,
+]);
+
+/**
+ * Queries and subscriptions with a truthful empty answer, plus the reports KingsCode has nothing to
+ * do with (`undefined`). For a subscription the value is its first item, after which it stays open.
+ */
+export const EMPTY_RPC_VALUES: ReadonlyMap<string, unknown> = new Map<string, unknown>([
+  // Projects and files
+  [WS_METHODS.workspaceTaskFolder, { taskFolder: null } satisfies WorkspaceTaskFolderResult],
+  [WS_METHODS.workspaceLayoutCommands, { commands: [] } satisfies WorkspaceLayoutCommandsResult],
+
+  // Threads
+  [
+    ORCHESTRATION_V2_WS_METHODS.getOlderSettledThreads,
+    {
+      snapshotSequence: 0,
+      threads: [],
+      counts: [],
+    } satisfies OrchestrationV2OlderSettledThreadsPage,
+  ],
+
+  // Providers and server
+  [
+    WS_METHODS.serverGetProviderRuntimeModeLimits,
+    { limits: [] } satisfies ProviderRuntimeModeLimitsResult,
+  ],
+  [WS_METHODS.serverGetNpmRelease, null],
+  // The daemon has no activity-based scheduling, so there is nothing to do with a report.
+  [WS_METHODS.serverReportClientActivity, undefined],
+  [WS_METHODS.serverGetDatabaseStorage, null],
+
+  // Linked environments and remote access
+
+  // Source control, pull requests and issues (listings the GitHub CLI backs are wired instead)
+  [WS_METHODS.pullRequestsStack, null],
+  [
+    WS_METHODS.issueTrackersList,
+    { trackers: [], bindings: {} } satisfies IssueTrackerConnectionList,
+  ],
+
+  // Devices
+  [
+    WS_METHODS.subscribeDeviceState,
+    {
+      hosts: [],
+      hostStatus: "disabled",
+      hostStatuses: {},
+      devices: [],
+      sessions: [],
+      onboardingCompleted: false,
+      agentAccessEnabled: false,
+      hubBasePath: "/api/device-hub",
+      revision: 0,
+    } satisfies DeviceServiceState,
+  ],
+]);
+
+/**
+ * Methods that fail with "<feature> isn't available in KingsCode yet." This covers every action, and
+ * any read whose empty answer would be false, such as a diff, a search or a usage total.
+ */
+export const UNAVAILABLE_RPC_FEATURES: ReadonlyMap<string, string> = new Map<string, string>([
+  // Projects and files
+  [WS_METHODS.projectsCreateFromThread, "Creating a project from a thread"],
+  [WS_METHODS.workspaceAddTaskFolderRepository, "Adding a repository to a task folder"],
+  [WS_METHODS.workspaceApproveLayoutCommands, "Approving worktree layout commands"],
+
+  // MCP apps
+  [WS_METHODS.mcpAppsCallTool, "Running MCP app tools"],
+  [WS_METHODS.mcpAppsToolInfo, "Loading MCP app tool details"],
+  [WS_METHODS.mcpAppsReadResource, "Loading MCP app content"],
+  [WS_METHODS.mcpAppsUpdateModelContext, "Sharing MCP app context with the agent"],
+
+  // Threads
+  [ORCHESTRATION_V2_WS_METHODS.getThreadLinkMetadata, "Loading thread link details"],
+  [ORCHESTRATION_V2_WS_METHODS.getWorkflowScript, "Viewing workflow scripts"],
+  [ORCHESTRATION_V2_WS_METHODS.stopWorkflow, "Stopping workflows"],
+
+  // Providers
+  [WS_METHODS.providerUploadFeedback, "Sending feedback to the provider"],
+  [WS_METHODS.providerMcpSignInStart, "Signing in to MCP servers"],
+  [WS_METHODS.providerMcpSignInComplete, "Signing in to MCP servers"],
+  [WS_METHODS.providerConsumeResetCredit, "Using usage reset credits"],
+  [WS_METHODS.providerAuthComplete, "Finishing provider sign-in from a pasted code"],
+  [WS_METHODS.chatGptReconnectProfile, "Reconnecting a ChatGPT profile"],
+  [WS_METHODS.chatGptImportProfile, "Importing a ChatGPT profile"],
+  [WS_METHODS.chatGptHandoffSubscribe, "ChatGPT sign-in handoff"],
+  [WS_METHODS.providerAuthRemoveMethod, "Removing a sign-in method"],
+  [WS_METHODS.serverUninstallAcpRegistryManagedBinary, "Uninstalling an ACP registry agent"],
+  [WS_METHODS.serverAcceptAcpRegistryUrlAuth, "ACP registry sign-in"],
+  [WS_METHODS.serverListAcpRegistrySessions, "Listing agent sessions"],
+  [WS_METHODS.serverImportAcpRegistrySession, "Importing agent sessions"],
+  [WS_METHODS.serverDeleteAcpRegistrySession, "Deleting agent sessions"],
+  [WS_METHODS.serverListAcpRegistryProviders, "Listing an agent's model providers"],
+  [WS_METHODS.serverSetAcpRegistryProvider, "Setting an agent's model provider"],
+  [WS_METHODS.serverDisableAcpRegistryProvider, "Disabling an agent's model provider"],
+  [WS_METHODS.serverListTextGeneratorModels, "Custom text generation models"],
+
+  // Server, settings and diagnostics
+  [WS_METHODS.serverUpdateServer, "Updating the server"],
+  [WS_METHODS.serverUpdateServerWithProgress, "Updating the server"],
+  [WS_METHODS.serverCommitDesktopUpdate, "Installing desktop updates"],
+  [WS_METHODS.serverReclaimDatabaseSpace, "Reclaiming database space"],
+  [WS_METHODS.serverCheckSecretSource, "Checking secret sources"],
+  [WS_METHODS.serverCheckOtlpEndpoint, "Telemetry export"],
+  [WS_METHODS.serverPrepareTriage, "Triage"],
+  [WS_METHODS.serverGetTraceDiagnostics, "Trace diagnostics"],
+  [WS_METHODS.serverGetProcessDiagnostics, "Process diagnostics"],
+  [WS_METHODS.serverGetProcessResourceHistory, "Process resource history"],
+  [WS_METHODS.serverGetResourceTelemetryHistory, "Resource usage history"],
+  [WS_METHODS.serverRetryResourceTelemetry, "Resource monitoring"],
+  [WS_METHODS.subscribeResourceTelemetry, "Resource monitoring"],
+  [WS_METHODS.serverSignalProcess, "Stopping processes"],
+
+  // Linked environments, remote access and cloud
+  [WS_METHODS.guestShareCreate, "Guest sharing"],
+  [WS_METHODS.cloudGetRelayClientStatus, "Remote access through the cloud relay"],
+  [WS_METHODS.cloudInstallRelayClient, "Installing the cloud relay client"],
+
+  // Source control
+  [WS_METHODS.sourceControlSignInStart, "Source control sign-in"],
+  [WS_METHODS.sourceControlSignInWait, "Source control sign-in"],
+  [WS_METHODS.sourceControlSignInCancel, "Source control sign-in"],
+  [WS_METHODS.sourceControlAppAccess, "Checking source control app access"],
+  [WS_METHODS.sourceControlStarred, "Checking repository stars"],
+  [WS_METHODS.sourceControlStar, "Starring repositories"],
+
+  // Pull requests and issues the GitHub CLI cannot back are listed here; the rest are wired.
+  [WS_METHODS.pullRequestsReviewGuide, "Pull request review guides"],
+  [WS_METHODS.pullRequestsGenerateReviewGuide, "Pull request review guides"],
+  [WS_METHODS.pullRequestsSetReaction, "Reacting on pull requests"],
+
+  // Issues
+  [WS_METHODS.issuesReact, "Reacting on issues"],
+  [WS_METHODS.issueTrackersConnect, "Connecting issue trackers"],
+  [WS_METHODS.issueTrackersBindProject, "Connecting issue trackers"],
+
+  // Previews and devices
+  [WS_METHODS.previewStopLocalServer, "Stopping local servers"],
+  [WS_METHODS.deviceConfigure, "Device support"],
+  [WS_METHODS.deviceList, "Device support"],
+  [WS_METHODS.deviceTestHost, "Device support"],
+  [WS_METHODS.deviceEasAccount, "Device support"],
+  [WS_METHODS.deviceSimlockIdentity, "Device support"],
+  [WS_METHODS.deviceOpen, "Device support"],
+  [WS_METHODS.deviceClose, "Device support"],
+  [WS_METHODS.deviceShutdown, "Device support"],
+  [WS_METHODS.deviceDetail, "Device support"],
+  [WS_METHODS.deviceAction, "Device support"],
+
+  // Workflows, scheduled tasks and agent requests
+  [WS_METHODS.agentFeedbackAnswerRequest, "Answering agent feedback requests"],
+]);
+
+/** Event feeds with nothing to report: they stay open and never emit. */
+export const IDLE_STREAM_RPC_METHODS: ReadonlySet<string> = new Set<string>([
+  WS_METHODS.pullRequestsSubscribeRefreshes,
+  WS_METHODS.pullRequestsSubscribeLinkedThreadRefreshes,
+]);
+
+function isStreamMethod(method: string): boolean {
+  const rpc = WsRpcGroup.requests.get(method);
+  return rpc !== undefined && RpcSchema.isStreamSchema(rpc.successSchema);
+}
+
+/**
+ * Answers a method the adapter does not handle, as an Effect or a Stream to match the method.
+ * A method missing from every table (one added upstream) fails, or stays silent if it streams.
+ */
+export function answerUnsupportedRpc(
+  method: string,
+): Effect.Effect<unknown, Error> | Stream.Stream<unknown, Error> {
+  const isStream = isStreamMethod(method);
+  if (EMPTY_RPC_VALUES.has(method)) {
+    const value = EMPTY_RPC_VALUES.get(method);
+    return isStream ? Stream.concat(Stream.succeed(value), Stream.never) : Effect.succeed(value);
+  }
+  const feature = UNAVAILABLE_RPC_FEATURES.get(method);
+  if (isStream && feature === undefined) return Stream.never;
+  const error = new Error(`${feature ?? method} isn't available in KingsCode yet.`);
+  return isStream ? Stream.fail(error) : Effect.fail(error);
+}

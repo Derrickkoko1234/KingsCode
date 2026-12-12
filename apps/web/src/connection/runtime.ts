@@ -12,10 +12,10 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import { Atom } from "effect/reactivity";
 
-import { isKingsCodeDaemonActive } from "../client/daemonBootstrap";
-import { createKingsCodeRpcSessionLayer } from "../client/kingsCodeAdapter";
-import { layerKingsCodeHistoryHttpClient } from "../client/kingsCodeHistoryHttp";
-import { layerKingsCodePullRequestDiffLoader } from "../client/kingsCodePullRequests";
+import { isKingsCodeDaemonActive } from "@kingscode/client/daemonBootstrap";
+import { createWebKingsCodeRpcSessionLayer } from "../client/webKingsCodeAdapter";
+import { layerKingsCodeHistoryHttpClient } from "@kingscode/client/kingsCodeHistoryHttp";
+import { layerKingsCodePullRequestDiffLoader } from "@kingscode/client/kingsCodePullRequests";
 import { createBrowserAuthAwareFetch } from "../environments/primary/auth";
 import { isGuestPage } from "../guestPage";
 
@@ -87,7 +87,7 @@ const layerKingsCodeConnection = BackgroundActivityReporter.layer.pipe(
   Layer.provideMerge(
     layerKingsCodeSnapshotLoader.pipe(
       Layer.provideMerge(
-        Connection.layerWithOptions(sharedConnectionOptions, createKingsCodeRpcSessionLayer()),
+        Connection.layerWithOptions(sharedConnectionOptions, createWebKingsCodeRpcSessionLayer()),
       ),
       Layer.provideMerge(
         Layer.mergeAll(

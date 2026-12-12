@@ -1,0 +1,93 @@
+{
+  "expo": {
+    "name": "KingsCode",
+    "slug": "kingscode",
+    "version": "0.1.0",
+    "platforms": ["ios", "android"],
+    "scheme": "kingscode",
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "com.kingscode.mobile",
+      "userInterfaceStyle": "automatic",
+      "infoPlist": {
+        "NSAppTransportSecurity": {
+          "NSAllowsLocalNetworking": true
+        },
+        "NSLocalNetworkUsageDescription": "KingsCode connects to your daemon on your local network."
+      }
+    },
+    "android": {
+      "package": "com.kingscode.mobile"
+    },
+    "plugins": [
+      "expo-router",
+      [
+        "expo-build-properties",
+        {
+          "android": {
+            "usesCleartextTraffic": true
+          }
+        }
+      ],
+      "expo-secure-store",
+      ["expo-notifications", { "defaultChannel": "alerts" }],
+      [
+        "expo-share-intent",
+        {
+          "iosActivationRules": {
+            "NSExtensionActivationSupportsText": true,
+            "NSExtensionActivationSupportsWebURLWithMaxCount": 1,
+            "NSExtensionActivationSupportsWebPageWithMaxCount": 1,
+            "NSExtensionActivationSupportsImageWithMaxCount": 100
+          },
+          "androidIntentFilters": ["text/plain", "image/*"],
+          "androidMultiIntentFilters": ["image/*"]
+        }
+      ],
+      [
+        "expo-widgets",
+        {
+          "bundleIdentifier": "com.kingscode.mobile.ExpoWidgetsTarget",
+          "groupIdentifier": "group.com.kingscode.mobile.widgets",
+          "enablePushNotifications": true,
+          "widgets": [
+            {
+              "name": "Agents",
+              "displayName": "Agents",
+              "description": "See running threads and threads that need your action.",
+              "ios": {
+                "supportedFamilies": ["systemSmall", "systemMedium"],
+                "initialLayout": "./src/widgets/Agents.tsx"
+              }
+            },
+            {
+              "name": "Usage",
+              "displayName": "Usage",
+              "description": "See the remaining quota for your agent providers.",
+              "ios": {
+                "supportedFamilies": ["systemSmall", "systemMedium"],
+                "initialLayout": "./src/widgets/Usage.tsx"
+              }
+            }
+          ]
+        }
+      ],
+      "./plugins/withDaemonWebSocket",
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "Allow KingsCode to attach photos to your messages.",
+          "microphonePermission": false
+        }
+      ],
+      [
+        "expo-camera",
+        {
+          "cameraPermission": "Allow KingsCode to scan pairing QR codes and take photos to attach to messages.",
+          "microphonePermission": false,
+          "recordAudioAndroid": false
+        }
+      ]
+    ]
+  }
+}

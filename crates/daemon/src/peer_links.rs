@@ -67,7 +67,8 @@ impl PeerLinks {
         }
     }
 
-    fn client(&self) -> Result<&Client, PeerLinkFailure> {
+    /// Returns the daemon's pooled direct HTTP transport with redirects and automatic retries off.
+    pub(crate) fn client(&self) -> Result<&Client, PeerLinkFailure> {
         match self.client.as_ref() {
             Some(client) => Ok(client),
             None => Err(UNREACHABLE),

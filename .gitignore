@@ -37,5 +37,8 @@ SCHEDULING_AND_AUTOMATION_PLAN.md
 # Private planning note for bots
 BOTS_PLAN.md
 
+# Private planning note for the mobile app
+MOBILE_APP_PLAN.md
+
 # ts-rs scratch output from `cargo test`; the real bindings live in packages/protocol/src/generated
 crates/protocol/bindings/

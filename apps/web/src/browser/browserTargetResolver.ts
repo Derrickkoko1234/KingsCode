@@ -9,7 +9,7 @@ import { isLocalLoopbackHost, isPrivateNetworkHost } from "@t3tools/shared/hostC
 import type { ConnectionTarget } from "@t3tools/client-runtime/connection";
 
 import { isDesktopLocalConnectionTarget } from "~/connection/desktopLocal";
-import { isKingsCodeBrowserMode } from "~/client/daemonBootstrap";
+import { isKingsCodeBrowserMode } from "@kingscode/client/daemonBootstrap";
 import { previewLoopbackTarget } from "~/client/kingsCodePreview";
 import { isElectron } from "~/env";
 import { readPreparedConnection } from "~/state/session";

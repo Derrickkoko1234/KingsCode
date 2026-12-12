@@ -29,6 +29,12 @@ import {
   AuthMcpTokenRequest,
   AuthMcpTokenResult,
   AuthPairingCredentialResult,
+  AuthLiveActivityTokenRegistrationRequest,
+  AuthLiveActivityTokenUnregistrationRequest,
+  AuthPushTokenRegistrationRequest,
+  AuthPushTokenRegistrationResult,
+  AuthPushTokenUnregistrationRequest,
+  AuthPushTokenUnregistrationResult,
   AuthRevokeClientSessionInput,
   AuthRevokePairingLinkInput,
   AuthApproveConnectDeviceInput,
@@ -409,6 +415,11 @@ const EnvironmentSessionRevokeErrors = [
   EnvironmentOperationForbiddenError,
   EnvironmentInternalError,
 ] as const;
+const EnvironmentLiveActivityErrors = [
+  EnvironmentRequestInvalidError,
+  EnvironmentOperationForbiddenError,
+  ...EnvironmentScopedOperationErrors,
+] as const;
 const EnvironmentProjectSnapshotErrors = [
   EnvironmentScopeRequiredError,
   EnvironmentInternalError,
@@ -636,6 +647,38 @@ class EnvironmentAuthHttpApi extends HttpApiGroup.make("auth")
       payload: AuthCreatePairingCredentialInput,
       success: AuthPairingCredentialResult,
       error: EnvironmentPairingCredentialErrors,
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.post("registerPushToken", "/api/auth/push-token", {
+      headers: OptionalBearerHeaders,
+      payload: AuthPushTokenRegistrationRequest,
+      success: AuthPushTokenRegistrationResult,
+      error: EnvironmentScopedOperationErrors,
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.delete("unregisterPushToken", "/api/auth/push-token", {
+      headers: OptionalBearerHeaders,
+      payload: AuthPushTokenUnregistrationRequest,
+      success: AuthPushTokenUnregistrationResult,
+      error: EnvironmentScopedOperationErrors,
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.post("registerLiveActivityToken", "/api/auth/live-activity", {
+      headers: OptionalBearerHeaders,
+      payload: AuthLiveActivityTokenRegistrationRequest,
+      success: HttpApiSchema.NoContent,
+      error: EnvironmentLiveActivityErrors,
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.delete("unregisterLiveActivityToken", "/api/auth/live-activity", {
+      headers: OptionalBearerHeaders,
+      payload: AuthLiveActivityTokenUnregistrationRequest,
+      success: HttpApiSchema.NoContent,
+      error: EnvironmentLiveActivityErrors,
     }).middleware(EnvironmentAuthenticatedAuth),
   )
   .add(

@@ -32,8 +32,8 @@ import {
   getKingsCodeLocalEnvironmentLabel,
   loadTestBootstrapIfConfigured,
   setKingsCodeDaemonBootstrap,
-} from "../client/daemonBootstrap";
-import { getKingsCodeDaemonClient } from "../client/daemonClient";
+} from "@kingscode/client/daemonBootstrap";
+import { getKingsCodeDaemonClient } from "../client/webDaemonClient";
 import {
   detectKingsCodeBrowserDaemonMode,
   discoverKingsCodeLocalEnvironment,
@@ -594,6 +594,23 @@ function installWindowTitleSync(): void {
   sync();
 }
 
+/** Resolves the configured Playwright bootstrap URL, allowing page overrides on loopback only. */
+function resolveTestBootstrapUrl(): string | undefined {
+  let testBootstrapUrl = import.meta.env.VITE_KINGSCODE_TEST_BOOTSTRAP_URL?.trim();
+  if (
+    !testBootstrapUrl &&
+    typeof window !== "undefined" &&
+    (window.location.hostname === "127.0.0.1" || window.location.hostname === "localhost")
+  ) {
+    const winOverride = (window as { readonly __KINGSCODE_TEST_BOOTSTRAP_URL__?: unknown })
+      .__KINGSCODE_TEST_BOOTSTRAP_URL__;
+    if (typeof winOverride === "string" && winOverride.trim().length > 0) {
+      testBootstrapUrl = winOverride.trim();
+    }
+  }
+  return testBootstrapUrl;
+}
+
 /**
  * Installs a Tauri v2 `window.desktopBridge` shim before `main.tsx` loads so the
  * web UI activates desktop layout, dialogs, external links, and theming,
@@ -601,7 +618,7 @@ function installWindowTitleSync(): void {
  */
 export async function installTauriDesktopBridge(): Promise<void> {
   if (!isTauriRuntime()) {
-    const testBootstrap = await loadTestBootstrapIfConfigured();
+    const testBootstrap = await loadTestBootstrapIfConfigured(resolveTestBootstrapUrl());
     if (testBootstrap) {
       // Pre-warm the daemon WebSocket while resolving the local environment identity and migration.
       void getKingsCodeDaemonClient()

@@ -1,7 +1,7 @@
 import { PRIMARY_LOCAL_ENVIRONMENT_ID, type DesktopEnvironmentBootstrap } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 
-import { getKingsCodeDaemonBootstrap } from "../../client/daemonBootstrap";
+import { getKingsCodeDaemonBootstrap } from "@kingscode/client/daemonBootstrap";
 import { isLocalEnvironmentDisabled } from "../../localEnvironment";
 import { msg } from "gt-react";
 import { m } from "../../i18n/messages";

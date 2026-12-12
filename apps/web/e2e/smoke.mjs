@@ -472,7 +472,7 @@ async function main() {
     await toggleTerminal.waitFor({ timeout: 10_000 });
     await toggleTerminal.click();
 
-    const canvas = page.locator("canvas").first();
+    const canvas = page.locator('[data-terminal-owner="drawer"] canvas').first();
     await canvas.waitFor({ timeout: 20_000 });
 
     // Wait until daemon reports the attached PTY session is running before typing.
@@ -510,15 +510,10 @@ async function main() {
       await new Promise((r) => setTimeout(r, 250));
     }
 
-    const box = await canvas.boundingBox();
-    if (!box) {
-      throw new Error("Terminal canvas has no bounding box");
-    }
-
     // Retype if a busy CI runner lost the first attempt (focus or keystrokes not landing).
     let sawMarker = false;
     for (let typingAttempt = 0; typingAttempt < 3 && !sawMarker; typingAttempt += 1) {
-      await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+      await canvas.click({ timeout: 10_000 });
       await page.keyboard.type("echo KINGSCODE_E2E_OK", { delay: 15 });
       await page.keyboard.press("Enter");
       for (let attempt = 0; attempt < 40; attempt += 1) {

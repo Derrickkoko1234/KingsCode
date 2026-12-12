@@ -30,7 +30,6 @@ const MAX_ROLE_CHARS: usize = 64;
 const MAX_REASON_CHARS: usize = 2_000;
 const MAX_WAIT_TIMEOUT_MS: u64 = 45_000;
 const DEFAULT_WAIT_TIMEOUT_MS: u64 = 30_000;
-const MAX_SUMMARY_CHARS: usize = 6_000;
 
 const RUNNING_TASK_NEXT: &str = "Completion wakes this thread. Do not wait on it or poll it. Continue other work, and end your turn when none is left.";
 
@@ -85,8 +84,8 @@ pub(super) fn specs() -> Vec<ToolSpec> {
                     },
                     "isolation": {
                         "type": "string",
-                        "enum": ["shared", "worktree"],
-                        "description": "'shared' (default): parent checkout. 'worktree': isolated git worktree.",
+                        "enum": ["shared", "worktree", "scratch"],
+                        "description": "'shared' (default): parent checkout. 'worktree': isolated git worktree. 'scratch': fresh empty folder in KingsCode, without a copy of the checkout. Use for self-contained work if the checkout is inaccessible.",
                     },
                     "mode": {
                         "type": "string",
@@ -208,6 +207,7 @@ pub(super) async fn orchestrator_capabilities(ctx: &ToolContext) -> ToolResult {
         "features": {
             "appOwnedSubagents": true,
             "worktreeIsolation": true,
+            "scratchIsolation": true,
             "nativeSubagentInspection": true,
         },
     }))
@@ -408,10 +408,10 @@ pub(super) async fn delegate_task(ctx: &ToolContext, args: &Value) -> ToolResult
         Err(msg) => return ToolResult::Err(msg),
     };
     let isolation = match optional_text(args, "isolation", 32) {
-        Ok(Some(v)) if v == "shared" || v == "worktree" => v,
+        Ok(Some(v)) if matches!(v.as_str(), "shared" | "worktree" | "scratch") => v,
         Ok(Some(other)) => {
             return ToolResult::Err(format!(
-                "`isolation` must be 'shared' or 'worktree', got '{other}'"
+                "`isolation` must be 'shared', 'worktree' or 'scratch', got '{other}'"
             ));
         }
         Ok(None) => "shared".to_string(),
@@ -463,6 +463,27 @@ pub(super) async fn delegate_task(ctx: &ToolContext, args: &Value) -> ToolResult
             Ok(m) => m,
             Err(msg) => return ToolResult::Err(msg),
         };
+    // Claude exits before reading the prompt if it cannot enumerate its cwd. Check the
+    // actual inherited folder (including a parent's worktree) before creating a child.
+    if isolation == "shared" && state.agent_manager.is_claude_agent(&agent_id).await {
+        let folder = match parent.worktree_path.as_deref() {
+            Some(path) => path.to_owned(),
+            None => match state.store.get_project(&parent.project_id).await {
+                Ok(project) => project.root_path,
+                Err(err) => return ToolResult::Err(format!("Could not read project: {err}")),
+            },
+        };
+        let access = match tokio::fs::read_dir(&folder).await {
+            Ok(mut entries) => entries.next_entry().await.map(|_| ()),
+            Err(err) => Err(err),
+        };
+        if let Err(err) = access {
+            return ToolResult::Err(format!(
+                "Claude Code cannot read the working directory {folder} ({err}). {}",
+                crate::subagent_completion::CLAUDE_DIRECTORY_RECOVERY
+            ));
+        }
+    }
     // A child on the parent's agent inherits its model unless given one.
     let requested_model = match target.model.clone() {
         Some(m) => Some(m),
@@ -505,7 +526,7 @@ pub(super) async fn delegate_task(ctx: &ToolContext, args: &Value) -> ToolResult
     };
 
     let use_worktree = isolation == "worktree";
-    let create_params = ThreadCreateParams {
+    let mut create_params = ThreadCreateParams {
         id: None,
         project_id: parent.project_id.clone(),
         title: Some(title),
@@ -519,7 +540,7 @@ pub(super) async fn delegate_task(ctx: &ToolContext, args: &Value) -> ToolResult
         }),
         runtime_mode: Some(runtime_mode),
         interaction_mode: Some(interaction_mode),
-        branch: if use_worktree {
+        branch: if isolation != "shared" {
             None
         } else {
             parent.branch.clone()
@@ -529,7 +550,7 @@ pub(super) async fn delegate_task(ctx: &ToolContext, args: &Value) -> ToolResult
         } else {
             parent.base_ref.clone()
         },
-        worktree_path: if use_worktree {
+        worktree_path: if isolation != "shared" {
             None
         } else {
             parent.worktree_path.clone()
@@ -539,6 +560,18 @@ pub(super) async fn delegate_task(ctx: &ToolContext, args: &Value) -> ToolResult
         worktree_submodules: None,
     };
 
+    let prompt = if isolation == "scratch" {
+        create_params.base_ref = None;
+        if let Err(err) = crate::scratch::prepare_delegated_folder(state, &mut create_params).await
+        {
+            return ToolResult::Err(err.message);
+        }
+        format!(
+            "[KingsCode] You are in a fresh scratch folder. It contains no project checkout. Changes here do not update the parent checkout.\n\n{task}"
+        )
+    } else {
+        task
+    };
     let child = match ws::create_thread_internal(state, create_params, Some(meta)).await {
         Ok(thread) => thread,
         Err(err) => {
@@ -549,12 +582,18 @@ pub(super) async fn delegate_task(ctx: &ToolContext, args: &Value) -> ToolResult
         }
     };
 
+    let wait_guard = if mode == "wait" {
+        Some(WaitedSubagentGuard::enter(state, &child.id))
+    } else {
+        None
+    };
+
     if let Err(msg) = rpc(
         state,
         "turn.send",
         json!({
             "threadId": child.id,
-            "text": task,
+            "text": prompt,
             "configValues": selection.config_values,
         }),
     )
@@ -571,20 +610,81 @@ pub(super) async fn delegate_task(ctx: &ToolContext, args: &Value) -> ToolResult
         wait_timed_out = wait_for_child_turn(state, &child.id, ctx.ended.clone(), timeout_ms).await;
     }
 
-    let latest_child = match state.store.get_thread(&child.id).await {
+    let mut latest_child = match state.store.get_thread(&child.id).await {
         Ok(t) => t,
         Err(_) => child,
     };
+    if let Some(guard) = wait_guard {
+        let settled_terminal =
+            matches!(latest_child.status, ThreadStatus::Idle | ThreadStatus::Error)
+                && matches!(
+                    latest_child.latest_turn_status,
+                    Some(TurnStatus::Completed | TurnStatus::Failed | TurnStatus::Interrupted)
+                );
+        if settled_terminal {
+            // Returning the child's result inline fulfills delivery; claim it before releasing the
+            // guard so `subagent_completion` never enqueues a duplicate wake onto the parent.
+            let summary = match state
+                .store
+                .latest_assistant_message_text(&latest_child.id)
+                .await
+            {
+                Ok(Some(text)) => Some(truncate_chars(&text, MAX_SUMMARY_CHARS)),
+                _ => None,
+            };
+            if let Ok(Some(claimed)) = state
+                .store
+                .claim_delegated_completion(&latest_child.id, summary.as_deref())
+                .await
+            {
+                latest_child = claimed;
+            }
+            drop(guard);
+        } else {
+            drop(guard);
+            // If the child settled right before the guard dropped, deliver asynchronously now.
+            crate::subagent_completion::maybe_deliver_subagent_completion(state, &latest_child.id)
+                .await;
+        }
+    }
     let mut payload = build_task_status_payload(state, &latest_child, wait_timed_out).await;
-    if !selection.config_values.is_empty()
-        && let Value::Object(map) = &mut payload
-    {
-        map.insert(
-            "options".to_string(),
-            model_choice::options_json(&selection.config_values),
-        );
+    if let Value::Object(map) = &mut payload {
+        if isolation == "scratch" {
+            map.insert("scratchPath".to_string(), json!(latest_child.worktree_path));
+        }
+        if !selection.config_values.is_empty() {
+            map.insert(
+                "options".to_string(),
+                model_choice::options_json(&selection.config_values),
+            );
+        }
     }
     ToolResult::Ok(payload)
+}
+
+/// Marks a child thread as actively waited on by `delegate_task(mode = "wait")` until dropped.
+struct WaitedSubagentGuard {
+    state: Arc<DaemonState>,
+    child_thread_id: String,
+}
+
+impl WaitedSubagentGuard {
+    fn enter(state: &Arc<DaemonState>, child_thread_id: &str) -> Self {
+        state
+            .waited_subagents
+            .lock()
+            .insert(child_thread_id.to_string());
+        Self {
+            state: Arc::clone(state),
+            child_thread_id: child_thread_id.to_string(),
+        }
+    }
+}
+
+impl Drop for WaitedSubagentGuard {
+    fn drop(&mut self) {
+        self.state.waited_subagents.lock().remove(&self.child_thread_id);
+    }
 }
 
 async fn wait_for_child_turn(
@@ -761,11 +861,8 @@ async fn build_task_status_payload(
         .as_deref()
         .and_then(|meta| meta.result_summary.clone())
     {
-        Some(s) if !s.trim().is_empty() => Some(s),
-        _ => match state.store.latest_assistant_message_text(&child.id).await {
-            Ok(Some(text)) => Some(truncate_chars(&text, MAX_SUMMARY_CHARS)),
-            _ => None,
-        },
+        Some(s) if !s.trim().is_empty() && status != "failed" => Some(s),
+        _ => crate::subagent_completion::child_summary(state, child).await,
     };
 
     let has_pending_question = match state.store.list_pending_user_inputs(Some(&child.id)).await {

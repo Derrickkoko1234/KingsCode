@@ -74,6 +74,18 @@ impl Harness {
         self.handle.state()
     }
 
+    fn use_fake_claude(&self) {
+        let fake = ok_or_panic(
+            kingscode_test_fixtures::fake_claude_cli_bin_path(),
+            "Claude fixture",
+        );
+        self.state().agent_manager.set_agent_override(
+            "claude-code",
+            fake.to_string_lossy().into_owned(),
+            Vec::new(),
+        );
+    }
+
     async fn add_project(&self, name: &str) -> String {
         let dir = self.proj_dir.path().join(name);
         ok_or_panic(std::fs::create_dir_all(&dir), "project dir");
@@ -1295,15 +1307,7 @@ async fn run_turn(h: &Harness, thread_id: &str, text: &str) -> String {
 #[tokio::test]
 async fn a_claude_session_calls_kingscode_tools_over_its_mcp_config_end_to_end() {
     let h = Harness::start().await;
-    let fake_claude = ok_or_panic(
-        kingscode_test_fixtures::fake_claude_cli_bin_path(),
-        "fake-claude-cli",
-    );
-    h.state().agent_manager.set_agent_override(
-        "claude-code",
-        fake_claude.to_string_lossy().into_owned(),
-        Vec::new(),
-    );
+    h.use_fake_claude();
     let project = h.add_project("p").await;
     let thread = ok_or_panic(
         h.state()
@@ -1660,6 +1664,61 @@ async fn a_native_provider_session_delegates_through_kingscode_tools() {
     h.handle.shutdown().await;
 }
 
+/// Blocking `delegate_task(mode = "wait")` returns the child's result directly to the parent's
+/// active turn, so `subagent_completion` must not also enqueue a duplicate wake message onto the
+/// parent thread.
+#[tokio::test]
+async fn delegate_task_wait_mode_does_not_queue_duplicate_completion_on_parent() {
+    let h = Harness::start().await;
+    let project = h.add_project("repo").await;
+    let parent = h
+        .add_thread(&project, Some(RuntimeMode::ApprovalRequired))
+        .await;
+    let token = h.token_for(&parent.id).await;
+
+    // Simulate an active parent turn executing the blocking `delegate_task` tool call.
+    ok_or_panic(
+        h.state()
+            .store
+            .update_thread_status(&parent.id, ThreadStatus::Running, None)
+            .await,
+        "mark parent running",
+    );
+
+    let (is_err, result) = h
+        .call_tool(
+            &token,
+            "delegate_task",
+            json!({
+                "task": "Return inline without duplicate wake",
+                "title": "Inline wait child",
+                "mode": "wait",
+                "timeoutMs": 10_000,
+            }),
+        )
+        .await;
+    assert!(!is_err, "delegate_task(mode = wait) failed: {result}");
+    assert_eq!(
+        result.get("status").and_then(Value::as_str),
+        Some("completed"),
+        "expected child to complete during wait: {result}"
+    );
+
+    // Give the global completion watcher time to observe the child's settled status events.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let queued = ok_or_panic(
+        h.state().store.list_queued_messages(&parent.id).await,
+        "list parent queued messages",
+    );
+    assert!(
+        queued.is_empty(),
+        "blocking delegate_task(mode = wait) must not enqueue a duplicate completion wake: {queued:#?}"
+    );
+
+    h.handle.shutdown().await;
+}
+
 /// Reads the bridge's next output line as JSON.
 async fn next_reply<R: tokio::io::AsyncBufRead + Unpin>(lines: &mut tokio::io::Lines<R>) -> Value {
     let line = match tokio::time::timeout(Duration::from_secs(10), lines.next_line()).await {
@@ -1748,4 +1807,151 @@ async fn stdio_bridge_relays_messages_to_the_server_over_loopback() {
         "bridge task",
     );
     assert_eq!(ended, Ok(()));
+}
+
+#[tokio::test]
+async fn claude_delegation_can_explicitly_retry_in_scratch_when_parent_folder_is_unavailable() {
+    let h = Harness::start().await;
+    h.use_fake_claude();
+    let project = h.add_project("repo").await;
+    let parent = h
+        .add_thread(&project, Some(RuntimeMode::ApprovalRequired))
+        .await;
+    let token = h.token_for(&parent.id).await;
+    let missing = h.proj_dir.path().join("missing-worktree");
+    ok_or_panic(
+        h.state()
+            .store
+            .update_thread_workspace(
+                &parent.id,
+                None,
+                Some(Some(missing.to_string_lossy().into_owned())),
+            )
+            .await,
+        "set parent folder",
+    );
+    let args =
+        json!({"task":"Review the supplied text", "target":{"agentId":"claude"}, "mode":"wait"});
+    let (err, msg) = h.call_tool(&token, "delegate_task", args.clone()).await;
+    assert!(
+        err && msg
+            .as_str()
+            .is_some_and(|s| s.contains("missing-worktree") && s.contains("scratch")),
+        "{msg}"
+    );
+    assert!(
+        ok_or_panic(
+            h.state().store.list_subagent_children(&parent.id).await,
+            "children"
+        )
+        .is_empty()
+    );
+
+    let denied = json!({"task": "Review", "target": {"agentId": "claude"}, "isolation": "scratch", "runtimeMode": "full-access"});
+    assert!(h.call_tool(&token, "delegate_task", denied).await.0);
+    let args = json!({
+        "task": "Review the supplied text",
+        "target": {"agentId": "claude"},
+        "mode": "wait",
+        "isolation": "scratch",
+    });
+    let (err, result) = h.call_tool(&token, "delegate_task", args).await;
+    assert!(!err, "{result}");
+    assert_eq!(result.get("status"), Some(&json!("completed")), "{result}");
+    assert!(
+        result
+            .get("summary")
+            .and_then(Value::as_str)
+            .is_some_and(|text| text.contains("fresh scratch folder")
+                && text.contains("Review the supplied text")),
+        "{result}"
+    );
+    let folder = some_or_panic(
+        result.get("scratchPath").and_then(Value::as_str),
+        "scratch path",
+    );
+    let root = ok_or_panic(
+        h._data_dir.path().join("scratch").canonicalize(),
+        "scratch root",
+    );
+    assert_eq!(std::path::Path::new(folder).parent(), Some(root.as_path()));
+    let child = ok_or_panic(
+        h.state()
+            .store
+            .get_thread(some_or_panic(
+                result.get("childThreadId").and_then(Value::as_str),
+                "child id",
+            ))
+            .await,
+        "child",
+    );
+    assert_eq!(child.project_id, project);
+    assert_eq!(child.runtime_mode, RuntimeMode::ApprovalRequired);
+    assert_eq!(child.worktree_path.as_deref(), Some(folder));
+    assert!(!missing.exists());
+    h.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn claude_delegation_reports_cli_only_cwd_denial_without_forwarding_stderr() {
+    let h = Harness::start().await;
+    h.use_fake_claude();
+    let project = h.add_project("repo").await;
+    let parent = h.add_thread(&project, None).await;
+    let token = h.token_for(&parent.id).await;
+    ok_or_panic(
+        std::fs::write(h.proj_dir.path().join("repo/.fake-deny-cwd"), ""),
+        "simulate Claude-only denial",
+    );
+    let mut parent_events = ok_or_panic(
+        h.state().store.subscribe_thread(&parent.id, 0).await,
+        "parent subscription",
+    );
+    let (err, result) = h
+        .call_tool(
+            &token,
+            "delegate_task",
+            json!({"task":"Review", "target":{"agentId":"claude-code"}, "mode":"wait"}),
+        )
+        .await;
+    assert!(!err, "{result}");
+    assert_eq!(result.get("status"), Some(&json!("failed")), "{result}");
+    let summary = some_or_panic(
+        result.get("summary").and_then(Value::as_str),
+        "failure explanation",
+    );
+    assert!(
+        summary.contains("working directory") && summary.contains("scratch"),
+        "{summary}"
+    );
+    assert!(!summary.contains("private stderr detail"));
+    let (err, status) = h
+        .call_tool(
+            &token,
+            "task_status",
+            json!({"taskId":result.get("taskId")}),
+        )
+        .await;
+    assert!(!err, "{status}");
+    assert_eq!(
+        status.get("latestTerminalSummary").and_then(Value::as_str),
+        Some(summary)
+    );
+    let wake = ok_or_panic(
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let ThreadBroadcastItem::Durable(record) =
+                    ok_or_panic(parent_events.live_rx.recv().await, "parent event")
+                    && let DurableEvent::UserMessage { text, .. } = record.event
+                {
+                    break text;
+                }
+            }
+        })
+        .await,
+        "parent wake",
+    );
+    assert!(wake.contains(summary), "{wake}");
+    assert!(!wake.contains("private stderr detail"));
+    h.handle.shutdown().await;
 }

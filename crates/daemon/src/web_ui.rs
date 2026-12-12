@@ -334,8 +334,9 @@ fn content_security_policy(index_html: Option<&str>) -> String {
     } else {
         format!(" {}", hashes.join(" "))
     };
+    // The bundled terminal and avatar runtimes compile WebAssembly in the browser.
     format!(
-        "default-src 'self'; script-src 'self'{script_hashes}; style-src 'self' 'unsafe-inline'; \
+        "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'{script_hashes}; style-src 'self' 'unsafe-inline'; \
          img-src 'self' data: blob: https: http:; media-src 'self' blob: https: http:; \
          font-src 'self' data:; connect-src 'self' https: wss: http: ws:; \
          worker-src 'self' blob:; manifest-src 'self'; frame-src 'self' https: http:; \
@@ -468,8 +469,12 @@ mod tests {
         );
         let csp = content_security_policy(Some(html));
         assert!(csp.contains("'sha256-CihokcEcBW4atb/CW/XWsvWwbTjqwQlE9nj9ii5ww5M='"));
-        assert!(csp.contains("script-src 'self' 'sha256-"));
-        assert!(!csp.contains("script-src 'self' 'unsafe-inline'"));
+        assert!(csp.split(';').any(|directive| {
+            let directive = directive.trim();
+            directive.starts_with("script-src 'self' 'wasm-unsafe-eval' 'sha256-")
+                && !directive.contains("'unsafe-inline'")
+                && !directive.contains("'unsafe-eval'")
+        }));
         assert!(csp.contains("frame-ancestors 'none'"));
         assert!(csp.contains("object-src 'none'"));
     }
@@ -479,7 +484,7 @@ mod tests {
         let html = "<script src=\"/boot-theme.js\"></script><script type=\"module\" src=\"/assets/app.js\"></script>";
         assert!(inline_script_hashes(html).is_empty());
         let csp = content_security_policy(Some(html));
-        assert!(csp.contains("script-src 'self';"));
+        assert!(csp.contains("script-src 'self' 'wasm-unsafe-eval';"));
         assert!(!csp.contains("'sha256-"));
     }
 }

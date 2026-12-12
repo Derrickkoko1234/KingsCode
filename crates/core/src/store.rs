@@ -2370,6 +2370,31 @@ impl CoreStore {
         }
     }
 
+    /// The current error, if the latest status change was an error. The status event
+    /// is available to completion watchers before the provider emits TurnFailed.
+    pub async fn latest_thread_error(&self, thread_id: &str) -> Result<Option<String>, CoreError> {
+        let payload = match sqlx::query_scalar::<_, String>(
+            "SELECT payload_json FROM thread_events WHERE thread_id = ? \
+             AND kind = 'thread_status_changed' ORDER BY seq DESC LIMIT 1",
+        )
+        .bind(thread_id)
+        .fetch_optional(self.db.reader())
+        .await
+        {
+            Ok(Some(payload)) => payload,
+            Ok(None) => return Ok(None),
+            Err(err) => return Err(db_err("latest_thread_error", err)),
+        };
+        match serde_json::from_str::<DurableEvent>(&payload) {
+            Ok(DurableEvent::ThreadStatusChanged {
+                status: ThreadStatus::Error,
+                message,
+                ..
+            }) => Ok(message),
+            _ => Ok(None),
+        }
+    }
+
     /// Returns the text of the latest completed assistant message in `thread_id`, if any.
     pub async fn latest_assistant_message_text(
         &self,

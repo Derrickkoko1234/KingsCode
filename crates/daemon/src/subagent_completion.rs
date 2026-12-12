@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use kingscode_core::queue::NewQueuedMessage;
-use kingscode_protocol::{DurableEvent, Thread, ThreadStatus, TurnStatus};
+use kingscode_protocol::{DurableEvent, ProviderKind, Thread, ThreadStatus, TurnStatus};
 use tokio::sync::broadcast::error::RecvError;
 use tracing::{debug, warn};
 
@@ -89,11 +89,7 @@ pub(crate) async fn maybe_deliver_subagent_completion(
         _ => return,
     };
 
-    let raw_summary = match state.store.latest_assistant_message_text(&child.id).await {
-        Ok(text) => text,
-        Err(_) => None,
-    };
-    let summary = raw_summary.map(|text| truncate_chars(&text, MAX_SUMMARY_CHARS));
+    let summary = child_summary(state, &child).await;
 
     let claimed = match state
         .store
@@ -130,6 +126,27 @@ pub(crate) async fn maybe_deliver_subagent_completion(
             error = %err,
             "failed to deliver delegated subagent completion to parent thread"
         );
+    }
+}
+
+pub(crate) const CLAUDE_DIRECTORY_RECOVERY: &str = "Restore folder access (on macOS, check Privacy & Security → Files and Folders for KingsCode). For work that does not require the checkout, retry delegate_task with isolation set to 'scratch'.";
+
+/// Claude may have different access from the daemon, or lose access after preflight.
+/// Give both the parent wake and task_status the same recovery advice. Never inject
+/// arbitrary CLI stderr into the parent prompt.
+pub(crate) async fn child_summary(state: &DaemonState, child: &Thread) -> Option<String> {
+    if child.provider == ProviderKind::ClaudeCode
+        && child.latest_turn_status == Some(TurnStatus::Failed)
+        && let Ok(Some(error)) = state.store.latest_thread_error(&child.id).await
+        && error.contains("Can't read the current directory")
+    {
+        return Some(format!(
+            "Claude Code cannot read the working directory. {CLAUDE_DIRECTORY_RECOVERY}"
+        ));
+    }
+    match state.store.latest_assistant_message_text(&child.id).await {
+        Ok(Some(text)) => Some(truncate_chars(&text, MAX_SUMMARY_CHARS)),
+        _ => None,
     }
 }
 

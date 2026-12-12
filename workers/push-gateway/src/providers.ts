@@ -256,21 +256,37 @@ export function createProviderSender(env: ProviderEnv, send = fetch, now = Date.
           body = { aps: { alert: { title } }, deepLink };
         }
       } else {
-        const { deviceToken, title, deepLink, collapseId } = payload;
         if (!/^[a-z][a-z0-9-]{4,28}[a-z0-9]$/.test(env.FCM_PROJECT_ID)) {
           throw new Error("Invalid Firebase project ID");
         }
         url = `https://fcm.googleapis.com/v1/projects/${env.FCM_PROJECT_ID}/messages:send`;
         headers.set("authorization", `Bearer ${await fcmAuthorization(time, signal)}`);
-        body = {
-          message: {
-            token: deviceToken,
-            notification: { title },
-            data: { deepLink },
-            android: { collapse_key: collapseId },
-            apns: { headers: { "apns-collapse-id": collapseId } },
-          },
-        };
+        if ("runId" in payload) {
+          const { runId, status, sequence } = payload;
+          // Data-only messages reach the native service even with no JS runtime.
+          body = {
+            message: {
+              token: payload.deviceToken,
+              data: { agentRunId: runId, status, sequence: String(sequence) },
+              android: {
+                collapse_key: runId,
+                priority: status === "running" ? "normal" : "high",
+                ttl: "900s",
+              },
+            },
+          };
+        } else {
+          const { deviceToken, title, deepLink, collapseId } = payload;
+          body = {
+            message: {
+              token: deviceToken,
+              notification: { title },
+              data: { deepLink },
+              android: { collapse_key: collapseId },
+              apns: { headers: { "apns-collapse-id": collapseId } },
+            },
+          };
+        }
       }
     } catch {
       console.warn("push_gateway_credentials_failed", platform);

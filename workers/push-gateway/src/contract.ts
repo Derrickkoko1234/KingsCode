@@ -13,6 +13,7 @@ const MAX_BODY_BYTES = 32 * 1024; // Fits even a fully JSON-escaped 4096-charact
 const CLOCK_SKEW_SECONDS = 300;
 const UUID = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
 const REQUEST_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const FCM_TOKEN = /^[A-Za-z0-9_:-]{16,4096}$/;
 const THREAD_LINK = new RegExp(`^kingscode://thread/${UUID}/${UUID}$`);
 const TITLES = {
   approval_requested: "Approval needed",
@@ -45,8 +46,17 @@ export type LiveActivityPayload = {
   | { event: "end"; status: "completed" | "failed" }
 );
 
+/** Android addresses an existing notification by its random ID, never a thread URL. */
+type AndroidRunPayload = {
+  platform: "fcm";
+  deviceToken: string;
+  runId: string;
+  status: LiveActivityPayload["status"];
+  sequence: number;
+};
+
 /** A validated alert or Live Activity payload ready for delivery. */
-export type DeliveryPayload = PushPayload | LiveActivityPayload;
+export type DeliveryPayload = PushPayload | LiveActivityPayload | AndroidRunPayload;
 
 interface VerifiedDelivery {
   publicKey: string;
@@ -157,7 +167,29 @@ function parsePayload(bytes: Uint8Array, path: PushPath): DeliveryPayload | null
   // JSON.parse keeps the last duplicate member. Count the expected keys and string values.
   const stringCount = json.match(/"(?:[^"\\]|\\.)*"/gs)?.length;
   if (path === LIVE_ACTIVITY_PATH) {
-    if (Object.keys(value).length !== 5 || stringCount !== 8) return null;
+    if (Object.keys(value).length !== 5) return null;
+    if ("runId" in value) {
+      const { platform, deviceToken, runId, status, sequence } =
+        value as Partial<AndroidRunPayload>;
+      if (
+        stringCount !== 9 ||
+        platform !== "fcm" ||
+        typeof deviceToken !== "string" ||
+        !FCM_TOKEN.test(deviceToken) ||
+        typeof runId !== "string" ||
+        !/^[0-9a-f]{32}$/.test(runId) ||
+        (status !== "running" &&
+          status !== "needs_action" &&
+          status !== "completed" &&
+          status !== "failed") ||
+        typeof sequence !== "number" ||
+        !Number.isSafeInteger(sequence) ||
+        sequence < 0
+      )
+        return null;
+      return { platform, deviceToken, runId, status, sequence };
+    }
+    if (stringCount !== 8) return null;
     return parseLiveActivity(value);
   }
   if (Object.keys(value).length !== 6 || stringCount !== 12) return null;
@@ -166,9 +198,7 @@ function parsePayload(bytes: Uint8Array, path: PushPath): DeliveryPayload | null
   if (
     (platform !== "apns" && platform !== "fcm") ||
     typeof deviceToken !== "string" ||
-    !(platform === "apns"
-      ? isApnsToken(deviceToken)
-      : /^[A-Za-z0-9_:-]{16,4096}$/.test(deviceToken)) ||
+    !(platform === "apns" ? isApnsToken(deviceToken) : FCM_TOKEN.test(deviceToken)) ||
     typeof eventKind !== "string" ||
     !Object.hasOwn(TITLES, eventKind) ||
     title !== TITLES[eventKind] ||

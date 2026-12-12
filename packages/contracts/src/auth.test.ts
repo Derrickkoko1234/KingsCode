@@ -39,14 +39,15 @@ describe("authorization grants", () => {
     expect(AuthStandardClientScopes).not.toContain("review:write");
   });
 
-  it("validates Live Activity thread IDs and APNs tokens", () => {
+  it("validates Live Activity thread IDs, APNs tokens and Android run IDs", () => {
     const register = Schema.decodeUnknownSync(AuthLiveActivityTokenRegistrationRequest);
     const unregister = Schema.decodeUnknownSync(AuthLiveActivityTokenUnregistrationRequest);
     const threadId = "d71583f9-708a-47e6-b92c-459b1c15cde7";
-    for (const activityToken of ["aB".repeat(16), "01".repeat(256)]) {
+    for (const activityToken of ["aB".repeat(16), "01".repeat(256), "fcm:" + "ab".repeat(16)]) {
       expect(register({ threadId, activityToken })).toEqual({ threadId, activityToken });
     }
     for (const activityToken of [
+      "fcm:" + "a".repeat(31),
       "0".repeat(31),
       "a".repeat(33),
       "b".repeat(514),

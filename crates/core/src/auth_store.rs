@@ -46,6 +46,10 @@ pub struct LiveActivityRegistration {
     /// Identifies this token generation and changes whenever the token changes.
     pub id: String,
     pub activity_token: String,
+    /// Resolved from the same paired client only for Android notifications.
+    pub fcm_token: Option<String>,
+    pub push_id: Option<String>,
+    pub push_generation: Option<i64>,
     /// The most recent status accepted for this generation.
     pub last_status: Option<String>,
 }
@@ -972,8 +976,13 @@ impl CoreStore {
         now_ms: i64,
     ) -> Result<Vec<LiveActivityRegistration>, CoreError> {
         sqlx::query_as::<_, LiveActivityRegistration>(
-            "SELECT r.id, r.activity_token, r.last_status FROM live_activity_registrations r
-             JOIN auth_clients c ON c.id = r.client_id WHERE r.thread_id = ?
+            "SELECT r.id, r.activity_token, r.last_status, p.token AS fcm_token,
+                    p.id AS push_id, p.generation AS push_generation
+             FROM live_activity_registrations r
+             JOIN auth_clients c ON c.id = r.client_id
+             LEFT JOIN push_token_registrations p ON r.activity_token GLOB 'fcm:*'
+               AND p.client_id = r.client_id AND p.platform = 'fcm'
+             WHERE r.thread_id = ?
                AND c.revoked_at_ms IS NULL AND (c.expires_at_ms IS NULL OR c.expires_at_ms > ?)",
         )
         .bind(thread_id)

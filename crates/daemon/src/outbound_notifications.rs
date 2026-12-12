@@ -540,6 +540,16 @@ struct LiveActivityPayload<'a> {
     timestamp: i64,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AndroidRunPayload<'a> {
+    platform: &'static str,
+    device_token: &'a str,
+    run_id: &'a str,
+    status: &'static str,
+    sequence: i64,
+}
+
 async fn deliver_live_activities(
     state: Weak<DaemonState>,
     mut events: Receiver<ThreadEventRecord>,
@@ -653,22 +663,61 @@ async fn send_live_activity(
             if registration.last_status.as_deref() == Some(status) {
                 return;
             }
-            let body = match serde_json::to_vec(&LiveActivityPayload {
-                activity_token: &registration.activity_token,
-                event,
-                status,
-                started_at: started_at_ms.div_euclid(1_000),
-                timestamp: record.created_at_ms.div_euclid(1_000),
-            }) {
+            let push = registration
+                .push_id
+                .as_deref()
+                .zip(registration.push_generation);
+            let payload = if let Some(run_id) = registration.activity_token.strip_prefix("fcm:") {
+                let (Some(device_token), Some(_)) = (registration.fcm_token.as_deref(), push)
+                else {
+                    return;
+                };
+                serde_json::to_vec(&AndroidRunPayload {
+                    platform: "fcm",
+                    device_token,
+                    run_id,
+                    status,
+                    sequence: record.seq,
+                })
+            } else {
+                serde_json::to_vec(&LiveActivityPayload {
+                    activity_token: &registration.activity_token,
+                    event,
+                    status,
+                    started_at: started_at_ms.div_euclid(1_000),
+                    timestamp: record.created_at_ms.div_euclid(1_000),
+                })
+            };
+            let body = match payload {
                 Ok(body) => body,
                 Err(_) => return,
             };
-            let result = send_gateway(state, client, url, &body, || {
+            let result = send_gateway(state, client, url, &body, || async {
+                if let Some((id, generation)) = push {
+                    match state
+                        .store
+                        .is_active_push_token_registration(id, generation, crate::now_ms())
+                        .await
+                    {
+                        Ok(true) => {}
+                        other => return other,
+                    }
+                }
                 state
                     .store
                     .is_active_live_activity_registration(&registration.id, crate::now_ms())
+                    .await
             })
             .await;
+            if let (Delivery::TokenUnregistered, Some((id, generation))) = (&result, push)
+                && state
+                    .store
+                    .remove_push_token_if_generation(id, generation)
+                    .await
+                    .is_err()
+            {
+                tracing::warn!("could not remove an unregistered push token");
+            }
             let store_result = match result {
                 Delivery::Accepted if event == "update" => {
                     state
@@ -957,7 +1006,9 @@ mod tests {
 
         const ACTIVITY_TOKEN: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         const EXPIRED_TOKEN: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        const ANDROID_ID: &str = "fcm:0123456789abcdef0123456789abcdef";
         for (id, token) in [
+            ("android-client", ANDROID_ID),
             ("active-client", ACTIVITY_TOKEN),
             ("other-client", EXPIRED_TOKEN),
         ] {
@@ -986,6 +1037,21 @@ mod tests {
                 Ok(true)
             ));
         }
+
+        assert!(
+            state
+                .store
+                .register_push_token(kingscode_core::NewPushTokenRegistration {
+                    id: "android-push".to_string(),
+                    client_id: "android-client".to_string(),
+                    platform: "fcm".to_string(),
+                    token: "example-fcm-token".to_string(),
+                    label: None,
+                    now_ms: crate::now_ms(),
+                })
+                .await
+                .is_ok()
+        );
 
         let Ok(listener) = TcpListener::bind("127.0.0.1:0").await else {
             panic!("bind mock gateway");
@@ -1029,12 +1095,16 @@ mod tests {
             panic!("create gateway client");
         };
         let timestamp_ms = turn.started_at_ms + 5_000;
-        let record = |event| ThreadEventRecord {
-            thread_id: thread.id.clone(),
-            seq: 1,
-            turn_id: Some(turn.id.clone()),
-            event,
-            created_at_ms: timestamp_ms,
+        let mut seq = 0;
+        let mut record = |event| {
+            seq += 1;
+            ThreadEventRecord {
+                thread_id: thread.id.clone(),
+                seq,
+                turn_id: Some(turn.id.clone()),
+                event,
+                created_at_ms: timestamp_ms,
+            }
         };
         let started = record(DurableEvent::TurnStarted {
             thread_id: thread.id.clone(),
@@ -1052,8 +1122,8 @@ mod tests {
             panic!("list registrations after update");
         };
         assert!(matches!(
-            registrations.as_slice(),
-            [registration] if registration.activity_token == ACTIVITY_TOKEN
+            registrations.iter().find(|registration| registration.activity_token == ACTIVITY_TOKEN),
+            Some(registration) if registrations.len() == 2
                 && registration.last_status.as_deref() == Some("running")
         ));
 
@@ -1131,6 +1201,25 @@ mod tests {
                 "timestamp": timestamp_ms.div_euclid(1_000),
             })
         };
+        let android: Vec<_> = delivered
+            .iter()
+            .filter(|sent| sent.get("runId").is_some())
+            .cloned()
+            .collect();
+        assert_eq!(
+            android,
+            [
+                (1, "running"),
+                (2, "needs_action"),
+                (3, "running"),
+                (4, "completed")
+            ]
+            .map(|(sequence, status)| json!({
+                "platform": "fcm", "deviceToken": "example-fcm-token",
+                "runId": "0123456789abcdef0123456789abcdef", "status": status, "sequence": sequence
+            }))
+        );
+        delivered.retain(|sent| sent.get("runId").is_none());
         let expired = payload(EXPIRED_TOKEN, "update", "running");
         assert_eq!(delivered.iter().filter(|sent| **sent == expired).count(), 1);
         delivered.retain(|sent| *sent != expired);

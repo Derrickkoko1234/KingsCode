@@ -265,6 +265,24 @@ describe("Live Activity wire contract", () => {
       400,
     );
     assert.equal(await verifyActivity(vector.body), 400);
+    const android = {
+      platform: "fcm",
+      deviceToken: "fake_FCM-token:0123456789",
+      runId: "ab".repeat(16),
+      status: "completed",
+      sequence: 7,
+    };
+    assert.deepEqual((await verifyActivity(JSON.stringify(android))).payload, android);
+    for (const changes of [
+      { platform: "apns" },
+      { runId: "private" },
+      { deviceToken: "" },
+      { status: "other" },
+      { sequence: -1 },
+      { title: "private" },
+    ]) {
+      assert.equal(await verifyActivity(JSON.stringify({ ...android, ...changes })), 400);
+    }
 
     for (const [event, status] of [
       ["update", "running"],

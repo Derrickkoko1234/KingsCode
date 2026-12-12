@@ -103,7 +103,7 @@ Each HTTP attempt has a five-second timeout. The daemon retries 5xx and timeouts
 
 Send `POST /v1/live-activity` to the same configured HTTPS origin, with no query string. Use the same five request headers and seven-line Ed25519 signature with `/v1/live-activity` as line 3. Both endpoints share the 300-second signature window, the per-key request ID namespace and rate limit, and the response and retry rules above.
 
-The JSON body contains exactly these five fields.
+For ActivityKit, the JSON body contains exactly these five fields.
 
 | Field           | Meaning                                                                      |
 | --------------- | ---------------------------------------------------------------------------- |
@@ -117,7 +117,23 @@ The gateway sends the update to APNs at `/3/device/<activityToken>` with `apns-p
 
 The APNs payload contains an `aps` object with `timestamp`, `event`, and `content-state`. The content state contains `name` set to `AgentRun` and `props` set to a JSON string with exactly `status` and `startedAt`. For `end`, the gateway adds `dismissal-date` to `aps` using `timestamp + 900` seconds. For `needs_action`, it adds an `alert` with title `Input needed` and body `A run needs your action`.
 
-Delivery is APNs only. Thread titles, prompts, project names, and tool output stay on the machine. The daemon removes the matching registration after a successful `end` or after a `410 Gone` with `X-KingsCode-Error: token_unregistered`. APNs `Unregistered` and `ExpiredToken` responses use that marker.
+Thread titles, prompts, project names, and tool output stay on the machine. The daemon removes the matching registration after a successful `end` or after a `410 Gone` with `X-KingsCode-Error: token_unregistered`. APNs `Unregistered` and `ExpiredToken` responses use that marker.
+
+### Android ongoing notifications
+
+On Android the app registers `fcm:` followed by a random 32-character lowercase hex notification ID on the paired client's existing live-activity route. The daemon resolves that client's current FCM token separately and rechecks its generation before each attempt.
+
+The signed `/v1/live-activity` body has exactly five fields for Android.
+
+| Field | Meaning |
+| --- | --- |
+| `platform` | `fcm` |
+| `deviceToken` | Same token format as an FCM alert |
+| `runId` | Notification ID without the `fcm:` prefix |
+| `status` | `running`, `needs_action`, `completed` or `failed` |
+| `sequence` | Nonnegative safe integer from the thread event stream |
+
+The gateway sends a data-only FCM message with `agentRunId`, `status` and decimal `sequence`, collapsed by run ID with a 15-minute TTL. The native service updates only an existing ongoing notification and ignores stale sequences. Its tap target stays on the device. Delivery while the app is closed depends on Android and FCM. The daemon removes the run registration on accepted completion or failure, and removes the matching device token generation on confirmed unregistration.
 
 ## Direct ntfy delivery
 

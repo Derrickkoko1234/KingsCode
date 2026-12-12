@@ -244,7 +244,9 @@ const liveActivityThreadId = Schema.String.check(Schema.isGUID());
 
 export const AuthLiveActivityTokenRegistrationRequest = Schema.Struct({
   threadId: liveActivityThreadId,
-  activityToken: Schema.String.check(Schema.isPattern(/^(?:[0-9a-fA-F]{2}){16,256}$/u)),
+  activityToken: Schema.String.check(
+    Schema.isPattern(/^(?:(?:[0-9a-fA-F]{2}){16,256}|fcm:[0-9a-f]{32})$/u),
+  ),
 });
 export type AuthLiveActivityTokenRegistrationRequest =
   typeof AuthLiveActivityTokenRegistrationRequest.Type;

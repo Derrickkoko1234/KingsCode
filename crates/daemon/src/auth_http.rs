@@ -1398,7 +1398,14 @@ pub async fn register_live_activity(
     if Uuid::parse_str(&input.thread_id).is_err() {
         return request_invalid_response("invalid_thread_id");
     }
-    if !is_valid_apns_token(&input.activity_token) {
+    // Android registers a random notification ID. The FCM credential stays device-scoped.
+    let android = input.activity_token.strip_prefix("fcm:").is_some_and(|id| {
+        id.len() == 32
+            && id
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    });
+    if !android && !is_valid_apns_token(&input.activity_token) {
         return request_invalid_response("invalid_activity_token");
     }
     match state

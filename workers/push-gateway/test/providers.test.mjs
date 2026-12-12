@@ -283,3 +283,28 @@ it("redacts provider errors, thrown network diagnostics, malformed secrets, and 
     ],
   );
 });
+
+it("routes Android run updates as ordered data without a second alert", async () => {
+  const runId = "ab".repeat(16);
+  const deviceToken = fcmPayload.deviceToken;
+  for (const status of ["running", "needs_action", "completed", "failed"]) {
+    let body;
+    const send = createProviderSender(env, async (url, init) => {
+      if (url === OAUTH_URL) return oauthResponse();
+      body = JSON.parse(init.body);
+      return new Response();
+    });
+    assert.equal(await send({ platform: "fcm", runId, deviceToken, status, sequence: 7 }), 204);
+    assert.deepEqual(body, {
+      message: {
+        token: deviceToken,
+        data: { agentRunId: runId, status, sequence: "7" },
+        android: {
+          collapse_key: runId,
+          priority: status === "running" ? "normal" : "high",
+          ttl: "900s",
+        },
+      },
+    });
+  }
+});

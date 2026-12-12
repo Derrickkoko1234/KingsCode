@@ -9,6 +9,9 @@ import { BOT_SHAPES, BOT_FINISHES } from "./kingsBotSettings";
 import type { BotAvatarReaction, BotMood } from "./botAvatar.logic";
 import { type KingsBotActivity, kingsBotGesture, kingsBotPose } from "./kingsBot.logic";
 
+// React Compiler cannot lower a dynamic import inside the component.
+const loadKingsBotRuntime = () => import("./kingsBotRuntime");
+
 // Keep large grids from exhausting the webview's WebGL contexts. Visible avatars
 // beyond this budget retain the animated fallback until a canvas becomes free.
 const visible = new Set<(active: boolean) => void>();
@@ -169,7 +172,7 @@ function LiveKingsBot({
     window.addEventListener("resize", resize);
 
     async function start(target: HTMLCanvasElement) {
-      const { loadKingsBot } = await import("./kingsBotRuntime");
+      const { loadKingsBot } = await loadKingsBotRuntime();
       const { Rive, buffer } = await loadKingsBot();
       if (disposed) return;
       resize();

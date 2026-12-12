@@ -72,6 +72,9 @@ pub(crate) async fn maybe_deliver_subagent_completion(
     state: &Arc<DaemonState>,
     child_thread_id: &str,
 ) {
+    if state.waited_subagents.lock().contains(child_thread_id) {
+        return;
+    }
     let child = match state.store.get_thread(child_thread_id).await {
         Ok(thread) => thread,
         Err(_) => return,

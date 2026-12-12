@@ -555,6 +555,94 @@ async fn claude_output_after_a_plain_turn_does_not_open_a_continuation() {
     fx.manager.shutdown_all().await;
 }
 
+#[tokio::test]
+async fn claude_foreground_subagent_does_not_leak_wake_pending() {
+    let fx = setup(None).await;
+    let mut sub = ok_or_panic(
+        fx.store.subscribe_thread(&fx.thread_id, 0).await,
+        "subscribe",
+    );
+
+    fx.send("trigger_foreground_subagent_with_stray").await;
+    let first_items = collect_until(&mut sub.live_rx, is_turn_end).await;
+    assert!(matches!(
+        durable_events(&first_items).last(),
+        Some(DurableEvent::TurnCompleted { .. })
+    ));
+
+    // Give any stray post-result frame time to arrive, then confirm the thread stays idle and
+    // accepts immediate feedback as turn #2 rather than opening a stuck continuation turn.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let thread = ok_or_panic(fx.store.get_thread(&fx.thread_id).await, "get_thread");
+    assert_eq!(thread.status, ThreadStatus::Idle);
+
+    fx.send("feedback after foreground subagent").await;
+    let second_items = collect_until(&mut sub.live_rx, is_turn_end).await;
+    let second_events = durable_events(&second_items);
+    assert!(matches!(
+        second_events.last(),
+        Some(DurableEvent::TurnCompleted { .. })
+    ));
+
+    let turns = ok_or_panic(fx.store.list_turns(&fx.thread_id).await, "list_turns");
+    assert_eq!(turns.len(), 2, "no spurious continuation turn was opened");
+
+    fx.manager.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn claude_background_subagent_frames_do_not_open_stuck_continuation_turn() {
+    let fx = setup(None).await;
+    let mut sub = ok_or_panic(
+        fx.store.subscribe_thread(&fx.thread_id, 0).await,
+        "subscribe",
+    );
+
+    fx.send("trigger_background_subagent_frames_while_idle")
+        .await;
+    let first_items = collect_until(&mut sub.live_rx, is_turn_end).await;
+    assert!(matches!(
+        durable_events(&first_items).last(),
+        Some(DurableEvent::TurnCompleted { .. })
+    ));
+
+    // Wait until the background subagent clears from the live set.
+    let cleared = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match sub.live_rx.recv().await {
+                Ok(ThreadBroadcastItem::Delta(EphemeralDelta::BackgroundTasksChanged {
+                    tasks,
+                    ..
+                })) if tasks.is_empty() => return true,
+                Ok(_) => continue,
+                Err(_) => return false,
+            }
+        }
+    })
+    .await;
+    assert_eq!(cleared, Ok(true), "background subagent cleared");
+
+    let thread = ok_or_panic(fx.store.get_thread(&fx.thread_id).await, "get_thread");
+    assert_eq!(
+        thread.status,
+        ThreadStatus::Idle,
+        "subagent frames while idle must not leave the main thread stuck in Running"
+    );
+
+    // Follow-up feedback starts immediately as turn #2 instead of queueing/failing.
+    fx.send("feedback after background subagent").await;
+    let second_items = collect_until(&mut sub.live_rx, is_turn_end).await;
+    assert!(matches!(
+        durable_events(&second_items).last(),
+        Some(DurableEvent::TurnCompleted { .. })
+    ));
+
+    let turns = ok_or_panic(fx.store.list_turns(&fx.thread_id).await, "list_turns");
+    assert_eq!(turns.len(), 2, "subagent frames did not open a main turn");
+
+    fx.manager.shutdown_all().await;
+}
+
 async fn wait_for_permission(
     rx: &mut tokio::sync::broadcast::Receiver<ThreadBroadcastItem>,
 ) -> (

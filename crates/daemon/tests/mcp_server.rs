@@ -1660,6 +1660,61 @@ async fn a_native_provider_session_delegates_through_kingscode_tools() {
     h.handle.shutdown().await;
 }
 
+/// Blocking `delegate_task(mode = "wait")` returns the child's result directly to the parent's
+/// active turn, so `subagent_completion` must not also enqueue a duplicate wake message onto the
+/// parent thread.
+#[tokio::test]
+async fn delegate_task_wait_mode_does_not_queue_duplicate_completion_on_parent() {
+    let h = Harness::start().await;
+    let project = h.add_project("repo").await;
+    let parent = h
+        .add_thread(&project, Some(RuntimeMode::ApprovalRequired))
+        .await;
+    let token = h.token_for(&parent.id).await;
+
+    // Simulate an active parent turn executing the blocking `delegate_task` tool call.
+    ok_or_panic(
+        h.state()
+            .store
+            .update_thread_status(&parent.id, ThreadStatus::Running, None)
+            .await,
+        "mark parent running",
+    );
+
+    let (is_err, result) = h
+        .call_tool(
+            &token,
+            "delegate_task",
+            json!({
+                "task": "Return inline without duplicate wake",
+                "title": "Inline wait child",
+                "mode": "wait",
+                "timeoutMs": 10_000,
+            }),
+        )
+        .await;
+    assert!(!is_err, "delegate_task(mode = wait) failed: {result}");
+    assert_eq!(
+        result.get("status").and_then(Value::as_str),
+        Some("completed"),
+        "expected child to complete during wait: {result}"
+    );
+
+    // Give the global completion watcher time to observe the child's settled status events.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let queued = ok_or_panic(
+        h.state().store.list_queued_messages(&parent.id).await,
+        "list parent queued messages",
+    );
+    assert!(
+        queued.is_empty(),
+        "blocking delegate_task(mode = wait) must not enqueue a duplicate completion wake: {queued:#?}"
+    );
+
+    h.handle.shutdown().await;
+}
+
 /// Reads the bridge's next output line as JSON.
 async fn next_reply<R: tokio::io::AsyncBufRead + Unpin>(lines: &mut tokio::io::Lines<R>) -> Value {
     let line = match tokio::time::timeout(Duration::from_secs(10), lines.next_line()).await {

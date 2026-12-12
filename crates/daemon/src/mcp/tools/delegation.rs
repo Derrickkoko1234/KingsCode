@@ -615,23 +615,17 @@ pub(super) async fn delegate_task(ctx: &ToolContext, args: &Value) -> ToolResult
         Err(_) => child,
     };
     if let Some(guard) = wait_guard {
-        let settled_terminal =
-            matches!(latest_child.status, ThreadStatus::Idle | ThreadStatus::Error)
-                && matches!(
-                    latest_child.latest_turn_status,
-                    Some(TurnStatus::Completed | TurnStatus::Failed | TurnStatus::Interrupted)
-                );
+        let settled_terminal = matches!(
+            latest_child.status,
+            ThreadStatus::Idle | ThreadStatus::Error
+        ) && matches!(
+            latest_child.latest_turn_status,
+            Some(TurnStatus::Completed | TurnStatus::Failed | TurnStatus::Interrupted)
+        );
         if settled_terminal {
             // Returning the child's result inline fulfills delivery; claim it before releasing the
             // guard so `subagent_completion` never enqueues a duplicate wake onto the parent.
-            let summary = match state
-                .store
-                .latest_assistant_message_text(&latest_child.id)
-                .await
-            {
-                Ok(Some(text)) => Some(truncate_chars(&text, MAX_SUMMARY_CHARS)),
-                _ => None,
-            };
+            let summary = crate::subagent_completion::child_summary(state, &latest_child).await;
             if let Ok(Some(claimed)) = state
                 .store
                 .claim_delegated_completion(&latest_child.id, summary.as_deref())
@@ -683,7 +677,10 @@ impl WaitedSubagentGuard {
 
 impl Drop for WaitedSubagentGuard {
     fn drop(&mut self) {
-        self.state.waited_subagents.lock().remove(&self.child_thread_id);
+        self.state
+            .waited_subagents
+            .lock()
+            .remove(&self.child_thread_id);
     }
 }
 

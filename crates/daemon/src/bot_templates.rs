@@ -80,6 +80,8 @@ fn avatar(style: BotAvatarStyle, color: &str, seed: u32) -> BotAvatar {
         style,
         color: color.to_string(),
         seed,
+        bot_shape: None,
+        finish: None,
     }
 }
 

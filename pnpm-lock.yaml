@@ -287,6 +287,7 @@ patchedDependencies:
   '@legendapp/list@3.9.0': c25646442029896901845e418ade4eaebb33cc101dc3bb4a38201f6923cf5e67
   '@muse-code/sdk@1.4.6': 7b495b607fc5d76b444c7c4d58821e839726a30e6f3c53564f0d59f2d5b42101
   '@pierre/diffs@1.7.0-beta.4': 7edcdd484a99c7ec0b2667499c4cb21d113ec9bea1f8570c0b0a030d33bbf1cd
+  '@rive-app/webgl2@2.59.0': ab86102fa87e1a95137a19ea7e209a8ba78c2bf69685278c0219010a18b963f9
   effect@4.1.5: 14a7acd734809d8dddbf2c19c4ec01fdd2ffae60a612de42b5ed29860216052a
   expo-quick-actions@6.0.2: befc2ad370e6c080850f3471a21f4ef6b83312b9bd39f7aef5ed1196493c8f07
   expo-share-intent@9.0.0: f6a7fffd10487fc4d434710a38e79269ade5b5ea6c78fa89a5690a6f9c3b7670
@@ -524,6 +525,9 @@ importers:
       '@pierre/words':
         specifier: file:deps/pierre-words-0.2.2-t3.4-7c04b7f1.tgz
         version: file:apps/web/deps/pierre-words-0.2.2-t3.4-7c04b7f1.tgz(@pierre/highlights@0.5.1)(react@19.3.0)
+      '@rive-app/webgl2':
+        specifier: 2.59.0
+        version: 2.59.0(patch_hash=ab86102fa87e1a95137a19ea7e209a8ba78c2bf69685278c0219010a18b963f9)
       '@t3tools/client-runtime':
         specifier: workspace:*
         version: link:../../packages/client-runtime
@@ -3687,6 +3691,9 @@ packages:
     engines: {node: '>= 20.0.0'}
     peerDependencies:
       '@redis/client': ^6.4.0
+
+  '@rive-app/webgl2@2.59.0':
+    resolution: {integrity: sha512-R39+AGXdgo3Ygp5TPVA7DXd8BANL2zwdmPVZuOWvcS2DsvTrjky4RkTJPrcqY7pmwl1yVHjvMUFTOV5W3J5LTA==}
 
   '@rolldown/pluginutils@1.1.1':
     resolution: {integrity: sha512-glFIJDvLNDtJhT9qrMFWLPbvS+skxgt4L0K8Ei2YtnhPysAJnsI7nyxSJxKj4ADeKX0OLjC4ntRkwpLOoS3rwA==}
@@ -9798,6 +9805,8 @@ snapshots:
   '@redis/time-series@6.4.0(@redis/client@6.4.0)':
     dependencies:
       '@redis/client': 6.4.0
+
+  '@rive-app/webgl2@2.59.0(patch_hash=ab86102fa87e1a95137a19ea7e209a8ba78c2bf69685278c0219010a18b963f9)': {}
 
   '@rolldown/pluginutils@1.1.1': {}
 

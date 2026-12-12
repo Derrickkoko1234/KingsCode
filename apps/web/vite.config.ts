@@ -135,7 +135,10 @@ const browserTestProject = {
     browser: {
       enabled: true,
       headless: true,
-      provider: playwright(),
+      // Software WebGL stalls for tens of seconds compiling concurrent KingsBot shaders on macOS.
+      provider: playwright(
+        process.platform === "darwin" ? { launchOptions: { args: ["--use-angle=metal"] } } : {},
+      ),
       instances: [{ browser: "chromium" }],
       screenshotFailures: false,
       commands: {

@@ -123,3 +123,25 @@ export function selectionEffort(selection: TaskModelSelection): string | null {
   }
   return null;
 }
+
+/** Keep attention and active runs ahead of recent results, then show an available or sleeping bot. */
+export function botDock(
+  bots: readonly Bot[],
+  summaries: ReadonlyMap<string, BotSummary>,
+  nowMs: number,
+) {
+  const entries = bots.map((bot) => {
+    const summary = summaries.get(bot.id) ?? EMPTY_BOT_SUMMARY;
+    return { bot, summary, mood: botMood(bot, summary, nowMs) };
+  });
+  const busy = [
+    ...entries.filter(({ mood }) => mood === "needs-you" || mood === "failing"),
+    ...entries.filter(({ mood }) => mood === "working" || mood === "backup"),
+  ];
+  const lead =
+    busy[0] ??
+    entries.find(({ mood }) => mood === "celebrating" || mood === "quiet") ??
+    entries.find(({ mood }) => mood === "idle") ??
+    entries[0];
+  return { lead, busy };
+}

@@ -45,7 +45,7 @@ import { PullRequestGlyph } from "~/components/pullRequest/pullRequestIcons";
 import { observeResize } from "~/lib/observeResize";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import { KINGSCODE_SUPPORTS } from "../../kingsCodeFeatures";
-import { SidebarBotDock } from "../bots/SidebarBotDock";
+import { SidebarBotDock, SidebarBotList } from "../bots/SidebarBotDock";
 
 export const SidebarChromeHeader = memo(function SidebarChromeHeader({
   isElectron,
@@ -327,8 +327,10 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
 });
 
 export const SidebarChromeFooter = memo(function SidebarChromeFooter() {
+  const showBots = useLocation({ select: (location) => location.pathname === "/bots" });
   return (
     <SidebarFooter>
+      {showBots && KINGSCODE_SUPPORTS.bots ? <SidebarBotList /> : null}
       <SidebarProviderUpdatePill />
       <SidebarUpdateArchitectureWarning />
       <SidebarResourceMeters />

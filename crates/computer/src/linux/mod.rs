@@ -78,6 +78,15 @@ pub fn release() {
     }
 }
 
+/// Passive hardware double-Escape monitoring is not available on Linux/Wayland.
+pub(crate) struct DoubleEscHandle;
+
+pub(crate) fn start_double_esc_monitor(
+    _on_trigger: std::sync::Arc<dyn Fn() + Send + Sync>,
+) -> Option<DoubleEscHandle> {
+    None
+}
+
 pub(crate) fn capture(
     app_id: &str,
     session: &std::sync::Arc<crate::CaptureSession>,
@@ -155,6 +164,14 @@ pub(crate) fn capture(
         elements,
         truncated,
     })
+}
+
+/// Reads live AT-SPI elements without activating windows or triggering a Wayland screen capture.
+pub(crate) fn read_live_elements(app_id: &str) -> Result<Vec<RawElement>, String> {
+    match with_elements(app_id, |bus, windows| Ok(bus.read(windows))) {
+        Ok((elements, _)) => Ok(elements),
+        Err(message) => Err(message),
+    }
 }
 
 /// Runs `work` with the accessibility bus and what identifies the app's windows on it.

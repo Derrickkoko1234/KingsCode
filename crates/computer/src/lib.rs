@@ -13,6 +13,7 @@
 
 mod act;
 mod blocked;
+mod double_esc;
 mod keys;
 mod view;
 
@@ -32,10 +33,15 @@ use win32 as backend;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod image;
 
-pub use act::{Action, MouseButton, SequenceError, Target, act, act_sequence};
+pub use act::{
+    Action, CursorActionKind, CursorEvent, ElementQuery, ElementTarget, MAX_BATCH_WAIT_MS,
+    MouseButton, SequenceError, Target, act, act_sequence, has_risky_label,
+    is_actionable_click_role, is_risky_click_target, normalize_role_token,
+};
 pub use blocked::blocked_reason;
+pub use double_esc::{DoubleEscGuard, start_double_esc_monitor};
 pub use keys::{Key, KeyPress, Modifiers, NamedKey};
-pub use view::{AppView, CaptureOptions, Element};
+pub use view::{AppView, CaptureOptions, Element, ElementDiff};
 
 use kingscode_protocol::{ComputerUsePermission, ComputerUsePermissionState};
 use serde::Serialize;
@@ -155,6 +161,22 @@ pub fn capture_with_options(
     session: &std::sync::Arc<CaptureSession>,
     options: CaptureOptions,
 ) -> Result<AppView, String> {
+    let mut next_id = 0;
+    capture_with_previous(app_id, session, options, None, &mut next_id)
+}
+
+/// Captures selected parts of the app while preserving stable element IDs from `previous` and
+/// assigning monotonically increasing IDs from `next_id` to newly discovered elements.
+///
+/// # Errors
+/// When the app cannot be opened or surfaced, has no window, or the system refused the capture.
+pub fn capture_with_previous(
+    app_id: &str,
+    session: &std::sync::Arc<CaptureSession>,
+    options: CaptureOptions,
+    previous: Option<&AppView>,
+    next_id: &mut usize,
+) -> Result<AppView, String> {
     #[cfg(target_os = "linux")]
     let captured = backend::capture(app_id, session, options);
     #[cfg(not(target_os = "linux"))]
@@ -163,7 +185,12 @@ pub fn capture_with_options(
         backend::capture(app_id, options)
     };
     match captured {
-        Ok(raw) => Ok(AppView::from_raw(raw)),
+        Ok(raw) => Ok(AppView::from_raw_with_previous(
+            raw,
+            options.elements,
+            previous,
+            next_id,
+        )),
         Err(message) => Err(message),
     }
 }

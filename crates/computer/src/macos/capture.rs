@@ -98,6 +98,26 @@ pub(crate) fn capture(app_id: &str, options: CaptureOptions) -> Result<RawCaptur
     })
 }
 
+/// Reads the current accessibility elements of an already-visible app without ever launching,
+/// reopening, unhiding, or activating windows (used by mid-batch `waitFor` and live queries).
+pub(crate) fn read_live_elements(app_id: &str) -> Result<Vec<crate::view::RawElement>, String> {
+    autoreleasepool(|_| {
+        if let Err(message) = check_permissions() {
+            return Err(message);
+        }
+        let content = match shareable_content() {
+            Ok(content) => content,
+            Err(message) => return Err(message),
+        };
+        let (_, area) = match visible_area(&content, app_id) {
+            Ok(found) => found,
+            Err(message) => return Err(message),
+        };
+        let (elements, _) = elements::read(app_id, &area);
+        Ok(elements)
+    })
+}
+
 /// Finds an on-screen window for `app_id`, automatically unhiding, unminimizing, activating,
 /// reopening, or launching the app when it currently has no window on screen.
 fn find_or_surface_window(

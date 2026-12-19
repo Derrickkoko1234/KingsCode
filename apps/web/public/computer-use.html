@@ -14,13 +14,30 @@
       gap: 12px;
       background: #202124;
       color: white;
-      font: 14px system-ui, sans-serif;
+      font: 13px/1.3 system-ui, sans-serif;
     }
-    span {
+    .labels {
       flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    #activity {
+      font-weight: 500;
       overflow: hidden;
       white-space: nowrap;
       text-overflow: ellipsis;
+    }
+    #step {
+      font-size: 11px;
+      color: #b4b9c2;
+      overflow: hidden;
+      white-space: nowrap;
+      text-overflow: ellipsis;
+    }
+    #step:empty {
+      display: none;
     }
     a {
       background: #bc232d;
@@ -29,8 +46,12 @@
       padding: 8px 14px;
       border-radius: 8px;
       text-decoration: none;
+      flex-shrink: 0;
     }
   </style>
-  <span id="activity" role="status"></span>
+  <div class="labels">
+    <span id="activity" role="status"></span>
+    <span id="step"></span>
+  </div>
   <a href="https://kingscode-stop.invalid/">Stop</a>
 </html>

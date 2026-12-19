@@ -7,6 +7,7 @@
 //! space: the origin is the main display's top left corner.
 
 mod capture;
+mod double_esc;
 mod elements;
 mod input;
 
@@ -21,11 +22,12 @@ use objc2_app_kit::{NSApplicationActivationPolicy, NSRunningApplication, NSWorks
 use objc2_foundation::{NSBundle, NSDictionary, NSNumber, NSProcessInfo, NSString, NSURL};
 
 use crate::{InstalledApp, RunningApp};
-pub(crate) use capture::capture;
+pub(crate) use capture::{capture, read_live_elements};
+pub(crate) use double_esc::{DoubleEscHandle, start_double_esc_monitor};
 pub(crate) use elements::{ElementHandle, focus_element, locate_element, press_element};
 pub(crate) use input::{
-    drag_pointer, has_focus, last_input_at, move_pointer, owns_point, pointer_button,
-    prepare_input, press_key, scroll, type_text,
+    begin_pid_cache, drag_pointer, has_focus, last_input_at, move_pointer, owns_point,
+    pointer_button, prepare_input, press_key, scroll, type_text,
 };
 
 /// Apple's one-shot screenshot API needs macOS 14.

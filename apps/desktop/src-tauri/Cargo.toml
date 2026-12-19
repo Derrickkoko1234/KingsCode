@@ -17,6 +17,7 @@ tauri-build = { version = "2.7", features = [] }
 
 [dependencies]
 kingscode-protocol = { path = "../../../crates/protocol" }
+kingscode-computer = { path = "../../../crates/computer" }
 kingscode-daemon = { path = "../../../crates/daemon" }
 kingscode-env = { path = "../../../crates/env" }
 kingscode-core = { path = "../../../crates/core" }

@@ -3,6 +3,8 @@
 //! Backends report positions in the operating system's own screen units. Agents only ever see
 //! screenshot pixels, so this module converts between the two.
 
+use std::collections::HashMap;
+
 use serde::Serialize;
 
 /// Most elements one view lists; a longer tree is cut and marked truncated.
@@ -135,7 +137,7 @@ pub(crate) struct RawCapture {
 }
 
 /// One element an agent can name by `id` in its next action. Positions are screenshot pixels.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Element {
     /// Valid for this view only.
@@ -167,6 +169,16 @@ fn is_false(flag: &bool) -> bool {
     !*flag
 }
 
+/// Differences in an app's accessibility elements compared to its previous snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ElementDiff {
+    pub added: Vec<Element>,
+    pub updated: Vec<Element>,
+    pub removed: Vec<usize>,
+    pub unchanged_count: usize,
+}
+
 /// One app's windows and elements at one moment.
 pub struct AppView {
     /// Encoded screenshot bytes (`image_mime_type`), or empty when screenshot capture was skipped.
@@ -175,29 +187,48 @@ pub struct AppView {
     pub width: u32,
     pub height: u32,
     pub elements: Vec<Element>,
+    /// Whether this capture actually read the accessibility tree (false for `screenshot`-only).
+    pub elements_captured: bool,
     /// The app has more elements than were read.
     pub elements_truncated: bool,
     pub(crate) raw_elements: Vec<RawElement>,
     pub(crate) area: ScreenRect,
+    /// Maps stable element IDs to their index in `elements` and `raw_elements`.
+    id_to_index: HashMap<usize, usize>,
 }
 
 impl AppView {
+    #[cfg(test)]
     pub(crate) fn from_raw(raw: RawCapture) -> Self {
+        let mut next_id = 0;
+        Self::from_raw_with_previous(raw, true, None, &mut next_id)
+    }
+
+    /// Builds a view assigning stable element IDs carried over from `previous` when the same UI
+    /// element is still present, and allocating monotonically increasing IDs from `next_id` for
+    /// newly discovered elements so stale IDs from older snapshots never silently target new ones.
+    pub(crate) fn from_raw_with_previous(
+        raw: RawCapture,
+        elements_captured: bool,
+        previous: Option<&AppView>,
+        next_id: &mut usize,
+    ) -> Self {
+        let assigned_ids = assign_element_ids(&raw.elements, previous, next_id);
         let mut view = AppView {
             image: raw.image,
             image_mime_type: raw.image_mime_type,
             width: raw.image_width,
             height: raw.image_height,
-            elements: Vec::new(),
+            elements: Vec::with_capacity(raw.elements.len()),
+            elements_captured,
             elements_truncated: raw.truncated,
             raw_elements: Vec::new(),
             area: raw.area,
+            id_to_index: HashMap::with_capacity(raw.elements.len()),
         };
-        view.elements = raw
-            .elements
-            .iter()
-            .enumerate()
-            .map(|(id, element)| Element {
+        for (index, (element, id)) in raw.elements.iter().zip(assigned_ids).enumerate() {
+            view.id_to_index.insert(id, index);
+            view.elements.push(Element {
                 id,
                 role: element.reference.role.clone(),
                 name: element.reference.name.clone(),
@@ -208,10 +239,87 @@ impl AppView {
                     .frame
                     .filter(|frame| frame.intersection(&view.area).is_some())
                     .map(|frame| view.to_image_bounds(&frame)),
-            })
-            .collect();
+            });
+        }
         view.raw_elements = raw.elements;
         view
+    }
+
+    /// Computes added, updated, and removed elements relative to `previous` using stable IDs.
+    pub fn diff_since(&self, previous: &AppView) -> ElementDiff {
+        let mut added = Vec::new();
+        let mut updated = Vec::new();
+        let mut unchanged_count = 0;
+        for current in &self.elements {
+            match previous
+                .id_to_index
+                .get(&current.id)
+                .and_then(|index| previous.elements.get(*index))
+            {
+                None => added.push(current.clone()),
+                Some(prior) if prior == current => unchanged_count += 1,
+                Some(_) => updated.push(current.clone()),
+            }
+        }
+        let mut removed = Vec::new();
+        for prior in &previous.elements {
+            if !self.id_to_index.contains_key(&prior.id) {
+                removed.push(prior.id);
+            }
+        }
+        ElementDiff {
+            added,
+            updated,
+            removed,
+            unchanged_count,
+        }
+    }
+
+    /// Whether this view's captured screenshot bytes and dimensions match `previous`.
+    pub fn has_same_image(&self, previous: &AppView) -> bool {
+        !self.image.is_empty()
+            && self.width == previous.width
+            && self.height == previous.height
+            && self.image_mime_type == previous.image_mime_type
+            && self.image == previous.image
+    }
+
+    /// Public metadata for element `id` in this view, if present.
+    pub fn element_info(&self, id: usize) -> Option<&Element> {
+        self.id_to_index
+            .get(&id)
+            .and_then(|index| self.elements.get(*index))
+    }
+
+    /// Snapshot elements whose image-pixel `bounds` contain `(x, y)`, ordered from smallest area
+    /// to largest so specific controls come before enclosing containers.
+    pub fn elements_at_point(&self, x: f64, y: f64) -> Vec<&Element> {
+        if !x.is_finite() || !y.is_finite() {
+            return Vec::new();
+        }
+        let mut hits: Vec<(&Element, i64)> = self
+            .elements
+            .iter()
+            .filter_map(|element| {
+                let Some([bx, by, bw, bh]) = element.bounds else {
+                    return None;
+                };
+                if bw <= 0 || bh <= 0 {
+                    return None;
+                }
+                let left = bx as f64;
+                let top = by as f64;
+                let right = (bx.saturating_add(bw)) as f64;
+                let bottom = (by.saturating_add(bh)) as f64;
+                if x >= left && x < right && y >= top && y < bottom {
+                    Some((element, bw.saturating_mul(bh)))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        hits.sort_by_key(|(_, area)| *area);
+        hits.into_iter().map(|(element, _)| element).collect()
     }
 
     fn to_image_bounds(&self, frame: &ScreenRect) -> [i64; 4] {
@@ -244,13 +352,63 @@ impl AppView {
     }
 
     pub(crate) fn element(&self, id: usize) -> Result<&RawElement, String> {
-        match self.raw_elements.get(id) {
+        match self
+            .id_to_index
+            .get(&id)
+            .and_then(|index| self.raw_elements.get(*index))
+        {
             Some(element) => Ok(element),
             None => Err(format!(
                 "There is no element {id} in the last snapshot of this app"
             )),
         }
     }
+}
+
+/// Whether two raw elements represent the same underlying UI element.
+/// On macOS prefers `CFEqual` on live `AXUIElement` handles, falling back to `(path, role, name)`.
+fn same_raw_element(left: &RawElement, right: &RawElement) -> bool {
+    #[cfg(target_os = "macos")]
+    if let (Some(left_handle), Some(right_handle)) = (&left.handle, &right.handle) {
+        return left_handle.is_same(right_handle);
+    }
+    left.reference == right.reference
+}
+
+fn assign_element_ids(
+    current: &[RawElement],
+    previous: Option<&AppView>,
+    next_id: &mut usize,
+) -> Vec<usize> {
+    let mut ids = Vec::with_capacity(current.len());
+    let Some(previous) = previous else {
+        for _ in current {
+            let id = *next_id;
+            *next_id += 1;
+            ids.push(id);
+        }
+        return ids;
+    };
+
+    let mut used = vec![false; previous.raw_elements.len()];
+    for element in current {
+        let matched = previous.raw_elements.iter().enumerate().find(|(idx, prev)| {
+            matches!(used.get(*idx), Some(false)) && same_raw_element(prev, element)
+        });
+        if let Some((idx, _)) = matched
+            && let Some(prev_el) = previous.elements.get(idx)
+        {
+            if let Some(slot) = used.get_mut(idx) {
+                *slot = true;
+            }
+            ids.push(prev_el.id);
+        } else {
+            let id = *next_id;
+            *next_id += 1;
+            ids.push(id);
+        }
+    }
+    ids
 }
 
 /// Trims and shortens text from an app; `None` when nothing is left.
@@ -374,5 +532,131 @@ pub(crate) mod tests {
         assert_eq!(left.intersection(&right).map(|rect| rect.width), Some(5.0));
         let apart = ScreenRect { x: 20.0, ..left };
         assert_eq!(left.intersection(&apart), None);
+    }
+
+    fn raw_with_path(path: Vec<usize>, role: &str, name: &str, value: Option<&str>) -> RawElement {
+        RawElement {
+            reference: ElementRef {
+                path,
+                role: role.to_string(),
+                name: clean_text(name),
+            },
+            value: value.and_then(clean_text),
+            enabled: true,
+            focused: false,
+            frame: Some(ScreenRect {
+                x: 110.0,
+                y: 60.0,
+                width: 40.0,
+                height: 20.0,
+            }),
+            #[cfg(target_os = "macos")]
+            handle: None,
+        }
+    }
+
+    fn capture_from(elements: Vec<RawElement>, image: Vec<u8>) -> RawCapture {
+        RawCapture {
+            image,
+            image_mime_type: "image/jpeg",
+            image_width: 800,
+            image_height: 400,
+            area: ScreenRect {
+                x: 100.0,
+                y: 50.0,
+                width: 400.0,
+                height: 200.0,
+            },
+            elements,
+            truncated: false,
+        }
+    }
+
+    #[test]
+    fn stable_ids_carry_over_and_removed_ids_never_collide() {
+        let mut next_id = 0;
+        let first = AppView::from_raw_with_previous(
+            capture_from(
+                vec![
+                    raw_with_path(vec![0, 0], "AXButton", "Save", None),
+                    raw_with_path(vec![0, 1], "AXButton", "Cancel", None),
+                ],
+                vec![1, 2, 3],
+            ),
+            true,
+            None,
+            &mut next_id,
+        );
+        assert_eq!(next_id, 2);
+        assert_eq!(first.elements.first().map(|el| el.id), Some(0));
+        assert_eq!(first.elements.get(1).map(|el| el.id), Some(1));
+
+        // Remove "Save" (id 0), keep "Cancel" (id 1), update value, add "Export" (must get id 2, not 0).
+        let second = AppView::from_raw_with_previous(
+            capture_from(
+                vec![
+                    raw_with_path(vec![0, 1], "AXButton", "Cancel", Some("active")),
+                    raw_with_path(vec![0, 2], "AXButton", "Export", None),
+                ],
+                vec![1, 2, 3],
+            ),
+            true,
+            Some(&first),
+            &mut next_id,
+        );
+        assert_eq!(next_id, 3);
+        assert!(second.element(0).is_err());
+        assert_eq!(
+            second.element_info(1).and_then(|el| el.name.as_deref()),
+            Some("Cancel")
+        );
+        assert_eq!(
+            second.element_info(2).and_then(|el| el.name.as_deref()),
+            Some("Export")
+        );
+        assert!(second.has_same_image(&first));
+
+        let diff = second.diff_since(&first);
+        assert_eq!(diff.added.len(), 1);
+        assert_eq!(diff.added.first().map(|el| el.id), Some(2));
+        assert_eq!(diff.updated.len(), 1);
+        assert_eq!(diff.updated.first().map(|el| el.id), Some(1));
+        assert_eq!(diff.removed, vec![0]);
+        assert_eq!(diff.unchanged_count, 0);
+    }
+
+    #[test]
+    fn elements_at_point_orders_specific_controls_before_enclosing_containers() {
+        let dialog = element(
+            "AXGroup",
+            "Dialog",
+            Some(ScreenRect {
+                x: 100.0,
+                y: 50.0,
+                width: 200.0,
+                height: 100.0,
+            }),
+        );
+        let delete_btn = element(
+            "AXButton",
+            "Delete",
+            Some(ScreenRect {
+                x: 150.0,
+                y: 75.0,
+                width: 50.0,
+                height: 20.0,
+            }),
+        );
+        let v = view(vec![dialog, delete_btn]);
+        // `delete_btn` maps to image bounds [100, 50, 100, 40].
+        let hits = v.elements_at_point(120.0, 60.0);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(
+            hits.first().and_then(|el| el.name.as_deref()),
+            Some("Delete")
+        );
+        assert_eq!(hits.get(1).and_then(|el| el.name.as_deref()), Some("Dialog"));
+        // Point outside both elements yields nothing.
+        assert!(v.elements_at_point(750.0, 350.0).is_empty());
     }
 }

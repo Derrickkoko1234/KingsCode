@@ -1,5 +1,6 @@
 mod app_nap;
 mod bot_pet;
+mod computer_use_cursor;
 mod computer_use_indicator;
 mod dev_data;
 mod editor;
@@ -1591,6 +1592,7 @@ pub fn run() {
                 .with_denylist(&[
                     BOT_COMPANION_LABEL,
                     bot_pet::BOT_PET_LABEL,
+                    computer_use_cursor::WINDOW_LABEL,
                     computer_use_indicator::WINDOW_LABEL,
                 ])
                 .build(),
@@ -1736,7 +1738,14 @@ pub fn run() {
             });
             setup_runtime.spawn(async move {
                 match wait_for_daemon(indicator_daemon_rx).await {
-                    Ok(daemon) => computer_use_indicator::start(indicator_app, daemon).await,
+                    Ok(daemon) => {
+                        let cursor_app = indicator_app.clone();
+                        let cursor_daemon = Arc::clone(&daemon);
+                        tauri::async_runtime::spawn(async move {
+                            computer_use_cursor::start(cursor_app, cursor_daemon).await;
+                        });
+                        computer_use_indicator::start(indicator_app, daemon).await;
+                    }
                     Err(err) => {
                         tracing::warn!(error = %err, "computer use indicator could not start")
                     }

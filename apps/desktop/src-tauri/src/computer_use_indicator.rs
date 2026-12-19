@@ -19,53 +19,104 @@ const DEFAULT_SHORTCUT: &str = if cfg!(target_os = "macos") {
     "CTRL+ALT+SHIFT+Period"
 };
 
-/// Reserve the shortcut only while the agent is using the computer.
-/// Keeps a single Stop bar WebView alive and hides/reuses it across calls so switching apps or
-/// starting a new action does not pay a full WKWebView teardown/rebuild (~500ms-1s).
+/// Reserve the shortcut and passive double-Escape monitor only while the agent is using the
+/// computer. Keeps a single Stop bar WebView alive and hides/reuses it across calls so switching
+/// apps or updating the live step label does not pay a full WKWebView teardown/rebuild.
 pub(crate) async fn start(app: tauri::AppHandle, daemon: Arc<DaemonHandle>) {
     let state = daemon.state();
     let mut activity = state.computer_use.subscribe_activity();
+    let mut step_label = state.computer_use.subscribe_step_label();
     let mut registered = None;
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    let mut double_esc: Option<kingscode_computer::DoubleEscGuard> = None;
+    let mut active_activity: Option<ComputerUseActivity> = None;
     let page_loaded = Arc::new(AtomicBool::new(false));
-    while activity.changed().await.is_ok() {
-        let current = activity.borrow_and_update().clone();
-        if let Some(shortcut) = registered.take()
-            && let Err(err) = app.global_shortcut().unregister(shortcut)
-        {
-            tracing::warn!(error = %err, "could not release computer use shortcut");
-        }
-        match current {
-            Some(current) => {
-                let settings = state.background.ui_settings(&state.store).await;
-                let shortcut = settings
-                    .value(kingscode_daemon::computer_use::STOP_SHORTCUT_KEY)
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty());
-                registered = register_shortcut(&app, state, shortcut);
-                let reused = page_loaded.load(Ordering::SeqCst)
-                    && reuse_bar(&app, state, &current, registered.is_some());
-                if !reused {
-                    dismiss_bar(&app).await;
-                    page_loaded.store(false, Ordering::SeqCst);
-                    if let Err(err) = show_bar(
-                        &app,
-                        state,
-                        &current,
-                        registered.is_some(),
-                        Arc::clone(&page_loaded),
-                    ) {
-                        tracing::error!(error = %err, "could not show computer use Stop bar");
+
+    loop {
+        tokio::select! {
+            changed = activity.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+                let current = activity.borrow_and_update().clone();
+                if let Some(shortcut) = registered.take()
+                    && let Err(err) = app.global_shortcut().unregister(shortcut)
+                {
+                    tracing::warn!(error = %err, "could not release computer use shortcut");
+                }
+                active_activity = current.clone();
+                match current {
+                    Some(current) => {
+                        let settings = state.background.ui_settings(&state.store).await;
+                        let shortcut = settings
+                            .value(kingscode_daemon::computer_use::STOP_SHORTCUT_KEY)
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::trim)
+                            .filter(|value| !value.is_empty());
+                        registered = register_shortcut(&app, state, shortcut);
+                        #[cfg(any(target_os = "macos", target_os = "windows"))]
+                        if double_esc.is_none() {
+                            let stop_state = Arc::clone(state);
+                            if let Ok(guard) = tauri::async_runtime::spawn_blocking(move || {
+                                kingscode_computer::start_double_esc_monitor(Arc::new(move || {
+                                    stop(&stop_state);
+                                }))
+                            })
+                            .await
+                            {
+                                double_esc = guard;
+                            }
+                        }
+                        let current_step = step_label.borrow().clone();
+                        let reused = page_loaded.load(Ordering::SeqCst)
+                            && reuse_bar(
+                                &app,
+                                state,
+                                &current,
+                                registered.is_some(),
+                                current_step.as_deref(),
+                            );
+                        if !reused {
+                            dismiss_bar(&app).await;
+                            page_loaded.store(false, Ordering::SeqCst);
+                            if let Err(err) = show_bar(
+                                &app,
+                                state,
+                                &current,
+                                registered.is_some(),
+                                current_step.as_deref(),
+                                Arc::clone(&page_loaded),
+                            ) {
+                                tracing::error!(error = %err, "could not show computer use Stop bar");
+                            }
+                        }
+                    }
+                    None => {
+                        #[cfg(any(target_os = "macos", target_os = "windows"))]
+                        if let Some(guard) = double_esc.take() {
+                            tauri::async_runtime::spawn_blocking(move || drop(guard));
+                        }
+                        if !page_loaded.load(Ordering::SeqCst) || !hide_bar(&app) {
+                            dismiss_bar(&app).await;
+                            page_loaded.store(false, Ordering::SeqCst);
+                        }
                     }
                 }
             }
-            None => {
-                if !page_loaded.load(Ordering::SeqCst) || !hide_bar(&app) {
-                    dismiss_bar(&app).await;
-                    page_loaded.store(false, Ordering::SeqCst);
+            changed = step_label.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+                let current_step = step_label.borrow_and_update().clone();
+                if active_activity.is_some() && page_loaded.load(Ordering::SeqCst) {
+                    update_step_text(&app, current_step.as_deref());
                 }
             }
         }
+    }
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    if let Some(guard) = double_esc.take() {
+        let _ = tauri::async_runtime::spawn_blocking(move || drop(guard)).await;
     }
 }
 
@@ -81,20 +132,43 @@ fn bar_label(activity: &ComputerUseActivity, has_shortcut: bool) -> String {
     )
 }
 
+/// Updates only the secondary step line without re-running the readiness handshake or touching the
+/// global shortcut.
+fn update_step_text(app: &tauri::AppHandle, step: Option<&str>) {
+    let Some(window) = app.get_webview_window(WINDOW_LABEL) else {
+        return;
+    };
+    let text = match step {
+        Some(step) => step,
+        None => "",
+    };
+    let script = format!(
+        r#"(() => {{ const el = document.getElementById("step"); if (el) el.textContent = el.title = {}; }})()"#,
+        serde_json::Value::String(text.to_string())
+    );
+    let _ = window.eval(&script);
+}
+
 /// Updates the existing Stop bar label and shows it without rebuilding the WebView.
 fn reuse_bar(
     app: &tauri::AppHandle,
     state: &Arc<DaemonState>,
     activity: &ComputerUseActivity,
     has_shortcut: bool,
+    step: Option<&str>,
 ) -> bool {
     let Some(window) = app.get_webview_window(WINDOW_LABEL) else {
         return false;
     };
     let label = bar_label(activity, has_shortcut);
+    let step_text = match step {
+        Some(step) => step,
+        None => "",
+    };
     let script = format!(
-        r#"(() => {{ const el = document.getElementById("activity"); if (el) el.textContent = el.title = {}; }})()"#,
-        serde_json::Value::String(label)
+        r#"(() => {{ const el = document.getElementById("activity"); if (el) el.textContent = el.title = {}; const step = document.getElementById("step"); if (step) step.textContent = step.title = {}; }})()"#,
+        serde_json::Value::String(label),
+        serde_json::Value::String(step_text.to_string()),
     );
     if window.eval(&script).is_err() || window.show().is_err() {
         return false;
@@ -182,21 +256,30 @@ fn show_bar(
     state: &Arc<DaemonState>,
     activity: &ComputerUseActivity,
     has_shortcut: bool,
+    step: Option<&str>,
     page_loaded: Arc<AtomicBool>,
 ) -> tauri::Result<()> {
     let state = Arc::clone(state);
     let activity = activity.clone();
     let label = bar_label(&activity, has_shortcut);
+    let step_text = match step {
+        Some(step) => step,
+        None => "",
+    };
     let script = format!(
         r#"
         window.addEventListener("DOMContentLoaded", () => {{
             const label = document.getElementById("activity");
             label.textContent = label.title = {};
+            const step = document.getElementById("step");
+            if (step) step.textContent = step.title = {};
             if (document.querySelector("a")) location.href = "https://kingscode-ready.invalid/";
         }}, {{once:true}});
     "#,
-        serde_json::Value::String(label)
+        serde_json::Value::String(label),
+        serde_json::Value::String(step_text.to_string()),
     );
+    let app_for_nav = app.clone();
     let builder = WebviewWindowBuilder::new(
         app,
         WINDOW_LABEL,
@@ -219,6 +302,12 @@ fn show_bar(
                 page_loaded.store(true, Ordering::SeqCst);
                 if state.computer_use.activity().as_ref() == Some(&activity) {
                     state.computer_use.set_indicator_ready(true);
+                    // Re-apply the latest step label in case it changed before DOMContentLoaded.
+                    let latest_step = state.computer_use.step_label();
+                    let app_handle = app_for_nav.clone();
+                    tauri::async_runtime::spawn(async move {
+                        update_step_text(&app_handle, latest_step.as_deref());
+                    });
                 }
             }
             _ => {

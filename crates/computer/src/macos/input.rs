@@ -1,6 +1,7 @@
 //! Mouse and keyboard input with CoreGraphics events, and the checks that it reaches the
 //! approved app.
 
+use std::cell::RefCell;
 use std::ptr::NonNull;
 use std::time::{Duration, Instant};
 
@@ -95,10 +96,61 @@ fn process_id(element: &AXUIElement) -> Option<i32> {
     }
 }
 
-fn is_instance(app_id: &str, pid: i32) -> bool {
-    instances(app_id)
+thread_local! {
+    /// Scoped PID cache for the currently executing `act_sequence` on this thread, avoiding
+    /// repeated `NSRunningApplication::runningApplicationsWithBundleIdentifier` IPCs during drags
+    /// and multi-step typing.
+    static ACTIVE_APP_PIDS: RefCell<Option<(String, Vec<i32>)>> = const { RefCell::new(None) };
+}
+
+/// RAII guard that populates and clears the thread-local PID cache for one `act_sequence`.
+pub(crate) struct PidCacheGuard;
+
+impl Drop for PidCacheGuard {
+    fn drop(&mut self) {
+        ACTIVE_APP_PIDS.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
+    }
+}
+
+pub(crate) fn begin_pid_cache(app_id: &str) -> PidCacheGuard {
+    let pids: Vec<i32> = instances(app_id)
         .iter()
-        .any(|app| app.processIdentifier() == pid)
+        .map(|app| app.processIdentifier())
+        .collect();
+    ACTIVE_APP_PIDS.with(|cell| {
+        *cell.borrow_mut() = Some((app_id.to_string(), pids));
+    });
+    PidCacheGuard
+}
+
+fn is_instance(app_id: &str, pid: i32) -> bool {
+    let cached_hit = ACTIVE_APP_PIDS.with(|cell| {
+        if let Some((cached_id, pids)) = cell.borrow().as_ref()
+            && cached_id == app_id
+            && pids.contains(&pid)
+        {
+            return true;
+        }
+        false
+    });
+    if cached_hit {
+        return true;
+    }
+    let pids: Vec<i32> = instances(app_id)
+        .iter()
+        .map(|app| app.processIdentifier())
+        .collect();
+    let matched = pids.contains(&pid);
+    ACTIVE_APP_PIDS.with(|cell| {
+        if let Some((cached_id, cached_pids)) = cell.borrow_mut().as_mut()
+            && cached_id == app_id
+        {
+            *cached_pids = pids;
+        }
+    });
+    matched
 }
 
 /// Whether the topmost thing at a point is the app's.

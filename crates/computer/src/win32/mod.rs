@@ -9,6 +9,7 @@
 //! per-monitor scaling, so Windows never converts them.
 
 mod capture;
+mod double_esc;
 mod elements;
 mod input;
 mod windows_list;
@@ -23,6 +24,7 @@ use windows::Win32::UI::WindowsAndMessaging::{SW_RESTORE, SetForegroundWindow, S
 use crate::image::join_windows;
 use crate::view::{CaptureOptions, RawCapture, ScreenRect, image_size};
 use crate::{InstalledApp, RunningApp};
+pub(crate) use double_esc::{DoubleEscHandle, start_double_esc_monitor};
 pub(crate) use elements::{focus_element, locate_element, press_element};
 pub(crate) use input::{
     drag_pointer, has_focus, last_input_at, move_pointer, owns_point, pointer_button,
@@ -205,6 +207,16 @@ pub(crate) fn capture(app_id: &str, options: CaptureOptions) -> Result<RawCaptur
         elements,
         truncated,
     })
+}
+
+/// Reads accessibility elements of currently visible windows without launching or restoring the app.
+pub(crate) fn read_live_elements(app_id: &str) -> Result<Vec<crate::view::RawElement>, String> {
+    let windows = app_windows(app_id);
+    if windows.is_empty() {
+        return Err("The app has no window on screen.".to_string());
+    }
+    let (elements, _) = elements::read(&windows);
+    Ok(elements)
 }
 
 fn capture_windows_screenshot(

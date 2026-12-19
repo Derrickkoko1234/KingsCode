@@ -59,6 +59,13 @@ const LEAF_ROLES: &[&str] = &[
 #[derive(Debug, Clone)]
 pub(crate) struct ElementHandle(CFRetained<AXUIElement>);
 
+impl ElementHandle {
+    /// Whether two live accessibility handles refer to the same UI element (`CFEqual`).
+    pub(crate) fn is_same(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
 // SAFETY: Apple's `AXUIElementRef` is an immutable, thread-safe Mach port wrapper with atomic
 // CoreFoundation reference counting, and per-thread tool calls are serialized by `call_lock`.
 unsafe impl Send for ElementHandle {}
@@ -289,9 +296,16 @@ pub(super) fn read(app_id: &str, area: &ScreenRect) -> (Vec<RawElement>, bool) {
             pos_size_attrs: attr_array(&["AXPosition", "AXSize"]),
         };
 
-        // Read windows directly, prioritizing the focused/main window so active controls always
-        // land before MAX_ELEMENTS, plus any currently open menu in the menu bar.
+        // Read open menus first so dropdown/context menu items are never dropped by MAX_ELEMENTS,
+        // then prioritize the focused/main window so active controls land before background ones.
         let mut roots = Vec::new();
+        if let Some(menubar) = element_attribute(&app, "AXMenuBar") {
+            for item in children(&menubar) {
+                if flag_attribute(&item, "AXSelected") == Some(true) {
+                    roots.push(item);
+                }
+            }
+        }
         let focused = element_attribute(&app, "AXFocusedWindow")
             .or_else(|| element_attribute(&app, "AXMainWindow"));
         if let Some(ref win) = focused {
@@ -300,13 +314,6 @@ pub(super) fn read(app_id: &str, area: &ScreenRect) -> (Vec<RawElement>, bool) {
         for win in element_list_attribute(&app, "AXWindows") {
             if !roots.iter().any(|existing| existing == &win) {
                 roots.push(win);
-            }
-        }
-        if let Some(menubar) = element_attribute(&app, "AXMenuBar") {
-            for item in children(&menubar) {
-                if flag_attribute(&item, "AXSelected") == Some(true) {
-                    roots.push(item);
-                }
             }
         }
         if roots.is_empty() {

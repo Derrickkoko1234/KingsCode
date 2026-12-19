@@ -2712,6 +2712,7 @@ dependencies = [
  "futures-util",
  "getrandom 0.3.4",
  "jiff 0.2.46",
+ "kingscode-computer",
  "kingscode-core",
  "kingscode-daemon",
  "kingscode-env",

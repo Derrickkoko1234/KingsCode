@@ -1019,6 +1019,40 @@ pub(crate) fn is_effort_config_id(config_id: &str) -> bool {
     EFFORT_CONFIG_IDS.contains(&config_id)
 }
 
+/// Config id of a model's speed option. The model picker shows an option with this id as its
+/// Normal / Fast switch.
+pub(crate) const SPEED_CONFIG_ID: &str = "serviceTier";
+
+/// The speed option's choice for the model's standard speed (the picker reads `default` as
+/// Normal).
+pub(crate) const STANDARD_SPEED: &str = "default";
+
+/// A speed option offering Normal and the provider's faster `tiers`, set to `current`, or to
+/// Normal when `current` is `None` or not one of the choices.
+pub(crate) fn speed_option(
+    tiers: Vec<AgentConfigChoice>,
+    current: Option<String>,
+) -> AgentConfigOption {
+    let current = current.filter(|value| tiers.iter().any(|tier| tier.value == *value));
+    let mut choices = vec![AgentConfigChoice {
+        value: STANDARD_SPEED.to_string(),
+        name: "Normal".to_string(),
+        description: None,
+    }];
+    choices.extend(tiers);
+    AgentConfigOption {
+        id: SPEED_CONFIG_ID.to_string(),
+        name: "Speed".to_string(),
+        description: None,
+        category: None,
+        current_value: Some(match current {
+            Some(value) => value,
+            None => STANDARD_SPEED.to_string(),
+        }),
+        choices,
+    }
+}
+
 /// The agent's option a requested config id sets: the option with that id, else, for an effort
 /// id, the agent's own reasoning option (`thought_level`) whatever it is called. Without this a
 /// saved effort under another provider's name is skipped and the agent runs at its default.

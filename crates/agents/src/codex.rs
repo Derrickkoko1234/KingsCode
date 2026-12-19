@@ -32,7 +32,7 @@ use crate::acp::{
     format_prompt_with_attachments, now_epoch_ms, spawn_acp_process,
 };
 use crate::mcp_access::{MCP_SERVER_NAME, McpGrant, McpSessionProvider, lease_for_native};
-use crate::probe::wait_for_cancel;
+use crate::probe::{SPEED_CONFIG_ID, STANDARD_SPEED, speed_option, wait_for_cancel};
 use crate::tool_output::{StreamedOutput, truncate_middle};
 use crate::usage_limit::acp_error_usage_limit;
 use crate::{TurnCheckpointHook, record_post_checkpoint};
@@ -134,6 +134,21 @@ fn requested_effort(config_values: &[AgentConfigValue]) -> Option<String> {
         .find(|value| crate::probe::is_effort_config_id(&value.config_id))
         .map(|value| value.value.trim().to_string())
         .filter(|value| !value.is_empty())
+}
+
+/// The `serviceTier` a turn sends when the user picked a speed: the tier id, or `null` for
+/// Normal, which clears a tier an earlier turn set (Codex keeps a turn's tier for later turns).
+/// `None` when no speed was picked, so Codex keeps its current tier.
+fn requested_service_tier(config_values: &[AgentConfigValue]) -> Option<Value> {
+    let picked = config_values
+        .iter()
+        .find(|value| value.config_id == SPEED_CONFIG_ID)
+        .map(|value| value.value.trim());
+    match picked {
+        Some(tier) if !tier.is_empty() && tier != STANDARD_SPEED => Some(json!(tier)),
+        Some(_) => Some(Value::Null),
+        None => None,
+    }
 }
 
 /// A model id to send, or `None` for "the account's default".
@@ -1385,6 +1400,9 @@ impl CodexActor {
         }
         if let Some(ref effort) = effort {
             set_field(&mut params, "effort", json!(effort));
+        }
+        if let Some(service_tier) = requested_service_tier(&prompt.config_values) {
+            set_field(&mut params, "serviceTier", service_tier);
         }
         let wants_plan = prompt.interaction_mode == InteractionMode::Plan;
         let mut plan_mode = None;
@@ -2922,14 +2940,24 @@ fn model_options(
                 all_efforts.push(effort.clone());
             }
         }
+        // Effort stays first: the shared effort default below and the picker's effort control
+        // both read a model's first option.
+        let mut model_specific = Vec::new();
         if !efforts.is_empty() {
-            per_model.insert(
-                id,
-                vec![effort_option(
-                    &efforts,
-                    string_field(model, "defaultReasoningEffort"),
-                )],
-            );
+            model_specific.push(effort_option(
+                &efforts,
+                string_field(model, "defaultReasoningEffort"),
+            ));
+        }
+        let tiers = service_tier_choices(model);
+        if !tiers.is_empty() {
+            model_specific.push(speed_option(
+                tiers,
+                string_field(model, "defaultServiceTier"),
+            ));
+        }
+        if !model_specific.is_empty() {
+            per_model.insert(id, model_specific);
         }
     }
     let mut options = Vec::new();
@@ -2956,6 +2984,29 @@ fn model_options(
         options.push(effort_option(&all_efforts, default_effort));
     }
     (options, per_model)
+}
+
+/// A `model/list` entry's `serviceTiers` (such as `priority`, named "Fast") as speed choices.
+fn service_tier_choices(model: &Value) -> Vec<AgentConfigChoice> {
+    let Some(tiers) = model.get("serviceTiers").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    tiers
+        .iter()
+        .filter_map(|tier| {
+            let Some(value) = string_field(tier, "id") else {
+                return None;
+            };
+            Some(AgentConfigChoice {
+                name: match string_field(tier, "name") {
+                    Some(name) => name,
+                    None => value.clone(),
+                },
+                value,
+                description: string_field(tier, "description"),
+            })
+        })
+        .collect()
 }
 
 fn effort_option(efforts: &[String], current: Option<String>) -> AgentConfigOption {
@@ -3314,6 +3365,16 @@ mod tests {
             Some("low")
         );
         assert_eq!(requested_effort(&values("mode", "agent")), None);
+        assert_eq!(
+            requested_service_tier(&values("serviceTier", "priority")),
+            Some(json!("priority"))
+        );
+        // Normal sends `null`, which clears a tier an earlier turn set.
+        assert_eq!(
+            requested_service_tier(&values("serviceTier", "default")),
+            Some(Value::Null)
+        );
+        assert_eq!(requested_service_tier(&values("mode", "agent")), None);
         assert_eq!(requested_model(Some("default")), None);
         assert_eq!(
             requested_model(Some(" gpt-6-luna ")).as_deref(),
@@ -3441,6 +3502,11 @@ mod tests {
                 "defaultReasoningEffort": "medium",
                 "supportedReasoningEfforts": [{ "reasoningEffort": "low" }, { "reasoningEffort": "medium" }, { "reasoningEffort": "high" }] }),
             json!({ "id": "old", "model": "old", "displayName": "Old", "isDefault": false, "hidden": true }),
+            json!({ "id": "gpt-6.3-astra", "model": "gpt-6.3-astra", "displayName": "GPT-6.3-Astra",
+                "defaultReasoningEffort": "low",
+                "supportedReasoningEfforts": [{ "reasoningEffort": "low" }, { "reasoningEffort": "high" }],
+                "serviceTiers": [{ "id": "priority", "name": "Fast", "description": "2x speed, increased usage" }],
+                "defaultServiceTier": null }),
         ]);
         let ids: Vec<&str> = options.iter().map(|option| option.id.as_str()).collect();
         assert_eq!(ids, vec!["model", "reasoning_effort"]);
@@ -3456,7 +3522,32 @@ mod tests {
                 .and_then(|option| option.current_value.as_deref()),
             Some("medium")
         );
-        assert_eq!(per_model.len(), 1);
+        assert_eq!(per_model.len(), 2);
+        // Only a model with service tiers gets a speed option, after its effort.
+        let ids_for = |model: &str| -> Vec<String> {
+            match per_model.get(model) {
+                Some(options) => options.iter().map(|option| option.id.clone()).collect(),
+                None => Vec::new(),
+            }
+        };
+        assert_eq!(ids_for("gpt-6-luna"), vec!["reasoning_effort"]);
+        assert_eq!(
+            ids_for("gpt-6.3-astra"),
+            vec!["reasoning_effort", "serviceTier"]
+        );
+        let Some(speed) = per_model
+            .get("gpt-6.3-astra")
+            .and_then(|options| options.get(1))
+        else {
+            panic!("gpt-6.3-astra has no speed option");
+        };
+        let choices: Vec<(&str, &str)> = speed
+            .choices
+            .iter()
+            .map(|choice| (choice.value.as_str(), choice.name.as_str()))
+            .collect();
+        assert_eq!(choices, vec![("default", "Normal"), ("priority", "Fast")]);
+        assert_eq!(speed.current_value.as_deref(), Some("default"));
     }
 
     #[test]

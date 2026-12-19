@@ -43,7 +43,7 @@ use crate::network_retry::{
     NETWORK_RETRY_CONTINUATION_PROMPT, NetworkRetryPolicy, is_transient_network_error,
     parse_claude_api_retry,
 };
-use crate::probe::wait_for_cancel;
+use crate::probe::{SPEED_CONFIG_ID, speed_option, wait_for_cancel};
 use crate::tool_images::{ToolImages, collect_tool_images, output_with_notes, store_tool_images};
 use crate::usage_limit::{claude_rate_limit_event_reset_ms, claude_result_usage_limit};
 use crate::{TurnCheckpointHook, record_post_checkpoint, record_pre_checkpoint};
@@ -440,6 +440,22 @@ pub fn claude_session_args(
     if let Some(effort) = effort.map(str::trim).filter(|effort| !effort.is_empty()) {
         args.push("--effort".into());
         args.push(effort.to_string());
+    }
+    args.extend(extra_args.iter().cloned());
+    args
+}
+
+/// The speed option's value that runs a Claude Code session in Fast mode.
+const CLAUDE_FAST_SPEED: &str = "fast";
+
+/// `extra_args` led by the `--settings` that turns Fast mode on when `fast_mode` is set. Claude
+/// Code keeps Fast mode off for SDK clients unless their launch settings opt in. Only the last
+/// `--settings` applies, so one the user passes in `extra_args` still wins.
+fn with_fast_mode_settings(fast_mode: bool, extra_args: &[String]) -> Vec<String> {
+    let mut args = Vec::with_capacity(extra_args.len() + 2);
+    if fast_mode {
+        args.push("--settings".to_string());
+        args.push(r#"{"fastMode":true}"#.to_string());
     }
     args.extend(extra_args.iter().cloned());
     args
@@ -927,6 +943,8 @@ pub fn spawn_claude_session_actor(
             fork_next_spawn: config.fork_session,
             model: config.model.clone(),
             effort: config.effort.clone(),
+            // Each turn's config values carry the user's speed pick.
+            fast_mode: false,
             config,
             store,
             active_turns,
@@ -970,11 +988,12 @@ struct ClaudeActor {
     session_id: Option<String>,
     /// Whether the next spawn adds `--fork-session` (cleared once used).
     fork_next_spawn: bool,
-    /// Model and effort the next turn should run with.
+    /// Model, effort and Fast mode the next turn should run with.
     model: Option<String>,
     effort: Option<String>,
-    /// Model and effort the running process was started with.
-    launched_settings: Option<(Option<String>, Option<String>)>,
+    fast_mode: bool,
+    /// Model, effort and Fast mode the running process was started with.
+    launched_settings: Option<(Option<String>, Option<String>, bool)>,
     /// Last permission mode applied to the running CLI subprocess (`"default"` or `"plan"`).
     current_permission_mode: String,
     /// True once the CLI answered `initialize`; user frames wait until then.
@@ -1186,12 +1205,13 @@ impl ClaudeActor {
             self.config.trust_claude_settings,
         )
         .await;
+        let extra_args = with_fast_mode_settings(self.fast_mode, &self.config.extra_args);
         let mut args = claude_session_args(
             resume.as_deref(),
             fork,
             self.model.as_deref(),
             effort.as_deref(),
-            &self.config.extra_args,
+            &extra_args,
             self.config.trust_claude_settings,
             thinking_set_elsewhere,
         );
@@ -1230,7 +1250,7 @@ impl ClaudeActor {
         self.initialized = false;
         self.pending_frames.clear();
         self.current_permission_mode = "default".to_string();
-        self.launched_settings = Some((self.model.clone(), self.effort.clone()));
+        self.launched_settings = Some((self.model.clone(), self.effort.clone(), self.fast_mode));
         // The CLI asks only with dialog kinds the client declares it can show.
         let initialize = if self.config.resume_return_dialog {
             json!({
@@ -1439,7 +1459,7 @@ impl ClaudeActor {
             }
         };
         let frame = user_frame(&text, &attachments).await;
-        let desired = (self.model.clone(), self.effort.clone());
+        let desired = (self.model.clone(), self.effort.clone(), self.fast_mode);
         if self.process.is_some() && self.launched_settings.as_ref() != Some(&desired) {
             self.stop_process(false, false).await;
         }
@@ -1937,6 +1957,7 @@ impl ClaudeActor {
             match value.config_id.as_str() {
                 "effort" => self.effort = Some(value.value),
                 "model" => self.model = Some(value.value),
+                SPEED_CONFIG_ID => self.fast_mode = value.value.trim() == CLAUDE_FAST_SPEED,
                 other => debug!(config_id = %other, "ignoring unsupported Claude Code option"),
             }
         }
@@ -1952,8 +1973,9 @@ impl ClaudeActor {
         ));
         let frame = user_frame(&text, &attachments).await;
 
-        // Model and effort are launch flags; changing them restarts the CLI on the same session.
-        let desired = (self.model.clone(), self.effort.clone());
+        // Model, effort and Fast mode are launch flags; changing them restarts the CLI on the
+        // same session.
+        let desired = (self.model.clone(), self.effort.clone(), self.fast_mode);
         if self.process.is_some() && self.launched_settings.as_ref() != Some(&desired) {
             self.stop_process(false, false).await;
         }
@@ -3831,30 +3853,27 @@ pub(crate) fn parse_claude_models(models: &[Value]) -> Vec<AgentConfigOption> {
     options
 }
 
-/// Each model's own effort levels, marking the level a session launches with when the user has
-/// not picked one (see [`default_claude_effort`]), so the picker shows what will run.
-pub(crate) fn claude_model_effort_options(
-    models: &[Value],
-) -> BTreeMap<String, Vec<AgentConfigOption>> {
+/// Each model's own options: its effort levels, marking the level a session launches with when
+/// the user has not picked one (see [`default_claude_effort`]) so the picker shows what will run,
+/// then a Normal / Fast speed option when the model supports Fast mode.
+pub(crate) fn claude_model_options(models: &[Value]) -> BTreeMap<String, Vec<AgentConfigOption>> {
     let mut by_model = BTreeMap::new();
     for model in models {
         let Some(value) = string_field(model, "value") else {
             continue;
         };
-        let Some(levels) = model.get("supportedEffortLevels").and_then(Value::as_array) else {
-            continue;
+        let levels: Vec<&str> = match model.get("supportedEffortLevels").and_then(Value::as_array) {
+            Some(levels) => levels.iter().filter_map(Value::as_str).collect(),
+            None => Vec::new(),
         };
-        let levels: Vec<&str> = levels.iter().filter_map(Value::as_str).collect();
-        if levels.is_empty() {
-            continue;
-        }
-        let resolved = string_field(model, "resolvedModel");
-        let default = default_claude_effort(Some(&value))
-            .or_else(|| default_claude_effort(resolved.as_deref()))
-            .filter(|effort| levels.contains(effort));
-        by_model.insert(
-            value,
-            vec![AgentConfigOption {
+        // Effort stays first: the picker takes a model's first option as its effort control.
+        let mut options = Vec::new();
+        if !levels.is_empty() {
+            let resolved = string_field(model, "resolvedModel");
+            let default = default_claude_effort(Some(&value))
+                .or_else(|| default_claude_effort(resolved.as_deref()))
+                .filter(|effort| levels.contains(effort));
+            options.push(AgentConfigOption {
                 id: "effort".to_string(),
                 name: "Effort".to_string(),
                 description: None,
@@ -3868,8 +3887,19 @@ pub(crate) fn claude_model_effort_options(
                         description: None,
                     })
                     .collect(),
-            }],
-        );
+            });
+        }
+        if model.get("supportsFastMode").and_then(Value::as_bool) == Some(true) {
+            let fast = AgentConfigChoice {
+                value: CLAUDE_FAST_SPEED.to_string(),
+                name: "Fast".to_string(),
+                description: None,
+            };
+            options.push(speed_option(vec![fast], None));
+        }
+        if !options.is_empty() {
+            by_model.insert(value, options);
+        }
     }
     by_model
 }
@@ -4321,7 +4351,7 @@ fn apply_initialize(init: &Value, probe: &mut AgentProbe) {
     probe.agent_version = string_field(init, "claude_code_version");
     if let Some(models) = init.get("models").and_then(Value::as_array) {
         probe.config_options = parse_claude_models(models);
-        probe.model_config_options = claude_model_effort_options(models);
+        probe.model_config_options = claude_model_options(models);
     }
     if let Some(commands) = init.get("commands").and_then(Value::as_array) {
         probe.slash_commands = parse_claude_commands(commands);
@@ -4496,12 +4526,12 @@ mod tests {
     use super::{
         AgentAuthState, AgentProbe, BTreeMap, CLAUDE_AUTO_COMPACT_WINDOW_ENV, ClaudeContextSplit,
         HashMap, TurnEnd, apply_ask_elicitation_response, ask_user_questions_to_schema,
-        claude_auto_compact_threshold, claude_default_efforts, claude_model_effort_options,
+        claude_auto_compact_threshold, claude_default_efforts, claude_model_options,
         claude_session_args, default_claude_effort, extract_ask_user_questions, is_auth_error,
         launch_effort, parse_claude_background_tasks, parse_claude_models, parse_context_split,
         parse_result_usage, resume_compaction_question, resume_compaction_schema,
         resume_return_result, thinking_configured_outside, usage_limits_from_response,
-        with_anthropic_base_url_hint,
+        with_anthropic_base_url_hint, with_fast_mode_settings,
     };
     use kingscode_protocol::AgentBackgroundTask;
     use kingscode_protocol::AgentUsageLimitsUnavailableReason;
@@ -4922,7 +4952,7 @@ mod tests {
 
     #[test]
     fn each_model_marks_its_default_effort() {
-        let options = claude_model_effort_options(&[
+        let options = claude_model_options(&[
             json!({ "value": "default", "resolvedModel": "claude-opus-5-5", "supportedEffortLevels": ["low", "medium", "high"] }),
             json!({ "value": "sonnet", "supportedEffortLevels": ["low", "medium", "high"] }),
             json!({ "value": "claude-opus-4-7", "supportedEffortLevels": ["low", "high"] }),
@@ -4942,7 +4972,7 @@ mod tests {
         assert!(!options.contains_key("claude-haiku-4-5-20251001"));
 
         // `default` takes the default of the model it resolves to.
-        let sonnet_default = claude_model_effort_options(&[json!({
+        let sonnet_default = claude_model_options(&[json!({
             "value": "default", "resolvedModel": "claude-sonnet-5-5",
             "supportedEffortLevels": ["low", "medium", "high"] })]);
         assert_eq!(
@@ -4972,6 +5002,42 @@ mod tests {
         let defaults = claude_default_efforts(&probe);
         assert_eq!(defaults.get("default"), Some(&Some("medium".to_string())));
         assert_eq!(defaults.get("claude-opus-4-7"), Some(&None));
+    }
+
+    #[test]
+    fn fast_mode_models_offer_a_speed_option_after_effort() {
+        let options = claude_model_options(&[
+            json!({ "value": "opus", "supportedEffortLevels": ["low", "high"], "supportsFastMode": true }),
+            json!({ "value": "sonnet", "supportedEffortLevels": ["low", "high"], "supportsFastMode": false }),
+        ]);
+        let ids = |model: &str| -> Vec<String> {
+            match options.get(model) {
+                Some(options) => options.iter().map(|option| option.id.clone()).collect(),
+                None => Vec::new(),
+            }
+        };
+        assert_eq!(ids("opus"), vec!["effort", "serviceTier"]);
+        assert_eq!(ids("sonnet"), vec!["effort"]);
+        let Some(speed) = options.get("opus").and_then(|options| options.get(1)) else {
+            panic!("opus has no speed option");
+        };
+        let choices: Vec<(&str, &str)> = speed
+            .choices
+            .iter()
+            .map(|choice| (choice.value.as_str(), choice.name.as_str()))
+            .collect();
+        assert_eq!(choices, vec![("default", "Normal"), ("fast", "Fast")]);
+        assert_eq!(speed.current_value.as_deref(), Some("default"));
+    }
+
+    #[test]
+    fn fast_mode_opts_in_ahead_of_the_users_extra_args() {
+        let extra = vec!["--settings".to_string(), "{}".to_string()];
+        assert_eq!(with_fast_mode_settings(false, &extra), extra);
+        assert_eq!(
+            with_fast_mode_settings(true, &extra),
+            vec!["--settings", r#"{"fastMode":true}"#, "--settings", "{}"]
+        );
     }
 
     #[test]

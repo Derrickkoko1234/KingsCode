@@ -408,8 +408,17 @@ jobs:
             echo "::notice::R2 secrets not set; updates download from GitHub."
             exit 0
           fi
+          feed="$RUNNER_TEMP/final/latest.json"
+          if [ ! -f "$feed" ]; then
+            echo "::notice::No update feed was written, so nothing points at the CDN; skipping the mirror."
+            exit 0
+          fi
+          # Only the files the update feed links to. R2's free tier is 10 GB, so installers people
+          # download by hand (dmg, daemon tarballs) stay on GitHub only.
           mkdir -p "$RUNNER_TEMP/mirror"
-          gh release download "$TAG" --dir "$RUNNER_TEMP/mirror"
+          jq -r '.. | .url? // empty' "$feed" | sort -u | while read -r url; do
+            gh release download "$TAG" --pattern "$(basename "$url")" --dir "$RUNNER_TEMP/mirror"
+          done
           # Assets never change once published, so caches may keep them forever.
           aws s3 cp "$RUNNER_TEMP/mirror" "s3://$R2_BUCKET/releases/$TAG/" --recursive \
             --endpoint-url "https://$R2_ACCOUNT_ID.r2.cloudflarestorage.com" \
@@ -464,3 +473,40 @@ jobs:
           if [ "$R2_ENABLED" = "true" ]; then
             mirror_feed "$feed" beta/latest.json
           fi
+
+      # Keeps the bucket under R2's 10 GB free tier: only builds a live feed links to stay on the
+      # CDN. Every release remains downloadable from its GitHub release.
+      - name: Remove superseded builds from the updates CDN
+        if: env.R2_ENABLED == 'true'
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+        run: |
+          endpoint="https://$R2_ACCOUNT_ID.r2.cloudflarestorage.com"
+          mkdir -p "$RUNNER_TEMP/live/stable" "$RUNNER_TEMP/live/beta"
+          # Without the stable feed we can't tell what is live, so delete nothing.
+          if ! gh release download --pattern latest.json --dir "$RUNNER_TEMP/live/stable" ||
+            ! jq -e . "$RUNNER_TEMP/live/stable/latest.json" >/dev/null; then
+            echo "::warning::Could not read the stable update feed; leaving the CDN untouched."
+            exit 0
+          fi
+          gh release download beta --pattern latest.json --dir "$RUNNER_TEMP/live/beta" 2>/dev/null || true
+          live_tags=$(
+            {
+              echo "$TAG"
+              jq -r '.. | .url? // empty' "$RUNNER_TEMP"/live/*/latest.json |
+                sed -n "s|^$UPDATES_CDN_BASE/releases/\([^/]*\)/.*|\1|p"
+            } | sort -u
+          )
+          echo "Keeping on the CDN: ${live_tags//$'\n'/ }"
+          aws s3 ls "s3://$R2_BUCKET/releases/" --endpoint-url "$endpoint" |
+            awk '$1 == "PRE" { sub("/$", "", $2); print $2 }' |
+            while read -r tag; do
+              if ! grep -qxF "$tag" <<<"$live_tags"; then
+                echo "Removing releases/$tag/"
+                aws s3 rm "s3://$R2_BUCKET/releases/$tag/" --recursive \
+                  --endpoint-url "$endpoint" --only-show-errors
+              fi
+            done

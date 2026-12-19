@@ -237,6 +237,7 @@ mod tests {
             provider: ProviderKind::Acp,
             provider_agent_id: "opencode".to_string(),
             model: None,
+            config_values: None,
             provider_session_id: None,
             workspace_mode: WorkspaceMode::Local,
             runtime_mode: RuntimeMode::ApprovalRequired,

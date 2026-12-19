@@ -2806,6 +2806,25 @@ function resolveThreadShellStatus(thread: DaemonThread): OrchestrationV2ShellThr
   return threadStatus === "failed" ? "failed" : mapTurnStatusToRunStatus(thread.latestTurnStatus);
 }
 
+/**
+ * A thread's model and the session options the daemon stored for it, such as a delegated
+ * subagent's reasoning effort, so the composer shows what the thread runs with.
+ */
+function threadModelSelection(
+  thread: DaemonThread,
+  instanceId: ProviderInstanceId,
+): ModelSelection {
+  const options = (thread.configValues ?? []).map(({ configId, value }) => ({
+    id: configId,
+    value,
+  }));
+  return {
+    instanceId,
+    model: thread.model?.trim() || thread.providerAgentId || "default",
+    ...(options.length > 0 ? { options } : {}),
+  };
+}
+
 /** Converts a KingsCode `Thread` record into an `OrchestrationV2ThreadShell`. */
 export function mapThreadToShell(
   thread: DaemonThread,
@@ -2814,10 +2833,7 @@ export function mapThreadToShell(
 ): OrchestrationV2ThreadShell {
   const threadId = ThreadId.make(thread.id);
   const instanceId = instanceIdForAgentId(thread.providerAgentId || "opencode");
-  const modelSelection: ModelSelection = {
-    instanceId,
-    model: thread.model?.trim() || thread.providerAgentId || "default",
-  };
+  const modelSelection = threadModelSelection(thread, instanceId);
   const createdAt = utcFromMs(thread.createdAtMs);
   const updatedAt = utcFromMs(thread.updatedAtMs);
   const shellStatus = resolveThreadShellStatus(thread);
@@ -5354,10 +5370,7 @@ export class IncrementalThreadProjection {
 
     const threadId = nextContext.threadId;
     const instanceId = instanceIdForAgentId(thread.providerAgentId || "opencode");
-    const modelSelection: ModelSelection = {
-      instanceId,
-      model: thread.model?.trim() || thread.providerAgentId || "default",
-    };
+    const modelSelection = threadModelSelection(thread, instanceId);
     const createdAt = utcFromMs(thread.createdAtMs);
     const updatedAt = utcFromMs(thread.updatedAtMs);
     const resolvedProviderThreadId = nextContext.activeProviderThreadId;

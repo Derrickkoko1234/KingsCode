@@ -9,14 +9,15 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use kingscode_protocol::{
-    AcpAgentConfig, AppSettings, ApprovalDecision, ApprovalRuleCandidate, ApprovalRuleDecision,
-    ApprovalRuleRecord, ApprovalRulesUpsertParams, ApprovalStatus, CheckpointFileSummary,
-    ContextBreakdown, DurableEvent, EphemeralDelta, InteractionMode, PendingApproval,
-    PendingRequestKind, PendingUserInput, Project, ProjectAddParams, ProjectTrackedFolder,
-    ProjectUpdateParams, ProviderKind, RuntimeMode, Thread, ThreadCreateParams, ThreadEventRecord,
-    ThreadHistoryPageResult, ThreadSearchMatch, ThreadSearchMessagesParams,
-    ThreadSearchMessagesResult, ThreadStatus, ThreadSubagentMeta, ThreadSubscribeResult,
-    ThreadToolOutputResult, Turn, TurnStatus, UserInputAction, UserInputStatus, WorkspaceMode,
+    AcpAgentConfig, AgentConfigValue, AppSettings, ApprovalDecision, ApprovalRuleCandidate,
+    ApprovalRuleDecision, ApprovalRuleRecord, ApprovalRulesUpsertParams, ApprovalStatus,
+    CheckpointFileSummary, ContextBreakdown, DurableEvent, EphemeralDelta, InteractionMode,
+    PendingApproval, PendingRequestKind, PendingUserInput, Project, ProjectAddParams,
+    ProjectTrackedFolder, ProjectUpdateParams, ProviderKind, RuntimeMode, Thread,
+    ThreadCreateParams, ThreadEventRecord, ThreadHistoryPageResult, ThreadSearchMatch,
+    ThreadSearchMessagesParams, ThreadSearchMessagesResult, ThreadStatus, ThreadSubagentMeta,
+    ThreadSubscribeResult, ThreadToolOutputResult, Turn, TurnStatus, UserInputAction,
+    UserInputStatus, WorkspaceMode,
 };
 use sqlx::{Row, Sqlite, Transaction, sqlite::SqliteRow};
 use tokio::process::Command;
@@ -516,7 +517,7 @@ fn sanitize_project_env_vars(raw: BTreeMap<String, String>) -> BTreeMap<String, 
 macro_rules! select_threads {
     ($tail:literal) => {
         concat!(
-            "SELECT t.id, t.project_id, t.title, t.provider, t.provider_agent_id, t.model, \
+            "SELECT t.id, t.project_id, t.title, t.provider, t.provider_agent_id, t.model, t.config_values_json, \
              t.provider_session_id, t.workspace_mode, t.runtime_mode, t.interaction_mode, t.branch, t.base_ref, t.worktree_path, \
              t.forked_from_thread_id, t.forked_from_turn_id, t.side_chat, t.bot_id, \
              t.parent_thread_id, t.relationship_to_parent, t.delegated_task_id, \
@@ -605,6 +606,12 @@ fn row_to_thread(row: &SqliteRow) -> Result<Thread, CoreError> {
         },
         model: match row_opt_str(row, "model") {
             Ok(v) => v,
+            Err(e) => return Err(e),
+        },
+        // Unreadable JSON only loses what the client shows, so it reads as no options.
+        config_values: match row_opt_str(row, "config_values_json") {
+            Ok(Some(raw)) => serde_json::from_str(&raw).ok(),
+            Ok(None) => None,
             Err(e) => return Err(e),
         },
         provider_session_id: match row_opt_str(row, "provider_session_id") {
@@ -2298,6 +2305,7 @@ impl CoreStore {
             provider,
             provider_agent_id,
             model: params.model,
+            config_values: None,
             provider_session_id: None,
             workspace_mode,
             runtime_mode,
@@ -3131,6 +3139,35 @@ impl CoreStore {
                 .await
         {
             return Err(db_err("update_thread_model", err));
+        }
+        Ok(())
+    }
+
+    /// Stores the ACP session options a thread runs with; an empty list clears them.
+    pub async fn update_thread_config_values(
+        &self,
+        thread_id: &str,
+        config_values: &[AgentConfigValue],
+    ) -> Result<(), CoreError> {
+        let config_values_json = if config_values.is_empty() {
+            None
+        } else {
+            match serde_json::to_string(config_values) {
+                Ok(json) => Some(json),
+                Err(err) => {
+                    return Err(CoreError::Serialization(format!(
+                        "serialize thread config values: {err}"
+                    )));
+                }
+            }
+        };
+        if let Err(err) = sqlx::query("UPDATE threads SET config_values_json = ? WHERE id = ?")
+            .bind(config_values_json)
+            .bind(thread_id)
+            .execute(self.db.writer())
+            .await
+        {
+            return Err(db_err("update_thread_config_values", err));
         }
         Ok(())
     }

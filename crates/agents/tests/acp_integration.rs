@@ -632,6 +632,41 @@ async fn turn_applies_changed_model_and_config_values_before_prompt() {
     manager.shutdown_all().await;
 }
 
+async fn stored_config_values(store: &CoreStore, thread_id: &str) -> Option<Vec<AgentConfigValue>> {
+    ok_or_panic(store.get_thread(thread_id).await, "get_thread").config_values
+}
+
+// Clients show a thread's options from its record (a delegated child has no composer pick), so a
+// turn's options are stored, kept by a turn that names none, and dropped by a model switch
+// without new ones.
+#[tokio::test]
+async fn turn_stores_its_config_values_on_the_thread() {
+    let (_data_dir, proj_dir, store, manager) = setup_manager().await;
+    let thread_id = create_thread_in(&store, &proj_dir).await;
+    let mut sub = ok_or_panic(store.subscribe_thread(&thread_id, 0).await, "subscribe");
+    let rx = &mut sub.live_rx;
+    assert_eq!(stored_config_values(&store, &thread_id).await, None);
+
+    run_report_turn(
+        &manager,
+        rx,
+        &thread_id,
+        "opus",
+        vec![config_value("effort", "high")],
+    )
+    .await;
+    let high = Some(vec![config_value("effort", "high")]);
+    assert_eq!(stored_config_values(&store, &thread_id).await, high);
+
+    run_report_turn_without_model(&manager, rx, &thread_id).await;
+    assert_eq!(stored_config_values(&store, &thread_id).await, high);
+
+    run_report_turn(&manager, rx, &thread_id, "default", Vec::new()).await;
+    assert_eq!(stored_config_values(&store, &thread_id).await, None);
+
+    manager.shutdown_all().await;
+}
+
 /// Sends a `report_config` turn that names no model and returns the settings the agent saw.
 async fn run_report_turn_without_model(
     manager: &AgentManager,

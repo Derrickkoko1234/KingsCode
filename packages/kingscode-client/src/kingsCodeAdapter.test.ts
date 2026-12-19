@@ -2208,6 +2208,14 @@ describe("kingsCodeAdapter", () => {
     const errorShell = mapThreadToShell({ ...baseThread, status: "error", archived: true });
     expect(errorShell.status).toBe("failed");
     expect(errorShell.archivedAt).not.toBeNull();
+
+    // A delegated child's effort reaches the composer only through the thread's stored options.
+    expect(waitingShell.modelSelection.options).toBeUndefined();
+    const effortShell = mapThreadToShell({
+      ...baseThread,
+      configValues: [{ configId: "reasoning_effort", value: "high" }],
+    });
+    expect(effortShell.modelSelection.options).toEqual([{ id: "reasoning_effort", value: "high" }]);
   });
 
   it("projects the latest queue as queued runs, held while no turn runs", () => {

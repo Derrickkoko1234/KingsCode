@@ -169,6 +169,11 @@ pub struct Thread {
     pub provider: ProviderKind,
     pub provider_agent_id: String,
     pub model: Option<String>,
+    /// ACP session options (for example reasoning effort) the latest turn that named any asked
+    /// for; cleared when the model or agent changes without new ones. `None` until then.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub config_values: Option<Vec<AgentConfigValue>>,
     pub provider_session_id: Option<String>,
     pub workspace_mode: WorkspaceMode,
     #[serde(default)]

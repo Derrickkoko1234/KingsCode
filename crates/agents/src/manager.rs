@@ -1289,6 +1289,22 @@ impl AgentManager {
             Err(err) => return Err(err),
         };
 
+        // Saved so clients show the options a thread runs with (a delegated child's effort never
+        // passed through a composer). Options picked for another model or agent no longer
+        // apply, so a switch without new ones clears them. Written before the status update
+        // below, which broadcasts the thread.
+        let model_changed = model
+            .as_deref()
+            .is_some_and(|model_id| thread.model.as_deref() != Some(model_id));
+        if (!config_values.is_empty() || model_changed || handed_off_from.is_some())
+            && let Err(err) = self
+                .store
+                .update_thread_config_values(thread_id, &config_values)
+                .await
+        {
+            warn!(error = %err, "failed to store thread config values");
+        }
+
         if let Some(ref model_id) = model {
             let _ = self
                 .store
